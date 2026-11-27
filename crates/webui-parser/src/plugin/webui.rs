@@ -1790,7 +1790,18 @@ fn compile_section(
                 parse_regular_tag(component, remaining, &mut meta, repeat_key)?
             {
                 meta.html.push_str(&tag_html);
-                i += consumed;
+                let end = if let Some(tag) = opening_tag
+                    .filter(|tag| !tag.self_closing && tag.name.eq_ignore_ascii_case("noscript"))
+                {
+                    let end = raw_text_element_end(remaining, tag.name, consumed);
+                    meta.html.push_str("</");
+                    meta.html.push_str(tag.name);
+                    meta.html.push('>');
+                    end
+                } else {
+                    consumed
+                };
+                i += end;
                 last_markup_end = i;
                 continue;
             }
@@ -2559,6 +2570,14 @@ fn parse_fragment_nodes(input: &str, text_marker_offsets: &[usize]) -> Vec<Fragm
             if let Some((mut element, consumed)) = parse_fragment_start_tag(remaining) {
                 if element.self_closing {
                     push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
+                } else if element.tag_name.eq_ignore_ascii_case("noscript") {
+                    // Compiled client templates omit `<noscript>` bodies and keep an empty
+                    // element placeholder: SSR retains fallback markup for no-JS documents,
+                    // while client templates avoid parsing fallback HTML or shipping dead bytes.
+                    let close_end = raw_text_element_end(remaining, &element.tag_name, consumed);
+                    push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
+                    index += close_end;
+                    continue;
                 } else if element.tag_name.eq_ignore_ascii_case("style") {
                     if let Some((content_offset, close_offset, close_end)) =
                         style_element_bounds(remaining)
@@ -3826,6 +3845,104 @@ mod tests {
             .map(|root| root.key.as_str())
             .collect();
         assert_eq!(roots, ["actions", "host", "selection", "shell"]);
+    }
+
+    #[test]
+    fn noscript_client_metadata_emits_empty_placeholder_without_fallback_bytes() {
+        let source = concat!(
+            "{{before}}",
+            r#"<NOSCRIPT class="fb" data-role="fallback">"#,
+            r#"<input name="density" value="docked">"#,
+            r#"<style>.dead{color:red}</style><link rel="stylesheet" href="/dead.css">"#,
+            r#"<if condition="fallback"><for each="x in hidden"><button w-ref="{bad}" @click="{fake(secret)}">{{hiddenLabel}} &amp;</button></for></if>"#,
+            "</NOSCRIPT>",
+            "{{after}}",
+            r#"<if condition="showAfter"><em>Shown</em></if>"#,
+            r#"<button w-ref="{action}" @click="{open()}">{{label}}</button>"#,
+        );
+        let meta = compile_to_metadata("noscript-fallback", source.into(), Vec::new()).unwrap();
+        assert_eq!(
+            meta.root.html,
+            r#"<NOSCRIPT class="fb" data-role="fallback"></NOSCRIPT><button></button>"#
+        );
+        assert_eq!(meta.root.events.len(), 1);
+        assert_eq!(meta.root.event_targets, [2]);
+        assert_eq!(meta.root.refs, [("action".to_string(), 2)]);
+        assert_eq!(meta.root.conditionals.len(), 1);
+        assert_eq!(
+            meta.root
+                .condition_slots
+                .iter()
+                .map(|slot| (slot.parent_index, slot.before_index, slot.order))
+                .collect::<Vec<_>>(),
+            [(0, 1, 1)]
+        );
+        assert!(meta.root.repeats.is_empty());
+        assert_eq!(meta.blocks.len(), 1);
+        assert_eq!(
+            meta.root
+                .text_runs
+                .iter()
+                .map(|(slot, _, _)| (slot.parent_index, slot.before_index, slot.order))
+                .collect::<Vec<_>>(),
+            [(0, 0, 0), (0, 1, 0), (2, 0, 0)]
+        );
+        assert_eq!(meta.root.ssr_layout.text_successor(0), 1);
+        assert_eq!(meta.root.ssr_layout.text_successor(1), 5);
+        assert_eq!(meta.root.ssr_layout.text_successor(2), 0);
+        let plan = hydration_reads::compile("noscript-fallback", &meta).unwrap();
+        let keys: Vec<_> = plan.roots.iter().map(|root| root.key.as_str()).collect();
+        assert_eq!(keys, ["after", "before", "label", "showAfter"]);
+
+        let compiled = super::generate_compiled_template("noscript-fallback", source).unwrap();
+        assert!(compiled.contains(r#""l":[5,1,1]"#), "{compiled}");
+        assert!(!compiled.contains("docked"), "{compiled}");
+        assert!(!compiled.contains("&lt;input"), "{compiled}");
+        assert!(!compiled.contains("/dead.css"), "{compiled}");
+    }
+
+    #[test]
+    fn noscript_unclosed_and_fragment_nodes_strip_fallback_body() {
+        let meta = compile_to_metadata(
+            "noscript-unclosed",
+            r#"<p>{{before}}</p><noscript data-unclosed="1"><input name="density" value="docked"><span>trailing"#
+                .into(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta.root.html,
+            r#"<p></p><noscript data-unclosed="1"></noscript>"#
+        );
+        assert!(meta.root.events.is_empty());
+        assert!(meta.blocks.is_empty());
+        assert_eq!(meta.root.text_runs.len(), 1);
+
+        let closed_nodes = parse_fragment_nodes(
+            r#"<noscript class="fb"><input name="x"></noscript><span>ok</span>"#,
+            &[],
+        );
+        assert_eq!(closed_nodes.len(), 2);
+        match &closed_nodes[0] {
+            FragmentNode::Element(el) => {
+                assert_eq!(el.tag_name, "noscript");
+                assert!(el.children.is_empty());
+                assert_eq!(el.attrs.len(), 1);
+                assert_eq!(el.attrs[0].name, "class");
+                assert_eq!(el.attrs[0].value.as_deref(), Some("fb"));
+            }
+            _ => panic!("expected noscript element"),
+        }
+
+        let unclosed_nodes = parse_fragment_nodes(r#"<noscript class="fb"><input name="x">"#, &[]);
+        assert_eq!(unclosed_nodes.len(), 1);
+        match &unclosed_nodes[0] {
+            FragmentNode::Element(el) => {
+                assert_eq!(el.tag_name, "noscript");
+                assert!(el.children.is_empty());
+            }
+            _ => panic!("expected unclosed noscript element"),
+        }
     }
 
     #[test]

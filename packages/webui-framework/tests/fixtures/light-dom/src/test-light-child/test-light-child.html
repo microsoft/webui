@@ -1,1 +1,8 @@
 <p class="child-label">Light child</p>
+<form>
+  <input name="density" value="minimal">
+  <noscript data-fallback="density"><input name="density" value="docked"><style>.after-fallback { color: rgb(255, 0, 255); }</style></noscript>
+  {{afterText}}
+  <span class="after-fallback">{{afterLabel}}</span>
+  <button type="button" class="after-action" @click="{bump()}">Count: {{clicks}}</button>
+</form>

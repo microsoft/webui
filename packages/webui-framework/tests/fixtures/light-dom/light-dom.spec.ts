@@ -3,6 +3,69 @@
 
 import { expect, test } from '@playwright/test';
 
+test('noscript fallback remains real HTML when scripting is disabled', async ({ browser }) => {
+  const context = await browser.newContext({ javaScriptEnabled: false });
+  try {
+    const page = await context.newPage();
+    await page.goto('/light-dom/fixture.html');
+    await expect(page.locator('#light-root noscript[data-fallback="density"] input').first()).toHaveValue('docked');
+  } finally {
+    await context.close();
+  }
+});
+
+test('SSR-hydrated noscript keeps exact post-noscript bindings without hydration mismatch', async ({ page }) => {
+  const warnings: string[] = [];
+  const errors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'warning') warnings.push(msg.text());
+  });
+  page.on('pageerror', (error) => errors.push(error.message));
+
+  await page.goto('/light-dom/fixture.html');
+  const child = page.locator('#light-root > .child-boundary > test-light-child').first();
+  await expect(child).toHaveJSProperty('$ready', true);
+
+  const compiledHtml = await page.evaluate(() => {
+    const webui = Reflect.get(window, '__webui') as
+      | { templates?: Record<string, { h?: string }> }
+      | undefined;
+    return webui?.templates?.['test-light-child']?.h ?? '';
+  });
+  expect(compiledHtml).toContain('<noscript data-fallback="density"></noscript>');
+  expect(compiledHtml).not.toContain('docked');
+  expect(compiledHtml).not.toContain('255, 0, 255');
+
+  expect(await child.locator('form').evaluate(form => {
+    if (!(form instanceof HTMLFormElement)) throw new Error('Expected form');
+    return new FormData(form).getAll('density');
+  })).toEqual(['minimal']);
+  await expect(child.locator('noscript input')).toHaveCount(0);
+  await expect(child.locator('.after-fallback')).toHaveText('After fallback');
+  await expect(child.locator('.after-fallback')).not.toHaveCSS('color', 'rgb(255, 0, 255)');
+  await expect(child.locator('.after-action')).toHaveText('Count: 0');
+  expect(await child.locator('noscript').evaluate(el => el.nextSibling?.textContent?.trim())).toBe('After');
+
+  await child.locator('.after-action').click();
+  await expect(child.locator('.after-action')).toHaveText('Count: 1');
+
+  await child.evaluate(async host => {
+    const target = host as HTMLElement & {
+      afterText: string;
+      afterLabel: string;
+      $whenRendered(): Promise<void>;
+    };
+    target.afterText = 'Hydrated sibling';
+    target.afterLabel = 'Hydrated label';
+    await target.$whenRendered();
+  });
+  expect(await child.locator('noscript').evaluate(el => el.nextSibling?.textContent?.trim())).toBe('Hydrated sibling');
+  await expect(child.locator('.after-fallback')).toHaveText('Hydrated label');
+
+  expect(warnings).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 test.describe('light-dom pipeline', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/light-dom/fixture.html');
@@ -67,6 +130,43 @@ test.describe('light-dom pipeline', () => {
       'rgb(34, 139, 34)',
     );
     expect(await resourceIds()).toEqual(['test-light-dom', 'test-light-child']);
+  });
+
+  test('client-created noscript fallback does not submit duplicate scalar fields', async ({ page }) => {
+    await page.locator('#light-root').evaluate(host => {
+      const spawn = Reflect.get(host, 'spawnChild');
+      if (typeof spawn !== 'function') throw new Error('Missing spawnChild()');
+      Reflect.apply(spawn, host, []);
+    });
+    const child = page.locator('.client-children > test-light-child');
+    await expect(child).toHaveJSProperty('$ready', true);
+    expect(await child.locator('form').evaluate(form => {
+      if (!(form instanceof HTMLFormElement)) throw new Error('Expected form');
+      return new FormData(form).getAll('density');
+    })).toEqual(['minimal']);
+    await expect(child.locator('noscript input')).toHaveCount(0);
+    await expect(child.locator('noscript')).toHaveAttribute('data-fallback', 'density');
+    expect(await child.locator('noscript').evaluate(el => el.innerHTML)).toBe('');
+    await expect(child.locator('.after-fallback')).toHaveText('After fallback');
+    await expect(child.locator('.after-fallback')).not.toHaveCSS('color', 'rgb(255, 0, 255)');
+    await expect(child.locator('.after-action')).toHaveText('Count: 0');
+    expect(await child.locator('noscript').evaluate(el => el.nextSibling?.textContent?.trim())).toBe('After');
+
+    await child.locator('.after-action').click();
+    await expect(child.locator('.after-action')).toHaveText('Count: 1');
+
+    await child.evaluate(async host => {
+      const target = host as HTMLElement & {
+        afterText: string;
+        afterLabel: string;
+        $whenRendered(): Promise<void>;
+      };
+      target.afterText = 'Client sibling';
+      target.afterLabel = 'Client label';
+      await target.$whenRendered();
+    });
+    expect(await child.locator('noscript').evaluate(el => el.nextSibling?.textContent?.trim())).toBe('Client sibling');
+    await expect(child.locator('.after-fallback')).toHaveText('Client label');
   });
 
   test('global Light CSS reaches nested Light hosts and internals', async ({ page }) => {
