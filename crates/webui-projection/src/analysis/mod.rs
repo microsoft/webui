@@ -96,8 +96,14 @@ pub(super) struct Analysis {
     pub classes: HashMap<NodeId, Class>,
     pub definitions: Vec<Definition>,
     pub unproven_define: bool,
-    pub runtime_references: Vec<NodeId>,
+    pub runtime_references: Vec<RuntimeReference>,
     pub inert_arguments: std::collections::HashSet<NodeId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RuntimeReference {
+    pub value: NodeId,
+    pub static_receiver: bool,
 }
 
 pub(super) fn supported(module: &str) -> bool {

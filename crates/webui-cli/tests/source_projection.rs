@@ -440,6 +440,72 @@ fn unproven_registration_effects_keep_full_state() -> Result<()> {
 }
 
 #[test]
+fn runtime_decorator_member_calls_preserve_hydration_state() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("index.html"),
+        r#"<html><head></head><body>
+        <route path="/" component="direct-card" exact />
+        <route path="/alias" component="alias-card" exact />
+        </body></html>"#,
+    )?;
+    for (tag, register) in [
+        (
+            "direct-card",
+            "observable.call(undefined, Card.prototype, 'count');",
+        ),
+        (
+            "alias-card",
+            "state.apply(undefined, [Card.prototype, 'count']);",
+        ),
+    ] {
+        fs::write(root.join(format!("{tag}.html")), "<p>{{count}}</p>")?;
+        fs::write(
+            root.join(format!("{tag}.ts")),
+            format!(
+                "import {{ WebUIElement, observable }} from '@microsoft/webui-framework';
+                 import * as web from '@microsoft/webui-framework';
+                 const state = web.observable;
+                 class Card extends WebUIElement {{}}
+                 {register}
+                 Card.define('{tag}');"
+            ),
+        )?;
+    }
+    let output = cli(
+        root,
+        &[
+            "--format",
+            "json",
+            "build",
+            "--plugin=webui",
+            "--out",
+            "dist",
+        ],
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let warnings = stdout
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let protocol = Protocol::new(WebUIProtocol::from_protobuf(&fs::read(
+        root.join("dist/protocol.bin"),
+    )?)?);
+    for (tag, path) in [("direct-card", "/"), ("alias-card", "/alias")] {
+        let state = bootstrap(&protocol, path, &json!({ "count": 42 }))?;
+        assert_eq!(state["count"], 42, "{tag} lost its server value");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| { warning["code"] == "PROJ-B003" && warning["file"] == tag }),
+            "{tag}: {warnings:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn source_guards_report_shared_failures_and_keep_independent_components_projected() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

@@ -284,22 +284,23 @@ impl<'a> Compiler<'a> {
                     "Register the class directly instead of replacing or aliasing its define method."));
             }
             let mut seen = HashSet::new();
-            for value in analysis.runtime_references.clone() {
-                if matches!(self.analyses[module].values.get(&value), Some(Value::Symbol(symbol)) if !seen.insert(*symbol))
+            for reference in analysis.runtime_references.clone() {
+                if matches!(self.analyses[module].values.get(&reference.value), Some(Value::Symbol(symbol)) if !seen.insert((*symbol, reference.static_receiver)))
                 {
                     continue;
                 }
                 let count = self.diagnostics.len();
                 let identity = self.resolve(Query::Value(Target {
                     module: module.clone(),
-                    value,
+                    value: reference.value,
                     environment: None,
                 }));
                 self.diagnostics.truncate(count);
-                if matches!(
-                    identity,
-                    Identity::Observable | Identity::Attr | Identity::Framework
-                ) {
+                // A named namespace access is checked as its own value. A
+                // decorator receiver, unlike the namespace, can invoke code.
+                if matches!(identity, Identity::Observable | Identity::Attr)
+                    || (identity == Identity::Framework && !reference.static_receiver)
+                {
                     return Some(diagnostic(module, "PROJ-C007",
                         "Declare reactive fields with @observable or @attr syntax in the original component source, not runtime decorator calls."));
                 }

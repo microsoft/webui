@@ -65,8 +65,10 @@ pub(super) fn collect(
         && matches!(nodes.kind(scoping.symbol_declaration(symbol)), AstKind::VariableDeclarator(variable)
             if matches!(variable.init.as_ref().map(Expression::get_inner_expression),
                 Some(Expression::Identifier(_) | Expression::StaticMemberExpression(_))));
-    if (flags.is_import() || might_alias_import) && !is_declaration_use(id, semantic) {
-        result.runtime_references.push(id);
+    if flags.is_import() || might_alias_import {
+        if let Some(reference) = runtime_reference(id, semantic) {
+            result.runtime_references.push(reference);
+        }
     }
 }
 
@@ -83,8 +85,9 @@ pub(super) fn inert_factory_argument(argument: &Argument<'_>, semantic: &Semanti
         })
 }
 
-fn is_declaration_use(mut id: NodeId, semantic: &Semantic<'_>) -> bool {
+fn runtime_reference(value: NodeId, semantic: &Semantic<'_>) -> Option<RuntimeReference> {
     let nodes = semantic.nodes();
+    let mut id = value;
     let mut decorator_call = false;
     loop {
         let parent = nodes.parent_id(id);
@@ -99,12 +102,15 @@ fn is_declaration_use(mut id: NodeId, semantic: &Semantic<'_>) -> bool {
                 decorator_call = true;
                 id = parent;
             }
-            AstKind::Decorator(_) => return true,
+            AstKind::Decorator(_) => return None,
             AstKind::StaticMemberExpression(member) if member.object.node_id() == id => {
-                return true;
+                return Some(RuntimeReference {
+                    value,
+                    static_receiver: !decorator_call,
+                });
             }
-            AstKind::VariableDeclarator(variable) => {
-                return !decorator_call
+            AstKind::VariableDeclarator(variable)
+                if !decorator_call
                     && variable
                         .id
                         .get_binding_identifier()
@@ -114,12 +120,21 @@ fn is_declaration_use(mut id: NodeId, semantic: &Semantic<'_>) -> bool {
                                 scoping.symbol_flags(symbol).is_const_variable()
                                     && !scoping.symbol_is_mutated(symbol)
                             })
-                        });
+                        }) =>
+            {
+                return None;
             }
-            AstKind::ExportSpecifier(_) | AstKind::ExportDefaultDeclaration(_) => {
-                return !decorator_call;
+            AstKind::ExportSpecifier(_) | AstKind::ExportDefaultDeclaration(_)
+                if !decorator_call =>
+            {
+                return None;
             }
-            _ => return false,
+            _ => {
+                return Some(RuntimeReference {
+                    value,
+                    static_receiver: false,
+                })
+            }
         }
     }
 }
