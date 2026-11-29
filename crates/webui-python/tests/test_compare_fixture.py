@@ -31,9 +31,9 @@ def test_current_comparison_preserves_all_metadata() -> None:
     assert expected == actual == current_protocol()
 
 
-@pytest.mark.parametrize("version", [None, 1, 2, 3, 5])
+@pytest.mark.parametrize("version", [None, 1, 2, 3, 4, 6])
 @pytest.mark.parametrize("group", ["components", "client_fragments"])
-def test_old_or_missing_metadata_versions_are_not_normalized(
+def test_noncurrent_metadata_versions_are_not_normalized(
     version: int | None, group: str,
 ) -> None:
     expected = current_protocol()
@@ -42,7 +42,7 @@ def test_old_or_missing_metadata_versions_are_not_normalized(
         template["v"] = version
     expected[group] = {"owner-widget": {"template_json": json.dumps(template)}}
     actual = deepcopy(expected)
-    with pytest.raises(ValueError, match="must use v4"):
+    with pytest.raises(ValueError, match="must use v5"):
         compare_fixture.compare_protocols(expected, actual)
     assert actual == expected
 

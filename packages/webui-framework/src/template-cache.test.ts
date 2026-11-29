@@ -10,7 +10,7 @@ import {
   templateDependenciesForTests,
 } from './template-cache.js';
 import type { TemplateMeta } from './template-types.js';
-import { deriveTemplateAttributes } from './attribute-name.js';
+import { templateAttributes } from './attribute-name.js';
 
 function withCache(run: () => void): void {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -91,7 +91,7 @@ test('derived attribute names do not change resource cache identity', () => with
   const original: TemplateMeta = { v: 5, h: '<p>Stable</p>', tr: ['displayValue'] };
   const wire = JSON.stringify(original);
   registerTemplateData({ 'x-card': original });
-  deriveTemplateAttributes(original);
+  templateAttributes(original);
   collectTemplates();
   registerTemplateData({ 'x-card': JSON.parse(wire) });
   assert.equal(getTemplate('x-card'), original);

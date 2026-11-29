@@ -439,16 +439,18 @@ test('registered constructors retain attribute names, not complete template meta
     },
   });
   const tag = 'collectible-template';
-  const metadata: TemplateMeta = { v: 5, h: '<span></span>', tr: ['title'], ta: ['title'] };
+  const metadata: TemplateMeta = { v: 5, h: '<span></span>', tr: ['displayValue', 'title'] };
   window.__webui!.templates![tag] = metadata;
   class CollectibleTemplate extends TemplateElement {
+    static readonly observedAttributes = ['title'];
+
     templateMetadata(): TemplateMeta | undefined {
       return this.$currentTemplateMetadata();
     }
   }
   try {
     CollectibleTemplate.define(tag);
-    assert.deepEqual(Reflect.get(CollectibleTemplate, 'observedAttributes'), ['title']);
+    assert.deepEqual(CollectibleTemplate.observedAttributes, ['title', 'display-value']);
     assert.equal(Object.getOwnPropertyDescriptor(CollectibleTemplate, 'observedAttributes')?.get, undefined);
     const element = new CollectibleTemplate();
     let constructorReads = 0;
@@ -461,7 +463,15 @@ test('registered constructors retain attribute names, not complete template meta
 
     delete window.__webui!.templates![tag];
     assert.equal(element.templateMetadata(), undefined);
-    assert.deepEqual(Reflect.get(CollectibleTemplate, 'observedAttributes'), ['title']);
+    assert.deepEqual(CollectibleTemplate.observedAttributes, ['title', 'display-value']);
+
+    const refreshed: TemplateMeta = { v: 5, h: metadata.h, tr: ['displayValue', 'title'] };
+    registerTemplateData({ [tag]: refreshed });
+    const next = new CollectibleTemplate();
+    Object.defineProperty(next, 'localName', { value: tag });
+    assert.equal(next.templateMetadata(), refreshed);
+    next.attributeChangedCallback('display-value', null, 'restored');
+    assert.equal(next.$resolveValue('displayValue'), 'restored');
   } finally {
     delete window.__webui!.templates![tag];
     if (previous) Object.defineProperty(globalThis, 'customElements', previous);

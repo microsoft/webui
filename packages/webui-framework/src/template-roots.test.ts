@@ -8,10 +8,9 @@ import type { TemplateMeta } from './template.js';
 import {
   templateHasRoot,
   templateNeedsStaticHost,
-  templateRootForAttribute,
   validateTemplateAttributeRoots,
 } from './template-roots.js';
-import { deriveTemplateAttributes } from './attribute-name.js';
+import { templateAttributes, templateRootForAttribute } from './attribute-name.js';
 
 describe('template root metadata helpers', () => {
   test('use compiler-emitted roots and attributes without scanning bindings', () => {
@@ -42,7 +41,7 @@ describe('template root metadata helpers', () => {
       tr: ['title', 'displayValue', 'dataURL', 'UpperCase'],
     };
     const wire = JSON.stringify(meta);
-    deriveTemplateAttributes(meta);
+    templateAttributes(meta);
     assert.deepEqual(meta.ta, ['title', 'display-value', 'data-u-r-l', 'Upper-case']);
     assert.equal(templateRootForAttribute(meta, 'data-u-r-l'), 'dataURL');
     assert.equal(JSON.stringify(meta), wire);

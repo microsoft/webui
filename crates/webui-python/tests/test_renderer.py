@@ -168,7 +168,6 @@ def test_current_fixture_preserves_exact_template_metadata(renderer: Renderer) -
         "sd": 1,
         "th": 1,
         "tr": ["name"],
-        "ta": ["name"],
     }
     resources = json.loads(renderer.render_component_templates("greeting-card"))
     assert resources["templates"] == {"greeting-card": expected}

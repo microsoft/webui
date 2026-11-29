@@ -34,12 +34,6 @@ export function templateHasRoot(meta: TemplateMeta, root: string): boolean {
   return meta.tr?.includes(root) ?? false;
 }
 
-/** Return the template state root observed by one host attribute. */
-export function templateRootForAttribute(meta: TemplateMeta, attrName: string): string | undefined {
-  const index = meta.ta?.indexOf(attrName) ?? -1;
-  return index < 0 ? undefined : meta.tr?.[index];
-}
-
 /** Return true when the compiler owns a dormant TemplateElement host. */
 export function templateNeedsStaticHost(meta: TemplateMeta): boolean {
   return !meta.f && !!meta.th;
