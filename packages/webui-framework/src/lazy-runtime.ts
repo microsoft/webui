@@ -16,6 +16,7 @@ import {
 } from './template-registry.js';
 import { TEMPLATES_REGISTERED_EVENT } from './template-events.js';
 import { resolveAsset } from './asset-base.js';
+import { mergeInventoryBits } from './inventory-bits.js';
 import { loadScripts, warnUnscriptedComponents } from './lazy-scripts.js';
 import { afterLoad, idle, speculativeTemplates } from './speculation.js';
 import {
@@ -251,8 +252,8 @@ async function install(pack: TemplatePack, region: string, url: string, priority
   }
   // Collection invalidates the whole publication, including ordinary dependencies.
   if (epoch === runtime.inventoryEpoch) {
-    runtime.inventory = mergeBits(runtime.inventory ?? '', pack.inventory ?? '');
-    runtime.styleInventory = mergeBits(runtime.styleInventory ?? '', pack.styleInventory ?? '');
+    runtime.inventory = mergeInventoryBits(runtime.inventory ?? '', pack.inventory ?? '');
+    runtime.styleInventory = mergeInventoryBits(runtime.styleInventory ?? '', pack.styleInventory ?? '');
   }
   unready.delete(url);
 }
@@ -653,15 +654,6 @@ function releaseInactive(): void {
     released.set(region, { ...record, template: new WeakRef(template) });
     if (record.bit !== undefined) runtime.inventory = writeBit(runtime.inventory ?? '', record.bit, false);
   }
-}
-
-function mergeBits(current: string, next: string): string {
-  if (!next) return current;
-  let merged = '';
-  for (let i = 0; i < current.length || i < next.length; i++) {
-    merged += (parseInt(current[i] || '0', 16) | parseInt(next[i] || '0', 16)).toString(16);
-  }
-  return merged;
 }
 
 /** Byte `bit >> 3` is two hex digits, high nibble first; bit 0 is the low nibble's 1. */

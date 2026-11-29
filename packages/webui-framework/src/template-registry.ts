@@ -50,7 +50,7 @@ import {
 } from './template-events.js';
 import {
   prepareComponentStyles,
-  registerComponentStyles,
+  registerComponentStyleCatalog,
   registerPreparedComponentStyles,
   validateComponentStylesRegistration,
   type ComponentStyles,
@@ -58,7 +58,12 @@ import {
 
 import { ATTR_KIND_BOOLEAN } from './element/types.js';
 import { validateCondition } from './template-conditions.js';
-import { TEMPLATE_META_VERSION, type TemplateBlockMeta, type TemplateMeta } from './template-types.js';
+import {
+  TEMPLATE_META_VERSION,
+  type TemplateBlockMeta,
+  type TemplateMeta,
+} from './template-types.js';
+import { validateTemplateAttributeRoots } from './template-roots.js';
 
 import { registerTrustedTemplateBlock } from './trusted-types-policy.js';
 import { noteTemplateRead, templateCacheHooks } from './template-cache-contract.js';
@@ -149,38 +154,28 @@ export function installTemplateRegistry(): void {
       registryInstalled) return;
   registryInstalled = true;
   if (window.__webui?.componentStyles) {
-    registerComponentStyles(window.__webui.componentStyles);
+    registerComponentStyleCatalog(window.__webui.componentStyles);
   }
   window.addEventListener(TEMPLATES_REGISTERED_EVENT, (event: Event) => {
     const detail = templateRegistrationDetail(event);
-    if (!detail?.templates) return;
+    if (!detail) return;
     try {
-      const styles = detail.componentStyles === undefined
-        ? undefined
-        : prepareComponentStyles(detail.componentStyles);
+      const styles = prepareComponentStyles(detail.componentStyles);
       const templates = detail.templates;
       const names = acceptTemplateData(templates, styles);
       const definitions = detail.waitUntil
         ? prepareDefinitions?.(templates, names)
         : undefined;
-      if (definitions) {
-        detail.waitUntil?.(definitions.then(() => prepareResources?.(templates)));
-      } else {
-        const ready = prepareResources?.(templates);
-        if (ready) detail.waitUntil?.(ready);
-      }
+      const ready = definitions
+        ? definitions.then(() => prepareResources?.(templates))
+        : prepareResources?.(templates);
+      if (ready) detail.waitUntil?.(ready);
     } catch (error) {
       if (!detail.waitUntil) throw error;
       detail.waitUntil(Promise.reject(error));
     }
   });
   window.__webuiPrepareTemplates = (values) => {
-    for (const tag of Object.keys(values)) {
-      const value = values[tag] as TemplateMeta | null | undefined;
-      if (typeof value !== 'object' || typeof value?.h !== 'string') {
-        throw new Error(`[WebUI] Invalid compiled template <${tag}>. Rebuild matching artifacts.`);
-      }
-    }
     const templates = values as Record<string, TemplateMeta>;
     prepareTemplateData(templates);
     templateCacheHooks?.accept(templates);
@@ -359,7 +354,7 @@ function loadWebUIDataBlock(): void {
   }
   el?.remove();
   webuiDataLoaded = true;
-  if (componentStyles !== undefined) registerComponentStyles(componentStyles);
+  if (componentStyles !== undefined) registerComponentStyleCatalog(componentStyles);
 }
 
 /**
@@ -392,13 +387,17 @@ export function releaseNonRoutedSSRBootstrapState(): void {
 }
 
 function normalizeTemplate(name: string, meta: TemplateMeta): void {
-  if (meta.f && (meta.f !== name || typeof meta.o !== 'string' || meta.sd || meta.th)) {
+  if (meta?.f && (meta.f !== name || typeof meta.o !== 'string' || meta.sd || meta.th)) {
     throw new Error(`[WebUI] Invalid fragment "${name}". Rebuild matching artifacts.`);
   }
   if (normalizedTemplates.has(meta)) return;
+  if (typeof meta !== 'object' || typeof meta?.h !== 'string') {
+    throw new Error(`[WebUI] Invalid compiled template <${name}>. Rebuild matching artifacts.`);
+  }
   if (meta.v !== TEMPLATE_META_VERSION) {
     throw new Error(`[WebUI] Unsupported template metadata version for <${name}>. Rebuild matching artifacts.`);
   }
+  if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
   prepareBlock(meta);
   const blocks = meta.b;
   if (blocks) for (let i = 0; i < blocks.length; i++) prepareBlock(blocks[i]);

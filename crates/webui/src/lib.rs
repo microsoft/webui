@@ -1588,7 +1588,7 @@ mod tests {
             let metadata: serde_json::Value =
                 serde_json::from_str(&built.protocol.components["app-owner"].template_json)
                     .unwrap();
-            assert_eq!(metadata["v"], 4);
+            assert_eq!(metadata["v"], 5);
             assert_eq!(metadata["rf"], serde_json::json!([["rootInput", 1]]));
             assert_eq!(metadata["l"], serde_json::json!([3, 1]));
             let block = if lazy.is_empty() {

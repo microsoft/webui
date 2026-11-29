@@ -111,25 +111,19 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
       }
       members = [...resource.members] as string[];
     }
-    if (resource.kind === 'link' && typeof resource.href === 'string' && resource.href) {
-      resources[id] = members
-        ? { kind: 'link', href: resource.href, members }
-        : { kind: 'link', href: resource.href };
-    } else if (resource.kind === 'style' && typeof resource.css === 'string') {
-      resources[id] = members
-        ? { kind: 'style', css: resource.css, members }
-        : { kind: 'style', css: resource.css };
-    } else if (
-      resource.kind === 'module' &&
-      typeof resource.specifier === 'string' && resource.specifier &&
-      typeof resource.css === 'string'
-    ) {
-      resources[id] = members
-        ? { kind: 'module', specifier: resource.specifier, css: resource.css, members }
-        : { kind: 'module', specifier: resource.specifier, css: resource.css };
+    const { kind, href, css, specifier } = resource;
+    let prepared: ComponentStyleResource;
+    if (kind === 'link' && typeof href === 'string' && href) {
+      prepared = { kind, href };
+    } else if (kind === 'style' && typeof css === 'string') {
+      prepared = { kind, css };
+    } else if (kind === 'module' && typeof css === 'string' && typeof specifier === 'string' && specifier) {
+      prepared = { kind, specifier, css };
     } else {
       throw new Error(`[WebUI] Invalid component style resource "${id}".`);
     }
+    if (members) prepared.members = members;
+    resources[id] = prepared;
   }
 
   const closures: Record<string, string[]> = {};
@@ -164,17 +158,20 @@ export function validateComponentStylesRegistration(
 ): void {
   if (!styles) return;
   const catalog = catalogFor(document);
-  for (const id of Object.keys(styles.resources)) {
-    const current = catalog.resources.get(id);
-    if (current && !sameComponentStyleResource(current, styles.resources[id])) {
-      throw new Error(`[WebUI] Conflicting component style resource "${id}".`);
-    }
-  }
-  for (const root of Object.keys(styles.closures)) {
-    const current = catalog.closures.get(root);
-    const next = styles.closures[root];
-    if (current && !sameComponentStyleClosure(current, next)) {
-      throw new Error(`[WebUI] Conflicting component style closure "${root}".`);
+  checkConflicts(catalog.resources, styles.resources, sameComponentStyleResource, 'resource');
+  checkConflicts(catalog.closures, styles.closures, sameComponentStyleClosure, 'closure');
+}
+
+function checkConflicts<T>(
+  installed: ReadonlyMap<string, T>,
+  incoming: Record<string, T>,
+  same: (current: T, next: T) => boolean,
+  kind: string,
+): void {
+  for (const id of Object.keys(incoming)) {
+    const current = installed.get(id);
+    if (current !== undefined && !same(current, incoming[id])) {
+      throw new Error(`[WebUI] Conflicting component style ${kind} "${id}".`);
     }
   }
 }
@@ -189,26 +186,30 @@ export function registerPreparedComponentStyles(
   document: Document = globalThis.document,
 ): void {
   const catalog = catalogFor(document);
-  for (const id of Object.keys(styles.resources)) {
-    if (catalog.resources.has(id)) continue;
-    const resource = styles.resources[id];
-    catalog.resources.set(id, resource);
-  }
-  for (const root of Object.keys(styles.closures)) {
-    if (!catalog.closures.has(root)) {
-      catalog.closures.set(root, styles.closures[root]);
-    }
+  addDefinitions(catalog.resources, styles.resources);
+  addDefinitions(catalog.closures, styles.closures);
+}
+
+function addDefinitions<T>(installed: Map<string, T>, incoming: Record<string, T>): void {
+  for (const id of Object.keys(incoming)) {
+    if (!installed.has(id)) installed.set(id, incoming[id]);
   }
 }
 
-/** Validate and publish definitions and ordered closures for one owning Document. */
-export function registerComponentStyles(
+/** Publish validated definitions and return the detached catalog for resource preparation. */
+export function registerComponentStyleCatalog(
   value: ComponentStyles | unknown,
   document: Document = globalThis.document,
-): void {
+): ComponentStyles {
   const styles = requireComponentStyles(value);
   validateComponentStylesRegistration(styles, document);
   registerPreparedComponentStyles(styles, document);
+  return styles;
+}
+
+/** Validate and publish definitions and ordered closures for one owning Document. */
+export function registerComponentStyles(value: unknown, document?: Document): void {
+  registerComponentStyleCatalog(value, document);
 }
 
 /** Return whether one owning Document already knows an exact resource ID. */

@@ -17,11 +17,7 @@ import {
   templateMayContainAuthorStyles,
   templateMayContainLinkStyles,
 } from './element/link-styles.js';
-import {
-  registerPreparedComponentStyles,
-  requireComponentStyles,
-  validateComponentStylesRegistration,
-} from './element/style-catalog.js';
+import { registerComponentStyleCatalog } from './element/style-catalog.js';
 
 const runtime: ComponentStyleRuntime = {
   // Fresh roots keep their first native link; roots with other author styles
@@ -43,10 +39,7 @@ const runtime: ComponentStyleRuntime = {
 };
 
 function registerStyles(value: unknown): Promise<void> | undefined {
-  const styles = requireComponentStyles(value);
-  validateComponentStylesRegistration(styles);
-  registerPreparedComponentStyles(styles);
-  return prepareComponentStyleLinks(styles);
+  return prepareComponentStyleLinks(registerComponentStyleCatalog(value));
 }
 
 export function installStylesRuntime(): void {

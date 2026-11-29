@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { templateHtmlMayContainLink } from '../template-content.js';
+import { templateHasMarkup, templateHtmlMayContainLink } from '../template-content.js';
 import type { TemplateMeta } from '../template-types.js';
 import { hasComponentStyleWork } from './style-catalog.js';
 
@@ -50,13 +50,7 @@ export function requireComponentStyleRuntime(
 
 function containsTemplateLinks(meta: TemplateMeta): boolean {
   if (templatesWithoutLinks.has(meta)) return false;
-  if (templateHtmlMayContainLink(meta.h)) return true;
-  const blocks = meta.b;
-  if (blocks) {
-    for (let i = 0; i < blocks.length; i++) {
-      if (templateHtmlMayContainLink(blocks[i].h)) return true;
-    }
-  }
+  if (templateHasMarkup(meta, templateHtmlMayContainLink)) return true;
   templatesWithoutLinks.add(meta);
   return false;
 }

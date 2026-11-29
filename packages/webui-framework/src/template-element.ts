@@ -123,7 +123,8 @@ import {
   ATTR_KIND_TEMPLATE,
   hasNativeLiveProperty,
 } from './element/types.js';
-import { templateHasRoot, templateRootForAttribute } from './template-roots.js';
+import { templateHasRoot } from './template-roots.js';
+import { templateAttributes, templateRootForAttribute } from './attribute-name.js';
 import { evaluateCondition } from './template-conditions.js';
 import type {
   AttrBinding,
@@ -405,8 +406,8 @@ function defineTemplateConstructor(
   meta: TemplateMeta,
 ): void {
   const ctor = constructor as TemplateObservedConstructor;
-  const attrs = meta.ta ?? EMPTY_ARR;
-  if (attrs.length > 0) {
+  const attrs = templateAttributes(meta);
+  if (attrs?.length) {
     const existing = ctor.observedAttributes ?? EMPTY_ARR;
     const merged = new Array<string>(existing.length + attrs.length);
     let count = existing.length;
@@ -415,17 +416,7 @@ function defineTemplateConstructor(
     }
     for (let attrIndex = 0; attrIndex < attrs.length; attrIndex++) {
       const attrName = attrs[attrIndex];
-      let found = false;
-      for (let i = 0; i < count; i++) {
-        if (merged[i] === attrName) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        merged[count] = attrName;
-        count += 1;
-      }
+      if (merged.indexOf(attrName) === -1) merged[count++] = attrName;
     }
     merged.length = count;
     Object.defineProperty(ctor, 'observedAttributes', {
@@ -1048,9 +1039,9 @@ export class TemplateElement extends HTMLElement {
     const wasDeferred = this.$deferredSSR;
     this.$beforeExternalStateWrite();
     const meta = this.$templateMeta();
-    const property = meta ? templateRootForAttribute(meta, name) : undefined;
+    const property = meta && templateRootForAttribute(meta, name);
     let changed = false;
-    if (property && this.$usesTemplateState(property)) {
+    if (property && !hasAuthoredMember(this, property)) {
       if (wasDeferred) this.$recordDeferredWrite(property);
       changed = this.$setTemplateState(property, newValue);
     }

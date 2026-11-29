@@ -2,14 +2,20 @@
 // Licensed under the MIT license.
 
 import { registerTemplateData } from './template-registry.js';
-import { registerComponentStyles } from './element/style-catalog.js';
+import { registerComponentStyleCatalog } from './element/style-catalog.js';
 import { MAX_MARKER_SCAN_NODES, nextWithinRoot } from './streaming-dom.js';
+import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
 import type {
   BoundaryBootstrap,
   SpanCompletionPayload,
   StreamedComponentStyles,
 } from './streaming-protocol.js';
+
+function needsInlineSource(resource: StreamedComponentStyles['resources'][string] | undefined):
+  resource is Extract<StreamedComponentStyles['resources'][string], { kind: 'style' }> {
+  return resource?.kind === 'style' && resource.css === null;
+}
 
 /** Register template data and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
@@ -28,13 +34,11 @@ export function applyBoundaryBootstrap(
   if (styles?.strategy === 'style' && styles.resources) {
     resolveInlineStyles(styles.resources, range);
   }
-  registerComponentStyles(styles);
+  registerComponentStyleCatalog(styles);
   if (bootstrap.templates) registerTemplateData(bootstrap.templates);
 
   const runtime = window.__webui ??= {};
-  const keys = Object.keys(bootstrap);
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
+  for (const key of Object.keys(bootstrap)) {
     // Templates are merged by registerTemplateData; boundary state remains
     // ephemeral and is handed directly to roots by the activation walk.
     if (
@@ -47,7 +51,8 @@ export function applyBoundaryBootstrap(
       key === 'enclosingSpanInstanceId'
     ) continue;
     if (key === 'inventory' || key === 'styleInventory') {
-      runtime[key] = mergeInventory(runtime[key], bootstrap[key]);
+      const current = runtime[key];
+      runtime[key] = mergeInventoryBits(typeof current === 'string' ? current : '', bootstrap[key] ?? '');
       continue;
     }
     if (key === 'css' || key === 'styles') {
@@ -67,8 +72,7 @@ function resolveInlineStyles(
   let missing = 0;
   const ids = Object.keys(resources);
   for (const id of ids) {
-    const resource = resources[id];
-    if (resource?.kind === 'style' && resource.css === null) missing++;
+    if (needsInlineSource(resources[id])) missing++;
   }
   if (!missing) return;
 
@@ -81,7 +85,7 @@ function resolveInlineStyles(
         const source = node as HTMLStyleElement;
         if (source.hasAttribute('data-ws-style')) {
           const resource = resources[source.getAttribute('data-webui-resource') ?? ''];
-          if (resource?.kind === 'style' && resource.css === null) {
+          if (needsInlineSource(resource)) {
             const css = source.textContent;
             if (css) {
               resource.css = css;
@@ -97,31 +101,8 @@ function resolveInlineStyles(
       throw new Error(`[WebUI] Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes in streaming checkpoint`);
     }
   }
-  const unresolved = ids.filter(id => {
-    const resource = resources[id];
-    return resource?.kind === 'style' && resource.css === null;
-  });
+  const unresolved = ids.filter(id => needsInlineSource(resources[id]));
   throw new Error(`[WebUI] Missing inline component stylesheet in streaming checkpoint: ${unresolved.join(', ')}`);
-}
-
-/**
- * OR two hexadecimal inventory bitsets digit by digit.
- *
- * Both operands come from the Rust checkpoint serializer, so the digits are
- * trusted. The `typeof` guard only recovers the static type that the
- * `[key: string]: unknown` index signature on `Window['__webui']` erases.
- */
-function mergeInventory(existing: unknown, delta: string | undefined): string {
-  const current = typeof existing === 'string' ? existing : '';
-  const next = delta ?? '';
-  const length = Math.max(current.length, next.length);
-  let merged = '';
-  for (let i = 0; i < length; i++) {
-    const a = i < current.length ? parseInt(current[i], 16) : 0;
-    const b = i < next.length ? parseInt(next[i], 16) : 0;
-    merged += (a | b).toString(16);
-  }
-  return merged;
 }
 
 /** Append the entries of one checkpoint's CSS or style delta not seen yet. */
@@ -132,11 +113,8 @@ function appendUniqueStrings(
 ): void {
   if (!delta) return;
   const existing = target[key];
-  const cumulative = Array.isArray(existing) ? (existing as string[]) : [];
+  const cumulative = Array.isArray(existing) ? (existing as string[]) : (target[key] = []);
   for (let i = 0; i < delta.length; i++) {
-    if (cumulative.indexOf(delta[i]) === -1) {
-      cumulative.push(delta[i]);
-    }
+    if (!cumulative.includes(delta[i])) cumulative.push(delta[i]);
   }
-  if (cumulative !== existing) target[key] = cumulative;
 }

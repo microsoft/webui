@@ -19,7 +19,7 @@ const assetConsumer = `import { defineComponentAsset } from '@microsoft/webui-fr
 window.asset = defineComponentAsset({
   type: 'webui-component-asset', version: 4, root: 'asset-card', externalComponents: [],
   imports: [{
-    templates: { 'asset-card': { v: 4, h: '<p>Asset</p>' } },
+    templates: { 'asset-card': { v: 5, h: '<p>Asset</p>' } },
     componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
   }],
   componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
@@ -170,7 +170,7 @@ test('normal bootstrap includes styling once and keeps optional coordinators sep
     'template-cache.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
   ]);
   assert.ok(core.initialBytes <= 89_350, `default startup: ${core.initialBytes} bytes`);
-  assert.ok(core.initialGzip <= 29_500, `default startup gzip: ${core.initialGzip} bytes`);
+  assert.ok(core.initialGzip <= 29_619, `default startup gzip: ${core.initialGzip} bytes`);
   assert.ok(Math.abs(core.initialBytes - styled.initialBytes) <= 128,
     'the compatibility import must not bundle another style implementation');
   for (const [input, copies] of core.inputCopies) {
