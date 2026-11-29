@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use oxc::syntax::{node::NodeId, symbol::SymbolId};
 
 use crate::analysis::{self, Analysis, Binding, Export, Value};
+use crate::source::SourceEvidence;
 use crate::{diagnostic, AnalysisReport, ComponentSurface, ModuleGraph, ProjectionDiagnostic};
 
 const FRAMEWORK: &str = "\0framework:@microsoft/webui-framework";
@@ -36,6 +37,7 @@ enum Identity {
     Element,
     Observable,
     Attr,
+    NeutralDecorator(analysis::DecoratorEffect),
     Mutable,
     Other,
     Invalid(&'static str),
@@ -52,22 +54,37 @@ struct Frame {
     bindings: HashMap<(String, SymbolId), Target>,
 }
 
+enum Evidence<'a> {
+    Bundle(&'a ModuleGraph),
+    Source(SourceEvidence),
+}
+
 pub(super) struct Compiler<'a> {
-    graph: &'a ModuleGraph,
+    evidence: Evidence<'a>,
     analyses: BTreeMap<String, Analysis>,
     environments: Vec<Frame>,
     diagnostics: Vec<ProjectionDiagnostic>,
     attempted: BTreeSet<String>,
+    source_failures: BTreeMap<String, ProjectionDiagnostic>,
 }
 
 impl<'a> Compiler<'a> {
     pub(super) fn new(graph: &'a ModuleGraph) -> Self {
+        Self::with_evidence(Evidence::Bundle(graph))
+    }
+
+    pub(super) fn source(evidence: SourceEvidence) -> Self {
+        Self::with_evidence(Evidence::Source(evidence))
+    }
+
+    fn with_evidence(evidence: Evidence<'a>) -> Self {
         Self {
-            graph,
+            evidence,
             analyses: BTreeMap::new(),
             environments: Vec::new(),
             diagnostics: Vec::new(),
             attempted: BTreeSet::new(),
+            source_failures: BTreeMap::new(),
         }
     }
 
@@ -75,33 +92,40 @@ impl<'a> Compiler<'a> {
         if self.analyses.contains_key(module) {
             return true;
         }
-        let syntax = self
-            .graph
-            .modules
-            .get(module)
-            .and_then(|module| module.syntax);
-        if syntax.is_none() && !analysis::supported(module) {
+        if let Some(error) = self.source_failures.get(module) {
+            self.diagnostics.push(error.clone());
             return false;
         }
         if !self.attempted.insert(module.to_owned()) {
             return false;
         }
-        let Some(source) = self
-            .graph
-            .modules
-            .get(module)
-            .filter(|module| !module.opaque)
-            .and_then(|module| module.source.as_deref())
-        else {
-            return false;
+        let parsed = match &mut self.evidence {
+            Evidence::Bundle(graph) => {
+                let Some(input) = graph.modules.get(module).filter(|input| !input.opaque) else {
+                    return false;
+                };
+                if input.syntax.is_none() && !analysis::supported(module) {
+                    return false;
+                }
+                let Some(source) = input.source.as_deref() else {
+                    return false;
+                };
+                analysis::parse(module, source, input.syntax, false)
+            }
+            Evidence::Source(evidence) => evidence
+                .read(module, self.attempted.len())
+                .and_then(|source| analysis::parse(module, &source, None, true)),
         };
-
-        match analysis::parse(module, source, syntax) {
+        match parsed {
             Ok(analysis) => {
                 self.analyses.insert(module.to_owned(), analysis);
                 true
             }
             Err(error) => {
+                if matches!(self.evidence, Evidence::Source(_)) {
+                    self.source_failures
+                        .insert(module.to_owned(), error.clone());
+                }
                 self.diagnostics.push(error);
                 false
             }
@@ -109,7 +133,14 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn analyze(mut self) -> AnalysisReport {
-        self.diagnostics = graph::validate(self.graph);
+        let Evidence::Bundle(graph) = self.evidence else {
+            return AnalysisReport {
+                components: BTreeMap::new(),
+                diagnostics: self.diagnostics,
+                parsed_modules: Vec::new(),
+            };
+        };
+        self.diagnostics = graph::validate(graph);
         if !self.diagnostics.is_empty() {
             return AnalysisReport {
                 components: BTreeMap::new(),
@@ -117,8 +148,7 @@ impl<'a> Compiler<'a> {
                 parsed_modules: Vec::new(),
             };
         }
-        let modules: Vec<_> = self
-            .graph
+        let modules: Vec<_> = graph
             .modules
             .iter()
             .filter(|(id, module)| {
@@ -162,8 +192,20 @@ impl<'a> Compiler<'a> {
         specifier: &str,
         name: Option<&str>,
     ) -> Result<Query, Identity> {
-        let edge = self
-            .graph
+        let Evidence::Bundle(graph) = &self.evidence else {
+            let Evidence::Source(evidence) = &self.evidence else {
+                return Err(Identity::Invalid("PROJ-C002"));
+            };
+            let resolved = if specifier == "@microsoft/webui-framework" {
+                FRAMEWORK.to_owned()
+            } else {
+                evidence
+                    .relative_import(module, specifier)
+                    .ok_or(Identity::Invalid("PROJ-C002"))?
+            };
+            return Ok(Query::Export(resolved, name.unwrap_or("").to_owned()));
+        };
+        let edge = graph
             .modules
             .get(module)
             .and_then(|module| {
@@ -173,7 +215,7 @@ impl<'a> Compiler<'a> {
                     .find(|edge| !edge.dynamic && edge.specifier == specifier)
             })
             .ok_or(Identity::Invalid("PROJ-C002"))?;
-        if graph::package_name(self.graph, edge) == Some("@microsoft/webui-framework") {
+        if graph::package_name(graph, edge) == Some("@microsoft/webui-framework") {
             return Ok(Query::Export(
                 FRAMEWORK.to_owned(),
                 name.unwrap_or("").to_owned(),
@@ -294,6 +336,7 @@ impl<'a> Compiler<'a> {
                     callee,
                     arguments,
                     valid: true,
+                    ..
                 }) => Step::Continue(
                     Query::Value(Target {
                         value: *callee,
@@ -302,6 +345,9 @@ impl<'a> Compiler<'a> {
                     Continuation::Call(target, arguments.clone()),
                 ),
                 Some(Value::Class) => Step::Done(Identity::Class(target)),
+                Some(Value::NeutralDecorator(effect)) => {
+                    Step::Done(Identity::NeutralDecorator(*effect))
+                }
                 Some(Value::Alias(value)) => Step::Next(Query::Value(Target {
                     value: *value,
                     ..target
@@ -341,7 +387,7 @@ impl<'a> Compiler<'a> {
                 Some(Export::Forward { specifier, name }) => self
                     .imported(&module, specifier, name.as_deref())
                     .map_or_else(Step::Done, Step::Next),
-                None => {
+                None if matches!(self.evidence, Evidence::Bundle(_)) => {
                     let queries: Vec<_> = analysis
                         .stars
                         .iter()
@@ -353,6 +399,7 @@ impl<'a> Compiler<'a> {
                         Step::Branches(queries)
                     }
                 }
+                None => Step::Done(Identity::Invalid("PROJ-C003")),
             },
         }
     }
@@ -377,9 +424,27 @@ impl<'a> Compiler<'a> {
                 let Some(class) = analysis.classes.get(&factory.class) else {
                     return Step::Done(Identity::Other);
                 };
-                let valid_base = class.base.and_then(|id| analysis.values.get(&id))
-                    .is_some_and(|base| matches!(base, Value::Symbol(symbol) if factory.parameters.contains(symbol)));
-                if !class.valid_factory || !valid_base {
+                let Some(Value::Symbol(base)) = class.base.and_then(|id| analysis.values.get(&id))
+                else {
+                    return Step::Done(Identity::Invalid("PROJ-C005"));
+                };
+                let Some(base_index) = factory
+                    .parameters
+                    .iter()
+                    .position(|parameter| parameter == base)
+                else {
+                    return Step::Done(Identity::Invalid("PROJ-C005"));
+                };
+                if !class.valid_factory {
+                    return Step::Done(Identity::Invalid("PROJ-C005"));
+                }
+                if matches!(self.evidence, Evidence::Source(_))
+                    && arguments.len() > 1
+                    && arguments.iter().enumerate().any(|(index, id)| {
+                        index != base_index
+                            && !self.analyses[&site.module].inert_arguments.contains(id)
+                    })
+                {
                     return Step::Done(Identity::Invalid("PROJ-C005"));
                 }
                 if self.environments.len() >= 65_535 {

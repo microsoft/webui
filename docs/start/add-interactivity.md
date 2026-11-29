@@ -202,7 +202,7 @@ Keep your dependencies, script approvals, and other fields.
 {
   "scripts": {
     "build:client": "node build-client.mjs",
-    "build:protocol": "webui build ./src --out ./dist --plugin webui --projection-manifest ./dist/webui-projection.json",
+    "build:protocol": "webui build ./src --out ./dist --plugin webui",
     "build": "npm run build:client && npm run build:protocol",
     "dev": "webui serve ./src --state ./data/state.json --plugin webui --servedir ./dist"
   }
@@ -260,8 +260,10 @@ The browser connects the click handler to the rendered button. This is
 [hydration](/build/hydration); it does not replace the first page with
 a second render. Reloading resets the count to the value in `data/state.json`.
 
-When changing TypeScript, run `npm run build:client` and refresh the page.
-`webui serve --watch` watches templates and data but does not bundle TypeScript.
+After changing TypeScript, run `npm run build:client`, restart the preview
+server (`npm run dev`), and refresh. Restarting also refreshes the protocol's
+state projection for the updated component. `webui serve --watch` can rebuild
+the protocol but does not bundle TypeScript.
 This is a development setup. [Production builds](/learn/how-it-works#production-builds)
 cover release bundles and serving the compiled result.
 

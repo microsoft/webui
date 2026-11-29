@@ -1435,7 +1435,7 @@ pub(crate) struct ComponentReachabilityIndex {
     names: Vec<String>,
     dependencies: Vec<Box<[u32]>>,
     route_dependent: Vec<bool>,
-    hydration_keys: Vec<Box<str>>,
+    state_keys: Vec<Box<str>>,
     hydration_key_ids: Vec<u32>,
     hydration_runs: Vec<HydrationRun>,
 }
@@ -1476,14 +1476,14 @@ impl ComponentReachabilityIndex {
             route_dependent.push(has_route);
         }
         propagate_route_dependencies(&dependencies, &mut route_dependent);
-        let (hydration_keys, hydration_key_ids, hydration_runs) =
+        let (state_keys, hydration_key_ids, hydration_runs) =
             intern_hydration_projections(protocol, &names);
 
         Self {
             names,
             dependencies,
             route_dependent,
-            hydration_keys,
+            state_keys,
             hydration_key_ids,
             hydration_runs,
         }
@@ -1507,7 +1507,15 @@ impl ComponentReachabilityIndex {
 
     /// Resolve one interned hydration key ID.
     pub(crate) fn hydration_key(&self, id: u32) -> Option<&str> {
-        self.hydration_keys.get(id as usize).map(Box::as_ref)
+        self.state_keys.get(id as usize).map(Box::as_ref)
+    }
+
+    pub(crate) fn state_key_id(&self, key: &str) -> Option<u32> {
+        let index = self
+            .state_keys
+            .binary_search_by(|name| name.as_ref().cmp(key))
+            .ok()?;
+        u32::try_from(index).ok()
     }
 
     /// Append one component's hydration key IDs to `ids`.
@@ -1540,6 +1548,10 @@ fn intern_hydration_projections(
     let mut distinct: Vec<&str> = Vec::new();
     for component in protocol.components.values() {
         distinct.extend(component.hydration_keys.iter().map(String::as_str));
+        distinct.extend(component.navigation_keys.iter().map(String::as_str));
+    }
+    for fragment in protocol.client_fragments.values() {
+        distinct.extend(fragment.state_keys.iter().map(String::as_str));
     }
     distinct.sort_unstable();
     distinct.dedup();

@@ -164,7 +164,23 @@ impl DesktopRuntime {
     /// or parsed, assets cannot be canonicalized, or startup rendering fails.
     #[cfg(feature = "source")]
     pub fn from_source(config: DesktopSourceConfig) -> Result<Self> {
+        Self::from_source_with_warnings(config, |_| {})
+    }
+
+    /// Build a source runtime and report the compiler's non-fatal diagnostics.
+    ///
+    /// The callback runs once after source compilation succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::from_source`].
+    #[cfg(feature = "source")]
+    pub fn from_source_with_warnings(
+        config: DesktopSourceConfig,
+        report: impl FnOnce(&[webui::Diagnostic]),
+    ) -> Result<Self> {
         let build_result = webui::build(config.build_options.clone())?;
+        report(&build_result.warnings);
         let state = match config.state {
             Some(state) => state,
             None => read_state(config.state_file.as_ref())?,
@@ -814,6 +830,22 @@ mod tests {
         let runtime = DesktopRuntime::from_source(config).unwrap();
 
         assert!(runtime.startup_html().contains("Hello Desktop"));
+    }
+
+    #[test]
+    fn source_runtime_reports_projection_fallback() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "index.html", "<my-card></my-card>");
+        write_file(dir.path(), "my-card.html", "<p>Card</p>");
+        write_file(dir.path(), "my-card.ts", "registerCard();");
+        let config = DesktopSourceConfig::new(build_options(dir.path().to_path_buf()));
+        let runtime = DesktopRuntime::from_source_with_warnings(config, |warnings| {
+            assert!(warnings
+                .iter()
+                .any(|warning| warning.error_code() == Some(webui::FULL_STATE_WARNING)));
+        })
+        .unwrap();
+        assert!(runtime.startup_html().contains("<my-card"));
     }
 
     #[test]

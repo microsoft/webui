@@ -78,17 +78,15 @@ pub struct ComponentTemplateArtifact {
     /// for rendering (e.g. `{{name}}`) independent of any
     /// authored client script. Always populated (possibly empty), even when
     /// `hydration`/`navigation` collapse to [`StateSurface::All`], so a
-    /// bundler-neutral manifest consumer can union exact client keys with
-    /// these Rust-derived roots without re-deriving them. Event-only
+    /// build can union proven client keys with these roots. Event-only
     /// arguments use the separate read plan rather than selecting whole keys.
     pub template_roots: Vec<String>,
     /// Compiler-owned initial state reads, independent of authored state keys.
     pub hydration_reads: Option<webui_protocol::HydrationReadPlan>,
     /// Whether this component has an authored client module (sibling script
     /// or an externally client-owned package), as opposed to a scriptless
-    /// compiled template. Bundler manifest coverage validation only requires
-    /// an entry for scripted components; scriptless ones are always
-    /// Rust-derived and never require a manifest entry.
+    /// compiled template. Only scripted components need separate proof of
+    /// their client-side state fields.
     pub is_scripted: bool,
     /// Whether this component effectively uses Shadow DOM.
     pub uses_shadow_dom: bool,

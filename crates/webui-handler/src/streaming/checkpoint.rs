@@ -469,16 +469,25 @@ impl WebUIHandler {
             plan.read_resources.clear();
             if !requires_full_state {
                 plan.key_ids.extend_from_slice(&state_key_ids);
+                plan.requires_full_state = crate::extend_streaming_update_keys(
+                    protocol,
+                    checkpoint_reachability,
+                    &checkpoint_tags,
+                    &mut plan.key_ids,
+                );
+                if plan.requires_full_state {
+                    plan.key_ids.clear();
+                }
             }
-            if !requires_full_state
-                && (has_narrow_state
+            if !plan.requires_full_state
+                && ((has_narrow_state && plan.key_ids.len() == state_key_ids.len())
                     || crate::hydration_reads::has_narrow_roots(
                         protocol,
                         checkpoint_tags
                             .iter()
                             .filter_map(|&id| checkpoint_reachability.name(id)),
                         crate::KeyView::Ids(HydrationKeySelection {
-                            ids: &state_key_ids,
+                            ids: &plan.key_ids,
                             index: checkpoint_reachability,
                         }),
                     ))

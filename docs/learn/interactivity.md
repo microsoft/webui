@@ -117,15 +117,15 @@ Write a custom element class only for authored behavior. `@observable` and
 the component's public API.
 
 The sibling `.ts` or `.js` file is the authored behavior boundary. With
-manifest-enabled projection, `@observable` and `@attr` fields receive their
+a proven projection, `@observable` and `@attr` fields receive their
 whole values. Template event arguments also receive the fields they read:
 `open(project.id)` does not require declaring `project` as an observable.
 Display-only roots remain in the server-rendered DOM.
 Without a client module, bindings, conditionals, and loops still render on the
 server, but the component contributes no projected keys. If the framework is
 loaded, it can later activate the compiled template for browser-applied state or
-soft navigation. Without any projection manifest, the server preserves full
-state. See
+soft navigation. If WebUI cannot prove a component's state surface, it
+preserves full state and warns. See
 [Hydration](/build/hydration) for the full contract.
 
 ## The Component Class
@@ -433,11 +433,11 @@ the element resumes other pending initial callbacks.
 
 ### Initial Hydration State
 
-For the initial page, build-time projection can narrow state to top-level
+For the initial page, WebUI automatically narrows proven component state to top-level
 `@observable` and `@attr` values from authored components. Template bindings
 still render on the server, but they do not automatically become JavaScript
 state. Only components reachable on the active route contribute projected
-values. Without a projection manifest, WebUI intentionally sends full state.
+values. An unproven component keeps full state with a build warning.
 
 See [Hydration](/build/hydration) for HTML-only components, soft
 navigation, and payload behavior.
