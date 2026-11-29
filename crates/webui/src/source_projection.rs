@@ -86,10 +86,7 @@ fn full_state_warning(
     let (reason, help) = if let Some(diagnostic) = diagnostic {
         (
             format!("{} ({})", diagnostic.module, diagnostic.code),
-            format!(
-                "{} Use the canonical framework import and unambiguous relative .ts or .js imports for state declarations.",
-                diagnostic.help
-            ),
+            diagnostic.help,
         )
     } else if mapped {
         (

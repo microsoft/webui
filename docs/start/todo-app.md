@@ -485,9 +485,10 @@ The preview server renders the templates and serves the bundle through
 If the page is visible but buttons do nothing, check that the bundle was built
 and that `/index.js` returns JavaScript.
 
-Add `--watch` to the dev command for template/state reloads. Rebuild browser code
-with `npm run build:client` after TypeScript edits, then refresh. This setup
-transforms TypeScript but does not type-check it. For release bundles, set
+Add `--watch` to the dev command for template/state reloads. After TypeScript
+edits, run `npm run build:client`, restart the preview server (`npm run dev`)
+to refresh the protocol, then refresh the page. This setup transforms
+TypeScript but does not type-check it. For release bundles, set
 `development` to `false` and enable `minify` after testing.
 
 ## 9. What You've Learned

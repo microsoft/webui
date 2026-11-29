@@ -473,7 +473,9 @@ source when there is no competing JavaScript file.
 
 Use the same component source and preserve its registrations, inheritance,
 and decorators in the browser bundle. Declare reactive state on the class
-rather than adding it programmatically. WebUI can project through a custom
+rather than applying decorators at runtime, and pass inline static options to
+`@attr(...)`. Do not replace component registration methods or patch the
+built-in APIs used by decorators. WebUI can project through a custom
 field or method decorator when it can prove that decorator leaves reactive
 state unchanged. For example, a decorator can record a member name in a
 private `WeakMap`, or return an unchanged method descriptor. A plain WebUI

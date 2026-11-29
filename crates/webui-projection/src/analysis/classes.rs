@@ -17,9 +17,14 @@ pub(super) fn class_binding(
             ClassElement::PropertyDefinition(property) => {
                 valid_factory &= !property.r#static;
                 if property.r#static {
-                    source_identity_preserved &=
-                        ordinary_static_member(&property.key) && property.decorators.is_empty();
+                    source_identity_preserved &= ordinary_static_member(&property.key)
+                        && property.decorators.is_empty()
+                        && property
+                            .value
+                            .as_ref()
+                            .is_none_or(super::effects::inert_initializer);
                 }
+                source_identity_preserved &= !property.computed;
                 if property.decorators.is_empty() {
                     continue;
                 }
@@ -41,7 +46,7 @@ pub(super) fn class_binding(
             ClassElement::MethodDefinition(method) => {
                 valid_factory &= !method.r#static;
                 source_identity_preserved &=
-                    !method.r#static || ordinary_static_member(&method.key);
+                    !method.computed && (!method.r#static || ordinary_static_member(&method.key));
                 source_identity_preserved &= method
                     .value
                     .params
@@ -64,7 +69,13 @@ pub(super) fn class_binding(
             }
             ClassElement::AccessorProperty(accessor) => {
                 source_identity_preserved &= accessor.decorators.is_empty()
-                    && (!accessor.r#static || ordinary_static_member(&accessor.key));
+                    && !accessor.computed
+                    && (!accessor.r#static
+                        || (ordinary_static_member(&accessor.key)
+                            && accessor
+                                .value
+                                .as_ref()
+                                .is_none_or(super::effects::inert_initializer)));
             }
             ClassElement::StaticBlock(_) => {
                 valid_factory = false;

@@ -2029,7 +2029,8 @@ fn start_file_watcher(
     let worker = webui_dev_server::spawn_rebuild_worker(livereload, move || {
         let warnings =
             rebuild_and_update_state(&render_config, &lr_for_inject, &state_for_rebuild)?;
-        Ok(take_new_warnings(&mut seen, warnings))
+        let warnings = take_new_warnings(&mut seen, warnings);
+        Ok(watch_warning_displays(warnings))
     });
     let retry_unchanged_when = Arc::new(move || {
         retry_state
@@ -2058,27 +2059,34 @@ fn start_file_watcher(
     Ok((watcher, worker))
 }
 
-/// Return the colorized display bodies for warnings in `current` that were not
-/// in `seen`, then replace `seen` with the current warning set (keyed by each
-/// diagnostic's plain `body()`).
-///
-/// Dedupes dev-server rebuild advisories: a warning prints only when it first
-/// appears (or reappears after being resolved), so editing an unrelated file —
-/// which still triggers a full-app rebuild — does not re-spam unchanged
-/// warnings. The returned strings are the per-line-colorized multi-line bodies
-/// the reporter prints under a `⚠ build warning:` marker.
-fn take_new_warnings(seen: &mut HashSet<String>, current: Vec<Diagnostic>) -> Vec<String> {
-    let mut new_displays = Vec::new();
+// Keep diagnostics intact until the CLI chooses JSON or terminal presentation.
+fn take_new_warnings(seen: &mut HashSet<String>, current: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let mut warnings = Vec::new();
     let mut current_keys = HashSet::with_capacity(current.len());
-    for diag in &current {
+    for diag in current {
         let key = diag.body();
-        if !seen.contains(&key) {
-            new_displays.push(crate::utils::output::styled_diagnostic_body(diag));
+        if !seen.contains(&key) && !current_keys.contains(&key) {
+            warnings.push(diag);
         }
         current_keys.insert(key);
     }
     *seen = current_keys;
-    new_displays
+    warnings
+}
+
+fn watch_warning_displays(warnings: Vec<Diagnostic>) -> Vec<String> {
+    use crate::utils::output::{self, OutputFormat};
+    if output::format() == OutputFormat::Json {
+        for warning in &warnings {
+            output::warning_diagnostic(warning);
+        }
+        Vec::new()
+    } else {
+        warnings
+            .iter()
+            .map(output::styled_diagnostic_body)
+            .collect()
+    }
 }
 
 fn rebuild_and_update_state(
@@ -2471,7 +2479,7 @@ mod tests {
     #[test]
     fn test_take_new_warnings_suppresses_repeats_and_surfaces_changes() {
         // `take_new_warnings` dedupes on each diagnostic's plain `body()` and
-        // returns the styled display bodies for the newly-appeared warnings.
+        // returns the diagnostic objects for the newly-appeared warnings.
         fn warn(token: &str) -> Diagnostic {
             Diagnostic::warning(format!("unthemed CSS token --{token}"))
         }
@@ -2486,7 +2494,7 @@ mod tests {
         // A new warning appears → only the new one is surfaced.
         let new = take_new_warnings(&mut seen, vec![warn("colr-brand"), warn("colr-accent")]);
         assert_eq!(new.len(), 1);
-        assert!(new[0].contains("--colr-accent"), "display: {}", new[0]);
+        assert!(new[0].body().contains("--colr-accent"), "{:?}", new[0]);
 
         // Both persist → silent.
         assert!(
@@ -2502,8 +2510,8 @@ mod tests {
             take_new_warnings(&mut seen, vec![warn("colr-brand"), warn("colr-accent")]);
         assert_eq!(reintroduced.len(), 1);
         assert!(
-            reintroduced[0].contains("--colr-brand"),
-            "display: {}",
+            reintroduced[0].body().contains("--colr-brand"),
+            "{:?}",
             reintroduced[0]
         );
     }

@@ -2032,6 +2032,7 @@ impl<'a> KeyView<'a> {
 enum ComponentStateSurface {
     Hydration,
     Navigation,
+    StreamingUpdate,
 }
 
 /// Select initial state for the components reachable on this request path.
@@ -2085,6 +2086,40 @@ pub(crate) fn collect_navigation_state<'a, 'b>(
     collect_component_state(protocol, components, ComponentStateSurface::Navigation)
 }
 
+// The checkpoint already proved and collected authored hydration keys. Add the
+// template roots used by later client renders once, when an update plan commits.
+fn extend_streaming_update_keys(
+    protocol: &WebUIProtocol,
+    index: &ComponentReachabilityIndex,
+    components: &[u32],
+    ids: &mut Vec<u32>,
+) -> bool {
+    let authored_len = ids.len();
+    for &component in components {
+        let Some((mode, keys)) = index.name(component).and_then(|name| {
+            component_state_projection(protocol, name, ComponentStateSurface::StreamingUpdate)
+        }) else {
+            return true;
+        };
+        match StateProjectionMode::try_from(mode) {
+            Ok(StateProjectionMode::Keys | StateProjectionMode::None) => {
+                for key in keys {
+                    let Some(id) = index.state_key_id(key) else {
+                        return true;
+                    };
+                    ids.push(id);
+                }
+            }
+            _ => return true,
+        }
+    }
+    if ids.len() != authored_len {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    false
+}
+
 fn collect_component_state<'a, 'b>(
     protocol: &'a WebUIProtocol,
     components: impl IntoIterator<Item = &'b str>,
@@ -2108,40 +2143,9 @@ fn collect_component_state_into<'a, 'b>(
 ) -> bool {
     keys.clear();
     for name in components {
-        let (mode, component_keys) = if let Some(fragment) = protocol.client_fragments.get(name) {
-            match surface {
-                ComponentStateSurface::Hydration => {
-                    let Some(owner) = protocol.components.get(&fragment.owner) else {
-                        return true;
-                    };
-                    (owner.hydration_mode, &owner.hydration_keys)
-                }
-                ComponentStateSurface::Navigation => (
-                    fragment
-                        .state_mode
-                        .unwrap_or(StateProjectionMode::All as i32),
-                    &fragment.state_keys,
-                ),
-            }
-        } else {
-            let Some(component) = protocol.components.get(name) else {
-                return true;
-            };
-            match surface {
-                ComponentStateSurface::Hydration => {
-                    (component.hydration_mode, &component.hydration_keys)
-                }
-                ComponentStateSurface::Navigation => (
-                    match component.navigation_mode {
-                        Some(mode) => mode,
-                        None if !component.navigation_keys.is_empty() => {
-                            StateProjectionMode::Keys as i32
-                        }
-                        None => return true,
-                    },
-                    &component.navigation_keys,
-                ),
-            }
+        let Some((mode, component_keys)) = component_state_projection(protocol, name, surface)
+        else {
+            return true;
         };
         if mode == StateProjectionMode::All as i32 {
             return true;
@@ -2157,6 +2161,35 @@ fn collect_component_state_into<'a, 'b>(
     keys.sort_unstable();
     keys.dedup();
     false
+}
+
+fn component_state_projection<'a>(
+    protocol: &'a WebUIProtocol,
+    name: &str,
+    surface: ComponentStateSurface,
+) -> Option<(i32, &'a [String])> {
+    let owner = if let Some(fragment) = protocol.client_fragments.get(name) {
+        if !matches!(surface, ComponentStateSurface::Hydration) {
+            return Some((fragment.state_mode?, &fragment.state_keys));
+        }
+        fragment.owner.as_str()
+    } else {
+        name
+    };
+    let component = protocol.components.get(owner)?;
+    if matches!(surface, ComponentStateSurface::Hydration) {
+        return Some((component.hydration_mode, &component.hydration_keys));
+    }
+    let mode = match component.navigation_mode {
+        Some(mode) => mode,
+        None if !component.navigation_keys.is_empty() => StateProjectionMode::Keys as i32,
+        // Older streaming protocols only have an authored-state surface.
+        None if matches!(surface, ComponentStateSurface::StreamingUpdate) => {
+            return Some((StateProjectionMode::None as i32, &[]));
+        }
+        None => return None,
+    };
+    Some((mode, &component.navigation_keys))
 }
 
 pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(

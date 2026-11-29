@@ -113,8 +113,12 @@ selections send complete projected state: top-level deltas cannot merge
 partially selected objects.
 The browser resolves a new state object before activation; missing, forward,
 stale, or malformed references fail the stream. Updates are independent patches
-and never become the next range-state reference base. Boundary state is not
-published as global application state.
+and never become the next range-state reference base. The update surface
+preserves authored state and adds the committed resources' template state
+keys, so bindings without authored fields can react to updates without
+inflating initial hydration state. Narrow event reads still apply outside
+the whole-key surface. Boundary state is not published as global application
+state.
 
 At the structural `body_end`, after the response tail and any body
 injection, the handler writes exactly one markerless empty terminal

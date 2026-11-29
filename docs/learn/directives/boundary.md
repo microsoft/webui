@@ -209,7 +209,8 @@ Invalid authoring fails the build with a stable diagnostic and actionable help.
 - Preserve HTTP backpressure and cap concurrent rendering sessions.
 - Disable response buffering in proxies and CDNs where appropriate.
 - Pass the request CSP nonce so generated record scripts are allowed.
-- Supply a projection manifest to keep checkpoint state local and small.
+- Declare reactive fields with `@observable` or `@attr` so WebUI can keep
+  checkpoint state local. No projection manifest is required.
 - Use `Final` unless later state is required.
 
 See [Hydration](/build/hydration#progressive-streaming-hydration),

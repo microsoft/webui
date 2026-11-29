@@ -3,6 +3,7 @@
 
 mod classes;
 mod decorators;
+mod effects;
 use classes::{class_binding, function_binding};
 pub(super) use decorators::Effect as DecoratorEffect;
 
@@ -27,6 +28,7 @@ pub(super) enum Value {
         arguments: Vec<NodeId>,
         valid: bool,
         literal_arguments: bool,
+        static_options: bool,
     },
     Class,
     NeutralDecorator(DecoratorEffect),
@@ -93,6 +95,9 @@ pub(super) struct Analysis {
     pub values: HashMap<NodeId, Value>,
     pub classes: HashMap<NodeId, Class>,
     pub definitions: Vec<Definition>,
+    pub unproven_define: bool,
+    pub runtime_references: Vec<NodeId>,
+    pub inert_arguments: std::collections::HashSet<NodeId>,
 }
 
 pub(super) fn supported(module: &str) -> bool {
@@ -161,6 +166,9 @@ pub(super) fn parse(
         if !matches!(value, Value::Other) {
             result.values.insert(node.id(), value);
         }
+        if source_only {
+            effects::collect(node.kind(), node.id(), &semantic, &mut result);
+        }
         match node.kind() {
             AstKind::ImportDeclaration(import) => {
                 imports(import, &mut result).ok_or_else(|| {
@@ -176,7 +184,17 @@ pub(super) fn parse(
             }
             AstKind::Class(class) => class_binding(class, &semantic, &mut result),
             AstKind::Function(function) => function_binding(function, &semantic, &mut result),
-            AstKind::CallExpression(call) => definition(call, &semantic, &mut result),
+            AstKind::CallExpression(call) => {
+                if source_only && call.arguments.len() > 1 {
+                    result.inert_arguments.extend(
+                        call.arguments
+                            .iter()
+                            .filter(|arg| effects::inert_factory_argument(arg, &semantic))
+                            .map(Argument::node_id),
+                    );
+                }
+                definition(call, &semantic, &mut result);
+            }
             AstKind::ExportDeclaration(export) => {
                 declaration_exports(&export.declaration, &mut result)
             }
@@ -291,6 +309,15 @@ fn value<'a>(
                     .any(|arg| matches!(arg, Argument::SpreadElement(_))),
             literal_arguments: decorators.is_some()
                 && call.arguments.iter().all(decorators::literal_argument),
+            static_options: decorators.is_some()
+                && matches!(
+                    semantic.nodes().parent_kind(call.node_id.get()),
+                    AstKind::Decorator(_)
+                )
+                && call
+                    .arguments
+                    .iter()
+                    .all(|arg| arg.as_expression().is_some_and(effects::inert_initializer)),
         },
         AstKind::Class(_) => Value::Class,
         AstKind::ParenthesizedExpression(node) => Value::Alias(node.expression.node_id()),

@@ -155,12 +155,12 @@ scripts, map the tag to a specifier with `--component-module tag=specifier` (or
 `componentModules` in `build()`). The build warns about a scripted component
 that a region introduces without a known module.
 
-When using [state projection](../build/hydration#build-time-state-projection),
-use [Node `prepareBuild()`](../build/integrations/node#single-compilation-builds)
-or [Rust `prepare_build()`](../build/integrations/rust#build) to compile
-once. Publish the generated modules, bundle the client, then finalize the
-retained compilation with its manifest. The generated module never depends on
-the projection.
+[State projection](../build/hydration#build-time-state-projection) is automatic
+with the WebUI plugin. If browser code imports generated modules, use
+[Node `prepareBuild()`](../build/integrations/node#single-compilation-builds)
+or [Rust `prepare_build()`](../build/integrations/rust#build) to compile once.
+Publish the modules, bundle the client, and finalize the retained compilation.
+Pass a manifest only if you are supplying optional bundle proof.
 
 ### Pages and isolated hover previews
 

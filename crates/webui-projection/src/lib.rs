@@ -17,7 +17,7 @@ const MAX_MODULE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
 /// One actionable, color-free state-analysis error.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProjectionDiagnostic {
     /// Stable projection error code.
     pub code: &'static str,

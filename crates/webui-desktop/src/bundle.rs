@@ -210,11 +210,27 @@ pub struct DesktopBundleOptions {
 /// fails.
 #[cfg(feature = "source")]
 pub fn build_desktop_bundle(options: DesktopBundleOptions) -> Result<DesktopBundleManifest> {
+    build_desktop_bundle_with_warnings(options, |_| {})
+}
+
+/// Build a desktop bundle and report the compiler's non-fatal diagnostics.
+///
+/// The callback runs once after source compilation succeeds.
+///
+/// # Errors
+///
+/// Returns the same errors as [`build_desktop_bundle`].
+#[cfg(feature = "source")]
+pub fn build_desktop_bundle_with_warnings(
+    options: DesktopBundleOptions,
+    report: impl FnOnce(&[webui::Diagnostic]),
+) -> Result<DesktopBundleManifest> {
     validate_bundle_output(&options)?;
     prepare_out_dir(&options.out_dir)?;
 
     let build_options = options.build_options.clone();
     let build_result = webui::build(build_options.clone())?;
+    report(&build_result.warnings);
     let projection_inputs = projection_manifest_paths(&build_options)
         .map(normalized_absolute_path)
         .collect::<Result<Vec<_>>>()?;
@@ -882,25 +898,33 @@ mod tests {
             "<my-card></my-card><main>Hello {{name}}</main>",
         );
         write_file(app.path(), "my-card.html", "<p class=\"card\">Card</p>");
+        write_file(app.path(), "my-card.ts", "registerCard();");
         write_file(app.path(), "my-card.css", ".card { color: red; }");
         write_file(app.path(), "state.json", r#"{"name":"Bundle"}"#);
         write_file(app.path(), "public/app.js", "console.log('bundle');");
 
-        let manifest = build_desktop_bundle(DesktopBundleOptions {
-            build_options: build_options(app.path().to_path_buf()),
-            out_dir: out.path().join("desktop"),
-            state_file: Some(app.path().join("state.json")),
-            asset_root: Some(app.path().join("public")),
-            token_css: None,
-            app_id: "com.microsoft.webui.test".to_string(),
-            app_name: "WebUI Test".to_string(),
-            version: "0.0.0".to_string(),
-            publisher: "Microsoft".to_string(),
-            window: WindowOptions::default(),
-            icon_file: None,
-            shell: DesktopShellConfig::default(),
-            package_targets: vec![DesktopPackageTarget::MacosApp],
-        })
+        let manifest = build_desktop_bundle_with_warnings(
+            DesktopBundleOptions {
+                build_options: build_options(app.path().to_path_buf()),
+                out_dir: out.path().join("desktop"),
+                state_file: Some(app.path().join("state.json")),
+                asset_root: Some(app.path().join("public")),
+                token_css: None,
+                app_id: "com.microsoft.webui.test".to_string(),
+                app_name: "WebUI Test".to_string(),
+                version: "0.0.0".to_string(),
+                publisher: "Microsoft".to_string(),
+                window: WindowOptions::default(),
+                icon_file: None,
+                shell: DesktopShellConfig::default(),
+                package_targets: vec![DesktopPackageTarget::MacosApp],
+            },
+            |warnings| {
+                assert!(warnings
+                    .iter()
+                    .any(|warning| warning.error_code() == Some(webui::FULL_STATE_WARNING)));
+            },
+        )
         .unwrap();
 
         let bundle = out.path().join("desktop");

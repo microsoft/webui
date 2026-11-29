@@ -65,6 +65,7 @@ pub(super) struct Compiler<'a> {
     environments: Vec<Frame>,
     diagnostics: Vec<ProjectionDiagnostic>,
     attempted: BTreeSet<String>,
+    source_failures: BTreeMap<String, ProjectionDiagnostic>,
 }
 
 impl<'a> Compiler<'a> {
@@ -83,12 +84,17 @@ impl<'a> Compiler<'a> {
             environments: Vec::new(),
             diagnostics: Vec::new(),
             attempted: BTreeSet::new(),
+            source_failures: BTreeMap::new(),
         }
     }
 
     fn prepare(&mut self, module: &str) -> bool {
         if self.analyses.contains_key(module) {
             return true;
+        }
+        if let Some(error) = self.source_failures.get(module) {
+            self.diagnostics.push(error.clone());
+            return false;
         }
         if !self.attempted.insert(module.to_owned()) {
             return false;
@@ -116,6 +122,10 @@ impl<'a> Compiler<'a> {
                 true
             }
             Err(error) => {
+                if matches!(self.evidence, Evidence::Source(_)) {
+                    self.source_failures
+                        .insert(module.to_owned(), error.clone());
+                }
                 self.diagnostics.push(error);
                 false
             }
@@ -414,9 +424,27 @@ impl<'a> Compiler<'a> {
                 let Some(class) = analysis.classes.get(&factory.class) else {
                     return Step::Done(Identity::Other);
                 };
-                let valid_base = class.base.and_then(|id| analysis.values.get(&id))
-                    .is_some_and(|base| matches!(base, Value::Symbol(symbol) if factory.parameters.contains(symbol)));
-                if !class.valid_factory || !valid_base {
+                let Some(Value::Symbol(base)) = class.base.and_then(|id| analysis.values.get(&id))
+                else {
+                    return Step::Done(Identity::Invalid("PROJ-C005"));
+                };
+                let Some(base_index) = factory
+                    .parameters
+                    .iter()
+                    .position(|parameter| parameter == base)
+                else {
+                    return Step::Done(Identity::Invalid("PROJ-C005"));
+                };
+                if !class.valid_factory {
+                    return Step::Done(Identity::Invalid("PROJ-C005"));
+                }
+                if matches!(self.evidence, Evidence::Source(_))
+                    && arguments.len() > 1
+                    && arguments.iter().enumerate().any(|(index, id)| {
+                        index != base_index
+                            && !self.analyses[&site.module].inert_arguments.contains(id)
+                    })
+                {
                     return Step::Done(Identity::Invalid("PROJ-C005"));
                 }
                 if self.environments.len() >= 65_535 {

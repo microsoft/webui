@@ -616,14 +616,15 @@ When generated modules must exist before client bundling, call
 `modules_out`, or `app_dir` when omitted, with the shared transactional publisher.
 The `lazy_scripts_module()`, `component_asset_files()`, and `lazy_pack_files()`
 accessors also support caller-owned publication or virtual bundler inputs.
-After the client bundle completes, call
-`prepared.finish(vec![manifest_path.into()])`. This validates completed manifests
-and serializes the retained template/CSS snapshot without recompilation. Sources
-are merged with any given during preparation; an empty set keeps full state.
+After the client bundle completes, call `prepared.finish(Vec::new())` to use
+automatic WebUI state projection. If you have optional bundle proof, pass
+`vec![manifest_path.into()]` instead. Finalization merges any manifests passed
+during preparation, validates the completed proof when supplied, and serializes
+the retained template/CSS snapshot without recompilation.
 The handle is consumed even on failure. Start a new preparation after editing
 templates or styles. `BuildStats::duration` excludes host work between phases.
 
-Use `ProjectionManifestSource::Path` for normal builds. Orchestrators that build
+When supplying bundle proof, use `ProjectionManifestSource::Path`. Orchestrators that build
 many protocols against one client bundle can call
 `prepare_projection_manifests()` once and reuse
 `ProjectionManifestSource::Prepared`. Every non-empty source set is

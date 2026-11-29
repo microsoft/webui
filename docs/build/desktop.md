@@ -870,6 +870,11 @@ also accepts `--theme`,
 [CLI reference](/reference/cli/#webui-desktop) for the full list. Rust hosts set the
 same window fields on `WindowOptions`, pass source and startup state through
 `DesktopSourceConfig`, and set identity and shell options on `DesktopAppBuilder`.
+Use `DesktopRuntime::from_source_with_warnings` or
+`build_desktop_bundle_with_warnings` to receive compiler advisories, including
+state projection warnings, in a Rust build callback. The desktop CLI prints
+these advisories during source builds.
+
 For Rust-owned bundle creation and packaging, pass `DesktopBundleOptions` to
 `build_desktop_bundle` and `DesktopPackageOptions` to
 `package_desktop_bundle` (with the `source` feature):

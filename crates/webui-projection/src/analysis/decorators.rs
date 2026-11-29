@@ -13,6 +13,7 @@ pub(crate) struct Effect {
 pub(super) struct Proof<'s, 'a> {
     semantic: &'s Semantic<'a>,
     private_weak_maps: HashMap<SymbolId, bool>,
+    native_weak_map: bool,
 }
 
 impl<'s, 'a> Proof<'s, 'a> {
@@ -20,6 +21,7 @@ impl<'s, 'a> Proof<'s, 'a> {
         Self {
             semantic,
             private_weak_maps: HashMap::new(),
+            native_weak_map: native_weak_map(semantic),
         }
     }
 
@@ -92,6 +94,9 @@ impl<'s, 'a> Proof<'s, 'a> {
         symbols: [Option<SymbolId>; 3],
         captures: Option<ScopeId>,
     ) -> bool {
+        if !self.native_weak_map {
+            return false;
+        }
         let Expression::CallExpression(call) = expression.get_inner_expression() else {
             return false;
         };
@@ -249,6 +254,33 @@ fn weak_map_receiver<'a>(call: &'a CallExpression<'a>) -> Option<&'a IdentifierR
     (!call.optional && !member.optional && member.property.name == "set").then_some(reference)
 }
 
+fn native_weak_map(semantic: &Semantic<'_>) -> bool {
+    let scopes = semantic.scoping();
+    let nodes = semantic.nodes();
+    let unresolved = scopes.root_unresolved_references();
+    if unresolved.get("WeakMap").is_some_and(|references| {
+        references.iter().any(|&reference| {
+            let id = scopes.get_reference(reference).node_id();
+            !matches!(nodes.parent_kind(id), AstKind::NewExpression(other)
+                if other.callee.node_id() == id && other.arguments.is_empty())
+        })
+    }) {
+        return false;
+    }
+    !["globalThis", "window", "self"].into_iter().any(|name| {
+        unresolved.get(name).is_some_and(|references| {
+            references.iter().any(|&reference| {
+                let id = scopes.get_reference(reference).node_id();
+                nodes
+                    .parent_kind(id)
+                    .as_member_expression_kind()
+                    .and_then(|member| member.static_property_name())
+                    .is_some_and(|name| name.as_str() == Some("WeakMap"))
+            })
+        })
+    })
+}
+
 fn private_weak_map(semantic: &Semantic<'_>, symbol: SymbolId) -> bool {
     let scopes = semantic.scoping();
     if !scopes.symbol_flags(symbol).is_const_variable()
@@ -290,6 +322,8 @@ fn private_weak_map(semantic: &Semantic<'_>, symbol: SymbolId) -> bool {
             "set" | "get" | "has" | "delete"
         ) && member.object.node_id() == id
             && matches!(nodes.parent_kind(member_id), AstKind::CallExpression(call)
-                if call.callee.node_id() == member_id)
+                if call.callee.node_id() == member_id
+                    && (member.property.name != "set"
+                        || matches!(nodes.parent_kind(call.node_id.get()), AstKind::ExpressionStatement(_))))
     })
 }

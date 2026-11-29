@@ -102,7 +102,7 @@ pub mod windows;
 pub use app::run_packaged_app;
 pub use app::{DesktopApp, DesktopAppBuilder};
 #[cfg(feature = "source")]
-pub use bundle::{build_desktop_bundle, DesktopBundleOptions};
+pub use bundle::{build_desktop_bundle, build_desktop_bundle_with_warnings, DesktopBundleOptions};
 pub use bundle::{
     BundleAsset, BundleIntegrity, DesktopBundleManifest, DesktopMenu, DesktopMenuItem,
     DesktopPackageTarget, DesktopShellConfig, TrayConfig,

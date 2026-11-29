@@ -8,6 +8,7 @@ struct DecoratorUse {
     identity: Identity,
     called: bool,
     literal_arguments: bool,
+    static_options: bool,
 }
 
 impl DecoratorUse {
@@ -147,6 +148,7 @@ impl<'a> Compiler<'a> {
         let source_only = matches!(self.evidence, Evidence::Source(_));
         let mut current = Some(start.clone());
         let mut seen = HashSet::new();
+        let mut source_modules = Vec::new();
         let mut keys = BTreeSet::new();
         let mut is_webui = false;
         let mut errors = Vec::new();
@@ -170,9 +172,12 @@ impl<'a> Compiler<'a> {
                 errors.push(diagnostic(
                     &target.module,
                     "PROJ-C007",
-                    "Avoid class, accessor, parameter and static decorators, static blocks, and define overrides in the projected class chain.",
+                    "Avoid class, accessor, parameter and static decorators, computed members, static blocks, dynamic static initializers, and define overrides in the projected class chain.",
                 ));
                 break;
+            }
+            if source_only && !source_modules.contains(&target.module) {
+                source_modules.push(target.module.clone());
             }
             let base = class.base;
             let properties: Vec<_> = class
@@ -211,6 +216,14 @@ impl<'a> Compiler<'a> {
                                 ));
                                 continue;
                             }
+                            if source_only && used.called && !used.static_options {
+                                errors.push(diagnostic(
+                                    &target.module,
+                                    "PROJ-C007",
+                                    "Use inline, static attr options without getters, spreads, or calls.",
+                                ));
+                                continue;
+                            }
                             if let Some(name) = &name {
                                 keys.insert(name.clone());
                             } else {
@@ -245,7 +258,7 @@ impl<'a> Compiler<'a> {
                         } else {
                             "PROJ-C005"
                         },
-                        "Use a resolvable immutable base class or supported class factory.",
+                        "Use a resolvable immutable base class or a supported class factory with side-effect-free arguments.",
                     )),
                     _ => errors.push(diagnostic(
                         &target.module,
@@ -255,23 +268,64 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        if source_only && is_webui && errors.is_empty() && self.diagnostics.is_empty() {
+            if let Some(error) = self.unproven_module_effect(&source_modules) {
+                errors.push(error);
+            }
+        }
         (is_webui, keys, errors)
+    }
+
+    fn unproven_module_effect(&mut self, modules: &[String]) -> Option<ProjectionDiagnostic> {
+        for module in modules {
+            let analysis = &self.analyses[module];
+            if analysis.unproven_define {
+                return Some(diagnostic(module, "PROJ-C014",
+                    "Register the class directly instead of replacing or aliasing its define method."));
+            }
+            let mut seen = HashSet::new();
+            for value in analysis.runtime_references.clone() {
+                if matches!(self.analyses[module].values.get(&value), Some(Value::Symbol(symbol)) if !seen.insert(*symbol))
+                {
+                    continue;
+                }
+                let count = self.diagnostics.len();
+                let identity = self.resolve(Query::Value(Target {
+                    module: module.clone(),
+                    value,
+                    environment: None,
+                }));
+                self.diagnostics.truncate(count);
+                if matches!(
+                    identity,
+                    Identity::Observable | Identity::Attr | Identity::Framework
+                ) {
+                    return Some(diagnostic(module, "PROJ-C007",
+                        "Declare reactive fields with @observable or @attr syntax in the original component source, not runtime decorator calls."));
+                }
+            }
+        }
+        None
     }
 
     fn decorator_use(&mut self, target: &Target, decorator: NodeId) -> Option<DecoratorUse> {
         let analysis = self.analyses.get(&target.module)?;
-        let (callee, called, literal_arguments) = match analysis.values.get(&decorator)? {
-            Value::Call {
-                callee,
-                valid,
-                literal_arguments,
-                ..
-            } if *valid || matches!(self.evidence, Evidence::Bundle(_)) => {
-                (*callee, true, *literal_arguments)
-            }
-            Value::Symbol(_) | Value::Member(_, _) | Value::Global => (decorator, false, false),
-            _ => return None,
-        };
+        let (callee, called, literal_arguments, static_options) =
+            match analysis.values.get(&decorator)? {
+                Value::Call {
+                    callee,
+                    valid,
+                    literal_arguments,
+                    static_options,
+                    ..
+                } if *valid || matches!(self.evidence, Evidence::Bundle(_)) => {
+                    (*callee, true, *literal_arguments, *static_options)
+                }
+                Value::Symbol(_) | Value::Member(_, _) | Value::Global => {
+                    (decorator, false, false, false)
+                }
+                _ => return None,
+            };
         let identity = self.resolve(Query::Value(Target {
             value: callee,
             ..target.clone()
@@ -280,6 +334,7 @@ impl<'a> Compiler<'a> {
             identity,
             called,
             literal_arguments,
+            static_options,
         })
     }
 }

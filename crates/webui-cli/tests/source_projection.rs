@@ -13,6 +13,12 @@ use webui_protocol::{InitialStateStrategy, StateProjectionMode};
 
 webui_handler::define_string_response_writer!(Html, output);
 
+impl webui_handler::FlushWriter for Html {
+    fn flush(&mut self) -> webui_handler::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn plain_webui_build_projects_the_active_route_without_touching_browser_code() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -283,6 +289,362 @@ fn ambiguous_decorators_keep_full_state_even_with_framework_fields() -> Result<(
         assert!(component.hydration_keys.is_empty(), "{tag}");
     }
     assert!(warned.is_empty(), "unexpected warnings: {warned:?}");
+    Ok(())
+}
+
+#[test]
+fn unproven_registration_effects_keep_full_state() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let cases = [
+        (
+            "static-field",
+            "ts",
+            "",
+            "static init = (this.define = Other.define.bind(Other));",
+            "",
+        ),
+        (
+            "static-accessor",
+            "ts",
+            "",
+            "static accessor init = (this.define = Other.define.bind(Other));",
+            "",
+        ),
+        (
+            "redirected-class",
+            "ts",
+            "",
+            "",
+            "const Alias = Card; Alias.define = Other.define.bind(Other);",
+        ),
+        (
+            "direct-declaration",
+            "js",
+            "const state = observable;",
+            "",
+            "state(Card.prototype, 'extra');",
+        ),
+        (
+            "lowered-declaration",
+            "js",
+            "function decorate(ds, target, key) { for (const d of ds) d(target, key); }",
+            "",
+            "decorate([web.observable], Card.prototype, 'extra');",
+        ),
+        (
+            "dynamic-attr",
+            "ts",
+            "function options() { return { attribute: 'data-other' }; }",
+            "@web.attr({ converter: options() }) count = 0;",
+            "",
+        ),
+        (
+            "unused-mixin-argument",
+            "ts",
+            "function mix(Base, _options) { return class extends Base {}; }
+             function configure() { return {}; }
+             const Parent = mix(WebUIElement, configure());",
+            "@observable count = 0;",
+            "",
+        ),
+        (
+            "map-prototype",
+            "ts",
+            "const metadata = new WeakMap<object, string>();
+             const previous = WeakMap.prototype.set;
+             WeakMap.prototype.set = function (target, key) { return previous.call(this, target, key); };
+             function record(target: object, key: string) { metadata.set(target, key); }",
+            "@record @observable count = 0;",
+            "",
+        ),
+        (
+            "map-alias",
+            "ts",
+            "const metadata = new WeakMap<object, string>();
+             const alias = metadata.set({}, 'seed');
+             alias.set = function () { return this; };
+             function record(target: object, key: string) { metadata.set(target, key); }",
+            "@record @observable count = 0;",
+            "",
+        ),
+    ];
+    let mut html = String::new();
+    for (tag, extension, helpers, members, registration) in cases {
+        html.push_str(&format!("<{tag}></{tag}>"));
+        let base = if tag == "unused-mixin-argument" {
+            "Parent"
+        } else {
+            "WebUIElement"
+        };
+        fs::write(root.join(format!("{tag}.html")), "<p>{{title}}</p>")?;
+        fs::write(
+            root.join(format!("{tag}.{extension}")),
+            format!(
+                "import {{ WebUIElement, observable }} from '@microsoft/webui-framework';
+                 import * as web from '@microsoft/webui-framework';
+                 class Other extends WebUIElement {{}}
+                 {helpers}
+                 class Card extends {base} {{ {members} }}
+                 {registration}
+                 Card.define('{tag}');"
+            ),
+        )?;
+    }
+    fs::write(root.join("index.html"), html)?;
+    let output = cli(
+        root,
+        &[
+            "--format",
+            "json",
+            "build",
+            "--plugin=webui",
+            "--out",
+            "dist",
+        ],
+    )?;
+    let warnings = String::from_utf8(output.stdout)?;
+    let protocol = WebUIProtocol::from_protobuf(&fs::read(root.join("dist/protocol.bin"))?)?;
+    for (tag, _, _, _, _) in cases {
+        let component = &protocol.components[tag];
+        assert_eq!(
+            component.hydration_mode(),
+            StateProjectionMode::All,
+            "{tag}"
+        );
+        assert_eq!(
+            component.navigation_mode(),
+            StateProjectionMode::All,
+            "{tag}"
+        );
+        let warning = warnings
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .find_map(|warning| warning.ok().filter(|warning| warning["file"] == tag))
+            .with_context(|| format!("{tag}: {warnings}"))?;
+        assert_eq!(warning["code"], "PROJ-B003");
+        let reason = match tag {
+            "redirected-class" => "PROJ-C014",
+            "unused-mixin-argument" => "PROJ-C005",
+            "map-prototype" | "map-alias" => "PROJ-C004",
+            _ => "PROJ-C007",
+        };
+        assert!(
+            warning["message"]
+                .as_str()
+                .is_some_and(|text| text.contains(reason)),
+            "{tag}: {warning}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn source_guards_report_shared_failures_and_keep_independent_components_projected() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let src = root.join("src");
+    fs::create_dir(&src)?;
+    let base = "import { WebUIElement, observable } from '@microsoft/webui-framework';
+                export class Base extends WebUIElement { @observable count = 0; }";
+    for file in ["base.ts", "base.js", "types.d.ts"] {
+        fs::write(src.join(file), base)?;
+    }
+    fs::write(root.join("outside.ts"), base)?;
+    fs::write(src.join("broken.ts"), "export class Base extends {")?;
+    let oversized = fs::File::create(src.join("oversized.ts"))?;
+    oversized.set_len(16 * 1024 * 1024 + 1)?;
+    let mut cases = vec![
+        ("ambiguous-base", "./base.js", "PROJ-C005"),
+        ("declared-base", "./types.d.ts", "PROJ-C005"),
+        ("outside-base", "../outside.ts", "PROJ-C005"),
+        ("first-broken", "./broken.ts", "PROJ-C001"),
+        ("second-broken", "./broken.ts", "PROJ-C001"),
+        ("oversized-base", "./oversized.ts", "PROJ-C013"),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src.join("base.ts"), src.join("linked.ts"))?;
+        cases.push(("linked-base", "./linked.ts", "PROJ-C005"));
+    }
+    cases.push(("exact-base", "./base.ts", ""));
+    let mut html = String::new();
+    for &(tag, dependency, _) in &cases {
+        html.push_str(&format!("<{tag}></{tag}>"));
+        fs::write(src.join(format!("{tag}.html")), "<p>{{title}}</p>")?;
+        fs::write(
+            src.join(format!("{tag}.ts")),
+            format!(
+                "import {{ Base }} from '{dependency}';
+                 class Card extends Base {{}}
+                 Card.define('{tag}');"
+            ),
+        )?;
+    }
+    fs::write(src.join("index.html"), html)?;
+    let output = cli(
+        &src,
+        &[
+            "--format",
+            "json",
+            "build",
+            "--plugin=webui",
+            "--out",
+            "dist",
+        ],
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let warnings = stdout
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let protocol = WebUIProtocol::from_protobuf(&fs::read(src.join("dist/protocol.bin"))?)?;
+    for (tag, _, code) in cases {
+        let component = &protocol.components[tag];
+        let warning = warnings.iter().find(|warning| warning["file"] == tag);
+        if code.is_empty() {
+            assert!(warning.is_none(), "{tag}: {warning:?}");
+            assert_eq!(component.hydration_keys, ["count"]);
+        } else {
+            let warning = warning.with_context(|| format!("{tag}: {stdout}"))?;
+            assert_eq!(warning["code"], "PROJ-B003");
+            assert!(
+                warning["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(code)),
+                "{tag}: {warning}"
+            );
+            assert_eq!(
+                component.hydration_mode(),
+                StateProjectionMode::All,
+                "{tag}"
+            );
+            assert_eq!(
+                component.navigation_mode(),
+                StateProjectionMode::All,
+                "{tag}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_updates_keep_template_keys_out_of_initial_hydration() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("index.html"),
+        "<html><head></head><body>\
+         <boundary name=\"one\"><plain-card></plain-card><script-card></script-card></boundary>\
+         </body></html>",
+    )?;
+    fs::write(root.join("plain-card.html"), "<p>{{plainName}}</p>")?;
+    fs::write(root.join("script-card.html"), "<p>{{scriptName}}</p>")?;
+    fs::write(
+        root.join("script-card.ts"),
+        "import { WebUIElement, observable } from '@microsoft/webui-framework';
+         class Card extends WebUIElement { @observable count = 0; }
+         Card.define('script-card');",
+    )?;
+    cli(root, &["build", "--plugin=webui", "--out", "dist"])?;
+    let protocol = Protocol::new(WebUIProtocol::from_protobuf(&fs::read(
+        root.join("dist/protocol.bin"),
+    )?)?);
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let options = RenderOptions::new("index.html", "/");
+    let initial = json!({ "plainName": "Ada", "scriptName": "Alice", "count": 1 });
+    let updated = json!({ "plainName": "Grace", "scriptName": "Bob", "count": 2, "hidden": true });
+    let mut html = Html {
+        output: String::new(),
+    };
+    {
+        let mut response = handler.stream_response(&protocol, &options, &mut html)?;
+        let boundary = response
+            .start(&initial)?
+            .boundary
+            .context("pending boundary")?;
+        response.resume(
+            boundary.instance_id,
+            &initial,
+            webui_handler::BoundaryMode::Updatable,
+        )?;
+        response.update(boundary.instance_id, &updated)?;
+    }
+
+    let (checkpoint, update) = html
+        .output
+        .split_once(",2,0,{")
+        .context("state-update record")?;
+    assert!(checkpoint.contains("\"count\":1"));
+    assert!(!checkpoint.contains("\"plainName\":"));
+    assert!(!checkpoint.contains("\"scriptName\":"));
+    let (payload, _) = update
+        .split_once("]</script>")
+        .context("closed update record")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&format!("{{{payload}"))?,
+        json!({ "plainName": "Grace", "scriptName": "Bob", "count": 2 })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn watch_rebuild_prints_new_projection_warnings_as_json() -> Result<()> {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpStream;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("index.html"), "<my-card></my-card>")?;
+    fs::write(root.join("my-card.html"), "<p>{{count}}</p>")?;
+    let source = root.join("my-card.ts");
+    fs::write(
+        &source,
+        "import { WebUIElement, observable } from '@microsoft/webui-framework';
+         class Card extends WebUIElement { @observable count = 0; }
+         Card.define('my-card');",
+    )?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_webui"))
+        .current_dir(root)
+        .args([
+            "--format",
+            "json",
+            "serve",
+            "--plugin=webui",
+            "--watch",
+            "--port",
+        ])
+        .arg(addr.port().to_string())
+        .env_remove("WEBUI_NO_WATCH")
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().context("watch stdout")?;
+    let warning = tokio::time::timeout(Duration::from_secs(10), async {
+        while TcpStream::connect(addr).await.is_err() {
+            anyhow::ensure!(
+                child.try_wait()?.is_none(),
+                "webui serve stopped before listen"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        fs::write(&source, "registerCard();")?;
+        let mut lines = BufReader::new(stdout).lines();
+        let line = lines.next_line().await?.context("expected watch warning")?;
+        Ok::<Value, anyhow::Error>(serde_json::from_str(&line)?)
+    })
+    .await
+    .context("waiting for projection warning on watch stdout")??;
+    child.kill().await?;
+    assert_eq!(warning["code"], "PROJ-B003");
+    assert_eq!(warning["file"], "my-card");
+    assert_eq!(warning["chain"], json!([]));
     Ok(())
 }
 
