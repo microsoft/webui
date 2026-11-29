@@ -18,7 +18,7 @@ def current_protocol() -> dict[str, Any]:
         "build_id": "sha256:" + "a" * 64,
         "components": {
             "owner-widget": {
-                "template_json": '{"v":4,"h":"<child-widget></child-widget>","d":["child-widget"]}'
+                "template_json": '{"v":5,"h":"<child-widget></child-widget>","d":["child-widget"]}'
             },
         },
     }
@@ -48,9 +48,9 @@ def test_old_or_missing_metadata_versions_are_not_normalized(
 
 
 @pytest.mark.parametrize("template", [
-    '{"h":"<child-widget></child-widget>","v":4,"d":[]}',
-    '{"h":"Changed","v":4,"d":["child-widget"]}',
-    '{"h":"<child-widget></child-widget>","v":4,"d":["child-widget"],"rf":[["button",1]]}',
+    '{"h":"<child-widget></child-widget>","v":5,"d":[]}',
+    '{"h":"Changed","v":5,"d":["child-widget"]}',
+    '{"h":"<child-widget></child-widget>","v":5,"d":["child-widget"],"rf":[["button",1]]}',
 ])
 def test_current_content_dependencies_and_refs_cannot_be_discarded(template: str) -> None:
     expected = current_protocol()

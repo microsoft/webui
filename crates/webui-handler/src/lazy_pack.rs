@@ -228,7 +228,7 @@ mod tests {
             document.components.insert(
                 tag.to_owned(),
                 ComponentData {
-                    template_json: format!(r#"{{"h":"<p>{tag}</p>","v":4}}"#),
+                    template_json: format!(r#"{{"h":"<p>{tag}</p>","v":5}}"#),
                     ..Default::default()
                 },
             );
@@ -239,7 +239,7 @@ mod tests {
                 ClientFragmentData {
                     owner: "app-shell".into(),
                     entry: true,
-                    template_json: r#"{"h":"<p>Inline</p>","v":4}"#.into(),
+                    template_json: r#"{"h":"<p>Inline</p>","v":5}"#.into(),
                     ..Default::default()
                 },
             );

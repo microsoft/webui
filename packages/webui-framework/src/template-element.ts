@@ -124,6 +124,7 @@ import {
   hasNativeLiveProperty,
 } from './element/types.js';
 import { templateHasRoot, templateRootForAttribute } from './template-roots.js';
+import { deriveTemplateAttributes } from './attribute-name.js';
 import { evaluateCondition } from './template-conditions.js';
 import type {
   AttrBinding,
@@ -405,6 +406,7 @@ function defineTemplateConstructor(
   meta: TemplateMeta,
 ): void {
   const ctor = constructor as TemplateObservedConstructor;
+  deriveTemplateAttributes(meta);
   const attrs = meta.ta ?? EMPTY_ARR;
   if (attrs.length > 0) {
     const existing = ctor.observedAttributes ?? EMPTY_ARR;

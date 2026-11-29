@@ -501,7 +501,7 @@ fn append_render_policy(template_json: &mut String, policy: &ComponentRenderPoli
 
 // ── Compiled template generation ───────────────────────────────────
 
-const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":4";
+const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":5";
 const TEXT_MARKER_PREFIX: &str = "<!--t:";
 const TEXT_MARKER_SUFFIX: &str = "-->";
 const MIN_TEXT_MARKER_DIGITS: usize = 1;
@@ -945,6 +945,10 @@ fn emit_compiled_template_payload(
         out.push(']');
     }
 
+    let derived_attributes = !browser_roots.is_empty()
+        && browser_roots.iter().all(|root| {
+            root.is_ascii() && webui_protocol::attrs::property_to_attribute(root).is_none()
+        });
     if !browser_roots.is_empty() {
         out.push_str(",\"tr\":[");
         for (i, root) in browser_roots.iter().enumerate() {
@@ -953,15 +957,18 @@ fn emit_compiled_template_payload(
             }
             emit_js_string(root, &mut out);
         }
-        out.push_str("],\"ta\":[");
-        for (i, root) in browser_roots.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let attr = webui_protocol::attrs::camel_to_kebab(root);
-            emit_js_string(&attr, &mut out);
-        }
         out.push(']');
+        if !derived_attributes {
+            out.push_str(",\"ta\":[");
+            for (i, root) in browser_roots.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let attr = webui_protocol::attrs::camel_to_kebab(root);
+                emit_js_string(&attr, &mut out);
+            }
+            out.push(']');
+        }
     }
 
     // b: nested block table
@@ -3765,6 +3772,30 @@ mod tests {
     }
 
     #[test]
+    fn observed_attributes_are_derived_only_for_regular_ascii_roots() -> crate::Result<()> {
+        let regular = super::generate_compiled_template(
+            "regular-roots",
+            "<span>{{displayValue}} {{title}} {{dataURL}}</span>",
+        )?;
+        assert!(
+            regular.contains(r#""tr":["displayValue","title","dataURL"]"#),
+            "{regular}"
+        );
+        assert!(regular.contains(r#""v":5"#), "{regular}");
+        assert!(!regular.contains(r#""ta":"#), "{regular}");
+        let irregular = super::generate_compiled_template(
+            "irregular-roots",
+            "<span>{{displayValue}} {{readOnly}}</span>",
+        )?;
+        assert!(
+            irregular.contains(r#""ta":["display-value","readonly"]"#),
+            "{irregular}"
+        );
+        assert!(irregular.contains(r#""v":5"#), "{irregular}");
+        Ok(())
+    }
+
+    #[test]
     fn condition_plans_encode_truthiness_and_short_circuit_across_bindings() {
         let payload = generate_compiled_template_payload(
             "collection-check",
@@ -3987,10 +4018,10 @@ mod tests {
                 .template_json
                 .as_str()
         };
-        assert!(metadata("x-parent").contains(r#""v":4"#));
+        assert!(metadata("x-parent").contains(r#""v":5"#));
         assert!(metadata("x-parent").contains(r#""d":["x-child","x-leaf"]"#));
         assert!(metadata("x-child").contains(r#""d":["x-grandchild"]"#));
-        assert!(metadata("x-leaf").contains(r#""v":4"#));
+        assert!(metadata("x-leaf").contains(r#""v":5"#));
         assert!(!metadata("x-leaf").contains(r#""d":"#));
     }
 
