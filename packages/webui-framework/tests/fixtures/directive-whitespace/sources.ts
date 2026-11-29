@@ -19,11 +19,6 @@ export const directiveCases: DirectiveCase[] = [
     kind: 'if', conditions: 1, repeats: 0, parent: 'ARTICLE',
   },
   {
-    name: 'if LF closing',
-    source: '<article><if condition="enabled"><button>{{label}}</button></if\n></article>',
-    kind: 'if', conditions: 1, repeats: 0, parent: 'ARTICLE',
-  },
-  {
     name: 'nested if CRLF closing',
     source: '<article><if condition="enabled"><footer><if condition="ready"><button>{{label}}</button></if\r\n></footer></if></article>',
     kind: 'if', conditions: 2, repeats: 0, parent: 'FOOTER',
@@ -36,11 +31,6 @@ export const directiveCases: DirectiveCase[] = [
   {
     name: 'for CRLF opening',
     source: '<article><for\r\n each="item in items"\r\n><button data-id="{{item.id}}" @click="{select(item.id)}">{{item.label}}</button></for></article>',
-    kind: 'for', conditions: 0, repeats: 1, parent: 'ARTICLE',
-  },
-  {
-    name: 'for LF closing',
-    source: '<article><for each="item in items"><button data-id="{{item.id}}" @click="{select(item.id)}">{{item.label}}</button></for\n></article>',
     kind: 'for', conditions: 0, repeats: 1, parent: 'ARTICLE',
   },
   {

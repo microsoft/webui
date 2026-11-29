@@ -47,6 +47,22 @@ async function expectContactDetailFieldsStable(page: Page): Promise<void> {
 // ── SSR Tests (direct page loads) ────────────────────────────────
 
 test.describe('SSR pages', () => {
+  test('dashboard renders with stats', async ({ page }) => {
+    const response = await page.goto('/');
+    if (!response) throw new Error('dashboard navigation returned no response');
+    const bootstrapState = bootstrapStateFromHtml(await response.text());
+    expect(Object.keys(bootstrapState).sort()).toEqual(['mode', 'totalFavorites']);
+    expect(bootstrapState['mode']).toBe('web');
+    await expect(page.locator('cb-page-dashboard .page-title')).toHaveText('Dashboard');
+    // Stat cards
+    await expect(page.locator('cb-page-dashboard .stat-label').filter({ hasText: 'Total Contacts' })).toBeVisible();
+    await expect(page.locator('cb-page-dashboard .stat-label').filter({ hasText: 'Favorites' })).toBeVisible();
+    await expect(page.locator('cb-page-dashboard .stat-label').filter({ hasText: 'Groups' })).toBeVisible();
+    // Recent contacts section
+    await expect(page.locator('cb-page-dashboard .section-title')).toContainText('Recent Contacts');
+    await expect(page.locator('cb-page-dashboard cb-contact-card').first()).toBeVisible();
+  });
+
   test('dashboard installs active route styles once per CSS tree', async ({ page }) => {
     const stylesheetRequests = new Map<string, number>();
     await page.route('**/*.css', async (route) => {
