@@ -197,6 +197,15 @@ mod tests {
     }
 
     #[test]
+    fn test_string_length_counts_utf8_bytes() {
+        for (text, bytes) in [("Name", 4), ("A\u{1f642}", 5), ("", 0)] {
+            let data = test_json!({ "string_value": text });
+            let value = find_value_by_dotted_path("string_value.length", &data);
+            assert_eq!(value, Some(Value::Number(serde_json::Number::from(bytes))));
+        }
+    }
+
+    #[test]
     fn test_array_index_not_resolved() {
         let data = test_json!({
             "foo": {
