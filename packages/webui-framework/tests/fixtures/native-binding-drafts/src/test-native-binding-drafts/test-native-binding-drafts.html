@@ -11,7 +11,15 @@
 <for each="choice in choices">
   <label>{{choice.label}} enabled <input type="checkbox" ?checked="{{choice.enabled}}" value="{{choice.submitValue}}"></label>
   <label>{{choice.label}} draft <input value="{{choice.draft}}"></label>
+  <label>{{choice.label}} note <textarea value="{{note}}"></textarea></label>
+  <label>{{choice.label}} normalized <input value="{{normalized}}"></label>
+  <label>{{choice.label}} plain <input type="checkbox" checked="{{choice.plain}}"></label>
 </for>
+<select aria-label="Plain choice">
+  <for each="choice in choices">
+    <option value="{{choice.value}}" selected="{{choice.plain}}">{{choice.label}}</option>
+  </for>
+</select>
 <button @click="{updateUnrelated()}">Update unrelated state</button>
 <button @click="{refreshChoices()}">Refresh choices</button>
 <button @click="{relabelChoices()}">Relabel choices</button>

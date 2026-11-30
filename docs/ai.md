@@ -401,7 +401,9 @@ CSS rather than touching `classList` from JavaScript.
 
 On existing native controls, an unchanged `?checked`, `?selected`, or
 whole-value text-field binding preserves the user's edit across updates.
-Handle `@change` or `@input` to write the edit back to model state.
+Handle `@change` or `@input` to write the edit back to model state. If the
+handler rejects the edit or leaves the bound result unchanged, restore the
+live control property explicitly.
 
 Property bindings use `:` to write directly to DOM properties. For
 client-created trees, initial property bindings are applied before a child's

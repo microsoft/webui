@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 import { expect, test } from '@playwright/test';
+import type { TestReconnectedDraft } from './element.js';
 
 const fixture = '/native-binding-drafts/fixture.html';
 
@@ -83,4 +84,51 @@ test('applies changed model values and remembers them on new and reused controls
   await expect(mountedCheckbox).not.toBeChecked();
   await expect(reusedDraft).toHaveValue('New edit on existing input');
   await expect(mountedDraft).toHaveValue('New edit on mounted input');
+});
+
+test('preserves SSR textarea, normalized input, and plain boolean binding edits', async ({ page }) => {
+  await page.goto(fixture);
+  const note = page.getByRole('textbox', { name: 'Alpha note' });
+  const normalized = page.getByRole('textbox', { name: 'Alpha normalized' });
+  const checkbox = page.getByRole('checkbox', { name: 'Alpha plain' });
+  const choice = page.getByRole('combobox', { name: 'Plain choice' });
+  await note.fill('Textarea draft');
+  await normalized.fill('Input draft');
+  await checkbox.uncheck();
+  await checkbox.check();
+  await choice.selectOption('alpha');
+
+  await page.getByRole('button', { name: 'Refresh choices' }).click();
+  await expect(page.getByLabel('Revision')).toHaveText('1');
+  expect.soft(await note.inputValue()).toBe('Textarea draft');
+  expect.soft(await normalized.inputValue()).toBe('Input draft');
+  expect.soft(await checkbox.isChecked()).toBe(true);
+  expect.soft(await choice.inputValue()).toBe('alpha');
+
+  await checkbox.uncheck();
+  await choice.selectOption('beta');
+  await page.getByRole('button', { name: 'Change model' }).click();
+  await expect(page.getByLabel('Revision')).toHaveText('2');
+  await expect(checkbox).toBeChecked();
+  await expect(choice).toHaveValue('alpha');
+});
+
+test('applies a model change back to the SSR value after retained DOM reconnects', async ({ page }) => {
+  await page.goto(fixture);
+  const draft = page.getByRole('textbox', { name: 'Reconnect draft' });
+  const host = page.locator('test-reconnected-draft');
+  await host.evaluate((element: TestReconnectedDraft) => { element.note = 'Updated'; });
+  await expect(draft).toHaveValue('Updated');
+
+  const retained = await host.evaluate(async (element: TestReconnectedDraft) => {
+    const parent = element.parentNode!;
+    const input = element.shadowRoot!.querySelector('input');
+    element.remove();
+    await Promise.resolve();
+    element.note = 'Initial note';
+    parent.appendChild(element);
+    return element.shadowRoot!.querySelector('input') === input;
+  });
+  expect(retained).toBe(true);
+  await expect(draft).toHaveValue('Initial note');
 });

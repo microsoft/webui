@@ -1,8 +1,10 @@
 {
   "selected": "alpha",
   "revision": 0,
+  "note": "Initial note",
+  "normalized": "Line\r\nbreak",
   "choices": [
-    { "value": "alpha", "label": "Alpha", "enabled": false, "draft": "Initial", "submitValue": "alpha" },
-    { "value": "beta", "label": "Beta", "enabled": false, "draft": "Other", "submitValue": "beta" }
+    { "value": "alpha", "label": "Alpha", "enabled": false, "draft": "Initial", "submitValue": "alpha", "plain": "0" },
+    { "value": "beta", "label": "Beta", "enabled": false, "draft": "Other", "submitValue": "beta", "plain": "true" }
   ]
 }

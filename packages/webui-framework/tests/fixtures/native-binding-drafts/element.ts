@@ -7,8 +7,10 @@ import { startRuntime } from '../../../src/runtime.js';
 class TestNativeBindingDrafts extends WebUIElement {
   @observable selected = '';
   @observable revision = 0;
+  @observable note = '';
+  @observable normalized = '';
   @observable choices: {
-    value: string; label: string; enabled: boolean; draft: string | null; submitValue: string;
+    value: string; label: string; enabled: boolean; draft: string | null; submitValue: string; plain: string | null;
   }[] = [];
 
   updateUnrelated(): void {
@@ -29,13 +31,19 @@ class TestNativeBindingDrafts extends WebUIElement {
   changeModel(): void {
     this.selected = 'gamma';
     this.choices = [
-      { ...this.choices[0], enabled: true, draft: 'Updated' },
-      { ...this.choices[1], draft: null },
-      { value: 'gamma', label: 'Gamma', enabled: true, draft: 'New', submitValue: '' },
+      { ...this.choices[0], enabled: true, draft: 'Updated', plain: 'true' },
+      { ...this.choices[1], draft: null, plain: null },
+      { value: 'gamma', label: 'Gamma', enabled: true, draft: 'New', submitValue: '', plain: null },
     ];
     this.revision++;
   }
 }
 
 TestNativeBindingDrafts.define('test-native-binding-drafts');
+
+export class TestReconnectedDraft extends WebUIElement {
+  @observable note = '';
+}
+
+TestReconnectedDraft.define('test-reconnected-draft');
 startRuntime();

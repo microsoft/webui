@@ -70,8 +70,6 @@ export interface AttrBinding {
   condition?: CompiledCondition;
   parts?: CompiledAttrPart[];
   scope?: ScopeFrame;
-  /** Last applied plain binding output, falling back to the native default. */
-  liveValue?: string | boolean;
 }
 
 export interface ScopeFrame {

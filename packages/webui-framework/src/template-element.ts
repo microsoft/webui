@@ -56,7 +56,6 @@ import type {
   TemplateMeta,
   TemplateBlockMeta,
   TemplateBlockReference,
-  CompiledAttrMeta,
   CompiledAttrPart,
   CompiledCondition,
   CompiledTextRunMeta,
@@ -276,6 +275,9 @@ const EMPTY_ARR: never[] = [];
 const EMPTY_SET: ReadonlySet<string> = new Set<string>();
 /** Branded single-key state writer used by framework bindings, not public duck typing. */
 const WEBUI_SET_STATE_KEY = Symbol.for('microsoft.webui.setStateKey');
+// Retained controls can outlive their binding records after teardown.
+const RENDERED_VALUE = Symbol();
+const RENDERED_FLAG = Symbol();
 /** Branded fatal-stream cleanup hook, invoked before `data-ws` is removed. */
 const STREAMING_BOUNDARY_ABANDON = Symbol.for('microsoft.webui.boundaryAbandon');
 
@@ -2189,23 +2191,19 @@ export class TemplateElement extends HTMLElement {
       return;
     }
     let attrCount = 0;
+    const scope = instance.scope;
     for (let g = 0; g < meta.ag.length; g++) {
       const [targetIndex, start, count] = meta.ag[g];
-      const el = elements[targetIndex];
-      if (!el || el.nodeType !== 1) continue;
+      const element = elements[targetIndex] as Element | undefined;
+      if (element?.nodeType !== 1) continue;
       for (let j = 0; j < count; j++) {
         const entry = meta.a[start + j];
         if (!entry) continue;
-        const binding = makeAttr(el as Element, entry, instance.scope);
-        instance.attrs[attrCount++] = binding;
-        if (
-          primeSSRComplexProperties &&
-          binding.kind === ATTR_KIND_COMPLEX &&
-          bindingStateIsKnown(this, binding)
-        ) {
-          const element = binding.element;
-          const value = this.$resolveValue(binding.path!, binding.scope);
-          writeComplexProperty(element, binding.name, value, false);
+        const [name, kind, operand] = entry;
+        const field = kind === ATTR_KIND_BOOLEAN ? 'condition' : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
+        instance.attrs[attrCount++] = { element, name, kind, scope, [field]: operand };
+        if (primeSSRComplexProperties && kind === ATTR_KIND_COMPLEX && this.$hasStateRoot(operand, scope)) {
+          writeComplexProperty(element, name, this.$resolveValue(operand, scope), false);
         }
       }
     }
@@ -2329,28 +2327,30 @@ export class TemplateElement extends HTMLElement {
     const boolean = kind === ATTR_KIND_BOOLEAN;
     const value = boolean ? evaluateCondition(condition!, this.$conditionResolver(), scope)
       : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
-    const next = boolean ? value ? '' : null : value == null ? null : String(value);
-    const native = !parts && (name === 'checked' || name === 'selected' || (!boolean && name === 'value'))
-      && hasNativeLiveProperty(el, name);
+    const text = boolean ? value ? '' : null : value == null ? null : String(value);
     const current = el.getAttribute(name);
-    const target = el as Element & { defaultValue?: string; type?: string } & Record<string, unknown>;
-    if (!native || boolean) {
-      if (current === next) return;
-      blockUnupgradedAttribute(el);
-      if (next === null) el.removeAttribute(name);
-      else el.setAttribute(name, next);
-      // Attribute changes alone do not update a user-edited native control.
-      if (native) target[name] = value;
+    const target = el as Element & Record<string | symbol, unknown>;
+    const isValue = name === 'value';
+    const native = !parts && (name === 'checked' || name === 'selected' || (!boolean && isValue))
+      && hasNativeLiveProperty(el, name);
+    if (native && !boolean) {
+      const key = isValue ? RENDERED_VALUE : RENDERED_FLAG;
+      const next = isValue ? text : liveFlag(value);
+      // Select and option values follow the available options rather than a text draft.
+      const track = !isValue || 'defaultValue' in target;
+      const previous = key in target ? target[key] : isValue ? current : liveFlag(current);
+      if (track && previous === next) return;
+      if (text === null) el.removeAttribute(name);
+      const live = next ?? '';
+      if (target[name] !== live) target[name] = live;
+      if (track) target[key] = next;
       return;
     }
-    // Default and live state can differ after a native edit.
-    const previous = b.liveValue ?? (name !== 'value' ? current !== null
-      : target.type === 'checkbox' || target.type === 'radio' ? undefined : target.defaultValue);
-    if (next === null) el.removeAttribute(name);
-    const live = name === 'value' ? next ?? '' : !!value && value !== 'false' && value !== '0';
-    if (previous !== live) {
-      if (target[name] !== live) target[name] = live;
-      if (previous !== undefined) b.liveValue = live;
+    if (current !== text) {
+      blockUnupgradedAttribute(el);
+      if (text === null) el.removeAttribute(name);
+      else el.setAttribute(name, text);
+      if (native) target[name] = value;
     }
   }
 
@@ -2840,14 +2840,6 @@ function findSSRSlotRef(
   );
 }
 
-/** Create an AttrBinding from compiled metadata. */
-function makeAttr(el: Element, entry: CompiledAttrMeta, scope?: ScopeFrame): AttrBinding {
-  const [name, kind, operand] = entry;
-  if (kind === ATTR_KIND_BOOLEAN) return { element: el, name, kind, condition: operand as CompiledCondition, scope };
-  if (kind === ATTR_KIND_TEMPLATE) return { element: el, name, kind, parts: operand as CompiledAttrPart[], scope };
-  return { element: el, name, kind, path: (operand as string) || '', scope };
-}
-
 function makeRawText(
   node: Comment, rawEnd: Comment, parts: CompiledAttrPart[], owner: TemplateInstance,
 ): TextBinding {
@@ -2904,6 +2896,10 @@ function blockUnupgradedAttribute(element: Element): void {
   if (!(element instanceof TemplateElement) && isUnupgradedWebUITarget(element)) {
     blockRenderWork(element, 'the component has not upgraded');
   }
+}
+
+function liveFlag(value: unknown): boolean {
+  return !!value && value !== 'false' && value !== '0';
 }
 
 /** Swap one live range in every owner that shares its DOM container. */
