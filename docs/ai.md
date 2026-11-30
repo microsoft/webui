@@ -399,6 +399,10 @@ setup, module mapping, prefetch behavior, and error handling.
 `?attr` is also the styling hook. Bind a `data-*` attribute and select on it in
 CSS rather than touching `classList` from JavaScript.
 
+On existing native controls, an unchanged `?checked`, `?selected`, or
+whole-value text-field binding preserves the user's edit across updates.
+Handle `@change` or `@input` to write the edit back to model state.
+
 Property bindings use `:` to write directly to DOM properties. For
 client-created trees, initial property bindings are applied before a child's
 `connectedCallback` runs, so children can read parent-provided values during

@@ -69,6 +69,12 @@ Derive presence from existing state rather than maintaining parallel
 The expression updates when a referenced value changes; a separate flag would
 need to be kept in sync.
 
+On existing native controls, `?checked`, `?selected`, and a whole-value
+`value` binding on a text field leave the user's edit alone when the bound
+result is unchanged, including when a repeat refreshes its items. Changes to
+the bound result still update the control. To keep the model in sync with
+user edits, handle `@change` or `@input`.
+
 Expressions compare a dotted path against a literal or another dotted path. There is **no arithmetic**: `{{currentIndex == items.length - 1}}` is read as a comparison against a state key literally named `items.length - 1`, which never resolves, so the attribute is silently never rendered. Supply a precomputed `lastIndex` instead. A bare `.length` is fine on its own (`{{items.length > 0}}`).
 
 ### Dotted Paths

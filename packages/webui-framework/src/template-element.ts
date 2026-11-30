@@ -2321,57 +2321,36 @@ export class TemplateElement extends HTMLElement {
   }
 
   private $patchAttr(b: AttrBinding): void {
-    const el = b.element;
-    const name = b.name;
-    switch (b.kind) {
-      case ATTR_KIND_COMPLEX: {
-        const v = this.$resolveValue(b.path!, b.scope);
-        writeComplexProperty(el, name, v, true);
-        break;
-      }
-      case ATTR_KIND_BOOLEAN: {
-        const show = evaluateCondition(b.condition!, this.$conditionResolver(), b.scope);
-        blockUnupgradedAttribute(el);
-        if (show) el.setAttribute(name, '');
-        else el.removeAttribute(name);
-        // Form control properties must be set via DOM property, not attribute
-        if (
-          (name === 'checked' || name === 'selected' || name === 'disabled')
-          && hasNativeLiveProperty(el, name)
-        ) {
-          (el as unknown as Record<string, unknown>)[name] = show;
-        }
-        break;
-      }
-      case ATTR_KIND_TEMPLATE: {
-        const v = resolveParts(this, b.parts!, b.scope);
-        if (el.getAttribute(name) !== v) {
-          blockUnupgradedAttribute(el);
-          el.setAttribute(name, v);
-        }
-        break;
-      }
-      default: {
-        const v = this.$resolveValue(b.path!, b.scope);
-        const s = v == null ? '' : String(v);
-        if (v == null) {
-          if (el.hasAttribute(name)) blockUnupgradedAttribute(el);
-          el.removeAttribute(name);
-        }
-        // Form control properties diverge from attributes after user interaction
-        if (
-          (name === 'checked' || name === 'selected' || name === 'value')
-          && hasNativeLiveProperty(el, name)
-        ) {
-          patchLiveAttribute(el, name, v, s);
-        } else if (v != null) {
-          if (el.getAttribute(name) !== s) {
-            blockUnupgradedAttribute(el);
-            el.setAttribute(name, s);
-          }
-        }
-        break;
-      }
+    const { element: el, name, kind, path, parts, condition, scope } = b;
+    if (kind === ATTR_KIND_COMPLEX) {
+      writeComplexProperty(el, name, this.$resolveValue(path!, scope), true);
+      return;
+    }
+    const boolean = kind === ATTR_KIND_BOOLEAN;
+    const value = boolean ? evaluateCondition(condition!, this.$conditionResolver(), scope)
+      : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
+    const next = boolean ? value ? '' : null : value == null ? null : String(value);
+    const native = !parts && (name === 'checked' || name === 'selected' || (!boolean && name === 'value'))
+      && hasNativeLiveProperty(el, name);
+    const current = el.getAttribute(name);
+    const target = el as Element & { defaultValue?: string; type?: string } & Record<string, unknown>;
+    if (!native || boolean) {
+      if (current === next) return;
+      blockUnupgradedAttribute(el);
+      if (next === null) el.removeAttribute(name);
+      else el.setAttribute(name, next);
+      // Attribute changes alone do not update a user-edited native control.
+      if (native) target[name] = value;
+      return;
+    }
+    // Default and live state can differ after a native edit.
+    const previous = b.liveValue ?? (name !== 'value' ? current !== null
+      : target.type === 'checkbox' || target.type === 'radio' ? undefined : target.defaultValue);
+    if (next === null) el.removeAttribute(name);
+    const live = name === 'value' ? next ?? '' : !!value && value !== 'false' && value !== '0';
+    if (previous !== live) {
+      if (target[name] !== live) target[name] = live;
+      if (previous !== undefined) b.liveValue = live;
     }
   }
 
@@ -2591,10 +2570,7 @@ export function writeComplexProperty(
       }
       return;
     }
-    target[name] = value;
-    return;
-  }
-  if (isUnupgradedWebUITarget(element)) {
+  } else if (isUnupgradedWebUITarget(element)) {
     queuePendingParentState(element, name, value, replayAfterHydration);
     return;
   }
@@ -2866,11 +2842,10 @@ function findSSRSlotRef(
 
 /** Create an AttrBinding from compiled metadata. */
 function makeAttr(el: Element, entry: CompiledAttrMeta, scope?: ScopeFrame): AttrBinding {
-  const name = entry[0];
-  const kind = entry[1];
-  if (kind === ATTR_KIND_BOOLEAN) return { element: el, name, kind, condition: entry[2] as CompiledCondition, scope };
-  if (kind === ATTR_KIND_TEMPLATE) return { element: el, name, kind, parts: entry[2] as CompiledAttrPart[], scope };
-  return { element: el, name, kind: kind as number, path: (entry[2] as string) || '', scope };
+  const [name, kind, operand] = entry;
+  if (kind === ATTR_KIND_BOOLEAN) return { element: el, name, kind, condition: operand as CompiledCondition, scope };
+  if (kind === ATTR_KIND_TEMPLATE) return { element: el, name, kind, parts: operand as CompiledAttrPart[], scope };
+  return { element: el, name, kind, path: (operand as string) || '', scope };
 }
 
 function makeRawText(
@@ -2929,15 +2904,6 @@ function blockUnupgradedAttribute(element: Element): void {
   if (!(element instanceof TemplateElement) && isUnupgradedWebUITarget(element)) {
     blockRenderWork(element, 'the component has not upgraded');
   }
-}
-
-function patchLiveAttribute(
-  element: Element, name: 'checked' | 'selected' | 'value', value: unknown, text: string,
-): void {
-  const target = element as Element & { value: string; checked: boolean; selected: boolean };
-  if (name === 'value') {
-    if (target.value !== text) target.value = text;
-  } else target[name] = !!value && value !== 'false' && value !== '0';
 }
 
 /** Swap one live range in every owner that shares its DOM container. */

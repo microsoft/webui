@@ -1,0 +1,19 @@
+<select aria-label="Choice">
+  <for each="choice in choices">
+    <option value="{{choice.value}}" ?selected="{{choice.value == selected}}">{{choice.label}}</option>
+  </for>
+</select>
+<select aria-label="Keyed choice">
+  <for each="choice in choices">
+    <option key="{{choice.value}}" value="{{choice.value}}" ?selected="{{choice.value == selected}}">{{choice.label}}</option>
+  </for>
+</select>
+<for each="choice in choices">
+  <label>{{choice.label}} enabled <input type="checkbox" ?checked="{{choice.enabled}}" value="{{choice.submitValue}}"></label>
+  <label>{{choice.label}} draft <input value="{{choice.draft}}"></label>
+</for>
+<button @click="{updateUnrelated()}">Update unrelated state</button>
+<button @click="{refreshChoices()}">Refresh choices</button>
+<button @click="{relabelChoices()}">Relabel choices</button>
+<button @click="{changeModel()}">Change model</button>
+<output aria-label="Revision">{{revision}}</output>

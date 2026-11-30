@@ -1,0 +1,8 @@
+{
+  "selected": "alpha",
+  "revision": 0,
+  "choices": [
+    { "value": "alpha", "label": "Alpha", "enabled": false, "draft": "Initial", "submitValue": "alpha" },
+    { "value": "beta", "label": "Beta", "enabled": false, "draft": "Other", "submitValue": "beta" }
+  ]
+}
