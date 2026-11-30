@@ -333,7 +333,6 @@ function queuePendingParentState(
   value: unknown,
   replayAfterHydration: boolean,
 ): void {
-  blockRenderWork(element, 'the component definition has not loaded');
   let pending = pendingParentStateByElement.get(element);
   if (!pending) {
     pending = {
@@ -344,6 +343,8 @@ function queuePendingParentState(
   pending.values[name] = value;
   if (replayAfterHydration) {
     (pending.replay ??= new Set()).add(name);
+    // SSR seeding supplies values for DOM that has already rendered.
+    blockRenderWork(element, 'the component definition has not loaded');
   }
 }
 
@@ -1504,12 +1505,13 @@ export class TemplateElement extends HTMLElement {
    * for event arguments and to reconcile those bindings.
    *
    * Parent bindings take precedence over page state and also initialize plain
-   * properties. Neither source schedules updates before bindings are wired.
+   * properties. Newer writes made while deferred take precedence over both.
+   * Neither source schedules updates before bindings are wired.
    */
   private $applyInitialState(state: Record<string, unknown> | undefined, fromParent = false): void {
     if (!state || typeof state !== 'object') return;
     const observableNames = this.$observableNames();
-    const deferredWrites = fromParent ? undefined : this.$deferredWrites;
+    const deferredWrites = this.$deferredWrites;
     const keys = Object.keys(state);
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
