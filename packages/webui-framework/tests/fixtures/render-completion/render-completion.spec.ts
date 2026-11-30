@@ -26,6 +26,41 @@ test('a reactive assignment and completion are sufficient to focus a revealed re
   await expect(page.getByRole('button', { name: 'Continue', exact: true })).toBeFocused();
 });
 
+test('SSR property seeding does not block completion on a defined scriptless child', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/render-completion/fixture.html');
+  await page.evaluate(async () => { await customElements.whenDefined('test-completion-list'); });
+
+  const parent = page.locator('test-completion-notice');
+  const items = parent.getByRole('listitem');
+  await expect(items).toHaveText(['First', 'Second']);
+  await parent.getByRole('button', { name: 'Show notice' }).click();
+  await expect(parent.getByRole('status')).toHaveText('Notice');
+  await parent.evaluate(async element => {
+    const completion = (element as HTMLElement & { completion?: Promise<void> }).completion;
+    if (!completion) throw new Error('The click did not request render completion');
+    await completion;
+  });
+  await expect(items).toHaveText(['First', 'Second']);
+  expect(errors).toEqual([]);
+});
+
+test('the first live property write supersedes scriptless SSR property seeding', async ({ page }) => {
+  await page.goto('/render-completion/fixture.html');
+  await page.evaluate(async () => { await customElements.whenDefined('test-completion-list'); });
+
+  const parent = page.locator('test-completion-notice');
+  const items = await parent.evaluate(async element => {
+    const host = element as HTMLElement & { items: string[]; $whenRendered(): Promise<void> };
+    host.items = ['Updated'];
+    await host.$whenRendered();
+    const list = host.shadowRoot!.querySelector('test-completion-list')!;
+    return Array.from(list.shadowRoot!.querySelectorAll('li'), item => item.textContent);
+  });
+  expect(items).toEqual(['Updated']);
+});
+
 test('only completion is exposed as a public rendering control', async ({ page }) => {
   await page.goto('/render-completion/fixture.html');
   const controls = await page.evaluate(() => {

@@ -11,5 +11,7 @@
   "showUnloaded": false,
   "showAction": false,
   "payload": { "label": "loaded" },
-  "note": "initial"
+  "note": "initial",
+  "items": ["First", "Second"],
+  "notice": false
 }
