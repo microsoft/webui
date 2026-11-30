@@ -217,11 +217,10 @@ test('installation keeps first-page setup separate from deep integrations', asyn
   await page.goto(`${server.origin}/webui/start/installation/`);
   const content = page.locator('.doc-content');
   await expect(content.getByRole('heading', { level: 2 })).toHaveText([
-    'Scaffold an application #',
-    'Native toolchain #', 'Package-managed lesson setup #',
+    'Set up the lesson project #',
     'Verify the CLI #', 'Create your first page #',
-    'Installation policies #', 'Deep integrations #', 'Add what your app needs #',
-    'AI coding agents #',
+    'Native toolchain #', 'Choose a backend #',
+    'AI coding agents #', 'Next steps #', 'Installation policies #',
   ]);
   for (const host of ['rust', 'node', 'dotnet', 'python', 'ffi', 'wasm']) {
     await expect(content.locator(`a[href="/webui/build/integrations/${host}"]`).first()).toBeVisible();
