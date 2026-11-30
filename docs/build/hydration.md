@@ -54,15 +54,18 @@ export class UserCard extends WebUIElement {
 UserCard.define('user-card');
 ```
 
-Only `@observable` and `@attr` fields are eligible for exact initial state
-projection. Ordinary template values already exist in the rendered HTML and do
-not need to enter browser state just because the component has an event handler,
-`w-ref`, lifecycle method, or imperative API.
+Exact initial state projection includes `@observable` and `@attr` fields,
+and the template state needed by event arguments. For example, an argument
+`project.id` inside a repeat carries the ID and fields the client needs to keep
+that repeat working, not every field in each project. Passing `project`
+instead passes the whole item. Authored `@observable` and `@attr` values stay
+whole. Ordinary display-only roots already exist in the rendered HTML and do
+not enter initial state just because a component has interactivity.
 Moving the same hydrated component within one JavaScript turn preserves those
 rendered values and applies any pending reactive changes.
 
-An authored component with no decorators can therefore wire its behavior
-without adding any startup state.
+An authored component with no decorators or state-valued event arguments can
+therefore wire its behavior without adding any startup state.
 
 For a normal buffered page, load authored component definitions with a
 parser-inserted, non-async ES module script or a classic `defer` script. If a
@@ -445,72 +448,65 @@ Trusted Types also does not sanitize HTML already delivered by the server.
 
 ## Build-Time State Projection
 
-Native application builds include state projection. Use `webui app build`
-to compile browser code and produce the matching protocol in one pipeline.
-Custom Node build hosts can use `bundleClient()` and pass its native proof to
-WebUI finalization.
-
-Projection includes inherited `@observable` and `@attr` fields, including
-those from statically analyzable class factories such as
-`class Card extends withCounter(WebUIElement) {}`. Not every valid JavaScript
-factory is analyzable: if the compiler cannot prove the exact state keys, the
-projection build reports an error rather than dropping inherited state.
-
-```js
-// build-client.mjs
-import { bundleClient } from '@microsoft/webui/build.js';
-
-await bundleClient({
-  project: process.cwd(),
-  entries: { index: 'src/index.ts' },
-  outDir: 'dist',
-});
-```
-
-Run the client build once, then give its manifest to WebUI:
+State projection is automatic with the WebUI plugin. Keep using your own
+bundler, such as esbuild, Rspack, or Webpack, for browser code:
 
 ```bash
-node build-client.mjs
-webui build ./src \
-  --plugin=webui \
-  --projection-manifest ./dist/webui-projection.json \
-  --out ./dist
+webui build ./src --out ./dist --plugin=webui
 ```
 
-Do not edit the generated manifest. Re-run the client build whenever its inputs
-or outputs change, then rebuild the protocol.
+No bundler plugin or projection file is needed. The build does not bundle or
+rewrite your JavaScript. Rebuild both the protocol and your browser bundle
+when you change component source, and deploy them together. If a package
+ships separately compiled browser code, build that output from the same
+source revision WebUI analyzes. A stale package `dist` can need different
+state than the source declares.
 
-Behavior is intentionally strict:
+For automatic projection, put the class in the template's same-named `.ts` or
+`.js` file, not both. Register it once with a top-level `Class.define('tag')`
+or `customElements.define('tag', Class)` call. Import `WebUIElement`,
+`observable`, and `attr` from `@microsoft/webui-framework`; named aliases and
+namespace imports work. Inherited fields can be inferred through explicit
+relative `.ts` or `.js` imports in the app source tree (or the script's
+directory for external components). A `.js` specifier can refer to its `.ts`
+source when there is no competing JavaScript file.
 
-- With no manifest, the build remains correct and sends full state. Projection
-  is disabled rather than guessed.
-- Once any manifest is supplied, every scripted component compiled into the
-  protocol must have exactly one entry. Missing coverage fails with
-  `PROJ-B001`.
-- Shared controls supplied through `--components` remain application-owned
-  bundles. If they are external to the main bundle, build them separately and
-  pass each manifest fragment with another `--projection-manifest`.
-- Stale source inputs or outputs fail the WebUI build. Re-run the client
-  bundler before rebuilding the protocol.
-- `@attr` entries use JavaScript property names. During hydration, an existing
-  SSR host attribute wins; projected state seeds the property only when that
-  attribute is absent.
+Use the same component source and preserve its registrations, inheritance,
+and decorators in the browser bundle. Declare reactive state on the class
+rather than applying decorators at runtime, and pass inline static options to
+`@attr(...)`. Do not replace component registration methods or patch the
+built-in APIs used by decorators. WebUI can project through a custom
+field or method decorator when it can prove that decorator leaves reactive
+state unchanged. For example, a decorator can record a member name in a
+private `WeakMap`, or return an unchanged method descriptor. A plain WebUI
+build doesn't execute decorators or infer the effects of arbitrary calls,
+aliases, custom loaders, or registration code. If it cannot prove a
+component's state needs, it warns (`PROJ-B003`) and retains full state for
+responses that need that component rather than dropping fields. A component
+with no state fields can still project to an empty object.
 
-The native bundler owns entry points, splitting, output naming and the exact
-source/output proof. There is no separate JavaScript projection compiler or
-adapter to configure. See [single-compilation builds](/build/integrations/node#single-compilation-builds)
-when your browser entry imports generated lazy or component modules.
+Alternatively, `webui app build` manages both browser bundling and the
+matching protocol, including preload hints derived from the emitted chunks.
+See [single-compilation builds](/build/integrations/node#single-compilation-builds)
+if your entry imports generated lazy or component modules.
 
 ## State Sent to the Browser
 
-With validated projection manifests, the initial page includes only
-`@observable` and `@attr` values needed by authored components on the active
-route. Template values used only for server rendering stay out of browser
-state. Without manifests, WebUI preserves full state for compatibility and
-correctness.
+For components with proven state surfaces, the initial page includes whole
+`@observable` and `@attr` values needed on the active route, plus the fields
+needed by template event arguments. Template values used only for server
+rendering stay out of browser state unless a selected value is also needed for
+client rendering. Closed lazy regions do not add initial event state.
+Projected `@attr` fields use JavaScript property names; an existing SSR host
+attribute still wins during hydration.
 
-Later soft navigations include the values needed to render the destination
-components. Inactive sibling routes do not enlarge either payload. If the
+For example, `open(note.body.length)` can receive the UTF-8 byte count
+without sending the text of a long note. Pass `note.body` instead if the
+handler needs the text itself. Authored observable and attribute values
+are not replaced with lengths.
+
+Later soft navigations also include the template state needed to render the
+destination components. Inactive sibling routes do not enlarge either payload. If the
 initial page needs no client state, WebUI writes:
 
 ```json

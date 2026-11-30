@@ -1143,7 +1143,9 @@ identifier is falsy, so `path` is false and `!path` is true. No error.
 
 **Route-scoped state.** Each route handler should return only the keys that
 route's template binds to. Sending full app state on every route wastes
-bandwidth and render time.
+bandwidth and render time. With exact projection, event-only arguments such as
+`choose(shell.id)` need not send the whole `shell`. Authored navigation keys
+and roots used to render the route still carry their whole values.
 
 ### Reserved `$webui` state
 
@@ -1440,9 +1442,16 @@ Other Hosts are rejected before the app or API proxy handles them. See the
 
 Use the [CLI reference](/reference/cli/) for CSS/DOM modes, component discovery,
 asset bases, generated assets, and shutdown options rather than guessing flags.
-For generated modules plus state projection, follow the
+`--plugin=webui` automatically projects state from the same-named component
+script and its `@observable` / `@attr` declarations. Keep your own bundler;
+no manifest or bundler plugin is required. Unproven component source,
+including custom decorators with unknown effects, keeps full state with a
+build warning. Use inline static `@attr` options instead of calling helpers
+when the class is defined. Build the protocol and browser outputs (including package
+`dist`) from matching source revisions. See
+[state projection](/build/hydration#build-time-state-projection).
+If the browser entry imports generated modules, use the
 [single-compilation build pipeline](/build/integrations/node#single-compilation-builds).
-Projection is optional; rebuild its manifest whenever client inputs change.
 
 For custom Node hosts, import `Protocol`, streaming APIs, and runtime types
 from `@microsoft/webui`. Build scripts import `build`, `prepareBuild`,
@@ -1453,8 +1462,8 @@ other addon. CLI installation stays the same. See
 
 Authoring mistakes fail the build with a structured diagnostic carrying a stable
 code, source location, snippet, and a `help:` fix. Branch on the `code`, never
-the message. `--format json` emits one JSON object per error or native browser
-build warning on stdout.
+the message. `--format json` emits one JSON object per error, state-projection
+fallback warning, or native browser build warning on stdout.
 
 ### Desktop apps
 

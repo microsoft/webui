@@ -160,7 +160,7 @@ def test_partial_and_component_template_payloads_are_json_bytes(renderer: Render
 
 def test_current_fixture_preserves_exact_template_metadata(renderer: Renderer) -> None:
     expected = {
-        "v": 4,
+        "v": 5,
         "h": '<p class="message"></p>',
         "l": [3, 1],
         "tx": [[[1, 0], ["Hello, ", ["name"], "!"]]],
@@ -168,7 +168,6 @@ def test_current_fixture_preserves_exact_template_metadata(renderer: Renderer) -
         "sd": 1,
         "th": 1,
         "tr": ["name"],
-        "ta": ["name"],
     }
     resources = json.loads(renderer.render_component_templates("greeting-card"))
     assert resources["templates"] == {"greeting-card": expected}

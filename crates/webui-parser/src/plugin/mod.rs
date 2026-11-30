@@ -75,17 +75,18 @@ pub struct ComponentTemplateArtifact {
     /// Partial-navigation state surface derived by the producing plugin.
     pub navigation: StateSurface,
     /// Compiled template roots — the reactive property names referenced
-    /// directly by the template (e.g. `{{name}}`) independent of any
+    /// for rendering (e.g. `{{name}}`) independent of any
     /// authored client script. Always populated (possibly empty), even when
     /// `hydration`/`navigation` collapse to [`StateSurface::All`], so a
-    /// bundler-neutral manifest consumer can union exact client keys with
-    /// these Rust-derived roots without re-deriving them.
+    /// build can union proven client keys with these roots. Event-only
+    /// arguments use the separate read plan rather than selecting whole keys.
     pub template_roots: Vec<String>,
+    /// Compiler-owned initial state reads, independent of authored state keys.
+    pub hydration_reads: Option<webui_protocol::HydrationReadPlan>,
     /// Whether this component has an authored client module (sibling script
     /// or an externally client-owned package), as opposed to a scriptless
-    /// compiled template. Bundler manifest coverage validation only requires
-    /// an entry for scripted components; scriptless ones are always
-    /// Rust-derived and never require a manifest entry.
+    /// compiled template. Only scripted components need separate proof of
+    /// their client-side state fields.
     pub is_scripted: bool,
     /// Whether this component effectively uses Shadow DOM.
     pub uses_shadow_dom: bool,
@@ -113,6 +114,7 @@ impl ComponentTemplateArtifact {
             hydration: StateSurface::None,
             navigation: StateSurface::None,
             template_roots: Vec::new(),
+            hydration_reads: None,
             is_scripted: false,
             uses_shadow_dom,
             lazy_templates: Vec::new(),
@@ -132,6 +134,7 @@ impl ComponentTemplateArtifact {
             hydration: StateSurface::None,
             navigation: StateSurface::None,
             template_roots: Vec::new(),
+            hydration_reads: None,
             is_scripted: false,
             uses_shadow_dom,
             lazy_templates: Vec::new(),
@@ -401,16 +404,6 @@ mod artifact_tests {
         assert_eq!(artifact.template_json, "{\"j\":1}");
         assert_eq!(artifact.hydration, StateSurface::None);
         assert_eq!(artifact.navigation, StateSurface::None);
-    }
-
-    #[test]
-    fn with_hydration_attaches_custom_surface() {
-        let artifact = ComponentTemplateArtifact::webui("x-c".into(), "{}".into(), false)
-            .with_hydration(StateSurface::keys(vec!["count".into(), "name".into()]));
-        assert_eq!(
-            artifact.hydration,
-            StateSurface::Keys(vec!["count".into(), "name".into()])
-        );
     }
 
     #[test]

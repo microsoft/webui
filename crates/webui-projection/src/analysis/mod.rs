@@ -2,7 +2,10 @@
 // Licensed under the MIT license.
 
 mod classes;
+mod decorators;
+mod effects;
 use classes::{class_binding, function_binding};
+pub(super) use decorators::Effect as DecoratorEffect;
 
 use std::collections::HashMap;
 
@@ -24,8 +27,11 @@ pub(super) enum Value {
         callee: NodeId,
         arguments: Vec<NodeId>,
         valid: bool,
+        literal_arguments: bool,
+        static_options: bool,
     },
     Class,
+    NeutralDecorator(DecoratorEffect),
     Alias(NodeId),
     Other,
 }
@@ -68,7 +74,9 @@ pub(super) struct Property {
 pub(super) struct Class {
     pub base: Option<NodeId>,
     pub properties: Vec<Property>,
+    pub method_decorators: Vec<NodeId>,
     pub valid_factory: bool,
+    pub source_identity_preserved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +84,7 @@ pub(super) struct Definition {
     pub class: NodeId,
     pub tag: Option<String>,
     pub arguments_valid: bool,
+    pub top_level: bool,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +95,15 @@ pub(super) struct Analysis {
     pub values: HashMap<NodeId, Value>,
     pub classes: HashMap<NodeId, Class>,
     pub definitions: Vec<Definition>,
+    pub unproven_define: bool,
+    pub runtime_references: Vec<RuntimeReference>,
+    pub inert_arguments: std::collections::HashSet<NodeId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RuntimeReference {
+    pub value: NodeId,
+    pub static_receiver: bool,
 }
 
 pub(super) fn supported(module: &str) -> bool {
@@ -101,6 +119,7 @@ pub(super) fn parse(
     module: &str,
     source: &str,
     syntax: Option<crate::ScriptSyntax>,
+    source_only: bool,
 ) -> Result<Analysis, ProjectionDiagnostic> {
     let allocator = Allocator::default();
     let inferred = SourceType::from_path(module).unwrap_or_default();
@@ -145,10 +164,16 @@ pub(super) fn parse(
     }
     let semantic = built.semantic;
     let mut result = Analysis::default();
+    let mut decorators = (source_only
+        && !semantic.scoping().root_scope_flags().contains_direct_eval())
+    .then(|| decorators::Proof::new(&semantic));
     for node in semantic.nodes().iter() {
-        let value = value(node.kind(), &semantic);
+        let value = value(node.kind(), &semantic, decorators.as_mut());
         if !matches!(value, Value::Other) {
             result.values.insert(node.id(), value);
+        }
+        if source_only {
+            effects::collect(node.kind(), node.id(), &semantic, &mut result);
         }
         match node.kind() {
             AstKind::ImportDeclaration(import) => {
@@ -165,7 +190,17 @@ pub(super) fn parse(
             }
             AstKind::Class(class) => class_binding(class, &semantic, &mut result),
             AstKind::Function(function) => function_binding(function, &semantic, &mut result),
-            AstKind::CallExpression(call) => definition(call, &semantic, &mut result),
+            AstKind::CallExpression(call) => {
+                if source_only && call.arguments.len() > 1 {
+                    result.inert_arguments.extend(
+                        call.arguments
+                            .iter()
+                            .filter(|arg| effects::inert_factory_argument(arg, &semantic))
+                            .map(Argument::node_id),
+                    );
+                }
+                definition(call, &semantic, &mut result);
+            }
             AstKind::ExportDeclaration(export) => {
                 declaration_exports(&export.declaration, &mut result)
             }
@@ -258,7 +293,11 @@ fn reference_symbol(
         .and_then(|id| semantic.scoping().get_reference(id).symbol_id())
 }
 
-fn value(kind: AstKind<'_>, semantic: &Semantic<'_>) -> Value {
+fn value<'a>(
+    kind: AstKind<'a>,
+    semantic: &Semantic<'a>,
+    decorators: Option<&mut decorators::Proof<'_, 'a>>,
+) -> Value {
     match kind {
         AstKind::IdentifierReference(reference) => {
             reference_symbol(reference, semantic).map_or(Value::Global, Value::Symbol)
@@ -274,6 +313,17 @@ fn value(kind: AstKind<'_>, semantic: &Semantic<'_>) -> Value {
                     .arguments
                     .iter()
                     .any(|arg| matches!(arg, Argument::SpreadElement(_))),
+            literal_arguments: decorators.is_some()
+                && call.arguments.iter().all(decorators::literal_argument),
+            static_options: decorators.is_some()
+                && matches!(
+                    semantic.nodes().parent_kind(call.node_id.get()),
+                    AstKind::Decorator(_)
+                )
+                && call
+                    .arguments
+                    .iter()
+                    .all(|arg| arg.as_expression().is_some_and(effects::inert_initializer)),
         },
         AstKind::Class(_) => Value::Class,
         AstKind::ParenthesizedExpression(node) => Value::Alias(node.expression.node_id()),
@@ -282,7 +332,9 @@ fn value(kind: AstKind<'_>, semantic: &Semantic<'_>) -> Value {
         AstKind::TSNonNullExpression(node) => Value::Alias(node.expression.node_id()),
         AstKind::TSInstantiationExpression(node) => Value::Alias(node.expression.node_id()),
         AstKind::TSTypeAssertion(node) => Value::Alias(node.expression.node_id()),
-        _ => Value::Other,
+        _ => decorators
+            .and_then(|proof| proof.classify(kind))
+            .map_or(Value::Other, Value::NeutralDecorator),
     }
 }
 
@@ -371,6 +423,18 @@ fn definition(call: &CallExpression<'_>, semantic: &Semantic<'_>, result: &mut A
         class,
         tag,
         arguments_valid: call.arguments.len() == if custom { 2 } else { 1 },
+        top_level: !call.optional
+            && !member.optional
+            && matches!(
+                semantic.nodes().parent_kind(call.node_id.get()),
+                AstKind::ExpressionStatement(_)
+            )
+            && matches!(
+                semantic
+                    .nodes()
+                    .parent_kind(semantic.nodes().parent_id(call.node_id.get())),
+                AstKind::Program(_)
+            ),
     });
 }
 

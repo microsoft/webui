@@ -613,13 +613,15 @@ function createRenderObserver() {
   };
 
   function observeBlocked(element: Element, state: BlockedTarget): void {
-    for (const completion of opening) {
-      if (within(element, completion)) blockCompletion(completion, state, element);
-    }
+    // A write in a captured render can activate a dormant host synchronously.
     if (active) {
       for (const completion of active) {
-        if (within(element, completion)) blockCompletion(completion, state, element);
-        else (completion.blockers ??= new Set()).add(state);
+        (completion.blockers ??= new Set()).add(state);
+      }
+    }
+    for (const completion of opening) {
+      if (!active?.has(completion) && within(element, completion)) {
+        blockCompletion(completion, state, element);
       }
     }
   }

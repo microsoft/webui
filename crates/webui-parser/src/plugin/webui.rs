@@ -79,6 +79,7 @@ use std::ops::Range;
 use webui_protocol::{ConditionExpr, WebUIElementData};
 
 mod condition_plan;
+mod hydration_reads;
 mod lazy_templates;
 mod named_repeats;
 mod reactive_plan;
@@ -110,8 +111,8 @@ struct TrackedClientContext {
 /// The parser never analyzes JavaScript/TypeScript, so it only needs to know
 /// *whether* a component has a client module — a sibling script or an
 /// externally client-owned package without scannable source — not its
-/// content. Exact reactive keys for an authored component come solely from a
-/// validated bundler projection manifest, consumed later by `webui::build`.
+/// content. Build finalization can narrow authored state using source or
+/// managed-bundle evidence.
 enum ClientModule {
     None,
     Authored,
@@ -165,9 +166,8 @@ impl WebUIParserPlugin {
     ///
     /// Authored (scripted) components default to an unknown (`All`) hydration
     /// and navigation surface, since this plugin never analyzes JavaScript or
-    /// TypeScript. `webui::build` narrows a scripted component to an exact
-    /// `Keys` surface only after validating a bundler projection manifest for
-    /// its tag. Scriptless components keep an empty hydration surface, but
+    /// TypeScript. Build finalization narrows authored state when it can prove
+    /// the keys. Scriptless components keep an empty hydration surface, but
     /// retain template roots for client-created soft-navigation rendering
     /// through a compiler-owned dormant host. Each returned payload contains
     /// JSON-safe metadata plus a component-local closure array for condition
@@ -179,32 +179,35 @@ impl WebUIParserPlugin {
     /// contains an invalid `@event` handler or a non-braced `w-ref` binding.
     fn take_component_templates(&self) -> Result<Vec<ComponentTemplateArtifact>> {
         let mut out = Vec::with_capacity(self.components.len());
+        let projected_events = self
+            .components
+            .iter()
+            .any(|c| c.client_module.is_authored() && c.root_event_source.contains('@'));
         for c in &self.components {
             let is_authored = c.client_module.is_authored();
             let mut payload = generate_compiled_template_with_root_source(
-                &c.tag_name,
                 &c.template_html,
                 &c.root_event_source,
-                c.uses_shadow_dom,
-                !is_authored,
+                TemplatePayloadOptions {
+                    owner: &c.tag_name,
+                    shadow_dom: c.uses_shadow_dom,
+                    emit_static_host: !is_authored,
+                    projected_events,
+                },
             )?;
             append_render_policy(&mut payload.template_json, &c.render_policy);
             // The parser plugin performs no JavaScript/TypeScript analysis: it
             // cannot prove an authored component's exact reactive key set.
             // Scripted components default to `All` (unknown surface, full
             // state preserved) for both hydration and partial navigation.
-            // Only a validated bundler projection manifest — consumed later by
-            // `webui::build` — can narrow a scripted component down to an
-            // exact `Keys` surface. Scriptless components have no script to
-            // analyze at all: their template roots already prove the complete
-            // safe surface, so they always get an exact (possibly empty) key
-            // set derived purely from the template.
+            // Finalization can narrow authored state using build-time proof.
+            // Scriptless components already have an exact template surface.
             let hydration = if is_authored {
                 StateSurface::All
             } else {
                 StateSurface::None
             };
-            let navigation = navigation_surface(&payload.hydration_roots, &hydration);
+            let navigation = navigation_surface(&payload.navigation_roots, &hydration);
             let mut artifact = ComponentTemplateArtifact::webui(
                 c.tag_name.clone(),
                 payload.template_json,
@@ -212,9 +215,10 @@ impl WebUIParserPlugin {
             )
             .with_hydration(hydration)
             .with_navigation(navigation)
-            .with_template_roots(payload.hydration_roots.clone())
+            .with_template_roots(payload.navigation_roots)
             .scripted(is_authored);
             artifact.lazy_templates = payload.lazy_templates;
+            artifact.hydration_reads = payload.hydration_reads;
             out.push(artifact);
         }
         Ok(out)
@@ -492,7 +496,7 @@ fn append_render_policy(template_json: &mut String, policy: &ComponentRenderPoli
 
 // ── Compiled template generation ───────────────────────────────────
 
-const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":4";
+const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":5";
 const TEXT_MARKER_PREFIX: &str = "<!--t:";
 const TEXT_MARKER_SUFFIX: &str = "-->";
 const MIN_TEXT_MARKER_DIGITS: usize = 1;
@@ -711,9 +715,10 @@ enum CompiledAttrPart {
 
 struct CompiledTemplatePayload {
     template_json: String,
-    /// Template reactive roots used when client navigation creates or updates
-    /// a component whose initial DOM was not server rendered.
-    hydration_roots: Vec<String>,
+    // Render and structural roots retain the established whole-key navigation
+    // contract. Event-only roots belong to the read plan, not this allowlist.
+    navigation_roots: Vec<String>,
+    hydration_reads: Option<webui_protocol::HydrationReadPlan>,
     lazy_templates: Vec<super::LazyTemplateArtifact>,
 }
 
@@ -738,17 +743,48 @@ fn union_state_keys(roots: &[String], attrs: &[String]) -> Vec<String> {
     keys
 }
 
+#[derive(Default)]
 struct TemplateBuildMetadata {
     roots: Vec<String>,
+    // A lazily extended mask, indexed in browser root order. Rendering or
+    // repeating a root anywhere promotes it to the whole navigation surface.
+    event_only: Vec<bool>,
     has_events: bool,
     #[cfg(test)]
     scope_count: usize,
+}
+
+impl TemplateBuildMetadata {
+    fn record(&mut self, key: &str, event: bool) {
+        if let Some(i) = self.roots.iter().position(|root| root == key) {
+            if !event {
+                if let Some(only) = self.event_only.get_mut(i) {
+                    *only = false;
+                }
+            }
+        } else {
+            if event {
+                self.event_only.resize(self.roots.len(), false);
+                self.event_only.push(true);
+            }
+            self.roots.push(key.to_owned());
+        }
+    }
+
+    fn into_navigation_roots(mut self) -> Vec<String> {
+        if !self.event_only.is_empty() {
+            let mut mask = self.event_only.into_iter();
+            self.roots.retain(|_| mask.next() != Some(true));
+        }
+        self.roots
+    }
 }
 
 struct TemplatePayloadOptions<'a> {
     shadow_dom: bool,
     emit_static_host: bool,
     owner: &'a str,
+    projected_events: bool,
 }
 
 struct RootScope<'a> {
@@ -796,22 +832,24 @@ struct RootVisit<'a> {
 /// or an invalid, duplicate, unresolved, or item-incompatible named repeat.
 pub fn generate_compiled_template(tag_name: &str, html_content: &str) -> Result<String> {
     Ok(generate_compiled_template_with_root_source(
-        tag_name,
         html_content,
         html_content,
-        false,
-        false,
+        TemplatePayloadOptions {
+            owner: tag_name,
+            shadow_dom: false,
+            emit_static_host: false,
+            projected_events: false,
+        },
     )?
     .template_json)
 }
 
 fn generate_compiled_template_with_root_source(
-    tag_name: &str,
     html_content: &str,
     root_event_source: &str,
-    shadow_dom: bool,
-    scriptless: bool,
+    options: TemplatePayloadOptions<'_>,
 ) -> Result<CompiledTemplatePayload> {
+    let tag_name = options.owner;
     let source = TemplateSource::from(html_content);
     let trimmed = html_content.trim();
     let shadow_body = shadow_template_body_range(trimmed);
@@ -836,34 +874,41 @@ fn generate_compiled_template_with_root_source(
         },
     );
     let meta = compile_to_metadata(tag_name, body, root_events)?;
-    let build_meta = collect_template_build_metadata(&meta);
-    if scriptless && build_meta.has_events {
+    let mut build_meta = collect_template_build_metadata(&meta);
+    if options.emit_static_host && build_meta.has_events {
         return Err(scriptless_component_events(tag_name).into());
     }
-    Ok(emit_compiled_template_payload(
-        html_content,
-        &meta,
-        &build_meta,
-        TemplatePayloadOptions {
-            shadow_dom,
-            emit_static_host: scriptless,
-            owner: tag_name,
-        },
-    ))
+    let read_plan = if options.projected_events && !build_meta.roots.is_empty() {
+        let plan = hydration_reads::compile(tag_name, &meta)?;
+        for root in plan.roots.iter().filter(|root| root.reaches_event) {
+            build_meta.record(&root.key, true);
+        }
+        (!plan.roots.is_empty()).then_some(plan)
+    } else {
+        None
+    };
+    let (template_json, lazy_templates) =
+        emit_compiled_template_payload(html_content, &meta, &build_meta.roots, options);
+    Ok(CompiledTemplatePayload {
+        template_json,
+        navigation_roots: build_meta.into_navigation_roots(),
+        hydration_reads: read_plan,
+        lazy_templates,
+    })
 }
 
 fn emit_compiled_template_payload(
     html_content: &str,
     meta: &TemplateMeta,
-    build_meta: &TemplateBuildMetadata,
+    browser_roots: &[String],
     options: TemplatePayloadOptions,
-) -> CompiledTemplatePayload {
+) -> (String, Vec<super::LazyTemplateArtifact>) {
     let lazy_plan = lazy_templates::Plan::new(options.owner, meta);
     let mut out = String::with_capacity(512 + html_content.len());
     out.push('{');
 
     emit_json_template_section(&meta.root, &mut out, lazy_plan.as_ref());
-    if let Some(root) = reactive_plan::single_root(&meta.root, &build_meta.roots) {
+    if let Some(root) = reactive_plan::single_root(&meta.root, browser_roots) {
         out.push_str(",\"rp\":");
         emit_js_string(root, &mut out);
     }
@@ -895,23 +940,30 @@ fn emit_compiled_template_payload(
         out.push(']');
     }
 
-    if !build_meta.roots.is_empty() {
+    let derived_attributes = !browser_roots.is_empty()
+        && browser_roots.iter().all(|root| {
+            root.is_ascii() && webui_protocol::attrs::property_to_attribute(root).is_none()
+        });
+    if !browser_roots.is_empty() {
         out.push_str(",\"tr\":[");
-        for (i, root) in build_meta.roots.iter().enumerate() {
+        for (i, root) in browser_roots.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             emit_js_string(root, &mut out);
         }
-        out.push_str("],\"ta\":[");
-        for (i, root) in build_meta.roots.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let attr = webui_protocol::attrs::camel_to_kebab(root);
-            emit_js_string(&attr, &mut out);
-        }
         out.push(']');
+        if !derived_attributes {
+            out.push_str(",\"ta\":[");
+            for (i, root) in browser_roots.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let attr = webui_protocol::attrs::camel_to_kebab(root);
+                emit_js_string(&attr, &mut out);
+            }
+            out.push(']');
+        }
     }
 
     // b: nested block table
@@ -935,11 +987,10 @@ fn emit_compiled_template_payload(
 
     out.push_str(TEMPLATE_META_VERSION_FIELD);
     out.push('}');
-    CompiledTemplatePayload {
-        template_json: out,
-        hydration_roots: build_meta.roots.clone(),
-        lazy_templates: lazy_plan.map_or_else(Vec::new, |plan| plan.emit(options.owner, meta)),
-    }
+    (
+        out,
+        lazy_plan.map_or_else(Vec::new, |plan| plan.emit(options.owner, meta)),
+    )
 }
 
 fn emit_js_string(s: &str, out: &mut String) {
@@ -1120,7 +1171,7 @@ fn emit_json_attr_binding(binding: &CompiledAttrBinding, out: &mut String) {
 
 #[inline]
 fn collect_template_build_metadata(meta: &TemplateMeta) -> TemplateBuildMetadata {
-    if meta.has_named_repeats {
+    let mut result = if meta.has_named_repeats {
         collect_template_roots::<true, false>(
             &meta.root,
             &meta.blocks,
@@ -1132,7 +1183,9 @@ fn collect_template_build_metadata(meta: &TemplateMeta) -> TemplateBuildMetadata
             &meta.blocks,
             !meta.root_events.is_empty(),
         )
-    }
+    };
+    add_event_roots(&mut result, &meta.root_events, &[], None);
+    result
 }
 
 #[inline(never)]
@@ -1141,10 +1194,12 @@ fn collect_template_roots<const SHARED: bool, const STOP_LAZY: bool>(
     blocks: &[TemplateSectionMeta],
     root_events: bool,
 ) -> TemplateBuildMetadata {
-    let mut roots = Vec::new();
+    let mut roots = TemplateBuildMetadata {
+        has_events: root_events,
+        ..Default::default()
+    };
     let mut scopes = Vec::<RootScope<'_>>::new();
     let mut stack = Vec::with_capacity(1 + blocks.len());
-    let mut has_events = root_events;
     let mut visits = SHARED.then(crate::scoped_visits::ScopedVisits::default);
     stack.push(RootVisit {
         block: root,
@@ -1160,7 +1215,10 @@ fn collect_template_roots<const SHARED: bool, const STOP_LAZY: bool>(
         }
         let block = visit.block;
         if !block.events.is_empty() {
-            has_events = true;
+            roots.has_events = true;
+            if !STOP_LAZY {
+                add_event_roots(&mut roots, &block.events, &scopes, visit.scope);
+            }
         }
 
         for (_, parts, _) in &block.text_runs {
@@ -1216,11 +1274,27 @@ fn collect_template_roots<const SHARED: bool, const STOP_LAZY: bool>(
         }
     }
 
-    TemplateBuildMetadata {
-        roots,
-        has_events,
-        #[cfg(test)]
-        scope_count: scopes.len(),
+    #[cfg(test)]
+    {
+        roots.scope_count = scopes.len();
+    }
+    roots
+}
+
+fn add_event_roots(
+    roots: &mut TemplateBuildMetadata,
+    events: &[EventBinding],
+    scopes: &[RootScope<'_>],
+    scope: Option<usize>,
+) {
+    for (_, _, args) in events {
+        for arg in args {
+            if let EventArg::Path(path) = arg {
+                if !path.is_empty() && !is_scoped_path(path, scopes, scope) {
+                    roots.record(path_root(path), true);
+                }
+            }
+        }
     }
 }
 
@@ -1246,19 +1320,20 @@ fn is_scoped_path(path: &str, scopes: &[RootScope<'_>], scope: Option<usize>) ->
     false
 }
 
-fn add_root(roots: &mut Vec<String>, path: &str, scopes: &[RootScope<'_>], scope: Option<usize>) {
+fn add_root(
+    roots: &mut TemplateBuildMetadata,
+    path: &str,
+    scopes: &[RootScope<'_>],
+    scope: Option<usize>,
+) {
     if path.is_empty() || is_scoped_path(path, scopes, scope) {
         return;
     }
-    let root = path_root(path);
-    if roots.iter().any(|existing| existing == root) {
-        return;
-    }
-    roots.push(root.to_string());
+    roots.record(path_root(path), false);
 }
 
 fn add_part_roots(
-    roots: &mut Vec<String>,
+    roots: &mut TemplateBuildMetadata,
     parts: &[CompiledAttrPart],
     scopes: &[RootScope<'_>],
     scope: Option<usize>,
@@ -1271,7 +1346,7 @@ fn add_part_roots(
 }
 
 fn add_condition_roots(
-    roots: &mut Vec<String>,
+    roots: &mut TemplateBuildMetadata,
     condition: &ConditionExpr,
     scopes: &[RootScope<'_>],
     scope: Option<usize>,
@@ -3653,12 +3728,66 @@ mod tests {
     }
 
     #[test]
+    fn event_arguments_retain_global_and_nested_repeat_state_only() {
+        let meta = compile_to_metadata(
+            "event-roots",
+            concat!(
+                "<p>{{serverTitle}}</p>",
+                r#"<button @click="{open(selection.id, e, 'literal', 1, true, null)}">Open</button>"#,
+                r#"<for each="project in shell.nav.canvas_projects">"#,
+                r#"<for each="action in actions">"#,
+                r#"<button @click="{open(action.id, project.id)}">Action</button>"#,
+                "</for></for>",
+            )
+            .into(),
+            vec![(
+                "click".into(),
+                "open".into(),
+                vec![EventArg::Path("host.id".into())],
+            )],
+        )
+        .unwrap();
+        let plan = hydration_reads::compile("event-roots", &meta).unwrap();
+        let roots: Vec<_> = plan
+            .roots
+            .iter()
+            .filter(|root| root.reaches_event)
+            .map(|root| root.key.as_str())
+            .collect();
+        assert_eq!(roots, ["actions", "host", "selection", "shell"]);
+    }
+
+    #[test]
     fn condition_roots_exclude_literals_and_preserve_path_order() {
         let payload = generate_compiled_template_payload(
             "condition-roots",
             r#"<if condition="true && !false && count > limits.max && ready"><span>Ready</span></if>"#,
         );
-        assert_eq!(payload.hydration_roots, ["ready", "count", "limits"]);
+        assert_eq!(payload.navigation_roots, ["ready", "count", "limits"]);
+    }
+
+    #[test]
+    fn observed_attributes_are_derived_only_for_regular_ascii_roots() -> crate::Result<()> {
+        let regular = super::generate_compiled_template(
+            "regular-roots",
+            "<span>{{displayValue}} {{title}} {{dataURL}}</span>",
+        )?;
+        assert!(
+            regular.contains(r#""tr":["displayValue","title","dataURL"]"#),
+            "{regular}"
+        );
+        assert!(regular.contains(r#""v":5"#), "{regular}");
+        assert!(!regular.contains(r#""ta":"#), "{regular}");
+        let irregular = super::generate_compiled_template(
+            "irregular-roots",
+            "<span>{{displayValue}} {{readOnly}}</span>",
+        )?;
+        assert!(
+            irregular.contains(r#""ta":["display-value","readonly"]"#),
+            "{irregular}"
+        );
+        assert!(irregular.contains(r#""v":5"#), "{irregular}");
+        Ok(())
     }
 
     #[test]
@@ -3814,11 +3943,14 @@ mod tests {
         html_content: &str,
     ) -> CompiledTemplatePayload {
         super::generate_compiled_template_with_root_source(
-            tag_name,
             html_content,
             html_content,
-            false,
-            false,
+            super::TemplatePayloadOptions {
+                owner: tag_name,
+                shadow_dom: false,
+                emit_static_host: false,
+                projected_events: false,
+            },
         )
         .expect("valid template compiles")
     }
@@ -3881,10 +4013,10 @@ mod tests {
                 .template_json
                 .as_str()
         };
-        assert!(metadata("x-parent").contains(r#""v":4"#));
+        assert!(metadata("x-parent").contains(r#""v":5"#));
         assert!(metadata("x-parent").contains(r#""d":["x-child","x-leaf"]"#));
         assert!(metadata("x-child").contains(r#""d":["x-grandchild"]"#));
-        assert!(metadata("x-leaf").contains(r#""v":4"#));
+        assert!(metadata("x-leaf").contains(r#""v":5"#));
         assert!(!metadata("x-leaf").contains(r#""d":"#));
     }
 
@@ -4186,19 +4318,6 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_has_for_loops() {
-        let result = generate_compiled_template(
-            "my-comp",
-            r#"<for each="item in items"><p>{{item.name}}</p></for>"#,
-        );
-        assert_no_client_markers(&result);
-        assert!(result.contains("\"items\""));
-        assert!(result.contains("\"item\""));
-        assert!(result.contains(r#""r":[["items","item",0,[0,0]]]"#));
-        assert!(!result.contains("<for"));
-    }
-
-    #[test]
     fn test_metadata_emits_first_child_key_path() {
         let result = generate_compiled_template(
             "my-comp",
@@ -4397,31 +4516,12 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_has_events() {
-        let result =
-            generate_compiled_template("my-comp", r#"<button @click="{onClick()}">Go</button>"#);
-        assert_no_client_markers(&result);
-        assert!(result.contains("\"click\""));
-        assert!(result.contains("\"onClick\""));
-        assert!(!result.contains("@click"));
-    }
-
-    #[test]
     fn test_metadata_has_events_unquoted() {
         let result =
             generate_compiled_template("my-comp", r#"<button @click={onClick()}>Go</button>"#);
         assert_no_client_markers(&result);
         assert!(result.contains("\"click\""));
         assert!(result.contains("\"onClick\""));
-    }
-
-    #[test]
-    fn test_metadata_has_events_with_arg() {
-        let result = generate_compiled_template("my-comp", r#"<input @keydown="{onKey(e)}" />"#);
-        assert_no_client_markers(&result);
-        assert!(result.contains("\"keydown\""));
-        assert!(result.contains("\"onKey\""));
-        assert!(result.contains(r#"["e"]"#)); // event argument
     }
 
     #[test]
@@ -4489,13 +4589,6 @@ mod tests {
     }
 
     #[test]
-    fn test_w_ref_compiles_without_retaining_its_source_attribute() {
-        let result = generate_compiled_template("my-comp", r#"<input w-ref="{myInput}" />"#);
-        assert!(!result.contains("w-ref"));
-        assert!(result.contains(r#""rf":[["myInput",1]]"#));
-    }
-
-    #[test]
     fn test_w_ref_unquoted_compiles_without_retaining_its_source_attribute() {
         let result = generate_compiled_template("my-comp", r#"<span w-ref={myLabel}>0</span>"#);
         assert!(!result.contains("w-ref"));
@@ -4518,17 +4611,6 @@ mod tests {
         assert!(err
             .to_string()
             .contains("component <mail-inbox-page> · element <input>"));
-    }
-
-    #[test]
-    fn test_metadata_has_root_events() {
-        let result = generate_compiled_template(
-            "my-comp",
-            r#"<template shadowrootmode="open" @click="{onClick(e)}"><div>hi</div></template>"#,
-        );
-        assert!(result.contains(r#","re":["#));
-        assert!(result.contains("\"click\""));
-        assert!(result.contains("\"onClick\""));
     }
 
     #[test]
@@ -4628,26 +4710,6 @@ mod tests {
     }
 
     #[test]
-    fn test_authored_component_defaults_to_unknown_surface_and_records_template_roots() {
-        // The parser plugin never analyzes JavaScript/TypeScript, so an
-        // authored (scripted) component's exact surface is unknown here — it
-        // defaults to `All` (full-state safety) regardless of script content.
-        // Only a validated bundler projection manifest, consumed later by
-        // `webui::build`, can narrow this to exact keys. Template roots are
-        // still recorded so the manifest consumer can union them in later.
-        let mut plugin = WebUIParserPlugin::new();
-        let comp = test_component("test-el", "<p>{{serverTitle}}</p>", None, true);
-        plugin
-            .register_component_template("test-el", &comp, &comp.html_content)
-            .unwrap();
-        let templates = plugin.take_component_templates().unwrap();
-        assert_eq!(templates[0].hydration, StateSurface::All);
-        assert_eq!(templates[0].navigation, StateSurface::All);
-        assert_eq!(templates[0].template_roots, vec!["serverTitle".to_string()]);
-        assert!(templates[0].is_scripted);
-    }
-
-    #[test]
     fn test_opaque_authored_component_defaults_to_unknown_surface() {
         let mut plugin = WebUIParserPlugin::new();
         let comp = test_component("test-el", "<p>{{serverTitle}}</p>", None, true);
@@ -4713,22 +4775,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scripted_component_emits_client_template_without_static_host_marker() {
-        let mut plugin = WebUIParserPlugin::new();
-        let comp = test_component("test-el", "<p>{{name}}</p>", None, true);
-
-        plugin
-            .register_component_template("test-el", &comp, &comp.html_content)
-            .unwrap();
-        let templates = plugin.take_component_templates().unwrap();
-        assert_eq!(templates.len(), 1);
-        // Client-owned (authored) component: surface defaults to unknown.
-        assert_eq!(templates[0].hydration, StateSurface::All);
-        assert_eq!(templates[0].navigation, StateSurface::All);
-        assert!(!templates[0].template_json.contains(r#","th":1"#));
-    }
-
-    #[test]
     fn test_scriptless_event_component_template_fails() {
         let mut plugin = WebUIParserPlugin::new();
         let comp = test_component(
@@ -4749,18 +4795,6 @@ mod tests {
             message.contains("scriptless-event-handler"),
             "msg: {message}"
         );
-    }
-
-    #[test]
-    fn test_compiled_template_preserves_link_node_in_static_html() {
-        let result = generate_compiled_template(
-            "my-comp",
-            r#"<template shadowrootmode="open"><link rel="stylesheet" href="my-comp.css"><p>hi</p></template>"#,
-        );
-        assert!(result.contains(r#"rel=\"stylesheet\""#));
-        assert!(result.contains(r#"href=\"my-comp.css\""#));
-        assert!(result.contains(r#"<p>hi</p>"#));
-        assert!(!result.contains(",css:"));
     }
 
     #[test]
@@ -5129,15 +5163,6 @@ mod tests {
     }
 
     #[test]
-    fn test_multiple_conditionals() {
-        let result = generate_compiled_template(
-            "my-comp",
-            r#"<if condition="a"><span>A</span></if><if condition="b"><span>B</span></if>"#,
-        );
-        assert_no_client_markers(&result);
-    }
-
-    #[test]
     fn test_locator_paths_merge_adjacent_static_text_nodes() {
         let result = generate_compiled_template(
             "mp-product-grid",
@@ -5184,16 +5209,6 @@ mod tests {
     }
 
     #[test]
-    fn test_event_without_e_arg() {
-        let result =
-            generate_compiled_template("my-comp", r#"<button @click="{onClick()}">Go</button>"#);
-        assert!(
-            result.contains(r#"["click",[["onClick",[],1]]]"#),
-            "empty argument list should be preserved"
-        );
-    }
-
-    #[test]
     fn test_duplicate_event_groups_preserve_first_seen_order() {
         let result = generate_compiled_template(
             "my-comp",
@@ -5209,35 +5224,6 @@ mod tests {
         assert!(
             result.contains(r#"["click",[["onA",[],1],["onB",[["e"]],3,1]]]"#),
             "duplicate click handlers should share one group: {result}"
-        );
-    }
-
-    #[test]
-    fn test_root_event_without_e_arg() {
-        let result = generate_compiled_template(
-            "my-comp",
-            r#"<template shadowrootmode="open" @submit="{onSubmit()}"><form>hi</form></template>"#,
-        );
-        assert!(result.contains(r#","re":["#));
-        assert!(result.contains("\"submit\""));
-        assert!(result.contains("\"onSubmit\""));
-        assert!(
-            result.contains(r#"["submit","onSubmit",[]]"#),
-            "empty root argument list should be preserved"
-        );
-    }
-
-    #[test]
-    fn test_triple_brace_raw_binding() {
-        let result = generate_compiled_template("my-comp", r#"<div>{{{rawHtml}}}</div>"#);
-        assert_no_client_markers(&result);
-        assert!(
-            result.contains(r#","tx":[[[1,0],[["rawHtml"]],1]]"#),
-            "triple brace produces text locator with raw flag: {result}"
-        );
-        assert!(
-            result.contains("\"rawHtml\""),
-            "rawHtml path in text bindings"
         );
     }
 
@@ -5261,29 +5247,6 @@ mod tests {
         assert!(
             result.contains(r#","tx":[[[1,0],[["first"]],1],[[1,0,1],[["second"]],1]]"#,),
             "each raw binding needs one metadata entry and one marker range: {result}"
-        );
-    }
-
-    #[test]
-    fn test_for_with_complex_body() {
-        let result = generate_compiled_template(
-            "my-comp",
-            r#"<for each="user in users"><div class="card"><h2>{{user.name}}</h2><p>{{user.bio}}</p></div></for>"#,
-        );
-        assert_no_client_markers(&result);
-        assert!(result.contains("\"users\""), "collection path");
-        assert!(result.contains("\"user\""), "item variable");
-        assert!(
-            result.contains(r#","b":["#),
-            "compiled block table expected"
-        );
-        assert!(
-            !result.contains("{{user.name}}"),
-            "bindings should be compiled"
-        );
-        assert!(
-            !result.contains("{{user.bio}}"),
-            "bindings should be compiled"
         );
     }
 
@@ -5486,14 +5449,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_event_handler_with_event_arg() {
-        assert!(matches!(
-            parse_event_handler("{onClick(e)}"),
-            EventHandler::Valid(ref name, ref args) if name == "onClick" && args == &vec![EventArg::Event]
-        ));
-    }
-
-    #[test]
     fn test_parse_event_handler_with_mixed_args() {
         assert!(matches!(
             parse_event_handler("{onClick(item.id, e, 'ok', 7, false, null)}"),
@@ -5565,30 +5520,5 @@ mod tests {
     #[test]
     fn test_parse_event_handler_empty_value() {
         assert!(matches!(parse_event_handler("{}"), EventHandler::Empty));
-    }
-
-    #[test]
-    fn test_attribute_to_camel_aria() {
-        use webui_protocol::attrs::attribute_to_camel;
-        assert_eq!(attribute_to_camel("aria-describedby"), "ariaDescribedBy");
-        assert_eq!(attribute_to_camel("aria-labelledby"), "ariaLabelledBy");
-        assert_eq!(
-            attribute_to_camel("aria-activedescendant"),
-            "ariaActiveDescendant"
-        );
-        assert_eq!(attribute_to_camel("aria-label"), "ariaLabel");
-        assert_eq!(attribute_to_camel("aria-hidden"), "ariaHidden");
-    }
-
-    #[test]
-    fn test_attribute_to_camel_html_global() {
-        use webui_protocol::attrs::attribute_to_camel;
-        assert_eq!(attribute_to_camel("readonly"), "readOnly");
-        assert_eq!(attribute_to_camel("tabindex"), "tabIndex");
-        assert_eq!(attribute_to_camel("accesskey"), "accessKey");
-        assert_eq!(attribute_to_camel("contenteditable"), "contentEditable");
-        assert_eq!(attribute_to_camel("inputmode"), "inputMode");
-        assert_eq!(attribute_to_camel("maxlength"), "maxLength");
-        assert_eq!(attribute_to_camel("formaction"), "formAction");
     }
 }

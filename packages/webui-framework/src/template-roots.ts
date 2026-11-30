@@ -4,33 +4,34 @@
 /**
  * Template root metadata helpers.
  *
- * The compiler emits component-level template roots (`tr`), observed host
- * attributes (`ta`, index-aligned with `tr`), and exact dormant-host ownership
- * (`th`) directly into `TemplateMeta`. The browser runtime only normalizes
- * those compact fields instead of rediscovering them from bindings.
+ * The compiler emits component-level template roots (`tr`) and dormant host
+ * ownership (`th`). The observed attributes (`ta`) are index-aligned with
+ * `tr`, either sent explicitly or derived for regular ASCII roots.
  */
 
-import type { TemplateMeta } from './template.js';
+import type { TemplateMeta } from './template-types.js';
+
+function invalidRoots(): Error {
+  return new Error('[WebUI] Invalid compiled attribute roots. Rebuild matching artifacts.');
+}
+
+/** Reject malformed implicit attribute metadata before registration. */
+export function validateTemplateAttributeRoots(meta: TemplateMeta): void {
+  const roots = meta.tr;
+  if (!Array.isArray(roots) || roots.length === 0 || meta.f) {
+    throw invalidRoots();
+  }
+  for (const root of roots) {
+    if (typeof root !== 'string' || !root) throw invalidRoots();
+    for (let i = 0; i < root.length; i++) {
+      if (root.charCodeAt(i) > 127) throw invalidRoots();
+    }
+  }
+}
 
 /** Return true when a compiler-emitted root list contains `root`. */
 export function templateHasRoot(meta: TemplateMeta, root: string): boolean {
-  const roots = meta.tr;
-  if (!roots) return false;
-  for (let i = 0; i < roots.length; i++) {
-    if (roots[i] === root) return true;
-  }
-  return false;
-}
-
-/** Return the template state root observed by one host attribute. */
-export function templateRootForAttribute(meta: TemplateMeta, attrName: string): string | undefined {
-  const roots = meta.tr;
-  const attrs = meta.ta;
-  if (!roots || !attrs) return undefined;
-  for (let i = 0; i < attrs.length && i < roots.length; i++) {
-    if (attrs[i] === attrName) return roots[i];
-  }
-  return undefined;
+  return meta.tr?.includes(root) ?? false;
 }
 
 /** Return true when the compiler owns a dormant TemplateElement host. */

@@ -19,6 +19,7 @@
 
 import { invokeRenderCallback } from './render-completion.js';
 import { REQUEST_UPDATE } from './render-scheduler.js';
+import { kebabCase } from './attribute-name.js';
 
 // ---------------------------------------------------------------------------
 // kebab-case attribute naming
@@ -60,12 +61,7 @@ export function toKebabCase(str: string): string {
   if (str.length > 4 && str.charCodeAt(0) === 97 /* a */ && str.startsWith('aria') && str.charCodeAt(4) >= 65 && str.charCodeAt(4) <= 90) {
     return 'aria-' + str.slice(4).toLowerCase();
   }
-  let out = '';
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    out += code >= 65 && code <= 90 ? '-' + String.fromCharCode(code + 32) : str[i];
-  }
-  return out;
+  return kebabCase(str, 0);
 }
 
 // ---------------------------------------------------------------------------

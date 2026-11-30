@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import type { TemplateBlockMeta } from './template-types.js';
+import type { TemplateBlockMeta, TemplateMeta } from './template-types.js';
 import { setTemplateContent } from './trusted-types-policy.js';
 
 /** Immutable attributes needed to prepare one external component stylesheet. */
@@ -83,6 +83,21 @@ export function templateHtmlMayContainLink(html: string): boolean {
 /** Return whether template HTML may contain a `<link>` or `<style>` start tag. */
 export function templateHtmlMayContainStyles(html: string): boolean {
   return htmlMayContainStartTag(html, 'link') || htmlMayContainStartTag(html, 'style');
+}
+
+/** Test the root and its local blocks without materializing their DOM. */
+export function templateHasMarkup(meta: TemplateMeta, check: (html: string) => boolean): boolean {
+  if (check(meta.h)) return true;
+  const blocks = meta.b;
+  if (blocks) for (let i = 0; i < blocks.length; i++) {
+    if (check(blocks[i].h)) return true;
+  }
+  return false;
+}
+
+/** Whether a link's rel tokens select an active stylesheet. */
+export function isStylesheetRelation(link: HTMLLinkElement): boolean {
+  return link.relList.contains('stylesheet') && !link.relList.contains('alternate');
 }
 
 /** Find an ASCII case-insensitive start tag; `name` must be lowercase. */
@@ -187,12 +202,7 @@ function collectStylesheetDescriptors(
     if (element.localName !== 'link') continue;
     hasLink = true;
     const link = element as HTMLLinkElement;
-    if (
-      !link.relList.contains('stylesheet') ||
-      link.relList.contains('alternate')
-    ) {
-      continue;
-    }
+    if (!isStylesheetRelation(link)) continue;
     const href = link.getAttribute('href');
     if (!href) continue;
     hasInlineStyles ??= fragment.querySelector('style') !== null;

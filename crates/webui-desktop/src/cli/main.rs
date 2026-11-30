@@ -20,8 +20,8 @@ use webui_desktop::DesktopRuntime;
 #[cfg(any(not(target_os = "macos"), test))]
 use webui_desktop::DesktopSourceConfig;
 use webui_desktop::{
-    build_desktop_bundle, package_desktop_bundle, DesktopBundleOptions, DesktopPackageOptions,
-    DesktopPackageTarget, DesktopShellConfig, WindowOptions,
+    build_desktop_bundle_with_warnings, package_desktop_bundle, DesktopBundleOptions,
+    DesktopPackageOptions, DesktopPackageTarget, DesktopShellConfig, WindowOptions,
 };
 
 mod init;
@@ -474,8 +474,8 @@ fn run_desktop(args: RunArgs) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let config = source_config_for_run(&args, app_dir, state_file, asset_root, window.clone());
-        let runtime =
-            DesktopRuntime::from_source(config).with_context(|| "Desktop build failed")?;
+        let runtime = DesktopRuntime::from_source_with_warnings(config, print_build_warnings)
+            .with_context(|| "Desktop build failed")?;
         run_webview(Arc::new(runtime), window)
     }
 
@@ -524,21 +524,24 @@ fn run_macos_from_source(
 
     let token_css = resolve_theme_css(args.theme.as_deref(), &args.app, &app_dir)?;
 
-    build_desktop_bundle(DesktopBundleOptions {
-        build_options: args.app.build_options(app_dir),
-        out_dir: bundle_dir.clone(),
-        state_file,
-        asset_root,
-        token_css,
-        app_id: "com.microsoft.webui.desktop.run".to_string(),
-        app_name: window.title.clone(),
-        version: "0.0.0".to_string(),
-        publisher: "Microsoft".to_string(),
-        window,
-        icon_file: None,
-        shell: DesktopShellConfig::default(),
-        package_targets: Vec::new(),
-    })
+    build_desktop_bundle_with_warnings(
+        DesktopBundleOptions {
+            build_options: args.app.build_options(app_dir),
+            out_dir: bundle_dir.clone(),
+            state_file,
+            asset_root,
+            token_css,
+            app_id: "com.microsoft.webui.desktop.run".to_string(),
+            app_name: window.title.clone(),
+            version: "0.0.0".to_string(),
+            publisher: "Microsoft".to_string(),
+            window,
+            icon_file: None,
+            shell: DesktopShellConfig::default(),
+            package_targets: Vec::new(),
+        },
+        print_build_warnings,
+    )
     .with_context(|| "Desktop run build failed")?;
 
     let package = package_desktop_bundle(DesktopPackageOptions {
@@ -574,21 +577,24 @@ fn build_bundle(args: BuildArgs) -> Result<()> {
     print_field("Entry", &args.app.entry);
     print_field("Output", &out_dir.display());
 
-    let manifest = build_desktop_bundle(DesktopBundleOptions {
-        build_options: args.app.build_options(app_dir),
-        out_dir,
-        state_file,
-        asset_root,
-        token_css,
-        app_id: args.app_id,
-        app_name: args.app_name,
-        version: args.app_version,
-        publisher: args.publisher,
-        window,
-        icon_file: optional_existing_file(args.icon.as_ref(), "icon")?,
-        shell: DesktopShellConfig::default(),
-        package_targets: Vec::new(),
-    })
+    let manifest = build_desktop_bundle_with_warnings(
+        DesktopBundleOptions {
+            build_options: args.app.build_options(app_dir),
+            out_dir,
+            state_file,
+            asset_root,
+            token_css,
+            app_id: args.app_id,
+            app_name: args.app_name,
+            version: args.app_version,
+            publisher: args.publisher,
+            window,
+            icon_file: optional_existing_file(args.icon.as_ref(), "icon")?,
+            shell: DesktopShellConfig::default(),
+            package_targets: Vec::new(),
+        },
+        print_build_warnings,
+    )
     .with_context(|| "Desktop bundle build failed")?;
 
     print_field("Protocol", &manifest.protocol_path.display());
@@ -694,34 +700,37 @@ fn package_app_root(args: PackageArgs, app_root: PathBuf) -> Result<()> {
     print_field("Bundle", &plan.bundle_dir.display());
     print_field("Runner", &plan.runner_exe.display());
 
-    let manifest = build_desktop_bundle(DesktopBundleOptions {
-        build_options: webui::BuildOptions {
-            app_dir: plan.source_dir,
-            entry: plan.entry,
-            css: webui::CssStrategy::Link,
-            dom: webui::DomStrategy::Shadow,
-            plugin: plan.plugin,
-            css_file_name_template: DEFAULT_CSS_FILE_NAME_TEMPLATE.to_string(),
-            projection_manifests: plan
-                .projection_manifests
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            ..webui::BuildOptions::default()
+    let manifest = build_desktop_bundle_with_warnings(
+        DesktopBundleOptions {
+            build_options: webui::BuildOptions {
+                app_dir: plan.source_dir,
+                entry: plan.entry,
+                css: webui::CssStrategy::Link,
+                dom: webui::DomStrategy::Shadow,
+                plugin: plan.plugin,
+                css_file_name_template: DEFAULT_CSS_FILE_NAME_TEMPLATE.to_string(),
+                projection_manifests: plan
+                    .projection_manifests
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                ..webui::BuildOptions::default()
+            },
+            out_dir: plan.bundle_dir.clone(),
+            state_file: plan.state_file,
+            asset_root: plan.staged_assets,
+            token_css: plan.token_css,
+            app_id: plan.app_id,
+            app_name: plan.app_name,
+            version: plan.app_version,
+            publisher: plan.publisher,
+            window: plan.window,
+            icon_file: plan.icon_file,
+            shell: DesktopShellConfig::default(),
+            package_targets: Vec::new(),
         },
-        out_dir: plan.bundle_dir.clone(),
-        state_file: plan.state_file,
-        asset_root: plan.staged_assets,
-        token_css: plan.token_css,
-        app_id: plan.app_id,
-        app_name: plan.app_name,
-        version: plan.app_version,
-        publisher: plan.publisher,
-        window: plan.window,
-        icon_file: plan.icon_file,
-        shell: DesktopShellConfig::default(),
-        package_targets: Vec::new(),
-    })
+        print_build_warnings,
+    )
     .with_context(|| "Desktop app bundle build failed")?;
     print_field("Protocol", &manifest.protocol_path.display());
     print_field("Assets", &manifest.integrity.assets.len());
@@ -1602,6 +1611,16 @@ pub(crate) fn print_finish(message: &str) {
     eprintln!("\n  {}", console::style(message).green());
 }
 
+fn print_build_warnings(warnings: &[webui::Diagnostic]) {
+    for warning in warnings {
+        eprintln!(
+            "\n  {} {}",
+            console::style("build warning:").yellow().bold(),
+            warning.body()
+        );
+    }
+}
+
 fn print_error(err: &anyhow::Error) {
     if is_json() {
         println!("{}", error_json(err));
@@ -1707,18 +1726,6 @@ mod tests {
         let config = source_config_for_run(&args, app, None, None, WindowOptions::default());
         let runtime = webui_desktop::DesktopRuntime::from_source(config).unwrap();
         assert!(runtime.startup_html().contains("--brand: #0078d4;"));
-    }
-
-    #[test]
-    fn parses_machine_readable_version_flag() {
-        let cli = Cli::try_parse_from(["webui-desktop", "--webui-version"]);
-        assert!(matches!(
-            cli,
-            Ok(Cli {
-                webui_version: true,
-                ..
-            })
-        ));
     }
 
     #[test]

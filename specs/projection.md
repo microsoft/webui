@@ -1,13 +1,50 @@
 # State projection contract
 
-This is the internal, cross-language contract between a bundler adapter, the
+This is the internal contract between source and managed-bundle evidence, the
 build-only projection compiler, and the Rust WebUI build. See
-[DESIGN.md](../DESIGN.md#optional-state-projection) for why projection exists;
+[DESIGN.md](../DESIGN.md#build-time-state-projection) for why projection exists;
 see the [hydration guide](../docs/build/hydration.md#build-time-state-projection)
-for application usage. The manifest is a **proof of one completed bundler
-build**, not a request-time input or a secrecy boundary.
+for application usage. Projection is not a secrecy boundary.
 
-## Producer and consumer responsibilities
+## Default source evidence
+
+Use the component registry's selected sibling script and analyze only compiled
+components retained in the protocol. A same-named `.ts` and `.js` pair is
+ambiguous. An explicit `component_modules` override is not proof of a match.
+There must be one literal, top-level registration for the tag in the selected
+module, resolving to a class defined there. Analyzable bases must reach
+`WebUIElement`. Field decorators must resolve to the canonical framework
+symbols or to a proven state-neutral function. The same check applies
+through inherited and factory-produced classes, including their method
+decorators. Unsupported class, static, parameter, or accessor decorators,
+static blocks, or potential static `define` overrides cannot prove identity.
+
+A source-proven neutral decorator is a synchronous legacy field or instance
+method decorator with simple parameters. It may return without a value,
+return the original method descriptor unchanged, or record a member name
+or primitive in a private module-local `WeakMap`. The map must be freshly
+constructed, not exported or aliased, and used only through its native
+operations. Modules containing direct `eval` cannot prove a neutral
+decorator. A simple factory may directly return such a function and receive
+primitive literals. Computed arguments, arbitrary side effects and unknown
+bodies stay unproven. Neutral decorators never add state keys.
+
+Follow only explicit relative `.ts` and `.js` paths during dependency lookup.
+An explicit `.js` may identify `.ts` when it is the only candidate. Analysis
+does not follow symlinked import paths, package imports other than the framework
+entry, wildcard export resolution, aliases, or bundler configuration. Relative
+dependencies stay within app source, or the defining script's directory when
+it was discovered outside app source. This assumes the external bundle uses the
+same source and preserves registrations and import identities; it does not
+prove which modules or chunks the browser receives.
+
+An unproven component keeps `All` for both state surfaces and gets a build
+warning. A proven empty surface is `None`. A nonempty hydration surface is
+the set of proven decorator properties; navigation adds compiled template roots.
+An unproven component only expands response state where the handler selects it.
+No modulepreloads are derived from source evidence.
+
+## Managed-bundle proof
 
 The adapter reports the bundler's resolved module graph, exact authored import
 edges and resolved targets, final output-to-input membership after tree shaking,
@@ -23,10 +60,11 @@ with producer and adapter identities, `root`, `analysisHash`, `buildId`,
 `inputs`, `outputs`, `components`, and optional `entryClosures`. Each component
 names its defining module, final output set, initial hydration keys, and
 navigation keys. Navigation keys include hydration keys; WebUI adds compiled
-template roots when building the protocol. A scriptless component needs no
-JavaScript analysis. Without a manifest, unknown client surfaces keep full
-state for correctness; **when manifests are supplied**, every compiled
-scripted component requires exactly one proven owner.
+template rendering roots when building the protocol. Both initial hydration
+and partial navigation additionally include compiler-owned event reads.
+Literals and the event object contribute no state. A scriptless component
+needs no JavaScript analysis. When supplied, bundle proof requires exactly
+one proven owner for every compiled scripted component.
 
 Each fragment is validated independently before merging. Identical component
 tags in separate fragments are an error, not a union of guessed key sets.
@@ -38,18 +76,60 @@ manifests or bundle files per request.
 
 A retained build may compile templates/CSS and publish projection-independent
 generated modules before the client bundle completes. Finalization performs the
-same manifest hash, merge, plugin, and coverage checks as a one-shot build, then
-computes final state surfaces, module preloads, build identity, and protocol bytes.
+same state inference or bundle-proof validation as a one-shot build, then
+computes final surfaces, any managed preloads, build identity, and protocol bytes.
 Deferred fragments inherit the finalized owner's state contract while retaining
 their compiled body roots. Preparation must not erase those roots through an
 intermediate full-state fallback. Packs and generated module content do not
 depend on projection; preparation and finalization share their original payloads.
 
+### Template-owned event state
+
+The protobuf hydration read graph is separate from the JavaScript proof and
+the whole-root navigation surface. One node describes one lexical name in one
+compiled template section. A scope edge passes the same value into another
+section; a repeat edge passes the items of its collection path and shadows the
+item name. Equivalent facts are not multiplied by combinations of outer
+scopes. A recursive edge participates in the same fixed point as any other
+edge. The compiler bounds graph construction and rejects excessive input.
+This bound covers the read graph, not the separate lexical name-set traversal
+that produces template root metadata. The final protocol keeps an owner's plan
+only if it reads a root that an event can select outside authored whole keys.
+This includes display-only readers of the same root in other components.
+
+The handler chooses template-owned roots reachable from event reads, then
+unions the reads of selected roots across reachable components. This includes
+fields needed for text, attributes, conditions, and keyed reconciliation.
+Repeat arrays keep their positions; missing paths stay missing and reads of
+complete values keep those values. String `.length` is the UTF-8 byte count in
+both SSR and the browser. When length is the only observable read of a long
+template-only string, the projected state may represent it as `{"length":N}`;
+this avoids transferring, retaining, or scanning the text on click. Keep the
+string if a consumer reads its value or truthiness, if lazy readers cannot be
+ruled out, or if a whole-root contract takes precedence. Short strings need no
+extra object. This representation is for projected state, never host input.
+Inactive lazy edges contribute no initial requirement. Stream updates can
+include explicitly provided event data for a newly opened lazy region.
+
+For partial navigation, the matched resources select state even if their
+templates are already in the client's inventory. Rendering and structural
+bindings, including repeats, keep their existing whole-root contract, as do
+authored navigation keys. Only roots introduced solely by reachable event
+arguments use their selected paths. For example, `choose(shell.id)` can add
+`{"shell":{"id":1}}`; if the route also renders `shell.title`, repeats over
+`shell.items`, or passes `shell` itself, navigation keeps the complete `shell`.
+
+The JSON stays in the existing `state` object. No client projection interpreter
+or new build manifest schema is required. Compilers producing the read graph
+must be deployed with a handler that consumes it. Native and WASM compilation
+use the same parser graph.
+
 ### Shared native analysis
 
 `webui-projection` owns semantic proof for both native and Node builds. It uses
-Oxc 0.158.0 on original source and the adapter-owned resolution graph; it does
-not execute application code, open files, or resolve packages independently.
+Oxc 0.158.0 on original source. Source builds supply bounded filesystem
+evidence; managed builds use the adapter-owned resolution graph without
+opening files for resolution. Neither executes application code.
 The Node browser-build entry point passes build configuration through N-API.
 Resolution, source capture, analysis, membership, manifest construction and
 hashing remain native. No JavaScript source graph or AST crosses that boundary,
@@ -185,4 +265,4 @@ and their shared vector.
 - [Manifest schema, validator and shared golden vector](../crates/webui-protocol/src/projection_manifest.rs).
 - [Native semantic conformance](../crates/webui-projection/tests/semantics.rs),
   [browser build contracts](../crates/webui/tests/browser_build.rs), and
-  [thin Node build binding](../crates/webui-node/src/client_build.rs).
+  [thin Node build binding](../crates/webui-node/src/build/client_build.rs).

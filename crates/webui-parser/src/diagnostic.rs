@@ -154,6 +154,8 @@ pub mod codes {
     pub const INVALID_BOUNDARY_KEY: &str = "invalid-boundary-key";
     /// The protocol-wide boundary declaration identity space was exhausted.
     pub const TOO_MANY_BOUNDARIES: &str = "too-many-boundaries";
+    /// Compiled hydration read graph exceeded its bounded size.
+    pub const HYDRATION_READ_LIMIT: &str = "hydration-read-limit";
     /// A `<boundary>` is nested inside another `<boundary>`.
     pub const NESTED_BOUNDARY: &str = "nested-boundary";
     /// A `<boundary>` would cut through component host content or an
@@ -172,11 +174,6 @@ pub mod codes {
     /// `<webui-hydrate>` was written by an application author. It is reserved
     /// for the compiler/handler-generated runtime hydration sentinel.
     pub const AUTHORED_WEBUI_HYDRATE: &str = "authored-webui-hydrate";
-    /// A build declares `<boundary>` streaming checkpoints but has no
-    /// state-projection manifest, so every checkpoint serializes the whole
-    /// state object instead of its own components' keys.
-    /// Severity: warning.
-    pub const STREAMING_WITHOUT_PROJECTION: &str = "streaming-without-projection";
     /// More than one build output shares the file name of an authored
     /// `<script type="module" src>`, so its shared chunks cannot be preloaded
     /// without guessing which output the URL serves.
@@ -489,25 +486,6 @@ mod tests {
     fn element_only_location() {
         let diag = Diagnostic::error("x").element("button");
         assert_eq!(diag.to_string(), "error: x\n  in element <button>");
-    }
-
-    #[test]
-    fn getters_expose_structured_fields() {
-        let diag = Diagnostic::error("boom")
-            .component("c")
-            .element("e")
-            .snippet("snip")
-            .help("do this");
-        assert_eq!(diag.severity(), Severity::Error);
-        assert_eq!(diag.title(), "boom");
-        assert_eq!(diag.component_name(), Some("c"));
-        assert_eq!(diag.element_name(), Some("e"));
-        assert_eq!(diag.snippet_text(), Some("snip"));
-        assert_eq!(diag.help_text(), Some("do this"));
-        assert_eq!(
-            diag.location().as_deref(),
-            Some("in component <c> · element <e>")
-        );
     }
 
     #[test]

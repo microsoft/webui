@@ -135,7 +135,7 @@ export interface TemplateBlockMeta {
   eg?: CompiledEventGroupMeta[];
 }
 
-export const TEMPLATE_META_VERSION = 4;
+export const TEMPLATE_META_VERSION = 5;
 
 export interface TemplateMeta extends TemplateBlockMeta {
   /** Current compiled-template format; compiler and runtime must match. */
@@ -156,7 +156,7 @@ export interface TemplateMeta extends TemplateBlockMeta {
   tr?: string[];
   /** Shared reactive root for a compiler-proven fully covered flat section. */
   rp?: string;
-  /** Observed host attributes index-aligned with `tr`. */
+  /** Observed host attributes index-aligned with `tr`; omitted for derived names. */
   ta?: string[];
   /** Compact shadow DOM flag - when present, client-created components use a shadow root. */
   sd?: 1;

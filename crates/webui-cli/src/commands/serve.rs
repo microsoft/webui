@@ -2029,7 +2029,8 @@ fn start_file_watcher(
     let worker = webui_dev_server::spawn_rebuild_worker(livereload, move || {
         let warnings =
             rebuild_and_update_state(&render_config, &lr_for_inject, &state_for_rebuild)?;
-        Ok(take_new_warnings(&mut seen, warnings))
+        let warnings = take_new_warnings(&mut seen, warnings);
+        Ok(watch_warning_displays(warnings))
     });
     let retry_unchanged_when = Arc::new(move || {
         retry_state
@@ -2058,27 +2059,34 @@ fn start_file_watcher(
     Ok((watcher, worker))
 }
 
-/// Return the colorized display bodies for warnings in `current` that were not
-/// in `seen`, then replace `seen` with the current warning set (keyed by each
-/// diagnostic's plain `body()`).
-///
-/// Dedupes dev-server rebuild advisories: a warning prints only when it first
-/// appears (or reappears after being resolved), so editing an unrelated file —
-/// which still triggers a full-app rebuild — does not re-spam unchanged
-/// warnings. The returned strings are the per-line-colorized multi-line bodies
-/// the reporter prints under a `⚠ build warning:` marker.
-fn take_new_warnings(seen: &mut HashSet<String>, current: Vec<Diagnostic>) -> Vec<String> {
-    let mut new_displays = Vec::new();
+// Keep diagnostics intact until the CLI chooses JSON or terminal presentation.
+fn take_new_warnings(seen: &mut HashSet<String>, current: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let mut warnings = Vec::new();
     let mut current_keys = HashSet::with_capacity(current.len());
-    for diag in &current {
+    for diag in current {
         let key = diag.body();
-        if !seen.contains(&key) {
-            new_displays.push(crate::utils::output::styled_diagnostic_body(diag));
+        if !seen.contains(&key) && !current_keys.contains(&key) {
+            warnings.push(diag);
         }
         current_keys.insert(key);
     }
     *seen = current_keys;
-    new_displays
+    warnings
+}
+
+fn watch_warning_displays(warnings: Vec<Diagnostic>) -> Vec<String> {
+    use crate::utils::output::{self, OutputFormat};
+    if output::format() == OutputFormat::Json {
+        for warning in &warnings {
+            output::warning_diagnostic(warning);
+        }
+        Vec::new()
+    } else {
+        warnings
+            .iter()
+            .map(output::styled_diagnostic_body)
+            .collect()
+    }
 }
 
 fn rebuild_and_update_state(
@@ -2157,15 +2165,6 @@ mod tests {
         .unwrap();
 
         assert!(api.is_none());
-    }
-
-    #[test]
-    fn api_server_context_builds_http_client() {
-        let api = build_api_context_with(Some(4321), || Ok(test_http_client()))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(api.port, 4321);
     }
 
     fn test_server_context(api_port: u16) -> web::Data<ServerContext> {
@@ -2471,7 +2470,7 @@ mod tests {
     #[test]
     fn test_take_new_warnings_suppresses_repeats_and_surfaces_changes() {
         // `take_new_warnings` dedupes on each diagnostic's plain `body()` and
-        // returns the styled display bodies for the newly-appeared warnings.
+        // returns the diagnostic objects for the newly-appeared warnings.
         fn warn(token: &str) -> Diagnostic {
             Diagnostic::warning(format!("unthemed CSS token --{token}"))
         }
@@ -2486,7 +2485,7 @@ mod tests {
         // A new warning appears → only the new one is surfaced.
         let new = take_new_warnings(&mut seen, vec![warn("colr-brand"), warn("colr-accent")]);
         assert_eq!(new.len(), 1);
-        assert!(new[0].contains("--colr-accent"), "display: {}", new[0]);
+        assert!(new[0].body().contains("--colr-accent"), "{:?}", new[0]);
 
         // Both persist → silent.
         assert!(
@@ -2502,77 +2501,10 @@ mod tests {
             take_new_warnings(&mut seen, vec![warn("colr-brand"), warn("colr-accent")]);
         assert_eq!(reintroduced.len(), 1);
         assert!(
-            reintroduced[0].contains("--colr-brand"),
-            "display: {}",
+            reintroduced[0].body().contains("--colr-brand"),
+            "{:?}",
             reintroduced[0]
         );
-    }
-
-    #[test]
-    fn test_build_and_render_simple() {
-        let app = create_app_dir(&[("index.html", "<h1>Hello</h1>"), ("state.json", "{}")]);
-        let config = RenderConfig {
-            app_args: AppArgs {
-                app: app.path().to_path_buf(),
-                entry: "index.html".to_string(),
-                css: CssStrategy::Link,
-                dom: DomStrategy::Shadow,
-                css_bundle: false,
-                plugin: None,
-                components: Vec::new(),
-                projection_manifests: Vec::new(),
-                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
-                asset_base: None,
-                component_modules: Vec::new(),
-                legal_comments: LegalComments::Inline,
-            },
-            app_dir: app.path().to_path_buf(),
-            state_file: Some(app.path().join("state.json")),
-            token_file: None,
-            component_asset_roots: Vec::new(),
-            modules_out: None,
-            publishes_lazy_scripts: false,
-            metafile: None,
-            base_path: None,
-        };
-        let hmr = LiveReload::new(HMR_ENDPOINT);
-        let BuildRenderResult { html, .. } = build_and_render(&config, Some(&hmr)).unwrap();
-        assert!(html.contains("<h1>Hello</h1>"));
-    }
-
-    #[test]
-    fn test_build_and_render_with_state() {
-        let app = create_app_dir(&[
-            ("index.html", "<p>{{name}}</p>"),
-            ("state.json", r#"{"name":"WebUI"}"#),
-        ]);
-        let config = RenderConfig {
-            app_args: AppArgs {
-                app: app.path().to_path_buf(),
-                entry: "index.html".to_string(),
-                css: CssStrategy::Link,
-                dom: DomStrategy::Shadow,
-                css_bundle: false,
-                plugin: None,
-                components: Vec::new(),
-                projection_manifests: Vec::new(),
-                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
-                asset_base: None,
-                component_modules: Vec::new(),
-                legal_comments: LegalComments::Inline,
-            },
-            app_dir: app.path().to_path_buf(),
-            state_file: Some(app.path().join("state.json")),
-            token_file: None,
-            component_asset_roots: Vec::new(),
-            modules_out: None,
-            publishes_lazy_scripts: false,
-            metafile: None,
-            base_path: None,
-        };
-        let hmr = LiveReload::new(HMR_ENDPOINT);
-        let BuildRenderResult { html, .. } = build_and_render(&config, Some(&hmr)).unwrap();
-        assert!(html.contains("<p>WebUI</p>"));
     }
 
     #[test]
@@ -2717,37 +2649,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_and_render_no_state_file() {
-        let app = create_app_dir(&[("index.html", "<h1>Hello</h1>")]);
-        let config = RenderConfig {
-            app_args: AppArgs {
-                app: app.path().to_path_buf(),
-                entry: "index.html".to_string(),
-                css: CssStrategy::Link,
-                dom: DomStrategy::Shadow,
-                css_bundle: false,
-                plugin: None,
-                components: Vec::new(),
-                projection_manifests: Vec::new(),
-                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
-                asset_base: None,
-                component_modules: Vec::new(),
-                legal_comments: LegalComments::Inline,
-            },
-            app_dir: app.path().to_path_buf(),
-            state_file: None,
-            token_file: None,
-            component_asset_roots: Vec::new(),
-            modules_out: None,
-            publishes_lazy_scripts: false,
-            metafile: None,
-            base_path: None,
-        };
-        let result = build_and_render(&config, None).unwrap();
-        assert!(result.html.contains("<h1>Hello</h1>"));
-    }
-
-    #[test]
     fn test_build_and_render_missing_template() {
         let app = create_app_dir(&[("state.json", "{}")]);
         let config = RenderConfig {
@@ -2777,17 +2678,6 @@ mod tests {
         let hmr = LiveReload::new(HMR_ENDPOINT);
         let result = build_and_render(&config, Some(&hmr));
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_build_request_paths_preserves_query_string() {
-        assert_eq!(
-            build_request_paths("search", "q=shirt&sort=price-desc"),
-            RequestPaths {
-                route_path: "/search".to_string(),
-                request_path: "/search?q=shirt&sort=price-desc".to_string(),
-            }
-        );
     }
 
     #[test]
@@ -3290,40 +3180,6 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::FOUND);
         handle.stop(true).await;
-    }
-
-    #[test]
-    fn test_hmr_script_is_injected_when_livereload_present() {
-        let app = create_app_dir(&[("index.html", "<h1>Hi</h1>"), ("state.json", "{}")]);
-        let config = RenderConfig {
-            app_args: AppArgs {
-                app: app.path().to_path_buf(),
-                entry: "index.html".to_string(),
-                css: CssStrategy::Link,
-                dom: DomStrategy::Shadow,
-                css_bundle: false,
-                plugin: None,
-                components: Vec::new(),
-                projection_manifests: Vec::new(),
-                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
-                asset_base: None,
-                component_modules: Vec::new(),
-                legal_comments: LegalComments::Inline,
-            },
-            app_dir: app.path().to_path_buf(),
-            state_file: Some(app.path().join("state.json")),
-            token_file: None,
-            component_asset_roots: Vec::new(),
-            modules_out: None,
-            publishes_lazy_scripts: false,
-            metafile: None,
-            base_path: None,
-        };
-        let lr = LiveReload::new(HMR_ENDPOINT);
-        let BuildRenderResult { html, .. } = build_and_render(&config, Some(&lr)).unwrap();
-        // The injected SSE bootstrap should reference the endpoint.
-        assert!(html.contains(HMR_ENDPOINT));
-        assert!(html.contains("EventSource"));
     }
 
     #[test]

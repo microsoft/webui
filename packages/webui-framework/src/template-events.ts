@@ -24,7 +24,7 @@ export const TEMPLATES_REGISTERED_EVENT = 'webui:templates-registered';
  * absent — which is why {@link templateRegistrationDetail} still reads them.
  */
 export interface TemplateRegistrationDetail {
-  templates?: Record<string, TemplateMeta>;
+  templates: Record<string, TemplateMeta>;
   componentStyles?: unknown;
   waitUntil?: (promise: PromiseLike<unknown>) => void;
 }
@@ -45,28 +45,18 @@ export function dispatchTemplatesRegistered(
 }
 
 /** Read a template registration event payload without trusting arbitrary detail. */
-export function templateRegistrationDetail(event: Event): {
-  templates?: Record<string, TemplateMeta>;
-  componentStyles?: unknown;
-  waitUntil?: (promise: PromiseLike<unknown>) => void;
-} | undefined {
+export function templateRegistrationDetail(event: Event): TemplateRegistrationDetail | undefined {
   const detail = (event as CustomEvent<{
     templates?: unknown;
     componentStyles?: unknown;
     waitUntil?: unknown;
   }>).detail;
   if (!detail || typeof detail !== 'object') return undefined;
-  const templates = detail.templates;
-  const payload = {
-    templates: typeof templates === 'object' && templates !== null
-      ? templates as Record<string, TemplateMeta>
-      : undefined,
-    componentStyles: detail.componentStyles,
-    waitUntil: typeof detail.waitUntil === 'function'
-      ? detail.waitUntil as (promise: PromiseLike<unknown>) => void
-      : undefined,
+  const { templates, componentStyles, waitUntil } = detail;
+  if (!templates || typeof templates !== 'object') return undefined;
+  return {
+    templates: templates as Record<string, TemplateMeta>,
+    componentStyles,
+    waitUntil: typeof waitUntil === 'function' ? waitUntil as TemplateRegistrationDetail['waitUntil'] : undefined,
   };
-  return payload.templates || payload.componentStyles !== undefined || payload.waitUntil
-    ? payload
-    : undefined;
 }

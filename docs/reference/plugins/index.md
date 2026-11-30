@@ -103,17 +103,15 @@ if (result != NULL) {
 
 ```bash
 # Build with WebUI Framework hydration
-webui build ./src --out ./dist --plugin=webui \
-  --projection-manifest ./dist/webui-projection.json
+webui build ./src --out ./dist --plugin=webui
 
 # Dev server with WebUI Framework
-webui serve ./src --state ./data/state.json --plugin=webui \
-  --projection-manifest ./dist/webui-projection.json --watch
+webui serve ./src --state ./data/state.json --plugin=webui --watch
 ```
 
-Projection is optional. Without a manifest, the WebUI plugin preserves full
-state. When a manifest is supplied, coverage is strict and the manifest must be
-produced by the completed browser bundle. See
+The WebUI plugin projects state automatically without a bundler plugin or
+manifest. If a component's state requirements cannot be proven from source,
+WebUI warns and preserves full state for that component. See
 [Build-Time State Projection](/build/hydration#build-time-state-projection).
 
 ```rust
@@ -336,6 +334,9 @@ pub trait HandlerPlugin: Send {
     /// Process opaque data from a Plugin protocol fragment.
     fn on_element_data(&mut self, data: &[u8], writer: &mut dyn ResponseWriter) -> Result<()>;
 
+    /// Return false only if the route component hook never reads state.
+    fn reads_route_component_state(&self) -> bool { true }
+
     /// Write framework-specific route component state attributes.
     fn write_route_component_state(
         &self,
@@ -344,6 +345,11 @@ pub trait HandlerPlugin: Send {
     ) -> Result<()>;
 }
 ```
+
+If `write_route_component_state` never reads its `state` argument, override
+`reads_route_component_state` to return `false`. This lets a paused stream
+discard fields that only template event arguments could use. The hook is
+still called. Leave the default in place if the hook can inspect state.
 
 ### Threading Contract
 

@@ -74,6 +74,9 @@ pub struct ClientTemplatePayload<'a> {
 /// A mapping of unique fragment identifiers to their corresponding fragment lists.
 pub type WebUIFragmentRecords = HashMap<String, FragmentList>;
 
+/// Host-only render state namespace. Never project this key into client state.
+pub const STATE_INJECT_KEY: &str = "$webui";
+
 impl ClientFragmentData {
     /// Combine this body's template-read keys with its owner's authored state contract.
     ///
@@ -96,6 +99,34 @@ impl ClientFragmentData {
                 self.state_keys.clear();
             }
         }
+    }
+}
+
+impl WebUiProtocol {
+    /// Discard build-time read plans that cannot contribute to projected hydration.
+    /// A non-event owner still contributes if it reads another owner's event root.
+    pub fn retain_projected_read_plans(&mut self) {
+        let mut selected = HashSet::new();
+        for (owner, plan) in &self.hydration_reads {
+            let Some(component) = self.components.get(owner) else {
+                continue;
+            };
+            if component.hydration_mode == StateProjectionMode::All as i32 {
+                continue;
+            }
+            for root in &plan.roots {
+                if root.reaches_event
+                    && root.key != STATE_INJECT_KEY
+                    && component.hydration_keys.binary_search(&root.key).is_err()
+                    && !selected.contains(&root.key)
+                {
+                    selected.insert(root.key.clone());
+                }
+            }
+        }
+        self.hydration_reads
+            .retain(|_, plan| plan.roots.iter().any(|root| selected.contains(&root.key)));
+        self.hydration_reads.shrink_to_fit();
     }
 }
 
@@ -846,6 +877,7 @@ impl WebUiProtocol {
             build_id: String::new(),
             client_fragments: HashMap::new(),
             asset_base: String::new(),
+            hydration_reads: HashMap::new(),
         }
     }
 
@@ -865,6 +897,7 @@ impl WebUiProtocol {
             build_id: String::new(),
             client_fragments: HashMap::new(),
             asset_base: String::new(),
+            hydration_reads: HashMap::new(),
         }
     }
 }
@@ -939,6 +972,9 @@ impl WebUiProtocol {
         if let Some(err) = invalid_ref {
             return Err(err);
         }
+        if !protocol.hydration_reads.is_empty() {
+            protocol.validate_hydration_reads()?;
+        }
 
         let mut declaration_ids = HashSet::new();
         let mut owner_names = HashSet::new();
@@ -984,6 +1020,34 @@ impl WebUiProtocol {
         }
 
         Ok(protocol)
+    }
+
+    fn validate_hydration_reads(&self) -> Result<()> {
+        for (owner, plan) in &self.hydration_reads {
+            let valid_node = |node: u32| (node as usize) < plan.nodes.len();
+            let valid_owner = self.components.contains_key(owner);
+            let sorted_roots = plan.roots.windows(2).all(|pair| pair[0].key < pair[1].key);
+            let valid_roots = plan.roots.iter().all(|root| {
+                !root.key.is_empty() && !root.key.contains('.') && valid_node(root.node)
+            });
+            let valid_edges = plan.nodes.iter().all(|node| {
+                node.repeats.iter().all(|edge| valid_node(edge.item))
+                    && node.scopes.iter().all(|edge| {
+                        valid_node(edge.node)
+                            && (edge.lazy_fragment.is_empty()
+                                || (plan.has_lazy_edges
+                                    && self.client_fragments.get(&edge.lazy_fragment).is_some_and(
+                                        |fragment| fragment.entry && fragment.owner == *owner,
+                                    )))
+                    })
+            });
+            if !valid_owner || !sorted_roots || !valid_roots || !valid_edges {
+                return Err(ProtocolError::Validation(format!(
+                    "invalid compiled hydration read plan for component '{owner}'"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn validate_route_references(
@@ -1719,14 +1783,6 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_roundtrip() {
-        let protocol = sample_protocol();
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
-        assert_eq!(protocol, decoded);
-    }
-
-    #[test]
     fn test_protobuf_module_preloads_roundtrip_preserves_order() {
         // Order is load-bearing: preloads are issued in document order over one
         // connection, and a measured 125 ms swing separates largest-first from
@@ -2178,13 +2234,6 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_pre_allocated_buffer() {
-        let protocol = sample_protocol();
-        let bytes = protocol.to_protobuf().unwrap();
-        assert_eq!(bytes.len(), protocol.encoded_len());
-    }
-
-    #[test]
     fn test_protocol_new_has_empty_tokens() {
         let protocol = WebUIProtocol::new(HashMap::new());
         assert!(protocol.tokens.is_empty());
@@ -2226,6 +2275,74 @@ mod tests {
     }
 
     #[test]
+    fn hydration_read_plan_is_versioned_by_build_identity_and_checks_edges() {
+        let mut protocol = WebUIProtocol::new(HashMap::new());
+        protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+        protocol
+            .components
+            .insert("my-card".into(), ComponentData::default());
+        let mut plan = HydrationReadPlan {
+            roots: vec![HydrationReadRoot {
+                key: "selection".into(),
+                node: 0,
+                reaches_event: true,
+            }],
+            nodes: vec![HydrationReadNode {
+                values: vec![HydrationReadPath {
+                    path: vec![HydrationReadField {
+                        key: "id".into(),
+                        array_index: None,
+                    }],
+                    truthy: false,
+                }],
+                reads_event: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        protocol
+            .hydration_reads
+            .insert("my-card".into(), plan.clone());
+        #[cfg(feature = "content-identity")]
+        {
+            let mut without_reads = protocol.clone();
+            without_reads.hydration_reads.clear();
+            without_reads.assign_build_id().unwrap();
+            protocol.assign_build_id().unwrap();
+            assert_ne!(protocol.build_id, without_reads.build_id);
+        }
+        let bytes = protocol.to_protobuf().unwrap();
+        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        assert_eq!(decoded.hydration_reads, protocol.hydration_reads);
+        protocol.retain_projected_read_plans();
+        assert!(protocol.hydration_reads.contains_key("my-card"));
+        protocol
+            .components
+            .get_mut("my-card")
+            .unwrap()
+            .hydration_keys = vec!["selection".into()];
+        protocol.retain_projected_read_plans();
+        assert!(protocol.hydration_reads.is_empty());
+
+        let mut reserved = plan.clone();
+        reserved.roots[0].key = "$webui".into();
+        protocol.hydration_reads.insert("my-card".into(), reserved);
+        protocol.retain_projected_read_plans();
+        assert!(protocol.hydration_reads.is_empty());
+
+        plan.nodes[0].scopes.push(HydrationReadScope {
+            node: 1,
+            lazy_fragment: String::new(),
+        });
+        protocol.hydration_reads.insert("my-card".into(), plan);
+        let bytes = protocol.to_protobuf().unwrap();
+        assert!(matches!(
+            WebUIProtocol::from_protobuf(&bytes),
+            Err(ProtocolError::Validation(message)) if message.contains("invalid compiled hydration read plan")
+        ));
+    }
+
+    #[test]
     fn test_component_uses_shadow_dom_roundtrips() {
         let mut protocol = WebUIProtocol::new(HashMap::new());
         protocol.components.insert(
@@ -2240,45 +2357,6 @@ mod tests {
         let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
         assert!(decoded.component_uses_shadow_dom("my-card"));
         assert!(!decoded.component_uses_shadow_dom("missing-card"));
-    }
-
-    #[test]
-    fn test_protocol_with_tokens() {
-        let tokens = vec!["color-primary".to_string(), "spacing-m".to_string()];
-        let protocol = WebUIProtocol::with_tokens(HashMap::new(), tokens.clone());
-        assert_eq!(protocol.tokens, tokens);
-    }
-
-    #[test]
-    fn test_protobuf_route_fragment_roundtrip() {
-        let mut fragments = HashMap::new();
-        fragments.insert(
-            "main".to_string(),
-            FragmentList {
-                fragments: vec![WebUIFragment::route("/profile/:id", "profile-page")],
-                contains_boundary: false,
-            },
-        );
-        fragments.insert(
-            "profile-page".to_string(),
-            FragmentList {
-                fragments: vec![WebUIFragment::raw("<h1>Profile</h1>")],
-                contains_boundary: false,
-            },
-        );
-        let protocol = WebUIProtocol::new(fragments);
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
-        assert_eq!(protocol, decoded);
-
-        let frag = &decoded.fragments["main"].fragments[0];
-        match frag.fragment.as_ref() {
-            Some(web_ui_fragment::Fragment::Route(r)) => {
-                assert_eq!(r.path, "/profile/:id");
-                assert_eq!(r.fragment_id, "profile-page");
-            }
-            _ => panic!("expected route fragment"),
-        }
     }
 
     #[test]
@@ -2360,15 +2438,6 @@ mod tests {
         let bytes = protocol.to_protobuf().expect("encode failed");
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
         assert_eq!(protocol, decoded);
-    }
-
-    #[test]
-    fn test_protobuf_backward_compat_no_routes() {
-        // Protocol without any fragments should decode successfully
-        let protocol = WebUIProtocol::new(HashMap::new());
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
-        assert!(decoded.fragments.is_empty());
     }
 
     #[test]

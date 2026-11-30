@@ -2,6 +2,8 @@
 // Licensed under the MIT license.
 
 import {
+  isStylesheetRelation,
+  templateHasMarkup,
   templateHtmlMayContainLink,
   templateHtmlMayContainStyles,
   getTemplateStylesheets,
@@ -454,15 +456,7 @@ export function installComponentLinkStyles(
 export function templateMayContainAuthorStyles(meta: TemplateMeta): boolean {
   let result = authorStyleTemplates.get(meta);
   if (result !== undefined) return result;
-  result = templateHtmlMayContainStyles(meta.h);
-  const blocks = meta.b;
-  if (!result && blocks) {
-    for (let i = 0; i < blocks.length; i++) {
-      if (!templateHtmlMayContainStyles(blocks[i].h)) continue;
-      result = true;
-      break;
-    }
-  }
+  result = templateHasMarkup(meta, templateHtmlMayContainStyles);
   authorStyleTemplates.set(meta, result);
   return result;
 }
@@ -548,17 +542,14 @@ export function installTemplateLinkStyles(
         ? state.results?.[index]
         : undefined;
     const href = result?.href || links[index].href;
-    let reason = '';
-    if (result?.reason) {
-      reason = ` Constructable preparation failed: ${result.reason}.`;
-    }
+    const message = `[WebUI] Stylesheet "${href}" failed to load for <${host.localName}>.`;
+    const reason = result?.reason ? ` Constructable preparation failed: ${result.reason}.` : '';
     console.error(
-      `[WebUI] Stylesheet "${href}" failed to load for <${host.localName}>.${reason} ` +
+      `${message}${reason} ` +
       'The component will continue with its native stylesheet links and may be unstyled.',
     );
     deferredCallbacks?.failed?.(new Error(
-      `[WebUI] Stylesheet "${href}" failed to load for <${host.localName}>. ` +
-      'Check the stylesheet URL and its network or CSP failure.',
+      `${message} Check the stylesheet URL and its network or CSP failure.`,
     ));
     finishMount(false);
   };
@@ -1019,13 +1010,7 @@ function collectStylesheetLinks(root: ParentNode): HTMLLinkElement[] {
   const links: HTMLLinkElement[] = [];
   for (let i = 0; i < candidates.length; i++) {
     const link = candidates[i];
-    if (
-      link.relList.contains('stylesheet') &&
-      !link.relList.contains('alternate') &&
-      link.hasAttribute('href')
-    ) {
-      links.push(link);
-    }
+    if (isStylesheetLink(link)) links.push(link);
   }
   return links;
 }
@@ -1052,16 +1037,13 @@ function removeLinkListener(link: HTMLLinkElement, listener?: EventListener): vo
 }
 
 function requiresNativeLoad(link: HTMLLinkElement): boolean {
-  if (
-    !link.relList.contains('stylesheet') ||
-    link.relList.contains('alternate') ||
-    !link.hasAttribute('href')
-  ) {
-    return false;
-  }
-  if (link.disabled) return false;
+  if (!isStylesheetLink(link) || link.disabled) return false;
   const type = link.type.toLowerCase();
   return type.length === 0 || type === 'text/css';
+}
+
+function isStylesheetLink(link: HTMLLinkElement): boolean {
+  return isStylesheetRelation(link) && link.hasAttribute('href');
 }
 
 function captureNativeLoadKeys(
@@ -1414,43 +1396,32 @@ function installGuard(host: HTMLElement, root: ShadowRoot): InstalledGuard {
 
 function installInlineGuard(host: HTMLElement): () => void {
   const hadStyleAttribute = host.hasAttribute('style');
-  const previousTransitionValue =
-    host.style.getPropertyValue('transition-property');
-  const previousTransitionPriority =
-    host.style.getPropertyPriority('transition-property');
-  const previousValue = host.style.getPropertyValue('visibility');
-  const previousPriority = host.style.getPropertyPriority('visibility');
-  host.style.setProperty('transition-property', 'none', 'important');
-  host.style.setProperty('visibility', 'hidden', 'important');
+  const style = host.style;
+  const transitionValue = style.getPropertyValue('transition-property');
+  const transitionPriority = style.getPropertyPriority('transition-property');
+  const visibilityValue = style.getPropertyValue('visibility');
+  const visibilityPriority = style.getPropertyPriority('visibility');
+  style.setProperty('transition-property', 'none', 'important');
+  style.setProperty('visibility', 'hidden', 'important');
   return () => {
-    if (
-      host.style.getPropertyValue('visibility') === 'hidden' &&
-      host.style.getPropertyPriority('visibility') === 'important'
-    ) {
-      if (previousValue) {
-        host.style.setProperty('visibility', previousValue, previousPriority);
-      } else {
-        host.style.removeProperty('visibility');
-      }
-    }
-    if (
-      host.style.getPropertyValue('transition-property') === 'none' &&
-      host.style.getPropertyPriority('transition-property') === 'important'
-    ) {
-      if (previousTransitionValue) {
-        host.style.setProperty(
-          'transition-property',
-          previousTransitionValue,
-          previousTransitionPriority,
-        );
-      } else {
-        host.style.removeProperty('transition-property');
-      }
-    }
+    restoreInlineGuard(style, 'visibility', 'hidden', visibilityValue, visibilityPriority);
+    restoreInlineGuard(style, 'transition-property', 'none', transitionValue, transitionPriority);
     if (!hadStyleAttribute && host.getAttribute('style') === '') {
       host.removeAttribute('style');
     }
   };
+}
+
+function restoreInlineGuard(
+  style: CSSStyleDeclaration,
+  property: string,
+  guarded: string,
+  value: string,
+  priority: string,
+): void {
+  if (style.getPropertyValue(property) !== guarded || style.getPropertyPriority(property) !== 'important') return;
+  if (value) style.setProperty(property, value, priority);
+  else style.removeProperty(property);
 }
 
 /**

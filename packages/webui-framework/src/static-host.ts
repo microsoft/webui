@@ -166,7 +166,7 @@ export function installTemplateElementRuntime(): void {
 
   window.addEventListener(TEMPLATES_REGISTERED_EVENT, (event: Event) => {
     const detail = templateRegistrationDetail(event);
-    if (!detail?.templates) return;
+    if (!detail) return;
     try {
       defineTemplateHosts(detail.templates);
     } catch (error) {

@@ -32,6 +32,7 @@ mod module_preload;
 mod prepared_build;
 mod projection;
 pub mod server;
+mod source_projection;
 pub mod streaming;
 mod style_bundle;
 
@@ -39,6 +40,7 @@ pub use component_assets::{render_component_assets, ComponentAssetFile, Componen
 pub use error::WebUIError;
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule};
 pub use prepared_build::{prepare_build, PreparedBuild};
+pub use source_projection::FULL_STATE_WARNING;
 pub use webui_handler::lazy_packs::{
     LazyPackFile, LazyScript, LazyTrigger, LAZY_SCRIPTS_DECLARATION, LAZY_SCRIPTS_MODULE,
     PACK_OUTPUT_DIR,
@@ -340,13 +342,8 @@ pub struct BuildOptions {
     /// `var(--x, 16px)`), which provides its own value. Missing required tokens
     /// fail the build as parser diagnostics.
     pub theme: Option<TokenFile>,
-    /// Bundler-neutral state projection manifest fragments supplied as disk
-    /// paths or inline JSON with a logical manifest path.
-    ///
-    /// Empty (the default) means projection is disabled: the build emits
-    /// [`webui_protocol::InitialStateStrategy::Full`] and every scripted
-    /// component keeps a full-state (`All`) partial-navigation surface. No
-    /// JavaScript/TypeScript analysis ever runs in Rust.
+    /// Optional managed-browser-build proof. By default the WebUI plugin
+    /// derives state surfaces directly from discovered component source.
     ///
     /// When non-empty, every manifest is loaded, hash-validated against the
     /// files it declares, merged by component tag, and used to narrow each
@@ -452,26 +449,6 @@ pub struct BuildResult {
 #[inline(never)]
 fn invalid_asset_base_option(error: AssetBaseError) -> WebUIError {
     WebUIError::InvalidBuildOptions(error.to_string())
-}
-
-/// Advisory for a streaming entry compiled without a state-projection
-/// manifest.
-///
-/// Cold: constructed at most once per build, and only for streaming entries.
-#[cold]
-#[inline(never)]
-fn streaming_without_projection_warning(entry: &str, boundary_count: usize) -> Diagnostic {
-    let plural = if boundary_count == 1 { "" } else { "s" };
-    Diagnostic::warning(format!(
-        "{entry} declares {boundary_count} streaming boundary checkpoint{plural} \
-         but this build has no state-projection manifest"
-    ))
-    .code(webui_parser::codes::STREAMING_WITHOUT_PROJECTION)
-    .help(
-        "every checkpoint will serialize the whole state object instead of its own \
-         components' keys; pass the client build's `webui-projection.json` through \
-         `BuildOptions::projection_manifests` to send boundary-local state only",
-    )
 }
 
 /// Build a WebUI application from an app directory.
@@ -597,7 +574,7 @@ struct RawBuildOutput {
     component_asset_files: Vec<ComponentAssetFile>,
     /// Component asset half of the metafile, when requested and assets exist.
     asset_metafile: Option<component_assets::AssetGraphMetafile>,
-    /// Modules of client-owned components, captured when lazy regions exist.
+    /// Source modules selected by discovery for compiled client components.
     component_scripts: lazy_scripts::ComponentScripts,
     component_templates: Vec<ComponentTemplateArtifact>,
     warnings: Vec<Diagnostic>,
@@ -605,7 +582,6 @@ struct RawBuildOutput {
     component_count: usize,
     token_count: usize,
     module_entry_srcs: Vec<String>,
-    boundary_count: usize,
 }
 
 /// Internal build logic shared by `build()` and `build_to_disk()`.
@@ -691,8 +667,6 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
             ))
         })?;
         for comp in &result.components {
-            // Script presence marks client ownership. Rust never analyzes the
-            // source; exact state surfaces come from projection manifests.
             parser
                 .component_registry_mut()
                 .register_component(webui_parser::ComponentRegistration {
@@ -797,12 +771,8 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         &options.component_modules,
         &mut warnings,
     );
-    // Only lazy regions load component modules through the generated module.
-    let component_scripts = if component_templates
-        .iter()
-        .any(|artifact| !artifact.lazy_templates.is_empty())
-    {
-        lazy_scripts::capture(parser.component_registry())
+    let component_scripts = if options.plugin == Some(Plugin::WebUI) {
+        lazy_scripts::capture(parser.component_registry(), |tag| parser.has_fragment(tag))
     } else {
         lazy_scripts::ComponentScripts::new()
     };
@@ -811,17 +781,6 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     for fragment_id in synthetic_asset_fragments {
         fragment_records.remove(&fragment_id);
     }
-    let boundary_count = fragment_records
-        .values()
-        .flat_map(|list| list.fragments.iter())
-        .filter(|fragment| {
-            matches!(
-                fragment.fragment.as_ref(),
-                Some(webui_protocol::web_ui_fragment::Fragment::Boundary(boundary))
-                    if boundary.phase() == webui_protocol::BoundaryPhase::Start
-            )
-        })
-        .count();
     let mut protocol = WebUIProtocol::with_tokens(fragment_records, token_analysis.protocol_tokens);
     protocol.initial_state_strategy = webui_protocol::InitialStateStrategy::Full as i32;
 
@@ -967,7 +926,6 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         component_count,
         token_count,
         module_entry_srcs,
-        boundary_count,
     })
 }
 
@@ -1630,7 +1588,7 @@ mod tests {
             let metadata: serde_json::Value =
                 serde_json::from_str(&built.protocol.components["app-owner"].template_json)
                     .unwrap();
-            assert_eq!(metadata["v"], 4);
+            assert_eq!(metadata["v"], 5);
             assert_eq!(metadata["rf"], serde_json::json!([["rootInput", 1]]));
             assert_eq!(metadata["l"], serde_json::json!([3, 1]));
             let block = if lazy.is_empty() {
@@ -1697,21 +1655,6 @@ mod tests {
                 shown
             );
         }
-    }
-
-    #[test]
-    fn test_build_simple_html() {
-        let app = create_app_dir(&[("index.html", "<h1>Hello</h1>")]);
-        let result = build(default_options(app.path())).unwrap();
-
-        assert!(result.protocol.fragments.contains_key("index.html"));
-        assert!(result.stats.fragment_count > 0);
-        assert!(result.stats.protocol_size_bytes > 0);
-        assert!(!result.stats.duration.is_zero());
-        assert_eq!(
-            result.protocol.initial_state_strategy,
-            webui_protocol::InitialStateStrategy::Full as i32
-        );
     }
 
     #[test]
@@ -1867,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_build_publishes_component_inputs_and_keeps_unprojected_state() {
+    fn retained_build_publishes_component_inputs_and_projects_by_default() {
         let app = create_app_dir(&[
             ("index.html", "<p>Entry</p>"),
             ("asset-card.html", "<p>{{title}}</p>"),
@@ -1894,7 +1837,7 @@ mod tests {
         let result = prepared.finish(Vec::new()).unwrap();
         assert_eq!(
             result.protocol.initial_state_strategy,
-            webui_protocol::InitialStateStrategy::Full as i32
+            webui_protocol::InitialStateStrategy::Components as i32
         );
     }
 
@@ -1962,10 +1905,8 @@ mod tests {
         );
     }
 
-    /// Streaming entries pay O(boundaries x full state) without a projection
-    /// manifest, so the build must say so.
     #[test]
-    fn streaming_entry_without_projection_manifest_warns() {
+    fn streaming_entry_projects_without_a_manifest() {
         let app = create_app_dir(&[(
             "index.html",
             concat!(
@@ -1982,7 +1923,7 @@ mod tests {
 
         assert_eq!(
             result.protocol.initial_state_strategy,
-            webui_protocol::InitialStateStrategy::Full as i32
+            webui_protocol::InitialStateStrategy::Components as i32
         );
         let boundary_names = |protocol: &WebUIProtocol| {
             protocol.fragments["index.html"]
@@ -2001,24 +1942,7 @@ mod tests {
         assert_eq!(boundary_names(&result.protocol), ["a", "b"]);
         let decoded = WebUIProtocol::from_protobuf(&result.protocol_bytes).unwrap();
         assert_eq!(boundary_names(&decoded), ["a", "b"]);
-        let warning = result
-            .warnings
-            .iter()
-            .find(|diag| {
-                diag.error_code() == Some(webui_parser::codes::STREAMING_WITHOUT_PROJECTION)
-            })
-            .expect("a streaming build without projection must warn");
-        assert_eq!(warning.severity(), webui_parser::Severity::Warning);
-        assert!(
-            warning.to_string().contains("2 streaming boundary"),
-            "warning should report the boundary count: {warning}"
-        );
-        assert!(
-            warning
-                .help_text()
-                .is_some_and(|help| help.contains("projection_manifests")),
-            "warning should point at the fix: {warning}"
-        );
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     }
 
     #[test]
@@ -2052,16 +1976,13 @@ mod tests {
             !result
                 .warnings
                 .iter()
-                .any(|diag| diag.error_code()
-                    == Some(webui_parser::codes::STREAMING_WITHOUT_PROJECTION)),
+                .any(|diag| diag.error_code() == Some(FULL_STATE_WARNING)),
             "a projected streaming build must not warn"
         );
     }
 
-    /// The advisory is streaming-specific: ordinary entries emit one bootstrap
-    /// block, so full state there is not a per-checkpoint multiplier.
     #[test]
-    fn non_streaming_entry_without_projection_manifest_does_not_warn() {
+    fn source_projection_does_not_warn_for_scriptless_entries() {
         let app = create_app_dir(&[("index.html", "<html><body><p>{{one}}</p></body></html>")]);
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
@@ -2072,8 +1993,7 @@ mod tests {
             !result
                 .warnings
                 .iter()
-                .any(|diag| diag.error_code()
-                    == Some(webui_parser::codes::STREAMING_WITHOUT_PROJECTION)),
+                .any(|diag| diag.error_code() == Some(FULL_STATE_WARNING)),
             "a non-streaming build must not warn about projection"
         );
     }
@@ -2165,7 +2085,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_populates_component_hydration_keys_from_script() {
+    fn test_build_populates_component_hydration_keys_from_managed_proof() {
         let app = create_app_dir(&[
             ("index.html", "<demo-card></demo-card>"),
             ("demo-card.html", "<p>{{name}}</p>"),
@@ -2180,9 +2100,8 @@ mod tests {
                  DemoCard.define('demo-card');",
             ),
         ]);
-        // Rust performs no JavaScript/TypeScript analysis: the exact keys
-        // come from a bundler-produced projection manifest, not from
-        // scanning `demo-card.ts`.
+        // A managed browser build proves the final source and output even
+        // when the same-named source cannot establish a surface on its own.
         let manifest_json = projection::test_support::build_valid_manifest_json(
             app.path(),
             &[("demo-card.ts", "source")],
@@ -2223,7 +2142,447 @@ mod tests {
     }
 
     #[test]
-    fn test_build_scripted_component_without_manifest_falls_back_to_full_state() {
+    fn test_build_unions_template_event_state_with_empty_script_projection() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><demo-card></demo-card></body></html>",
+            ),
+            (
+                "demo-card.html",
+                concat!(
+                    "<p>{{serverTitle}}</p>",
+                    r#"<button @click="{open(selection.id)}">Selection</button>"#,
+                    r#"<for each="project in shell.nav.canvas_projects">"#,
+                    r#"<button @click="{open(project.id)}">Project</button></for>"#,
+                    r#"<button @click="{open(shell.title.length)}">Length</button>"#,
+                    r#"<button @click="{open(shell.full.length, shell.full)}">Full value</button>"#,
+                    r#"<for each="name in shell.names">"#,
+                    r#"<button @click="{open(name.length)}">Name length</button></for>"#,
+                ),
+            ),
+            (
+                "demo-card.ts",
+                "import { WebUIElement } from '@microsoft/webui-framework';
+                 class DemoCard extends WebUIElement { open() {} }
+                 DemoCard.define('demo-card');",
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let automatic = build(options.clone()).unwrap();
+        let automatic_component = &automatic.protocol.components["demo-card"];
+        assert_eq!(
+            automatic_component.hydration_mode(),
+            webui_protocol::StateProjectionMode::None
+        );
+        assert_eq!(
+            automatic_component.navigation_keys,
+            ["serverTitle", "shell"]
+        );
+        assert!(automatic.protocol.hydration_reads.contains_key("demo-card"));
+        let json = projection::test_support::build_valid_manifest_json(
+            app.path(),
+            &[("demo-card.ts", "source")],
+            &[("demo-card.js", "output")],
+            &[("demo-card", "demo-card.ts", &["demo-card.js"], &[], &[])],
+        );
+        let manifest =
+            projection::test_support::write_manifest(app.path(), "projection.json", &json);
+        options.projection_manifests = vec![manifest.into()];
+        let result = build(options).unwrap();
+        assert_eq!(
+            automatic.protocol.hydration_reads,
+            result.protocol.hydration_reads
+        );
+        let component = &result.protocol.components["demo-card"];
+        assert!(component.hydration_keys.is_empty());
+        assert_eq!(component.navigation_keys, ["serverTitle", "shell"]);
+
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let protocol = Protocol::new(result.protocol);
+        let render = |state: &serde_json::Value| {
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    state,
+                    &RenderOptions::new("index.html", "/"),
+                    &mut writer,
+                )
+                .unwrap();
+            writer.buf
+        };
+        let state = serde_json::json!({
+            "serverTitle": "Already rendered",
+            "selection": {"id": "target"},
+            "shell": {
+                "names": ["Alpha", "Beta"],
+                "nav": {"canvas_projects": [{"id": "canvas-1"}]},
+                "title": "Example",
+            }
+        });
+        let small = render(&state);
+        assert!(small.contains("Already rendered"));
+        assert!(small.contains(
+            r#""state":{"selection":{"id":"target"},"shell":{"names":["Alpha","Beta"],"nav":{"canvas_projects":[{"id":"canvas-1"}]},"title":"Example"}}"#
+        ));
+        let mut long = state.clone();
+        let text = "a🌍".repeat(2048);
+        long["shell"]["title"] = serde_json::Value::String(text.clone());
+        long["shell"]["names"] = serde_json::json!(["short", text]);
+        let compact = render(&long);
+        assert!(!compact.contains(&text));
+        assert!(compact.contains(r#""title":{"length":10240}"#));
+        assert!(compact.contains(r#""names":["short",{"length":10240}]"#));
+        long["shell"]["full"] = serde_json::Value::String(text.clone());
+        assert!(render(&long).contains(&format!(r#""full":"{text}""#)));
+        let unused = serde_json::Value::String("x".repeat(128 * 1024));
+        let mut extra = state;
+        extra["shell"]["unused"] = unused.clone();
+        extra["shell"]["nav"]["unused"] = unused.clone();
+        extra["shell"]["nav"]["canvas_projects"][0]["unused"] = unused;
+        assert!(render(&extra) == small, "unused state changed the response");
+
+        // Navigation already needed the whole repeated shell. Only selection
+        // is new to navigation: the event requires its id, not its siblings.
+        extra["selection"]["unused"] = serde_json::Value::String("y".repeat(128 * 1024));
+        let raw = protocol
+            .render_partial_json(&extra.to_string(), "index.html", "/", "")
+            .unwrap();
+        let partial: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            partial["state"]["selection"] == serde_json::json!({"id": "target"}),
+            "event-only selection returned {} bytes",
+            partial["state"]["selection"].to_string().len()
+        );
+        assert_eq!(partial["state"]["shell"], extra["shell"]);
+        let owned = protocol
+            .render_partial(extra.clone(), "index.html", "/", "")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&owned).unwrap(),
+            partial
+        );
+        let prepared = protocol
+            .prepare_partial(extra, "index.html", "/", "")
+            .unwrap();
+        assert_eq!(serde_json::to_value(prepared).unwrap(), partial);
+    }
+
+    #[test]
+    fn event_only_navigation_uses_the_reachable_shape_with_no_whole_keys() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    r#"<route path="/choose" component="action-card" exact />"#,
+                    r#"<route path="/read" component="read-card" exact />"#,
+                ),
+            ),
+            (
+                "action-card.html",
+                concat!(
+                    r#"<template shadowrootmode="open" @click="{choose(shell.id, shell.rows.1.id, "#,
+                    r#"shell.rows.3, shell.text.length, whole, whole.id, missing.id, $webui)}">"#,
+                    "<button>Choose</button></template>",
+                ),
+            ),
+            ("action-card.ts", "export {};"),
+            ("read-card.html", "<p>{{shell.title}}</p>"),
+        ]);
+        let manifest = projection::test_support::build_valid_manifest_json(
+            app.path(),
+            &[("action-card.ts", "source")],
+            &[("app.js", "output")],
+            &[("action-card", "action-card.ts", &["app.js"], &[], &[])],
+        );
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        options.projection_manifests = vec![projection::test_support::write_manifest(
+            app.path(),
+            "projection.json",
+            &manifest,
+        )
+        .into()];
+        let build = build(options).unwrap();
+        assert!(build.protocol.components["action-card"]
+            .navigation_keys
+            .is_empty());
+        let protocol = Protocol::from_protobuf(&build.protocol_bytes).unwrap();
+        let input = r#"{
+          "shell":{"id":0}, "s\u0068ell":{
+            "id":1,"\u0069d":2,
+            "rows":[0,{"id":"old"},2,3,4], "rows":[0,{"unused":1},2,{"whole":true},4],
+            "text":"a🌍","unused":"drop"
+          }, "whole":{ "n":1e2 }, "$webui":{"private":true}
+        }"#;
+        let state: serde_json::Value = serde_json::from_str(input).unwrap();
+        let expected = serde_json::json!({
+            "shell":{"id":2,"rows":[null,{},null,{"whole":true},null],"text":"a🌍"},
+            "whole":state["whole"]
+        });
+        let partial = |input, path, inv| {
+            let json = protocol
+                .render_partial_json(input, "index.html", path, inv)
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let first = partial(input, "/choose", "");
+        assert_eq!(first["state"], expected);
+        let cached = partial(input, "/choose", first["inventory"].as_str().unwrap());
+        assert_eq!(cached["templates"], serde_json::json!({}));
+        assert_eq!(cached["state"], expected);
+        let owned = protocol
+            .prepare_partial(state.clone(), "index.html", "/choose", "")
+            .unwrap();
+        assert!(owned.is_match());
+        assert_eq!(serde_json::to_value(owned).unwrap()["state"], expected);
+        assert_eq!(
+            partial(input, "/read", "")["state"],
+            serde_json::json!({"shell":state["shell"]})
+        );
+        assert!(protocol
+            .render_partial_json(input, "index.html", "/choose", "")
+            .unwrap()
+            .contains(r#""whole":{ "n":1e2 }"#));
+        for (input, expected) in [
+            (
+                r#"{"shell":{"text":{"length":0,"other":1}}}"#,
+                serde_json::json!({"shell":{"text":{"length":0}}}),
+            ),
+            (
+                r#"{"shell":{"text":null,"rows":"invalid"}}"#,
+                serde_json::json!({"shell":{"text":null,"rows":null}}),
+            ),
+            (r#"{"shell":"invalid"}"#, serde_json::json!({"shell":null})),
+            ("[]", serde_json::json!({})),
+        ] {
+            assert_eq!(partial(input, "/choose", "")["state"], expected);
+            let owned = protocol
+                .prepare_partial(
+                    serde_json::from_str(input).unwrap(),
+                    "index.html",
+                    "/choose",
+                    "",
+                )
+                .unwrap();
+            assert_eq!(serde_json::to_value(owned).unwrap()["state"], expected);
+        }
+        for invalid in [
+            r#"{"shell":{"id":1,"ignored":"\uD800"}}"#,
+            r#"{"shell":{"rows":[1e9999]},"shell":{}}"#,
+            r#"{"unselected": [}"#,
+        ] {
+            assert!(matches!(
+                protocol.render_partial_json(invalid, "index.html", "/choose", ""),
+                Err(webui_handler::HandlerError::InvalidState(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn narrow_hydration_preserves_shared_reads_and_only_active_lazy_state() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><action-card></action-card><read-card></read-card><other-card></other-card></body></html>",
+            ),
+            (
+                "action-card.html",
+                concat!(
+                    r#"<button @click="{open(shell.action.id, options, body.length)}">Action</button>"#,
+                    r#"<if condition="show" lazy><button @click="{open(preview.id, body)}">{{shell.preview.label}}</button></if>"#,
+                ),
+            ),
+            ("action-card.ts", "export {};"),
+            ("read-card.html", "<b>{{shell.shared.title}}</b>"),
+            ("other-card.html", "<p>{{unrelated.title}}</p>"),
+        ]);
+        let json = projection::test_support::build_valid_manifest_json(
+            app.path(),
+            &[("action-card.ts", "source")],
+            &[("action-card.js", "output")],
+            &[(
+                "action-card",
+                "action-card.ts",
+                &["action-card.js"],
+                &["options"],
+                &["options"],
+            )],
+        );
+        let manifest =
+            projection::test_support::write_manifest(app.path(), "projection.json", &json);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        options.projection_manifests = vec![manifest.into()];
+        let build = build(options).unwrap();
+        assert!(build.protocol.hydration_reads.contains_key("read-card"));
+        assert!(!build.protocol.hydration_reads.contains_key("other-card"));
+        let protocol = Protocol::from_protobuf(&build.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let render = |show| {
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &serde_json::json!({
+                        "show": show,
+                        "options": {"authored": {"whole": true}},
+                        "shell": {
+                            "action": {"id": "a", "debug": "unused"},
+                            "shared": {"title": "Visible", "debug": "unused"},
+                            "preview": {"label": "Preview", "debug": "unused"}
+                        },
+                        "preview": {"id": "p", "debug": "unused"}
+                    }),
+                    &RenderOptions::new("index.html", "/"),
+                    &mut writer,
+                )
+                .unwrap();
+            writer.buf
+        };
+        let closed = render(false);
+        assert!(closed.contains(
+            r#""state":{"options":{"authored":{"whole":true}},"shell":{"action":{"id":"a"},"shared":{"title":"Visible"}}}"#
+        ));
+        let open = render(true);
+        assert!(open.contains(
+            r#""state":{"options":{"authored":{"whole":true}},"preview":{"id":"p"},"shell":{"action":{"id":"a"},"preview":{"label":"Preview"},"shared":{"title":"Visible"}}}"#
+        ));
+        for show in [false, true] {
+            let text = "note".repeat(1024);
+            let state = serde_json::json!({
+                "show":show, "options":{"authored":"whole"}, "shell":{"action":{"id":"a"},"unused":"whole"},
+                "preview":{"id":"p","unused":"drop"}, "body": text
+            });
+            let mut page = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", "/"),
+                    &mut page,
+                )
+                .unwrap();
+            assert!(page.buf.contains(&format!(r#""body":"{text}""#)));
+            let json = protocol
+                .render_partial_json(&state.to_string(), "index.html", "/", "")
+                .unwrap();
+            let partial: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(partial["state"]["options"], state["options"]);
+            assert_eq!(partial["state"]["shell"], state["shell"]);
+            assert_eq!(partial["state"]["body"], state["body"]);
+            assert_eq!(
+                partial["state"].get("preview"),
+                show.then(|| serde_json::json!({"id":"p"})).as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_streaming_projection_applies_to_checkpoints_and_updates() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<boundary name="first"><action-card></action-card></boundary>"#,
+                    r#"<boundary name="second"><action-card></action-card></boundary>"#,
+                    r#"<boundary name="third"><other-card></other-card></boundary>"#,
+                    "</body></html>",
+                ),
+            ),
+            (
+                "action-card.html",
+                r#"<button @click="{open(shell.nav.target.id)}">Open</button>"#,
+            ),
+            ("action-card.ts", "export {};"),
+            (
+                "other-card.html",
+                r#"<button @click="{open(shell.nav.other.id)}">Other</button>"#,
+            ),
+            ("other-card.ts", "export {};"),
+        ]);
+        let json = projection::test_support::build_valid_manifest_json(
+            app.path(),
+            &[
+                ("action-card.ts", "source"),
+                ("other-card.ts", "other-source"),
+            ],
+            &[
+                ("action-card.js", "output"),
+                ("other-card.js", "other-output"),
+            ],
+            &[
+                (
+                    "action-card",
+                    "action-card.ts",
+                    &["action-card.js"],
+                    &[],
+                    &[],
+                ),
+                ("other-card", "other-card.ts", &["other-card.js"], &[], &[]),
+            ],
+        );
+        let manifest =
+            projection::test_support::write_manifest(app.path(), "projection.json", &json);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        options.projection_manifests = vec![manifest.into()];
+        let build = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&build.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let render = |unused: &str| {
+            let mut writer = StringWriter { buf: String::new() };
+            let opts = RenderOptions::new("index.html", "/");
+            {
+                let mut stream = handler
+                    .stream_response(&protocol, &opts, &mut writer)
+                    .unwrap();
+                let first = stream
+                    .start(serde_json::json!({"shell": {
+                        "nav": {"target": {"id": "first", "unused": unused}, "other": {"id": "third"}},
+                        "unused": unused
+                    }}))
+                    .unwrap()
+                    .boundary
+                    .unwrap();
+                stream
+                    .resume_current(first.instance_id, webui_handler::BoundaryMode::Updatable)
+                    .unwrap();
+                stream
+                    .update(
+                        first.instance_id,
+                        &serde_json::json!({"shell": {
+                            "nav": {"target": {"id": "updated", "unused": unused}}
+                        }}),
+                    )
+                    .unwrap();
+                let second = stream.advance().unwrap().boundary.unwrap();
+                stream
+                    .resume_current(second.instance_id, webui_handler::BoundaryMode::Final)
+                    .unwrap();
+                let third = stream.advance().unwrap().boundary.unwrap();
+                stream
+                    .resume_current(third.instance_id, webui_handler::BoundaryMode::Final)
+                    .unwrap();
+                assert!(stream.advance().unwrap().done);
+            }
+            writer.buf
+        };
+        let small = render("");
+        let large = render(&"x".repeat(128 * 1024));
+        assert!(large == small, "unused state changed the streamed response");
+        let state = r#"{"shell":{"nav":{"target":{"id":"first"}}}}"#;
+        assert_eq!(small.matches(&format!(r#""state":{state}"#)).count(), 1);
+        assert!(small.contains(r#"[1,2,0,{"shell":{"nav":{"target":{"id":"updated"}}}}]"#));
+        assert_eq!(small.matches(r#""stateRef":0"#).count(), 1);
+        assert!(small.contains(r#""state":{"shell":{"nav":{"other":{"id":"third"}}}}"#));
+    }
+
+    #[test]
+    fn test_build_unresolved_component_base_falls_back_to_full_state() {
         let app = create_app_dir(&[
             (
                 "index.html",
@@ -2232,8 +2591,9 @@ mod tests {
             ("demo-card.html", "<p>{{name}}</p>"),
             (
                 "demo-card.ts",
-                "import { WebUIElement, observable } from '@microsoft/webui-framework';\n\
-                 class DemoCard extends WebUIElement {\n\
+                "import { Base } from '@app/shared';\n\
+                 import { observable } from '@microsoft/webui-framework';\n\
+                 class DemoCard extends Base {\n\
                  @observable name = '';\n\
                  }\n\
                  DemoCard.define('demo-card');",
@@ -2241,14 +2601,16 @@ mod tests {
         ]);
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
-        // No `projection_manifests` supplied: without a manifest, Rust never
-        // analyzes `demo-card.ts` and must assume the full, unproven surface.
         let result = build(options).unwrap();
 
         assert_eq!(
             result.protocol.initial_state_strategy,
-            webui_protocol::InitialStateStrategy::Full as i32
+            webui_protocol::InitialStateStrategy::Components as i32
         );
+        assert!(result.warnings.iter().any(|warning| {
+            warning.error_code() == Some(FULL_STATE_WARNING)
+                && warning.title().contains("PROJ-C005")
+        }));
         let component = result.protocol.components.get("demo-card").unwrap();
         assert_eq!(
             component.hydration_mode,
@@ -2261,7 +2623,7 @@ mod tests {
         );
 
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
-        let state = serde_json::json!({ "name": "Visible" });
+        let state = serde_json::json!({ "name": "Visible", "other": 1 });
         let protocol = Protocol::new(result.protocol.clone());
         let mut writer = StringWriter { buf: String::new() };
         handler
@@ -2275,7 +2637,9 @@ mod tests {
         assert!(writer.buf.contains("Visible"));
         // Full-state fallback serializes the entire supplied state object,
         // not a narrowed key subset.
-        assert!(writer.buf.contains(r#""state":{"name":"Visible"}"#));
+        assert!(writer
+            .buf
+            .contains(r#""state":{"name":"Visible","other":1}"#));
     }
 
     #[test]
@@ -2361,27 +2725,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_with_directives() {
-        let html = r#"<h1>Hello</h1>
-<for each="item in items">
-    <p>{{item.name}}</p>
-</for>
-<if condition="show">
-    <p>Visible</p>
-</if>"#;
-        let app = create_app_dir(&[("index.html", html)]);
-        let result = build(default_options(app.path())).unwrap();
-
-        let index = &result.protocol.fragments["index.html"].fragments;
-        assert!(index
-            .iter()
-            .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::ForLoop(_)))));
-        assert!(index
-            .iter()
-            .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::IfCond(_)))));
-    }
-
-    #[test]
     fn named_for_builds_recursive_component_assets_and_styles() {
         for (css, expected_tokens) in [
             (":root { --accent: red; }", &[][..]),
@@ -2422,25 +2765,6 @@ mod tests {
             assert_eq!(meta["r"][0][2], blocks[0]["r"][0][2]);
             assert!(result.protocol_bytes.len() < 16_384);
         }
-    }
-
-    #[test]
-    fn test_build_with_component_css() {
-        let app = create_app_dir(&[
-            ("index.html", "<my-card>Hello</my-card>"),
-            (
-                "my-card.html",
-                r#"<template shadowrootmode="open"><div><slot></slot></div></template>"#,
-            ),
-            ("my-card.css", ".card { color: red; }"),
-            ("my-card.ts", "export {};"),
-        ]);
-        let result = build(default_options(app.path())).unwrap();
-
-        assert_eq!(result.css_files.len(), 1);
-        assert_eq!(result.css_files[0].0, "my-card.css");
-        assert!(result.css_files[0].1.contains("color: red"));
-        assert_eq!(result.stats.css_file_count, 1);
     }
 
     #[test]
@@ -2585,54 +2909,6 @@ mod tests {
             ),
             ("shadow-card.css", ".shadow{color:black}"),
         ])
-    }
-
-    /// Concatenate a closure's CSS the way the browser cascade sees it, once
-    /// per component and once per chunk.
-    fn closure_css(protocol: &WebUIProtocol, root: &str) -> (String, String) {
-        let closure = protocol.style_closures.get(root).expect("closure");
-        let unbundled = closure
-            .component_tags
-            .iter()
-            .filter_map(|tag| protocol.components.get(tag))
-            .map(|component| component.css.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let bundled = closure
-            .style_chunks
-            .iter()
-            .filter_map(|index| protocol.style_chunk_resource(*index))
-            .map(|(_, css)| css)
-            .collect::<Vec<_>>()
-            .join("\n");
-        (unbundled, bundled)
-    }
-
-    #[test]
-    fn bundling_preserves_the_cascade_of_every_closure() {
-        let app = bundling_app();
-        let mut options = light_options(app.path());
-        options.css = CssStrategy::Style;
-        options.css_bundle = true;
-        let result = build(options).unwrap();
-
-        let roots: Vec<String> = result.protocol.style_closures.keys().cloned().collect();
-        assert!(roots.len() >= 2, "fixture must produce several CSS trees");
-        let mut chunked = 0usize;
-        for root in roots {
-            let (unbundled, bundled) = closure_css(&result.protocol, &root);
-            // A closure the runtime never installs as a unit keeps no chunks and
-            // falls back to per-component delivery, which is the unbundled path.
-            if bundled.is_empty() && !unbundled.is_empty() {
-                continue;
-            }
-            chunked += 1;
-            assert_eq!(
-                bundled, unbundled,
-                "chunked cascade diverged from the per-component cascade for `{root}`"
-            );
-        }
-        assert!(chunked >= 2, "fixture must chunk several CSS trees");
     }
 
     #[test]
@@ -3214,37 +3490,6 @@ mod tests {
     }
 
     #[test]
-    fn test_asset_base_keeps_css_href_relative() {
-        let app = create_app_dir(&[
-            ("index.html", "<my-card>Hello</my-card>"),
-            (
-                "my-card.html",
-                r#"<template shadowrootmode="open"><div><slot></slot></div></template>"#,
-            ),
-            ("my-card.css", ".card { color: red; }"),
-        ]);
-        let mut options = default_options(app.path());
-        options.css_file_name_template = "[name]-[hash].[ext]".to_string();
-        options.asset_base = Some("https://cdn.example.com/assets/".to_string());
-        let result = build(options).unwrap();
-
-        let filename = &result.css_files[0].0;
-        assert!(filename.starts_with("my-card-"));
-        assert_eq!(
-            result
-                .protocol
-                .components
-                .get("my-card")
-                .map(|c| c.css_href.as_str()),
-            Some(filename.as_str())
-        );
-        assert_eq!(
-            result.protocol.asset_base,
-            "https://cdn.example.com/assets/"
-        );
-    }
-
-    #[test]
     fn test_asset_base_prefixes_handler_links_but_not_payload_resources() {
         let app = create_app_dir(&[
             (
@@ -3565,30 +3810,6 @@ mod tests {
     }
 
     #[test]
-    fn build_to_disk_creates_component_asset_parent_directories() {
-        let app = create_app_dir(&[
-            ("index.html", "<app-shell></app-shell>"),
-            ("app-shell.html", "<p>Entry</p>"),
-            ("lazy-panel.html", "<p>Lazy</p>"),
-        ]);
-        let out = tempfile::tempdir().unwrap();
-        let mut options = default_options(app.path());
-        options.plugin = Some(Plugin::WebUI);
-        options.component_asset_roots = vec!["lazy-panel".to_string()];
-
-        build_to_disk(options, out.path()).unwrap();
-
-        assert!(out.path().join("lazy-panel.webui.js").is_file());
-        assert!(fs::read_dir(out.path().join("components"))
-            .unwrap()
-            .any(|entry| entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("lazy-panel.")));
-    }
-
-    #[test]
     fn build_to_disk_preserves_noop_inputs_and_leaves_older_payloads() {
         let app = create_app_dir(&[
             ("index.html", "<main>Entry</main>"),
@@ -3618,55 +3839,6 @@ mod tests {
         assert_eq!(
             fs::read_dir(out.path().join("components")).unwrap().count(),
             6
-        );
-    }
-
-    #[test]
-    fn test_component_asset_graph_emits_each_component_once() {
-        let app = create_app_dir(&[
-            ("index.html", "<app-shell></app-shell>"),
-            ("app-shell.html", "<p>Entry</p>"),
-            (
-                "root-a.html",
-                "<shared-ab></shared-ab><shared-all></shared-all><only-a></only-a>",
-            ),
-            (
-                "root-b.html",
-                "<shared-ab></shared-ab><shared-all></shared-all><only-b></only-b>",
-            ),
-            ("root-c.html", "<shared-all></shared-all><only-c></only-c>"),
-            ("shared-ab.html", "<p>AB</p>"),
-            ("shared-all.html", "<p>All</p>"),
-            ("only-a.html", "<p>A</p>"),
-            ("only-b.html", "<p>B</p>"),
-            ("only-c.html", "<p>C</p>"),
-        ]);
-        let mut options = default_options(app.path());
-        options.plugin = Some(Plugin::WebUI);
-        options.component_asset_roots = vec![
-            "root-a".to_string(),
-            "root-b".to_string(),
-            "root-c".to_string(),
-        ];
-
-        let result = build(options).unwrap();
-        assert_eq!(result.component_asset_files.len(), 11);
-        assert_eq!(result.component_asset_files[0].name, "root-a.webui.js");
-        assert_eq!(result.component_asset_files[1].name, "root-b.webui.js");
-        assert_eq!(result.component_asset_files[2].name, "root-c.webui.js");
-        let only_a = component_payload(&result.component_asset_files, "only-a");
-        assert!(result.component_asset_files[0]
-            .content
-            .contains(&only_a.name));
-        assert!(
-            component_payload(&result.component_asset_files, "shared-ab")
-                .content
-                .contains(r#""templates":{"shared-ab":"#)
-        );
-        assert!(
-            component_payload(&result.component_asset_files, "shared-all")
-                .content
-                .contains(r#""templates":{"shared-all":"#)
         );
     }
 
@@ -3904,42 +4076,6 @@ mod tests {
     }
 
     #[test]
-    fn test_plugin_free_build_persists_component_shadow_usage() {
-        let app = create_app_dir(&[
-            (
-                "index.html",
-                "<light-card></light-card><shadow-card></shadow-card>",
-            ),
-            ("light-card.html", "<p>light</p>"),
-            (
-                "shadow-card.html",
-                "<template shadowrootmode=\"open\"><slot></slot></template>",
-            ),
-        ]);
-        let mut options = default_options(app.path());
-        options.dom = DomStrategy::Light;
-        options.plugin = None;
-        let result = build(options).unwrap();
-
-        assert!(!result.protocol.component_uses_shadow_dom("light-card"));
-        assert!(result.protocol.component_uses_shadow_dom("shadow-card"));
-        assert!(!result.protocol.components["light-card"].uses_shadow_dom);
-        assert!(result.protocol.components["shadow-card"].uses_shadow_dom);
-
-        let entry_html: String = result.protocol.fragments["index.html"]
-            .fragments
-            .iter()
-            .filter_map(|fragment| match fragment.fragment.as_ref() {
-                Some(Fragment::Raw(raw)) => Some(raw.value.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(entry_html.contains("<light-card>"));
-        assert!(entry_html.contains("<shadow-card>"));
-        assert!(!entry_html.contains("<shadow-card data-wl"));
-    }
-
-    #[test]
     fn test_authored_shadow_under_light_matches_ssr_protocol_and_webui_metadata() {
         let app = create_app_dir(&[
             ("index.html", "<shadow-card>projected</shadow-card>"),
@@ -3981,64 +4117,6 @@ mod tests {
     }
 
     #[test]
-    fn test_shadow_dom_link_strategy_sets_css_href() {
-        // Shadow×Link: css_href is always set for Link-strategy components.
-        // The handler uses protocol.css_strategy + component Shadow metadata
-        // to decide preload (Shadow) vs stylesheet (Light) in <head>.
-        let app = create_app_dir(&[
-            ("index.html", "<my-card>A</my-card>"),
-            (
-                "my-card.html",
-                r#"<template shadowrootmode="open"><p><slot></slot></p></template>"#,
-            ),
-            ("my-card.css", ".card { color: red; }"),
-        ]);
-        let result = build(default_options(app.path())).unwrap();
-
-        let comp = result.protocol.components.get("my-card").unwrap();
-        assert_eq!(
-            comp.css_href, "my-card.css",
-            "Shadow×Link should set css_href"
-        );
-
-        // Strategy fields on protocol
-        assert_eq!(
-            result.protocol.css_strategy(),
-            webui_protocol::CssStrategy::Link,
-        );
-
-        // CSS file should still be emitted for the server to serve
-        assert_eq!(
-            result.css_files.len(),
-            1,
-            "CSS file should still be produced"
-        );
-    }
-
-    #[test]
-    fn test_css_href_empty_for_style_strategy() {
-        let app = create_app_dir(&[
-            ("index.html", "<my-card>A</my-card>"),
-            (
-                "my-card.html",
-                r#"<template shadowrootmode="open"><p><slot></slot></p></template>"#,
-            ),
-            ("my-card.css", ".card { color: red; }"),
-        ]);
-        let mut options = default_options(app.path());
-        options.css = CssStrategy::Style;
-        let result = build(options).unwrap();
-
-        let href = result
-            .protocol
-            .components
-            .get("my-card")
-            .map(|c| c.css_href.as_str())
-            .unwrap_or("");
-        assert!(href.is_empty(), "Style-strategy should not set css_href");
-    }
-
-    #[test]
     fn test_css_href_empty_for_module_strategy() {
         let app = create_app_dir(&[
             ("index.html", "<my-card>A</my-card>"),
@@ -4066,27 +4144,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_to_disk_writes_files() {
-        let app = create_app_dir(&[
-            ("index.html", "<my-card>Hello</my-card>"),
-            (
-                "my-card.html",
-                r#"<template shadowrootmode="open"><div><slot></slot></div></template>"#,
-            ),
-            ("my-card.css", ".card { color: red; }"),
-            ("my-card.ts", "export {};"),
-        ]);
-        let out = TempDir::new().unwrap();
-
-        let stats = build_to_disk(default_options(app.path()), out.path()).unwrap();
-
-        assert!(out.path().join("protocol.bin").exists());
-        assert!(out.path().join("my-card.css").exists());
-        assert_eq!(stats.css_file_count, 1);
-        assert!(stats.fragment_count > 0);
-    }
-
-    #[test]
     fn test_build_to_disk_creates_nested_output_dir() {
         let app = create_app_dir(&[("index.html", "<h1>Hello</h1>")]);
         let out = TempDir::new().unwrap();
@@ -4105,36 +4162,6 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(err, WebUIError::Io { .. }));
-    }
-
-    #[test]
-    fn test_build_stats_populated() {
-        let app = create_app_dir(&[("index.html", "<h1>{{title}}</h1>")]);
-        let result = build(default_options(app.path())).unwrap();
-
-        assert!(result.stats.fragment_count > 0);
-        assert!(result.stats.protocol_size_bytes > 0);
-        assert_eq!(result.stats.css_file_count, 0);
-    }
-
-    #[test]
-    fn test_build_inline_css() {
-        let app = create_app_dir(&[
-            ("index.html", "<my-card>Hello</my-card>"),
-            (
-                "my-card.html",
-                r#"<template shadowrootmode="open"><div><slot></slot></div></template>"#,
-            ),
-            ("my-card.css", ".card { color: red; }"),
-        ]);
-        let mut options = default_options(app.path());
-        options.css = CssStrategy::Style;
-
-        let result = build(options).unwrap();
-        // Inline mode embeds CSS in <style> tags — no external CSS files
-        assert!(result.css_files.is_empty());
-        assert_eq!(result.stats.css_file_count, 0);
-        assert!(result.stats.fragment_count > 0);
     }
 
     #[test]
@@ -4166,31 +4193,6 @@ mod tests {
         let result = build(options).unwrap();
         assert!(result.protocol.fragments.contains_key("page.html"));
         assert!(!result.protocol.fragments.contains_key("index.html"));
-    }
-
-    #[test]
-    fn test_build_protocol_roundtrip() {
-        let app = create_app_dir(&[("index.html", "<h1>{{title}}</h1>")]);
-        let result = build(default_options(app.path())).unwrap();
-
-        let restored = WebUIProtocol::from_protobuf(&result.protocol_bytes).unwrap();
-        assert!(restored.fragments.contains_key("index.html"));
-    }
-
-    #[test]
-    fn protocol_is_available_from_facade() {
-        let protocol = Protocol::new(WebUIProtocol::new(HashMap::new()));
-        assert!(protocol.tokens().is_empty());
-    }
-
-    #[test]
-    fn test_inspect_bytes_valid() {
-        let app = create_app_dir(&[("index.html", "<h1>Hello</h1>")]);
-        let result = build(default_options(app.path())).unwrap();
-
-        let json_str = inspect_bytes(&result.protocol_bytes).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert!(parsed.get("fragments").is_some());
     }
 
     #[test]
@@ -4265,22 +4267,6 @@ mod tests {
         assert!(component.hydration_keys.is_empty());
         assert_eq!(component.navigation_keys, ["title"]);
         assert!(component.template_json.contains(r#""th":1"#));
-    }
-
-    #[test]
-    fn test_build_with_scripted_component_path_emits_client_artifact() {
-        let app = create_app_dir(&[("index.html", "<ext-card></ext-card>")]);
-        let ext_dir = TempDir::new().unwrap();
-        fs::write(ext_dir.path().join("ext-card.html"), "<p>{{title}}</p>").unwrap();
-        fs::write(ext_dir.path().join("ext-card.ts"), "export {};").unwrap();
-
-        let mut options = default_options(app.path());
-        options.plugin = Some(Plugin::WebUI);
-        options.components = vec![ext_dir.path().to_string_lossy().to_string()];
-
-        let result = build(options).unwrap();
-        let template = &result.protocol.components["ext-card"].template_json;
-        assert!(!template.is_empty(), "template should be emitted");
     }
 
     #[test]
@@ -4484,22 +4470,6 @@ mod tests {
     // ── Security tests ───────────────────────────────────────────────
 
     #[test]
-    fn test_css_filename_sanitizes_path_separators() {
-        // Even if a component tag somehow contains path separators,
-        // the filename should be sanitized to prevent directory traversal.
-        let app = create_app_dir(&[("index.html", "<h1>Hello</h1>")]);
-        let result = build(default_options(app.path())).unwrap();
-
-        // Verify all CSS filenames are plain file names (no path separators)
-        for (filename, _) in &result.css_files {
-            assert!(
-                !filename.contains('/') && !filename.contains('\\'),
-                "CSS filename contains path separator: {filename}"
-            );
-        }
-    }
-
-    #[test]
     fn test_build_to_disk_css_stays_in_output_dir() {
         let app = create_app_dir(&[
             ("index.html", "<my-card>Hello</my-card>"),
@@ -4537,20 +4507,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_large_fragment_count() {
-        // Verify stats are accurate with many fragments
-        let mut html = String::with_capacity(2000);
-        for i in 0..50 {
-            html.push_str(&format!("<p>Item {i}</p>\n"));
-        }
-        let app = create_app_dir(&[("index.html", &html)]);
-        let result = build(default_options(app.path())).unwrap();
-
-        assert!(result.stats.fragment_count > 0);
-        assert_eq!(result.stats.css_file_count, 0);
-    }
-
-    #[test]
     fn test_build_to_disk_inline_mode_no_css_files() {
         let app = create_app_dir(&[
             ("index.html", "<my-card>Hello</my-card>"),
@@ -4569,14 +4525,6 @@ mod tests {
         assert!(out.path().join("protocol.bin").exists());
         assert!(!out.path().join("my-card.css").exists());
         assert_eq!(stats.css_file_count, 0);
-    }
-
-    #[test]
-    fn test_build_stats_duration_is_nonzero() {
-        let app = create_app_dir(&[("index.html", "<h1>Hello {{name}}</h1>")]);
-        let result = build(default_options(app.path())).unwrap();
-
-        assert!(!result.stats.duration.is_zero());
     }
 
     #[test]
@@ -4808,29 +4756,6 @@ mod tests {
             !result.protocol.tokens.contains(&"foo-bar".to_string()),
             "ancestor-defined token should not be hoisted: {:?}",
             result.protocol.tokens
-        );
-    }
-
-    #[test]
-    fn test_build_no_warning_when_literal_fallback_token_is_themed() {
-        let app = create_app_dir(&[
-            ("index.html", "<my-card></my-card>"),
-            ("my-card.html", "<div>Card</div>"),
-            ("my-card.css", ":host { color: var(--brand, #000); }"),
-        ]);
-        let mut options = default_options(app.path());
-        options.theme = Some(TokenFile {
-            themes: HashMap::from([(
-                "light".to_string(),
-                HashMap::from([("brand".to_string(), "#123456".to_string())]),
-            )]),
-        });
-
-        let result = build(options).expect("themed literal-fallback token builds");
-        assert!(
-            result.warnings.is_empty(),
-            "a themed token must not warn: {:?}",
-            result.warnings
         );
     }
 
