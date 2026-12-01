@@ -615,11 +615,11 @@ impl WebUiProtocol {
     }
 
     /// Precompute ordered style-resource closures for entry fragments and every
-    /// compiled component root.
+    /// compiled component and lazy-region root.
     ///
     /// Traversal is iterative, follows source order, stops at Shadow
-    /// children and route activation edges, and deduplicates resources at first
-    /// discovery. Matched route roots install their own stored closures.
+    /// children, lazy bodies, and route activation edges, and deduplicates
+    /// resources at first discovery. Activated roots install their own closures.
     pub fn populate_style_closures(&mut self, entry_fragments: &[&str]) {
         // Chunks are planned from the closures this call rebuilds, so any
         // previously planned bundle is stale the moment closures change.
@@ -634,6 +634,16 @@ impl WebUiProtocol {
                 .filter(|tag| self.fragments.contains_key(*tag))
                 .cloned(),
         );
+        roots.extend(self.fragments.values().flat_map(|list| {
+            list.fragments
+                .iter()
+                .filter_map(|fragment| match fragment.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::IfCond(condition)) if condition.lazy => {
+                        Some(condition.fragment_id.clone())
+                    }
+                    _ => None,
+                })
+        }));
         roots.sort_unstable();
         roots.dedup();
 
@@ -695,7 +705,7 @@ impl WebUiProtocol {
                             Some(web_ui_fragment::Fragment::ForLoop(for_loop)) => {
                                 work.push(StyleClosureOp::Fragment(&for_loop.fragment_id));
                             }
-                            Some(web_ui_fragment::Fragment::IfCond(if_cond)) => {
+                            Some(web_ui_fragment::Fragment::IfCond(if_cond)) if !if_cond.lazy => {
                                 work.push(StyleClosureOp::Fragment(&if_cond.fragment_id));
                             }
                             Some(web_ui_fragment::Fragment::Attribute(attribute))

@@ -38,18 +38,59 @@ class BlockedTarget extends WeakRef<Element> {
   }
 }
 
+export type WeakElementRefs<
+  T extends Element,
+  R extends WeakRef<T> = WeakRef<T>,
+> = [Set<R>, WeakMap<T, R>, FinalizationRegistry<R>];
+
+export function createWeakElementRefs<
+  T extends Element,
+  R extends WeakRef<T> = WeakRef<T>,
+>(): WeakElementRefs<T, R> {
+  const set = new Set<R>();
+  return [set, new WeakMap<T, R>(), new FinalizationRegistry<R>(ref => { set.delete(ref); })];
+}
+
+export function trackWeakElement<T extends Element, R extends WeakRef<T>>(
+  refs: WeakElementRefs<T, R>,
+  element: T,
+  ref: R,
+): void {
+  refs[1].set(element, ref);
+  refs[0].add(ref);
+  refs[2].register(element, ref, ref);
+}
+
+export function untrackWeakElement<T extends Element, R extends WeakRef<T>>(
+  refs: WeakElementRefs<T, R>,
+  element: T,
+): void {
+  const ref = refs[1].get(element);
+  if (!ref) return;
+  refs[1].delete(element);
+  refs[0].delete(ref);
+  refs[2].unregister(ref);
+}
+
+export function forEachWeakElement<T extends Element, R extends WeakRef<T>>(
+  refs: WeakElementRefs<T, R>,
+  visit: (element: T, ref: R) => boolean | void,
+): void {
+  for (const ref of refs[0]) {
+    const element = ref.deref();
+    if (!element) refs[0].delete(ref);
+    else if (visit(element, ref)) return;
+  }
+}
+
 export const UPDATE_WORK = 1;
 export const MOUNT_WORK = 2;
 export let observingRender = false;
 
 const gated = new Map<WorkElement, number>();
-const blockedByElement = new WeakMap<Element, BlockedTarget>();
-const blocked = new Set<BlockedTarget>();
+const blocked = createWeakElementRefs<Element, BlockedTarget>();
 let pendingTasks: Map<Element, Set<RenderTask>> | undefined;
 let retryTasks: ((root: Element) => void) | undefined;
-const finalizedBlocked = new FinalizationRegistry<BlockedTarget>(
-  reference => { blocked.delete(reference); },
-);
 type RenderObserverState = ReturnType<typeof createRenderObserver>;
 let renderState: RenderObserverState | undefined;
 export { renderState as renderWork };
@@ -103,11 +144,7 @@ export function installRenderTaskRetry(retry: (root: Element) => void): void {
 }
 
 export function unblockRenderWork(element: Element): void {
-  const state = blockedByElement.get(element);
-  if (!state) return;
-  blockedByElement.delete(element);
-  blocked.delete(state);
-  finalizedBlocked.unregister(state);
+  untrackWeakElement(blocked, element);
 }
 
 export function queueRenderTask(task: RenderTask): void {
@@ -129,66 +166,52 @@ export function enterRenderTask(task: RenderTask): Set<Completion> | undefined {
   if (!state) return undefined;
   const previous = state.active;
   if (!observingRender || !pendingTasks?.get(task.element)?.has(task)) return previous;
-  const observers = state.observers.get(task);
-  if (observers) {
-    for (const completion of observers) {
-      if (!task.element.isConnected || !within(task.element, completion)) {
-        state.cancel(completion);
-      }
-    }
-  }
+  state.prune(task.element, task);
   state.active = state.observers.get(task);
   return previous;
 }
 
 export function leaveRenderTask(previous: Set<Completion> | undefined): void {
-  const state = renderState;
-  if (!state) return undefined;
-  state.active = previous;
+  if (renderState) renderState.active = previous;
 }
 
 export function associateRenderTask(task: RenderTask, element: WorkElement): boolean {
   const state = renderState;
-  if (!state) return false;
-  if (!observingRender) return false;
-  const observers = state.observers.get(task);
-  if (!observers) return false;
+  const observers = observingRender ? state?.observers.get(task) : undefined;
+  if (!state || !observers) return false;
   let associated = false;
   for (const completion of observers) {
     state.include(element, completion);
-    if (completion.jobs.has(element)) associated = true;
+    associated ||= completion.jobs.has(element);
   }
   return associated;
 }
 
-export function finishRenderTask(task: RenderTask, error?: { readonly value: unknown }): void {
+function endRenderTask(
+  task: RenderTask,
+  cancel: boolean,
+  error?: { readonly value: unknown },
+): void {
   unqueueTask(task);
   const state = renderState;
-  if (!state) return undefined;
-  const observers = state.observers.get(task);
-  if (!observers) return;
+  const observers = state?.observers.get(task);
+  if (!state || !observers) return;
   state.observers.delete(task);
   for (const completion of observers) {
     completion.jobs.delete(task);
     completion.tasks--;
-    if (error) state.release(completion, error);
+    if (cancel && !state.active?.has(completion)) state.cancel(completion);
+    else if (error) state.release(completion, error);
     else state.settle(completion);
   }
 }
 
+export function finishRenderTask(task: RenderTask, error?: { readonly value: unknown }): void {
+  endRenderTask(task, false, error);
+}
+
 export function cancelRenderTask(task: RenderTask): void {
-  unqueueTask(task);
-  const state = renderState;
-  if (!state) return undefined;
-  const observers = state.observers.get(task);
-  if (!observers) return;
-  state.observers.delete(task);
-  for (const completion of observers) {
-    completion.jobs.delete(task);
-    completion.tasks--;
-    if (state.active?.has(completion)) state.settle(completion);
-    else state.cancel(completion);
-  }
+  endRenderTask(task, true);
 }
 
 export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {
@@ -226,14 +249,9 @@ export function invokeRenderCallback(
 }
 
 export function blockRenderWork(element: Element, reason: string): void {
-  let state = blockedByElement.get(element);
+  let state = blocked[1].get(element);
   if (state) state.reason = reason;
-  else {
-    state = new BlockedTarget(element, reason);
-    blockedByElement.set(element, state);
-    blocked.add(state);
-    finalizedBlocked.register(element, state, state);
-  }
+  else trackWeakElement(blocked, element, state = new BlockedTarget(element, reason));
   if (observingRender) renderState?.blocked(element, state);
 }
 
@@ -309,7 +327,7 @@ function createRenderObserver() {
     if (completion.blockers) {
       for (const reference of completion.blockers) {
         const element = reference.deref();
-        const state = element && blockedByElement.get(element);
+        const state = element && blocked[1].get(element);
         if (element && state === reference && within(element, completion)) {
           release(completion, { value: invalidState(element, state.reason) });
           return;
@@ -382,6 +400,17 @@ function createRenderObserver() {
     }
   }
 
+  function pruneObservers(element: Element, work: Work, checkExpected = false): void {
+    const observers = observersByWork.get(work);
+    if (!observers) return;
+    const expected = checkExpected ? expectedRemovals?.get(element) : undefined;
+    for (const completion of observers) {
+      if ((!element.isConnected || !within(element, completion)) && !expected?.has(completion)) {
+        cancelRenderScope(completion);
+      }
+    }
+  }
+
   function enterRenderWork(
     element: WorkElement,
     queued = false,
@@ -390,16 +419,7 @@ function createRenderObserver() {
     executing.push(element);
     if (!observingRender) return previous;
     try {
-      const work = observersByWork.get(element);
-      if (work) {
-        for (const completion of work) {
-          if (!element.isConnected || !within(element, completion)) {
-            if (!expectedRemovals?.get(element)?.has(completion)) {
-              cancelRenderScope(completion);
-            }
-          }
-        }
-      }
+      pruneObservers(element, element, true);
       // Queued jobs enrolled on writes and initial boundary discovery already.
       if (!queued) enroll(element);
       active = observersByWork.get(element);
@@ -558,17 +578,14 @@ function createRenderObserver() {
           for (const task of tasks) include(task.element, completion, task);
         }
       }
-      for (const reference of blocked) {
-        const target = reference.deref();
-        if (!target) {
-          blocked.delete(reference);
-          continue;
-        }
+      forEachWeakElement(blocked, (target, reference) => {
         if (within(target, completion)) {
           blockCompletion(completion, reference, target);
-          if (!completions.has(completion)) return promise;
+          if (!completions.has(completion)) return true;
         }
-      }
+        return false;
+      });
+      if (!completions.has(completion)) return promise;
       queueMicrotask(() => {
         opening.delete(completion);
         settle(completion);
@@ -603,7 +620,7 @@ function createRenderObserver() {
     finished(target: WorkElement): void {
       if (!executing.includes(target) && !gated.has(target)) detach(target);
     },
-    enroll, include, release, settle, cancel: cancelRenderScope, observers: observersByWork,
+    enroll, include, release, settle, cancel: cancelRenderScope, prune: pruneObservers, observers: observersByWork,
     get active() { return active; },
     set active(previous: Set<Completion> | undefined) { active = previous; },
     enter: enterRenderWork, leave: leaveRenderWork, fail: failRenderWork,

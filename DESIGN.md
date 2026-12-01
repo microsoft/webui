@@ -214,7 +214,12 @@ ShadowRoot is a CSS ownership boundary.
 For each Document or ShadowRoot entry, compilation records a style closure in
 cascade order. Light descendants contribute to their parent's CSS tree;
 Shadow descendants start a new tree. Route-specific closures follow the
-selected route. The handler and browser install each resource once per CSS tree
+selected route. Lazy bodies have separate closures; their exclusive Light CSS
+does not enter the enclosing eager closure, including when bundling. Active
+server bodies emit their styles before their content, and browser activation
+installs their ordered closure in the containing CSS tree before mounting.
+Styles shared with eager consumers remain eager and are reused. The handler
+and browser install each resource once per CSS tree
 from this build-time plan, not from request-time graph traversal. The CSS
 delivery choice is independent of ownership: external links, inline styles,
 or CSS modules with an SSR style fallback. Optional bundling may group styles

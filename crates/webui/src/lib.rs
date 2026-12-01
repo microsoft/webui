@@ -1107,6 +1107,7 @@ mod tests {
     }
 
     mod fast;
+    mod lazy_light_styles;
     mod lazy_modules;
     mod lazy_stylesheets;
 

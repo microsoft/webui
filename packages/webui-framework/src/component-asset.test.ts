@@ -264,6 +264,9 @@ describe('component asset helpers', () => {
       createElement() {
         return new StyleElement();
       },
+      querySelectorAll() {
+        return markers;
+      },
       head: {
         children: markers,
         insertBefore(marker: StyleElement, before: StyleElement | null) {
@@ -400,6 +403,9 @@ describe('component asset helpers', () => {
       nodeType: 9,
       baseURI: 'https://example.test/app/',
       adoptedStyleSheets: [] as CSSStyleSheet[],
+      querySelectorAll() {
+        return [];
+      },
       createElement(tag: string) {
         assert.equal(tag, 'script');
         return { type: '', nonce: '', textContent: '' };

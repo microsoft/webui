@@ -574,6 +574,10 @@ my-component[variant="primary"] {
 - Light DOM preserves normal inheritance and global cascade. Parent rules can
   reach Light descendants and matching selectors can affect other Light
   components in the same CSS tree.
+- Paired CSS exclusive to an inactive `<if lazy>` body stays deferred, even
+  with CSS bundling. Active SSR bodies are styled without JavaScript; browser
+  activation installs styles before showing the body. Shared eager styles stay
+  eager. Light CSS remains global after the body closes. See [Lazy UI](/learn/lazy).
 - `:host`, `:host-context`, and `::slotted` fail with
   `unsupported-light-css` in effective Light components; use ordinary
   selectors or author an open Shadow root.
