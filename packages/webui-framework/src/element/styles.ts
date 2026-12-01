@@ -7,6 +7,7 @@ import {
   installComponentLinkStyles,
   isNativeOnlyComponentLink,
   isSettledNativeComponentLink,
+  performanceNow,
 } from './link-styles.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
 import { resolveAsset } from '../asset-base.js';
@@ -817,6 +818,7 @@ function installStyles(
       adoptPromotedLinkClosure(target, catalog, closure, state, flags);
     if (!adopted) {
       const linkElements: HTMLLinkElement[] = [];
+      const linkStartedAt = performanceNow();
       installElements(
         target,
         catalog,
@@ -827,7 +829,7 @@ function installStyles(
         linkElements,
       );
       if (host && !isDocument(target)) {
-        installComponentLinkStyles(host, target, linkElements, flags);
+        installComponentLinkStyles(host, target, linkElements, flags, linkStartedAt);
       }
     }
   }
