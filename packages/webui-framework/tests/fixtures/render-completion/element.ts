@@ -55,6 +55,18 @@ class CompletionUnloaded extends WebUIElement {
   @observable payload = { label: '' };
 }
 
+class CompletionNotice extends WebUIElement {
+  @observable items!: string[];
+  @observable notice!: boolean;
+  completion?: Promise<void>;
+
+  async showNotice(): Promise<void> {
+    this.notice = true;
+    this.completion = this.$whenRendered();
+    await this.completion;
+  }
+}
+
 declare global {
   interface Window {
     __defineCompletionUnloaded?: () => void;
@@ -68,4 +80,5 @@ CompletionRoot.define('test-completion-root');
 CompletionChild.define('test-completion-child');
 CompletionLeaf.define('test-completion-leaf');
 CompletionLazy.define('test-completion-lazy');
+CompletionNotice.define('test-completion-notice');
 startRuntime();
