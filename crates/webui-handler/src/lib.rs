@@ -4418,11 +4418,8 @@ impl WebUIHandler {
                     ),
                 };
                 match value.as_deref() {
-                    // Attribute character references are decoded after HTML newline normalization.
-                    Some(Value::String(s)) if attr.name == "value" && s.contains('\r') => {
-                        let escaped = encode_safe(s);
-                        let escaped = escaped.replace('\r', "&#13;");
-                        write_attr(context.writer, &attr.name, &escaped)?;
+                    Some(Value::String(s)) if attr.name == "value" => {
+                        html_encode::write_value_attribute(context.writer, s)?;
                     }
                     Some(Value::String(s)) => {
                         context.writer.write_escaped_attribute(&attr.name, s)?;

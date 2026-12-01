@@ -118,6 +118,7 @@ import {
 } from './element/style-runtime.js';
 import {
   ATTR_KIND_BOOLEAN,
+  ATTR_KIND_ATTRIBUTE,
   ATTR_KIND_COMPLEX,
   ATTR_KIND_TEMPLATE,
   hasNativeLiveProperty,
@@ -170,13 +171,21 @@ interface PendingSlot {
   parent: Node;
   before: Node | null;
   order: number;
-  node: Node;
+  node: Node | undefined;
   /** Paired raw-HTML end anchor. */
   end?: Comment;
 }
 
 function comparePendingSlots(left: PendingSlot, right: PendingSlot): number {
   return left.order - right.order;
+}
+
+function pendingSlot(elements: readonly (Node | undefined)[], slot: TemplateSlot): PendingSlot | undefined {
+  const [index, before, order = 0] = slot;
+  const parent = elements[index];
+  if (parent && (parent.nodeType === 1 || parent.nodeType === 11)) {
+    return { parent, before: parent.childNodes[before] ?? null, order, node: undefined };
+  }
 }
 
 /**
@@ -199,7 +208,7 @@ function insertPendingSlots(
   }
   for (let i = 0; i < count; i++) {
     const slot = slots[i];
-    slot.parent.insertBefore(slot.node, slot.before);
+    slot.parent.insertBefore(slot.node!, slot.before);
     if (slot.end) slot.parent.insertBefore(slot.end, slot.before);
   }
 }
@@ -275,9 +284,6 @@ const EMPTY_ARR: never[] = [];
 const EMPTY_SET: ReadonlySet<string> = new Set<string>();
 /** Branded single-key state writer used by framework bindings, not public duck typing. */
 const WEBUI_SET_STATE_KEY = Symbol.for('microsoft.webui.setStateKey');
-// Retained controls can outlive their binding records after teardown.
-const RENDERED_VALUE = Symbol();
-const RENDERED_FLAG = Symbol();
 /** Branded fatal-stream cleanup hook, invoked before `data-ws` is removed. */
 const STREAMING_BOUNDARY_ABANDON = Symbol.for('microsoft.webui.boundaryAbandon');
 
@@ -509,6 +515,7 @@ export class TemplateElement extends HTMLElement {
   /** Keep unavailable template-only roots from being replaced by empty values
    *  after a deferred SSR activation. */
   declare private $guardUnknownState: boolean | undefined;
+  declare private $detachedAttrs?: Array<AttrBinding | undefined>;
   /** Allocated only for components that evaluate a runtime condition. */
   declare private $resolver:
     | ((path: string, scope?: unknown) => unknown)
@@ -1020,7 +1027,16 @@ export class TemplateElement extends HTMLElement {
       if (this.$deferredWrites) this.$deferredWrites = undefined;
       return;
     }
-    if (this.$root !== STATIC_CLIENT_VIEW) this.$disposeInstance(this.$root, false, true);
+    if (this.$root !== STATIC_CLIENT_VIEW) {
+      const { attrs, conds, repeats } = this.$root;
+      if (!conds.length && !repeats.length) {
+        // Flat reconnects rewire retained nodes. Structural reconnects mount new nodes.
+        for (let i = 0; i < attrs.length; i++) {
+          if (typeof attrs[i].kind !== 'number') (this.$detachedAttrs ??= [])[i] = attrs[i];
+        }
+      }
+      this.$disposeInstance(this.$root, false, true);
+    }
     this.$root = null;
     this.$pathIndex = undefined;
     this.$wildcardBindings = undefined;
@@ -1512,9 +1528,7 @@ export class TemplateElement extends HTMLElement {
     if (!state || typeof state !== 'object') return;
     const observableNames = this.$observableNames();
     const deferredWrites = fromParent ? undefined : this.$deferredWrites;
-    const keys = Object.keys(state);
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
+    for (const key of Object.keys(state)) {
       if (deferredWrites?.has(key)) continue;
       if (observableNames.has(key)) {
         if (fromParent || this.$shouldApplySSRState(key)) {
@@ -1775,11 +1789,8 @@ export class TemplateElement extends HTMLElement {
         const entry = meta.tx[i];
         const [slot, parts] = entry;
         const raw = entry[2] === 1;
-        const [parentIndex, beforeIndex, order = 0] = slot;
-        const parent = elements[parentIndex];
-        if (!parent || (parent.nodeType !== 1 && parent.nodeType !== 11)) continue;
-        let node: Node;
-        let end: Comment | undefined;
+        const pending = pendingSlot(elements, slot);
+        if (!pending) continue;
         if (raw) {
           const index = rawIndex++;
           const binding = makeRawText(
@@ -1788,20 +1799,14 @@ export class TemplateElement extends HTMLElement {
             parts, instance,
           );
           instance.texts[textCount++] = binding;
-          node = binding.node;
-          end = binding.rawEnd;
+          pending.node = binding.node;
+          pending.end = binding.rawEnd;
         } else {
           const textNode = ownerDocument.createTextNode('');
           instance.texts[textCount++] = { node: textNode, parts, scope };
-          node = textNode;
+          pending.node = textNode;
         }
-        pendingSlots[pendingSlotCount++] = {
-          parent,
-          before: parent.childNodes[beforeIndex] || null,
-          order,
-          node,
-          end,
-        };
+        pendingSlots[pendingSlotCount++] = pending;
       }
     }
 
@@ -1836,9 +1841,8 @@ export class TemplateElement extends HTMLElement {
     if (meta.c) {
       for (let i = 0; i < meta.c.length; i++) {
         const [condition, blockIndex, slotMeta] = meta.c[i];
-        const [parentIndex, beforeIndex, order = 0] = slotMeta;
-        const parent = elements[parentIndex];
-        if (!parent || (parent.nodeType !== 1 && parent.nodeType !== 11)) continue;
+        const pending = pendingSlot(elements, slotMeta);
+        if (!pending) continue;
         const anchor = ownerDocument.createComment('');
         const binding: CondBinding = {
           condition: condition as CompiledCondition,
@@ -1849,12 +1853,8 @@ export class TemplateElement extends HTMLElement {
           instance: null,
         };
         instance.conds[condCount++] = binding;
-        pendingSlots[pendingSlotCount++] = {
-          parent,
-          before: parent.childNodes[beforeIndex] || null,
-          order,
-          node: anchor,
-        };
+        pending.node = anchor;
+        pendingSlots[pendingSlotCount++] = pending;
       }
     }
 
@@ -1865,13 +1865,12 @@ export class TemplateElement extends HTMLElement {
     if (meta.r) {
       for (let i = 0; i < meta.r.length; i++) {
         const [collection, itemVar, blockIndex, slotMeta, keyPath] = meta.r[i];
-        const [parentIndex, beforeIndex, order = 0] = slotMeta;
-        const parent = elements[parentIndex];
-        if (!parent || (parent.nodeType !== 1 && parent.nodeType !== 11)) continue;
+        const pending = pendingSlot(elements, slotMeta);
+        if (!pending) continue;
         const anchor = ownerDocument.createComment('');
         const binding: RepeatBinding = {
           collection, itemVar, blockIndex,
-          container: parent as ParentNode & Node, start: anchor,
+          container: pending.parent as ParentNode & Node, start: anchor,
           scope, owner: instance, instances: [],
           fixed: !hasRootStructuralSlot(this.$block(blockIndex, instance.fragment)),
         };
@@ -1879,12 +1878,8 @@ export class TemplateElement extends HTMLElement {
           binding.keyState = createRepeatKeyState(keyPath);
         }
         instance.repeats[repeatCount++] = binding;
-        pendingSlots[pendingSlotCount++] = {
-          parent,
-          before: parent.childNodes[beforeIndex] || null,
-          order,
-          node: anchor,
-        };
+        pending.node = anchor;
+        pendingSlots[pendingSlotCount++] = pending;
       }
     }
 
@@ -2186,28 +2181,32 @@ export class TemplateElement extends HTMLElement {
     elements: readonly (Node | undefined)[],
     primeSSRComplexProperties = false,
   ): void {
-    if (!meta.a || !meta.ag) {
-      instance.attrs.length = 0;
+    const { a, ag } = meta;
+    const { attrs, scope } = instance;
+    const detached = this.$detachedAttrs;
+    if (detached) this.$detachedAttrs = undefined;
+    if (!a || !ag) {
+      attrs.length = 0;
       return;
     }
     let attrCount = 0;
-    const scope = instance.scope;
-    for (let g = 0; g < meta.ag.length; g++) {
-      const [targetIndex, start, count] = meta.ag[g];
+    for (const [targetIndex, start, count] of ag) {
       const element = elements[targetIndex] as Element | undefined;
       if (element?.nodeType !== 1) continue;
       for (let j = 0; j < count; j++) {
-        const entry = meta.a[start + j];
+        const entry = a[start + j];
         if (!entry) continue;
         const [name, kind, operand] = entry;
         const field = kind === ATTR_KIND_BOOLEAN ? 'condition' : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
-        instance.attrs[attrCount++] = { element, name, kind, scope, [field]: operand };
+        const saved = detached?.[attrCount];
+        attrs[attrCount++] = saved?.element === element && saved.name === name
+          ? saved : { element, name, kind, scope, [field]: operand };
         if (primeSSRComplexProperties && kind === ATTR_KIND_COMPLEX && this.$hasStateRoot(operand, scope)) {
           writeComplexProperty(element, name, this.$resolveValue(operand, scope), false);
         }
       }
     }
-    instance.attrs.length = attrCount;
+    attrs.length = attrCount;
   }
 
   /**
@@ -2328,29 +2327,30 @@ export class TemplateElement extends HTMLElement {
     const value = boolean ? evaluateCondition(condition!, this.$conditionResolver(), scope)
       : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
     const text = boolean ? value ? '' : null : value == null ? null : String(value);
-    const current = el.getAttribute(name);
-    const target = el as Element & Record<string | symbol, unknown>;
+    const draft = typeof kind !== 'number';
     const isValue = name === 'value';
-    const native = !parts && (name === 'checked' || name === 'selected' || (!boolean && isValue))
-      && hasNativeLiveProperty(el, name);
-    if (native && !boolean) {
-      const key = isValue ? RENDERED_VALUE : RENDERED_FLAG;
+    const isFlag = name === 'checked' || name === 'selected';
+    const target = el as Element & Record<string, unknown>;
+    if (draft || (kind === ATTR_KIND_ATTRIBUTE && (isValue || isFlag) && hasNativeLiveProperty(el, name))) {
       const next = isValue ? text : liveFlag(value);
-      // Select and option values follow the available options rather than a text draft.
-      const track = !isValue || 'defaultValue' in target;
-      const previous = key in target ? target[key] : isValue ? current : liveFlag(current);
-      if (track && previous === next) return;
+      const tracks = draft || !isValue || 'defaultValue' in target;
+      if (draft) {
+        if (kind === next) return;
+      } else if (tracks) {
+        const attr = el.getAttribute(name);
+        if ((isValue ? attr : liveFlag(attr)) === next) return;
+      }
       if (text === null) el.removeAttribute(name);
       const live = next ?? '';
       if (target[name] !== live) target[name] = live;
-      if (track) target[key] = next;
-      return;
-    }
-    if (current !== text) {
-      blockUnupgradedAttribute(el);
+      if (tracks && (draft || !isValue || el.getAttribute(name) !== next)) b.kind = next;
+    } else if (el.getAttribute(name) !== text) {
+      if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
+        blockRenderWork(el, 'the component has not upgraded');
+      }
       if (text === null) el.removeAttribute(name);
       else el.setAttribute(name, text);
-      if (native) target[name] = value;
+      if (boolean && isFlag && hasNativeLiveProperty(el, name)) target[name] = value;
     }
   }
 
@@ -2478,8 +2478,21 @@ export class TemplateElement extends HTMLElement {
       if (removeNodes) {
         removeInstanceNodes(instance.nodes);
       }
-      if (instance.conds.length || instance.repeats.length) collectDisposedChildren(instance, stack);
-      clearInstance(instance);
+      for (const binding of instance.conds) {
+        if (binding.instance) stack.push(binding.instance);
+        binding.instance = null;
+      }
+      for (const repeat of instance.repeats) {
+        for (const child of repeat.instances) stack.push(child);
+        repeat.instances.length = 0;
+        repeat.container = repeat.start = null;
+        if (repeat.keyState) clearRepeatKeyState(repeat.keyState);
+      }
+      instance.scope = instance.parent = undefined;
+      instance.container = null;
+      instance.nodes.length = instance.texts.length = instance.attrs.length =
+        instance.conds.length = instance.repeats.length = 0;
+      if (instance.fragment) instance.fragment = undefined;
     }
   }
 
@@ -2564,10 +2577,8 @@ export function writeComplexProperty(
   const setStateKey = target[WEBUI_SET_STATE_KEY];
   if (typeof setStateKey === 'function') {
     if ((setStateKey as (key: string, value: unknown) => boolean).call(element, name, value)) {
-      if (!batchingRender) {
-        const flush = (element as TemplateElement)[FLUSH_UPDATES];
-        if (typeof flush === 'function') (flush as () => void).call(element);
-      }
+      const flush = !batchingRender && (element as TemplateElement)[FLUSH_UPDATES];
+      if (typeof flush === 'function') flush.call(element);
       return;
     }
   } else if (isUnupgradedWebUITarget(element)) {
@@ -2575,17 +2586,6 @@ export function writeComplexProperty(
     return;
   }
   target[name] = value;
-}
-
-function collectDisposedChildren(instance: TemplateInstance, stack: TemplateInstance[]): void {
-  for (const binding of instance.conds) {
-    if (binding.instance) stack.push(binding.instance);
-    binding.instance = null;
-  }
-  for (const repeat of instance.repeats) {
-    for (const child of repeat.instances) stack.push(child);
-    clearRepeatBinding(repeat);
-  }
 }
 
 function resolveComponentRoot(
@@ -2597,25 +2597,6 @@ function resolveComponentRoot(
     return state[root];
   }
   return instance[root];
-}
-
-function clearRepeatBinding(repeat: RepeatBinding): void {
-  repeat.instances.length = 0;
-  repeat.container = null;
-  repeat.start = null;
-  if (repeat.keyState) clearRepeatKeyState(repeat.keyState);
-}
-
-function clearInstance(instance: TemplateInstance): void {
-  instance.scope = undefined;
-  instance.parent = undefined;
-  instance.container = null;
-  instance.nodes.length = 0;
-  if (instance.fragment) instance.fragment = undefined;
-  if (instance.texts !== EMPTY_ARR) instance.texts.length = 0;
-  if (instance.attrs !== EMPTY_ARR) instance.attrs.length = 0;
-  if (instance.conds !== EMPTY_ARR) instance.conds.length = 0;
-  if (instance.repeats !== EMPTY_ARR) instance.repeats.length = 0;
 }
 
 function hydrateAnchor(
@@ -2680,9 +2661,10 @@ function repeatStateIsKnown(host: TemplateElement, binding: RepeatBinding): bool
 function bindingStateIsKnown(host: TemplateElement, binding: {
   path?: string; parts?: CompiledAttrPart[]; condition?: CompiledCondition; scope?: ScopeFrame;
 }): boolean {
-  if (binding.path && !host.$hasStateRoot(binding.path, binding.scope)) return false;
-  if (binding.parts && !pathsAreKnown(host, binding.parts, binding.scope, true)) return false;
-  return !binding.condition || pathsAreKnown(host, binding.condition[1], binding.scope);
+  const { path, parts, condition, scope } = binding;
+  return (!path || host.$hasStateRoot(path, scope)) &&
+    (!parts || pathsAreKnown(host, parts, scope, true)) &&
+    (!condition || pathsAreKnown(host, condition[1], scope));
 }
 
 function pathsAreKnown(
@@ -2692,34 +2674,24 @@ function pathsAreKnown(
   parts = false,
 ): boolean {
   for (const path of paths) {
-    if (typeof path === 'string') {
-      if (!parts && !host.$hasStateRoot(path, scope)) return false;
-    } else if (!host.$hasStateRoot(path[0], scope)) return false;
+    const literal = typeof path === 'string';
+    if (!(literal && parts) && !host.$hasStateRoot(literal ? path : path[0], scope)) return false;
   }
   return true;
 }
 
 function resolveParts(host: TemplateElement, parts: CompiledAttrPart[], scope?: ScopeFrame): string {
   let result = '';
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i];
-    if (typeof p === 'string') { result += p; continue; }
-    const v = host.$resolveValue(p[0], scope);
-    result += v == null ? '' : String(v);
+  for (const p of parts) {
+    result += typeof p === 'string' ? p : String(host.$resolveValue(p[0], scope) ?? '');
   }
   return result;
 }
 
 function patchText(this: TemplateElement, b: TextBinding): void {
-  let val: string;
-  if (b.parts) {
-    val = resolveParts(this, b.parts, b.scope);
-  } else if (b.path) {
-    const raw = this.$resolveValue(b.path, b.scope);
-    val = raw == null ? '' : String(raw);
-  } else {
-    return;
-  }
+  const { parts, path, scope } = b;
+  const val = parts ? resolveParts(this, parts, scope) : path ? String(this.$resolveValue(path, scope) ?? '') : undefined;
+  if (val === undefined) return;
   if (b.raw && b.rawEnd) {
     patchRawText(b, val, b.rawEnd);
   } else if (b.node.data !== val) b.node.data = val;
@@ -2890,12 +2862,6 @@ function scopeIsKnown(scope: ScopeFrame): boolean {
     frame = frame.parent;
   }
   return true;
-}
-
-function blockUnupgradedAttribute(element: Element): void {
-  if (!(element instanceof TemplateElement) && isUnupgradedWebUITarget(element)) {
-    blockRenderWork(element, 'the component has not upgraded');
-  }
 }
 
 function liveFlag(value: unknown): boolean {
