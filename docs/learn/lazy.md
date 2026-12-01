@@ -43,6 +43,17 @@ This is different from `w-hydrate="lazy"` and `w-render="lazy"`, which postpone
 work on already server-rendered components. `<if lazy>` omits an inactive body's
 markup and templates from the initial document.
 
+Paired component CSS used only inside an inactive lazy body is deferred too,
+including global Light DOM CSS and bundled styles. An initially active body
+still receives its styles from SSR without JavaScript. Browser activation
+installs the body's styles before showing its content. Styles shared with eager
+consumers remain eager and are reused rather than installed again.
+
+Light DOM CSS remains global within its containing Document or ShadowRoot.
+New lazy styles join that tree after its already-installed styles, preserving
+source order within the lazy body; closing the body does not remove its CSS.
+Do not rely on an inactive body's styles to style unrelated eager content.
+
 ## Choose when the template loads
 
 The optional value of `lazy` sets when the pack is fetched ahead of use.

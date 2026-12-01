@@ -74,6 +74,10 @@ startFixtureServer({
     if (match) {
       const fixture = rendered.get(match[1]);
       if (fixture) {
+        if (match[1] === 'lazy-light-css' && fixture.render) {
+          send(200, fixture.render(JSON.stringify({ open: url.searchParams.has('open'), nested: false })), 'text/html; charset=utf-8');
+          return true;
+        }
         send(200, fixture.html, 'text/html; charset=utf-8');
         return true;
       }

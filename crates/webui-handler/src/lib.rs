@@ -4098,7 +4098,7 @@ impl WebUIHandler {
                     reachable
                         .iter()
                         .map(String::as_str)
-                        .filter(|id| !context.protocol.client_fragments.contains_key(*id)),
+                        .filter(|id| route_handler::is_style_root(context.protocol, id)),
                 );
                 let component_styles =
                     crate::route_handler::collect_component_styles(context.protocol, style_roots)?;
@@ -4262,6 +4262,13 @@ impl WebUIHandler {
         }
 
         if condition_met {
+            if if_cond.lazy {
+                self.emit_component_style_closure(
+                    &if_cond.fragment_id,
+                    StyleClosureInstall::Routed,
+                    context,
+                )?;
+            }
             if if_cond.lazy && context.streaming.is_some() {
                 record_checkpoint_tag(context, &if_cond.fragment_id);
             }

@@ -908,7 +908,7 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
     let mut seen_roots = HashSet::new();
     let roots: Vec<&str> = roots
         .into_iter()
-        .filter(|root| !protocol.client_fragments.contains_key(*root))
+        .filter(|root| is_style_root(protocol, root))
         .filter(|root| seen_roots.insert(*root))
         .collect();
     if roots.is_empty() {
@@ -1000,6 +1000,16 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
         resources,
         closures,
         ordered,
+    })
+}
+
+pub(crate) fn is_style_root(protocol: &WebUIProtocol, root: &str) -> bool {
+    protocol.client_fragments.get(root).is_none_or(|fragment| {
+        fragment.entry
+            && protocol
+                .style_closures
+                .get(root)
+                .is_none_or(|closure| !closure.component_tags.is_empty())
     })
 }
 
@@ -3640,7 +3650,7 @@ fn collect_component_assets(
         protocol,
         tags.iter()
             .copied()
-            .filter(|tag| !protocol.client_fragments.contains_key(*tag)),
+            .filter(|tag| is_style_root(protocol, tag)),
         client_inventory,
         index.component_index,
     )?;

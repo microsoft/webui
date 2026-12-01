@@ -81,7 +81,6 @@ impl<'a> Pack<'a> {
         let components = protocol.component_index();
         let style_index = protocol.style_resource_index();
         let chunk_index = document.style_chunk_index();
-        let is_component = |id: &&str| !document.client_fragments.contains_key(*id);
 
         // The owner and its eager closure are mounted whenever the region can activate.
         let mut owned = Vec::new();
@@ -92,7 +91,7 @@ impl<'a> Pack<'a> {
         }
         let owner_styles = route_handler::collect_borrowed_component_style_delta(
             document,
-            owner.iter().copied().filter(is_component),
+            owner.iter().copied(),
             &[],
             style_index,
             &chunk_index,
@@ -105,7 +104,7 @@ impl<'a> Pack<'a> {
         }
         let styles = route_handler::collect_borrowed_component_style_delta(
             document,
-            selected.iter().copied().filter(is_component),
+            selected.iter().copied(),
             &owned_styles,
             style_index,
             &chunk_index,

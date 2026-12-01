@@ -469,8 +469,10 @@ All modes support Light and Shadow components. A component's ordinary paired
 CSS file remains authored/global CSS in Light DOM and remains native Shadow CSS
 in Shadow DOM. Resources are installed once per Document or ShadowRoot in
 first-discovery order, including partial navigation, streaming, and static
-component assets. Full-document SSR installs Document resources before
-`</head>`. When the document omits an explicit head, resources precede document
+component assets. Full-document SSR installs eager Document resources before
+`</head>`. CSS exclusive to a lazy body is delivered only when that body is
+active, before its content, even with `--css-bundle`. Shared eager CSS remains
+eager; lazy activation reuses installed resources. When the document omits an explicit head, eager resources precede document
 content while remaining immediately after any leading doctype.
 Document fragment renders install resources before fragment content; a Shadow
 component rendered directly as the entry installs them inside

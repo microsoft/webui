@@ -90,6 +90,9 @@ function renderOne(
   if (fixtureConfig.dom === 'shadow' || fixtureConfig.dom === 'light') {
     buildOptions.dom = fixtureConfig.dom;
   }
+  if (typeof fixtureConfig.cssBundle === 'boolean') {
+    buildOptions.cssBundle = fixtureConfig.cssBundle;
+  }
   if (projectionManifest) {
     buildOptions.projectionManifests = [projectionManifest];
   }

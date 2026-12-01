@@ -265,13 +265,19 @@ function mismatch(url: string, region: string): Error {
 }
 
 /** Load an active region, then let its host re-evaluate it; a closed region stays unmounted. */
-export function activate(host: LazyHost, binding: CondBinding, url: string, styles?: readonly string[]): void {
+export function activate(
+  host: LazyHost,
+  binding: CondBinding,
+  url: string,
+  styles?: readonly string[],
+  ready?: Promise<unknown>,
+): void {
   const entry = pending.get(host)?.get(binding);
   if (entry?.loading) {
     queueRenderTask(entry);
     return;
   }
-  track(host, binding, load(binding.blockIndex as string, url, 'high', styles), entry);
+  track(host, binding, ready ?? load(binding.blockIndex as string, url, 'high', styles), entry);
 }
 
 /** Load the scripts of a region whose templates arrived with its open body. */

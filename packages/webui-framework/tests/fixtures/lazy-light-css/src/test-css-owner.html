@@ -1,0 +1,8 @@
+<button @click="{show()}">Open</button>
+<test-css-shared></test-css-shared>
+<if condition="open" lazy>
+  <test-css-z-base></test-css-z-base>
+  <test-css-shared></test-css-shared>
+  <test-css-a-override></test-css-a-override>
+  <if condition="nested" lazy><test-css-nested></test-css-nested></if>
+</if>

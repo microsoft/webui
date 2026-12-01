@@ -226,6 +226,18 @@ template holding the region's condition also lists in `lc`; style and module
 builds carry CSS text. Packs contain no state, no build identity, and no
 JavaScript.
 
+CSS closures cut lazy edges just as template resource closures do. Each region
+has an ordered style root for the Light descendants in its containing tree;
+Shadow descendants keep their own roots, and nested regions remain separate.
+Bundling treats lazy roots as independent consumers, so a chunk cannot promote
+exclusive lazy rules into an eager closure. Packs publish the region's closure
+as well as its component closures, omitting definitions guaranteed by the owner.
+Initial HTML and partials select only active lazy roots. SSR emits a region's
+styles before its body; client activation installs the region closure into the
+anchor's Document or ShadowRoot before mounting. Existing resources are reused,
+and new rules append in region source order after already-installed rules.
+Closing or collecting a region does not unload the containing tree's CSS.
+
 ### Region scripts
 
 Custom elements a region introduces are application code, delivered by the

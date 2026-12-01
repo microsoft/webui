@@ -27,11 +27,11 @@ import {
   retryFailed,
   unloaded,
   watch,
-  type LazyHost,
 } from './lazy-runtime.js';
 import { installRenderTaskRetry, renderWork } from './render-completion.js';
 import { evaluateCondition } from './template-conditions.js';
 import { TemplateElement } from './template-element.js';
+import { requireComponentStyleRuntime } from './element/style-runtime.js';
 import type { CondBinding, TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
 
@@ -63,7 +63,8 @@ declare global {
 }
 
 /** Element internals this runtime extends. */
-interface Host extends LazyHost {
+interface Host extends HTMLElement {
+  $toggleCond(binding: CondBinding): void;
   $meta?: TemplateMeta;
   $changeStructure(removedFrom?: TemplateInstance): void;
   $conditionResolver(): (path: string, scope?: unknown) => unknown;
@@ -79,6 +80,10 @@ const mount = element.$mount;
 const change = element.$changeStructure;
 /** The host whose template is hydrating or mounting. */
 let mounting: Host | undefined;
+
+function isStyleTree(root: Node): root is Document | ShadowRoot {
+  return root.nodeType === 9 || (root.nodeType === 11 && 'host' in root);
+}
 
 element.$toggleCond = function (this: Host, c: CondBinding): void {
   const region = c.blockIndex;
@@ -96,6 +101,16 @@ element.$toggleCond = function (this: Host, c: CondBinding): void {
   if (url && unloaded(region, url, this.localName)) {
     activate(this, c, url, container!.lc?.[region]);
     return;
+  }
+  const meta = resolve(region, this.localName);
+  const target = c.anchor?.getRootNode();
+  if (meta && target && isStyleTree(target)) {
+    const ready = requireComponentStyleRuntime(region, meta, this.ownerDocument)
+      ?.install(region, target, this, false, meta);
+    if (ready && url) {
+      activate(this, c, url, undefined, ready);
+      return;
+    }
   }
   toggle.call(this, c);
   if (c.instance) opened(region, c);

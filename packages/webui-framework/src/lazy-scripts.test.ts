@@ -170,7 +170,7 @@ function binding(id: string, open = true): CondBinding {
     owner,
     instance: null,
     condition: [() => open],
-    anchor: { parentNode: {} },
+    anchor: { parentNode: {}, getRootNode: () => undefined },
   } as unknown as CondBinding;
   owner.conds.push(c);
   return c;
