@@ -6142,6 +6142,36 @@ mod tests {
     // ── Simple attribute rendering tests ──────────────────────────────
 
     #[test]
+    fn whole_value_attribute_preserves_carriage_returns_through_handle() -> Result<()> {
+        let mut parser = HtmlParser::new();
+        parser
+            .parse(
+                "index.html",
+                concat!(
+                    r#"<input value="{{text}}" data-value="{{text}}">"#,
+                    r#"<div value="{{text}}" data-value="{{text}}"></div>"#,
+                ),
+            )
+            .expect("parse carriage-return attribute fixture");
+        let protocol = WebUIProtocol::new(parser.into_fragment_records());
+        let mut writer = TestWriter::new();
+        handle(
+            &protocol,
+            &test_json!({ "text": "a\r\nb" }),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )?;
+        assert_eq!(
+            writer.get_content(),
+            concat!(
+                "<input value=\"a&#13;\nb\" data-value=\"a\r\nb\">",
+                "<div value=\"a&#13;\nb\" data-value=\"a\r\nb\"></div>",
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_dynamic_attribute_preserves_nullish_and_falsy_values() -> Result<()> {
         let mut fragments = HashMap::new();
         fragments.insert(

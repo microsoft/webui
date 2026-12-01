@@ -118,10 +118,8 @@ import {
 } from './element/style-runtime.js';
 import {
   ATTR_KIND_BOOLEAN,
-  ATTR_KIND_ATTRIBUTE,
   ATTR_KIND_COMPLEX,
   ATTR_KIND_TEMPLATE,
-  hasNativeLiveProperty,
 } from './element/types.js';
 import { templateHasRoot } from './template-roots.js';
 import { templateAttributes, templateRootForAttribute } from './attribute-name.js';
@@ -516,7 +514,6 @@ export class TemplateElement extends HTMLElement {
   /** Keep unavailable template-only roots from being replaced by empty values
    *  after a deferred SSR activation. */
   declare private $guardUnknownState: boolean | undefined;
-  declare private $detachedAttrs?: Array<AttrBinding | undefined>;
   /** Allocated only for components that evaluate a runtime condition. */
   declare private $resolver:
     | ((path: string, scope?: unknown) => unknown)
@@ -1028,16 +1025,7 @@ export class TemplateElement extends HTMLElement {
       if (this.$deferredWrites) this.$deferredWrites = undefined;
       return;
     }
-    if (this.$root !== STATIC_CLIENT_VIEW) {
-      const { attrs, conds, repeats } = this.$root;
-      if (!conds.length && !repeats.length) {
-        // Flat reconnects rewire retained nodes. Structural reconnects mount new nodes.
-        for (let i = 0; i < attrs.length; i++) {
-          if (typeof attrs[i].kind !== 'number') (this.$detachedAttrs ??= [])[i] = attrs[i];
-        }
-      }
-      this.$disposeInstance(this.$root, false, true);
-    }
+    if (this.$root !== STATIC_CLIENT_VIEW) this.$disposeInstance(this.$root, false, true);
     this.$root = null;
     this.$pathIndex = undefined;
     this.$wildcardBindings = undefined;
@@ -2187,8 +2175,6 @@ export class TemplateElement extends HTMLElement {
   ): void {
     const { a, ag } = meta;
     const { attrs, scope } = instance;
-    const detached = this.$detachedAttrs;
-    if (detached) this.$detachedAttrs = undefined;
     if (!a || !ag) {
       attrs.length = 0;
       return;
@@ -2202,9 +2188,7 @@ export class TemplateElement extends HTMLElement {
         if (!entry) continue;
         const [name, kind, operand] = entry;
         const field = kind === ATTR_KIND_BOOLEAN ? 'condition' : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
-        const saved = detached?.[attrCount];
-        attrs[attrCount++] = saved?.element === element && saved.name === name
-          ? saved : { element, name, kind, scope, [field]: operand };
+        attrs[attrCount++] = { element, name, kind, scope, [field]: operand };
         if (primeSSRComplexProperties && kind === ATTR_KIND_COMPLEX && this.$hasStateRoot(operand, scope)) {
           writeComplexProperty(element, name, this.$resolveValue(operand, scope), false);
         }
@@ -2331,31 +2315,12 @@ export class TemplateElement extends HTMLElement {
     const value = boolean ? evaluateCondition(condition!, this.$conditionResolver(), scope)
       : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
     const text = boolean ? value ? '' : null : value == null ? null : String(value);
-    const draft = typeof kind !== 'number';
-    const isValue = name === 'value';
-    const isFlag = name === 'checked' || name === 'selected';
-    const target = el as Element & Record<string, unknown>;
-    if (draft || (kind === ATTR_KIND_ATTRIBUTE && (isValue || isFlag) && hasNativeLiveProperty(el, name))) {
-      const next = isValue ? text : liveFlag(value);
-      const tracks = draft || !isValue || 'defaultValue' in target;
-      if (draft) {
-        if (kind === next) return;
-      } else if (tracks) {
-        const attr = el.getAttribute(name);
-        if ((isValue ? attr : liveFlag(attr)) === next) return;
-      }
-      if (text === null) el.removeAttribute(name);
-      const live = next ?? '';
-      if (target[name] !== live) target[name] = live;
-      if (tracks && (draft || !isValue || el.getAttribute(name) !== next)) b.kind = next;
-    } else if (el.getAttribute(name) !== text) {
-      if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
-        blockRenderWork(el, 'the component has not upgraded');
-      }
-      if (text === null) el.removeAttribute(name);
-      else el.setAttribute(name, text);
-      if (boolean && isFlag && hasNativeLiveProperty(el, name)) target[name] = value;
+    if (boolean ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
+    if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
+      blockRenderWork(el, 'the component has not upgraded');
     }
+    if (text === null) el.removeAttribute(name);
+    else el.setAttribute(name, text);
   }
 
 
@@ -2866,10 +2831,6 @@ function scopeIsKnown(scope: ScopeFrame): boolean {
     frame = frame.parent;
   }
   return true;
-}
-
-function liveFlag(value: unknown): boolean {
-  return !!value && value !== 'false' && value !== '0';
 }
 
 /** Swap one live range in every owner that shares its DOM container. */

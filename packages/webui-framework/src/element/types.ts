@@ -51,10 +51,8 @@ export const ATTR_KIND_COMPLEX = 1;
 export const ATTR_KIND_BOOLEAN = 2;
 export const ATTR_KIND_TEMPLATE = 3;
 
-export type FormOutput = string | boolean | null;
-
 /**
- * Return whether an attribute binding must update a native live DOM property.
+ * Return whether an element has a native property with this attribute name.
  *
  * Autonomous custom elements contain a hyphen and use attribute semantics
  * unless the template explicitly opts into a `:property` binding.
@@ -67,8 +65,7 @@ export function hasNativeLiveProperty(element: Element, name: string): boolean {
 export interface AttrBinding {
   element: Element;
   name: string;
-  /** Numeric kind, or last output for a plain native draft binding. */
-  kind: number | FormOutput;
+  kind: number;
   path?: string;
   condition?: CompiledCondition;
   parts?: CompiledAttrPart[];

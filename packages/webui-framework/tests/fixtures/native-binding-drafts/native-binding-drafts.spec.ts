@@ -46,7 +46,7 @@ test('preserves native edits through equivalent keyed and unkeyed repeats', asyn
   await expect(keyedChoice.locator('option[value="beta"]')).toHaveText('New Beta label');
 });
 
-test('applies changed model values and remembers them on new and reused controls', async ({ page }) => {
+test('applies changed HTML defaults without overwriting live edits', async ({ page }) => {
   await page.goto(fixture);
   const choice = page.getByRole('combobox', { name: 'Choice', exact: true });
   const keyedChoice = page.getByRole('combobox', { name: 'Keyed choice' });
@@ -66,8 +66,10 @@ test('applies changed model values and remembers them on new and reused controls
   await expect(choice).toHaveValue('gamma');
   await expect(keyedChoice).toHaveValue('gamma');
   await expect(reusedCheckbox).toBeChecked();
-  await expect(reusedDraft).toHaveValue('Updated');
-  await expect(clearedDraft).toHaveValue('');
+  await expect(reusedDraft).toHaveAttribute('value', 'Updated');
+  await expect(reusedDraft).toHaveValue('Unsaved');
+  await expect(clearedDraft).not.toHaveAttribute('value');
+  await expect(clearedDraft).toHaveValue('Clear this draft');
   await expect(mountedCheckbox).toBeChecked();
   await expect(mountedCheckbox).toHaveValue('');
   await expect(mountedDraft).toHaveValue('New');
@@ -86,7 +88,7 @@ test('applies changed model values and remembers them on new and reused controls
   await expect(mountedDraft).toHaveValue('New edit on mounted input');
 });
 
-test('preserves SSR textarea, normalized input, and plain boolean binding edits', async ({ page }) => {
+test('leaves live textarea, input, and plain boolean edits to the browser', async ({ page }) => {
   await page.goto(fixture);
   const note = page.getByRole('textbox', { name: 'Alpha note' });
   const normalized = page.getByRole('textbox', { name: 'Alpha normalized' });
@@ -109,8 +111,11 @@ test('preserves SSR textarea, normalized input, and plain boolean binding edits'
   await choice.selectOption('beta');
   await page.getByRole('button', { name: 'Change model' }).click();
   await expect(page.getByLabel('Revision')).toHaveText('2');
-  await expect(checkbox).toBeChecked();
-  await expect(choice).toHaveValue('alpha');
+  await expect(checkbox).toHaveJSProperty('defaultChecked', true);
+  await expect(checkbox).not.toBeChecked();
+  await expect(choice.locator('option[value="alpha"]')).toHaveJSProperty('defaultSelected', true);
+  await expect(choice.locator('option[value="beta"]')).toHaveJSProperty('defaultSelected', false);
+  await expect(choice).toHaveValue('beta');
 });
 
 test('applies a model change back to the SSR value after retained DOM reconnects', async ({ page }) => {

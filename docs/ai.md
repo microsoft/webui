@@ -399,11 +399,15 @@ setup, module mapping, prefetch behavior, and error handling.
 `?attr` is also the styling hook. Bind a `data-*` attribute and select on it in
 CSS rather than touching `classList` from JavaScript.
 
-On existing native controls, an unchanged `?checked`, `?selected`, or
-whole-value text-field binding preserves the user's edit across updates.
-Handle `@change` or `@input` to write the edit back to model state. If the
-handler rejects the edit or leaves the bound result unchanged, restore the
-live control property explicitly.
+Native form attributes update HTML defaults. The browser owns live
+selection, edits, and form reset. Use `?checked` and `?selected` for
+attribute presence, `<textarea>{{note}}</textarea>` for a textarea's HTML
+default, and `:value` or `:checked` for explicit live property assignments.
+
+Unkeyed `<for>` loops keep edits at their DOM positions, so removing or
+reordering items can leave an unsaved edit on another item. Use
+[explicit keys](/learn/directives/for#explicit-keys) to keep edits with their
+item.
 
 Property bindings use `:` to write directly to DOM properties. For
 client-created trees, initial property bindings are applied before a child's
