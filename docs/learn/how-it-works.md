@@ -66,14 +66,14 @@ bun run webui build ./src --out ./dist --plugin webui
 </webui-press-tabs>
 
 This low-level command **does not bundle application TypeScript**. Bundle the
-browser entry with the native compiler and load its output from the page. The
+browser entry with your bundler and load its output from the page. The
 [Add interaction lesson](/start/add-interactivity#bundle-the-browser-entry) provides a
-complete native `bundleClient()` setup.
+complete esbuild setup.
 
 ### Production builds
 
 The lessons use a development browser bundle. Before deploying an interactive
-app, set `development` to `false` and enable `minify` in the native build
+app, define `__WEBUI_DEV__` as `false` and enable minification in your bundler
 configuration, then rebuild the browser entry and the WebUI templates.
 
 `webui build` emits `dist/protocol.bin` and component styles. The protocol is a

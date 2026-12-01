@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use webui::browser_build::{build, ClientBuild, ClientBuildOptions, Format, Loader, SourceMap};
+use webui_dev_server::browser_build::{
+    build, ClientBuild, ClientBuildOptions, Format, Loader, SourceMap,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

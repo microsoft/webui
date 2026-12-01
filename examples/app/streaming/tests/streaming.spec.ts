@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { test, expect, type Page } from '@playwright/test';
-import type { ClientProjectionManifest } from '@microsoft/webui/build.js';
+import type { ProjectionManifest } from '@microsoft/webui/build.js';
 import { readFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -338,7 +338,7 @@ test.describe('streaming priority hydration', () => {
     // parsed. That waterfall is what the hint removes.
     expect(preloads.length).toBeGreaterThan(0);
     const manifestFile = fileURLToPath(new URL('../dist/webui-projection.json', import.meta.url));
-    const proof = JSON.parse(await readFile(manifestFile, 'utf8')) as ClientProjectionManifest;
+    const proof = JSON.parse(await readFile(manifestFile, 'utf8')) as ProjectionManifest;
     const project = resolve(dirname(manifestFile), proof.root);
     const entry = relative(project, resolve(dirname(manifestFile), 'index.js')).split(sep).join('/');
     const closure = proof.entryClosures?.[entry];

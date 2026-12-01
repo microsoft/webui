@@ -977,17 +977,18 @@ If `count` should already read `3` in the server-rendered HTML, seed it in the S
 
 #### Development warning
 
-The mismatch warning is removed from native production builds. Keep
-`development` disabled when bundling the framework for deployment:
+Define `__WEBUI_DEV__` as `false` in your production bundler to remove the
+development mismatch warning. For example, with esbuild:
 
 ```typescript
-import { bundleClient } from '@microsoft/webui/build.js';
+import { build } from 'esbuild';
 
-await bundleClient({
-  project: process.cwd(),
-  entries: { app: 'app.ts' },
-  outDir: 'dist',
-  development: false,
+await build({
+  entryPoints: ['app.ts'],
+  outdir: 'dist',
+  bundle: true,
+  format: 'esm',
+  define: { __WEBUI_DEV__: 'false' },
   minify: true,
 });
 ```

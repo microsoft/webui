@@ -26,7 +26,7 @@ const { SourceMapConsumer } = createRequire(
 const { build } = require('esbuild');
 process.chdir(fileURLToPath(new URL('../packages/webui-test-support/', import.meta.url)));
 
-test('standalone example builds prepare the compiler addon and client watches prepare the CLI', async () => {
+test('standalone builds and client watchers prepare the projection addon', async () => {
   for (const app of ['calculator', 'commerce', 'contact-book-manager', 'routes',
     'service-worker', 'streaming', 'todo-webui']) {
     const manifest = new URL(`./app/${app}/package.json`, import.meta.url);
@@ -41,8 +41,7 @@ test('standalone example builds prepare the compiler addon and client watches pr
     ) > 0, app);
     assert.deepEqual(scripts['start:client'].split(' && '), [
       'pnpm run build:deps',
-      'cargo build --release -p microsoft-webui-cli',
-      `${client} --watch`,
+      `node ../../native-build.mjs client ${client.slice('node '.length)} --watch`,
     ], app);
   }
 });
@@ -145,7 +144,7 @@ test('production helper prepares, bundles and finalizes without loading the runt
     'preparation and bundling reuse one compiler addon without loading the runtime');
 });
 
-test('native production output binds final optimized bytes and retained modules', async t => {
+test('external production proof binds final optimized bytes and retained modules', async t => {
   const { root, result } = await fixture(t);
   assert.deepEqual(result.warnings, []);
   assert.ok(result.files.every(file => file.contents instanceof Uint8Array));
@@ -160,29 +159,25 @@ test('native production output binds final optimized bytes and retained modules'
   assert.ok(hashes.includes(hashContent(code)), 'projection must bind the minified bytes');
   const metadata = outputMetadata(result, root);
   assert.equal(metadata.bytes, Buffer.byteLength(code));
-  const inputs = await Promise.all(Object.keys(metadata.inputs).filter(path.isAbsolute).map(file => realpath(file)));
+  const inputs = await Promise.all(Object.keys(metadata.inputs).map(file => realpath(path.resolve(workspaceRoot, file))));
   assert.ok(inputs.includes(await realpath(path.join(root, 'src/index.js'))));
   for (const contribution of Object.values(metadata.inputs)) {
-    assert.equal(typeof contribution.renderedBytesBeforeMinify, 'number');
-    assert.equal('bytesInOutput' in contribution, false);
+    assert.equal(typeof contribution.bytesInOutput, 'number');
   }
-  assert.equal(metadata.webui, undefined, 'native builds must not invent minifier attribution');
+  assert.equal(metadata.webui.inputBytesInOutput, 'before-minification');
 });
 
-test('native build warnings are returned and explicitly reported without failing valid imports', async t => {
+test('static and dynamic imports of the same external build dependency remain usable', async t => {
   const root = await sourceFixture(t);
   await writeFile(path.join(root, 'src/shared.js'), 'export const value = 42;');
   await writeFile(path.join(root, 'src/index.js'),
     "export { value } from './shared.js'; export const load = () => import('./shared.js');");
-  const warnings = [];
-  t.mock.method(console, 'warn', (...args) => warnings.push(args.join(' ')));
   const result = await runWebUIClientBuild({
     project: workspaceRoot,
     entries: { index: path.join(root, 'src/index.js') },
     outDir: path.join(root, 'dist'),
   });
-  assert.ok(result.warnings.some(warning => warning.code === 'INEFFECTIVE_DYNAMIC_IMPORT'));
-  assert.ok(warnings.some(warning => warning.includes('INEFFECTIVE_DYNAMIC_IMPORT')));
+  assert.equal(result.manifest.adapter.name, 'esbuild');
   const module = await import(pathToFileURL(path.join(root, 'dist/index.js')).href);
   assert.equal(module.value, 42);
   assert.equal((await module.load()).value, 42);
@@ -278,13 +273,13 @@ test('production escapes non-ASCII diagnostics without changing their runtime te
 });
 
 for (const sourcemap of ['none', 'file', 'hidden', 'inline']) {
-  test(`in-memory output preserves exports, hashes and source maps (${sourcemap})`, async t => {
-    const { root, result } = await fixture(t, { write: false, sourcemap });
+  test(`published output preserves exports, hashes and source maps (${sourcemap})`, async t => {
+    const { root, result } = await fixture(t, { sourcemap });
     const js = result.files.find(file => file.path.endsWith('.js'));
     const text = new TextDecoder().decode(js.contents);
     assert.ok(Object.values(result.manifest.outputs).includes(hashContent(js.contents)));
-    await assert.rejects(readFile(path.join(root, 'dist/index.js')), { code: 'ENOENT' });
-    await assert.rejects(readFile(result.manifestPath), { code: 'ENOENT' });
+    assert.deepEqual(await readFile(path.join(root, 'dist/index.js')), Buffer.from(js.contents));
+    assert.deepEqual(JSON.parse(await readFile(result.manifestPath, 'utf8')), result.manifest);
     const module = await import(`data:text/javascript;base64,${Buffer.from(js.contents).toString('base64')}`);
     assert.equal(module.calculate(5), 6);
     const external = result.files.find(file => file.path.endsWith('.map'));
@@ -326,7 +321,7 @@ test('explicit minify false and development policy remain independent', async t 
 });
 
 test('hashed output names change when final minifier settings change', async t => {
-  const options = { entryNames: '[name]-[hash].js', write: false };
+  const options = { entryNames: '[name]-[hash].js' };
   const first = await fixture(t, { ...options, minify: false });
   const second = await fixture(t, options);
   const named = first.result.files.find(file => file.path.endsWith('.js'));
@@ -376,13 +371,10 @@ test('custom ESM extensions retain minification attribution', async t => {
   assert.ok(output.webui.bytesBeforeMinification > output.bytes);
 });
 
-async function publishedWatchOutput(root, watcher, previous) {
+async function publishedWatchOutput(root, previous) {
   const output = path.join(root, 'dist/index.js');
   const manifestPath = path.join(root, 'dist/webui-projection.json');
   for (let attempt = 0; attempt < 200; attempt++) {
-    if (watcher.process.exitCode !== null) {
-      throw new Error(`Native watcher exited before publishing (${watcher.process.exitCode}).`);
-    }
     try {
       const code = await readFile(output, 'utf8');
       const proof = await readFile(manifestPath, 'utf8');
@@ -395,26 +387,10 @@ async function publishedWatchOutput(root, watcher, previous) {
     }
     await delay(50);
   }
-  throw new Error('Native watcher did not publish new output and matching proof.');
+  throw new Error('Client watcher did not publish new output and matching proof.');
 }
 
-function nativeWatchFailure(watcher) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      watcher.process.stderr.off('data', observe);
-      reject(new Error('Native watcher did not report the invalid source.'));
-    }, 10_000);
-    const observe = bytes => {
-      if (!bytes.toString().includes('native browser build failed')) return;
-      clearTimeout(timer);
-      watcher.process.stderr.off('data', observe);
-      resolve();
-    };
-    watcher.process.stderr.on('data', observe);
-  });
-}
-
-test('native watch rebuilds real edits, retains development output and recovers after errors',
+test('external watch rebuilds real edits, retains development output and recovers after errors',
   { timeout: 20_000 }, async t => {
   const original = process.argv;
   process.argv = [...original, '--watch'];
@@ -424,24 +400,23 @@ test('native watch rebuilds real edits, retains development output and recovers 
     context = built.result;
     const output = path.join(built.root, 'dist/index.js');
     const source = path.join(built.root, 'src/index.js');
-    const { code } = await publishedWatchOutput(built.root, context);
+    const { code } = await publishedWatchOutput(built.root);
     assert.match(code, /function calculate\(value\) \{\n/);
     const module = await import(pathToFileURL(path.join(built.root, 'dist/index.js')).href);
     assert.equal(module.development, true);
     await writeFile(source, 'export const calculate = value => value + 2; export const development = __WEBUI_DEV__;');
-    const rewritten = await publishedWatchOutput(built.root, context, code);
+    const rewritten = await publishedWatchOutput(built.root, code);
     const updated = await import(`${pathToFileURL(output).href}?edited`);
     assert.equal(updated.calculate(40), 42);
     assert.equal(updated.development, true);
 
-    const failed = nativeWatchFailure(context);
     await writeFile(source, 'export const = ;');
-    await failed;
+    await assert.rejects(context.rebuild(), /Expected identifier/);
     assert.equal(await readFile(output, 'utf8'), rewritten.code, 'failed edits preserve the last good output');
     assert.equal(await readFile(path.join(built.root, 'dist/webui-projection.json'), 'utf8'), rewritten.proof);
 
     await writeFile(source, 'export const calculate = value => value + 3;');
-    const recovered = await publishedWatchOutput(built.root, context, rewritten.code);
+    const recovered = await publishedWatchOutput(built.root, rewritten.code);
     const repaired = await import(`${pathToFileURL(output).href}?repaired`);
     assert.equal(repaired.calculate(39), 42);
     assert.ok(Object.values(recovered.manifest.outputs).includes(hashContent(await readFile(output))));
@@ -453,11 +428,11 @@ test('native watch rebuilds real edits, retains development output and recovers 
 
 test('production emits no orphan hydration diagnostic chunks', async t => {
   const framework = fileURLToPath(new URL('../packages/webui-framework/src/index.ts', import.meta.url));
-  const entry = '\0fixture:framework-entry';
-  const { result } = await fixture(t, {
-    entries: { index: entry },
-    virtualModules: { [entry]: `export { WebUIElement } from ${JSON.stringify(framework.replaceAll('\\', '/'))};` },
-    write: false,
+  const root = await sourceFixture(t);
+  const entry = path.join(root, 'src/index.js');
+  await writeFile(entry, `export { WebUIElement } from ${JSON.stringify(framework.replaceAll('\\', '/'))};`);
+  const result = await runWebUIClientBuild({
+    entries: { index: entry }, outDir: path.join(root, 'dist'),
   });
   for (const [file, output] of Object.entries(result.metafile.outputs)) {
     assert.doesNotMatch(file, /hydration-mismatch/);
@@ -465,7 +440,7 @@ test('production emits no orphan hydration diagnostic chunks', async t => {
   }
 });
 
-test('native split entries preserve shared code, lazy imports and CSS import attributes', async t => {
+test('external split entries preserve shared code, lazy imports and CSS import attributes', async t => {
   const root = await sourceFixture(t);
   await writeFile(path.join(root, 'src/shared.js'), 'export const shared = value => value + 1;');
   await writeFile(path.join(root, 'src/lazy.js'),
@@ -486,7 +461,7 @@ test('native split entries preserve shared code, lazy imports and CSS import att
   });
   const outputs = Object.values(result.metafile.outputs);
   const entryPoints = await Promise.all(outputs.flatMap(output =>
-    output.entryPoint ? [realpath(output.entryPoint)] : []));
+    output.entryPoint ? [realpath(path.resolve(workspaceRoot, output.entryPoint))] : []));
   assert.ok(entryPoints.includes(await realpath(path.join(root, 'src/index.js'))));
   assert.ok(entryPoints.includes(await realpath(path.join(root, 'src/island.js'))));
   assert.ok(outputs.some(output => output.imports.some(edge =>
@@ -496,7 +471,7 @@ test('native split entries preserve shared code, lazy imports and CSS import att
   for (const [file, output] of Object.entries(result.metafile.outputs)) {
     const bytes = await readFile(path.resolve(workspaceRoot, file));
     assert.equal(output.bytes, bytes.length);
-    assert.equal(output.webui, undefined);
+    if (file.endsWith('.js')) assert.equal(output.webui.inputBytesInOutput, 'before-minification');
   }
   const priorSheet = globalThis.CSSStyleSheet;
   globalThis.CSSStyleSheet = class {
@@ -512,5 +487,7 @@ test('native split entries preserve shared code, lazy imports and CSS import att
   assert.equal((await module.load()).lazy(20), 42);
   const manifest = JSON.parse(await readFile(result.manifestPath, 'utf8'));
   assert.deepEqual(manifest, result.manifest);
-  assert.equal(manifest.adapter.name, 'rolldown');
+  assert.equal(manifest.adapter.name, 'esbuild');
+  const entry = Object.keys(manifest.outputs).find(file => file.endsWith('/dist/index.js'));
+  assert.ok(manifest.entryClosures[entry].some(file => file.endsWith('.js')));
 });

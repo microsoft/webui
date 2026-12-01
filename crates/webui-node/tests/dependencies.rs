@@ -108,14 +108,11 @@ fn build_dependencies_include_compilers_without_runtime_addon(
     assert!(!build_packages.contains("microsoft-webui-node-build"));
     assert!(!build_packages.contains("microsoft-webui-client-build"));
     assert!(
-        build_tree
-            .lines()
-            .any(|line| { line.starts_with("microsoft-webui ") && line.contains("browser-build") }),
-        "build mode must select the core browser compiler:\n{build_tree}"
+        !build_packages
+            .iter()
+            .any(|name| name.starts_with("rolldown")),
+        "the projection compiler must not depend on a browser bundler:\n{build_tree}"
     );
-    assert!(build_packages
-        .iter()
-        .any(|name| name.starts_with("rolldown")));
     assert!(build_packages.iter().any(|name| name.starts_with("oxc")));
     assert_ne!(build_packages, handler_packages);
     Ok(())

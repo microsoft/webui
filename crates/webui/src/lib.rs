@@ -20,12 +20,11 @@
 //! println!("Built {} fragments in {:?}", result.stats.fragment_count, result.stats.duration);
 //! ```
 
-#[cfg(feature = "browser-build")]
-pub mod browser_build;
 mod chunking;
 pub mod component_asset_output;
 mod component_assets;
 mod error;
+mod external_projection;
 mod lazy_report;
 mod lazy_scripts;
 mod module_preload;
@@ -38,6 +37,7 @@ mod style_bundle;
 
 pub use component_assets::{render_component_assets, ComponentAssetFile, ComponentAssetGraph};
 pub use error::WebUIError;
+pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule};
 pub use prepared_build::{prepare_build, PreparedBuild};
 pub use source_projection::FULL_STATE_WARNING;
@@ -342,7 +342,7 @@ pub struct BuildOptions {
     /// `var(--x, 16px)`), which provides its own value. Missing required tokens
     /// fail the build as parser diagnostics.
     pub theme: Option<TokenFile>,
-    /// Optional managed-browser-build proof. By default the WebUI plugin
+    /// Optional browser-build proof. By default the WebUI plugin
     /// derives state surfaces directly from discovered component source.
     ///
     /// When non-empty, every manifest is loaded, hash-validated against the

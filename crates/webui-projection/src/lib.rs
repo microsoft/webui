@@ -113,7 +113,7 @@ pub struct Module {
 }
 
 /// JavaScript/TypeScript grammar selected by the native bundler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScriptSyntax {
     /// JavaScript.

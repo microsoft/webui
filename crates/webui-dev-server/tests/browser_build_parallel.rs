@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use webui::browser_build::{build, ClientBuildOptions, ImportKind, SourceMap};
+use webui_dev_server::browser_build::{build, ClientBuildOptions, ImportKind, SourceMap};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

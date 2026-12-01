@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use webui::browser_build::{build, ClientBuildOptions};
+use webui_dev_server::browser_build::{build, ClientBuildOptions};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

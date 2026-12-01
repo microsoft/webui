@@ -3,7 +3,6 @@
 
 pub(crate) mod app;
 pub mod build;
-pub(crate) mod bundle;
 pub mod common;
 mod component_asset_output;
 pub(crate) mod init;
@@ -23,8 +22,6 @@ pub enum Commands {
     App(app::AppArgs),
     /// Build a WebUI application from an app folder
     Build(build::BuildArgs),
-    /// Bundle browser assets and prove exact state projection natively
-    Bundle(bundle::BundleArgs),
     /// Run WebUI desktop tooling through the desktop sidecar backend
     Desktop(sidecar::SidecarArgs),
     /// Build and serve sites through the native WebUI Press sidecar

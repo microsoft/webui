@@ -25,6 +25,7 @@ The WebUI native compiler bundles their TypeScript:
 
 ```bash
 npm install @microsoft/webui-framework
+npm install --save-dev esbuild
 ```
 
 </webui-press-tab-panel>
@@ -32,6 +33,7 @@ npm install @microsoft/webui-framework
 
 ```bash
 pnpm add @microsoft/webui-framework
+pnpm add -D esbuild
 ```
 
 </webui-press-tab-panel>
@@ -39,6 +41,7 @@ pnpm add @microsoft/webui-framework
 
 ```bash
 yarn add @microsoft/webui-framework
+yarn add --dev esbuild
 ```
 
 </webui-press-tab-panel>
@@ -46,6 +49,7 @@ yarn add @microsoft/webui-framework
 
 ```bash
 bun add @microsoft/webui-framework
+bun add --dev esbuild
 ```
 
 </webui-press-tab-panel>
@@ -173,7 +177,7 @@ initial server data and later browser updates.
 ```
 
 These decorator settings are required by WebUI's component decorators.
-This setup bundles TypeScript natively; type checking is a separate operation.
+esbuild bundles TypeScript; type checking is a separate operation.
 
 **`build-client.mjs`**
 
@@ -181,15 +185,13 @@ This setup bundles TypeScript natively; type checking is a separate operation.
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { bundleClient } from '@microsoft/webui/build.js';
+import { build } from 'esbuild';
 
-await bundleClient({
-  project: process.cwd(),
-  entries: { index: 'src/index.ts' },
-  outDir: 'dist',
-  development: true,
-  minify: false,
-  tsconfig: 'tsconfig.json',
+await build({
+  entryPoints: ['src/index.ts'],
+  outfile: 'dist/index.js',
+  bundle: true,
+  format: 'esm',
 });
 ```
 
