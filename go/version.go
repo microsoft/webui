@@ -4,4 +4,4 @@
 package webui
 
 // Version is the WebUI release required by this binding's native SDK.
-const Version = "3.3.0"
+const Version = "3.3.1"
