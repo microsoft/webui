@@ -116,7 +116,6 @@ todo-webui/
 ```json
 {
   "title": "Todo List",
-  "draft": "",
   "remainingCount": 2,
   "items": [
     { "id": "1", "title": "Buy groceries", "state": "done" },
@@ -169,10 +168,9 @@ The script URL points to the bundle created in
     <div class="add-form">
       <input
         id="new-task"
+        name="title"
         type="text"
         required
-        value="{{draft}}"
-        @input="{onInput(e)}"
         w-ref="{addInput}"
       >
       <button type="submit">Add</button>
@@ -196,8 +194,9 @@ The script URL points to the bundle created in
   listen on the host for child custom events.
 - `@submit` belongs on the form: native submit events do not cross a shadow
   boundary. Enter and the Add button use the same handler.
-- `w-ref="{addInput}"` needs braces. The ref is used only to restore focus;
-  `@input` updates `draft`, and the `value` binding keeps the input in sync.
+- The browser owns the live input value. The submit handler reads the named
+  field with `FormData` and resets the form after a successful add.
+  `w-ref="{addInput}"` needs braces and is used only to restore focus.
 - `key="{{item.id}}"` preserves each repeated component's identity. `id` alone
   is not a repeat key.
 - Child components receive item values through attributes; their templates
@@ -300,18 +299,16 @@ interface Todo {
 export class TodoApp extends WebUIElement {
   @attr title = '';
   @observable items: Todo[] = [];
-  @observable draft = '';
   @observable remainingCount = 0;
 
   addInput!: HTMLInputElement;
 
-  onInput(e: Event): void {
-    this.draft = (e.currentTarget as HTMLInputElement).value;
-  }
-
   onAdd(e: SubmitEvent): void {
     e.preventDefault();
-    const title = this.draft.trim();
+    const form = e.currentTarget as HTMLFormElement;
+    const value = new FormData(form).get('title');
+    if (typeof value !== 'string') return;
+    const title = value.trim();
     if (!title) return;
 
     this.items = [
@@ -319,7 +316,7 @@ export class TodoApp extends WebUIElement {
       { id: crypto.randomUUID(), title, state: 'pending' },
     ];
     this.updateRemaining();
-    this.draft = '';
+    form.reset();
     this.addInput.focus();
   }
 

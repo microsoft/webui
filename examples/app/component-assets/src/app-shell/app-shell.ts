@@ -7,21 +7,11 @@ import {
   preloadComponentAssetStyles,
 } from '@microsoft/webui-framework/component-asset-runtime.js';
 
-const loadLazyPanel = async () => {
-  preloadComponentAssetStyles('lazy-panel');
-  const module = await import('../../.webui/lazy-panel.webui.js');
-  const asset = defineComponentAsset(module.default);
-  await asset.preload();
-  return asset;
-};
-
-const loadSecondaryPanel = async () => {
-  preloadComponentAssetStyles('secondary-panel');
-  const module = await import('../../.webui/secondary-panel.webui.js');
-  const asset = defineComponentAsset(module.default);
-  await asset.preload();
-  return asset;
-};
+async function fetchPanelData() {
+  const response = await fetch('./lazy-panel-data.json');
+  if (!response.ok) throw new Error(`Panel data request failed: HTTP ${response.status}`);
+  return response.json();
+}
 
 export class AppShell extends WebUIElement {
   @attr title = '';
@@ -30,49 +20,32 @@ export class AppShell extends WebUIElement {
   panelSlot!: HTMLDivElement;
   secondaryPanelSlot!: HTMLDivElement;
 
-  preloadPanel(): void {
-    void loadLazyPanel().catch(() => undefined);
-  }
-
-  preloadSecondaryPanel(): void {
-    void loadSecondaryPanel().catch(() => undefined);
-  }
-
-  async openPanel(): Promise<void> {
+  async loadPanel(name: 'lazy-panel' | 'secondary-panel', open = false): Promise<void> {
+    const primary = name === 'lazy-panel';
     try {
-      const [asset, state] = await Promise.all([
-        loadLazyPanel(),
-        fetch('./lazy-panel-data.json').then(response => {
-          if (!response.ok) throw new Error(`Panel data request failed: HTTP ${response.status}`);
-          return response.json();
-        }),
-      ]);
-      const panel = await asset.create();
-      (panel as HTMLElement & { setState(value: unknown): void }).setState(state);
-      this.panelSlot.replaceChildren(panel);
+      preloadComponentAssetStyles(name);
+      const root = primary
+        ? import('../../.webui/lazy-panel.webui.js')
+        : import('../../.webui/secondary-panel.webui.js');
+      const loaded = root.then<HTMLElement | void>(({ default: payload }) => {
+        const asset = defineComponentAsset(payload);
+        return open ? asset.create() : asset.preload();
+      });
+      const [panel, state] = await Promise.all([loaded, open && primary ? fetchPanelData() : undefined]);
+      if (!panel) return;
+      if (primary) (panel as HTMLElement & { setState(value: unknown): void }).setState(state);
+      const slot = primary ? this.panelSlot : this.secondaryPanelSlot;
+      slot.replaceChildren(panel);
       this.loadError = '';
     } catch (error) {
-      this.reportLoadError(error);
-    }
-  }
-
-  async openSecondaryPanel(): Promise<void> {
-    try {
-      const asset = await loadSecondaryPanel();
-      this.secondaryPanelSlot.replaceChildren(await asset.create());
-      this.loadError = '';
-    } catch (error) {
-      this.reportLoadError(error);
+      if (!open) return;
+      console.error(error);
+      this.loadError = 'The panel could not load. Reload the page to try again.';
     }
   }
 
   reloadPage(): void {
     location.reload();
-  }
-
-  private reportLoadError(error: unknown): void {
-    console.error('Panel loading failed:', error);
-    this.loadError = 'The panel could not load. Reload the page to try again.';
   }
 }
 

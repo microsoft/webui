@@ -11,21 +11,23 @@ import type {
   TemplateInstance,
 } from './types.js';
 
+const EMPTY_ITEMS: readonly unknown[] = [];
+
 // ── Helpers ─────────────────────────────────────────────────────────
 
 /** Walk a dotted path without building a segment array. */
 export function dotWalk(cursor: unknown, path: string, from: number): unknown {
-  let start = from;
-  for (let i = from; i <= path.length; i++) {
-    if (i === path.length || path.charCodeAt(i) === 46 /* . */) {
-      if (cursor == null || typeof cursor !== 'object') {
-        return typeof cursor === 'string' && i === path.length && path.slice(start) === 'length'
-          ? utf8Length(cursor)
-          : undefined;
-      }
-      cursor = (cursor as Record<string, unknown>)[path.slice(start, i)];
-      start = i + 1;
+  while (from <= path.length) {
+    const dot = path.indexOf('.', from);
+    const segment = path.slice(from, dot < 0 ? undefined : dot);
+    if (cursor == null || typeof cursor !== 'object') {
+      return typeof cursor === 'string' && dot < 0 && segment === 'length'
+        ? utf8Length(cursor)
+        : undefined;
     }
+    cursor = (cursor as Record<string, unknown>)[segment];
+    if (dot < 0) break;
+    from = dot + 1;
   }
   return cursor;
 }
@@ -59,7 +61,7 @@ export function createRepeatKeyState(path: string): RepeatKeyState {
 /** Establish keyed identity from the bootstrap collection that produced SSR. */
 export function seedHydratedRepeatKeys(
   rep: RepeatBinding,
-  items: unknown[],
+  items: readonly unknown[],
 ): void {
   const state = rep.keyState;
   if (!state || items.length !== rep.instances.length) return;
@@ -76,7 +78,7 @@ function setItemScope(instance: TemplateInstance, item: unknown): void {
 function syncPositional(
   host: RepeatHost,
   rep: RepeatBinding,
-  items: unknown[],
+  items: readonly unknown[],
   container: ParentNode & Node,
 ): void {
   const instances = rep.instances;
@@ -122,7 +124,7 @@ function syncPositional(
   if (created || removed) host.$changeStructure(removed ? rep.owner : undefined);
 }
 
-function collectRepeatKeys(items: unknown[], state: RepeatKeyState): 0 | 1 | 2 {
+function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 | 1 | 2 {
   const keys = state.nextKeys;
   const seen = state.map;
   const path = state.path;
@@ -161,8 +163,7 @@ function commitKeyIdentity(state: RepeatKeyState): void {
 
 /** Release retained keys and scratch indexes when a repeat loses its identity. */
 export function clearRepeatKeyState(state: RepeatKeyState): void {
-  state.keys.length = 0;
-  state.nextKeys.length = 0;
+  state.keys.length = state.nextKeys.length = 0;
   state.map.clear();
 }
 
@@ -178,7 +179,7 @@ function warnKeyFallback(rep: RepeatBinding, state: RepeatKeyState): void {
 function reconcileByKey(
   host: RepeatHost,
   rep: RepeatBinding,
-  items: unknown[],
+  items: readonly unknown[],
   container: ParentNode & Node,
   state: RepeatKeyState,
 ): void {
@@ -236,7 +237,7 @@ function reconcileByKey(
 function syncKeyed(
   host: RepeatHost,
   rep: RepeatBinding,
-  items: unknown[],
+  items: readonly unknown[],
   container: ParentNode & Node,
   state: RepeatKeyState,
 ): void {
@@ -244,16 +245,13 @@ function syncKeyed(
   if (!order) {
     warnKeyFallback(rep, state);
     clearRepeatKeyState(state);
-    syncPositional(host, rep, items, container);
-    return;
   }
 
-  if (state.keys.length !== rep.instances.length || order === 1) {
+  if (order !== 2 || state.keys.length !== rep.instances.length) {
     syncPositional(host, rep, items, container);
-    if (rep.instances.length === items.length) {
-      commitKeyIdentity(state);
-    } else {
-      clearRepeatKeyState(state);
+    if (order) {
+      if (rep.instances.length === items.length) commitKeyIdentity(state);
+      else clearRepeatKeyState(state);
     }
     return;
   }
@@ -277,7 +275,7 @@ export function syncRepeat(
   rep: RepeatBinding,
 ): void {
   const resolved = host.$resolveValue(rep.collection, rep.scope);
-  const items = Array.isArray(resolved) ? resolved : [];
+  const items = Array.isArray(resolved) ? resolved : EMPTY_ITEMS;
 
   // Wiring and relocation own the live container; disposal clears it.
   const container = rep.container;
@@ -293,23 +291,10 @@ export function syncRepeat(
   ) return;
   rep.synced = true;
 
-  // If there are no items, just tear down everything.
-  if (items.length === 0) {
-    const hadInstances = rep.instances.length !== 0;
-    for (let i = 0; i < rep.instances.length; i += 1) {
-      host.$removeInstance(rep.instances[i]);
-    }
-    rep.instances.length = 0;
-    if (hadInstances) host.$changeStructure(rep.owner);
-    if (rep.keyState) {
-      clearRepeatKeyState(rep.keyState);
-    }
-    return;
-  }
-
-  if (rep.keyState) {
+  if (rep.keyState && items.length) {
     syncKeyed(host, rep, items, container, rep.keyState);
   } else {
     syncPositional(host, rep, items, container);
+    if (rep.keyState) clearRepeatKeyState(rep.keyState);
   }
 }

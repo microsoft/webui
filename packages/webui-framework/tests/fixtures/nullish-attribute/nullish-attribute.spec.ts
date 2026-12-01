@@ -85,8 +85,8 @@ test('reactive updates remove nullish attributes and preserve falsy values', asy
   }
   await input.fill('user edit');
   await host.evaluate(el => { (el as TestNullishAttribute).inputValue = null; });
-  await expect(input).toHaveValue('');
   await expect(input).not.toHaveAttribute('value');
+  await expect(input).toHaveValue('user edit');
 });
 
 test('client-created templates omit nullish attributes on their first binding pass', async ({ page }) => {

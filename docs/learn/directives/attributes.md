@@ -69,6 +69,20 @@ Derive presence from existing state rather than maintaining parallel
 The expression updates when a referenced value changes; a separate flag would
 need to be kept in sync.
 
+On native controls, attribute bindings set HTML defaults. The browser
+decides how those defaults affect the live value, selection, and form reset.
+For example, `?checked` and `?selected` set attribute presence; they do not
+assign `checked` or `selected`. A plain `checked="0"` still counts as
+present, so use `?checked` for boolean state. Use a property binding such as `:value` when
+you intend to assign the live property, and `@input` or `@change` to read
+user edits into application state. A `<textarea>` takes its HTML default
+from its content: `<textarea>{{note}}</textarea>`.
+
+An unkeyed `<for>` reuses controls by position. If you remove or reorder
+items, an unsaved edit can stay on that position and appear on a different
+item. Use [explicit keys](/learn/directives/for#explicit-keys) to keep edits
+with their item.
+
 Expressions compare a dotted path against a literal or another dotted path. There is **no arithmetic**: `{{currentIndex == items.length - 1}}` is read as a comparison against a state key literally named `items.length - 1`, which never resolves, so the attribute is silently never rendered. Supply a precomputed `lastIndex` instead. A bare `.length` is fine on its own (`{{items.length > 0}}`).
 
 ### Dotted Paths

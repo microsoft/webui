@@ -10,14 +10,14 @@
 
   <div class="actions">
     <button
-      @pointerover="{preloadPanel()}"
-      @focusin="{preloadPanel()}"
-      @click="{openPanel()}"
+      @pointerover="{loadPanel('lazy-panel')}"
+      @focusin="{loadPanel('lazy-panel')}"
+      @click="{loadPanel('lazy-panel', true)}"
     >Load lazy panel</button>
     <button
-      @pointerover="{preloadSecondaryPanel()}"
-      @focusin="{preloadSecondaryPanel()}"
-      @click="{openSecondaryPanel()}"
+      @pointerover="{loadPanel('secondary-panel')}"
+      @focusin="{loadPanel('secondary-panel')}"
+      @click="{loadPanel('secondary-panel', true)}"
     >Load secondary panel</button>
   </div>
   <if condition="loadError">
