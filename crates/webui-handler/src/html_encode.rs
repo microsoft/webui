@@ -110,6 +110,39 @@ pub fn append_escaped_to_bytes(output: &mut Vec<u8>, input: &str) {
     escaped_chunks(input, |chunk| output.extend_from_slice(chunk.as_bytes()));
 }
 
+/// Emit a form value without losing carriage returns during HTML parsing.
+pub(crate) fn write_value_attribute(writer: &mut dyn ResponseWriter, value: &str) -> Result<()> {
+    if memchr::memchr(b'\r', value.as_bytes()).is_none() {
+        return writer.write_escaped_attribute("value", value);
+    }
+    write_value_with_carriage_returns(writer, value)
+}
+
+#[cold]
+#[inline(never)]
+fn write_value_with_carriage_returns(writer: &mut dyn ResponseWriter, value: &str) -> Result<()> {
+    writer.write(" value=\"")?;
+    let mut start = 0;
+    for (index, &byte) in value.as_bytes().iter().enumerate() {
+        let replacement = if byte == b'\r' {
+            "&#13;"
+        } else if let Some(replacement) = escaped_replacement(byte) {
+            replacement
+        } else {
+            continue;
+        };
+        if start < index {
+            writer.write(&value[start..index])?;
+        }
+        writer.write(replacement)?;
+        start = index + 1;
+    }
+    if start < value.len() {
+        writer.write(&value[start..])?;
+    }
+    writer.write("\"")
+}
+
 /// Bytes [`encode_safe`] adds when it replaces `b` with its entity.
 #[inline]
 const fn escaped_extra_len(b: u8) -> usize {
@@ -201,6 +234,17 @@ mod tests {
         fn end(&mut self) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn value_attribute_preserves_carriage_returns_and_escapes() -> Result<()> {
+        let mut writer = StyleWriter::default();
+        write_value_attribute(&mut writer, "\ré<&\"'/\r\nω\r")?;
+        assert_eq!(
+            writer.output,
+            " value=\"&#13;é&lt;&amp;&quot;&#x27;&#x2F;&#13;\nω&#13;\""
+        );
+        Ok(())
     }
 
     #[test]

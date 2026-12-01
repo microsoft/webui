@@ -1,6 +1,7 @@
 {
   "extends": "../../../tsconfig.json",
   "compilerOptions": {
+    "allowJs": false,
     "outDir": "dist",
     "rootDir": "src"
   },
