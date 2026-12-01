@@ -94,6 +94,16 @@ startFixtureServer({
       }
     }
 
+    // Serve Link-mode CSS files emitted by pipeline-rendered fixtures.
+    const style = url.pathname.match(/^\/([^/]+)\/([^/]+\.css)$/);
+    if (style) {
+      const content = rendered.get(style[1])?.styles?.get(style[2]);
+      if (content !== undefined) {
+        send(200, content, 'text/css; charset=utf-8');
+        return true;
+      }
+    }
+
     // Serve static files for bundled JS, authored fixture HTML, and assets.
     return serveStatic(url.pathname);
   },

@@ -55,9 +55,10 @@ export function loadScripts(region: string): Promise<unknown> | undefined {
     let loading = loads.get(tag);
     if (loading === undefined && declared(tag)) continue;
     if (!loading) {
-      loads.delete(tag);
-      loading = startScript(tag, entry[1][tag]);
-      if (loads.get(tag) !== false) loads.set(tag, loading);
+      loads.set(tag, loading = startScript(tag, entry[1][tag]).then(
+        () => { loads.delete(tag); },
+        (error: unknown) => { loads.set(tag, false); throw error; },
+      ));
     }
     (waits ??= []).push(loading);
   }
@@ -65,15 +66,9 @@ export function loadScripts(region: string): Promise<unknown> | undefined {
 }
 
 async function startScript(tag: string, loader: LazyScriptLoader | undefined): Promise<void> {
-  try {
-    await loader?.();
-    if (!declared(tag)) {
-      throw new Error(`[WebUI] Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`);
-    }
-    loads.delete(tag);
-  } catch (error) {
-    loads.set(tag, false);
-    throw error;
+  await loader?.();
+  if (!declared(tag)) {
+    throw new Error(`[WebUI] Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`);
   }
 }
 

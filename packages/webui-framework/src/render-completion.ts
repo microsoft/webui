@@ -182,7 +182,7 @@ export function associateRenderTask(task: RenderTask, element: WorkElement): boo
   let associated = false;
   for (const completion of observers) {
     state.include(element, completion);
-    if (completion.jobs.has(element)) associated = true;
+    associated ||= completion.jobs.has(element);
   }
   return associated;
 }
@@ -194,21 +194,15 @@ function endRenderTask(
 ): void {
   unqueueTask(task);
   const state = renderState;
-  if (!state) return undefined;
-  const observers = state.observers.get(task);
-  if (!observers) return;
+  const observers = state?.observers.get(task);
+  if (!state || !observers) return;
   state.observers.delete(task);
   for (const completion of observers) {
     completion.jobs.delete(task);
     completion.tasks--;
-    if (cancel) {
-      if (state.active?.has(completion)) state.settle(completion);
-      else state.cancel(completion);
-    } else if (error) {
-      state.release(completion, error);
-    } else {
-      state.settle(completion);
-    }
+    if (cancel && !state.active?.has(completion)) state.cancel(completion);
+    else if (error) state.release(completion, error);
+    else state.settle(completion);
   }
 }
 

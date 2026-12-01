@@ -23,7 +23,6 @@ import {
   joinHydratedMount,
   opened,
   prefetchRegions,
-  readyTemplate,
   resolve,
   retryFailed,
   watch,
@@ -96,15 +95,11 @@ element.$toggleCond = function (this: Host, c: CondBinding): void {
     return;
   }
   const container = c.anchor?.parentNode ? c.owner.fragment ?? this.$meta : undefined;
-  const url = container?.lp?.[region];
-  const meta = readyTemplate(region, url, this.localName);
-  const ready = meta && requireComponentStyleRuntime(region, meta, this.ownerDocument)
-    ? installLazyComponentStyles(region, styleTargetFor(this), this)
-    : undefined;
-  if (url && (!meta || ready)) {
-    activate(this, c, url, container!.lc?.[region], ready);
-    return;
-  }
+  if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
+    requireComponentStyleRuntime(region, meta, this.ownerDocument)
+      ? installLazyComponentStyles(region, styleTargetFor(this), this)
+      : undefined
+  ))) return;
   toggle.call(this, c);
   if (c.instance) opened(region, c);
 };

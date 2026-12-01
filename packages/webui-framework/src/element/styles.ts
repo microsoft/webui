@@ -3,6 +3,7 @@
 
 import {
   adoptPromotedComponentLinks,
+  COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
   installComponentLinkStyles,
@@ -43,6 +44,7 @@ type LazyStyleFinalizer = (
   closure: readonly string[],
   state: TargetStyleState,
   host: HTMLElement,
+  linkElements?: HTMLLinkElement[],
 ) => Promise<void> | undefined;
 
 let lazySsrHook: ((
@@ -767,19 +769,16 @@ function finishLazyStyles(
   closure: readonly string[],
   state: TargetStyleState,
   host: HTMLElement,
+  linkElements?: HTMLLinkElement[],
 ): Promise<void> | undefined {
-  const shadow = !isDocument(target);
   let markers: Map<string, Element> | undefined;
   let pending: Promise<void>[] | undefined;
-  let shadowLinks: HTMLLinkElement[] | undefined;
   for (const id of closure) {
     const resource = catalog.resources.get(id);
     if (resource?.kind !== 'link') continue;
     const link = (markers ??= directResourceMarkers(target, state, catalog))
       ?.get(id) as HTMLLinkElement | undefined;
-    if (!link) continue;
-    if (shadow) (shadowLinks ??= []).push(link);
-    if (link.sheet) continue;
+    if (!link || link.disabled || link.sheet) continue;
     (pending ??= []).push(new Promise<void>((resolve, reject) => {
       const settled: EventListener = event => {
         listenLink(link, settled, true);
@@ -799,8 +798,8 @@ function finishLazyStyles(
     }));
   }
   const finish = (): void => {
-    if (shadow && shadowLinks) {
-      installComponentLinkStyles(host, target, shadowLinks, COMPONENT_LINKS_EAGER);
+    if (!isDocument(target) && linkElements?.length) {
+      installComponentLinkStyles(host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
     }
     markClosureComplete(state, rootId);
   };
@@ -901,6 +900,7 @@ function installStyles(
     }
   }
 
+  let linkElements: HTMLLinkElement[] | undefined;
   if (hasElementWork) {
     const markers = onLazy
       ? undefined
@@ -914,7 +914,7 @@ function installStyles(
       markers === undefined &&
       adoptPromotedLinkClosure(target, catalog, closure, state, flags);
     if (!adopted) {
-      const linkElements: HTMLLinkElement[] = [];
+      linkElements = [];
       installElements(
         target,
         catalog,
@@ -966,7 +966,7 @@ function installStyles(
     ? finishModuleLoads(target, onLazy ? undefined : rootId, moduleIds, moduleLoads, state)
     : undefined;
   if (onLazy) {
-    const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!);
+    const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!, linkElements);
     return ready ? ready.then(finish) : finish();
   }
   if (!ready) markClosureComplete(state, rootId);

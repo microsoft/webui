@@ -108,6 +108,12 @@ export const COMPONENT_LINKS_EAGER = 1;
  */
 export const COMPONENT_ROOT_FRESH = 2;
 
+/**
+ * `installComponentLinkStyles` flag: append promoted sheets after already-adopted
+ * sheets in `root.adoptedStyleSheets`, preserving lazy activation cascade order.
+ */
+export const COMPONENT_LINKS_APPEND = 8;
+
 const READY = Promise.resolve();
 const NO_DESCRIPTORS: readonly TemplateStylesheetDescriptor[] = Object.freeze([]);
 
@@ -288,7 +294,7 @@ export function adoptPromotedComponentLinks(
     if (!sheet) return false;
     sheets[i] = sheet;
   }
-  return adoptPreparedSheets(root, sheets, (flags & COMPONENT_ROOT_FRESH) !== 0);
+  return adoptPreparedSheets(root, sheets, flags);
 }
 
 /** Whether this document previously ruled out promotion for this URL. */
@@ -362,7 +368,7 @@ export function installComponentLinkStyles(
     if (!preloadFailed) {
       authorizeLoadedLinks(links, records, timingStartedAt);
       if (share) {
-        shareLoadedLinks(root, links, records, (flags & COMPONENT_ROOT_FRESH) !== 0);
+        shareLoadedLinks(root, links, records, flags);
       }
     }
     releasePreloads();
@@ -396,7 +402,7 @@ export function installComponentLinkStyles(
         // Still hidden by the guard, so switching to the shared sheet is
         // never visible. Author code may have adopted sheets meanwhile, so
         // the list is read and preserved.
-        if (share) shareLoadedLinks(root, links, records, false);
+        if (share) shareLoadedLinks(root, links, records, flags & ~COMPONENT_ROOT_FRESH);
       }
       reveal();
     });
@@ -1158,7 +1164,7 @@ function shareLoadedLinks(
   root: ShadowRoot,
   links: readonly HTMLLinkElement[],
   records: readonly ComponentLinkRecord[],
-  fresh: boolean,
+  flags: number,
 ): boolean {
   const sheets = new Array<CSSStyleSheet>(links.length);
   for (let i = 0; i < links.length; i++) {
@@ -1169,7 +1175,7 @@ function shareLoadedLinks(
     if (!sheet) return false;
     sheets[i] = sheet;
   }
-  if (!adoptPreparedSheets(root, sheets, fresh)) return false;
+  if (!adoptPreparedSheets(root, sheets, flags)) return false;
   deactivatePromotedLinks(links);
   return true;
 }
@@ -1281,16 +1287,14 @@ function hasUnredirectedNativeTiming(
 function adoptPreparedSheets(
   root: ShadowRoot,
   sheets: CSSStyleSheet[],
-  fresh = false,
+  flags = 0,
 ): boolean {
   if (!('adoptedStyleSheets' in root)) return false;
-  const current = fresh ? undefined : root.adoptedStyleSheets;
+  const current = (flags & COMPONENT_ROOT_FRESH) !== 0 ? undefined : root.adoptedStyleSheets;
   let next = sheets;
-  if (current && current.length > 0) {
-    next = sheets.slice();
-    for (let i = 0; i < current.length; i++) {
-      if (!sheets.includes(current[i])) next.push(current[i]);
-    }
+  if (current?.length) {
+    const kept = current.filter(sheet => !sheets.includes(sheet));
+    next = (flags & COMPONENT_LINKS_APPEND) !== 0 ? [...kept, ...sheets] : [...sheets, ...kept];
   }
   try {
     root.adoptedStyleSheets = next;

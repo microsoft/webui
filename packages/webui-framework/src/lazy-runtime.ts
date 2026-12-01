@@ -103,10 +103,9 @@ const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 const hydrating = new Set<Activation>();
 /** Failed hosts are weakly held so an ancestor can retry affected descendants. */
 const failed = createWeakElementRefs<LazyHost>();
-/** Intent regions waiting for interaction, by owner tag and pack URL. */
-let intent: Map<string, Map<string, Armed>> | undefined;
-/** Idle and eager prefetch queues, by trigger and pack URL. */
-const queues = new Map<number, Map<string, Armed>>();
+/** Intent, idle, and eager prefetch queues, keyed by owner tag (intent) or trigger code. */
+const queues = new Map<string | number, Map<string, Armed>>();
+let listening = false;
 let releasing = false;
 
 /** A loaded region or shared block, validated against its owner when given. */
@@ -182,16 +181,6 @@ export function installing(url: string): boolean {
   return loads.has(url) || unready.has(url);
 }
 
-/**
- * Return an active region's template once its pack and scripts are ready, or
- * `undefined` if it still needs loading before mounting.
- */
-export function readyTemplate(region: string, url: string | undefined, owner: string): TemplateMeta | undefined {
-  if (url && installing(url)) return undefined;
-  const meta = resolve(region, owner, !!url);
-  return meta && (!url || !loadScripts(region)?.catch(noop)) ? meta : undefined;
-}
-
 /** Fetch and register a pack's missing templates; resolves once they can mount. */
 async function install(region: string, url: string, priority: Priority): Promise<void> {
   const response = await fetch(resolveAsset(url), {
@@ -224,23 +213,23 @@ async function install(region: string, url: string, priority: Priority): Promise
   }
   // Published templates are present but not ready until every step below
   // succeeds. Only their IDs are kept, so template collection can still free them.
-  unready.set(url, new Set(fresh ? Object.keys(fresh) : undefined));
-  let waits: PromiseLike<unknown>[] | undefined;
+  unready.set(url, new Set(fresh && Object.keys(fresh)));
+  const waits: PromiseLike<unknown>[] = [];
   if (fresh) {
     installTemplateRegistry();
     window.dispatchEvent(new CustomEvent(TEMPLATES_REGISTERED_EVENT, {
       detail: {
         templates: fresh,
         componentStyles: pack.componentStyles,
-        waitUntil: (ready: PromiseLike<unknown>) => { (waits ??= []).push(ready); },
+        waitUntil: (ready: PromiseLike<unknown>) => { waits.push(ready); },
       },
     }));
   }
   // Style preparation returns nothing while speculation waits for window load.
   const resources = window.__webuiPrepareResources?.(pack.required ?? [], priority);
-  if (resources) (waits ??= []).push(resources);
+  if (resources) waits.push(resources);
   // Join definition/style readiness once; neither waits for the other to start.
-  if (waits) await Promise.all(waits);
+  if (waits.length) await Promise.all(waits);
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     if (fresh) warnUnscriptedComponents(region, fresh, hasPendingTemplateDefinition);
   }
@@ -262,15 +251,22 @@ function mismatch(url: string, region: string): Error {
   );
 }
 
-/** Load an active region, then let its host re-evaluate it; a closed region stays unmounted. */
+/** Load an active region or wait for `prepare` once its template is ready; returns whether mounting waits. */
 export function activate(
   host: LazyHost,
   binding: CondBinding,
-  url: string,
+  url: string | undefined,
   styles?: readonly string[],
-  ready?: Promise<unknown>,
-): void {
-  track(host, binding, () => ready ?? load(binding.blockIndex as string, url, 'high', styles));
+  prepare?: (meta: TemplateMeta) => Promise<unknown> | undefined,
+): boolean {
+  return !!track(host, binding, () => {
+    const region = binding.blockIndex as string;
+    if (prepare) {
+      const meta = url && installing(url) ? undefined : resolve(region, host.localName, !!url);
+      if (meta && (!url || !loadScripts(region)?.catch(noop))) return prepare(meta);
+    }
+    return url ? load(region, url, 'high', styles) : undefined;
+  });
 }
 
 /** Load the scripts of a region whose templates arrived with its open body. */
@@ -491,43 +487,41 @@ function arm(list: readonly Armed[]): void {
   for (const armed of list) {
     const [region, url, trigger] = armed;
     if (resolve(region)) continue;
-    if (trigger === INTENT) {
-      if (!intent) {
-        intent = new Map();
-        listen(document);
-      }
-      // Region identities start with their owner's tag.
-      const owner = region.slice(0, region.indexOf('::'));
-      let waiting = intent.get(owner);
-      if (!waiting) {
-        intent.set(owner, waiting = new Map());
+    const isIntent = trigger === INTENT;
+    if (
+      !isIntent
+      // A region shown and released before is not speculatively pinned again,
+      // and speculative page-level prefetch yields to data-saving preference.
+      && (released.has(region) || (navigator as { connection?: { saveData?: boolean } }).connection?.saveData)
+    ) continue;
+    if (isIntent && !listening) {
+      listening = true;
+      listen(document);
+    }
+    // Region identities start with their owner's tag.
+    const key = isIntent ? region.slice(0, region.indexOf('::')) : trigger;
+    let queue = queues.get(key);
+    if (!queue) {
+      queues.set(key, queue = new Map());
+      const flush = (): void => flushQueue(key, true);
+      if (isIntent) {
         // Focus that entered the owner before anything listened, such as
         // autofocus, is no gesture, so it prefetches once the loaded page is
         // idle; a real event before then still prefetches at once.
         for (let focused: Element | null | undefined = document.activeElement; focused; focused = focused.shadowRoot?.activeElement) {
-          if (focused.closest(owner)) {
-            afterLoad(() => flushQueue(intent!, owner, true));
+          if (focused.closest(key as string)) {
+            afterLoad(flush);
             break;
           }
         }
-      }
-      waiting.set(url, armed);
-    } else if (
-      // A region shown and released before is not speculatively pinned again.
-      !released.has(region)
-      // Speculative page-level prefetch yields to the user's data-saving preference.
-      && !(navigator as { connection?: { saveData?: boolean } }).connection?.saveData
-    ) {
-      let queue = queues.get(trigger);
-      if (!queue) {
-        queues.set(trigger, queue = new Map());
-        const flush = (): void => flushQueue(queues, trigger, true);
+      } else if (trigger === EAGER) {
         // Eager prefetch runs after the current hydration task; idle prefetch once the loaded page is idle.
-        if (trigger === EAGER) setTimeout(flush, 0);
-        else afterLoad(flush);
+        setTimeout(flush, 0);
+      } else {
+        afterLoad(flush);
       }
-      queue.set(url, armed);
     }
+    queue.set(url, armed);
   }
 }
 
@@ -543,7 +537,7 @@ function arm(list: readonly Armed[]): void {
  * find nothing to do.
  */
 export function watch(host: Element): void {
-  if (intent?.has(host.localName)) listen(host);
+  if (queues.has(host.localName)) listen(host);
 }
 
 function listen(target: EventTarget): void {
@@ -552,13 +546,13 @@ function listen(target: EventTarget): void {
 
 /** Prefetch the waiting regions of every owner on the event path. */
 function onIntent(event: Event): void {
-  for (const target of event.composedPath()) flushQueue(intent!, (target as Element).localName);
+  for (const target of event.composedPath()) flushQueue((target as Element).localName);
 }
 
-function flushQueue<K>(map: Map<K, Map<string, Armed>>, key: K, background?: boolean): void {
-  const waiting = map.get(key);
+function flushQueue(key: string | number, background?: boolean): void {
+  const waiting = queues.get(key);
   if (!waiting) return;
-  map.delete(key);
+  queues.delete(key);
   for (const [region, url, , styles] of waiting.values()) prefetch(region, url, styles, background);
 }
 
@@ -618,8 +612,8 @@ function releaseInactive(): void {
 /** Byte `bit >> 3` is two hex digits, high nibble first; bit 0 is the low nibble's 1. */
 function writeBit(runtime: WebUIRuntimeGlobal, bit: number | undefined, set: boolean): void {
   if (bit === undefined) return;
-  const index = (bit >> 3) * 2 + ((bit & 7) < 4 ? 1 : 0);
-  const text = (runtime.inventory ?? '').padEnd(index + 2 - (index & 1), '0');
+  const index = (bit >> 2) ^ 1;
+  const text = (runtime.inventory ?? '').padEnd((index | 1) + 1, '0');
   const digit = parseInt(text[index], 16);
   const mask = 1 << (bit & 3);
   runtime.inventory = text.slice(0, index) + (set ? digit | mask : digit & ~mask).toString(16) + text.slice(index + 1);
