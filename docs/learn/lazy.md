@@ -324,16 +324,21 @@ application, and its pack carries them like a route partial does:
 - `--dom` decides which CSS tree owns a component's styles. A Light DOM
   component's styles join the tree that contains it once, however many instances
   render. Every Shadow DOM instance is its own tree, so the styles are installed
-  into each shadow root. In Light DOM builds, the styles of Light components that
-  a lazy region introduces are still delivered with their owner at startup;
-  their templates and scripts are deferred. Shadow DOM components defer all
-  three.
+  into each shadow root. Styles used only inside a closed lazy region are
+  deferred with that region, including Light DOM styles when CSS is bundled.
+  Styles also needed by eager content stay eager and are reused. An initially
+  open region includes its styles in SSR, without requiring JavaScript.
+  Newly needed styles append after styles already installed in the containing
+  tree, in the region's source order, and remain installed after it closes.
 - `--css` decides the form. In `style` and `module` builds the pack carries the
   CSS text. In `link` builds the pack names the stylesheet files, and the
   template that holds the region's condition lists the same paths, so the
   browser requests them in parallel with the pack, at the same priority.
   Application-code request ordering still depends on your bundler and loaders;
   WebUI does not flatten their JavaScript or CSS import graph.
+  Prefetching warms the resources without rendering the region. Activation
+  installs its styles and waits for external stylesheets or CSS modules to be
+  ready before inserting its content; already-installed styles are reused.
 
 ## Memory
 

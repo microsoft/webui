@@ -32,8 +32,11 @@ import { installRenderTaskRetry, renderWork } from './render-completion.js';
 import { evaluateCondition } from './template-conditions.js';
 import { TemplateElement } from './template-element.js';
 import { requireComponentStyleRuntime } from './element/style-runtime.js';
+import { enableLazyComponentStyles, installLazyComponentStyles } from './element/styles.js';
 import type { CondBinding, TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
+
+enableLazyComponentStyles();
 
 declare module './template-element.js' {
   interface TemplateElement {
@@ -103,10 +106,12 @@ element.$toggleCond = function (this: Host, c: CondBinding): void {
     return;
   }
   const meta = resolve(region, this.localName);
-  const target = c.anchor?.getRootNode();
-  if (meta && target && isStyleTree(target)) {
-    const ready = requireComponentStyleRuntime(region, meta, this.ownerDocument)
-      ?.install(region, target, this, false, meta);
+  const anchorRoot = c.anchor?.getRootNode();
+  const root = anchorRoot && isStyleTree(anchorRoot) ? anchorRoot
+    : this.shadowRoot ?? this.getRootNode();
+  const target = isStyleTree(root) ? root : this.ownerDocument;
+  if (meta && requireComponentStyleRuntime(region, meta, this.ownerDocument)) {
+    const ready = installLazyComponentStyles(region, target, this);
     if (ready && url) {
       activate(this, c, url, undefined, ready);
       return;

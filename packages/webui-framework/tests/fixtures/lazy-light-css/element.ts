@@ -14,6 +14,7 @@ startRuntime();
 export class CssOwner extends WebUIElement {
   @observable open = false;
   @observable nested = false;
+  @observable visible = true;
 
   show(): void { this.open = true; }
 }

@@ -8,6 +8,51 @@ const ROOT: &str = "app-shell::lazy:@0";
 const NESTED: &str = "app-shell::lazy:@1";
 
 #[test]
+fn streaming_active_lazy_styles_precede_content_before_a_boundary() {
+    use std::sync::Arc;
+    use webui_handler::{SessionOptions, StreamingSession};
+
+    let app = create_app_dir(&[
+        (
+            "index.html",
+            "<html><head></head><body><app-shell></app-shell></body></html>",
+        ),
+        (
+            "app-shell.html",
+            r#"<if condition="open" lazy><styled-note></styled-note><boundary name="later"><p>Later</p></boundary></if>"#,
+        ),
+        (
+            "styled-note.html",
+            "<p class=\"stream-lazy-witness\">Styled</p>",
+        ),
+        ("styled-note.css", ".stream-lazy-witness { color: red; }"),
+    ]);
+    let built = build(BuildOptions {
+        plugin: Some(Plugin::WebUI),
+        dom: DomStrategy::Light,
+        css: CssStrategy::Style,
+        css_bundle: true,
+        ..default_options(app.path())
+    })
+    .unwrap();
+    let mut session = StreamingSession::new(
+        Arc::new(WebUIHandler::with_plugin(|| {
+            Box::new(WebUIHydrationPlugin::new())
+        })),
+        Arc::new(Protocol::new(built.protocol)),
+        SessionOptions::new("index.html", "/"),
+    )
+    .unwrap();
+    let start = session.start(&serde_json::json!({ "open": true })).unwrap();
+    assert!(start.boundary.is_some());
+    let html = String::from_utf8(start.bytes).unwrap();
+    let css = html
+        .find(".stream-lazy-witness {")
+        .expect("active lazy CSS in streaming shell");
+    assert!(css < html.find("<styled-note").unwrap());
+}
+
+#[test]
 fn unstyled_lazy_regions_do_not_deliver_empty_style_closures() {
     let app = create_app_dir(&[
         (

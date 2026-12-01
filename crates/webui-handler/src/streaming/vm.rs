@@ -878,6 +878,13 @@ impl ContinuationVm {
             plugin.on_if_start(&if_cond.fragment_id, context.writer)?;
         }
         if condition_met {
+            if if_cond.lazy {
+                handler.emit_component_style_closure(
+                    &if_cond.fragment_id,
+                    crate::StyleClosureInstall::Lazy,
+                    context,
+                )?;
+            }
             if let Some(plugin) = context.plugin.as_mut() {
                 plugin.push_scope();
             }

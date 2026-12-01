@@ -161,6 +161,7 @@ const authorStyleTemplates = new WeakMap<TemplateMeta, boolean>();
  * no longer be authorized: memory cache hits add no new resource timing entry.
  */
 const componentLinkRecords = new WeakMap<Document, Map<string, ComponentLinkRecord>>();
+const componentLinkReadiness = new WeakMap<HTMLLinkElement, Promise<void>>();
 let speculativeStylesheetPreloads:
   | Map<string, SpeculativeStylesheetPreload | undefined>
   | undefined;
@@ -1034,6 +1035,25 @@ function removeLinkListener(link: HTMLLinkElement, listener?: EventListener): vo
   if (!listener) return;
   link.removeEventListener('load', listener);
   link.removeEventListener('error', listener);
+}
+
+export function waitForComponentStyleLink(link: HTMLLinkElement): Promise<void> | undefined {
+  if (link.sheet) return undefined;
+  const existing = componentLinkReadiness.get(link);
+  if (existing) return existing;
+  const ready = new Promise<void>((resolve, reject) => {
+    const listener = addLinkListener(link, 0, () => {
+      removeLinkListener(link, listener);
+      componentLinkReadiness.delete(link);
+      resolve();
+    }, () => {
+      removeLinkListener(link, listener);
+      componentLinkReadiness.delete(link);
+      reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
+    });
+  });
+  componentLinkReadiness.set(link, ready);
+  return ready;
 }
 
 function requiresNativeLoad(link: HTMLLinkElement): boolean {

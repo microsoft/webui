@@ -3,7 +3,11 @@
 
 import { installTemplateResourcePreparation } from './template-registry.js';
 import { installComponentStyleRuntime, type ComponentStyleRuntime } from './element/style-runtime.js';
-import { installMountedComponentStyles } from './element/styles.js';
+import {
+  COMPONENT_LAZY_OWNER,
+  installMountedComponentStyles,
+  lazyStylesEnabled,
+} from './element/styles.js';
 import {
   cancelTemplateLinkStyleMount,
   COMPONENT_LINKS_EAGER,
@@ -22,16 +26,15 @@ import { registerComponentStyleCatalog } from './element/style-catalog.js';
 const runtime: ComponentStyleRuntime = {
   // Fresh roots keep their first native link; roots with other author styles
   // promote eagerly so every instance keeps the same cascade.
-  install: (tag, target, host, freshShadow, meta) => installMountedComponentStyles(
-    tag,
-    target,
-    host,
-    !freshShadow
+  install: (tag, target, host, freshShadow, meta) => {
+    let flags = !freshShadow
       ? COMPONENT_LINKS_EAGER
       : templateMayContainAuthorStyles(meta)
         ? COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER
-        : COMPONENT_ROOT_FRESH,
-  ),
+        : COMPONENT_ROOT_FRESH;
+    if (lazyStylesEnabled && meta.lp) flags |= COMPONENT_LAZY_OWNER;
+    return installMountedComponentStyles(tag, target, host, flags);
+  },
   prepareTemplate: prepareTemplateLinkStyles,
   hasTemplateLinks: templateMayContainLinkStyles,
   installTemplateLinks: installTemplateLinkStyles,
