@@ -23,15 +23,15 @@ import {
   joinHydratedMount,
   opened,
   prefetchRegions,
+  readyTemplate,
   resolve,
   retryFailed,
-  unloaded,
   watch,
 } from './lazy-runtime.js';
 import { installRenderTaskRetry, renderWork } from './render-completion.js';
 import { evaluateCondition } from './template-conditions.js';
 import { TemplateElement } from './template-element.js';
-import { requireComponentStyleRuntime } from './element/style-runtime.js';
+import { requireComponentStyleRuntime, styleTargetFor } from './element/style-runtime.js';
 import { enableLazyComponentStyles, installLazyComponentStyles } from './element/styles.js';
 import type { CondBinding, TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
@@ -84,10 +84,6 @@ const change = element.$changeStructure;
 /** The host whose template is hydrating or mounting. */
 let mounting: Host | undefined;
 
-function isStyleTree(root: Node): root is Document | ShadowRoot {
-  return root.nodeType === 9 || (root.nodeType === 11 && 'host' in root);
-}
-
 element.$toggleCond = function (this: Host, c: CondBinding): void {
   const region = c.blockIndex;
   if (typeof region !== 'string' || c.instance) {
@@ -101,21 +97,13 @@ element.$toggleCond = function (this: Host, c: CondBinding): void {
   }
   const container = c.anchor?.parentNode ? c.owner.fragment ?? this.$meta : undefined;
   const url = container?.lp?.[region];
-  if (url && unloaded(region, url, this.localName)) {
-    activate(this, c, url, container!.lc?.[region]);
+  const meta = readyTemplate(region, url, this.localName);
+  const ready = meta && requireComponentStyleRuntime(region, meta, this.ownerDocument)
+    ? installLazyComponentStyles(region, styleTargetFor(this), this)
+    : undefined;
+  if (url && (!meta || ready)) {
+    activate(this, c, url, container!.lc?.[region], ready);
     return;
-  }
-  const meta = resolve(region, this.localName);
-  const anchorRoot = c.anchor?.getRootNode();
-  const root = anchorRoot && isStyleTree(anchorRoot) ? anchorRoot
-    : this.shadowRoot ?? this.getRootNode();
-  const target = isStyleTree(root) ? root : this.ownerDocument;
-  if (meta && requireComponentStyleRuntime(region, meta, this.ownerDocument)) {
-    const ready = installLazyComponentStyles(region, target, this);
-    if (ready && url) {
-      activate(this, c, url, undefined, ready);
-      return;
-    }
   }
   toggle.call(this, c);
   if (c.instance) opened(region, c);

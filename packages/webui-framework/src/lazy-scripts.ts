@@ -25,7 +25,7 @@ type LazyRegions = Readonly<Record<string, readonly string[]>>;
 /** Generated imports keyed by custom element tag. */
 type LazyScriptLoaders = Readonly<Record<string, LazyScriptLoader>>;
 
-type RegionScripts = readonly [regions: LazyRegions, scripts: LazyScriptLoaders];
+type RegionScripts = readonly [tags: readonly string[], scripts: LazyScriptLoaders];
 
 const loaders = new Map<string, RegionScripts>();
 /** Settled successes are removed; `false` keeps a failed loader retryable even if it declared its tag. */
@@ -37,9 +37,8 @@ let warnedUnscripted = false;
 
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
-  const entry: RegionScripts = [regions, scripts];
   for (const region of Object.keys(regions)) {
-    loaders.set(region, entry);
+    loaders.set(region, [regions[region], scripts]);
   }
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     afterLoad(() => warnStartupDefinitions(hasPendingTemplateDefinition));
@@ -51,15 +50,14 @@ export function loadScripts(region: string): Promise<unknown> | undefined {
   const entry = loaders.get(region);
   if (!entry) return undefined;
   let waits: Promise<unknown>[] | undefined;
-  for (const tag of entry[0][region]) {
+  for (const tag of entry[0]) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
     let loading = loads.get(tag);
     if (loading === undefined && declared(tag)) continue;
     if (!loading) {
-      loads.set(tag, loading = startScript(tag, entry[1][tag]).then(
-        () => { loads.delete(tag); },
-        (error: unknown) => { loads.set(tag, false); throw error; },
-      ));
+      loads.delete(tag);
+      loading = startScript(tag, entry[1][tag]);
+      if (loads.get(tag) !== false) loads.set(tag, loading);
     }
     (waits ??= []).push(loading);
   }
@@ -67,9 +65,15 @@ export function loadScripts(region: string): Promise<unknown> | undefined {
 }
 
 async function startScript(tag: string, loader: LazyScriptLoader | undefined): Promise<void> {
-  await loader?.();
-  if (!declared(tag)) {
-    throw new Error(`[WebUI] Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`);
+  try {
+    await loader?.();
+    if (!declared(tag)) {
+      throw new Error(`[WebUI] Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`);
+    }
+    loads.delete(tag);
+  } catch (error) {
+    loads.set(tag, false);
+    throw error;
   }
 }
 
@@ -83,8 +87,8 @@ function declared(tag: string): boolean {
  * declared but not yet defined, which `declared` reports.
  */
 export function warnStartupDefinitions(declared: (tag: string) => boolean): void {
-  for (const [region, entry] of loaders) {
-    for (const tag of entry[0][region]) {
+  for (const [tags] of loaders.values()) {
+    for (const tag of tags) {
       if (requested?.has(tag) || warned?.has(tag) || !(customElements.get(tag) || declared(tag))) continue;
       (warned ??= new Set()).add(tag);
       console.warn(
@@ -111,7 +115,7 @@ export function warnUnscriptedComponents(
     // get compiler-owned hosts.
     if (templates[tag].f || templates[tag].th || customElements.get(tag) || declared(tag)) continue;
     let covered = false;
-    for (const [region, entry] of loaders) covered ||= entry[0][region].includes(tag);
+    for (const [tags] of loaders.values()) covered ||= tags.includes(tag);
     if (!covered) missing += `${missing ? ', ' : ''}<${tag}>`;
   }
   if (!missing) return;

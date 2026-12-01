@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 /** Merge a compiler-emitted hexadecimal inventory delta without clearing existing bits. */
-export function mergeInventoryBits(current: string, delta: string): string {
+export function mergeInventoryBits(current = '', delta = ''): string {
   if (!delta) return current;
   let merged = '';
   for (let i = 0; i < current.length || i < delta.length; i++) {

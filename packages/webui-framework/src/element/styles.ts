@@ -8,7 +8,7 @@ import {
   installComponentLinkStyles,
   isNativeOnlyComponentLink,
   isSettledNativeComponentLink,
-  waitForComponentStyleLink,
+  listenLink,
 } from './link-styles.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
 import { resolveAsset } from '../asset-base.js';
@@ -36,11 +36,40 @@ export type { ComponentStyleResource, ComponentStyles } from './style-catalog.js
 // Guard the warning at its call site so production bundlers can remove it.
 declare const __WEBUI_DEV__: boolean;
 
-export let lazyStylesEnabled = false;
+type LazyStyleFinalizer = (
+  rootId: string,
+  target: StyleTarget,
+  catalog: DocumentCatalog,
+  closure: readonly string[],
+  state: TargetStyleState,
+  host: HTMLElement,
+) => Promise<void> | undefined;
 
-/** Enable lazy style installation and SSR claiming before hydration starts. */
+let lazySsrHook: ((
+  node: Element,
+  target: StyleTarget,
+  state: TargetStyleState,
+  catalog?: DocumentCatalog,
+) => void) | undefined;
+
+/** Enable lazy SSR style claiming before the lazy entry starts hydration. */
 export function enableLazyComponentStyles(): void {
-  lazyStylesEnabled = true;
+  const attr = 'data-webui-lazy-style';
+  lazySsrHook = (node, target, state, catalog) => {
+    if (catalog) {
+      if (node.hasAttribute('data-ws')) {
+        scanSsrMarkerElements(node.querySelectorAll(`[${attr}]`), catalog, state, target);
+      }
+      return;
+    }
+    if (node.getAttribute(attr) === null) return;
+    // Conditional/repeat ranges are disposable; their CSS belongs to the
+    // containing tree and must precede styles installed by later activations.
+    const scope = markerScope(target);
+    if (node.parentNode !== scope) scope.appendChild(node);
+    node.removeAttribute(attr);
+    state.markers = undefined;
+  };
 }
 
 /** One ID, or a Set once a second distinct ID is added. */
@@ -131,7 +160,6 @@ interface WebUIStyleGlobal {
 const targetStates = new WeakMap<StyleTarget, TargetStyleState | string>();
 // Only streamed owners with lazy declarations can add late lazy SSR markers.
 export const COMPONENT_LAZY_OWNER = 4;
-const LAZY_STYLES = 8;
 const moduleLoadsByDocument = new WeakMap<Document, Map<string, Promise<CSSStyleSheet>>>();
 const moduleAdoption = new WeakMap<StyleTarget, ModuleAdoptionState>();
 const moduleImportsInstalled = new WeakMap<Document, Set<string>>();
@@ -244,13 +272,10 @@ function scanSsrMarkerElements(
     if (id === null) continue;
     const resource = catalog.resources.get(id);
     if (!resource || !isMatchingResourceMarker(candidate, resource)) continue;
-    if (lazyStylesEnabled && candidate.getAttribute('data-webui-lazy-style') !== null) {
-      // Conditional/repeat ranges are disposable; their CSS belongs to the
-      // containing tree and must precede styles installed by later activations.
-      const scope = markerScope(target);
-      if (candidate.parentNode !== scope) scope.appendChild(candidate);
-      candidate.removeAttribute('data-webui-lazy-style');
-      state.markers = undefined;
+    if (lazySsrHook) {
+      lazySsrHook(candidate, target, state);
+      // Moving a direct child out of a live HTMLCollection shifts remaining indices.
+      if (candidates[i] !== candidate) i--;
     }
     if (resource.kind !== 'module') {
       markResourceInstalled(state, id, resource);
@@ -275,23 +300,14 @@ function claimSsrComponentStyles(
   catalog: DocumentCatalog,
   flags: number,
 ): TargetStyleState {
-  const lateLazyOwner = lazyStylesEnabled &&
-    (flags & COMPONENT_LAZY_OWNER) !== 0 && targetStates.has(target);
+  const lateScan = (flags & COMPONENT_LAZY_OWNER) !== 0 && targetStates.has(target)
+    ? lazySsrHook : undefined;
   const state = targetStyleState(target, catalog, (flags & COMPONENT_ROOT_FRESH) !== 0);
   const route = source.parentElement;
   if (route?.localName === 'webui-route') {
-    scanSsrMarkerElements(
-      lazyStylesEnabled ? Array.from(route.children) : route.children,
-      catalog, state, target,
-    );
+    scanSsrMarkerElements(route.children, catalog, state, target);
   }
-  // Later streamed components can introduce lazy styles after the tree scan.
-  if (lateLazyOwner && source.hasAttribute('data-ws')) {
-    scanSsrMarkerElements(
-      source.querySelectorAll('[data-webui-lazy-style]'),
-      catalog, state, target,
-    );
-  }
+  lateScan?.(source, target, state, catalog);
   return state;
 }
 
@@ -635,15 +651,8 @@ function applyModuleOrder(target: StyleTarget, state: ModuleAdoptionState): void
   for (const sheet of owned) {
     if (sheet) next.push(sheet);
   }
-  if (next.length === adopted.length) {
-    let same = true;
-    for (let i = 0; i < next.length; i++) {
-      if (next[i] !== adopted[i]) {
-        same = false;
-        break;
-      }
-    }
-    if (same) return;
+  if (next.length === adopted.length && next.every((sheet, i) => sheet === adopted[i])) {
+    return;
   }
   target.adoptedStyleSheets = next;
 }
@@ -748,63 +757,54 @@ export function installLazyComponentStyles(
   target: StyleTarget,
   host: HTMLElement,
 ): Promise<void> | undefined {
-  const catalog = catalogFor(owningDocument(target));
-  const closure = catalog.closures.get(rootId);
-  if (!closure) return undefined;
-  const state = targetStyleState(target, catalog);
-  if (hasCompactId(state.completed, rootId)) return undefined;
-  const ready = installStyles(rootId, target, host, LAZY_STYLES);
-  const finish = (): Promise<void> | undefined =>
-    finishLazyStyles(rootId, target, closure, state, host);
-  return ready ? ready.then(finish) : finish();
+  return installStyles(rootId, target, host, 0, false, finishLazyStyles);
 }
 
 function finishLazyStyles(
   rootId: string,
   target: StyleTarget,
+  catalog: DocumentCatalog,
   closure: readonly string[],
   state: TargetStyleState,
-  host?: HTMLElement,
+  host: HTMLElement,
 ): Promise<void> | undefined {
-  const catalog = catalogFor(owningDocument(target));
+  const shadow = !isDocument(target);
   let markers: Map<string, Element> | undefined;
   let pending: Promise<void>[] | undefined;
   let shadowLinks: HTMLLinkElement[] | undefined;
   for (const id of closure) {
     const resource = catalog.resources.get(id);
     if (resource?.kind !== 'link') continue;
-    markers ??= directResourceMarkers(target, state, catalog);
-    const marker = markers?.get(id);
-    if (!marker) continue;
-    const link = marker as HTMLLinkElement;
-    if (!isDocument(target)) (shadowLinks ??= []).push(link);
-    const ready = waitForComponentStyleLink(link);
-    if (!ready) continue;
-    (pending ??= []).push(ready.catch(error => {
-      link.remove();
-      state.markers = undefined;
-      state.completed = undefined;
-      const remove = (value: string): void => {
-        if (typeof state.installed === 'string') {
-          if (state.installed === value) state.installed = undefined;
-        } else state.installed?.delete(value);
+    const link = (markers ??= directResourceMarkers(target, state, catalog))
+      ?.get(id) as HTMLLinkElement | undefined;
+    if (!link) continue;
+    if (shadow) (shadowLinks ??= []).push(link);
+    if (link.sheet) continue;
+    (pending ??= []).push(new Promise<void>((resolve, reject) => {
+      const settled: EventListener = event => {
+        listenLink(link, settled, true);
+        if (event.type === 'load') return resolve();
+        link.remove();
+        state.markers = state.completed = undefined;
+        const installed = state.installed;
+        if (typeof installed === 'string') {
+          state.installed = undefined;
+        } else if (installed) {
+          installed.delete(id);
+          resource.members?.forEach(m => installed.delete(m));
+        }
+        reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
       };
-      remove(id);
-      for (const member of resource.members ?? []) remove(member);
-      throw error;
+      listenLink(link, settled);
     }));
   }
   const finish = (): void => {
-    if (host && !isDocument(target) && shadowLinks) {
+    if (shadow && shadowLinks) {
       installComponentLinkStyles(host, target, shadowLinks, COMPONENT_LINKS_EAGER);
     }
     markClosureComplete(state, rootId);
   };
-  if (pending) {
-    return Promise.all(pending).then(finish);
-  }
-  finish();
-  return undefined;
+  return pending ? Promise.all(pending).then(finish) : (finish(), undefined);
 }
 
 /** Install the only resource in a fresh ShadowRoot, avoiding a record when possible. */
@@ -852,8 +852,8 @@ function installStyles(
   host: HTMLElement | undefined,
   flags: number,
   mounting = false,
+  onLazy?: LazyStyleFinalizer,
 ): Promise<void> | undefined {
-  const lazy = lazyStylesEnabled && (flags & LAZY_STYLES) !== 0;
   const catalog = catalogFor(owningDocument(target));
   const closure = catalog.closures.get(rootId);
   if (mounting && host && (flags & COMPONENT_ROOT_FRESH) !== 0 &&
@@ -900,19 +900,15 @@ function installStyles(
       }
     }
   }
-  if (!hasElementWork && !hasClosureModuleWork && !hasSsrModuleWork) {
-    if (!lazy) markClosureComplete(state, rootId);
-    return undefined;
-  }
 
   if (hasElementWork) {
-    const markers = lazy
+    const markers = onLazy
       ? undefined
       : directResourceMarkers(target, state, catalog);
     // Existing markers anchor native insertion order, so only an unmarked
     // root may replace its links with shared sheets.
     const adopted =
-      !lazy &&
+      !onLazy &&
       host !== undefined &&
       !isDocument(target) &&
       markers === undefined &&
@@ -928,7 +924,7 @@ function installStyles(
         rootId,
         linkElements,
       );
-      if (host && !isDocument(target) && !lazy) {
+      if (host && !isDocument(target) && !onLazy) {
         installComponentLinkStyles(host, target, linkElements, flags);
       }
     }
@@ -936,42 +932,43 @@ function installStyles(
 
   let moduleIds: string[] | undefined;
   let moduleLoads: Promise<CSSStyleSheet>[] | undefined;
-  let queuedModules: Set<string> | undefined;
-  const queueModule = (id: string, resource: { specifier: string; css: string }): void => {
-    if (!moduleIds || !moduleLoads || !queuedModules) {
-      moduleIds = [];
-      moduleLoads = [];
-      queuedModules = new Set();
+  if (hasClosureModuleWork || hasSsrModuleWork) {
+    let queuedModules: Set<string> | undefined;
+    const queueModule = (id: string, resource: { specifier: string; css: string }): void => {
+      if (!moduleIds || !moduleLoads || !queuedModules) {
+        moduleIds = [];
+        moduleLoads = [];
+        queuedModules = new Set();
+      }
+      reserveModuleSlot(target, id);
+      moduleIds.push(id);
+      moduleLoads.push(loadModule(target, resource));
+      queuedModules.add(id);
+    };
+    if (ssrModules) {
+      for (const id of ssrModules.keys()) {
+        if (hasCompactId(state.installed, id)) continue;
+        const resource = catalog.resources.get(id);
+        if (!resource || resource.kind !== 'module') continue;
+        queueModule(id, resource);
+      }
     }
-    reserveModuleSlot(target, id);
-    moduleIds.push(id);
-    moduleLoads.push(loadModule(target, resource));
-    queuedModules.add(id);
-  };
-  if (ssrModules) {
-    for (const id of ssrModules.keys()) {
-      if (hasCompactId(state.installed, id)) continue;
+    for (let i = 0; i < closure.length; i++) {
+      const id = closure[i];
+      if (hasCompactId(state.installed, id) || queuedModules?.has(id)) continue;
       const resource = catalog.resources.get(id);
-      if (!resource || resource.kind !== 'module') continue;
-      queueModule(id, resource);
+      if (resource?.kind === 'module') {
+        queueModule(id, resource);
+      }
     }
   }
-  for (let i = 0; i < closure.length; i++) {
-    const id = closure[i];
-    if (hasCompactId(state.installed, id) || queuedModules?.has(id)) continue;
-    const resource = catalog.resources.get(id);
-    if (!resource) {
-      throw new Error(`[WebUI] Missing component style resource "${id}" for closure "${rootId}".`);
-    }
-    if (resource.kind === 'module') {
-      queueModule(id, resource);
-    }
+  const ready = moduleLoads && moduleIds
+    ? finishModuleLoads(target, onLazy ? undefined : rootId, moduleIds, moduleLoads, state)
+    : undefined;
+  if (onLazy) {
+    const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!);
+    return ready ? ready.then(finish) : finish();
   }
-  if (!moduleLoads || !moduleIds) {
-    if (!lazy) markClosureComplete(state, rootId);
-    return undefined;
-  }
-  return finishModuleLoads(
-    target, lazy ? undefined : rootId, moduleIds, moduleLoads, state,
-  );
+  if (!ready) markClosureComplete(state, rootId);
+  return ready;
 }

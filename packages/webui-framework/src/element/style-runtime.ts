@@ -48,6 +48,12 @@ export function requireComponentStyleRuntime(
   return undefined;
 }
 
+/** Resolve the Document or ShadowRoot that owns a host's styles. */
+export function styleTargetFor(host: HTMLElement): Document | ShadowRoot {
+  const root = host.shadowRoot ?? host.getRootNode();
+  return root.nodeType === 11 && 'host' in root ? root as ShadowRoot : host.ownerDocument;
+}
+
 function containsTemplateLinks(meta: TemplateMeta): boolean {
   if (templatesWithoutLinks.has(meta)) return false;
   if (templateHasMarkup(meta, templateHtmlMayContainLink)) return true;
