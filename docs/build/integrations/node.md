@@ -243,28 +243,167 @@ in your client bundler.
 
 ### Exact proof from an external bundler
 
-For bundle-aware projection, call `compileProjection(input)` after your
-bundler emits its final files. Use the same bundler invocation to capture
-original source hashes, authored import edges and their resolutions, final
-output hashes, and the contributing modules in each output. Do not recover
-this evidence by re-resolving imports or inspecting minified scripts.
+For bundle-aware projection without a WebUI-managed bundler, call
+`compileProjection(input)` after your bundler emits its final files. Use the
+same bundler invocation to capture original source hashes, authored import
+edges and their resolutions, final output hashes, and the contributing modules
+in each output. Do not recover this evidence by re-resolving imports or
+inspecting minified scripts.
+
+#### Example with esbuild
 
 ```typescript
-import { compileProjection, type ProjectionInput } from '@microsoft/webui/build.js';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { build as bundle, version } from 'esbuild';
+import {
+  compileProjection,
+  prepareBuild,
+  type ProjectionInput,
+} from '@microsoft/webui/build.js';
 
-// captured contains the entries, modules, and outputs reported by your bundler.
+const framework = '@microsoft/webui-framework';
+const project = await realpath(process.cwd());
+const keyOf = async (file: string) =>
+  path.relative(project, await realpath(file)).replaceAll('\\', '/');
+const sha256 = (bytes: Uint8Array) =>
+  `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+
+// 1. Compile templates once and emit any generated browser modules.
+const prepared = prepareBuild({
+  appDir: path.join(project, 'src'),
+  plugin: 'webui',
+  modulesOut: path.join(project, '.webui'),
+});
+prepared.writeModules();
+
+// 2. Bundle with esbuild and capture original pre-transform input hashes.
+const inputHashes = new Map<string, string>();
+const client = await bundle({
+  absWorkingDir: project,
+  entryPoints: { index: 'src/index.ts' },
+  outdir: 'dist',
+  bundle: true,
+  format: 'esm',
+  splitting: true,
+  metafile: true,
+  write: false,
+  external: [framework],
+  plugins: [
+    {
+      name: 'capture-original-inputs',
+      setup(build) {
+        build.onLoad({ filter: /\.(?:[cm]?[jt]sx?)$/ }, async ({ path: file }) => {
+          const contents = await readFile(file);
+          const loader = file.endsWith('tsx') ? 'tsx'
+            : file.endsWith('ts') ? 'ts'
+            : file.endsWith('jsx') ? 'jsx' : 'js';
+          inputHashes.set(await keyOf(file), sha256(contents));
+          return { contents, loader };
+        });
+      },
+    },
+  ],
+});
+
+// 3. Publish exact emitted bytes and record their final hashes and membership.
+const inputKeys = new Map<string, string>();
+for (const name of Object.keys(client.metafile.inputs)) {
+  inputKeys.set(name, await keyOf(path.resolve(project, name)));
+}
+const outputs = await Promise.all(
+  client.outputFiles.map(async (file) => {
+    await mkdir(path.dirname(file.path), { recursive: true });
+    await writeFile(file.path, file.contents);
+    const key = await keyOf(file.path);
+    const meta = client.metafile.outputs[key];
+    const modules = Object.entries(meta?.inputs ?? {})
+      .filter(([, info]) => info.bytesInOutput > 0)
+      .map(([name]) => inputKeys.get(name)!);
+    return { path: key, hash: sha256(file.contents), modules };
+  }),
+);
+
+// 4. Compile projection proof and finalize the retained WebUI protocol.
 const input: ProjectionInput = {
   schema: 'webui.projection-input/v1',
-  project: process.cwd(),
+  project,
   manifestPath: 'dist/webui-projection.json',
-  adapter: { name: 'my-adapter', bundler: 'my-bundler@1.0.0' },
-  ...captured,
+  adapter: { name: 'esbuild', bundler: `esbuild@${version}` },
+  entries: ['src/index.ts'],
+  modules: Object.entries(client.metafile.inputs).map(([name, meta]) => {
+    const id = inputKeys.get(name)!;
+    return {
+      id,
+      hash: inputHashes.get(id),
+      imports: meta.imports.map((edge) => ({
+        specifier: edge.original ?? edge.path,
+        resolved: edge.external ? undefined : inputKeys.get(edge.path),
+        dynamic: edge.kind === 'dynamic-import',
+        external: edge.external,
+        packageName: edge.external && (edge.path === framework || edge.path.startsWith(`${framework}/`))
+          ? framework : undefined,
+      })),
+    };
+  }),
+  outputs,
 };
+
 const proof = await compileProjection(input);
 const result = prepared.finish({
   projectionManifestObjects: [{ path: proof.manifestPath, manifest: proof.manifest }],
 });
+await writeFile(path.join(project, 'dist/protocol.bin'), result.protocol);
 ```
+
+#### Call-site pattern for Rspack
+
+Bundlers such as Rspack or Webpack follow the same `webui.projection-input/v1`
+contract from a compilation plugin. Capture pre-transform source hashes as
+modules are read, then build and verify the proof after final assets are on
+disk:
+
+```javascript
+import { writeFile } from 'node:fs/promises';
+import { compileProjection } from '@microsoft/webui/build.js';
+
+export function webuiProjectionPlugin({ project, manifestPath }) {
+  return {
+    name: 'app-rspack-projection',
+    apply(compiler) {
+      // Collect pre-transform SHA-256 input hashes in your loader/read hook.
+      const inputHashes = new Map();
+
+      compiler.hooks.afterEmit.tapPromise('app-rspack-projection', async (compilation) => {
+        // Extract canonical project-relative entries, resolved module edges,
+        // final emitted asset hashes, and contributing modules from compilation.
+        const input = {
+          schema: 'webui.projection-input/v1',
+          project,
+          manifestPath,
+          adapter: {
+            name: 'app-rspack-adapter',
+            bundler: `rspack@${compiler.webpack.rspackVersion}`,
+          },
+          entries: ['src/index.ts'],
+          modules: collectResolvedModules(compilation, inputHashes),
+          outputs: collectEmittedOutputs(compilation),
+          entryClosures: collectStaticEntryClosures(compilation),
+        };
+        const proof = await compileProjection(input);
+        await writeFile(proof.manifestPath, JSON.stringify(proof.manifest));
+      });
+    },
+  };
+}
+```
+
+Pass the written manifest to `webui build --plugin=webui --projection-manifest dist/webui-projection.json`,
+or pass `{ path: proof.manifestPath, manifest: proof.manifest }` inline to
+`prepared.finish({ projectionManifestObjects })`.
+
+#### Input contract notes
 
 Physical IDs and output paths are canonical project-relative keys separated
 by `/`; use `sha256:` followed by 64 lowercase hex characters for hashes.
@@ -276,9 +415,7 @@ framework imports. `manifestPath` is logical, but its parent directory and all
 hashed files must already exist. To enable modulepreload hints, optionally
 provide `entryClosures`: each emitted entry path maps to its ordered static
 JavaScript dependencies, using the same keys as `outputs`.
-The call does not publish files. If using the
-CLI to finalize instead, write `proof.manifest` as JSON at `proof.manifestPath`
-and pass that path with `--projection-manifest`.
+The call does not publish files.
 
 ## Lazy template packs
 
