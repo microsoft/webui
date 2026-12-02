@@ -11,41 +11,6 @@ export function isConditionTruthy(value: unknown): boolean {
 
 type Resolver = Parameters<CompiledConditionFn>[0];
 
-/** Check the shape and operands of a plan before accepting its template. */
-export function validateCondition(condition: unknown): void {
-  if (!Array.isArray(condition) || condition.length !== 2) throw invalidPlan();
-  const [plan, paths]: readonly unknown[] = condition;
-  if (!Array.isArray(paths)) throw invalidPlan();
-  for (const path of paths) {
-    if (typeof path !== 'string') throw invalidPlan();
-  }
-  if (typeof plan === 'function') return;
-  if (!Array.isArray(plan)) throw invalidPlan();
-  const size = plan.length;
-  if (size === 1) {
-    if (!isUnaryOp(plan[0]) || paths.length === 0) throw invalidPlan();
-    return;
-  }
-  const branched = size !== 3;
-  if (branched && (size === 0 || size % 5 !== 0)) throw invalidPlan();
-  for (let offset = 0; offset < size; offset += 5) {
-    const op: unknown = plan[offset];
-    const right: unknown = plan[offset + 2];
-    if (!isTestOp(op)) throw invalidPlan();
-    if (op === 7 ? typeof right !== 'boolean' :
-        !indexIn(plan[offset + 1], 0, paths.length) ||
-        (op & 8 ? !indexIn(right, 0, paths.length) :
-          typeof right !== 'string' && typeof right !== 'boolean' && !Number.isFinite(right))) {
-      throw invalidPlan();
-    }
-    // Check both targets, including the branch that current state would skip.
-    const node = offset / 5;
-    if (branched && (!indexIn(plan[offset + 3], -2, node) || !indexIn(plan[offset + 4], -2, node))) {
-      throw invalidPlan();
-    }
-  }
-}
-
 function isUnaryOp(op: unknown): boolean {
   return op === 0 || op === 1;
 }

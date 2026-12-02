@@ -56,11 +56,8 @@ import {
   type ComponentStyles,
 } from './element/style-catalog.js';
 
-import { ATTR_KIND_BOOLEAN } from './element/types.js';
-import { validateCondition } from './template-conditions.js';
 import {
   TEMPLATE_META_VERSION,
-  type TemplateBlockMeta,
   type TemplateMeta,
 } from './template-types.js';
 import { validateTemplateAttributeRoots } from './template-roots.js';
@@ -402,16 +399,8 @@ function normalizeTemplate(name: string, meta: TemplateMeta): void {
     throw invalidTemplateError(`Unsupported template metadata version for <${name}>`);
   }
   if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
-  prepareBlock(meta);
+  registerTrustedTemplateBlock(meta);
   const blocks = meta.b;
-  if (blocks) for (let i = 0; i < blocks.length; i++) prepareBlock(blocks[i]);
+  if (blocks) for (let i = 0; i < blocks.length; i++) registerTrustedTemplateBlock(blocks[i]);
   normalizedTemplates.add(meta);
-}
-
-function prepareBlock(block: TemplateBlockMeta): void {
-  if (block.c) for (const entry of block.c) validateCondition(entry[0]);
-  if (block.a) for (const entry of block.a) {
-    if (entry[1] === ATTR_KIND_BOOLEAN) validateCondition(entry[2]);
-  }
-  registerTrustedTemplateBlock(block);
 }

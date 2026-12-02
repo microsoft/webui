@@ -150,7 +150,7 @@ test('ensureLoaded registers a cold conditional template under Trusted Types', a
   expect(errors).toEqual([]);
 });
 
-test('ensureLoaded rejects a malformed condition plan before accepting template inventory', async ({ page }) => {
+test('ensureLoaded rejects an incompatible template version before accepting template inventory', async ({ page }) => {
   const { errors } = await useNonceCsp(page);
   await page.goto('/alpha?cache=zero');
   await page.waitForFunction(() => {
@@ -163,8 +163,8 @@ test('ensureLoaded rejects a malformed condition plan before accepting template 
     expect(response.ok()).toBe(true);
     const payload = await response.json() as PartialResponse;
     expect(conditionPlan(payload)).toEqual([1, 0, 0]);
-    const template = payload.templates!['page-keepalive'] as { c: [[[number[], string[]]]] };
-    template.c[0][0][0] = [16, 0, 0];
+    const template = payload.templates!['page-keepalive'] as { v: number };
+    template.v = 4;
     await route.fulfill({ response, json: payload });
   });
 
@@ -174,7 +174,7 @@ test('ensureLoaded rejects a malformed condition plan before accepting template 
     }).__testRouter;
     return router.ensureLoaded('page-keepalive');
   });
-  await expect(load).rejects.toThrow(/Invalid compiled condition plan/);
+  await expect(load).rejects.toThrow(/Unsupported template metadata version/);
   expect(await page.evaluate(() => ({
     inventory: window.__webui?.inventory,
     hasDestination: Object.hasOwn(window.__webui?.templates ?? {}, 'page-keepalive'),
