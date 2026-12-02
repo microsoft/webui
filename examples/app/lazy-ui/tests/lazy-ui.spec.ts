@@ -3,7 +3,7 @@
 
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import type { ClientProjectionManifest } from '@microsoft/webui/build.js';
+import type { ProjectionManifest } from '@microsoft/webui/build.js';
 import { expect, test, type Page } from '@playwright/test';
 import type { LazyDialog } from '../src/lazy-dialog/lazy-dialog.js';
 import {
@@ -765,7 +765,7 @@ test.describe('a per-request asset base on another origin', () => {
     const hints = await page.locator('link[rel="modulepreload"]').evaluateAll(links =>
       links.map(link => (link as HTMLLinkElement).href));
     const manifestFile = join(exampleRoot, 'dist/webui-projection.json');
-    const proof = JSON.parse(await readFile(manifestFile, 'utf8')) as ClientProjectionManifest;
+    const proof = JSON.parse(await readFile(manifestFile, 'utf8')) as ProjectionManifest;
     const project = resolve(dirname(manifestFile), proof.root);
     const entry = relative(project, join(exampleRoot, 'dist/index.js')).split(sep).join('/');
     const closure = proof.entryClosures?.[entry];

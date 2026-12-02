@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use webui::browser_build::{build, ClientBuildOptions, SourceMap};
+use webui_dev_server::browser_build::{build, ClientBuildOptions, SourceMap};
 
 use super::config::{validate_relative, Project};
 use crate::commands::native::control::Stop;

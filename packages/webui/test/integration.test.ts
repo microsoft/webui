@@ -10,7 +10,6 @@ import { describe, test, before, after } from 'node:test';
 import { strict as assert } from 'node:assert';
 import {
   build,
-  bundleClient,
   prepareBuild,
 } from '@microsoft/webui/build.js';
 import {
@@ -96,20 +95,16 @@ test('retained public build bundles generated imports once and finishes the same
     const modified = statSync(generatedPath).mtimeMs;
     prepared.writeModules();
     assert.equal(statSync(generatedPath).mtimeMs, modified);
-    const manifestPath = join(directory, 'dist', 'webui-projection.json');
-    await bundleClient({
-      project: resolve(process.cwd(), '..', '..'),
-      entries: { index: join(directory, 'main.ts') },
-      outDir: join(directory, 'dist'),
-      manifestPath,
+      await bundle({
+        entryPoints: [join(directory, 'main.ts')],
+        bundle: true,
+        outfile: join(directory, 'dist', 'index.js'),
     });
-    const expected = build({ ...options, projectionManifests: [manifestPath] });
+      const expected = build(options);
     for (const name of ['index.html', 'app-shell.html', 'app-shell.css']) {
       rmSync(join(directory, name));
     }
-    const result = prepared.finish({
-      projectionManifestObjects: [{ path: manifestPath, manifest: JSON.parse(readFileSync(manifestPath, 'utf8')) }],
-    });
+    const result = prepared.finish();
     assert.deepEqual(JSON.parse(inspect(result.protocol)), JSON.parse(inspect(expected.protocol)));
     assert.deepEqual(result.cssFiles, expected.cssFiles);
     assert.deepEqual(result.lazyScriptsModule, generated);

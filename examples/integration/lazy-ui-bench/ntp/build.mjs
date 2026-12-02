@@ -3,7 +3,7 @@
 
 // Builds one NTP fixture the way an application with its own bundler would:
 // Node `prepareBuild()` retains generated modules and compilation options;
-// native Rolldown bundles the client and proves its state before finalization.
+// esbuild bundles the client and WebUI proves its state before finalization.
 
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -116,7 +116,7 @@ const hrefs = text => [...text.matchAll(/"href":"([^"]+)"/g)].map(match => match
  * Build fixture `key` (`<variant>-<css>`, or `probe-<css>` for the lazy app
  * with eager and idle triggers) under `scratch`.
  */
-export async function buildFixture({ key, scratch, root, prepareBuild, Protocol, bundleClient, probeTriggers }) {
+export async function buildFixture({ key, scratch, root, prepareBuild, Protocol, buildClient, probeTriggers }) {
   const [name, css] = key.split('-');
   const variant = name === 'probe' ? 'lazy' : name;
   const dir = join(scratch, key);
@@ -143,14 +143,12 @@ export async function buildFixture({ key, scratch, root, prepareBuild, Protocol,
   writeFileSync(tsconfig, JSON.stringify({
     compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false },
   }));
-  const result = await bundleClient({
+  const result = await buildClient({
     project: root, entries: { main: join(dir, 'main.ts') }, outDir: outdir,
     format: 'esm', minify: true, target: 'es2022', tsconfig,
-    framework: join(root, 'packages', 'webui-framework'),
-    parallelDynamicImports: true,
+    nodePaths: [join(root, 'examples', 'app', 'commerce', 'node_modules')],
     entryNames: '[name].js', chunkNames: 'chunk-[hash].js', manifestPath: manifest,
   });
-  for (const warning of result.warnings) console.warn(`[${key}] ${warning.code}: ${warning.message}`);
   const built = prepared.finish({ projectionManifests: [manifest] });
   if (variant === 'lazy') {
     assert.deepEqual(built.lazyScriptsModule, first.lazyScriptsModule, `${key}: lazy.webui.js is stable across preparation and finalization`);
@@ -189,9 +187,6 @@ export async function buildFixture({ key, scratch, root, prepareBuild, Protocol,
   const mainOutput = entries.get(join(dir, 'main.ts'));
   assert.ok(mainOutput, `${key}: native bundle must include the startup entry`);
   const startupOutputs = new Set(staticClosure(outputs, mainOutput));
-  const parallelImports = parallelImportPlans(outputs, key).map(group => ({
-    from: served(group.from), target: served(group.target), dependencies: group.dependencies.map(served),
-  }));
   const startupScripts = new Set([...startupOutputs].map(served));
   const startupCss = new Set();
   for (let i = 0; i < built.cssFiles.length; i += 2) {
@@ -226,7 +221,7 @@ export async function buildFixture({ key, scratch, root, prepareBuild, Protocol,
   const protocol = new Protocol(built.protocol, { plugin: 'webui' });
   const html = Buffer.from(protocol.render(STATE));
   return {
-    key, variant, css, dir, protocol, files, packs, regions, config, ui, startupScripts, startupCss, parallelImports,
+    key, variant, css, dir, protocol, files, packs, regions, config, ui, startupScripts, startupCss,
     warnings: built.warnings,
     lazyScriptsModule: first?.lazyScriptsModule?.content,
     sizes: {

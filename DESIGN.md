@@ -64,10 +64,11 @@ compiler. Only the selected optional browser entry points should reach an
 application's JavaScript bundle.
 
 The native compiler uses `webui-projection` to analyze original JavaScript or
-TypeScript with Oxc. Browser bundling is separate and optional: when WebUI
-manages it, Rolldown supplies the resolved graph and final output membership.
-Neither a JavaScript VM nor a Node subprocess is needed. Handler crates and
-standalone native renderer hosts do not depend on semantic analysis or bundling.
+TypeScript with Oxc. Browser bundling is separate and optional. A build host
+can supply the resolved graph, source hashes and final output membership from
+its chosen bundler to obtain an exact proof. The compiler does not resolve or
+bundle that JavaScript. Handler crates and standalone native renderer hosts
+do not depend on semantic analysis or bundling.
 
 Browser resource data, rendering, and delivery are separate layers. Template
 registration and style catalogs do not require a renderer or navigation
@@ -525,7 +526,7 @@ non-streaming output does not acquire streaming markers or state.
 | Surface | Responsibility |
 | --- | --- |
 | `webui` Rust library and CLI | Build/inspect protocols, render requests, serve template previews, and supervise native application builds and hosts. |
-| `@microsoft/webui` | Runtime-only Node API for protocol loading, rendering, streaming, and inspection. The explicit `@microsoft/webui/build.js` entry owns compilation and browser bundling. Browser framework and router are separate packages. |
+| `@microsoft/webui` | Runtime-only Node API for protocol loading, rendering, streaming, and inspection. The explicit `@microsoft/webui/build.js` entry owns template compilation and external projection proof. Browser framework and router are separate packages. |
 | C FFI, .NET, Go, Python, WASM | Load a protocol once and expose rendering through host-native ownership and errors. Binding-specific APIs expose partial, token, and streaming operations where supported. WASM can also build protocols when its parser feature is selected. |
 | `webui-press` | Convert Markdown/site templates to WebUI page inputs, resolve nested site regions and theme-family styles at build time, and share a validated client projection across page builds. |
 | `webui-desktop` | Run a compiled artifact through a native webview and Rust host, or opt into a native window for an existing loopback HTTP host without rendering its artifact again. |
@@ -725,7 +726,7 @@ engineering another; they are not public application-authoring guides.
 | Desktop app and window APIs | `docs/build/desktop.md`, `crates/webui-desktop/src/` |
 | Host APIs and examples | `docs/build/integrations/`, `docs/reference/cli/`, package READMEs, `examples/` |
 | Native SDK distribution and compatibility | [`specs/native-sdk.md`](specs/native-sdk.md), `xtask/src/publish_sdk.rs` |
-| Native application tooling, resources, and checker distribution | [`specs/native-toolchain.md`](specs/native-toolchain.md), `crates/webui-cli/src/commands/app/`, `crates/webui/src/browser_build/` |
+| Native application tooling, resources, and checker distribution | [`specs/native-toolchain.md`](specs/native-toolchain.md), `crates/webui-cli/src/commands/app/` |
 
 Tests at each boundary are the executable compatibility checks. Add focused
 tests when behavior changes, including producer/consumer parity for binary

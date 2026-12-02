@@ -1469,15 +1469,15 @@ If the browser entry imports generated modules, use the
 
 For custom Node hosts, import `Protocol`, streaming APIs, and runtime types
 from `@microsoft/webui`. Build scripts import `build`, `prepareBuild`,
-`bundleClient`, and compiler types from `@microsoft/webui/build.js`, not the root.
+`compileProjection`, and compiler types from `@microsoft/webui/build.js`, not the root.
 One npm package ships both native addons; using one API does not load the
 other addon. CLI installation stays the same. See
 [Node entry points](/build/integrations/node#choose-an-entry-point) for artifact overrides.
 
 Authoring mistakes fail the build with a structured diagnostic carrying a stable
 code, source location, snippet, and a `help:` fix. Branch on the `code`, never
-the message. `--format json` emits one JSON object per error, state-projection
-fallback warning, or native browser build warning on stdout.
+the message. `--format json` emits one JSON object per error, starter browser
+build warning, or state-projection fallback warning on stdout.
 
 ### Desktop apps
 

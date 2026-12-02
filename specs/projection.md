@@ -1,6 +1,6 @@
 # State projection contract
 
-This is the internal contract between source and managed-bundle evidence, the
+This is the internal contract between source and resolved-bundle evidence, the
 build-only projection compiler, and the Rust WebUI build. See
 [DESIGN.md](../DESIGN.md#build-time-state-projection) for why projection exists;
 see the [hydration guide](../docs/build/hydration.md#build-time-state-projection)
@@ -44,14 +44,16 @@ the set of proven decorator properties; navigation adds compiled template roots.
 An unproven component only expands response state where the handler selects it.
 No modulepreloads are derived from source evidence.
 
-## Managed-bundle proof
+## Exact bundle proof
 
 The adapter reports the bundler's resolved module graph, exact authored import
 edges and resolved targets, final output-to-input membership after tree shaking,
 and the bytes of every physical output. It must not infer membership from output
-text or let the compiler resolve modules a second time. A component whose
-defining module is absent from all final outputs does not appear in the
-manifest. The compiler identifies only proven WebUI component declarations
+text or let the compiler resolve modules a second time. Registration discovery
+and diagnostics are scoped to modules retained in final outputs while the full
+graph remains available for resolving classes, bases, and decorators; a
+component whose registration module is absent from all final outputs does not
+appear in the manifest. The compiler identifies only proven WebUI component declarations
 and exact state keys; an unproven scripted component is a build error when
 manifests are selected.
 
@@ -128,18 +130,38 @@ use the same parser graph.
 
 `webui-projection` owns semantic proof for both native and Node builds. It uses
 Oxc 0.158.0 on original source. Source builds supply bounded filesystem
-evidence; managed builds use the adapter-owned resolution graph without
-opening files for resolution. Neither executes application code.
-The Node browser-build entry point passes build configuration through N-API.
-Resolution, source capture, analysis, membership, manifest construction and
-hashing remain native. No JavaScript source graph or AST crosses that boundary,
-and no TypeScript/esbuild peer or public adapter SPI is involved.
+evidence; exact proofs use an adapter-owned resolution graph without opening
+files for resolution. Neither executes application code. The Node build entry
+passes the caller's evidence through N-API. Source loading and hash checks,
+semantic analysis and manifest construction happen natively, independent of
+the bundler or JavaScript compiler.
 
-`webui::browser_build` supplies the native adapter using Rolldown 1.3.2. One
-invocation supplies resolved edges, original source, tree-shaken membership,
-static entry closures, and final emitted bytes. The caller writes these exact
-bytes before retained-build finalization validates the manifest against disk.
-The same native producer and validator serve CLI, Press and Node callers.
+### External producer input
+
+The Node `compileProjection()` and its Rust counterpart accept
+`webui.projection-input/v1`. The returned absolute logical `manifestPath`
+and standard manifest can be passed inline to retained-build finalization or
+published to disk by the caller.
+
+| Field | Contract |
+|---|---|
+| `project` | Directory containing all physical input and output files. |
+| `manifestPath` | Canonical project-relative location with an existing parent directory. |
+| `adapter` | `{ name, bundler }`, with `bundler` identifying the tool and version. |
+| `entries` | Unique original entry module IDs. |
+| `modules` | Unique `id` per record. Physical IDs use canonical `/`-separated keys with `hash` captured before transforms. NUL-prefixed virtual IDs omit `hash` and may include original UTF-8 `source`. Set `opaque` for non-script input; `syntax` optionally selects `js`, `ts`, `jsx`, or `tsx`. `packageName` may record established package identity. |
+| `modules[].imports` | Exact authored `specifier`, optional `dynamic` and `external` flags (default false), and `resolved` ID for internal edges. Report `packageName` when the bundler established package identity, including for framework aliases and externals. |
+| `outputs` | Unique canonical relative `path`, captured final `hash`, and `modules` (the contributing input IDs). Non-script outputs can have empty membership. |
+| `entryClosures` | Optional map from emitted entry keys to ordered static JavaScript output keys to preload. |
+
+Use `sha256:` plus 64 lowercase hex characters for physical hashes. The
+producer compares original inputs and final outputs with files on disk.
+The adapter must capture evidence from the same build and publish those exact
+bytes; WebUI cannot reconstruct membership or verify completeness of a graph
+that an external tool supplies. Finalization checks artifact hashes again and
+requires exact scripted-component coverage, including when a component
+definition's module was absent from all emitted outputs.
+
 Renderer crates and standalone FFI hosts do not depend on these build crates.
 The npm package ships separate build and request-time renderer addons compiled
 from the same crate. `@microsoft/webui/build.js` loads only the build addon;
@@ -160,7 +182,8 @@ property names**, not renamed HTML attribute names, to the exact key set.
 Unrelated decorators are ignored, but ambiguous framework decorators,
 unresolved bases, and unsupported reactive property forms fail the build
 instead of emitting a guessed or partial manifest. A proven empty key set is
-valid. The final output-membership check then excludes tree-shaken classes.
+valid. Registration sites in tree-shaken modules are excluded while the full
+graph stays available for resolving retained classes and decorators.
 
 ### Class-factory inheritance
 
@@ -260,9 +283,8 @@ and their shared vector.
 ## Defining sources
 
 - [Semantic graph and compiler](../crates/webui-projection/src/lib.rs).
-- [Native source capture and bundling](../crates/webui/src/browser_build/mod.rs)
-  and [proof construction](../crates/webui/src/browser_build/manifest.rs).
+- [External input validation and proof construction](../crates/webui/src/external_projection/mod.rs).
 - [Manifest schema, validator and shared golden vector](../crates/webui-protocol/src/projection_manifest.rs).
 - [Native semantic conformance](../crates/webui-projection/tests/semantics.rs),
-  [browser build contracts](../crates/webui/tests/browser_build.rs), and
+  [external esbuild proof fixture](../packages/webui/test/external-projection.test.ts), and
   [thin Node build binding](../crates/webui-node/src/build/client_build.rs).

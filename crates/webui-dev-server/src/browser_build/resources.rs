@@ -10,7 +10,7 @@ pub(super) type FrameworkAliases = Vec<(String, Vec<Option<String>>)>;
 
 pub(super) fn input_key(root: &Path, id: &str) -> Result<String, ClientBuildError> {
     if let Some(id) = id.strip_prefix('\0') {
-        return Ok(super::manifest::hex("virtual:", id.as_bytes()));
+        return Ok(webui_protocol::projection_manifest::encode_virtual_key(id));
     }
     // Oxc resolves Windows IDs without the verbatim prefix returned by std's
     // canonicalize. Recover the physical identity before comparing boundaries.

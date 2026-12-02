@@ -3,15 +3,87 @@
 
 import { addonInstallHelp, loadBinding } from "./binding.js";
 
-export { bundleClient } from "./bundle.js";
-export type {
-  ClientBundleOptions,
-  ClientBundle,
-  ClientMetafile,
-  ClientOutputImport,
-  ClientProjectionManifest,
-  ClientBuildWarning,
-} from "./bundle.js";
+/** Exact source/output proof produced by the projection compiler. */
+export interface ProjectionManifest {
+  schema: string;
+  producer: { name: string; version: string };
+  adapter: { name: string; bundler: string };
+  root: string;
+  analysisHash: string;
+  buildId: string;
+  inputs: Record<string, string>;
+  outputs: Record<string, string>;
+  components: Record<string, {
+    module: string;
+    outputs: string[];
+    hydrationKeys: string[];
+    navigationKeys: string[];
+  }>;
+  entryClosures?: Record<string, string[]>;
+}
+
+/** An authored specifier and the exact edge reported by the caller's bundler. */
+export interface ProjectionInputImport {
+  specifier: string;
+  resolved?: string;
+  external?: boolean;
+  dynamic?: boolean;
+  packageName?: string;
+}
+
+/** One original source input (including virtual or opaque assets). */
+export interface ProjectionInputModule {
+  /** Canonical project-relative file key or a virtual ID beginning with NUL. */
+  id: string;
+  /** SHA-256 of the original physical input bytes captured by the bundler. */
+  hash?: string;
+  /** Original text for virtual modules only. */
+  source?: string;
+  opaque?: boolean;
+  syntax?: "js" | "ts" | "jsx" | "tsx";
+  packageName?: string;
+  imports?: readonly ProjectionInputImport[];
+}
+
+/** The versioned graph and final artifacts captured by an external bundler. */
+export interface ProjectionInput {
+  schema: "webui.projection-input/v1";
+  project: string;
+  /** Canonical project-relative location; the parent must already exist. */
+  manifestPath: string;
+  adapter: { name: string; bundler: string };
+  entries: readonly string[];
+  modules: readonly ProjectionInputModule[];
+  outputs: readonly {
+    /** Project-relative path to the exact emitted bytes on disk. */
+    path: string;
+    hash: string;
+    /** Contributing module IDs actually retained in this output. */
+    modules: readonly string[];
+  }[];
+  /** Optional ordered static dependencies keyed by emitted entry path. */
+  entryClosures?: Readonly<Record<string, readonly string[]>>;
+}
+
+/** Validated manifest and its absolute logical path; nothing is written. */
+export interface CompiledProjection {
+  manifestPath: string;
+  manifest: ProjectionManifest;
+}
+
+interface ProjectionBinding {
+  compileProjection(json: string): Promise<{ manifestPath: string; manifestJson: string }>;
+}
+
+/** Generate v1 proof without bundling or changing any files. */
+export async function compileProjection(input: ProjectionInput): Promise<CompiledProjection> {
+  const native = loadBinding<Partial<ProjectionBinding>>("build-addon");
+  if (typeof native.compileProjection !== "function") {
+    throw new Error(`[webui] The loaded build addon does not support compileProjection(). ${addonInstallHelp("build-addon")}`);
+  }
+  const { manifestPath, manifestJson } = await native.compileProjection(JSON.stringify(input));
+  return { manifestPath, manifest: JSON.parse(manifestJson) as ProjectionManifest };
+}
 
 /** Options for compiling a WebUI application. */
 export interface BuildOptions {
@@ -53,7 +125,7 @@ export interface BuildOptions {
   modulesOut?: string;
   /** Design token theme: a JSON path or npm package name. */
   theme?: string;
-  /** Completed projection manifest paths, merged in order. */
+  /** Optional v1 proof files from a completed browser build. */
   projectionManifests?: string[];
   /** Inline manifests with logical paths anchoring root/stale validation. */
   projectionManifestObjects?: Array<{ path: string; manifest: unknown }>;
@@ -139,7 +211,7 @@ export interface BuildResult {
   stats: BuildStats;
 }
 
-/** Completed native proofs used to finalize retained templates. */
+/** Optional v1 projection proof used to finalize retained templates. */
 export type FinishBuildOptions = Pick<
   BuildOptions,
   "projectionManifests" | "projectionManifestObjects"

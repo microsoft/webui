@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Build-only browser compilation and same-invocation source evidence.
+//! Browser adapter used by the Press and native starter build hosts.
 //! Outputs remain in memory; callers own proof finalization and publication.
 
 mod config;

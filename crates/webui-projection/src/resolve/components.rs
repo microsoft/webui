@@ -70,6 +70,7 @@ impl<'a> Compiler<'a> {
         }
         Ok(ComponentSurface {
             module: target.module,
+            registration_module: module.to_owned(),
             hydration_keys: keys.clone(),
             navigation_keys: keys,
         })
@@ -138,6 +139,7 @@ impl<'a> Compiler<'a> {
             tag,
             ComponentSurface {
                 module: target.module,
+                registration_module: module.to_owned(),
                 hydration_keys: keys.clone(),
                 navigation_keys: keys,
             },

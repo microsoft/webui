@@ -32,7 +32,6 @@ fn main() {
     let result = match command {
         Commands::App(args) => commands::app::execute(args),
         Commands::Build(args) => commands::build::execute(args).map(|()| 0),
-        Commands::Bundle(args) => commands::bundle::execute(args),
         Commands::Desktop(args) => {
             commands::sidecar::execute(commands::sidecar::Sidecar::Desktop, args).map(|()| 0)
         }

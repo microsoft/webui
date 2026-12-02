@@ -1,17 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
 use webui_protocol::projection_manifest::{
-    ProjectionAdapter, ProjectionComponent, ProjectionManifest, ProjectionProducer, PRODUCER_NAME,
-    SCHEMA_ID,
+    compute_analysis_hash, sha256_bytes, AnalysisHashInput, AnalysisImportRecord,
+    AnalysisModuleKind, AnalysisModuleRecord, ProjectionAdapter, ProjectionComponent,
+    ProjectionManifest, ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
 };
 
-use super::{resources, ClientBuild, ClientBuildError, Import};
+use super::{resources, ClientBuild, ClientBuildError, ScriptSyntax};
 
 // Keep aligned with the exact workspace pin; this identity is part of the proof.
 const BUNDLER: &str = "rolldown@1.3.2";
@@ -49,13 +49,21 @@ pub(super) fn build(
         })
         .collect::<Result<_, ClientBuildError>>()?;
     validate_sources(bundle)?;
-    let surfaces = webui_projection::analyze(&bundle.graph)?;
+    let retained: BTreeSet<&str> = bundle
+        .membership
+        .values()
+        .flat_map(|members| members.iter().map(String::as_str))
+        .collect();
+    let surfaces = webui_projection::analyze_retained(&bundle.graph, &retained)?;
     let mut components = BTreeMap::new();
     for (tag, component) in surfaces {
         let outputs: Vec<_> = bundle
             .membership
             .iter()
-            .filter(|(_, members)| members.contains(&component.module))
+            .filter(|(_, members)| {
+                members.contains(&component.module)
+                    || members.contains(&component.registration_module)
+            })
             .map(|(output, _)| portable(output))
             .collect();
         if outputs.is_empty() {
@@ -124,18 +132,7 @@ fn portable(path: &Path) -> String {
 }
 
 pub(super) fn hash(bytes: &[u8]) -> String {
-    hex("sha256:", Sha256::digest(bytes).as_slice())
-}
-
-pub(super) fn hex(prefix: &str, bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(prefix.len() + bytes.len() * 2);
-    output.push_str(prefix);
-    for byte in bytes {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    output
+    sha256_bytes(bytes)
 }
 
 fn validate_sources(bundle: &ClientBuild) -> Result<(), ClientBuildError> {
@@ -163,140 +160,102 @@ fn validate_sources(bundle: &ClientBuild) -> Result<(), ClientBuildError> {
     Ok(())
 }
 
-fn record<'a>(hash: &mut Sha256, name: &str, fields: impl IntoIterator<Item = &'a str>) {
-    hash.update(name.as_bytes());
-    let mut length = String::with_capacity(24);
-    for field in fields {
-        length.clear();
-        let _ = write!(length, "{}:", field.len());
-        hash.update(length.as_bytes());
-        hash.update(field.as_bytes());
-    }
-    hash.update(b"\n");
-}
-
 fn analysis_hash(
     bundle: &ClientBuild,
     identities: &BTreeMap<&str, String>,
 ) -> Result<String, ClientBuildError> {
-    let mut hash = Sha256::new();
-    record(
-        &mut hash,
-        "entries",
-        [bundle.graph.entries.len().to_string().as_str()],
-    );
-    let mut entries: Vec<_> = bundle
+    let entries: Vec<_> = bundle
         .graph
         .entries
         .iter()
-        .map(|id| &identities[id.as_str()])
+        .map(|id| identities[id.as_str()].as_str())
         .collect();
-    entries.sort_unstable();
-    for entry in entries {
-        record(&mut hash, "entry", [entry.as_str()]);
-    }
-    record(
-        &mut hash,
-        "modules",
-        [bundle.graph.modules.len().to_string().as_str()],
-    );
-    let mut modules: Vec<_> = bundle.graph.modules.iter().collect();
-    modules.sort_unstable_by_key(|(id, _)| &identities[id.as_str()]);
-    for (id, module) in modules {
-        let mut edges: Vec<_> = module.imports.iter().collect();
-        edges.sort_unstable_by(|left, right| import_order(left).cmp(&import_order(right)));
-        let mut fields = vec![
-            identities[id.as_str()].clone(),
-            if module.opaque {
-                "opaque"
-            } else if id.starts_with('\0') {
-                "virtual"
-            } else {
-                "file"
-            }
-            .into(),
-            module.package_name.clone().unwrap_or_default(),
-            bundle.input_hashes.get(id).cloned().ok_or_else(|| {
+    let mut modules = Vec::with_capacity(bundle.graph.modules.len());
+    for (id, module) in &bundle.graph.modules {
+        let kind = if module.opaque {
+            AnalysisModuleKind::Opaque
+        } else if id.starts_with('\0') {
+            AnalysisModuleKind::Virtual
+        } else {
+            AnalysisModuleKind::File
+        };
+        let input_hash = bundle
+            .input_hashes
+            .get(id)
+            .map(String::as_str)
+            .ok_or_else(|| {
                 ClientBuildError::Invalid("module has no captured source hash".into())
-            })?,
-            edges.len().to_string(),
-        ];
-        for edge in edges {
+            })?;
+        let mut imports = Vec::with_capacity(module.imports.len());
+        for edge in &module.imports {
             let target = if edge.resolved.is_empty() {
-                String::new()
-            } else {
-                identities
-                    .get(edge.resolved.as_str())
-                    .cloned()
-                    .map_or_else(
-                        || {
-                            if edge.external {
-                                Ok(edge.resolved.replace('\\', "/"))
-                            } else {
-                                Err(ClientBuildError::Invalid(
-                                    "internal edge has no captured identity".into(),
-                                ))
-                            }
-                        },
-                        Ok,
-                    )?
-            };
-            fields.extend([
-                edge.specifier.clone(),
-                target,
-                if edge.external {
-                    "external"
+                Cow::Borrowed("")
+            } else if let Some(identity) = identities.get(edge.resolved.as_str()) {
+                Cow::Borrowed(identity.as_str())
+            } else if edge.external {
+                if edge.resolved.contains('\\') {
+                    Cow::Owned(edge.resolved.replace('\\', "/"))
                 } else {
-                    "internal"
+                    Cow::Borrowed(edge.resolved.as_str())
                 }
-                .into(),
-                if edge.dynamic { "dynamic" } else { "static" }.into(),
-                edge.package_name.clone().unwrap_or_default(),
-            ]);
-        }
-        record(&mut hash, "module", fields.iter().map(String::as_str));
-        if let Some(syntax) = module.syntax {
-            let name = match syntax {
-                super::ScriptSyntax::Js => "js",
-                super::ScriptSyntax::Jsx => "jsx",
-                super::ScriptSyntax::Ts => "ts",
-                super::ScriptSyntax::Tsx => "tsx",
+            } else {
+                return Err(ClientBuildError::Invalid(
+                    "internal edge has no captured identity".into(),
+                ));
             };
-            record(&mut hash, "syntax", [&identities[id.as_str()], name]);
+            imports.push(AnalysisImportRecord {
+                specifier: &edge.specifier,
+                target,
+                external: edge.external,
+                dynamic: edge.dynamic,
+                package_name: edge.package_name.as_deref().unwrap_or(""),
+            });
         }
+        modules.push(AnalysisModuleRecord {
+            identity: identities[id.as_str()].as_str(),
+            kind,
+            package_name: module.package_name.as_deref().unwrap_or(""),
+            input_hash,
+            syntax: module.syntax.map(syntax_name),
+            imports,
+        });
     }
-    record(
-        &mut hash,
-        "memberships",
-        [bundle.membership.len().to_string().as_str()],
-    );
-    for (output, members) in &bundle.membership {
-        let mut fields = vec![portable(output), members.len().to_string()];
-        let mut members = members
+    let output_keys: Vec<_> = bundle
+        .membership
+        .keys()
+        .map(|output| portable(output))
+        .collect();
+    let mut memberships = Vec::with_capacity(bundle.membership.len());
+    for (output_key, (_, members)) in output_keys.iter().zip(bundle.membership.iter()) {
+        let ids = members
             .iter()
             .map(|member| {
-                identities.get(member.as_str()).cloned().ok_or_else(|| {
-                    ClientBuildError::Invalid(
-                        "output references an unavailable source module".into(),
-                    )
-                })
+                identities
+                    .get(member.as_str())
+                    .map(String::as_str)
+                    .ok_or_else(|| {
+                        ClientBuildError::Invalid(
+                            "output references an unavailable source module".into(),
+                        )
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        members.sort_unstable();
-        fields.extend(members);
-        record(&mut hash, "membership", fields.iter().map(String::as_str));
+        memberships.push((output_key.as_str(), ids));
     }
-    Ok(hex("sha256:", hash.finalize().as_slice()))
+    Ok(compute_analysis_hash(AnalysisHashInput {
+        entries,
+        modules,
+        memberships,
+    }))
 }
 
-fn import_order(edge: &Import) -> (&str, &str, bool, &str, &str) {
-    (
-        &edge.specifier,
-        &edge.resolved,
-        edge.external,
-        if edge.dynamic { "dynamic" } else { "static" },
-        edge.package_name.as_deref().unwrap_or(""),
-    )
+fn syntax_name(syntax: ScriptSyntax) -> &'static str {
+    match syntax {
+        ScriptSyntax::Js => "js",
+        ScriptSyntax::Jsx => "jsx",
+        ScriptSyntax::Ts => "ts",
+        ScriptSyntax::Tsx => "tsx",
+    }
 }
 
 fn entry_closures(bundle: &ClientBuild) -> Result<BTreeMap<String, Vec<String>>, ClientBuildError> {
