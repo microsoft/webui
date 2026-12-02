@@ -48,8 +48,9 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
   apt_options=(-o "Dir::Etc::sourcelist=$sources" -o "Dir::Etc::sourceparts=-")
   sudo apt-get "${apt_options[@]}" update -q
+  # GLib's cross wrappers need QEMU, otherwise APT selects a conflicting arm64 Python.
   sudo apt-get "${apt_options[@]}" install -y -q \
-    protobuf-compiler pkg-config gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+    protobuf-compiler pkg-config qemu-user gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
     libgtk-4-dev:arm64 libwebkitgtk-6.0-dev:arm64
   rm "$sources"
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
