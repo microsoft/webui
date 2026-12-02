@@ -57,10 +57,10 @@ Do not substitute the latest website for a missing guide.
   islands); `--css link`, `style`, or `module`; `--css-bundle` chunk grouping;
   native `@layer`; and build-time CSS tokens (`--theme`).
 - **Layered hydration, lazy packs, and component assets:** Scriptless islands
-  (`0 B` JS), visibility deferral (`w-hydrate="lazy"`), offscreen rendering +
-  hydration deferral (`w-render="lazy"`), interaction hydration
-  (`w-hydrate="interaction"`), progressive streaming (`<boundary>`), static
-  conditional template packs (`<if lazy>`), and bundler-owned standalone
+  (no browser JavaScript required), visibility deferral (`w-hydrate="lazy"`),
+  offscreen rendering + hydration deferral (`w-render="lazy"`), interaction
+  hydration (`w-hydrate="interaction"`), progressive streaming (`<boundary>`),
+  static conditional template packs (`<if lazy>`), and bundler-owned standalone
   component assets (`--emit-component-assets`).
 - **Reactive state and optimized direct events:** Low-level `@observable` and
   `@attr` microtask-batched updates, `<property>Changed()`, `$whenRendered()`,
@@ -72,11 +72,12 @@ Do not substitute the latest website for a missing guide.
   `<outlet />` (one outlet per level), `keep-alive`, `static loader()`,
   `static action()`, tagged cache and invalidation, `routePreload`, pending and
   error boundaries, and tree-shakeable JSON or NDJSON partial navigation.
-- **CI-enforced client bundle budgets:** `0 B` for scriptless pages;
-  `<= 89,350 B` raw / `<= 29,619 B` gzip default buffered runtime;
-  `<= 32 KiB` raw / `<= 11 KiB` gzip progressive streaming early bootstrap;
-  `<= 3,100 B` Brotli `<if lazy>` addition; and `<= 30,000 B` gzip
-  component-assets startup. See [Performance](/build/performance) and
+- **CI-enforced client bundle budgets:** Scriptless pages require no browser
+  runtime; the default buffered runtime, separate progressive streaming early
+  bootstrap, opt-in `<if lazy>` runtime, component-assets startup, and
+  tree-shakeable router policies each enforce production size ceilings in CI
+  (with development diagnostics stripped when `__WEBUI_DEV__` is `false`). See
+  [Performance](/build/performance#client-runtime-bundle-budgets) and
   [Official cross-framework benchmarks](/reference/benchmarks/).
 
 ## Rules

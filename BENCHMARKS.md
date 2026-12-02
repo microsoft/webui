@@ -10,9 +10,10 @@ how to compare results.
 
 Production cross-framework measurements live in the standalone
 [microsoft/webui-benchmarks](https://github.com/microsoft/webui-benchmarks)
-repository, with the synced 15-configuration official campaign summary
-published at [microsoft.github.io/webui/reference/benchmarks/](https://microsoft.github.io/webui/reference/benchmarks/)
-(source: [`docs/reference/benchmarks.md`](docs/reference/benchmarks.md)). This
+repository, with the synced official cross-framework campaign published at
+[microsoft.github.io/webui/reference/benchmarks/](https://microsoft.github.io/webui/reference/benchmarks/)
+(generated from `docs/.webui-press/state/benchmark-summary.json` into
+[`docs/reference/benchmarks.md`](docs/reference/benchmarks.md)). This
 document covers the implementation benchmarks maintained with WebUI itself.
 
 ## Quick reference

@@ -35,7 +35,7 @@ web APIs may still be useful.
 | List identity | A stable `key` on the first concrete repeated child |
 | CSS | Shadow DOM (default) or global Light DOM (`--dom light`), `--css link\|style\|module`, `--css-bundle`, native `@layer`, and CSS custom properties (`--theme`) |
 | `children` | Explicit nesting and, in Shadow components, native `<slot>` |
-| Code splitting & Suspense | Scriptless islands (`0 B` JS), `<if lazy>` template packs, `--emit-component-assets`, `w-hydrate="lazy"` / `w-render="lazy"` / `w-hydrate="interaction"`, and `<boundary>` streaming |
+| Code splitting & Suspense | Scriptless islands (no browser JS), `<if lazy>` template packs, `--emit-component-assets`, `w-hydrate="lazy"` / `w-render="lazy"` / `w-hydrate="interaction"`, and `<boundary>` streaming |
 | Routing | Server-authoritative nested `<route>` + `<outlet />` (one outlet per level), `keep-alive`, `static loader()` / `static action()`, tagged cache, `routePreload`, and pending/error boundaries |
 | AI coding assistance | Offline version-matched `webui-reference` skill (`webui init --ai-skill` / `@microsoft/webui/ai.md`) and `--format json` diagnostics |
 
@@ -400,7 +400,7 @@ templates instead of building it with DOM APIs.
   See [State management](/learn/state-management/#client-side-reactive-state).
 - **Deferred hydration, lazy packs, and streaming:** Instead of one `React.lazy`
   plus `<Suspense>` primitive, WebUI separates concerns: keep read-only parts
-  scriptless (`0 B` JS), split inactive conditional UI with `<if lazy>`
+  scriptless (no browser JS), split inactive conditional UI with `<if lazy>`
   template packs or standalone `--emit-component-assets`, defer offscreen or
   shell work with `w-render="lazy"`, `w-hydrate="lazy"`, or
   `w-hydrate="interaction"`, and stream async server regions with `<boundary>`.

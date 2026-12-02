@@ -162,7 +162,7 @@ constructor and expect the server HTML to change.
 ### Islands, Layered Hydration, Lazy Packs, and Streaming
 
 Components with no authored behavior need no matching module or empty class.
-A scriptless page ships `0 B` of browser JavaScript. In an interactive
+A scriptless page requires no browser JavaScript runtime. In an interactive
 application, scriptless hosts may activate later for state updates or
 navigation.
 
@@ -271,11 +271,11 @@ and the browser:
 - **Efficient streaming SSR:** `StreamingResponse` and `<boundary>` write
   incremental chunks directly into a backpressured transport writer instead of
   buffering full HTML documents, retaining only a bounded projection of parent
-  state across checkpoints and pairing with a `<= 32 KiB` raw / `<= 11 KiB`
-  gzip (~10.8 KiB gzip measured) early streaming bootstrap.
+  state across checkpoints and pairing with a separate, CI-budgeted early
+  streaming bootstrap.
 - **Low browser memory and startup cost:** Light DOM (`--dom light`) avoids
   per-component Shadow root markup and repeated style ownership on large lists.
-  Scriptless components ship `0 B` of browser JavaScript, automatic build-time
+  Scriptless components require no browser JavaScript, automatic build-time
   state projection narrows initial JSON state, deferred hydration and
   `<if lazy>` packs keep offscreen or inactive work out of startup, and
   hydration adopts live SSR DOM with shared `EventListenerObject` listeners and

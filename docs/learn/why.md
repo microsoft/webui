@@ -63,8 +63,8 @@ make those responsibilities disappear.
 
 Add a same-named `.ts` or `.js` module only when a component needs events,
 lifecycle work, or another browser API. A component that only displays
-server-provided data can remain HTML and CSS (`0 B` of browser JavaScript on a
-scriptless page).
+server-provided data can remain HTML and CSS (no browser JavaScript required on
+a scriptless page).
 
 Interactive components hydrate the existing server-rendered DOM, with opt-in
 policies to defer offscreen or inactive work (`w-hydrate="lazy"`,
@@ -93,36 +93,29 @@ memory on both server and browser:
 
 - **Native Rust SSR without a JS runtime:** `webui-handler` renders precompiled
   `protocol.bin` records directly from borrowed request state with no server
-  JavaScript engine, JIT warmup, or GC pauses. One immutable loaded protocol is
-  reused across requests.
+  JavaScript engine, JIT warmup, or garbage-collection pauses. One immutable
+  loaded protocol is reused across requests.
 - **Incremental, backpressured streaming:** `StreamingResponse` and `<boundary>`
   flush completed chunks directly to the transport while retaining only a
   bounded projection of parent state instead of buffering whole documents,
   preserving high request throughput with low streaming memory growth.
 - **Low browser memory by construction:** Light DOM (`--dom light`) avoids
   per-component Shadow root markup and style duplication on large repeated
-  surfaces; scriptless components ship `0 B` of browser JS; automatic
+  surfaces; scriptless components require no browser JavaScript; automatic
   build-time state projection trims initial hydration JSON; deferred policies
   (`w-hydrate="lazy"`, `w-render="lazy"`, `w-hydrate="interaction"`) and
-  `<if lazy>` template packs keep offscreen and inactive code/listeners out of
-  startup; and direct `EventListenerObject` listeners avoid per-binding
+  `<if lazy>` template packs keep offscreen and inactive code and listeners out
+  of startup; and direct `EventListenerObject` listeners avoid per-binding
   closures. Client runtime bundle ceilings are enforced in CI (see
   [client runtime bundle budgets](/build/performance#client-runtime-bundle-budgets)).
 
-The [benchmark page](/reference/benchmarks/) publishes the uniform official
-campaign from [microsoft/webui-benchmarks](https://github.com/microsoft/webui-benchmarks):
-all 15 configurations measured from one clean public source revision
-(`aee2a043de24f124fd9dddae228285f5964f731a`) against released WebUI 3.0.4 on
-the 100-todo SSR workload. In that campaign, `WebUI / Light DOM / Rust / Actix`
-recorded **1,741.15 req/s** complete (`42.48 ms` p95, `0.58 ms/req` CPU,
-`118.64 MiB` peak RSS) and **1,569.3 req/s** streaming (retaining **90.1%** of
-complete throughput at `44.62 ms` p95, `0.64 ms/req` CPU, `130.48 MiB` peak
-RSS, and `36.19 MiB` streaming load-delta RSS), alongside `52 ms` LCP,
-`2.14 MiB` post-GC JS heap, and `42.4 MiB` renderer private memory (8/10 runs).
-The snapshot records **one 20-second measured server round** per response mode
-at 64 connections (1 CPU) and **10 isolated browser runs** per configuration,
-so it is descriptive campaign evidence rather than proof of run-to-run server
-variability or a universal framework winner.
+The [benchmark page](/reference/benchmarks/) renders the uniform official
+campaign directly from the synced JSON snapshot exported from
+[microsoft/webui-benchmarks](https://github.com/microsoft/webui-benchmarks):
+every listed configuration is measured from one clean public source revision,
+with complete and streaming throughput, browser memory, paint timing,
+methodology, and sampling limits generated from that JSON rather than copied
+into prose.
 
 For decisions in your app, use the separate
 [performance guide](/build/performance) and measure the deployment
