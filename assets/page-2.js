@@ -1,1 +1,1 @@
-import{a as e}from"./docs-theme-toggle-BL6xEzc1.js";e();
+import{a as e}from"./docs-theme-toggle-l3UevtD6.js";e();
