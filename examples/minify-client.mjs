@@ -40,6 +40,10 @@ export function minifyClient() {
         js: `// WebUI production optimizer ${identity}\n${options.banner?.js ?? ''}`,
       };
       options.write = false;
+      // Only the bundler can shorten shared exports and their importers together.
+      options.minifyIdentifiers ??= true;
+      options.minifySyntax ??= true;
+      options.minifyWhitespace ??= true;
       options.minify = false;
       const workingDirectory = options.absWorkingDir ?? process.cwd();
       build.onEnd(async result => {
