@@ -31,8 +31,8 @@ browser-tools = [
 ]
 
 [dependencies]
-microsoft-webui-projection = { path = "../webui-projection", version = "3.3.0", optional = true }
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.3.0", features = ["projection-manifest"], optional = true }
+microsoft-webui-projection = { path = "../webui-projection", version = "3.4.0", optional = true }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.4.0", features = ["projection-manifest"], optional = true }
 rolldown = { workspace = true, optional = true }
 rolldown_common = { workspace = true, optional = true }
 rolldown_error = { workspace = true, optional = true }
@@ -69,7 +69,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 criterion = { workspace = true }
-microsoft-webui = { path = "../webui", version = "3.3.0" }
+microsoft-webui = { path = "../webui", version = "3.4.0" }
 tempfile = { workspace = true }
 
 [[test]]

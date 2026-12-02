@@ -170,52 +170,67 @@ test.describe('component link sharing', () => {
     }).toBe(true);
   });
 
-  test('shares one sheet among guarded cold mounts once they load', async ({ page }) => {
-    let releaseStylesheet!: () => void;
-    let stylesheetRequested!: () => void;
-    const stylesheetGate = new Promise<void>(resolve => {
-      releaseStylesheet = resolve;
-    });
-    const requestSeen = new Promise<void>(resolve => {
-      stylesheetRequested = resolve;
-    });
-    await page.route('**/component-link-sharing/cold.css', async route => {
-      stylesheetRequested();
-      await stylesheetGate;
-      await route.continue();
-    });
-    await openFixture(page);
-    await register(page, 'test-cold-link-card', false);
+  for (const insertionDelay of [0, 20]) {
+    test(`shares one sheet among guarded cold mounts once they load${insertionDelay ? ' after slow insertion' : ''}`, async ({ page }) => {
+      let releaseStylesheet!: () => void;
+      let stylesheetRequested!: () => void;
+      const stylesheetGate = new Promise<void>(resolve => {
+        releaseStylesheet = resolve;
+      });
+      const requestSeen = new Promise<void>(resolve => {
+        stylesheetRequested = resolve;
+      });
+      await page.route('**/component-link-sharing/cold.css', async route => {
+        stylesheetRequested();
+        await stylesheetGate;
+        await route.continue();
+      });
+      await openFixture(page);
+      await register(page, 'test-cold-link-card', false);
+      if (insertionDelay) {
+        await page.evaluate(delay => {
+          const insertBefore = Node.prototype.insertBefore;
+          Node.prototype.insertBefore = function <T extends Node>(node: T, child: Node | null): T {
+            insertBefore.call(this, node, child);
+            if (this instanceof ShadowRoot && node instanceof HTMLLinkElement) {
+              const end = performance.now() + delay;
+              while (performance.now() < end) { /* Model preemption during native insertion. */ }
+            }
+            return node;
+          };
+        }, insertionDelay);
+      }
 
-    await mountNow(page, 'test-cold-link-card', 5);
-    await requestSeen;
-    await expect(page.evaluate(async name => {
-      await new Promise<void>(resolve =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
-      return window.__inspectLinkCards?.(name);
-    }, 'test-cold-link-card')).resolves.toMatchObject({
-      activeLinks: 5,
-      adopted: 0,
-      guards: 5,
-      hidden: 5,
-    });
+      await mountNow(page, 'test-cold-link-card', 5);
+      await requestSeen;
+      await expect(page.evaluate(async name => {
+        await new Promise<void>(resolve =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        );
+        return window.__inspectLinkCards?.(name);
+      }, 'test-cold-link-card')).resolves.toMatchObject({
+        activeLinks: 5,
+        adopted: 0,
+        guards: 5,
+        hidden: 5,
+      });
 
-    // Every root waits for its own native link. Only roots still hidden by
-    // their guard switch to the shared sheet; the first root stays native.
-    releaseStylesheet();
-    await expect.poll(() => inspect(page, 'test-cold-link-card')).toEqual({
-      activeLinks: 1,
-      adopted: 4,
-      cards: 5,
-      colors: ['rgb(44, 55, 66)'],
-      distinctSheets: 1,
-      guards: 0,
-      hidden: 0,
-      links: 5,
-      sameSheetAsFirstBatch: true,
+      // Every root waits for its own native link. Only roots still hidden by
+      // their guard switch to the shared sheet; the first root stays native.
+      releaseStylesheet();
+      await expect.poll(() => inspect(page, 'test-cold-link-card')).toEqual({
+        activeLinks: 1,
+        adopted: 4,
+        cards: 5,
+        colors: ['rgb(44, 55, 66)'],
+        distinctSheets: 1,
+        guards: 0,
+        hidden: 0,
+        links: 5,
+        sameSheetAsFirstBatch: true,
+      });
     });
-  });
+  }
 
   test('uses one listener per pending link and removes it on load or error', async ({ page }) => {
     const stylesheetGate = Promise.withResolvers<void>();

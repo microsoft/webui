@@ -318,17 +318,18 @@ export function isSettledNativeComponentLink(link: HTMLLinkElement, href: string
  * authorized CSSOM once and adopt the shared sheet, disabling their links. A
  * root is guarded until its native links load and never switches
  * representation after it becomes visible.
+ * For promotable links, `timingStartedAt` must precede insertion, which can
+ * start native loads before control returns to the caller.
  */
 export function installComponentLinkStyles(
   host: HTMLElement,
   root: ShadowRoot,
   links: readonly HTMLLinkElement[],
   flags = 0,
+  timingStartedAt = performanceNow(),
 ): void {
   if (links.length === 0 || !supportsConstructableStylesheets()) return;
 
-  const mountStartedAt = performanceNow();
-  let timingStartedAt = mountStartedAt;
   let preloadsSettled = true;
   let preloadFailed = false;
   const preloads: SpeculativeStylesheetPreload[] = [];
@@ -800,7 +801,8 @@ function supportsConstructableStylesheets(): boolean {
   );
 }
 
-function performanceNow(): number {
+/** Sample the clock used to correlate native stylesheet requests with their mount. */
+export function performanceNow(): number {
   return typeof performance === 'object' && typeof performance.now === 'function'
     ? performance.now()
     : Number.POSITIVE_INFINITY;
