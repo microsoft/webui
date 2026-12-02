@@ -88,6 +88,9 @@ must not be promoted as statistically established wins.
 
 ## Inspect the data, then measure your application
 
+The chart, notes, and full data table above are generated at build time from
+`docs/.webui-press/state/benchmark-summary.json` (synced from
+[microsoft/webui-benchmarks](https://github.com/microsoft/webui-benchmarks)).
 [Download the displayed data as JSON](/benchmarks/official-results.json).
 This generated, sanitized extract includes the 15 displayed cases, the five metrics,
 recorded notes, sampling information, and the limitations on this page.

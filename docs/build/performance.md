@@ -6,8 +6,8 @@ description: Budget WebUI server rendering, browser code, state payloads, and DO
 
 WebUI moves template parsing and expression compilation to build time, then
 renders the compiled protocol with request state. This page is a practical
-optimization guide, not a cross-framework ranking. For the historical dataset
-and its limitations, see [Benchmarks](/reference/benchmarks/).
+optimization guide, not a cross-framework ranking. For the uniform official
+campaign and its methodological limits, see [Benchmarks](/reference/benchmarks/).
 
 Start by measuring your application. Then reduce the state, JavaScript, or DOM
 work responsible for its bottleneck.
@@ -49,6 +49,25 @@ increment(): void {
 Removing unnecessary decorators can reduce projected state and client
 bookkeeping. Scriptless HTML still has transfer, parsing, layout, paint, and
 memory costs.
+
+## Client runtime bundle budgets
+
+WebUI separates optional browser capabilities into distinct entry points and
+enforces production bundle ceilings in CI (minified ESM with
+`__WEBUI_DEV__ = false`) so runtime growth is caught before release:
+
+| Entry / mode | Runtime scope | CI enforcement |
+| --- | --- | --- |
+| Scriptless SSR page | No browser runtime required | Omit `@microsoft/webui-framework` on static pages |
+| Default buffered runtime (`startRuntime()` + `WebUIElement`) | Includes Link, Style, and Module CSS handling while keeping optional coordinators separate | Raw and gzip startup ceilings enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
+| Progressive streaming early bootstrap (`streaming.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing | Raw and gzip bootstrap ceilings enforced in `bundle-boundaries.test.ts` and `streaming-bootstrap.spec.ts` |
+| Optional `<if lazy>` runtime (`lazy.js`) | Added over the buffered runtime only when lazy template packs are used, with no routing dependency | Incremental Brotli ceiling enforced in `bundle-boundaries.test.ts` |
+| Component-assets startup (`--emit-component-assets`) | Startup graph for non-routed deferred UI; deferred component chunks load on demand | Startup and cold-chunk ceilings enforced in `examples/app/component-assets/tests/performance-budget.mjs` |
+| Optional client router (`@microsoft/webui-delivery/router.js`) | Tree-shakeable by policy; JSON-only excludes NDJSON decoding, cache, actions, preloading, boundaries, and transitions, and shares template/style code once with the framework | Tree-shaking and shared-code boundaries enforced in `bundle-boundaries.test.ts` |
+
+Always set `__WEBUI_DEV__` to `false` and enable minification and tree-shaking
+in production builds so development diagnostics and unselected router or
+hydration coordinators are excluded.
 
 ## Project only the state hydration needs
 
@@ -132,20 +151,25 @@ straightforward.
 ## Choose Light and Shadow DOM deliberately
 
 Use Light DOM for shells, document layout, and large repeated surfaces where
-global CSS is intentional. It avoids per-root wrappers and lets one stylesheet
-serve the page.
+global CSS is intentional. It avoids per-root wrappers, reduces HTML response
+size and per-component style ownership work, and lets one stylesheet serve the
+page. Compare Light DOM and Shadow DOM on the same Rust/Actix host in the
+JSON-driven [benchmark results](/reference/benchmarks/).
 
 Use Shadow DOM selectively when a component needs strong style isolation,
 slots, or host encapsulation. Every declarative Shadow root adds markup and
 style ownership work, so deeply repeated leaf components should earn that
 boundary.
 
-Use the same CSS strategy when comparing the two modes. Link CSS keeps
-stylesheets cacheable and avoids repeating complete CSS text in every Shadow
-root:
+Use the same CSS strategy when comparing the two modes. `--css link` (default)
+keeps stylesheets cacheable and avoids repeating complete CSS text in every
+Shadow root; `--css style` embeds CSS inline, and `--css module` uses CSS
+modules with an SSR fallback. Add `--css-bundle` with `link` or `style` to
+group compatible stylesheets into shared chunks (including bundled Light DOM
+CSS) without changing cascade order:
 
 ```bash
-webui build ./src --out ./dist --plugin webui --css link --dom light
+webui build ./src --out ./dist --plugin webui --css link --dom light --css-bundle
 webui build ./src --out ./dist-shadow --plugin webui --css link --dom shadow
 ```
 
@@ -163,33 +187,56 @@ See [post-render DOM work](/learn/interactivity#wait-for-affected-rendering).
 ## Prefer Rust on the hottest SSR path
 
 Supported hosts use the WebUI renderer, but host-side state preparation,
-serialization, native-boundary calls, and HTTP dispatch still cost time.
+serialization, native-boundary calls, JS runtime heap/GC, and HTTP dispatch
+still cost CPU and memory. Direct Rust rendering removes the host-to-native
+serialization boundary and runs without a server-side JavaScript engine, JIT
+warmup, or garbage collector, keeping per-request CPU time and server RSS low
+while maximizing complete and streaming request throughput.
 
-When rendering is the measured bottleneck:
+When rendering throughput or server memory is the measured bottleneck:
 
-- load and index `protocol.bin` once
-- reuse the loaded immutable protocol and host resources where supported
-- reuse request-state shapes and buffers where safe
-- consider direct Rust rendering to avoid a host-to-native serialization step
+- load and index `protocol.bin` once and share the immutable `Protocol` across requests
+- render directly from borrowed state and reuse request-state shapes and output buffers where safe
+- prefer Light DOM (`--dom light`) on large repeated surfaces to avoid per-root Shadow markup and style overhead
+- render directly in Rust (`webui-handler`) to avoid host-to-native serialization and runtime GC overhead
 
-Node, Bun, Python, and other bindings remain useful when integration
-cost matters more than removing a host boundary. Measure cold and warm
-requests, including data access and serialization, with the deployment host
-you intend to run. A native renderer does not eliminate your host's own costs.
+Compare Rust/Actix against Bun and Node running the same Light DOM protocol on
+the live JSON-driven [benchmark page](/reference/benchmarks/): keeping
+rendering inside Rust removes host-boundary serialization and JS runtime heap
+overhead while delivering identical browser HTML and client memory behavior.
 
-## Stream slow data, not already-fast pages
+Node, Bun, Python, .NET, and Go bindings remain useful when backend
+integration cost matters more than removing a host boundary. Measure cold and
+warm requests, including data access and serialization, with the deployment
+host you intend to run. A native renderer does not eliminate your host's own
+costs.
+
+<span id="stream-slow-data-not-already-fast-pages"></span>
+
+## Stream slow data with bounded memory
 
 Progressive boundaries help when data dependencies complete at different
-times. They do not make a small, warm, buffered render intrinsically cheaper.
+times. They do not make a small, warm, buffered render intrinsically cheaper,
+so keep already-fast pages buffered when one render completes immediately.
 
-Use `<boundary>` when early shell bytes or independently resolving regions
-improve user-visible completion. Keep ordinary pages buffered when one render
-already completes quickly.
+When you do stream, WebUI is built to preserve high throughput and avoid the
+memory growth common in document-buffering SSR streams:
 
-For Rust streaming integrations, move freshly loaded state into
-`StreamingResponse::start` and `resume` when the caller no longer needs it.
-Passing owned state avoids cloning its retained projection. Keep borrowed
-state when caller ownership is required. See [Rust streaming SSR](/build/integrations/rust#streaming-ssr).
+- `StreamingResponse` writes completed chunks directly into a flush-capable,
+  backpressured writer rather than buffering the entire response in memory.
+- Across `<boundary>` checkpoints, the session retains only a bounded
+  projection of parent state instead of cloning the whole state tree on every
+  resume.
+- On the browser, `@microsoft/webui-framework/streaming.js` ships as a separate,
+  CI-budgeted early bootstrap that activates completed regions before slower
+  parent sections finish and before the full application bundle loads.
+
+Compare complete and progressive streaming throughput on the
+[benchmark page](/reference/benchmarks/). For Rust streaming integrations, move
+freshly loaded state into `StreamingResponse::start` and `resume` when the
+caller no longer needs it. Passing owned state avoids cloning its retained
+projection. Keep borrowed state when caller ownership is required. See
+[Rust streaming SSR](/build/integrations/rust#streaming-ssr).
 
 ## Measure the path you are optimizing
 
@@ -230,10 +277,15 @@ not establish real-user Core Web Vitals compliance.
 
 ## Evidence and benchmarks
 
-The dedicated [benchmark page](/reference/benchmarks/) preserves the available dataset as
-historical, limited evidence. It discloses the single measured server round,
-ten browser navigations, selectively refreshed WebUI rows, and missing public
-provenance. Do not use it as proof of a current framework winner.
+The dedicated [benchmark page](/reference/benchmarks/) renders the uniform
+official campaign directly from the synced JSON snapshot exported from
+[microsoft/webui-benchmarks](https://github.com/microsoft/webui-benchmarks):
+every listed configuration is measured from one clean public source revision
+rather than a selective refresh. The page and its downloadable JSON extract
+disclose exact versions, response modes, sampling counts, partial
+renderer-private sample availability, and saturation probe warnings. Do not
+treat a single measured server round as statistical proof of a universal
+framework winner.
 
 A publishable comparison needs inspectable source and revisions, versions,
 environment, workload, response mode, sample counts, uncertainty, exclusions,

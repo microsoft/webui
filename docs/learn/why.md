@@ -48,21 +48,28 @@ authoring model.
 ## The Web Platform Bet
 
 WebUI uses HTML templates, custom elements, and ordinary CSS. Shadow DOM offers
-native style isolation and slots; Light DOM participates in the containing
-document or shadow tree's normal cascade. Light styles are not automatically
-scoped to a component.
+native style isolation and slots; Light DOM (`--dom light` or a bare
+`<template>`) participates in the containing document or shadow tree's normal
+cascade, alongside native `@layer`, CSS custom properties (`--theme`),
+`--css link|style|module`, and `--css-bundle`. Light styles are not
+automatically scoped to a component.
 
 This is still a framework. Interactive WebUI components use the optional
-`@microsoft/webui-framework` runtime, and soft navigation uses a separate router.
-Browser primitives do not make those responsibilities disappear.
+`@microsoft/webui-framework` runtime, and soft navigation uses the separate,
+tree-shakeable `@microsoft/webui-delivery` router. Browser primitives do not
+make those responsibilities disappear.
 
 ## Islands Architecture
 
 Add a same-named `.ts` or `.js` module only when a component needs events,
 lifecycle work, or another browser API. A component that only displays
-server-provided data can remain HTML and CSS.
+server-provided data can remain HTML and CSS (no browser JavaScript required on
+a scriptless page).
 
-Interactive components hydrate the existing server-rendered DOM. Nested
+Interactive components hydrate the existing server-rendered DOM, with opt-in
+policies to defer offscreen or inactive work (`w-hydrate="lazy"`,
+`w-render="lazy"`, `w-hydrate="interaction"`, `<if lazy>` template packs,
+`--emit-component-assets`, and progressive `<boundary>` streaming). Nested
 hydration respects parent ownership; islands are not a promise that every
 component activates independently of its ancestors. Scriptless components can
 also activate later for browser-applied state or navigation when the runtime
@@ -81,16 +88,34 @@ measuring the page.
 
 ## Performance
 
-WebUI is designed to reduce request-time template work and unnecessary browser
-behavior. Whether it improves a particular application depends on its host,
-data, component structure, assets, and devices.
+WebUI is built for high server throughput, low-overhead streaming, and low
+memory on both server and browser:
 
-The [benchmark page](/reference/benchmarks/) keeps the current results explicitly
-historical and limited. The available dataset has **one measured server round**
-and **ten browser navigations**; three WebUI host rows were selectively
-refreshed. Its advertised source repository was unavailable anonymously during
-the site audit, and complete version and revision provenance could not be
-established. These results do not support a current winner or multiplier claim.
+- **Native Rust SSR without a JS runtime:** `webui-handler` renders precompiled
+  `protocol.bin` records directly from borrowed request state with no server
+  JavaScript engine, JIT warmup, or garbage-collection pauses. One immutable
+  loaded protocol is reused across requests.
+- **Incremental, backpressured streaming:** `StreamingResponse` and `<boundary>`
+  flush completed chunks directly to the transport while retaining only a
+  bounded projection of parent state instead of buffering whole documents,
+  preserving high request throughput with low streaming memory growth.
+- **Low browser memory by construction:** Light DOM (`--dom light`) avoids
+  per-component Shadow root markup and style duplication on large repeated
+  surfaces; scriptless components require no browser JavaScript; automatic
+  build-time state projection trims initial hydration JSON; deferred policies
+  (`w-hydrate="lazy"`, `w-render="lazy"`, `w-hydrate="interaction"`) and
+  `<if lazy>` template packs keep offscreen and inactive code and listeners out
+  of startup; and direct `EventListenerObject` listeners avoid per-binding
+  closures. Client runtime bundle ceilings are enforced in CI (see
+  [client runtime bundle budgets](/build/performance#client-runtime-bundle-budgets)).
+
+The [benchmark page](/reference/benchmarks/) renders the uniform official
+campaign directly from the synced JSON snapshot exported from
+[microsoft/webui-benchmarks](https://github.com/microsoft/webui-benchmarks):
+every listed configuration is measured from one clean public source revision,
+with complete and streaming throughput, browser memory, paint timing,
+methodology, and sampling limits generated from that JSON rather than copied
+into prose.
 
 For decisions in your app, use the separate
 [performance guide](/build/performance) and measure the deployment

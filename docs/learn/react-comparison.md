@@ -29,12 +29,15 @@ web APIs may still be useful.
 | Component | A hyphenated HTML template with paired CSS and optional TypeScript |
 | JSX expressions | Path bindings, `<if>`, and `<for>`; no arbitrary JavaScript in templates |
 | Initial render | Your backend provides JSON; the native renderer does not run component TypeScript |
-| Client state | `@observable` properties and assignments after hydration |
+| Client state | Low-level `@observable` and `@attr` properties (microtask-batched updates, `<property>Changed()`, `$whenRendered()`), automatic state projection, and clean composition with external client stores |
 | Props | HTML attributes and `@attr`; complex values use property bindings such as `:items` |
-| Callback props | Native events and bubbling, composed custom events |
+| Callback props | Native DOM events (direct `EventListenerObject` listeners with deterministic cleanup) and bubbling, composed custom events (`$emit()`) |
 | List identity | A stable `key` on the first concrete repeated child |
-| CSS | Global in Light DOM; natively isolated in Shadow DOM |
-| `children` | Explicit nesting and, in Shadow components, native slots |
+| CSS | Shadow DOM (default) or global Light DOM (`--dom light`), `--css link\|style\|module`, `--css-bundle`, native `@layer`, and CSS custom properties (`--theme`) |
+| `children` | Explicit nesting and, in Shadow components, native `<slot>` |
+| Code splitting & Suspense | Scriptless islands (no browser JS), `<if lazy>` template packs, `--emit-component-assets`, `w-hydrate="lazy"` / `w-render="lazy"` / `w-hydrate="interaction"`, and `<boundary>` streaming |
+| Routing | Server-authoritative nested `<route>` + `<outlet />` (one outlet per level), `keep-alive`, `static loader()` / `static action()`, tagged cache, `routePreload`, and pending/error boundaries |
+| AI coding assistance | Offline version-matched `webui-reference` skill (`webui init --ai-skill` / `@microsoft/webui/ai.md`) and `--format json` diagnostics |
 
 Follow [Add interaction](/start/add-interactivity) for the counter's
 complete files and build commands. If you have not created a project yet,
@@ -250,6 +253,14 @@ or supported literals; do calculations in the handler, not in `@input`.
 `w-ref="{inputEl}"` is for imperative APIs such as focus, not reading rendered
 text back as application state.
 
+WebUI attaches direct DOM listeners with a shared `EventListenerObject`
+dispatch function (no per-binding closures) and deterministic cleanup on block
+unmount or disconnect, so non-bubbling events and `stopPropagation()` behave
+natively. For very large lists, root host events on
+`<template shadowrootmode="open">` let one listener handle bubbling composed
+events across rows; see
+[how event bindings are wired](/learn/interactivity#how-event-bindings-are-wired).
+
 ## Parent-Child Communication
 
 **Data down:** use attributes for scalar inputs and property bindings for
@@ -302,10 +313,15 @@ CSS files rather than JavaScript-driven styling.
   the host, and ordinary selectors for its internal elements.
 - **Light DOM is global** in its containing Document or ShadowRoot. Selectors
   are not rewritten or scoped. A rule such as `.title` may affect other Light
-  components in that tree.
+  components in that tree; compose global styles with `@layer` and CSS custom
+  properties (`--theme`).
 - A sole bare `<template>` explicitly selects Light DOM. A sole
   `<template shadowrootmode="open">` selects Shadow even in a `--dom light`
   build. `<slot>` and `:host` require Shadow.
+- **CSS delivery and bundling:** choose `--css link` (default external
+  cacheable sheets), `--css style` (inline `<style>`), or `--css module` (CSS
+  modules with SSR fallback), and add `--css-bundle` with `link` or `style` to
+  bundle compatible stylesheets into shared chunks, including Light DOM CSS.
 
 Let state control an attribute, then let CSS control appearance:
 
@@ -371,9 +387,34 @@ Parent template:
 </div>
 </code-comparison>
 
-Use slots for caller-provided content in Shadow components and `<outlet>` for
+Use slots for caller-provided content in Shadow components and `<outlet />` for
 child routes. Light components do not support native slots. Keep structure in
 templates instead of building it with DOM APIs.
+
+## Shared State, Lazy Loading, and Routing
+
+- **Shared client state and external stores:** WebUI does not use a React
+  Context tree. Keep local state in `@observable` fields, lift shared UI state
+  to a common owning component, or subscribe any framework-agnostic external
+  store in `hydratedCallback()` and clean it up in `disconnectedCallback()`.
+  See [State management](/learn/state-management/#client-side-reactive-state).
+- **Deferred hydration, lazy packs, and streaming:** Instead of one `React.lazy`
+  plus `<Suspense>` primitive, WebUI separates concerns: keep read-only parts
+  scriptless (no browser JS), split inactive conditional UI with `<if lazy>`
+  template packs or standalone `--emit-component-assets`, defer offscreen or
+  shell work with `w-render="lazy"`, `w-hydrate="lazy"`, or
+  `w-hydrate="interaction"`, and stream async server regions with `<boundary>`.
+  See [Hydration](/build/hydration) and [Lazy template bodies](/learn/lazy).
+- **Nested routing:** Declare multi-level `<route>` trees with one `<outlet />`
+  per route level. Routing stays server-authoritative while the optional,
+  tree-shakeable `@microsoft/webui-delivery` router adds `keep-alive`,
+  `static loader()`, `static action()`, tagged caching and invalidation,
+  hover/intent `routePreload`, and `pending` / `error` boundaries. See
+  [Routing](/build/routing).
+- **Budgets, benchmarks, and AI tooling:** Inspect CI-enforced
+  [client runtime bundle budgets](/build/performance#client-runtime-bundle-budgets),
+  the official [benchmark campaign](/reference/benchmarks/), and the offline
+  version-matched [AI coding agent reference](/ai).
 
 **Next:** [build the counter](/start/add-interactivity), or use the
 [best-practices checklist](/reference/best-practices) while authoring.
