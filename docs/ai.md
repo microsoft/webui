@@ -50,6 +50,35 @@ Do not substitute the latest website for a missing guide.
 | Markdown sites built with WebUI Press | [Press reference](/reference/webui-press) |
 | Server bindings or custom build pipelines | [Integrations](/build/integrations/) and the [CLI reference](/reference/cli/) |
 
+### Capabilities and runtime budgets at a glance
+
+- **DOM and CSS strategies:** Open Shadow DOM (default) or global Light DOM
+  (`--dom light`, bare `<template>`, or explicit `<template shadowrootmode="open">`
+  islands); `--css link`, `style`, or `module`; `--css-bundle` chunk grouping;
+  native `@layer`; and build-time CSS tokens (`--theme`).
+- **Layered hydration, lazy packs, and component assets:** Scriptless islands
+  (`0 B` JS), visibility deferral (`w-hydrate="lazy"`), offscreen rendering +
+  hydration deferral (`w-render="lazy"`), interaction hydration
+  (`w-hydrate="interaction"`), progressive streaming (`<boundary>`), static
+  conditional template packs (`<if lazy>`), and bundler-owned standalone
+  component assets (`--emit-component-assets`).
+- **Reactive state and optimized direct events:** Low-level `@observable` and
+  `@attr` microtask-batched updates, `<property>Changed()`, `$whenRendered()`,
+  automatic build-time state projection (`compileProjection()`), external store
+  composition, and direct `EventListenerObject` listeners (shared dispatch with
+  no per-binding closures, exact-capacity tracking arrays, deterministic
+  cleanup, plus opt-in root host listeners).
+- **Nested server-authoritative routing:** Multi-level `<route>` and
+  `<outlet />` (one outlet per level), `keep-alive`, `static loader()`,
+  `static action()`, tagged cache and invalidation, `routePreload`, pending and
+  error boundaries, and tree-shakeable JSON or NDJSON partial navigation.
+- **CI-enforced client bundle budgets:** `0 B` for scriptless pages;
+  `<= 89,350 B` raw / `<= 29,619 B` gzip default buffered runtime;
+  `<= 32 KiB` raw / `<= 11 KiB` gzip progressive streaming early bootstrap;
+  `<= 3,100 B` Brotli `<if lazy>` addition; and `<= 30,000 B` gzip
+  component-assets startup. See [Performance](/build/performance) and
+  [Official cross-framework benchmarks](/reference/benchmarks/).
+
 ## Rules
 
 Keep structure in templates, styling in CSS, and authored JavaScript focused
@@ -427,10 +456,18 @@ Handler arguments can be `e`, dotted component or repeat-scope paths, or
 string/number/boolean/null literals. Nested JavaScript expressions are not
 parsed in templates. An `@event` requires a `.ts` file on that component.
 
-Each `@event` gets its own listener on the element it is written on - bindings
-are never delegated to a shared root. Non-bubbling events (`@focus`, `@blur`,
-`@mouseenter`, `@load`, `@error`, `@toggle`) therefore work, and an ancestor's
-bubble-phase `stopPropagation()` cannot suppress them.
+Each `@event` attaches directly to the element it is written on rather than
+delegating to a global or per-block root listener. Listeners use a shared
+`EventListenerObject` dispatch function (no per-binding closure allocations),
+exact-capacity per-block tracking arrays, and deterministic
+`removeEventListener` cleanup on block removal and component disconnect. Direct
+dispatch invokes only the bound element's listener with native
+`event.currentTarget`, preserves `stopPropagation()`, and supports non-bubbling
+events (`@focus`, `@blur`, `@mouseenter`, `@load`, `@error`, `@toggle`). For
+very long lists, use root host events on `<template shadowrootmode="open">`
+with `e.composedPath()[0]` to trade per-row listeners for one handler, or defer
+listener attachment until activation with `w-hydrate="lazy"`,
+`w-render="lazy"`, or `w-hydrate="interaction"`.
 
 ### DOM references
 
@@ -1560,7 +1597,8 @@ hand-built browser record format.
 | Lazy/interaction policy syntax and combinations | [/learn/directives/lazy](/learn/directives/lazy) |
 | Hydration lifecycle, projection, and streaming | [/build/hydration](/build/hydration) |
 | Best practices and React-habit pitfalls | [/reference/best-practices](/reference/best-practices) |
-| Performance strategy and measurement | [/build/performance](/build/performance) |
+| Performance strategy, bundle budgets, and measurement | [/build/performance](/build/performance) |
+| Official cross-framework benchmarks | [/reference/benchmarks/](/reference/benchmarks/) |
 | Routing, loaders, actions, caching | [/build/routing](/build/routing) |
 | Design tokens and theming | [/learn/css-tokens](/learn/css-tokens) |
 | CLI flags, diagnostics, exit codes | [/reference/cli/](/reference/cli/) |

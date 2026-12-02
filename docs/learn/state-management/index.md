@@ -168,7 +168,9 @@ its negated branch is shown. If data becomes ready at different times, use
 State projection does not change what the server renderer may read. Keep the
 request state complete for every SSR binding, condition, loop, and event
 argument. The WebUI plugin automatically projects whole `@observable` and
-`@attr` values for proven components, plus the fields needed by event arguments.
+`@attr` values for proven components, plus the fields needed by event arguments
+(and external bundlers can supply exact module-graph proof via
+`compileProjection()` from `@microsoft/webui/build.js`).
 Soft navigation also includes state needed to render the destination.
 Unproven components keep full state with a build warning. Pass
 `project.id` rather than `project` if the handler only needs the ID.
@@ -229,6 +231,80 @@ flag:
   <p>{{emptyMessage}}</p>
 </if>
 ```
+
+## Client-Side Reactive State
+
+Initial display data comes from server JSON. When an interactive component
+needs mutable client state, `@microsoft/webui-framework` provides low-level,
+property-based reactivity without requiring an application-wide store:
+
+- **`@observable`** tracks internal component state that TypeScript reads or
+  mutates after hydration.
+- **`@attr`** (string or `{ mode: 'boolean' }`) reflects public HTML attributes
+  and stays reactive on the component.
+- **Batched targeted updates:** assigning an `@observable` or `@attr` property
+  updates only the bindings that depend on it, coalesced into one microtask per
+  turn. Replace objects or arrays on assignment (`this.items = [...]`) rather
+  than relying on unobserved nested mutations.
+- **`<property>Changed(oldValue, newValue)`** runs once after mount with
+  `oldValue` as `undefined`, then synchronously on each live assignment.
+- **`await this.$whenRendered()`** waits for the current batched render,
+  affected WebUI descendants, and activated lazy regions before running
+  DOM-dependent code such as `focus()`.
+
+Keep display-only values in server state JSON rather than declaring unused
+observables. See [Interactivity](/learn/interactivity) for full lifecycle
+rules.
+
+### Composing with External Client Stores
+
+WebUI's low-level `@observable` model composes cleanly with any
+framework-agnostic external store (plain subscriber stores, signals, atoms, or
+event emitters). Seed the initial value in server state JSON for matching SSR,
+subscribe after hydration, assign store snapshots to `@observable` fields, and
+unsubscribe on disconnect:
+
+```typescript
+import { WebUIElement, observable } from '@microsoft/webui-framework';
+import { cartStore } from '../stores/cart.js';
+
+export class CartSummary extends WebUIElement {
+  @observable itemCount = 0;
+  private hydrated = false;
+  private unsubscribe?: () => void;
+
+  protected override hydratedCallback(): void {
+    this.hydrated = true;
+    this.connectStore();
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    if (this.hydrated) this.connectStore();
+  }
+
+  override disconnectedCallback(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    super.disconnectedCallback();
+  }
+
+  private connectStore(): void {
+    if (this.unsubscribe) return;
+    this.itemCount = cartStore.getSnapshot().itemCount;
+    this.unsubscribe = cartStore.subscribe((snapshot) => {
+      this.itemCount = snapshot.itemCount;
+    });
+  }
+}
+
+CartSummary.define('cart-summary');
+```
+
+Subscribing after `hydratedCallback()` avoids writing `@observable` state
+before SSR adoption, while re-subscribing in `connectedCallback()` keeps the
+component working if it is disconnected and reconnected (for example, across
+DOM moves or `keep-alive` routes).
 
 ## HTML Escaping
 

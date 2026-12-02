@@ -647,19 +647,46 @@ selectItem(id: string, e: MouseEvent): void {
 
 ### How Event Bindings Are Wired
 
-Every `@event` gets its own listener on the element it is written on. Bindings
-are never delegated to a shared root listener, which has two consequences worth
-knowing:
+Every `@event` attaches a direct listener to the element it is written on -
+bindings are never delegated through a global or per-block root listener.
+
+To keep memory and dispatch cost low across large templates and repeated lists,
+WebUI optimizes direct listeners in four ways:
+
+- **Shared `EventListenerObject` dispatch:** each binding registers a small
+  `EventListenerObject` record backed by one shared dispatch function rather
+  than allocating a closure per `@event` binding. Common handler arities (up to
+  four arguments) also dispatch without allocating a temporary arguments array.
+- **Exact-capacity listener tracking:** each template block pre-sizes its
+  listener array to the exact compiled binding count, avoiding over-allocated
+  array growth across repeated rows.
+- **Deterministic teardown:** when an `<if>` branch hides, a `<for>` row is
+  removed, or the component disconnects, WebUI calls `removeEventListener` for
+  every listener owned by that block and clears its array so removed DOM nodes
+  are not retained.
+- **Direct target dispatch:** firing an event runs only the listener on the
+  bound element instead of fanning out through per-block listeners on a shared
+  root, keeping native `event.currentTarget` without per-dispatch overrides.
+
+Direct listeners also preserve standard DOM semantics:
 
 - **Non-bubbling events work.** `@focus`, `@blur`, `@mouseenter`, `@load`,
-  `@error`, and `@toggle` fire normally. A shared root listener could never see
-  them, because those events do not travel up the tree.
-- **`stopPropagation()` behaves as written.** An ancestor stopping an event as it
-  bubbles cannot suppress a handler bound to the element the event started on.
+  `@error`, `@toggle`, and non-bubbling custom events fire normally without an
+  event-name denylist.
+- **`stopPropagation()` behaves as written.** An ancestor stopping an event as
+  it bubbles cannot suppress a handler bound to the element the event started
+  on.
 
-For a single listener instead of one per row, use root host events and find the
-row with `e.composedPath()`. Direct bindings are simpler when the handler needs
-the loop item's state.
+When you want even fewer startup or per-row listeners:
+
+- **Single-listener root host events:** on very long lists, bind bubbling,
+  composed events (such as `this.$emit()`) on `<template shadowrootmode="open">`
+  and inspect `e.composedPath()[0]`. Direct bindings remain simpler when a
+  handler needs loop-item state or non-composed events (`change`, `submit`).
+- **Deferred listener attachment:** components using `w-hydrate="lazy"`,
+  `w-render="lazy"`, or `w-hydrate="interaction"` do not attach event listeners
+  until they activate, keeping offscreen or unused listener counts at zero
+  during startup.
 
 ### Custom Events and Parent-Child Communication
 

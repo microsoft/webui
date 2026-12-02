@@ -1,16 +1,21 @@
 # <img src="docs/.webui-press/public/logo.svg" alt="" width="32" height="32"> WebUI
 
-**WebUI** is a high-performance, language-agnostic server-side rendering framework built in Rust. It compiles HTML templates into compact Protocol Buffer binaries at build time so runtime rendering applies state without reparsing templates. Interactive Web Components hydrate as islands on the client.
+**WebUI** is a high-performance, language-agnostic server-side rendering framework built in Rust for high SSR throughput, low-overhead streaming, and low server and browser memory. It compiles HTML and CSS templates into a compact Protocol Buffer binary (`protocol.bin`) once at build time so runtime rendering streams or buffers HTML directly from request state without a JavaScript runtime, JIT warmup, or per-request template parsing. Interactive Web Components hydrate as islands on the client.
 
 **Documentation:** [microsoft.github.io/webui](https://microsoft.github.io/webui)
 
 ## Highlights
 
-- **Compiled templates:** HTML is parsed once at build time into a compact binary protocol.
-- **Language agnostic:** Rust, Node/Bun, C#, Python, Go, and any language that can call C FFI.
-- **Web Components:** Native custom elements with Shadow DOM support.
-- **Server-side logic:** Conditions, loops, and expressions are evaluated on the server.
-- **Plugin-ready:** Parser and handler plugins support framework-specific hydration and directives.
+- **High-throughput Rust SSR:** Compiled templates execute natively in Rust with no server-side JavaScript engine, JIT warmup, or GC pauses. In the uniform official 100-todo SSR campaign (1 CPU, 64 connections, 1 x 20 s round; WebUI 3.0.4), `WebUI / Light DOM / Rust / Actix` records **1,741.15 req/s** complete (p95 **42.48 ms**, **0.58 ms/req** CPU, **118.64 MiB** peak RSS); see [official benchmarks](https://microsoft.github.io/webui/reference/benchmarks/) and the [performance guide](https://microsoft.github.io/webui/build/performance).
+- **Low-overhead streaming SSR:** Incremental, backpressured `StreamingResponse` / `<boundary>` streaming avoids buffering full documents and retains **90.1%** throughput (**1,569.3 req/s**, p95 **44.62 ms**, **0.64 ms/req** CPU, **130.48 MiB** peak RSS, **36.19 MiB** streaming load-delta RSS) with a `<= 32 KiB` raw / `<= 11 KiB` gzip (~10.8 KiB gzip measured) early streaming bootstrap.
+- **Low memory on server and browser:** Native Rust rendering borrows state and bounds streaming continuations to keep server RSS low. In the browser, Light DOM (`--dom light`), scriptless islands (`0 B` JS), automatic build-time state projection, deferred hydration, exact-capacity arrays, and shared `EventListenerObject` dispatch keep post-GC JS heap (**2.14 MiB**), renderer private memory (**42.4 MiB**), and LCP (**52 ms**) low (10 isolated Chromium runs in the official campaign).
+- **Compiled templates & language agnostic:** HTML and CSS compile once into `protocol.bin` with structured JSON diagnostics (`--format json`), rendered from Rust, Node/Bun, .NET/C#, Python, Go, WebAssembly, or C FFI.
+- **Light DOM and Shadow DOM with flexible CSS:** Build with open Declarative Shadow DOM (default) or global Light DOM (`--dom light`, or bare `<template>` wrappers with explicit `<template shadowrootmode="open">` islands). Choose `--css link`, `style`, or `module`, group compatible stylesheets with `--css-bundle`, and use native `@layer` and CSS custom property themes (`--theme`).
+- **Layered hydration, lazy packs, and component assets:** Keep static components scriptless (`0 B` browser JS). Defer offscreen work with `w-hydrate="lazy"` and `w-render="lazy"`, defer shells until use with `w-hydrate="interaction"`, split conditional templates into static packs with `<if lazy>`, or emit bundler-owned deferred components with `--emit-component-assets`.
+- **Fine-grained client state and projection:** `@observable` and `@attr` drive targeted, microtask-batched DOM updates with `<property>Changed()` hooks and `$whenRendered()`. Automatic build-time state projection (plus `compileProjection()` for external bundlers) narrows initial payloads, and components compose cleanly with framework-agnostic external stores.
+- **Nested server-authoritative routing:** Multi-level `<route>` and `<outlet />` hierarchies with `keep-alive`, client `static loader()` and `static action()`, tagged navigation cache and invalidation, hover/intent `routePreload`, pending/error boundaries, and tree-shakeable JSON or NDJSON partial navigation via `@microsoft/webui-delivery`.
+- **CI-enforced client runtime budgets:** `0 B` JS for scriptless pages; `<= 89,350 B` raw / `<= 29,619 B` gzip (~28.9 KB gzip measured) for the default buffered framework runtime; `<= 32 KiB` raw / `<= 11 KiB` gzip (~10.8 KiB gzip measured) for the streaming early bootstrap; `<= 3,100 B` Brotli added for the `<if lazy>` runtime; and `<= 30,000 B` gzip for component-assets startup.
+- **AI coding agent support & plugins:** Offline, version-matched authoring guides via `webui init --ai-skill` (`webui reference --path`) or `npx skills add microsoft/webui --skill webui-reference` (`@microsoft/webui/ai.md`), plus parser and handler plugins for framework-specific hydration and directives.
 
 ## Install
 
@@ -49,7 +54,10 @@ pip install ./microsoft_webui-<version>-cp311-abi3-<platform>.whl
 | Getting started | <https://microsoft.github.io/webui/start/> |
 | CLI reference | <https://microsoft.github.io/webui/reference/cli/> |
 | Language integrations | <https://microsoft.github.io/webui/build/integrations> |
-| Benchmarks | [`BENCHMARKS.md`](BENCHMARKS.md) |
+| Performance & bundle budgets | <https://microsoft.github.io/webui/build/performance> |
+| Official cross-framework benchmarks | <https://microsoft.github.io/webui/reference/benchmarks/> ([`microsoft/webui-benchmarks`](https://github.com/microsoft/webui-benchmarks)) |
+| AI coding agent reference | [`docs/ai.md`](docs/ai.md) (<https://microsoft.github.io/webui/start/installation#ai-coding-agents>) |
+| Internal implementation benchmarks | [`BENCHMARKS.md`](BENCHMARKS.md) |
 
 ## Development
 
@@ -148,7 +156,7 @@ examples/    Example applications and integration samples
 
 ## Feedback and support
 
-WebUI is still in active development. We are not accepting unsolicited pull requests right now, but we do welcome well-documented issues:
+WebUI is an open-source framework built at Microsoft and used in Microsoft Edge, shipping versioned releases. We are not accepting unsolicited pull requests right now, but we do welcome well-documented issues:
 
 | Need | Where to go |
 |------|-------------|

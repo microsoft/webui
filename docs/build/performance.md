@@ -6,8 +6,8 @@ description: Budget WebUI server rendering, browser code, state payloads, and DO
 
 WebUI moves template parsing and expression compilation to build time, then
 renders the compiled protocol with request state. This page is a practical
-optimization guide, not a cross-framework ranking. For the historical dataset
-and its limitations, see [Benchmarks](/reference/benchmarks/).
+optimization guide, not a cross-framework ranking. For the uniform official
+campaign and its methodological limits, see [Benchmarks](/reference/benchmarks/).
 
 Start by measuring your application. Then reduce the state, JavaScript, or DOM
 work responsible for its bottleneck.
@@ -49,6 +49,24 @@ increment(): void {
 Removing unnecessary decorators can reduce projected state and client
 bookkeeping. Scriptless HTML still has transfer, parsing, layout, paint, and
 memory costs.
+
+## Client runtime bundle budgets
+
+WebUI enforces production bundle ceilings in CI (minified ESM,
+`__WEBUI_DEV__ = false`) so runtime growth is caught before release:
+
+| Entry / mode | CI-enforced budget | Notes |
+| --- | --- | --- |
+| Scriptless SSR page | `0 B` | No browser runtime required |
+| Default buffered runtime (`startRuntime()` + `WebUIElement`) | `<= 89,350 B` raw / `<= 29,619 B` gzip | Includes Link, Style, and Module CSS handling (~28.9 KB gzip measured) |
+| Progressive streaming early bootstrap (`streaming.js`) | `<= 32 KiB` raw / `<= 11 KiB` gzip | Streams and gates checkpoints before the app bundle loads (~10.8 KiB gzip measured) |
+| Optional `<if lazy>` runtime (`lazy.js`) | `<= 3,100 B` Brotli added | Added over the buffered runtime only when lazy template packs are used |
+| Component-assets startup (`--emit-component-assets`) | `<= 94,500 B` raw / `<= 30,000 B` gzip (`<= 26,650 B` Brotli) | Startup graph for the component-assets app; deferred components load on demand |
+| Optional client router (`@microsoft/webui-delivery/router.js`) | Tree-shakeable by policy | JSON-only excludes NDJSON decoding, cache, actions, preloading, boundaries, and transitions (~11.1 KB gzip standalone; shares template/style code once with the framework) |
+
+Always set `__WEBUI_DEV__` to `false` and enable minification and tree-shaking
+in production builds so development diagnostics and unselected router or
+hydration coordinators are excluded.
 
 ## Project only the state hydration needs
 
@@ -132,20 +150,28 @@ straightforward.
 ## Choose Light and Shadow DOM deliberately
 
 Use Light DOM for shells, document layout, and large repeated surfaces where
-global CSS is intentional. It avoids per-root wrappers and lets one stylesheet
-serve the page.
+global CSS is intentional. It avoids per-root wrappers, reduces HTML response
+size, and lets one stylesheet serve the page. In the uniform official 100-todo
+campaign on the same Rust/Actix host, Light DOM vs Shadow DOM recorded
+`1,741.15` vs `1,396.8 req/s` complete, `1,569.3` vs `1,185.75 req/s`
+streaming, `118.64` vs `148.09 MiB` server peak RSS, `2.14` vs `2.47 MiB`
+post-GC JS heap, `42.4` vs `49.28 MiB` renderer private memory, and `52` vs
+`72 ms` LCP.
 
 Use Shadow DOM selectively when a component needs strong style isolation,
 slots, or host encapsulation. Every declarative Shadow root adds markup and
 style ownership work, so deeply repeated leaf components should earn that
 boundary.
 
-Use the same CSS strategy when comparing the two modes. Link CSS keeps
-stylesheets cacheable and avoids repeating complete CSS text in every Shadow
-root:
+Use the same CSS strategy when comparing the two modes. `--css link` (default)
+keeps stylesheets cacheable and avoids repeating complete CSS text in every
+Shadow root; `--css style` embeds CSS inline, and `--css module` uses CSS
+modules with an SSR fallback. Add `--css-bundle` with `link` or `style` to
+group compatible stylesheets into shared chunks (including bundled Light DOM
+CSS) without changing cascade order:
 
 ```bash
-webui build ./src --out ./dist --plugin webui --css link --dom light
+webui build ./src --out ./dist --plugin webui --css link --dom light --css-bundle
 webui build ./src --out ./dist-shadow --plugin webui --css link --dom shadow
 ```
 
@@ -163,28 +189,69 @@ See [post-render DOM work](/learn/interactivity#wait-for-affected-rendering).
 ## Prefer Rust on the hottest SSR path
 
 Supported hosts use the WebUI renderer, but host-side state preparation,
-serialization, native-boundary calls, and HTTP dispatch still cost time.
+serialization, native-boundary calls, JS runtime heap/GC, and HTTP dispatch
+still cost CPU and memory. Direct Rust rendering removes the host-to-native
+boundary and runs without a server-side JavaScript engine or garbage collector.
 
-When rendering is the measured bottleneck:
+When rendering throughput or server memory is the measured bottleneck:
 
-- load and index `protocol.bin` once
-- reuse the loaded immutable protocol and host resources where supported
-- reuse request-state shapes and buffers where safe
-- consider direct Rust rendering to avoid a host-to-native serialization step
+- load and index `protocol.bin` once and share the immutable `Protocol` across requests
+- reuse request-state shapes and output buffers where safe
+- prefer Light DOM (`--dom light`) on large repeated surfaces to avoid per-root Shadow markup and style overhead
+- render directly in Rust (`webui-handler`) to avoid host-to-native serialization and runtime GC overhead
 
-Node, Bun, Python, and other bindings remain useful when integration
-cost matters more than removing a host boundary. Measure cold and warm
-requests, including data access and serialization, with the deployment host
-you intend to run. A native renderer does not eliminate your host's own costs.
+### Official campaign measurements (Rust Light DOM)
 
-## Stream slow data, not already-fast pages
+In the uniform official 100-todo campaign
+([`microsoft/webui-benchmarks`](https://github.com/microsoft/webui-benchmarks)
+commit `aee2a043de24f124fd9dddae228285f5964f731a`, WebUI `3.0.4`, 1 CPU, 64
+connections, 1 x 20 s measured round per server mode; 10 isolated Chromium
+156.0.8078.4 desktop runs), `WebUI / Light DOM / Rust / Actix` recorded:
+
+| Metric | Rust Light DOM (`webui-rust-actix`) | Context in the same campaign |
+| --- | --- | --- |
+| Complete SSR throughput | **1,741.15 req/s** (`42.48 ms` p95) | `0.58 ms/req` CPU; `118.64 MiB` peak RSS (`68.19 MiB` load-delta RSS) |
+| Streaming SSR throughput | **1,569.3 req/s** (`44.62 ms` p95) | Retains **90.1%** of complete RPS; `0.64 ms/req` CPU; `130.48 MiB` peak RSS; **36.19 MiB** streaming load-delta RSS |
+| Browser JS heap (post-GC) | **2.14 MiB** | Tied lowest across Light DOM WebUI hosts (10 isolated runs) |
+| Browser renderer private memory | **42.4 MiB** | 8/10 isolated runs (2 unavailable) |
+| Browser pre-interaction LCP | **52 ms** | Unthrottled lab measurement across 10 isolated runs |
+
+Compared with Node (`556.5 req/s` complete, `293.7 MiB` peak RSS) and Bun
+(`685.65 req/s` complete, `167.07 MiB` peak RSS) running the same Light DOM
+protocol in the same campaign, keeping rendering inside Rust delivered higher
+throughput and substantially lower server RSS while keeping browser JS heap
+(`2.14 MiB`) and LCP (`52 ms`) matched. See the full 15-configuration tables
+and sampling limits on the [benchmark page](/reference/benchmarks/).
+
+Node, Bun, Python, .NET, and Go bindings remain useful when backend
+integration cost matters more than removing a host boundary. Measure cold and
+warm requests, including data access and serialization, with the deployment
+host you intend to run. A native renderer does not eliminate your host's own
+costs.
+
+<span id="stream-slow-data-not-already-fast-pages"></span>
+
+## Stream slow data with bounded memory
 
 Progressive boundaries help when data dependencies complete at different
-times. They do not make a small, warm, buffered render intrinsically cheaper.
+times. They do not make a small, warm, buffered render intrinsically cheaper,
+so keep already-fast pages buffered when one render completes immediately.
 
-Use `<boundary>` when early shell bytes or independently resolving regions
-improve user-visible completion. Keep ordinary pages buffered when one render
-already completes quickly.
+When you do stream, WebUI is built to avoid the throughput collapse and memory
+growth common in document-buffering SSR streams:
+
+- `StreamingResponse` writes completed chunks directly into a flush-capable,
+  backpressured writer rather than buffering the entire response in memory.
+- Across `<boundary>` checkpoints, the session retains only a bounded
+  projection of parent state instead of cloning the whole state tree on every
+  resume.
+- On the browser, `@microsoft/webui-framework/streaming.js` keeps early
+  bootstrap within `<= 32 KiB` raw / `<= 11 KiB` gzip (~10.8 KiB gzip measured)
+  and hydrates completed regions before slower parent sections finish.
+- In the official campaign above, Rust Light DOM streaming retained **90.1%**
+  of complete throughput (**1,569.3 req/s** at `44.62 ms` p95, `0.64 ms/req`
+  CPU) while adding only **36.19 MiB** load-delta RSS under 64 concurrent
+  connections.
 
 For Rust streaming integrations, move freshly loaded state into
 `StreamingResponse::start` and `resume` when the caller no longer needs it.
@@ -230,10 +297,15 @@ not establish real-user Core Web Vitals compliance.
 
 ## Evidence and benchmarks
 
-The dedicated [benchmark page](/reference/benchmarks/) preserves the available dataset as
-historical, limited evidence. It discloses the single measured server round,
-ten browser navigations, selectively refreshed WebUI rows, and missing public
-provenance. Do not use it as proof of a current framework winner.
+The dedicated [benchmark page](/reference/benchmarks/) publishes the uniform
+official campaign from
+[microsoft/webui-benchmarks](https://github.com/microsoft/webui-benchmarks):
+all 15 configurations measured from one clean source revision against released
+WebUI 3.0.4. It discloses the single 20-second measured server round per
+response mode, 10 isolated Chromium desktop runs per configuration, partial
+renderer-private sample counts, and 128-connection saturation probe warnings.
+Do not treat one server round as statistical proof of a universal framework
+winner.
 
 A publishable comparison needs inspectable source and revisions, versions,
 environment, workload, response mode, sample counts, uncertainty, exclusions,

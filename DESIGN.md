@@ -366,13 +366,15 @@ local cache collection invalidates older inventory acknowledgements without
 turning template retention into a cache of application state.
 The router waits for resource readiness and reconciles
 changed route levels while preserving
-unchanged parents. It may fall back to document navigation when client-side
+unchanged parents, with optional `keep-alive` route preservation retaining
+mounted route DOM and local state across navigations. It may fall back to document navigation when client-side
 mounting cannot complete. Partial responses can be complete JSON or an NDJSON
 pair that sends chain/templates first and state later; neither is the
 progressive HTML streaming protocol. Delivery registers the same compiled
 template plans as SSR without interpreting them. A bounded record reader owns framing and
 body cancellation; the route adapter owns positional state and commit ordering.
 JSON-only navigation does not import that record reader. Cache tags, mutation invalidation,
+client `static loader()` and `static action()` hooks,
 pending/error components, and speculative preloading are optional router
 features, not dependencies of the SSR handler.
 
@@ -455,6 +457,15 @@ values, but property callbacks wait for connection and this component's own
 DOM and refs. Live callbacks remain synchronous, while template updates
 coalesce independently. Disconnect pauses authored effects without losing the
 state needed to reconcile on reconnect.
+
+Event bindings attach directly to their bound elements rather than delegating
+through a global or per-block root listener, preserving native `currentTarget`,
+`stopPropagation()`, and non-bubbling events. Each binding uses a shared
+`EventListenerObject` dispatch function without per-binding closures, tracks
+listeners in an exact-capacity array per template block, and removes every
+owned listener deterministically on block teardown or component disconnect.
+Root host listeners on an open Shadow root provide an opt-in single-listener
+path for bubbling, composed events across large repeated lists.
 
 One browser render scheduler owns the queue of ready component updates and
 drains their synchronous consequences in the same microtask. Resource-gated
@@ -727,6 +738,9 @@ engineering another; they are not public application-authoring guides.
 | Host APIs and examples | `docs/build/integrations/`, `docs/reference/cli/`, package READMEs, `examples/` |
 | Native SDK distribution and compatibility | [`specs/native-sdk.md`](specs/native-sdk.md), `xtask/src/publish_sdk.rs` |
 | Native application tooling, resources, and checker distribution | [`specs/native-toolchain.md`](specs/native-toolchain.md), `crates/webui-cli/src/commands/app/` |
+| AI authoring reference and agent skill | [`docs/ai.md`](docs/ai.md), `ai/SKILL.md`, `webui-reference` skill |
+| Performance guidance and CI client bundle budgets | [`docs/build/performance.md`](docs/build/performance.md), `packages/webui-delivery/src/bundle-boundaries.test.ts` |
+| Official cross-framework benchmarks | [`docs/reference/benchmarks.md`](docs/reference/benchmarks.md), <https://github.com/microsoft/webui-benchmarks> |
 
 Tests at each boundary are the executable compatibility checks. Add focused
 tests when behavior changes, including producer/consumer parity for binary
