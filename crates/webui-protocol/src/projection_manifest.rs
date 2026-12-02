@@ -6,6 +6,7 @@
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -448,6 +449,217 @@ fn append_record(output: &mut String, label: &str, fields: &[&str]) {
 fn hash_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     crate::build_hash::format_sha256(digest.as_slice())
+}
+
+/// Canonical classification of one module in an analysis hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisModuleKind {
+    /// Physical source file.
+    File,
+    /// Bundler-synthesized virtual module.
+    Virtual,
+    /// Non-JavaScript / opaque asset.
+    Opaque,
+}
+
+impl AnalysisModuleKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Virtual => "virtual",
+            Self::Opaque => "opaque",
+        }
+    }
+}
+
+/// Borrowed import edge for canonical `analysisHash` encoding.
+#[derive(Debug, Clone)]
+pub struct AnalysisImportRecord<'a> {
+    /// Authored import specifier.
+    pub specifier: &'a str,
+    /// Canonical resolved target identity, or empty for unresolved externals.
+    pub target: Cow<'a, str>,
+    /// Whether the bundler kept this dependency external.
+    pub external: bool,
+    /// Whether this edge is a dynamic import.
+    pub dynamic: bool,
+    /// Owning package established by the adapter, or empty.
+    pub package_name: &'a str,
+}
+
+/// Borrowed module record for canonical `analysisHash` encoding.
+#[derive(Debug, Clone)]
+pub struct AnalysisModuleRecord<'a> {
+    /// Canonical manifest identity (`path` or `virtual:<hex>`).
+    pub identity: &'a str,
+    /// Classification of the module.
+    pub kind: AnalysisModuleKind,
+    /// Owning package, or empty.
+    pub package_name: &'a str,
+    /// Original source SHA-256 hash or `"virtual"`.
+    pub input_hash: &'a str,
+    /// Explicit script syntax override (`"js"`, `"jsx"`, `"ts"`, `"tsx"`).
+    pub syntax: Option<&'a str>,
+    /// Authored import edges reported by the bundler.
+    pub imports: Vec<AnalysisImportRecord<'a>>,
+}
+
+/// Normalized graph and output membership inputs for canonical `analysisHash`.
+#[derive(Debug, Clone)]
+pub struct AnalysisHashInput<'a> {
+    /// Canonical entry identities.
+    pub entries: Vec<&'a str>,
+    /// Normalized module records.
+    pub modules: Vec<AnalysisModuleRecord<'a>>,
+    /// Output keys paired with their contributing canonical module identities.
+    pub memberships: Vec<(&'a str, Vec<&'a str>)>,
+}
+
+/// Compute the canonical `sha256:...` digest for a byte slice.
+#[must_use]
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    hash_bytes(bytes)
+}
+
+/// Encode a virtual module name as `virtual:<lowercase-hex>`.
+#[must_use]
+pub fn encode_virtual_key(name: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = name.as_bytes();
+    let mut output = String::with_capacity("virtual:".len() + bytes.len() * 2);
+    output.push_str("virtual:");
+    for byte in bytes {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    output
+}
+
+/// Compute the canonical `analysisHash` shared by all projection producers.
+#[must_use]
+pub fn compute_analysis_hash(mut input: AnalysisHashInput<'_>) -> String {
+    let mut digest = Sha256::new();
+    let mut len_buf = String::with_capacity(24);
+    input.entries.sort_unstable();
+    let entry_count = input.entries.len().to_string();
+    write_hash_record(&mut digest, &mut len_buf, "entries", [entry_count.as_str()]);
+    for entry in &input.entries {
+        write_hash_record(&mut digest, &mut len_buf, "entry", [*entry]);
+    }
+
+    input.modules.sort_unstable_by_key(|module| module.identity);
+    let module_count = input.modules.len().to_string();
+    write_hash_record(
+        &mut digest,
+        &mut len_buf,
+        "modules",
+        [module_count.as_str()],
+    );
+    for module in &mut input.modules {
+        write_module_hash_record(&mut digest, &mut len_buf, module);
+    }
+
+    input
+        .memberships
+        .sort_unstable_by_key(|(output, _)| *output);
+    let membership_count = input.memberships.len().to_string();
+    write_hash_record(
+        &mut digest,
+        &mut len_buf,
+        "memberships",
+        [membership_count.as_str()],
+    );
+    for (output, members) in &mut input.memberships {
+        members.sort_unstable();
+        let member_count = members.len().to_string();
+        write_hash_record(
+            &mut digest,
+            &mut len_buf,
+            "membership",
+            [*output, member_count.as_str()]
+                .into_iter()
+                .chain(members.iter().copied()),
+        );
+    }
+    crate::build_hash::format_sha256(digest.finalize().as_slice())
+}
+
+fn write_module_hash_record(
+    digest: &mut Sha256,
+    len_buf: &mut String,
+    module: &mut AnalysisModuleRecord<'_>,
+) {
+    module.imports.sort_unstable_by(|left, right| {
+        let left_kind = if left.dynamic { "dynamic" } else { "static" };
+        let right_kind = if right.dynamic { "dynamic" } else { "static" };
+        (
+            left.specifier,
+            left.target.as_ref(),
+            left.external,
+            left_kind,
+            left.package_name,
+        )
+            .cmp(&(
+                right.specifier,
+                right.target.as_ref(),
+                right.external,
+                right_kind,
+                right.package_name,
+            ))
+    });
+    let edge_count = module.imports.len().to_string();
+    digest.update(b"module");
+    for field in [
+        module.identity,
+        module.kind.as_str(),
+        module.package_name,
+        module.input_hash,
+        edge_count.as_str(),
+    ] {
+        write_hash_field(digest, len_buf, field);
+    }
+    for edge in &module.imports {
+        let boundary = if edge.external {
+            "external"
+        } else {
+            "internal"
+        };
+        let kind = if edge.dynamic { "dynamic" } else { "static" };
+        for field in [
+            edge.specifier,
+            edge.target.as_ref(),
+            boundary,
+            kind,
+            edge.package_name,
+        ] {
+            write_hash_field(digest, len_buf, field);
+        }
+    }
+    digest.update(b"\n");
+    if let Some(syntax) = module.syntax {
+        write_hash_record(digest, len_buf, "syntax", [module.identity, syntax]);
+    }
+}
+
+fn write_hash_record<'a>(
+    digest: &mut Sha256,
+    len_buf: &mut String,
+    name: &str,
+    fields: impl IntoIterator<Item = &'a str>,
+) {
+    digest.update(name.as_bytes());
+    for field in fields {
+        write_hash_field(digest, len_buf, field);
+    }
+    digest.update(b"\n");
+}
+
+fn write_hash_field(digest: &mut Sha256, len_buf: &mut String, value: &str) {
+    use std::fmt::Write as _;
+    len_buf.clear();
+    let _ = write!(len_buf, "{}:", value.len());
+    digest.update(len_buf.as_bytes());
+    digest.update(value.as_bytes());
 }
 
 /// Whether a value is exactly `sha256:` plus 64 lowercase hex characters.

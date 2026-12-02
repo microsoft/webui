@@ -2511,7 +2511,6 @@ dependencies = [
  "rolldown_error",
  "serde",
  "serde_json",
- "sha2",
  "string_wizard",
  "tempfile",
  "thiserror",

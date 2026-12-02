@@ -13,7 +13,7 @@ npm install @microsoft/webui
 The package automatically installs the correct platform-specific native binary
 for your OS and architecture (Windows, macOS, Linux - x64 and arm64).
 `@microsoft/webui` loads the handler addon only when used.
-`@microsoft/webui/build.js` loads the separate template/browser compiler addon.
+`@microsoft/webui/build.js` loads the separate template compiler addon.
 One installation includes both, but a rendering server does not load the
 compiler or Oxc. Each API surfaces loading errors directly. It never
 falls back to a subprocess. Use the `webui` CLI explicitly for filesystem

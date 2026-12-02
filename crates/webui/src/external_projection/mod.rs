@@ -7,11 +7,14 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use webui_projection::{Import, Module, ModuleGraph, ScriptSyntax};
 use webui_protocol::projection_manifest::{
-    is_canonical_file_key, is_sha256, ProjectionAdapter, ProjectionManifest, MAX_ROOT_PARENTS,
+    encode_virtual_key, is_canonical_file_key, is_sha256, sha256_bytes, ProjectionAdapter,
+    ProjectionManifest, MAX_ROOT_PARENTS,
 };
 
 mod manifest;
 mod resources;
+#[cfg(test)]
+mod tests;
 
 const SCHEMA: &str = "webui.projection-input/v1";
 const INPUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -36,7 +39,10 @@ pub enum ExternalProjectionError {
         key: String,
     },
     /// A physical artifact cannot be read.
-    #[error("could not read projection artifact {}: {source}", path.display())]
+    #[error(
+        "PROJ-M001: could not read projection artifact {}: {source}; ensure the project directory, manifest parent directory, and all declared physical inputs and outputs exist and are readable",
+        path.display()
+    )]
     Read {
         /// Artifact that failed.
         path: PathBuf,
@@ -151,10 +157,9 @@ pub fn compile_projection(json: &str) -> Result<ExternalProjection, ExternalProj
         .modules
         .keys()
         .map(|id| {
-            let key = id.strip_prefix('\0').map_or_else(
-                || id.clone(),
-                |name| manifest::hex("virtual:", name.as_bytes()),
-            );
+            let key = id
+                .strip_prefix('\0')
+                .map_or_else(|| id.clone(), encode_virtual_key);
             (id.as_str(), key)
         })
         .collect();
@@ -239,7 +244,7 @@ fn capture_graph(
             }
             if let Some(source) = &module.source {
                 remaining = charge(source.len(), remaining)?;
-                hashes.insert(id.to_owned(), manifest::hash(source.as_bytes()));
+                hashes.insert(id.to_owned(), sha256_bytes(source.as_bytes()));
             } else {
                 hashes.insert(id.to_owned(), "virtual".into());
             }
@@ -259,7 +264,7 @@ fn capture_graph(
             remaining = charge(bytes.len(), remaining)?;
             verify_hash(
                 &expected,
-                &manifest::hash(&bytes),
+                &sha256_bytes(&bytes),
                 id,
                 crate::projection::codes::STALE_INPUT,
             )?;

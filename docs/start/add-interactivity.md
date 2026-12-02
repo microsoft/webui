@@ -14,7 +14,7 @@ Continue in the `hello-webui` project from
 ## Install the browser runtime
 
 The CLI renders HTML. Interactive components also need the browser runtime.
-The WebUI native compiler bundles their TypeScript:
+This lesson uses esbuild to bundle their TypeScript:
 
 <webui-press-tabs sync="package-manager" storage="local">
 <webui-press-tab slot="tab" value="npm" active>npm</webui-press-tab>
@@ -55,8 +55,9 @@ bun add --dev esbuild
 </webui-press-tab-panel>
 </webui-press-tabs>
 
-Keep WebUI packages on matching releases. No separate JavaScript compiler peer
-is required.
+Keep WebUI packages on matching releases. This lesson installs esbuild to
+bundle the browser entry; WebUI itself does not require a specific JavaScript
+bundler or compiler peer.
 
 ## Add a button and its handler
 
@@ -130,7 +131,8 @@ import './my-counter/my-counter.js';
 startRuntime();
 ```
 
-The `.js` import is intentional: the native compiler resolves it to the TypeScript source.
+The `.js` import is intentional: esbuild and WebUI's automatic source
+projection resolve it to the TypeScript source.
 `startRuntime()` registers the imported component and starts hydration.
 
 Replace the entry template with this complete file:

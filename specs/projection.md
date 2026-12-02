@@ -49,9 +49,11 @@ No modulepreloads are derived from source evidence.
 The adapter reports the bundler's resolved module graph, exact authored import
 edges and resolved targets, final output-to-input membership after tree shaking,
 and the bytes of every physical output. It must not infer membership from output
-text or let the compiler resolve modules a second time. A component whose
-defining module is absent from all final outputs does not appear in the
-manifest. The compiler identifies only proven WebUI component declarations
+text or let the compiler resolve modules a second time. Registration discovery
+and diagnostics are scoped to modules retained in final outputs while the full
+graph remains available for resolving classes, bases, and decorators; a
+component whose registration module is absent from all final outputs does not
+appear in the manifest. The compiler identifies only proven WebUI component declarations
 and exact state keys; an unproven scripted component is a build error when
 manifests are selected.
 
@@ -180,7 +182,8 @@ property names**, not renamed HTML attribute names, to the exact key set.
 Unrelated decorators are ignored, but ambiguous framework decorators,
 unresolved bases, and unsupported reactive property forms fail the build
 instead of emitting a guessed or partial manifest. A proven empty key set is
-valid. The final output-membership check then excludes tree-shaken classes.
+valid. Registration sites in tree-shaken modules are excluded while the full
+graph stays available for resolving retained classes and decorators.
 
 ### Class-factory inheritance
 

@@ -396,7 +396,10 @@ test('external watch rebuilds real edits, retains development output and recover
   process.argv = [...original, '--watch'];
   let context;
   try {
-    const built = await fixture(t);
+    const frameworkEntry = fileURLToPath(new URL('../packages/webui-framework/dist/index.js', import.meta.url));
+    const built = await fixture(t, {
+      aliases: { '@microsoft/webui-framework': frameworkEntry },
+    });
     context = built.result;
     const output = path.join(built.root, 'dist/index.js');
     const source = path.join(built.root, 'src/index.js');
@@ -415,6 +418,17 @@ test('external watch rebuilds real edits, retains development output and recover
     assert.equal(await readFile(output, 'utf8'), rewritten.code, 'failed edits preserve the last good output');
     assert.equal(await readFile(path.join(built.root, 'dist/webui-projection.json'), 'utf8'), rewritten.proof);
 
+    await writeFile(source, [
+      "import { WebUIElement } from '@microsoft/webui-framework';",
+      'class FirstCard extends WebUIElement {}',
+      'class SecondCard extends WebUIElement {}',
+      "FirstCard.define('dup-card');",
+      "SecondCard.define('dup-card');",
+    ].join('\n'));
+    await assert.rejects(context.rebuild(), /PROJ-C010/);
+    assert.equal(await readFile(output, 'utf8'), rewritten.code, 'failed projection restores the last good output');
+    assert.equal(await readFile(path.join(built.root, 'dist/webui-projection.json'), 'utf8'), rewritten.proof);
+
     await writeFile(source, 'export const calculate = value => value + 3;');
     const recovered = await publishedWatchOutput(built.root, rewritten.code);
     const repaired = await import(`${pathToFileURL(output).href}?repaired`);
@@ -424,6 +438,50 @@ test('external watch rebuilds real edits, retains development output and recover
     process.argv = original;
     await context?.dispose();
   }
+});
+
+test('external projection refuses to overwrite an existing non-manifest file', async t => {
+  const root = await sourceFixture(t);
+  const configPath = path.join(root, 'tsconfig.json');
+  const configText = '{"compilerOptions":{"target":"ES2022"}}';
+  await writeFile(configPath, configText);
+  await assert.rejects(runWebUIClientBuild({
+    project: workspaceRoot,
+    entries: { index: path.join(root, 'src/index.js') },
+    outDir: path.join(root, 'dist'),
+    manifestPath: configPath,
+  }), /non-manifest/);
+  assert.equal(await readFile(configPath, 'utf8'), configText);
+  await assert.rejects(readFile(path.join(root, 'dist/index.js')), { code: 'ENOENT' });
+});
+
+test('external projection preserves framework provenance for copied framework aliases without package metadata', async t => {
+  const root = await sourceFixture(t);
+  const copiedDir = path.join(root, 'copied-framework');
+  await mkdir(copiedDir, { recursive: true });
+  await writeFile(path.join(copiedDir, 'helpers.js'), 'export function observable() {}');
+  await writeFile(
+    path.join(copiedDir, 'index.js'),
+    "export { observable } from './helpers.js'; export class WebUIElement { static define() {} }",
+  );
+  await writeFile(
+    path.join(root, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } }),
+  );
+  const component = path.join(root, 'src/copied-card.ts');
+  await writeFile(component, [
+    "import { WebUIElement, observable } from '@microsoft/webui-framework';",
+    'export class CopiedCard extends WebUIElement { @observable count = 0; }',
+    "CopiedCard.define('copied-card');",
+  ].join('\n'));
+  const result = await runWebUIClientBuild({
+    project: workspaceRoot,
+    entries: { index: component },
+    outDir: path.join(root, 'dist'),
+    tsconfig: path.join(root, 'tsconfig.json'),
+    aliases: { '@microsoft/webui-framework': path.join(copiedDir, 'index.js') },
+  });
+  assert.deepEqual(result.manifest.components['copied-card']?.hydrationKeys, ['count']);
 });
 
 test('production emits no orphan hydration diagnostic chunks', async t => {

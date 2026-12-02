@@ -47,6 +47,8 @@ fn diagnostic(module: &str, code: &'static str, help: impl Into<String>) -> Proj
 pub struct ComponentSurface {
     /// Physical module defining the class.
     pub module: String,
+    /// Module containing the `define(...)` registration call.
+    pub registration_module: String,
     /// Property names required for initial hydration.
     pub hydration_keys: BTreeSet<String>,
     /// Property names required for client navigation.
@@ -66,6 +68,23 @@ pub fn analyze(graph: &ModuleGraph) -> Result<BTreeMap<String, ComponentSurface>
     }
 }
 
+/// Prove component declarations whose registration modules survived in final outputs.
+///
+/// Keeps the full `graph` available for resolving classes, bases, factories, and
+/// decorators while restricting registration discovery and registration diagnostics
+/// to `retained_modules`.
+pub fn analyze_retained(
+    graph: &ModuleGraph,
+    retained_modules: &BTreeSet<&str>,
+) -> Result<BTreeMap<String, ComponentSurface>, ProjectionError> {
+    let report = resolve::Compiler::new(graph).analyze_retained(Some(retained_modules));
+    if report.diagnostics.is_empty() {
+        Ok(report.components)
+    } else {
+        Err(ProjectionError(report.diagnostics))
+    }
+}
+
 /// Analysis results and the exact modules parsed for build profiling.
 pub struct AnalysisReport {
     /// Proven component declarations.
@@ -78,7 +97,7 @@ pub struct AnalysisReport {
 
 /// Analyze a graph while reporting actual parser work without retaining ASTs.
 pub fn analyze_with_report(graph: &ModuleGraph) -> AnalysisReport {
-    resolve::Compiler::new(graph).analyze()
+    resolve::Compiler::new(graph).analyze_retained(None)
 }
 
 /// An authored specifier paired with the bundler's actual resolution.
