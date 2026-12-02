@@ -153,8 +153,8 @@ catalogs:
       specifier: ^0.28.2
       version: 0.28.2
     terser:
-      specifier: ^5.51.2
-      version: 5.51.2
+      specifier: ^5.51.3
+      version: 5.51.4
     tslib:
       specifier: ^2.8.1
       version: 2.8.1
@@ -174,7 +174,7 @@ importers:
         version: 1.63.0
       terser:
         specifier: 'catalog:'
-        version: 5.51.2
+        version: 5.51.4
 
   docs:
     dependencies:
@@ -1498,8 +1498,8 @@ packages:
     resolution: {integrity: sha512-MvjXzkz/BOfyVDkG0oFOtBxHX2u3gKbMHIF/dXblZsgD3BWOFLmHovIpZY7BykJdAjcqRCBi1WYBNdEC9yI7vg==}
     engines: {node: '>= 8.0'}
 
-  terser@5.51.2:
-    resolution: {integrity: sha512-bWnjSNscmuI+GJze6ZupnHP8G/cTcsJF+bXCeQknk2SHQsgbNJnLrqiH9jZ2W4STPVXH2mDKKRX3iwPhc9Cn/Q==}
+  terser@5.51.4:
+    resolution: {integrity: sha512-VPi1CkDvCWLGUVIToctNBG+NdHbSXwOPjHJnQ3pdB0XknaldnI76wSkAFOGxV2ZdkzOP5d6gpQ5c58XvDghRvw==}
     engines: {node: '>=10'}
     hasBin: true
 
@@ -2269,7 +2269,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  terser@5.51.2:
+  terser@5.51.4:
     dependencies:
       '@jridgewell/source-map': 0.3.11
       acorn: 8.19.0
