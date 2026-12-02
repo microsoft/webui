@@ -56,7 +56,6 @@ import type {
   TemplateMeta,
   TemplateBlockMeta,
   TemplateBlockReference,
-  CompiledAttrMeta,
   CompiledAttrPart,
   CompiledCondition,
   CompiledTextRunMeta,
@@ -116,12 +115,12 @@ import { isComponentStyleMarker } from './element/style-markers.js';
 import {
   componentStyleRuntime,
   requireComponentStyleRuntime,
+  styleTargetFor,
 } from './element/style-runtime.js';
 import {
   ATTR_KIND_BOOLEAN,
   ATTR_KIND_COMPLEX,
   ATTR_KIND_TEMPLATE,
-  hasNativeLiveProperty,
 } from './element/types.js';
 import { templateHasRoot } from './template-roots.js';
 import { templateAttributes, templateRootForAttribute } from './attribute-name.js';
@@ -171,13 +170,21 @@ interface PendingSlot {
   parent: Node;
   before: Node | null;
   order: number;
-  node: Node;
+  node: Node | undefined;
   /** Paired raw-HTML end anchor. */
   end?: Comment;
 }
 
 function comparePendingSlots(left: PendingSlot, right: PendingSlot): number {
   return left.order - right.order;
+}
+
+function pendingSlot(elements: readonly (Node | undefined)[], slot: TemplateSlot): PendingSlot | undefined {
+  const [index, before, order = 0] = slot;
+  const parent = elements[index];
+  if (parent && (parent.nodeType === 1 || parent.nodeType === 11)) {
+    return { parent, before: parent.childNodes[before] ?? null, order, node: undefined };
+  }
 }
 
 /**
@@ -200,7 +207,7 @@ function insertPendingSlots(
   }
   for (let i = 0; i < count; i++) {
     const slot = slots[i];
-    slot.parent.insertBefore(slot.node, slot.before);
+    slot.parent.insertBefore(slot.node!, slot.before);
     if (slot.end) slot.parent.insertBefore(slot.end, slot.before);
   }
 }
@@ -274,12 +281,24 @@ function getTextMarkerBoundaries(meta: TemplateBlockMeta, texts: CompiledTextRun
 
 const EMPTY_ARR: never[] = [];
 const EMPTY_SET: ReadonlySet<string> = new Set<string>();
+const MISSING_TEMPLATE = 'template metadata is unavailable';
+const ancestorReleaseQueue: TemplateElement[] = [];
+let ancestorReleaseIndex = 0;
+let ancestorReleaseActive = false;
 /** Branded single-key state writer used by framework bindings, not public duck typing. */
 const WEBUI_SET_STATE_KEY = Symbol.for('microsoft.webui.setStateKey');
 /** Branded fatal-stream cleanup hook, invoked before `data-ws` is removed. */
 const STREAMING_BOUNDARY_ABANDON = Symbol.for('microsoft.webui.boundaryAbandon');
 
-const pendingAncestorDescendants = new WeakMap<Element, TemplateElement[]>();
+/** Ancestor-barrier deferral record: `[ancestor, hasBoundaryState, boundaryState]`. */
+type AncestorDeferral = [
+  ancestor: Element | undefined,
+  hasBoundaryState: boolean,
+  boundaryState: Record<string, unknown> | undefined,
+];
+
+const ancestorDeferrals = new WeakMap<TemplateElement, AncestorDeferral>();
+const deferredDescendants = new WeakMap<Element, TemplateElement[]>();
 
 interface PendingParentState {
   readonly values: Record<string, unknown>;
@@ -462,12 +481,6 @@ const HYDRATION_NOTIFIED = 2;
  * reachable runtime.
  */
 export class TemplateElement extends HTMLElement {
-  private static readonly $defaultFinalizer = TemplateElement.prototype.$finalize;
-  private static readonly $defaultUpdater = TemplateElement.prototype.$updateInstance;
-  private static readonly $ancestorReleaseQueue: TemplateElement[] = [];
-  private static $ancestorReleaseIndex = 0;
-  private static $ancestorReleaseActive = false;
-
   private $root: TemplateInstance | null = null;
   private $meta?: TemplateMeta;
   declare private $retainedFragments: Set<TemplateBlockMeta> | undefined;
@@ -479,14 +492,6 @@ export class TemplateElement extends HTMLElement {
   private $mountPhase = 0;
   private $deferredSSR = false;
   private $activatingDeferredSSR = false;
-  declare private $deferredAncestor: TemplateElement | undefined;
-  declare private $pendingAncestor: Element | undefined;
-  declare private $deferredDescendants: TemplateElement[] | undefined;
-  declare private $deferredByAncestor: boolean | undefined;
-  declare private $ancestorBoundaryState:
-    | Record<string, unknown>
-    | undefined;
-  declare private $hasAncestorBoundaryState: boolean | undefined;
   /** True once a repeat produced an SSR item scope whose collection state is
    *  absent on the client. Only these instances need the per-binding
    *  scope-known walk in `$updateInstance`; authored components never set this,
@@ -562,7 +567,7 @@ export class TemplateElement extends HTMLElement {
     // coordinator publish completion while this root remained inert.
     const meta = this.$templateMeta();
     if (!meta) {
-      blockRenderWork(this, 'template metadata is unavailable');
+      blockRenderWork(this, MISSING_TEMPLATE);
       return ACTIVATION_MISSING_TEMPLATE;
     }
     this.$meta = meta;
@@ -572,17 +577,14 @@ export class TemplateElement extends HTMLElement {
       this.$installStyles(meta);
       return ACTIVATION_STATIC_HOST_OPT_OUT;
     }
-    const ancestor = this.$nearestHydrationBarrier(bypassAncestor);
+    const ancestor = nearestHydrationBarrier(this, bypassAncestor);
     if (ancestor) {
-      this.$deferredByAncestor = true;
-      this.$ancestorBoundaryState = state;
-      this.$hasAncestorBoundaryState = true;
-      this.$registerWithHydrationBarrier(ancestor);
+      registerHydrationBarrier(this, ancestor, true, state);
       return ACTIVATION_ANCESTOR_BARRIER;
     }
     // A root re-activated after its barrier lifted must not keep the stale
     // registration; the boundary state it carried is superseded by `state`.
-    if (this.$deferredByAncestor) this.$clearAncestorDeferral();
+    clearAncestorDeferral(this);
     this.$activatingDeferredSSR = true;
     try {
       this.$activateDeferredSSR(state);
@@ -594,26 +596,13 @@ export class TemplateElement extends HTMLElement {
 
   /** Clear element-owned streaming deferral after a fatal stream failure. */
   [STREAMING_BOUNDARY_ABANDON](): void {
-    this.$clearAncestorDeferral();
-    this.$abandonDeferredDescendants();
+    clearAncestorDeferral(this);
+    abandonDeferredDescendants(this);
     this.$deferredSSR = false;
     this.$activatingDeferredSSR = false;
     this.$ready = false;
     this.$preReadyWrites = null;
     if (this.$deferredWrites) this.$deferredWrites = undefined;
-  }
-
-  /**
-   * Drop any registration behind an ancestor hydration barrier.
-   *
-   * Shared by abandon, destroy, and re-activation so the four pieces of
-   * barrier bookkeeping can never be cleared partially.
-   */
-  private $clearAncestorDeferral(): void {
-    this.$detachDeferredAncestor();
-    this.$deferredByAncestor = undefined;
-    this.$ancestorBoundaryState = undefined;
-    this.$hasAncestorBoundaryState = undefined;
   }
 
   /**
@@ -635,7 +624,6 @@ export class TemplateElement extends HTMLElement {
 
   connectedCallback(): void {
     const tag = this.tagName.toLowerCase();
-    this.$adoptPendingDescendants();
 
     if (this.$deferredSSR || (this.$hydrated && this.$root)) {
       this.$restoreConnection();
@@ -670,7 +658,7 @@ export class TemplateElement extends HTMLElement {
 
     const meta = this.$templateMeta();
     if (!meta) {
-      blockRenderWork(this, 'template metadata is unavailable');
+      blockRenderWork(this, MISSING_TEMPLATE);
       console.warn(
         `[WebUI] Template metadata for <${tag}> not found. ` +
         `Ensure the component is included in the SSR output or registered via __webui.templates.`,
@@ -681,23 +669,20 @@ export class TemplateElement extends HTMLElement {
     // Under WebUI's loading contract, deferred scripts run after parsing and
     // blocking scripts follow every component instance they may upgrade.
     // Mount synchronously so super.connectedCallback() is the hydration boundary.
-    if (this.$mountPhase) {
-      this.$mount(meta, false, undefined, false, true);
-    } else {
-      this.$mount(meta, false);
-    }
+    this.$mount(meta, false, undefined, false, !!this.$mountPhase);
   }
 
   private $restoreConnection(): void {
     if (this.$deferredSSR) {
       this.$ready = true;
-      if (this.$deferredByAncestor) {
-        const ancestor = this.$nearestHydrationBarrier();
+      const deferral = ancestorDeferrals.get(this);
+      if (deferral) {
+        const ancestor = nearestHydrationBarrier(this);
         if (ancestor) {
-          this.$registerWithHydrationBarrier(ancestor);
+          registerHydrationBarrier(this, ancestor, deferral[1], deferral[2]);
           return;
         }
-        this.$detachDeferredAncestor();
+        detachDeferredAncestor(this);
         this.$releaseAncestorBarrier();
       } else {
         this.$didDeferSSRHydration();
@@ -802,14 +787,13 @@ export class TemplateElement extends HTMLElement {
     this.$installStyles(meta, freshShadow, root);
 
     if (isSSR && !forceSSR && !reconnecting) {
-      const ancestor = this.$nearestHydrationBarrier();
+      const ancestor = nearestHydrationBarrier(this);
       if (ancestor) {
         this.$meta = meta;
         this.$deferredSSR = true;
-        this.$deferredByAncestor = true;
         this.$ready = true;
         this.$primeSSRStateForDeferral();
-        this.$registerWithHydrationBarrier(ancestor);
+        registerHydrationBarrier(this, ancestor);
         return;
       }
       if (this.$shouldDeferSSRHydration(meta)) {
@@ -848,7 +832,7 @@ export class TemplateElement extends HTMLElement {
         clientRoot = createStagingRoot(this.ownerDocument, meta);
         this.$root = freshShadow && !meta.tx && !meta.a && !meta.c && !meta.r &&
             !meta.eg && !meta.re && !meta.rf && !meta.f &&
-            this.$usesDefaultFinalizer() && this.$updateInstance === TemplateElement.$defaultUpdater
+            this.$usesDefaultFinalizer() && this.$updateInstance === defaultUpdater
           ? STATIC_CLIENT_VIEW
           : this.$wire(clientRoot, meta);
       }
@@ -968,17 +952,9 @@ export class TemplateElement extends HTMLElement {
     const styles = requireComponentStyleRuntime(tag, meta, owner);
     if (!styles) return;
     // Streamed static hosts call this without going through mount selection.
-    const shadow = root === undefined ? this.shadowRoot
-      : root.nodeType === 11 && 'host' in root ? root : null;
-    let styleTarget: Document | ShadowRoot;
-    if (shadow || (root === undefined && meta.sd)) {
-      styleTarget = shadow!;
-    } else {
-      const containingRoot = this.getRootNode();
-      styleTarget = containingRoot.nodeType === 11 && 'host' in containingRoot
-        ? containingRoot as ShadowRoot
-        : owner;
-    }
+    const styleTarget = root && root.nodeType === 11 && 'host' in root
+      ? root as ShadowRoot
+      : styleTargetFor(this);
     const installation = styles.install(tag, styleTarget, this, freshShadow, meta);
     if (installation) {
       void installation.catch((error) => {
@@ -989,7 +965,7 @@ export class TemplateElement extends HTMLElement {
 
   disconnectedCallback(): void {
     renderWork?.disconnect(this);
-    this.$detachDeferredAncestor();
+    detachDeferredAncestor(this);
     // Schedule teardown on microtask — if the element is re-connected
     // before then (e.g. repeat reconciliation), skip the cleanup.
     if (this.$root) {
@@ -1011,8 +987,8 @@ export class TemplateElement extends HTMLElement {
       this.$resetClientShadow = true;
     }
     if (!this.$root) {
-      this.$clearAncestorDeferral();
-      this.$abandonDeferredDescendants();
+      clearAncestorDeferral(this);
+      abandonDeferredDescendants(this);
       this.$deferredSSR = false;
       this.$ready = false;
       this.$hasUnknownScopes = false;
@@ -1117,161 +1093,12 @@ export class TemplateElement extends HTMLElement {
     return this.$meta ?? this.$templateMeta();
   }
 
-  /**
-   * Walk up to the nearest ancestor that must hydrate before this instance.
-   *
-   * `bypassAncestor` is an opt-in, coordinator-resolved escape hatch: exactly
-   * one occurrence of that element is stepped over, which is how an early
-   * streamed child hydrates ahead of the still-unfinished component host that
-   * encloses it. Every other barrier — including a second, outer one — is
-   * still honoured, so parent-first ordering holds.
-   */
-  private $nearestHydrationBarrier(
-    bypassAncestor?: Element,
-  ): Element | undefined {
-    let bypass = bypassAncestor;
-    let current: Element = this;
-    while (true) {
-      let parent: Element | null =
-        current.assignedSlot ?? current.parentElement;
-      if (!parent) {
-        const getRootNode = (
-          current as Element & { getRootNode?: () => Node }
-        ).getRootNode;
-        const root = typeof getRootNode === 'function'
-          ? getRootNode.call(current)
-          : null;
-        parent = typeof ShadowRoot !== 'undefined' &&
-          root instanceof ShadowRoot
-          ? root.host
-          : null;
-      }
-      if (!parent) return undefined;
-      if (parent === bypass) {
-        bypass = undefined;
-        current = parent;
-        continue;
-      }
-      if (parent instanceof TemplateElement) {
-        const parentMeta = parent.$meta ?? parent.$templateMeta();
-        if (parentMeta?.th) {
-          current = parent;
-          continue;
-        }
-        if (parent.$deferredSSR || !parent.$hydrated) return parent;
-      } else {
-        const parentMeta = getTemplate(parent.tagName.toLowerCase());
-        if (parentMeta && !parentMeta.th) return parent;
-      }
-      current = parent;
-    }
-  }
-
-  private $registerWithHydrationBarrier(ancestor: Element): void {
-    if (ancestor instanceof TemplateElement) {
-      ancestor.$registerDeferredDescendant(this);
-      return;
-    }
-
-    this.$detachDeferredAncestor();
-    this.$pendingAncestor = ancestor;
-    const descendants = pendingAncestorDescendants.get(ancestor);
-    if (descendants) {
-      descendants.push(this);
-    } else {
-      pendingAncestorDescendants.set(ancestor, [this]);
-    }
-  }
-
-  private $adoptPendingDescendants(): void {
-    const descendants = pendingAncestorDescendants.get(this);
-    if (!descendants) return;
-    pendingAncestorDescendants.delete(this);
-    for (let i = 0; i < descendants.length; i++) {
-      const descendant = descendants[i];
-      if (descendant.$pendingAncestor !== this) continue;
-      descendant.$pendingAncestor = undefined;
-      if (descendant.isConnected) this.$registerDeferredDescendant(descendant);
-    }
-  }
-
-  private $registerDeferredDescendant(descendant: TemplateElement): void {
-    if (descendant.$deferredAncestor === this) return;
-    descendant.$detachDeferredAncestor();
-    descendant.$deferredAncestor = this;
-    (this.$deferredDescendants ??= []).push(descendant);
-  }
-
-  private $detachDeferredAncestor(): void {
-    const pendingAncestor = this.$pendingAncestor;
-    if (pendingAncestor) {
-      this.$pendingAncestor = undefined;
-      const pending = pendingAncestorDescendants.get(pendingAncestor);
-      if (pending) {
-        const pendingIndex = pending.indexOf(this);
-        if (pendingIndex >= 0) pending.splice(pendingIndex, 1);
-        if (pending.length === 0) {
-          pendingAncestorDescendants.delete(pendingAncestor);
-        }
-      }
-    }
-
-    const ancestor = this.$deferredAncestor;
-    if (!ancestor) return;
-    this.$deferredAncestor = undefined;
-    const descendants = ancestor.$deferredDescendants;
-    if (!descendants) return;
-    const index = descendants.indexOf(this);
-    if (index >= 0) descendants.splice(index, 1);
-    if (descendants.length === 0) ancestor.$deferredDescendants = undefined;
-  }
-
-  private $releaseDeferredDescendants(): void {
-    const descendants = this.$deferredDescendants;
-    if (!descendants) return;
-    this.$deferredDescendants = undefined;
-    const queue = TemplateElement.$ancestorReleaseQueue;
-    for (let i = 0; i < descendants.length; i++) {
-      const descendant = descendants[i];
-      if (descendant.$deferredAncestor !== this) continue;
-      descendant.$deferredAncestor = undefined;
-      queue.push(descendant);
-    }
-    if (TemplateElement.$ancestorReleaseActive) return;
-
-    TemplateElement.$ancestorReleaseActive = true;
-    let errors: unknown[] | undefined;
-    try {
-      while (TemplateElement.$ancestorReleaseIndex < queue.length) {
-        const descendant = queue[TemplateElement.$ancestorReleaseIndex];
-        TemplateElement.$ancestorReleaseIndex++;
-        try {
-          descendant.$releaseAncestorBarrier();
-        } catch (error) {
-          (errors ??= []).push(error);
-        }
-      }
-    } finally {
-      queue.length = 0;
-      TemplateElement.$ancestorReleaseIndex = 0;
-      TemplateElement.$ancestorReleaseActive = false;
-    }
-    if (errors) {
-      if (errors.length === 1) throw errors[0];
-      throw new AggregateError(
-        errors,
-        'multiple deferred descendants failed to hydrate',
-      );
-    }
-  }
-
-  private $releaseAncestorBarrier(): void {
-    if (!this.$deferredByAncestor || !this.isConnected) return;
-    this.$deferredByAncestor = undefined;
-    const hasBoundaryState = this.$hasAncestorBoundaryState === true;
-    const boundaryState = this.$ancestorBoundaryState;
-    this.$hasAncestorBoundaryState = undefined;
-    this.$ancestorBoundaryState = undefined;
+  /** @internal */
+  $releaseAncestorBarrier(): void {
+    const deferral = ancestorDeferrals.get(this);
+    if (!deferral || !this.isConnected) return;
+    ancestorDeferrals.delete(this);
+    const [, hasBoundaryState, boundaryState] = deferral;
     if (resumeStreamingRoot?.(this)) return;
     const meta = this.$meta;
     if (meta && this.$shouldDeferSSRHydration(meta)) {
@@ -1286,17 +1113,6 @@ export class TemplateElement extends HTMLElement {
       this.$activateDeferredSSRFromBoundary(boundaryState);
     } else {
       this.$activateDeferredSSR();
-    }
-  }
-
-  private $abandonDeferredDescendants(): void {
-    const descendants = this.$deferredDescendants;
-    if (!descendants) return;
-    this.$deferredDescendants = undefined;
-    for (let i = 0; i < descendants.length; i++) {
-      if (descendants[i].$deferredAncestor === this) {
-        descendants[i].$deferredAncestor = undefined;
-      }
     }
   }
 
@@ -1420,7 +1236,7 @@ export class TemplateElement extends HTMLElement {
     }
 
     try {
-      this.$releaseDeferredDescendants();
+      releaseDeferredDescendants(this);
     } catch (releaseError) {
       if (callbackFailed) {
         throw new AggregateError(
@@ -1774,13 +1590,9 @@ export class TemplateElement extends HTMLElement {
       for (let i = 0; i < meta.tx.length; i++) {
         const entry = meta.tx[i];
         const [slot, parts] = entry;
-        const raw = entry[2] === 1;
-        const [parentIndex, beforeIndex, order = 0] = slot;
-        const parent = elements[parentIndex];
-        if (!parent || (parent.nodeType !== 1 && parent.nodeType !== 11)) continue;
-        let node: Node;
-        let end: Comment | undefined;
-        if (raw) {
+        const pending = pendingSlot(elements, slot);
+        if (!pending) continue;
+        if (entry[2] === 1) {
           const index = rawIndex++;
           const binding = makeRawText(
             ownerDocument.createComment(rawMarker(index)),
@@ -1788,20 +1600,14 @@ export class TemplateElement extends HTMLElement {
             parts, instance,
           );
           instance.texts[textCount++] = binding;
-          node = binding.node;
-          end = binding.rawEnd;
+          pending.node = binding.node;
+          pending.end = binding.rawEnd;
         } else {
           const textNode = ownerDocument.createTextNode('');
           instance.texts[textCount++] = { node: textNode, parts, scope };
-          node = textNode;
+          pending.node = textNode;
         }
-        pendingSlots[pendingSlotCount++] = {
-          parent,
-          before: parent.childNodes[beforeIndex] || null,
-          order,
-          node,
-          end,
-        };
+        pendingSlots[pendingSlotCount++] = pending;
       }
     }
 
@@ -1836,11 +1642,10 @@ export class TemplateElement extends HTMLElement {
     if (meta.c) {
       for (let i = 0; i < meta.c.length; i++) {
         const [condition, blockIndex, slotMeta] = meta.c[i];
-        const [parentIndex, beforeIndex, order = 0] = slotMeta;
-        const parent = elements[parentIndex];
-        if (!parent || (parent.nodeType !== 1 && parent.nodeType !== 11)) continue;
+        const pending = pendingSlot(elements, slotMeta);
+        if (!pending) continue;
         const anchor = ownerDocument.createComment('');
-        const binding: CondBinding = {
+        instance.conds[condCount++] = {
           condition: condition as CompiledCondition,
           blockIndex,
           anchor,
@@ -1848,13 +1653,8 @@ export class TemplateElement extends HTMLElement {
           owner: instance,
           instance: null,
         };
-        instance.conds[condCount++] = binding;
-        pendingSlots[pendingSlotCount++] = {
-          parent,
-          before: parent.childNodes[beforeIndex] || null,
-          order,
-          node: anchor,
-        };
+        pending.node = anchor;
+        pendingSlots[pendingSlotCount++] = pending;
       }
     }
 
@@ -1865,13 +1665,12 @@ export class TemplateElement extends HTMLElement {
     if (meta.r) {
       for (let i = 0; i < meta.r.length; i++) {
         const [collection, itemVar, blockIndex, slotMeta, keyPath] = meta.r[i];
-        const [parentIndex, beforeIndex, order = 0] = slotMeta;
-        const parent = elements[parentIndex];
-        if (!parent || (parent.nodeType !== 1 && parent.nodeType !== 11)) continue;
+        const pending = pendingSlot(elements, slotMeta);
+        if (!pending) continue;
         const anchor = ownerDocument.createComment('');
         const binding: RepeatBinding = {
           collection, itemVar, blockIndex,
-          container: parent as ParentNode & Node, start: anchor,
+          container: pending.parent as ParentNode & Node, start: anchor,
           scope, owner: instance, instances: [],
           fixed: !hasRootStructuralSlot(this.$block(blockIndex, instance.fragment)),
         };
@@ -1879,12 +1678,8 @@ export class TemplateElement extends HTMLElement {
           binding.keyState = createRepeatKeyState(keyPath);
         }
         instance.repeats[repeatCount++] = binding;
-        pendingSlots[pendingSlotCount++] = {
-          parent,
-          before: parent.childNodes[beforeIndex] || null,
-          order,
-          node: anchor,
-        };
+        pending.node = anchor;
+        pendingSlots[pendingSlotCount++] = pending;
       }
     }
 
@@ -2186,32 +1981,28 @@ export class TemplateElement extends HTMLElement {
     elements: readonly (Node | undefined)[],
     primeSSRComplexProperties = false,
   ): void {
-    if (!meta.a || !meta.ag) {
-      instance.attrs.length = 0;
+    const { a, ag } = meta;
+    const { attrs, scope } = instance;
+    if (!a || !ag) {
+      attrs.length = 0;
       return;
     }
     let attrCount = 0;
-    for (let g = 0; g < meta.ag.length; g++) {
-      const [targetIndex, start, count] = meta.ag[g];
-      const el = elements[targetIndex];
-      if (!el || el.nodeType !== 1) continue;
+    for (const [targetIndex, start, count] of ag) {
+      const element = elements[targetIndex] as Element | undefined;
+      if (element?.nodeType !== 1) continue;
       for (let j = 0; j < count; j++) {
-        const entry = meta.a[start + j];
+        const entry = a[start + j];
         if (!entry) continue;
-        const binding = makeAttr(el as Element, entry, instance.scope);
-        instance.attrs[attrCount++] = binding;
-        if (
-          primeSSRComplexProperties &&
-          binding.kind === ATTR_KIND_COMPLEX &&
-          bindingStateIsKnown(this, binding)
-        ) {
-          const element = binding.element;
-          const value = this.$resolveValue(binding.path!, binding.scope);
-          writeComplexProperty(element, binding.name, value, false);
+        const [name, kind, operand] = entry;
+        const field = kind === ATTR_KIND_BOOLEAN ? 'condition' : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
+        attrs[attrCount++] = { element, name, kind, scope, [field]: operand };
+        if (primeSSRComplexProperties && kind === ATTR_KIND_COMPLEX && this.$hasStateRoot(operand, scope)) {
+          writeComplexProperty(element, name, this.$resolveValue(operand, scope), false);
         }
       }
     }
-    instance.attrs.length = attrCount;
+    attrs.length = attrCount;
   }
 
   /**
@@ -2227,7 +2018,7 @@ export class TemplateElement extends HTMLElement {
 
   /** Whether binding-free client templates can omit wiring for this host. */
   protected $usesDefaultFinalizer(): boolean {
-    return this.$finalize === TemplateElement.$defaultFinalizer;
+    return this.$finalize === defaultFinalizer;
   }
 
 
@@ -2323,58 +2114,21 @@ export class TemplateElement extends HTMLElement {
   }
 
   private $patchAttr(b: AttrBinding): void {
-    const el = b.element;
-    const name = b.name;
-    switch (b.kind) {
-      case ATTR_KIND_COMPLEX: {
-        const v = this.$resolveValue(b.path!, b.scope);
-        writeComplexProperty(el, name, v, true);
-        break;
-      }
-      case ATTR_KIND_BOOLEAN: {
-        const show = evaluateCondition(b.condition!, this.$conditionResolver(), b.scope);
-        blockUnupgradedAttribute(el);
-        if (show) el.setAttribute(name, '');
-        else el.removeAttribute(name);
-        // Form control properties must be set via DOM property, not attribute
-        if (
-          (name === 'checked' || name === 'selected' || name === 'disabled')
-          && hasNativeLiveProperty(el, name)
-        ) {
-          (el as unknown as Record<string, unknown>)[name] = show;
-        }
-        break;
-      }
-      case ATTR_KIND_TEMPLATE: {
-        const v = resolveParts(this, b.parts!, b.scope);
-        if (el.getAttribute(name) !== v) {
-          blockUnupgradedAttribute(el);
-          el.setAttribute(name, v);
-        }
-        break;
-      }
-      default: {
-        const v = this.$resolveValue(b.path!, b.scope);
-        const s = v == null ? '' : String(v);
-        if (v == null) {
-          if (el.hasAttribute(name)) blockUnupgradedAttribute(el);
-          el.removeAttribute(name);
-        }
-        // Form control properties diverge from attributes after user interaction
-        if (
-          (name === 'checked' || name === 'selected' || name === 'value')
-          && hasNativeLiveProperty(el, name)
-        ) {
-          patchLiveAttribute(el, name, v, s);
-        } else if (v != null) {
-          if (el.getAttribute(name) !== s) {
-            blockUnupgradedAttribute(el);
-            el.setAttribute(name, s);
-          }
-        }
-        break;
-      }
+    const { element: el, name, kind, path, parts, condition, scope } = b;
+    if (kind === ATTR_KIND_COMPLEX) {
+      writeComplexProperty(el, name, this.$resolveValue(path!, scope), true);
+      return;
     }
+    const boolean = kind === ATTR_KIND_BOOLEAN;
+    const value = boolean ? evaluateCondition(condition!, this.$conditionResolver(), scope)
+      : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
+    const text = boolean ? value ? '' : null : value == null ? null : String(value);
+    if (boolean ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
+    if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
+      blockRenderWork(el, 'the component has not upgraded');
+    }
+    if (text === null) el.removeAttribute(name);
+    else el.setAttribute(name, text);
   }
 
 
@@ -2501,8 +2255,21 @@ export class TemplateElement extends HTMLElement {
       if (removeNodes) {
         removeInstanceNodes(instance.nodes);
       }
-      if (instance.conds.length || instance.repeats.length) collectDisposedChildren(instance, stack);
-      clearInstance(instance);
+      for (const binding of instance.conds) {
+        if (binding.instance) stack.push(binding.instance);
+        binding.instance = null;
+      }
+      for (const repeat of instance.repeats) {
+        for (const child of repeat.instances) stack.push(child);
+        repeat.instances.length = 0;
+        repeat.container = repeat.start = null;
+        if (repeat.keyState) clearRepeatKeyState(repeat.keyState);
+      }
+      instance.scope = instance.parent = undefined;
+      instance.container = null;
+      instance.nodes.length = instance.texts.length = instance.attrs.length =
+        instance.conds.length = instance.repeats.length = 0;
+      if (instance.fragment) instance.fragment = undefined;
     }
   }
 
@@ -2587,31 +2354,15 @@ export function writeComplexProperty(
   const setStateKey = target[WEBUI_SET_STATE_KEY];
   if (typeof setStateKey === 'function') {
     if ((setStateKey as (key: string, value: unknown) => boolean).call(element, name, value)) {
-      if (!batchingRender) {
-        const flush = (element as TemplateElement)[FLUSH_UPDATES];
-        if (typeof flush === 'function') (flush as () => void).call(element);
-      }
+      const flush = !batchingRender && (element as TemplateElement)[FLUSH_UPDATES];
+      if (typeof flush === 'function') flush.call(element);
       return;
     }
-    target[name] = value;
-    return;
-  }
-  if (isUnupgradedWebUITarget(element)) {
+  } else if (isUnupgradedWebUITarget(element)) {
     queuePendingParentState(element, name, value, replayAfterHydration);
     return;
   }
   target[name] = value;
-}
-
-function collectDisposedChildren(instance: TemplateInstance, stack: TemplateInstance[]): void {
-  for (const binding of instance.conds) {
-    if (binding.instance) stack.push(binding.instance);
-    binding.instance = null;
-  }
-  for (const repeat of instance.repeats) {
-    for (const child of repeat.instances) stack.push(child);
-    clearRepeatBinding(repeat);
-  }
 }
 
 function resolveComponentRoot(
@@ -2623,25 +2374,6 @@ function resolveComponentRoot(
     return state[root];
   }
   return instance[root];
-}
-
-function clearRepeatBinding(repeat: RepeatBinding): void {
-  repeat.instances.length = 0;
-  repeat.container = null;
-  repeat.start = null;
-  if (repeat.keyState) clearRepeatKeyState(repeat.keyState);
-}
-
-function clearInstance(instance: TemplateInstance): void {
-  instance.scope = undefined;
-  instance.parent = undefined;
-  instance.container = null;
-  instance.nodes.length = 0;
-  if (instance.fragment) instance.fragment = undefined;
-  if (instance.texts !== EMPTY_ARR) instance.texts.length = 0;
-  if (instance.attrs !== EMPTY_ARR) instance.attrs.length = 0;
-  if (instance.conds !== EMPTY_ARR) instance.conds.length = 0;
-  if (instance.repeats !== EMPTY_ARR) instance.repeats.length = 0;
 }
 
 function hydrateAnchor(
@@ -2706,9 +2438,10 @@ function repeatStateIsKnown(host: TemplateElement, binding: RepeatBinding): bool
 function bindingStateIsKnown(host: TemplateElement, binding: {
   path?: string; parts?: CompiledAttrPart[]; condition?: CompiledCondition; scope?: ScopeFrame;
 }): boolean {
-  if (binding.path && !host.$hasStateRoot(binding.path, binding.scope)) return false;
-  if (binding.parts && !pathsAreKnown(host, binding.parts, binding.scope, true)) return false;
-  return !binding.condition || pathsAreKnown(host, binding.condition[1], binding.scope);
+  const { path, parts, condition, scope } = binding;
+  return (!path || host.$hasStateRoot(path, scope)) &&
+    (!parts || pathsAreKnown(host, parts, scope, true)) &&
+    (!condition || pathsAreKnown(host, condition[1], scope));
 }
 
 function pathsAreKnown(
@@ -2718,34 +2451,24 @@ function pathsAreKnown(
   parts = false,
 ): boolean {
   for (const path of paths) {
-    if (typeof path === 'string') {
-      if (!parts && !host.$hasStateRoot(path, scope)) return false;
-    } else if (!host.$hasStateRoot(path[0], scope)) return false;
+    const literal = typeof path === 'string';
+    if (!(literal && parts) && !host.$hasStateRoot(literal ? path : path[0], scope)) return false;
   }
   return true;
 }
 
 function resolveParts(host: TemplateElement, parts: CompiledAttrPart[], scope?: ScopeFrame): string {
   let result = '';
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i];
-    if (typeof p === 'string') { result += p; continue; }
-    const v = host.$resolveValue(p[0], scope);
-    result += v == null ? '' : String(v);
+  for (const p of parts) {
+    result += typeof p === 'string' ? p : String(host.$resolveValue(p[0], scope) ?? '');
   }
   return result;
 }
 
 function patchText(this: TemplateElement, b: TextBinding): void {
-  let val: string;
-  if (b.parts) {
-    val = resolveParts(this, b.parts, b.scope);
-  } else if (b.path) {
-    const raw = this.$resolveValue(b.path, b.scope);
-    val = raw == null ? '' : String(raw);
-  } else {
-    return;
-  }
+  const { parts, path, scope } = b;
+  const val = parts ? resolveParts(this, parts, scope) : path ? String(this.$resolveValue(path, scope) ?? '') : undefined;
+  if (val === undefined) return;
   if (b.raw && b.rawEnd) {
     patchRawText(b, val, b.rawEnd);
   } else if (b.node.data !== val) b.node.data = val;
@@ -2764,16 +2487,11 @@ function patchRawText(binding: TextBinding, value: string, end: Comment): void {
   } finally {
     renderWork?.restoreRemoval(previousRemoval);
   }
-  let rawNodes: Node[] | undefined;
   const rawOwner = binding.rawOwner;
-  if (fragment) {
-    if (rawOwner && binding.node.parentNode === rawOwner.container) {
-      rawNodes = childNodesArray(fragment);
-    }
-    range.insertNode(fragment);
-  } else if (rawOwner && binding.node.parentNode === rawOwner.container) {
-    rawNodes = [];
-  }
+  const rawNodes = rawOwner && binding.node.parentNode === rawOwner.container
+    ? (fragment ? childNodesArray(fragment) : [])
+    : undefined;
+  if (fragment) range.insertNode(fragment);
   if (rawNodes && rawOwner) {
     const container = binding.node.parentNode;
     let owner: TemplateInstance | undefined = rawOwner;
@@ -2790,28 +2508,154 @@ function patchRawText(binding: TextBinding, value: string, end: Comment): void {
   binding.rawValue = value;
 }
 
+const defaultFinalizer = TemplateElement.prototype['$finalize'];
+const defaultUpdater = TemplateElement.prototype.$updateInstance;
+
+function nearestHydrationBarrier(
+  start: Element,
+  bypassAncestor?: Element,
+): Element | undefined {
+  let bypass = bypassAncestor;
+  let current: Element = start;
+  while (true) {
+    let parent: Element | null = current.assignedSlot ?? current.parentElement;
+    if (!parent) {
+      const getRootNode = (current as Element & { getRootNode?: () => Node }).getRootNode;
+      const root = typeof getRootNode === 'function' ? getRootNode.call(current) : null;
+      parent = typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot ? root.host : null;
+    }
+    if (!parent) return undefined;
+    if (parent === bypass) {
+      bypass = undefined;
+      current = parent;
+      continue;
+    }
+    if (parent instanceof TemplateElement) {
+      const parentMeta = parent['$currentTemplateMetadata']();
+      if (parentMeta?.th) {
+        current = parent;
+        continue;
+      }
+      if (parent['$deferredSSR'] || !parent['$hydrated']) return parent;
+    } else {
+      const parentMeta = getTemplate(parent.tagName.toLowerCase());
+      if (parentMeta && !parentMeta.th) return parent;
+    }
+    current = parent;
+  }
+}
+
+function registerHydrationBarrier(
+  child: TemplateElement,
+  ancestor: Element,
+  hasBoundaryState = false,
+  boundaryState?: Record<string, unknown>,
+): void {
+  detachDeferredAncestor(child);
+  ancestorDeferrals.set(child, [ancestor, hasBoundaryState, boundaryState]);
+  let list = deferredDescendants.get(ancestor);
+  if (!list) deferredDescendants.set(ancestor, list = []);
+  list.push(child);
+}
+
+function detachDeferredAncestor(child: TemplateElement): void {
+  const deferral = ancestorDeferrals.get(child);
+  const ancestor = deferral?.[0];
+  if (!ancestor) return;
+  deferral[0] = undefined;
+  if (removeFromList(deferredDescendants.get(ancestor), child)) {
+    deferredDescendants.delete(ancestor);
+  }
+}
+
+function clearAncestorDeferral(child: TemplateElement): void {
+  detachDeferredAncestor(child);
+  ancestorDeferrals.delete(child);
+}
+
+function abandonDeferredDescendants(ancestor: Element): void {
+  const descendants = deferredDescendants.get(ancestor);
+  if (!descendants) return;
+  deferredDescendants.delete(ancestor);
+  for (let i = 0; i < descendants.length; i++) {
+    const deferral = ancestorDeferrals.get(descendants[i]);
+    if (deferral?.[0] === ancestor) deferral[0] = undefined;
+  }
+}
+
+function releaseDeferredDescendants(ancestor: TemplateElement): void {
+  const descendants = deferredDescendants.get(ancestor);
+  if (!descendants) return;
+  deferredDescendants.delete(ancestor);
+  for (let i = 0; i < descendants.length; i++) {
+    const descendant = descendants[i];
+    const deferral = ancestorDeferrals.get(descendant);
+    if (deferral?.[0] !== ancestor) continue;
+    deferral[0] = undefined;
+    ancestorReleaseQueue.push(descendant);
+  }
+  if (ancestorReleaseActive) return;
+
+  ancestorReleaseActive = true;
+  let errors: unknown[] | undefined;
+  try {
+    while (ancestorReleaseIndex < ancestorReleaseQueue.length) {
+      const descendant = ancestorReleaseQueue[ancestorReleaseIndex++];
+      try {
+        descendant.$releaseAncestorBarrier();
+      } catch (error) {
+        (errors ??= []).push(error);
+      }
+    }
+  } finally {
+    ancestorReleaseQueue.length = 0;
+    ancestorReleaseIndex = 0;
+    ancestorReleaseActive = false;
+  }
+  if (errors) {
+    if (errors.length === 1) throw errors[0];
+    throw new AggregateError(
+      errors,
+      'multiple deferred descendants failed to hydrate',
+    );
+  }
+}
+
+function removeFromList<T>(list: T[] | undefined, item: T): boolean {
+  if (!list) return false;
+  const index = list.indexOf(item);
+  if (index >= 0) list.splice(index, 1);
+  return list.length === 0;
+}
+
+function walkInstances(root: TemplateInstance, visit: (current: TemplateInstance) => void): void {
+  const stack: TemplateInstance[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    visit(current);
+    for (let i = 0; i < current.conds.length; i++) {
+      const child = current.conds[i].instance;
+      if (child) stack.push(child);
+    }
+    for (let i = 0; i < current.repeats.length; i++) {
+      const children = current.repeats[i].instances;
+      for (let j = 0; j < children.length; j++) stack.push(children[j]);
+    }
+  }
+}
+
 function replaceInstanceContainer(
   instance: TemplateInstance,
   previous: (ParentNode & Node) | null,
   next: (ParentNode & Node) | null,
 ): void {
   if (previous === next) return;
-  const stack: TemplateInstance[] = [instance];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    if (!current) continue;
+  walkInstances(instance, current => {
     if (current.container === previous) current.container = next;
-    for (let i = 0; i < current.conds.length; i++) {
-      const child = current.conds[i].instance;
-      if (child) stack.push(child);
-    }
     for (let i = 0; i < current.repeats.length; i++) {
-      const repeat = current.repeats[i];
-      if (repeat.container === previous) repeat.container = next;
-      const children = repeat.instances;
-      for (let j = 0; j < children.length; j++) stack.push(children[j]);
+      if (current.repeats[i].container === previous) current.repeats[i].container = next;
     }
-  }
+  });
 }
 
 function hasRootStructuralSlot(meta: TemplateBlockMeta | undefined): boolean {
@@ -2866,15 +2710,6 @@ function findSSRSlotRef(
   );
 }
 
-/** Create an AttrBinding from compiled metadata. */
-function makeAttr(el: Element, entry: CompiledAttrMeta, scope?: ScopeFrame): AttrBinding {
-  const name = entry[0];
-  const kind = entry[1];
-  if (kind === ATTR_KIND_BOOLEAN) return { element: el, name, kind, condition: entry[2] as CompiledCondition, scope };
-  if (kind === ATTR_KIND_TEMPLATE) return { element: el, name, kind, parts: entry[2] as CompiledAttrPart[], scope };
-  return { element: el, name, kind: kind as number, path: (entry[2] as string) || '', scope };
-}
-
 function makeRawText(
   node: Comment, rawEnd: Comment, parts: CompiledAttrPart[], owner: TemplateInstance,
 ): TextBinding {
@@ -2882,23 +2717,12 @@ function makeRawText(
 }
 
 function invalidateRawValues(root: TemplateInstance): void {
-  const stack: TemplateInstance[] = [root];
-  while (stack.length > 0) {
-    const instance = stack.pop();
-    if (!instance) continue;
-    for (let i = 0; i < instance.texts.length; i++) {
-      const binding = instance.texts[i];
+  walkInstances(root, current => {
+    for (let i = 0; i < current.texts.length; i++) {
+      const binding = current.texts[i];
       if (binding.raw) binding.rawValue = undefined;
     }
-    for (let i = 0; i < instance.conds.length; i++) {
-      const child = instance.conds[i].instance;
-      if (child) stack.push(child);
-    }
-    for (let i = 0; i < instance.repeats.length; i++) {
-      const children = instance.repeats[i].instances;
-      for (let j = 0; j < children.length; j++) stack.push(children[j]);
-    }
-  }
+  });
 }
 
 function pathRoot(path: string): string {
@@ -2925,21 +2749,6 @@ function scopeIsKnown(scope: ScopeFrame): boolean {
     frame = frame.parent;
   }
   return true;
-}
-
-function blockUnupgradedAttribute(element: Element): void {
-  if (!(element instanceof TemplateElement) && isUnupgradedWebUITarget(element)) {
-    blockRenderWork(element, 'the component has not upgraded');
-  }
-}
-
-function patchLiveAttribute(
-  element: Element, name: 'checked' | 'selected' | 'value', value: unknown, text: string,
-): void {
-  const target = element as Element & { value: string; checked: boolean; selected: boolean };
-  if (name === 'value') {
-    if (target.value !== text) target.value = text;
-  } else target[name] = !!value && value !== 'false' && value !== '0';
 }
 
 /** Swap one live range in every owner that shares its DOM container. */

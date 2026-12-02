@@ -7,6 +7,74 @@
 use super::*;
 use serde_json::Value;
 
+#[test]
+fn inactive_light_lazy_styles_stay_out_of_html_and_cold_partials() {
+    let mut measurements = Vec::new();
+    for child in [false, true] {
+        let body = if child {
+            r#"<if condition="showOptional" lazy><optional-panel></optional-panel></if>"#
+        } else {
+            ""
+        };
+        let app = create_app_dir(&[
+            ("index.html", r#"<html><head></head><body><route path="/" component="test-shell"><route path="ordinary" component="ordinary-page" exact /></route></body></html>"#),
+            ("test-shell.html", &format!("<template>{body}<main data-fixture-open=\"{{{{showOptional}}}}\"><outlet /></main></template>")),
+            ("test-shell.css", "test-shell { display: block; }"),
+            ("ordinary-page.html", "<template><h1>Ordinary public route</h1></template>"),
+            ("optional-panel.html", "<template><p class=\"synthetic-lazy-only-style\">Synthetic lazy-only content</p></template>"),
+            ("optional-panel.css", ".synthetic-lazy-only-style { color: rgb(17, 47, 83); }"),
+        ]);
+        let mut options = options(app.path(), CssStrategy::Style);
+        options.dom = DomStrategy::Light;
+        options.css_bundle = true;
+        let built = build(options).unwrap();
+        let protocol = Protocol::new(built.protocol);
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        for shown in [false, true] {
+            let state = serde_json::json!({ "showOptional": shown });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", "/ordinary"),
+                    &mut writer,
+                )
+                .unwrap();
+            let mut partial: Value = serde_json::from_str(
+                &protocol
+                    .render_partial(state, "index.html", "/ordinary", "")
+                    .unwrap(),
+            )
+            .unwrap();
+            let state = partial.as_object_mut().unwrap().remove("state").unwrap();
+            let resources = serde_json::to_string(&partial).unwrap();
+            measurements.push((
+                child,
+                shown,
+                writer.buf.len(),
+                resources.len(),
+                state.to_string().len(),
+            ));
+            eprintln!("lazy CSS bytes (child, open, HTML, resources, state): {measurements:?}");
+            assert_eq!(
+                writer.buf.contains("Synthetic lazy-only content"),
+                child && shown
+            );
+            assert_eq!(
+                writer.buf.contains(".synthetic-lazy-only-style"),
+                child && shown,
+                "inactive HTML must not deliver lazy CSS"
+            );
+            assert_eq!(
+                resources.contains(".synthetic-lazy-only-style"),
+                child && shown,
+                "inactive partial must not deliver lazy CSS"
+            );
+        }
+    }
+}
+
 const SHELL_INDEX: &str = "<html><head></head><body><app-shell></app-shell></body></html>";
 const ROOT: &str = "app-shell::lazy:@0";
 const NESTED: &str = "app-shell::lazy:@1";

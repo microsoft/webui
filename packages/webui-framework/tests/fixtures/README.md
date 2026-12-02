@@ -107,5 +107,5 @@ Create `webui.config.json` to override build options:
 ```
 
 Supported keys: `css` (`"link"` | `"style"` | `"module"`), `dom`
-(`"shadow"` | `"light"`; Shadow is the default), and `script` (`"module"`;
+(`"shadow"` | `"light"`; Shadow is the default), `cssBundle` (boolean), and `script` (`"module"`;
 classic scripts are the default).

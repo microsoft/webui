@@ -485,9 +485,9 @@ component's state needs, it warns (`PROJ-B003`) and retains full state for
 responses that need that component rather than dropping fields. A component
 with no state fields can still project to an empty object.
 
-Alternatively, `webui app build` manages both browser bundling and the
-matching protocol, including preload hints derived from the emitted chunks.
-See [single-compilation builds](/build/integrations/node#single-compilation-builds)
+If you need to verify which source modules and bytes your external bundler
+actually emitted, supply [exact bundle proof](/build/integrations/node#exact-proof-from-an-external-bundler).
+Use [single-compilation builds](/build/integrations/node#single-compilation-builds)
 if your entry imports generated lazy or component modules.
 
 ## State Sent to the Browser

@@ -132,7 +132,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    pub(super) fn analyze(mut self) -> AnalysisReport {
+    pub(super) fn analyze_retained(mut self, retained: Option<&BTreeSet<&str>>) -> AnalysisReport {
         let Evidence::Bundle(graph) = self.evidence else {
             return AnalysisReport {
                 components: BTreeMap::new(),
@@ -152,7 +152,8 @@ impl<'a> Compiler<'a> {
             .modules
             .iter()
             .filter(|(id, module)| {
-                !module.opaque
+                retained.is_none_or(|set| set.contains(id.as_str()))
+                    && !module.opaque
                     && (module.syntax.is_some() || analysis::supported(id))
                     && module
                         .source
@@ -167,6 +168,7 @@ impl<'a> Compiler<'a> {
         let sites: Vec<_> = self
             .analyses
             .iter()
+            .filter(|(module, _)| retained.is_none_or(|set| set.contains(module.as_str())))
             .flat_map(|(module, analysis)| {
                 analysis
                     .definitions

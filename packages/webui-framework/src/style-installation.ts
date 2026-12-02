@@ -3,7 +3,10 @@
 
 import { installTemplateResourcePreparation } from './template-registry.js';
 import { installComponentStyleRuntime, type ComponentStyleRuntime } from './element/style-runtime.js';
-import { installMountedComponentStyles } from './element/styles.js';
+import {
+  COMPONENT_LAZY_OWNER,
+  installMountedComponentStyles,
+} from './element/styles.js';
 import {
   cancelTemplateLinkStyleMount,
   COMPONENT_LINKS_EAGER,
@@ -26,11 +29,11 @@ const runtime: ComponentStyleRuntime = {
     tag,
     target,
     host,
-    !freshShadow
+    (meta.lp ? COMPONENT_LAZY_OWNER : 0) | (!freshShadow
       ? COMPONENT_LINKS_EAGER
       : templateMayContainAuthorStyles(meta)
         ? COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER
-        : COMPONENT_ROOT_FRESH,
+        : COMPONENT_ROOT_FRESH),
   ),
   prepareTemplate: prepareTemplateLinkStyles,
   hasTemplateLinks: templateMayContainLinkStyles,

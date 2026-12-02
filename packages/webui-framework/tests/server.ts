@@ -74,6 +74,10 @@ startFixtureServer({
     if (match) {
       const fixture = rendered.get(match[1]);
       if (fixture) {
+        if (match[1] === 'lazy-light-css' && fixture.render) {
+          send(200, fixture.render(JSON.stringify({ open: url.searchParams.has('open'), nested: false, visible: true })), 'text/html; charset=utf-8');
+          return true;
+        }
         send(200, fixture.html, 'text/html; charset=utf-8');
         return true;
       }
@@ -86,6 +90,16 @@ startFixtureServer({
       const content = rendered.get(pack[1])?.packs?.get(pack[2]);
       if (content !== undefined) {
         send(200, content, 'application/json');
+        return true;
+      }
+    }
+
+    // Serve Link-mode CSS files emitted by pipeline-rendered fixtures.
+    const style = url.pathname.match(/^\/([^/]+)\/([^/]+\.css)$/);
+    if (style) {
+      const content = rendered.get(style[1])?.styles?.get(style[2]);
+      if (content !== undefined) {
+        send(200, content, 'text/css; charset=utf-8');
         return true;
       }
     }

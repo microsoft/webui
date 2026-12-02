@@ -79,8 +79,6 @@ function resolveEventArg(owner: TemplateElement, arg: CompiledEventArg, event: E
 const HYDRATE_ATTR = 'w-hydrate';
 const RENDER_ATTR = 'w-render';
 const HYDRATE_EAGER = 'eager';
-const INTERACTION_HYDRATION = 3;
-const LAZY_RENDER_INTERACTION = 4;
 const AUTHORED_LIVE = 1;
 const AUTHORED_FLUSHING = 2;
 
@@ -117,7 +115,6 @@ function warnMissingLazyHydrationEntry(tag: string, policy: 1 | 2): void {
  * `$emit`. HTML-only components never reach this class.
  */
 export class WebUIElement extends TemplateElement {
-  private static readonly $interactiveFinalizer = WebUIElement.prototype.$finalize;
   private $lazyHydrationMode: LazyHydrationMode | undefined;
   // Only LIVE dispatches directly. Pending/flushing effects retain their
   // original old values, and disconnect clears LIVE without discarding them.
@@ -297,11 +294,6 @@ export class WebUIElement extends TemplateElement {
     meta?: TemplateMeta,
   ): LazyHydrationMode | undefined {
     const policy = meta?.wp;
-    if (policy === undefined) return undefined;
-    if (
-      policy === INTERACTION_HYDRATION
-      || policy === LAZY_RENDER_INTERACTION
-    ) return undefined;
     if (
       policy !== LAZY_HYDRATION_VIEWPORT
       && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY
@@ -317,10 +309,7 @@ export class WebUIElement extends TemplateElement {
       }
       return undefined;
     }
-    if (!supportsLazyHydration()) return undefined;
-    return policy === LAZY_HYDRATION_CONTENT_VISIBILITY
-      ? LAZY_HYDRATION_CONTENT_VISIBILITY
-      : LAZY_HYDRATION_VIEWPORT;
+    return supportsLazyHydration() ? policy : undefined;
   }
 
   [LAZY_HYDRATION_ACTIVATE](
@@ -380,7 +369,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   protected override $usesDefaultFinalizer(): boolean {
-    return this.$finalize === WebUIElement.$interactiveFinalizer;
+    return this.$finalize === interactiveFinalizer;
   }
 
   private $wireEvents(
@@ -440,6 +429,8 @@ export class WebUIElement extends TemplateElement {
     return listener;
   }
 }
+
+const interactiveFinalizer = WebUIElement.prototype['$finalize'];
 
 function wireRefs(
   owner: Record<string, unknown>,

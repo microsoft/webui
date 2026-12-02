@@ -2362,17 +2362,14 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "actix-web",
- "anyhow",
- "base64",
  "brotli",
  "bytes",
  "crc32fast",
  "criterion",
  "crossbeam-queue",
- "either",
  "futures-util",
  "libc",
  "log",
@@ -2383,17 +2380,11 @@ dependencies = [
  "microsoft-webui-projection",
  "microsoft-webui-protocol",
  "microsoft-webui-tokens",
- "mime_guess",
- "oxc",
  "rayon",
  "reqwest",
- "rolldown",
- "rolldown_common",
- "rolldown_error",
  "serde",
  "serde_json",
  "sha2",
- "string_wizard",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2403,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-cli"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "actix-web",
  "anyhow",
@@ -2436,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-desktop"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -2481,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-desktop-build"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "prost",
  "prost-reflect",
@@ -2495,20 +2486,32 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-dev-server"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "actix-web",
  "anyhow",
  "async-stream",
+ "base64",
  "console",
  "criterion",
  "ctrlc",
+ "either",
  "futures-util",
  "libc",
+ "microsoft-webui",
+ "microsoft-webui-projection",
+ "microsoft-webui-protocol",
  "mime_guess",
  "notify",
  "notify-debouncer-mini",
+ "oxc",
  "percent-encoding",
+ "rolldown",
+ "rolldown_common",
+ "rolldown_error",
+ "serde",
+ "serde_json",
+ "string_wizard",
  "tempfile",
  "thiserror",
  "time",
@@ -2518,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-discovery"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "anyhow",
  "expand-tilde",
@@ -2530,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-expressions"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "criterion",
  "microsoft-webui-protocol",
@@ -2542,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-ffi"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "cbindgen",
  "criterion",
@@ -2553,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-handler"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "criterion",
  "memchr",
@@ -2570,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-node"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "microsoft-webui",
  "microsoft-webui-handler",
@@ -2581,12 +2584,11 @@ dependencies = [
  "napi-derive",
  "serde_json",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
 name = "microsoft-webui-parser"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "clap",
  "criterion",
@@ -2601,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-press"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "actix-web",
  "anyhow",
@@ -2628,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-projection"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "oxc",
  "serde",
@@ -2637,7 +2639,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-protocol"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "criterion",
  "prost",
@@ -2650,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-python"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "microsoft-webui-handler",
  "pyo3",
@@ -2659,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-state"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "criterion",
  "microsoft-webui-test-utils",
@@ -2668,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-test-utils"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "microsoft-webui-protocol",
  "serde_json",
@@ -2677,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-tokens"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -2686,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-wasm"
-version = "3.3.1"
+version = "3.4.0"
 dependencies = [
  "js-sys",
  "microsoft-webui-handler",

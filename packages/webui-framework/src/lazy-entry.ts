@@ -25,15 +25,17 @@ import {
   prefetchRegions,
   resolve,
   retryFailed,
-  unloaded,
   watch,
-  type LazyHost,
 } from './lazy-runtime.js';
 import { installRenderTaskRetry, renderWork } from './render-completion.js';
 import { evaluateCondition } from './template-conditions.js';
 import { TemplateElement } from './template-element.js';
+import { requireComponentStyleRuntime, styleTargetFor } from './element/style-runtime.js';
+import { enableLazyComponentStyles, installLazyComponentStyles } from './element/styles.js';
 import type { CondBinding, TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
+
+enableLazyComponentStyles();
 
 declare module './template-element.js' {
   interface TemplateElement {
@@ -63,7 +65,8 @@ declare global {
 }
 
 /** Element internals this runtime extends. */
-interface Host extends LazyHost {
+interface Host extends HTMLElement {
+  $toggleCond(binding: CondBinding): void;
   $meta?: TemplateMeta;
   $changeStructure(removedFrom?: TemplateInstance): void;
   $conditionResolver(): (path: string, scope?: unknown) => unknown;
@@ -92,11 +95,11 @@ element.$toggleCond = function (this: Host, c: CondBinding): void {
     return;
   }
   const container = c.anchor?.parentNode ? c.owner.fragment ?? this.$meta : undefined;
-  const url = container?.lp?.[region];
-  if (url && unloaded(region, url, this.localName)) {
-    activate(this, c, url, container!.lc?.[region]);
-    return;
-  }
+  if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
+    requireComponentStyleRuntime(region, meta, this.ownerDocument)
+      ? installLazyComponentStyles(region, styleTargetFor(this), this)
+      : undefined
+  ))) return;
   toggle.call(this, c);
   if (c.instance) opened(region, c);
 };

@@ -7,12 +7,17 @@ import { sameComponentStyleResource } from './style-catalog.js';
 import {
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
+  COMPONENT_LAZY_OWNER,
+  enableLazyComponentStyles,
   installComponentStyles,
   installMountedComponentStyles,
+  installLazyComponentStyles,
   registerComponentStyles,
   setCssModuleLoaderForTests,
   type ComponentStyles,
 } from './styles.js';
+
+enableLazyComponentStyles();
 
 test('resource equality shares member comparison without conflating absent and empty members', () => {
   const resource = { kind: 'link' as const, href: '/component.css' };
@@ -29,7 +34,7 @@ test('resource equality shares member comparison without conflating absent and e
   ), false);
 });
 
-class FakeElement {
+class FakeElement extends EventTarget {
   localName: string;
   type = '';
   rel = '';
@@ -38,9 +43,11 @@ class FakeElement {
   textContent = '';
   removed = false;
   parent?: FakeParent;
+  sheet: CSSStyleSheet | null = null;
   private readonly attributes = new Map<string, string>();
 
   constructor(localName = '') {
+    super();
     this.localName = localName;
   }
 
@@ -50,6 +57,14 @@ class FakeElement {
 
   getAttribute(name: string): string | null {
     return this.attributes.get(name) ?? null;
+  }
+
+  get parentNode(): FakeParent | undefined {
+    return this.parent;
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
   }
 
   remove(): void {
@@ -148,6 +163,86 @@ function styles(closures: Record<string, string[]>): ComponentStyles {
 }
 
 describe('component style resources', () => {
+  test('lazy installation appends missing resources after eager shared rules and completes synchronously', () => {
+    const document = fakeDocument();
+    const host = new FakeElement() as unknown as HTMLElement;
+    registerComponentStyles(styles({ eager: ['second'], lazy: ['first', 'second'] }), document);
+    installComponentStyles('eager', document);
+    assert.equal(installLazyComponentStyles('lazy', document, host), undefined);
+    assert.deepEqual((document.head as unknown as FakeParent).children
+      .map(child => child.getAttribute('data-webui-resource')), ['second', 'first']);
+    assert.equal(installLazyComponentStyles('lazy', document, host), undefined);
+  });
+
+  test('claims lazy SSR markers into the persistent style scope before hydration', () => {
+    for (const shadow of [false, true]) {
+      const document = fakeDocument();
+      const target = shadow ? fakeShadow(document) : document;
+      const scope = (shadow ? target : document.head) as unknown as FakeParent;
+      const marker = new FakeElement('style');
+      marker.setAttribute('data-webui-resource', 'first');
+      marker.setAttribute('data-webui-lazy-style', '');
+      scope.appendNested(marker);
+      Object.defineProperty(marker, 'parentNode', { value: null });
+      registerComponentStyles(styles({ eager: [], lazy: ['first'] }), document);
+      installMountedComponentStyles('eager', target, new FakeElement() as unknown as HTMLElement, 0);
+      assert.deepEqual(scope.children, [marker]);
+      assert.equal(marker.getAttribute('data-webui-lazy-style'), null);
+      assert.equal(installLazyComponentStyles('lazy', target, new FakeElement() as unknown as HTMLElement), undefined);
+      assert.equal(scope.children.length, 1);
+    }
+  });
+
+  test('lazy native links gate completion, reject on failure, and retry without stale installed state', async () => {
+    const document = fakeDocument();
+    const host = new FakeElement() as unknown as HTMLElement;
+    registerComponentStyles({
+      version: 1, strategy: 'link',
+      resources: { first: { kind: 'link', href: 'first.css', members: ['member-a', 'member-b'] } },
+      closures: { lazy: ['first'] },
+    }, document);
+    const first = installLazyComponentStyles('lazy', document, host);
+    assert.ok(first);
+    const failed = (document.head as unknown as FakeParent).children[0];
+    failed.dispatchEvent(new Event('error'));
+    await assert.rejects(first, /Stylesheet failed to load/);
+    assert.equal((document.head as unknown as FakeParent).children.length, 0);
+    const retry = installLazyComponentStyles('lazy', document, host);
+    assert.ok(retry);
+    let completed = false;
+    void retry.then(() => { completed = true; });
+    await Promise.resolve();
+    assert.equal(completed, false);
+    const link = (document.head as unknown as FakeParent).children[0];
+    link.sheet = {} as CSSStyleSheet;
+    link.dispatchEvent(new Event('load'));
+    await retry;
+    assert.equal(installLazyComponentStyles('lazy', document, host), undefined);
+    assert.equal((document.head as unknown as FakeParent).children.length, 1);
+  });
+
+  test('only a late streamed lazy owner needs another scoped SSR marker scan', () => {
+    const document = fakeDocument();
+    const parent = document.head as unknown as FakeParent;
+    registerComponentStyles(styles({ eager: [], lazy: ['first'] }), document);
+    installMountedComponentStyles('eager', document, new FakeElement() as unknown as HTMLElement, 0);
+    const marker = new FakeElement('style');
+    marker.setAttribute('data-webui-resource', 'first');
+    marker.setAttribute('data-webui-lazy-style', '');
+    parent.appendNested(marker);
+    Object.defineProperty(marker, 'parentNode', { value: null });
+    let scans = 0;
+    const host = {
+      hasAttribute: () => true,
+      querySelectorAll: () => { scans++; return [marker]; },
+    } as unknown as HTMLElement;
+    installMountedComponentStyles('eager', document, host, 0);
+    assert.equal(scans, 0);
+    installMountedComponentStyles('eager', document, host, COMPONENT_LAZY_OWNER);
+    assert.equal(scans, 1);
+    assert.deepEqual(parent.children, [marker]);
+  });
+
   test('unstyled mounts skip DOM claiming and still install styles registered later', async () => {
     const document = fakeDocument();
     const source = new FakeElement() as unknown as HTMLElement;

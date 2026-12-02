@@ -239,43 +239,6 @@ A nonempty destination exits with `73`; invalid names, destinations, or options
 exit with `2`; installation failures exit with `1`; filesystem failures follow
 the normal I/O exit convention.
 
-### `webui bundle`
-
-Bundle browser JavaScript or TypeScript and produce exact state-projection
-proof with the native compiler. This command does not compile HTML templates
-or start a server; use `webui app` for a complete application workflow.
-
-```json
-{
-  "project": "/absolute/path/to/my-app",
-  "entries": { "index": "web/index.ts" },
-  "outDir": "dist/public"
-}
-```
-
-```bash
-webui bundle --config browser.json
-webui bundle --config browser.json --watch
-```
-
-`--config` reads native browser-build configuration. Entry paths are relative
-to `project` or absolute inside it. The compiler emits
-`webui-projection.json` beside the browser outputs unless `--manifest` selects
-another project-contained destination. Pass that proof to template
-finalization when building a protocol separately.
-
-`--watch` conservatively watches the whole configured `project` with native
-filesystem events, including inherited configuration inside that boundary.
-Keep configuration dependencies inside `project`; external inherited
-configuration is not promised watch coverage. Emitted files, the selected manifest
-and publication staging are excluded. Use repeatable `--watch-ignore <PATH>`
-for additional generated subtrees such as `target` or `.git`; paths are relative
-to `project`. Recursive registration cost depends on the project tree.
-The watcher preserves the last published output after a failed rebuild and
-does not touch the files when a rebuild produces the same output and proof.
-Interrupt to stop it. A supervising program can explicitly enable `--control-stdin` and
-send one `S` byte or close stdin for a graceful stop. Node/npm is not required.
-
 ### `webui app`
 
 Check, build, develop, and run a native-frontend project containing `webui.toml`:
@@ -443,7 +406,7 @@ webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--
 | `--css-bundle` | Merge component stylesheets into shared chunks. Composes with `--css`; rejected with `--css module`. | *(off)* |
 | `--plugin <NAME>` | Load a parser plugin | *(none)* |
 | `--components <SOURCE>` | Additional component sources (npm packages or local paths). Repeatable. | *(none)* |
-| `--projection-manifest <PATH>` | Advanced: proof from a WebUI-managed browser build, repeatable and WebUI plugin only. Independent bundlers do not need it. | derive state from component source |
+| `--projection-manifest <PATH>` | Optional proof from a completed browser build, repeatable and WebUI plugin only. | derive state from component source |
 | `--emit-component-assets <TAGS>` | Comma-separated root component tags to compile as stable ESM inputs for the application bundler | *(none)* |
 | `--modules-out <DIR>` | Directory for generated bundler inputs: component assets, `lazy.webui.js`, and its declaration | `--out` |
 | `--component-module <TAG=SPECIFIER>` | Module that defines the custom element `TAG`, for components without a usable `.ts` or `.js` sibling. `lazy.webui.js` imports `SPECIFIER` verbatim, overriding a discovered sibling. Repeatable. | *(none)* |
@@ -469,8 +432,10 @@ All modes support Light and Shadow components. A component's ordinary paired
 CSS file remains authored/global CSS in Light DOM and remains native Shadow CSS
 in Shadow DOM. Resources are installed once per Document or ShadowRoot in
 first-discovery order, including partial navigation, streaming, and static
-component assets. Full-document SSR installs Document resources before
-`</head>`. When the document omits an explicit head, resources precede document
+component assets. Full-document SSR installs eager Document resources before
+`</head>`. CSS exclusive to a lazy body is delivered only when that body is
+active, before its content, even with `--css-bundle`. Shared eager CSS remains
+eager; lazy activation reuses installed resources. When the document omits an explicit head, eager resources precede document
 content while remaining immediately after any leading doctype.
 Document fragment renders install resources before fragment content; a Shadow
 component rendered directly as the entry installs them inside
@@ -845,9 +810,9 @@ webui build ./src/apps/app2 --out ./dist/app2.bin
 ```
 
 The WebUI plugin automatically [projects state from component source](/build/hydration#build-time-state-projection).
-No projection file is needed with your own bundler. If you supply proof from a
-WebUI-managed browser build, it must cover every compiled scripted component
-and match the emitted browser files.
+No projection file is needed for automatic projection. If you supply
+[exact bundle proof](/build/integrations/node#exact-proof-from-an-external-bundler),
+it must cover every compiled scripted component and match the emitted browser files.
 
 For progressive pages, use the
 [bundler-independent coordinator delivery contract](/build/hydration#separate-coordinator-and-application-assets)
@@ -908,7 +873,7 @@ webui serve [APP] --state <FILE> [--servedir <DIR>] [--watch] [--port <PORT>] [-
 | `--css-bundle` | Merge component stylesheets into shared chunks. Composes with `--css`; rejected with `--css module`. | *(off)* |
 | `--plugin <NAME>` | Load parser + handler plugins (e.g., `webui`) | *(none)* |
 | `--components <SOURCE>` | Additional component sources (npm packages or local paths). Repeatable. | *(none)* |
-| `--projection-manifest <PATH>` | Advanced: proof from a WebUI-managed browser build, repeatable and WebUI plugin only. | derive state from component source |
+| `--projection-manifest <PATH>` | Optional proof from a completed browser build, repeatable and WebUI plugin only. | derive state from component source |
 | `--api-port <PORT>` | Proxy route requests to your API server. JSON responses provide buffered state; `application/x-webui-stream` responses drive progressive boundary rendering. Encoded paths and queries are forwarded unchanged. | *(none)* |
 | `--emit-component-assets <TAGS>` | Comma-separated root component tags to compile as static WebUI component assets, matching `webui build`. Their templates and CSS are parsed and validated on every build. Roots are served from memory and immutable dependencies from disk. | *(none)* |
 | `--modules-out <DIR>` | Directory refreshed after each successful build with generated bundler inputs: component assets, `lazy.webui.js`, and its declaration. With `--watch`, it cannot equal or contain the app or another watched source path. | *(none)* |
@@ -1408,7 +1373,7 @@ Where the mistake is likely a typo, the `help:` line suggests the intended name 
 
 ### JSON diagnostics
 
-With `--format json`, each error, native browser build warning, or state
+With `--format json`, each error, starter browser build warning, or state
 projection warning is emitted as a single JSON object on **stdout** (the
 colorized terminal output is suppressed), so editors and CI can consume it:
 

@@ -13,9 +13,9 @@ npm install @microsoft/webui
 The package automatically installs the correct platform-specific native binary
 for your OS and architecture (Windows, macOS, Linux - x64 and arm64).
 `@microsoft/webui` loads the handler addon only when used.
-`@microsoft/webui/build.js` loads the separate template/browser compiler addon.
+`@microsoft/webui/build.js` loads the separate template compiler addon.
 One installation includes both, but a rendering server does not load the
-compiler or Rolldown/Oxc. Each API surfaces loading errors directly. It never
+compiler or Oxc. Each API surfaces loading errors directly. It never
 falls back to a subprocess. Use the `webui` CLI explicitly for filesystem
 builds.
 
@@ -126,27 +126,23 @@ With `plugin: "webui"`, `build()` automatically projects state from
 component source. Keep your own browser bundler; no bundler plugin or manifest
 is required. Unproven components retain full state and report a build warning.
 
-If you choose `bundleClient()` for browser bundling, its generated proof can
-also provide bundle-aware projection and modulepreload hints:
+For exact bundle-aware projection, capture your bundler's resolved graph,
+original input hashes, final output hashes, and output membership. Compile that
+evidence after writing the browser assets:
 
 ```js
-import { bundleClient, build } from "@microsoft/webui/build.js";
+import { compileProjection, build } from "@microsoft/webui/build.js";
 
-const client = await bundleClient({
-  project: process.cwd(),
-  entries: { index: "src/index.ts" },
-  outDir: "dist",
-});
-
+const proof = await compileProjection(graphCapturedByYourBundler);
 const result = build({
   appDir: "./src",
   plugin: "webui",
-  projectionManifests: [client.manifestPath],
+  projectionManifestObjects: [{ path: proof.manifestPath, manifest: proof.manifest }],
 });
 ```
 
-See the [Node integration guide](https://microsoft.github.io/webui/build/integrations/node#single-compilation-builds)
-for retaining one template compilation across generated-module bundling.
+See the [Node integration guide](https://microsoft.github.io/webui/build/integrations/node#exact-proof-from-an-external-bundler)
+for the versioned input contract and retained builds.
 
 Projected keys are JavaScript `@observable` and `@attr` property names.
 During hydration, an existing SSR host attribute wins over projected `@attr`

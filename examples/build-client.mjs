@@ -2,14 +2,13 @@
 // Licensed under the MIT license.
 
 /**
- * Run the native browser builder for application-owned Node build scripts.
+ * Run the examples' application-owned esbuild and finalize WebUI separately.
  */
 import { createRequire } from "node:module";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildExampleClient } from "../packages/webui-test-support/src/esbuild-client.mjs";
 
 const workspaceRoot = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
 
@@ -37,13 +36,10 @@ async function loadBuildTools() {
   const require = createRequire(
     pathToFileURL(path.join(process.cwd(), "package.json")),
   );
-  const { bundleClient, prepareBuild } = await import(
+  const { compileProjection, prepareBuild } = await import(
     resolveImportEntry(require, "@microsoft/webui", "./build.js")
   );
-  const { resolve } = await import(
-    resolveImportEntry(require, "@microsoft/webui", "./platform.js")
-  );
-  buildTools = { bundleClient, prepareBuild, resolveBinary: () => resolve("bin") };
+  buildTools = { esbuild: require("esbuild"), compileProjection, prepareBuild };
   return buildTools;
 }
 
@@ -91,101 +87,14 @@ export async function runWebUIBuild({
 }
 
 export async function runWebUIClientBuild(options = {}) {
-  const { bundleClient, resolveBinary } = await loadBuildTools();
-  const watch = process.argv.includes("--watch");
-  const buildOptions = {
+  const { esbuild, compileProjection } = await loadBuildTools();
+  return buildExampleClient(esbuild, compileProjection, {
     project: workspaceRoot,
     entries: { index: path.resolve("src/index.ts") },
     outDir: path.resolve("dist"),
-    format: "esm",
-    development: watch,
-    minify: !watch,
-    sourcemap: watch ? "file" : "none",
+    color: process.argv.includes("--color=true") ? true : undefined,
     ...options,
-  };
-  buildOptions.outDir = path.resolve(buildOptions.outDir);
-  if (watch) {
-    return watchNativeClient(buildOptions, resolveBinary());
-  }
-  const result = await bundleClient(buildOptions);
-  for (const warning of result.warnings) console.warn(`[webui] ${warning.code}: ${warning.message}`);
-  return result;
-}
-
-/** Only process/data hosting lives here; Rust owns watching and rebuilding. */
-async function watchNativeClient(options, binary) {
-  if (!binary || !path.isAbsolute(binary)) {
-    throw new Error("A native WebUI binary is required; set WEBUI_BINARY_PATH to its absolute path.");
-  }
-  const { write, manifestPath, ...config } = options;
-  if (write === false) throw new Error("Native watch publishes assets; write:false is not supported.");
-  config.project = realpathSync(config.project);
-  config.outDir = path.relative(config.project, config.outDir);
-  const temporary = mkdtempSync(path.join(tmpdir(), "webui-client-watch-"));
-  const configPath = path.join(temporary, "bundle.json");
-  writeFileSync(configPath, JSON.stringify(config));
-  const args = ["bundle", "--config", configPath, "--watch", "--control-stdin"];
-  if (manifestPath) args.push("--manifest", path.resolve(config.project, manifestPath));
-  const child = spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"] });
-  child.stdout.pipe(process.stdout, { end: false });
-  child.stderr.pipe(process.stderr, { end: false });
-  let stopping = false;
-  let started = false;
-  let disposed;
-  const spawned = new Promise((resolve, reject) => {
-    child.once("spawn", () => {
-      started = true;
-      resolve();
-    });
-    child.once("error", reject);
-  });
-  child.stdin.on("error", error => {
-    if (!stopping) console.error(error);
-  });
-  const exited = new Promise(resolve => {
-    child.once("close", (code, signal) => {
-      process.removeListener("SIGINT", interrupt);
-      process.removeListener("SIGTERM", terminate);
-      rmSync(temporary, { recursive: true, force: true });
-      if (!stopping && started) process.exitCode = code || 1;
-      resolve({ code, signal });
-    });
-  });
-  const dispose = () => {
-    if (disposed) return disposed;
-    stopping = true;
-    child.stdin.end();
-    disposed = (async () => {
-      const terminate = setTimeout(() => child.kill("SIGTERM"), 5_000);
-      const force = setTimeout(() => child.kill("SIGKILL"), 10_000);
-      terminate.unref();
-      force.unref();
-      try {
-        const status = await exited;
-        if (status.code !== 0 || status.signal) {
-          throw new Error(`Native client watcher did not stop cleanly (${status.signal ?? status.code}).`);
-        }
-      } finally {
-        clearTimeout(terminate);
-        clearTimeout(force);
-      }
-    })();
-    return disposed;
-  };
-  const stop = code => {
-    void dispose().catch(error => console.error(error)).finally(() => { process.exitCode = code; });
-  };
-  const interrupt = () => stop(130);
-  const terminate = () => stop(143);
-  process.once("SIGINT", interrupt);
-  process.once("SIGTERM", terminate);
-  try {
-    await spawned;
-  } catch (error) {
-    await dispose().catch(() => {});
-    throw error;
-  }
-  return { process: child, dispose };
+  }, process.argv.includes("--watch"));
 }
 
 const invokedPath = process.argv[1];

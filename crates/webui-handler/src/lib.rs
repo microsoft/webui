@@ -582,6 +582,7 @@ pub struct WebUIHandler {
 enum StyleClosureInstall {
     Static,
     Routed,
+    Lazy,
 }
 
 pub(crate) struct ShadowStyleRoot {
@@ -2938,7 +2939,7 @@ impl WebUIHandler {
         if context.protocol.style_closures.is_empty() {
             return Ok(());
         }
-        let shadow_static_closure = if install == StyleClosureInstall::Routed {
+        let shadow_static_closure = if install != StyleClosureInstall::Static {
             match context.shadow_style_roots.last() {
                 Some(shadow_root) => {
                     if !shadow_root.static_closure_emitted {
@@ -3048,11 +3049,23 @@ impl WebUIHandler {
 
             match strategy {
                 webui_protocol::CssStrategy::Link => {
-                    context.writer.write_component_style_link(
-                        asset_base.filter(|_| is_base_relative(resource)),
-                        resource,
-                        name,
-                    )?;
+                    let base = asset_base.filter(|_| is_base_relative(resource));
+                    if install == StyleClosureInstall::Lazy {
+                        context.writer.write("<link rel=\"stylesheet\" href=\"")?;
+                        if let Some(base) = base {
+                            context.writer.write_escaped(base)?;
+                        }
+                        context.writer.write_escaped(resource)?;
+                        context.writer.write("\" data-webui-resource=\"")?;
+                        context.writer.write_escaped(name)?;
+                        context
+                            .writer
+                            .write("\" data-webui-strategy=\"link\" data-webui-lazy-style>")?;
+                    } else {
+                        context
+                            .writer
+                            .write_component_style_link(base, resource, name)?;
+                    }
                 }
                 strategy => {
                     context.writer.write("<style")?;
@@ -3075,6 +3088,9 @@ impl WebUIHandler {
                             "\" data-webui-strategy=\"style"
                         })?;
                     let needs_escape = context.style_resources_requiring_escape.contains(name);
+                    if install == StyleClosureInstall::Lazy {
+                        context.writer.write("\" data-webui-lazy-style=\"")?;
+                    }
                     if strategy == webui_protocol::CssStrategy::Style
                         && install == StyleClosureInstall::Static
                         && !is_document_tree
@@ -4098,7 +4114,7 @@ impl WebUIHandler {
                     reachable
                         .iter()
                         .map(String::as_str)
-                        .filter(|id| !context.protocol.client_fragments.contains_key(*id)),
+                        .filter(|id| route_handler::is_style_root(context.protocol, id)),
                 );
                 let component_styles =
                     crate::route_handler::collect_component_styles(context.protocol, style_roots)?;
@@ -4262,6 +4278,13 @@ impl WebUIHandler {
         }
 
         if condition_met {
+            if if_cond.lazy {
+                self.emit_component_style_closure(
+                    &if_cond.fragment_id,
+                    StyleClosureInstall::Lazy,
+                    context,
+                )?;
+            }
             if if_cond.lazy && context.streaming.is_some() {
                 record_checkpoint_tag(context, &if_cond.fragment_id);
             }
@@ -4418,6 +4441,9 @@ impl WebUIHandler {
                     ),
                 };
                 match value.as_deref() {
+                    Some(Value::String(s)) if attr.name == "value" => {
+                        html_encode::write_value_attribute(context.writer, s)?;
+                    }
                     Some(Value::String(s)) => {
                         context.writer.write_escaped_attribute(&attr.name, s)?;
                     }
@@ -6137,6 +6163,36 @@ mod tests {
     }
 
     // ── Simple attribute rendering tests ──────────────────────────────
+
+    #[test]
+    fn whole_value_attribute_preserves_carriage_returns_through_handle() -> Result<()> {
+        let mut parser = HtmlParser::new();
+        parser
+            .parse(
+                "index.html",
+                concat!(
+                    r#"<input value="{{text}}" data-value="{{text}}">"#,
+                    r#"<div value="{{text}}" data-value="{{text}}"></div>"#,
+                ),
+            )
+            .expect("parse carriage-return attribute fixture");
+        let protocol = WebUIProtocol::new(parser.into_fragment_records());
+        let mut writer = TestWriter::new();
+        handle(
+            &protocol,
+            &test_json!({ "text": "a\r\nb" }),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )?;
+        assert_eq!(
+            writer.get_content(),
+            concat!(
+                "<input value=\"a&#13;\nb\" data-value=\"a\r\nb\">",
+                "<div value=\"a&#13;\nb\" data-value=\"a\r\nb\"></div>",
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_dynamic_attribute_preserves_nullish_and_falsy_values() -> Result<()> {

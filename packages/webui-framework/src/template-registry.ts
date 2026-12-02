@@ -386,16 +386,20 @@ export function releaseNonRoutedSSRBootstrapState(): void {
   }
 }
 
+function invalidTemplateError(message: string): Error {
+  return new Error(`[WebUI] ${message}. Rebuild matching artifacts.`);
+}
+
 function normalizeTemplate(name: string, meta: TemplateMeta): void {
   if (meta?.f && (meta.f !== name || typeof meta.o !== 'string' || meta.sd || meta.th)) {
-    throw new Error(`[WebUI] Invalid fragment "${name}". Rebuild matching artifacts.`);
+    throw invalidTemplateError(`Invalid fragment "${name}"`);
   }
   if (normalizedTemplates.has(meta)) return;
   if (typeof meta !== 'object' || typeof meta?.h !== 'string') {
-    throw new Error(`[WebUI] Invalid compiled template <${name}>. Rebuild matching artifacts.`);
+    throw invalidTemplateError(`Invalid compiled template <${name}>`);
   }
   if (meta.v !== TEMPLATE_META_VERSION) {
-    throw new Error(`[WebUI] Unsupported template metadata version for <${name}>. Rebuild matching artifacts.`);
+    throw invalidTemplateError(`Unsupported template metadata version for <${name}>`);
   }
   if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
   prepareBlock(meta);

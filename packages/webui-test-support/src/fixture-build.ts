@@ -5,16 +5,16 @@ import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { extname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { bundleClient, type ClientBundle, type ClientBundleOptions } from '@microsoft/webui/build.js';
+import { compileProjection } from '@microsoft/webui/build.js';
+import * as esbuild from 'esbuild';
+import { buildExampleClient, type ExampleClientBuild, type ExampleClientOptions } from './esbuild-client.mjs';
 
 /** Physical root shared by fixture sources, workspace packages, and outputs. */
 export const workspaceRoot = realpathSync(fileURLToPath(new URL('../../../', import.meta.url)));
 
-/** Keep native advisories visible in every browser-fixture build. */
-export async function bundleFixtureClient(options: ClientBundleOptions): Promise<ClientBundle> {
-  const built = await bundleClient(options);
-  for (const warning of built.warnings) console.warn(`[webui] ${warning.code}: ${warning.message}`);
-  return built;
+/** Build browser fixtures with application-owned esbuild and pass its proof to WebUI. */
+export function bundleFixtureClient(options: ExampleClientOptions): Promise<ExampleClientBuild> {
+  return buildExampleClient(esbuild, compileProjection, options);
 }
 
 export interface FixtureBuildOptions {
@@ -23,7 +23,7 @@ export interface FixtureBuildOptions {
   outDir: string;
   tsconfig: string;
   emptyMessage?: string;
-  extraBuilds?: ClientBundleOptions[];
+  extraBuilds?: ExampleClientOptions[];
 }
 
 export function collectFixtureEntryPoints(

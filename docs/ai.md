@@ -399,6 +399,16 @@ setup, module mapping, prefetch behavior, and error handling.
 `?attr` is also the styling hook. Bind a `data-*` attribute and select on it in
 CSS rather than touching `classList` from JavaScript.
 
+Native form attributes update HTML defaults. The browser owns live
+selection, edits, and form reset. Use `?checked` and `?selected` for
+attribute presence, `<textarea>{{note}}</textarea>` for a textarea's HTML
+default, and `:value` or `:checked` for explicit live property assignments.
+
+Unkeyed `<for>` loops keep edits at their DOM positions, so removing or
+reordering items can leave an unsaved edit on another item. Use
+[explicit keys](/learn/directives/for#explicit-keys) to keep edits with their
+item.
+
 Property bindings use `:` to write directly to DOM properties. For
 client-created trees, initial property bindings are applied before a child's
 `connectedCallback` runs, so children can read parent-provided values during
@@ -564,6 +574,10 @@ my-component[variant="primary"] {
 - Light DOM preserves normal inheritance and global cascade. Parent rules can
   reach Light descendants and matching selectors can affect other Light
   components in the same CSS tree.
+- Paired CSS exclusive to an inactive `<if lazy>` body stays deferred, even
+  with CSS bundling. Active SSR bodies are styled without JavaScript; browser
+  activation installs styles before showing the body. Shared eager styles stay
+  eager. Light CSS remains global after the body closes. See [Lazy UI](/learn/lazy).
 - `:host`, `:host-context`, and `::slotted` fail with
   `unsupported-light-css` in effective Light components; use ordinary
   selectors or author an open Shadow root.
@@ -1455,15 +1469,15 @@ If the browser entry imports generated modules, use the
 
 For custom Node hosts, import `Protocol`, streaming APIs, and runtime types
 from `@microsoft/webui`. Build scripts import `build`, `prepareBuild`,
-`bundleClient`, and compiler types from `@microsoft/webui/build.js`, not the root.
+`compileProjection`, and compiler types from `@microsoft/webui/build.js`, not the root.
 One npm package ships both native addons; using one API does not load the
 other addon. CLI installation stays the same. See
 [Node entry points](/build/integrations/node#choose-an-entry-point) for artifact overrides.
 
 Authoring mistakes fail the build with a structured diagnostic carrying a stable
 code, source location, snippet, and a `help:` fix. Branch on the `code`, never
-the message. `--format json` emits one JSON object per error, state-projection
-fallback warning, or native browser build warning on stdout.
+the message. `--format json` emits one JSON object per error, starter browser
+build warning, or state-projection fallback warning on stdout.
 
 ### Desktop apps
 

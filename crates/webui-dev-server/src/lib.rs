@@ -20,6 +20,9 @@
 //!   responder with basePath-aware routing and HTML livereload
 //!   injection.
 
+#[cfg(feature = "browser-tools")]
+#[doc(hidden)]
+pub mod browser_build;
 pub mod inject;
 pub mod livereload;
 pub mod path;

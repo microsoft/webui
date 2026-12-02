@@ -10,7 +10,7 @@ addons without spawning a subprocess:
 | Cargo feature | Packaged addon | API |
 |---|---|---|
 | `handler` (default) | `webui.node` | `Protocol`, `StreamingSession`, `inspect` |
-| `build` | `webui-build.node` | `build`, `prepareBuild`, `PreparedBuild`, `bundleClient` |
+| `build` | `webui-build.node` | `build`, `prepareBuild`, `PreparedBuild`, `compileProjection` |
 
 Exactly one feature must be selected. Compile the build variant in a separate
 target directory because both variants use the Cargo library name `webui_node`:
@@ -22,8 +22,8 @@ cargo build -p microsoft-webui-node --no-default-features --features build --tar
 
 `@microsoft/webui` loads only the handler addon, without linking the template
 compiler or browser bundler. `@microsoft/webui/build.js` loads the build addon.
-The build variant uses `webui::browser_build` through the optional
-`microsoft-webui/browser-build` feature; semantic projection remains in
+The build variant uses `webui::compile_projection` to validate external
+bundle evidence; semantic projection remains in
 `microsoft-webui-projection`. Protocol buffers are ordinary owned bytes shared
 between the addons, not addon-specific handles.
 

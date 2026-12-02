@@ -79,6 +79,10 @@ export function sameComponentStyleClosure(
     (current.length === next.length && current.every((id, index) => id === next[index]));
 }
 
+function invalidResource(id: string): Error {
+  return new Error(`[WebUI] Invalid component style resource "${id}".`);
+}
+
 /** Validate and detach a componentStyles payload before any registry mutation. */
 export function prepareComponentStyles(value: unknown): ComponentStyles | undefined {
   if (value === undefined) return undefined;
@@ -96,9 +100,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   const resources: Record<string, ComponentStyleResource> = {};
   for (const id of Object.keys(value.resources)) {
     const resource = value.resources[id];
-    if (!id || !isObject(resource) || resource.kind !== strategy) {
-      throw new Error(`[WebUI] Invalid component style resource "${id}".`);
-    }
+    if (!id || !isObject(resource) || resource.kind !== strategy) throw invalidResource(id);
     let members: string[] | undefined;
     if (resource.members !== undefined) {
       if (
@@ -120,7 +122,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
     } else if (kind === 'module' && typeof css === 'string' && typeof specifier === 'string' && specifier) {
       prepared = { kind, specifier, css };
     } else {
-      throw new Error(`[WebUI] Invalid component style resource "${id}".`);
+      throw invalidResource(id);
     }
     if (members) prepared.members = members;
     resources[id] = prepared;

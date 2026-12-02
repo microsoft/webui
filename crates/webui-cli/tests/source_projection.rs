@@ -715,32 +715,58 @@ async fn watch_rebuild_prints_new_projection_warnings_as_json() -> Result<()> {
 }
 
 #[test]
-fn managed_bundle_proof_still_supplies_static_preloads() -> Result<()> {
+fn supplied_bundle_proof_still_supplies_static_preloads() -> Result<()> {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+    use webui_protocol::projection_manifest::{
+        ProjectionAdapter, ProjectionManifest, ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fs::create_dir(root.join("src"))?;
+    fs::create_dir(root.join("dist"))?;
+    let output = "export const shared = Math.random();";
+    let mut hash = String::from("sha256:");
+    for byte in <sha2::Sha256 as sha2::Digest>::digest(output) {
+        write!(&mut hash, "{byte:02x}")?;
+    }
     for (path, content) in [
         (
             "src/index.html",
             r#"<html><head></head><body><script type="module" src="/assets/index.js"></script></body></html>"#,
         ),
-        (
-            "src/entry.ts",
-            "import { shared } from './shared.ts'; console.log(shared);",
-        ),
-        (
-            "src/other.ts",
-            "import { shared } from './shared.ts'; console.info(shared);",
-        ),
-        ("src/shared.ts", "export const shared = Math.random();"),
-        (
-            "browser.json",
-            r#"{"project":".","entries":{"index":"src/entry.ts","other":"src/other.ts"},"outDir":"dist"}"#,
-        ),
+        ("dist/index.js", output),
+        ("dist/shared.js", output),
     ] {
         fs::write(root.join(path), content)?;
     }
-    cli(root, &["bundle", "--config", "browser.json"])?;
+    let mut manifest = ProjectionManifest {
+        schema: SCHEMA_ID.into(),
+        root: "..".into(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.into(),
+            version: "1.0.0".into(),
+        },
+        adapter: ProjectionAdapter {
+            name: "fixture".into(),
+            bundler: "fixture@1.0.0".into(),
+        },
+        analysis_hash: hash.clone(),
+        build_id: String::new(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::from([
+            ("dist/index.js".into(), hash.clone()),
+            ("dist/shared.js".into(), hash),
+        ]),
+        components: BTreeMap::new(),
+        entry_closures: BTreeMap::from([("dist/index.js".into(), vec!["dist/shared.js".into()])]),
+    };
+    manifest.build_id = manifest.compute_build_id();
+    fs::write(
+        root.join("dist/webui-projection.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
     cli(root, &["build", "src", "--plugin=webui", "--out", "dist"])?;
     let read_protocol = || -> Result<WebUIProtocol> {
         Ok(WebUIProtocol::from_protobuf(&fs::read(

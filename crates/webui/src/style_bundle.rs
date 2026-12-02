@@ -338,7 +338,8 @@ fn chunk_sequence(
 ///
 /// Only closures the runtime installs *as a unit* qualify: the entry document,
 /// every Shadow component (which owns its own `ShadowRoot`), and every route
-/// root (installed at its route host into the inherited tree). A plain Light
+/// root (installed at its route host into the inherited tree), and each lazy
+/// body (installed into its anchor's tree on activation). A plain Light
 /// component also keeps a stored closure for independent loading, but it does
 /// not own a CSS tree: its normal ancestor tree installs the covering chunk
 /// before the host connects. Treating every Light fallback as a consumer would
@@ -361,6 +362,11 @@ fn collect_roots<'a>(protocol: &'a WebUIProtocol, entry: &'a str) -> Vec<&'a str
     }
     for fragments in protocol.fragments.values() {
         for fragment in &fragments.fragments {
+            if let Some(web_ui_fragment::Fragment::IfCond(condition)) = fragment.fragment.as_ref() {
+                if condition.lazy {
+                    roots.push(condition.fragment_id.as_str());
+                }
+            }
             let Some(web_ui_fragment::Fragment::Route(route)) = fragment.fragment.as_ref() else {
                 continue;
             };

@@ -142,8 +142,9 @@ test("runtime and compiler imports load only their own native binaries", t => {
     const compiler = await import(${JSON.stringify(BUILD_ENTRY)});
     assert.deepEqual(loaded, []);
     assert.equal('build' in runtime, false);
-    assert.equal('bundleClient' in runtime, false);
+    assert.equal('compileProjection' in runtime, false);
     assert.equal('Protocol' in compiler, false);
+    assert.deepEqual(Object.keys(compiler).sort(), ['build', 'compileProjection', 'prepareBuild']);
   `;
   const scenarios = [
     {
@@ -165,10 +166,7 @@ test("runtime and compiler imports load only their own native binaries", t => {
         assert.ok(result.protocol.length > 0);
         const prepared = compiler.prepareBuild({appDir:${JSON.stringify(root)}});
         assert.deepEqual(prepared.finish().protocol, result.protocol);
-        const browser = await compiler.bundleClient({
-          project:${JSON.stringify(root)}, entries:{index:'index.ts'}, outDir:'dist',write:false,
-        });
-        assert.ok(browser.files.length > 0);
+        await assert.rejects(compiler.compileProjection({}), /PROJ-E001/);
         assert.deepEqual(loaded, [${JSON.stringify(compiler)}]);
       `,
     },

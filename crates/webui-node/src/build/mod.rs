@@ -10,11 +10,11 @@ use napi::bindgen_prelude::Buffer;
 use napi::Error as NapiError;
 use napi_derive::napi;
 
-mod client_build;
+mod external_projection;
 mod prepared_build;
 mod types;
 
-pub use client_build::bundle_client;
+pub use external_projection::compile_projection;
 pub use prepared_build::{prepare_build, JsFinishBuildOptions, JsPreparedBuild};
 pub use types::{
     JsBuildOptions, JsBuildResult, JsBuildStats, JsGeneratedDeclaration, JsGeneratedModule,

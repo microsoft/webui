@@ -14,7 +14,7 @@ Continue in the `hello-webui` project from
 ## Install the browser runtime
 
 The CLI renders HTML. Interactive components also need the browser runtime.
-The WebUI native compiler bundles their TypeScript:
+This lesson uses esbuild to bundle their TypeScript:
 
 <webui-press-tabs sync="package-manager" storage="local">
 <webui-press-tab slot="tab" value="npm" active>npm</webui-press-tab>
@@ -25,6 +25,7 @@ The WebUI native compiler bundles their TypeScript:
 
 ```bash
 npm install @microsoft/webui-framework
+npm install --save-dev esbuild
 ```
 
 </webui-press-tab-panel>
@@ -32,6 +33,7 @@ npm install @microsoft/webui-framework
 
 ```bash
 pnpm add @microsoft/webui-framework
+pnpm add -D esbuild
 ```
 
 </webui-press-tab-panel>
@@ -39,6 +41,7 @@ pnpm add @microsoft/webui-framework
 
 ```bash
 yarn add @microsoft/webui-framework
+yarn add --dev esbuild
 ```
 
 </webui-press-tab-panel>
@@ -46,13 +49,15 @@ yarn add @microsoft/webui-framework
 
 ```bash
 bun add @microsoft/webui-framework
+bun add --dev esbuild
 ```
 
 </webui-press-tab-panel>
 </webui-press-tabs>
 
-Keep WebUI packages on matching releases. No separate JavaScript compiler peer
-is required.
+Keep WebUI packages on matching releases. This lesson installs esbuild to
+bundle the browser entry; WebUI itself does not require a specific JavaScript
+bundler or compiler peer.
 
 ## Add a button and its handler
 
@@ -126,7 +131,8 @@ import './my-counter/my-counter.js';
 startRuntime();
 ```
 
-The `.js` import is intentional: the native compiler resolves it to the TypeScript source.
+The `.js` import is intentional: esbuild and WebUI's automatic source
+projection resolve it to the TypeScript source.
 `startRuntime()` registers the imported component and starts hydration.
 
 Replace the entry template with this complete file:
@@ -173,7 +179,7 @@ initial server data and later browser updates.
 ```
 
 These decorator settings are required by WebUI's component decorators.
-This setup bundles TypeScript natively; type checking is a separate operation.
+esbuild bundles TypeScript; type checking is a separate operation.
 
 **`build-client.mjs`**
 
@@ -181,15 +187,13 @@ This setup bundles TypeScript natively; type checking is a separate operation.
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { bundleClient } from '@microsoft/webui/build.js';
+import { build } from 'esbuild';
 
-await bundleClient({
-  project: process.cwd(),
-  entries: { index: 'src/index.ts' },
-  outDir: 'dist',
-  development: true,
-  minify: false,
-  tsconfig: 'tsconfig.json',
+await build({
+  entryPoints: ['src/index.ts'],
+  outfile: 'dist/index.js',
+  bundle: true,
+  format: 'esm',
 });
 ```
 

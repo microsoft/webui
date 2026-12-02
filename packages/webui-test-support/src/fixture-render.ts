@@ -36,6 +36,8 @@ export interface RenderedFixture {
   render?: (state: string) => string;
   /** Lazy-region packs by file name; serve them under `_webui/packs/` beside the page. */
   packs?: ReadonlyMap<string, string>;
+  /** Link-mode CSS files by emitted file name beside the page. */
+  styles?: ReadonlyMap<string, string>;
 }
 
 export interface RenderFixturesOptions {
@@ -90,6 +92,9 @@ function renderOne(
   if (fixtureConfig.dom === 'shadow' || fixtureConfig.dom === 'light') {
     buildOptions.dom = fixtureConfig.dom;
   }
+  if (typeof fixtureConfig.cssBundle === 'boolean') {
+    buildOptions.cssBundle = fixtureConfig.cssBundle;
+  }
   if (projectionManifest) {
     buildOptions.projectionManifests = [projectionManifest];
   }
@@ -140,8 +145,18 @@ function renderOne(
   for (const pack of result.lazyPackFiles) {
     (packs ??= new Map()).set(pack.fileName, pack.content);
   }
-  if (rerender) return { name, html, protocol, render: rerender, packs };
-  return packs ? { name, html, packs } : { name, html };
+  let styles: Map<string, string> | undefined;
+  for (let i = 0; i + 1 < result.cssFiles.length; i += 2) {
+    (styles ??= new Map()).set(result.cssFiles[i], result.cssFiles[i + 1]);
+  }
+  const rendered: RenderedFixture = { name, html };
+  if (rerender) {
+    rendered.protocol = protocol;
+    rendered.render = rerender;
+  }
+  if (packs) rendered.packs = packs;
+  if (styles) rendered.styles = styles;
+  return rendered;
 }
 
 interface AuthoredSourceMirror {

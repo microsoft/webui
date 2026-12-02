@@ -4,7 +4,7 @@
 //! Separate Node.js addons compiled from one crate with mutually exclusive modes.
 //!
 //! The default `handler` mode renders precompiled protocols. The `build` mode
-//! compiles templates and bundles browser assets. Build each into its own target
+//! compiles templates and proves externally bundled assets. Build each into its own target
 //! directory with `--no-default-features --features handler` or
 //! `--no-default-features --features build`, respectively. Only owned protocol
 //! buffers cross between the addons; native handles remain local to each addon.

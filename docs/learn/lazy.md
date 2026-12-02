@@ -43,6 +43,17 @@ This is different from `w-hydrate="lazy"` and `w-render="lazy"`, which postpone
 work on already server-rendered components. `<if lazy>` omits an inactive body's
 markup and templates from the initial document.
 
+Paired component CSS used only inside an inactive lazy body is deferred too,
+including global Light DOM CSS and bundled styles. An initially active body
+still receives its styles from SSR without JavaScript. Browser activation
+installs the body's styles before showing its content. Styles shared with eager
+consumers remain eager and are reused rather than installed again.
+
+Light DOM CSS remains global within its containing Document or ShadowRoot.
+New lazy styles join that tree after its already-installed styles, preserving
+source order within the lazy body; closing the body does not remove its CSS.
+Do not rely on an inactive body's styles to style unrelated eager content.
+
 ## Choose when the template loads
 
 The optional value of `lazy` sets when the pack is fetched ahead of use.
@@ -313,16 +324,21 @@ application, and its pack carries them like a route partial does:
 - `--dom` decides which CSS tree owns a component's styles. A Light DOM
   component's styles join the tree that contains it once, however many instances
   render. Every Shadow DOM instance is its own tree, so the styles are installed
-  into each shadow root. In Light DOM builds, the styles of Light components that
-  a lazy region introduces are still delivered with their owner at startup;
-  their templates and scripts are deferred. Shadow DOM components defer all
-  three.
+  into each shadow root. Styles used only inside a closed lazy region are
+  deferred with that region, including Light DOM styles when CSS is bundled.
+  Styles also needed by eager content stay eager and are reused. An initially
+  open region includes its styles in SSR, without requiring JavaScript.
+  Newly needed styles append after styles already installed in the containing
+  tree, in the region's source order, and remain installed after it closes.
 - `--css` decides the form. In `style` and `module` builds the pack carries the
   CSS text. In `link` builds the pack names the stylesheet files, and the
   template that holds the region's condition lists the same paths, so the
   browser requests them in parallel with the pack, at the same priority.
   Application-code request ordering still depends on your bundler and loaders;
   WebUI does not flatten their JavaScript or CSS import graph.
+  Prefetching warms the resources without rendering the region. Activation
+  installs its styles and waits for external stylesheets or CSS modules to be
+  ready before inserting its content; already-installed styles are reused.
 
 ## Memory
 

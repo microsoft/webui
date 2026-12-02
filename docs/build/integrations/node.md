@@ -57,7 +57,7 @@ JavaScript-only edge-runtime package.
 
 One npm package ships both native addons. Import runtime APIs (`Protocol`,
 streaming, and `inspect`) from `@microsoft/webui`. Import compiler APIs
-(`build`, `prepareBuild`, and `bundleClient`) from `@microsoft/webui/build.js`;
+(`build`, `prepareBuild`, and `compileProjection`) from `@microsoft/webui/build.js`;
 the root does not export them.
 
 ```typescript
@@ -186,7 +186,7 @@ Compiler APIs from `@microsoft/webui/build.js`:
 |----------|-------------|
 | `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, metafile?, warnings, stats }` |
 | `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` |
-| `bundleClient(options)` | Run native browser bundling and state projection asynchronously; returns final files, proof and input/output metadata |
+| `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
 
 ### RenderOptions
 
@@ -205,44 +205,22 @@ Compiler APIs from `@microsoft/webui/build.js`:
 ## Single-compilation builds
 
 When your client imports generated lazy or component modules, retain one
-compilation across bundling. With your own bundler, call `writeModules()`
-before bundling and `finish()` afterward; state projection needs no manifest.
-With the optional WebUI-managed `bundleClient()`, you can also pass its
-generated proof for exact bundle-aware projection and preload hints:
+compilation across bundling. Call `writeModules()` before running your
+bundler and `finish()` afterward. Automatic source projection does not
+require a manifest:
 
 ```typescript
-import { prepareBuild, bundleClient } from '@microsoft/webui/build.js';
+import { prepareBuild } from '@microsoft/webui/build.js';
 import { writeFileSync } from 'node:fs';
 
 const prepared = prepareBuild({
   appDir: './src', plugin: 'webui', modulesOut: './.webui',
 });
 prepared.writeModules();
-const client = await bundleClient({
-  project: process.cwd(),
-  entries: { index: 'src/index.ts' },
-  outDir: 'dist',
-});
-const result = prepared.finish({ projectionManifests: [client.manifestPath] });
+// Run your browser bundler and publish its outputs to dist.
+const result = prepared.finish();
 writeFileSync('./dist/protocol.bin', result.protocol);
 ```
-
-`bundleClient()` performs bundling, source analysis and proof construction
-natively. It needs no JavaScript compiler peer. `project` must contain the
-physical inputs and output directory. `outDir` and `manifestPath` accept
-project-relative paths such as `./dist` and `./dist/proof.json`. CSS imports
-use import attributes (such as `with { type: "css" }`), not a `"css"` loader
-override. Set `write: false` to receive final `files` buffers without publishing
-them; a retained build still requires its proof's exact files on disk before
-finalization.
-
-The result's `warnings` contains typed `{ code, message }` advisories; build
-hosts should display them. Unexpected bundler warnings still fail the build.
-Set `parallelDynamicImports: true` to request concurrent imports of eligible
-dynamic targets and their additional static dependencies. Imports with
-retained options and chunks that may export `then` keep their normal loading
-semantics. This option may evaluate eligible shared dependencies independently.
-The returned metadata records the actual concurrent imports.
 
 Publish `result.cssFiles` and `result.lazyPackFiles` with the protocol as
 described below. `writeModules()` uses `modulesOut`, or `appDir` when omitted,
@@ -262,6 +240,182 @@ fails; subsequent methods or getters throw. Native retained data is released
 when consumed, or when an abandoned handle is garbage-collected.
 `stats.durationMs` counts WebUI preparation and finalization, not time spent
 in your client bundler.
+
+### Exact proof from an external bundler
+
+For bundle-aware projection without a WebUI-managed bundler, call
+`compileProjection(input)` after your bundler emits its final files. Use the
+same bundler invocation to capture original source hashes, authored import
+edges and their resolutions, final output hashes, and the contributing modules
+in each output. Do not recover this evidence by re-resolving imports or
+inspecting minified scripts.
+
+#### Example with esbuild
+
+```typescript
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { build as bundle, version } from 'esbuild';
+import {
+  compileProjection,
+  prepareBuild,
+  type ProjectionInput,
+} from '@microsoft/webui/build.js';
+
+const framework = '@microsoft/webui-framework';
+const project = await realpath(process.cwd());
+const keyOf = async (file: string) =>
+  path.relative(project, await realpath(file)).replaceAll('\\', '/');
+const sha256 = (bytes: Uint8Array) =>
+  `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+
+// 1. Compile templates once and emit any generated browser modules.
+const prepared = prepareBuild({
+  appDir: path.join(project, 'src'),
+  plugin: 'webui',
+  modulesOut: path.join(project, '.webui'),
+});
+prepared.writeModules();
+
+// 2. Bundle with esbuild and capture original pre-transform input hashes.
+const inputHashes = new Map<string, string>();
+const client = await bundle({
+  absWorkingDir: project,
+  entryPoints: { index: 'src/index.ts' },
+  outdir: 'dist',
+  bundle: true,
+  format: 'esm',
+  splitting: true,
+  metafile: true,
+  write: false,
+  external: [framework],
+  plugins: [
+    {
+      name: 'capture-original-inputs',
+      setup(build) {
+        build.onLoad({ filter: /\.(?:[cm]?[jt]sx?)$/ }, async ({ path: file }) => {
+          const contents = await readFile(file);
+          const loader = file.endsWith('tsx') ? 'tsx'
+            : file.endsWith('ts') ? 'ts'
+            : file.endsWith('jsx') ? 'jsx' : 'js';
+          inputHashes.set(await keyOf(file), sha256(contents));
+          return { contents, loader };
+        });
+      },
+    },
+  ],
+});
+
+// 3. Publish exact emitted bytes and record their final hashes and membership.
+const inputKeys = new Map<string, string>();
+for (const name of Object.keys(client.metafile.inputs)) {
+  inputKeys.set(name, await keyOf(path.resolve(project, name)));
+}
+const outputs = await Promise.all(
+  client.outputFiles.map(async (file) => {
+    await mkdir(path.dirname(file.path), { recursive: true });
+    await writeFile(file.path, file.contents);
+    const key = await keyOf(file.path);
+    const meta = client.metafile.outputs[key];
+    const modules = Object.entries(meta?.inputs ?? {})
+      .filter(([, info]) => info.bytesInOutput > 0)
+      .map(([name]) => inputKeys.get(name)!);
+    return { path: key, hash: sha256(file.contents), modules };
+  }),
+);
+
+// 4. Compile projection proof and finalize the retained WebUI protocol.
+const input: ProjectionInput = {
+  schema: 'webui.projection-input/v1',
+  project,
+  manifestPath: 'dist/webui-projection.json',
+  adapter: { name: 'esbuild', bundler: `esbuild@${version}` },
+  entries: ['src/index.ts'],
+  modules: Object.entries(client.metafile.inputs).map(([name, meta]) => {
+    const id = inputKeys.get(name)!;
+    return {
+      id,
+      hash: inputHashes.get(id),
+      imports: meta.imports.map((edge) => ({
+        specifier: edge.original ?? edge.path,
+        resolved: edge.external ? undefined : inputKeys.get(edge.path),
+        dynamic: edge.kind === 'dynamic-import',
+        external: edge.external,
+        packageName: edge.external && (edge.path === framework || edge.path.startsWith(`${framework}/`))
+          ? framework : undefined,
+      })),
+    };
+  }),
+  outputs,
+};
+
+const proof = await compileProjection(input);
+const result = prepared.finish({
+  projectionManifestObjects: [{ path: proof.manifestPath, manifest: proof.manifest }],
+});
+await writeFile(path.join(project, 'dist/protocol.bin'), result.protocol);
+```
+
+#### Call-site pattern for Rspack
+
+Bundlers such as Rspack or Webpack follow the same `webui.projection-input/v1`
+contract from a compilation plugin. Capture pre-transform source hashes as
+modules are read, then build and verify the proof after final assets are on
+disk:
+
+```javascript
+import { writeFile } from 'node:fs/promises';
+import { compileProjection } from '@microsoft/webui/build.js';
+
+export function webuiProjectionPlugin({ project, manifestPath }) {
+  return {
+    name: 'app-rspack-projection',
+    apply(compiler) {
+      // Collect pre-transform SHA-256 input hashes in your loader/read hook.
+      const inputHashes = new Map();
+
+      compiler.hooks.afterEmit.tapPromise('app-rspack-projection', async (compilation) => {
+        // Extract canonical project-relative entries, resolved module edges,
+        // final emitted asset hashes, and contributing modules from compilation.
+        const input = {
+          schema: 'webui.projection-input/v1',
+          project,
+          manifestPath,
+          adapter: {
+            name: 'app-rspack-adapter',
+            bundler: `rspack@${compiler.webpack.rspackVersion}`,
+          },
+          entries: ['src/index.ts'],
+          modules: collectResolvedModules(compilation, inputHashes),
+          outputs: collectEmittedOutputs(compilation),
+          entryClosures: collectStaticEntryClosures(compilation),
+        };
+        const proof = await compileProjection(input);
+        await writeFile(proof.manifestPath, JSON.stringify(proof.manifest));
+      });
+    },
+  };
+}
+```
+
+Pass the written manifest to `webui build --plugin=webui --projection-manifest dist/webui-projection.json`,
+or pass `{ path: proof.manifestPath, manifest: proof.manifest }` inline to
+`prepared.finish({ projectionManifestObjects })`.
+
+#### Input contract notes
+
+Physical IDs and output paths are canonical project-relative keys separated
+by `/`; use `sha256:` followed by 64 lowercase hex characters for hashes.
+Use original hashes before transforms and output hashes after all
+postprocessing. A virtual input uses a NUL-prefixed ID and can carry original
+text instead of a physical hash. Mark non-script assets as opaque, and supply
+the bundler's established package identity when using aliases or external
+framework imports. `manifestPath` is logical, but its parent directory and all
+hashed files must already exist. To enable modulepreload hints, optionally
+provide `entryClosures`: each emitted entry path maps to its ordered static
+JavaScript dependencies, using the same keys as `outputs`.
+The call does not publish files.
 
 ## Lazy template packs
 
@@ -423,8 +577,8 @@ Import this type from `@microsoft/webui/build.js`.
 | `metafile` | `boolean` | `false` | Return the build metafile: the component asset graph and the `lazyPacks` report. Also measures `brotliBytes` for each lazy pack |
 | `componentModules` | `Record<string, string>` | - | Module specifiers keyed by custom element tag, for components without a usable `.ts` or `.js` sibling. Written verbatim in `lazy.webui.js` |
 | `modulesOut` | `string` | `appDir` | Directory you write generated modules to; relative specifiers in `lazy.webui.js` start here |
-| `projectionManifests` | `string[]` | - | Optional WebUI-managed bundle proof paths, checked for exact scripted-component coverage |
-| `projectionManifestObjects` | `{ path: string; manifest: unknown }[]` | - | In-memory WebUI-managed bundle proof with logical paths for validating files |
+| `projectionManifests` | `string[]` | - | Optional bundle proof paths, checked for exact scripted-component coverage |
+| `projectionManifestObjects` | `{ path: string; manifest: unknown }[]` | - | In-memory bundle proof with logical paths for validating files |
 | `cssFileNameTemplate` | `string` | `"[name].[ext]"` | Emitted filename template for Link-mode CSS. Tokens: `[name]`, `[hash]`, `[ext]` |
 | `assetBase` | `string` | - | Public URL or path ending in `/` that maps to the build output. Stored in the protocol; requests override it with `$webui.assetBase`. See [Asset base](/reference/cli/) |
 | `legalComments` | `"inline" \| "none"` | `"inline"` | Preserve legal CSS comments inline, or strip all comments |

@@ -52,13 +52,13 @@ export const ATTR_KIND_BOOLEAN = 2;
 export const ATTR_KIND_TEMPLATE = 3;
 
 /**
- * Return whether an attribute binding must update a native live DOM property.
+ * Return whether an element has a native property with this attribute name.
  *
  * Autonomous custom elements contain a hyphen and use attribute semantics
  * unless the template explicitly opts into a `:property` binding.
  */
 export function hasNativeLiveProperty(element: Element, name: string): boolean {
-  return element.localName.indexOf('-') === -1 && name in element;
+  return !element.localName.includes('-') && name in element;
 }
 
 /** Direct reference to an attribute binding. */
