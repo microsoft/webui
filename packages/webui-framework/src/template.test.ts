@@ -198,7 +198,7 @@ describe('template registry helpers', () => {
       /Pass component styles as the second argument/);
   });
 
-  test('invalid plans in root and local blocks reject the whole template batch', () => {
+  test('incompatible template versions reject the whole template batch', () => {
     const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const registry = {};
     Object.defineProperty(globalThis, 'window', {
@@ -206,19 +206,13 @@ describe('template registry helpers', () => {
       value: { __webui: { templates: registry } },
     });
     try {
-      for (const invalid of [
-        { v: 5, h: '', c: [[[[2], ['ready']], 0, [0, 0]]] },
-        { v: 5, h: '', b: [{ h: '', c: [[[[16, 0, false], ['ready']], 0, [0, 0]]] }] },
-        { v: 5, h: '', b: [{ h: '', a: [['disabled', 2, [[9, 0, 1], ['ready']]]] }] },
-        { v: 5, h: '', c: [[[[0, 0, false, -2, 0], ['ready']], 0, [0, 0]]] },
-      ] satisfies TemplateMeta[]) {
-        assert.throws(() => prepareAssetTemplateData({ invalid }), /Invalid compiled condition plan/);
-        assert.throws(
-          () => registerTemplateData({ valid: { v: 5, h: '' }, invalid }),
-          /Invalid compiled condition plan/,
-        );
-        assert.deepEqual(registry, {});
-      }
+      const invalid = JSON.parse('{"v":4,"h":""}') as TemplateMeta;
+      assert.throws(() => prepareAssetTemplateData({ invalid }), /Unsupported template metadata version/);
+      assert.throws(
+        () => registerTemplateData({ valid: { v: 5, h: '' }, invalid }),
+        /Unsupported template metadata version/,
+      );
+      assert.deepEqual(registry, {});
     } finally {
       if (previous) Object.defineProperty(globalThis, 'window', previous);
       else Reflect.deleteProperty(globalThis, 'window');

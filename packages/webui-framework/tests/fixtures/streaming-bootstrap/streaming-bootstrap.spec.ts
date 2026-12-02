@@ -23,7 +23,7 @@ for (const trustedTypes of [false, true]) {
   }) => {
     const assets: StreamingFixtureAssets = await (await request.get('/streaming-bootstrap/assets')).json();
     expect(assets.coordinator.inputs.some(input =>
-      /\/(?:hydration-batch|template-element|element)\.[jt]s$/.test(input))).toBe(false);
+      /\/(?:hydration-batch|template-element|element|template-conditions)\.[jt]s$/.test(input))).toBe(false);
     const appGate = Promise.withResolvers<void>();
     await page.route(`**${assets.application}`, async (route) => {
       await appGate.promise;

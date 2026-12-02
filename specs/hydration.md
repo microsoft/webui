@@ -457,12 +457,11 @@ entry point; branches point to an earlier record or terminate with `-1` for
 false or `-2` for true. This encodes short-circuiting without allocating an
 evaluation stack. `op` `0` tests truthiness, `1` through `6` are protocol
 comparison operators, and `7` uses a boolean constant. Bit `8` in a comparison
-makes the right operand a path slot rather than a literal. The framework
-validates plan shapes, opcodes, operands, and both branch targets once when
-preparing a template, including its local blocks and boolean attributes.
-Malformed plans reject resource registration before publication. The renderer
-evaluates plans against the live resolver and repeat scope without compiling an
-expression or creating closures.
+makes the right operand a path slot rather than a literal. Template registration
+checks the compiled metadata version and build identity rather than re-scanning
+every plan up front. The renderer evaluates plans against the live resolver and
+repeat scope without compiling an expression or creating closures, and rejects
+invalid opcodes or non-decreasing jumps during evaluation.
 
 Identifier operands use server truthiness for collections. The compiler and SSR
 classify predicate operands the same way. Numeric literals are emitted as JSON
