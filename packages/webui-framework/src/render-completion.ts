@@ -227,7 +227,7 @@ function queueUnobservedWork(element: WorkElement, kind?: number): void {
 }
 
 export function hasRenderWork(element: WorkElement, kind: number): boolean {
-  return ((gated.get(element) ?? 0) & kind) !== 0;
+  return gated.size !== 0 && ((gated.get(element) ?? 0) & kind) !== 0;
 }
 
 export function finishRenderWork(element: WorkElement, kind: number): void {

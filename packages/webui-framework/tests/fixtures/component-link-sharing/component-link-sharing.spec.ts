@@ -607,12 +607,16 @@ test.describe('component link sharing', () => {
           $whenRendered(): Promise<void>;
         };
         document.body.append(menu);
-        // 1. Structural removal retires the pending link guard on removed items.
+        // 1. Structural removal retires the pending link guard and cleans up its guard/listeners.
         menu.coldItems = [{ id: 'temp' }];
         await Promise.resolve();
+        const removedItem = menu.shadowRoot!.querySelector<HTMLElement>('test-cold-link-card')!;
+        const hadGuardBeforeRemove = removedItem.shadowRoot!.querySelectorAll('style').length === 1;
         menu.coldItems = [];
         await menu.$whenRendered();
+        await Promise.resolve();
         const afterRemovalCount = menu.shadowRoot!.querySelectorAll('test-cold-link-card').length;
+        const guardCleanedUpAfterDestroy = removedItem.shadowRoot!.querySelectorAll('style').length === 0;
 
         // 2. Root disconnect abandons pending await without resuming or rejecting.
         menu.coldItems = [{ id: 'abandoned' }];
@@ -624,9 +628,14 @@ test.describe('component link sharing', () => {
         await Promise.resolve();
         menu.remove();
         await new Promise(resolve => setTimeout(resolve, 0));
-        return { afterRemovalCount, staleEffects };
+        return { afterRemovalCount, hadGuardBeforeRemove, guardCleanedUpAfterDestroy, staleEffects };
       });
-      expect(result).toEqual({ afterRemovalCount: 0, staleEffects: 0 });
+      expect(result).toEqual({
+        afterRemovalCount: 0,
+        hadGuardBeforeRemove: true,
+        guardCleanedUpAfterDestroy: true,
+        staleEffects: 0,
+      });
       expect(errors).toEqual([]);
     } finally {
       stylesheetGate.resolve();

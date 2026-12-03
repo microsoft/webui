@@ -5,6 +5,7 @@ import { strict as assert } from 'node:assert';
 import { describe, test, type TestContext } from 'node:test';
 
 import {
+  cancelTemplateLinkStyleMount,
   installComponentLinkStyles,
   installTemplateLinkStyles,
   prepareComponentStyleLinks,
@@ -13,6 +14,7 @@ import {
   prepareTemplateLinkStyles,
   preloadComponentAssetStyles,
   rewriteCssUrls,
+  setLinkGuardHook,
   templateMayContainAuthorStyles,
   templateMayContainLinkStyles,
 } from './link-styles.js';
@@ -549,8 +551,9 @@ describe('Link visibility guard completion contract', () => {
     return link;
   }
 
-  test('installComponentLinkStyles returns undefined on fast path and settles after guard release when pending', async () => {
+  test('installComponentLinkStyles uses zero Promises, notifies hooks synchronously after guard release, and cancels cleanly', (context) => {
     const guards: Array<{ removed: boolean }> = [];
+    const events: string[] = [];
     const owner = { baseURI: 'https://example.test/' } as unknown as Document;
     const host = { localName: 'test-card' } as unknown as HTMLElement;
     const root = {
@@ -558,6 +561,9 @@ describe('Link visibility guard completion contract', () => {
       adoptedStyleSheets: [],
       prepend(style: { removed: boolean }) { guards.push(style); },
     } as unknown as ShadowRoot;
+
+    const logged: string[] = [];
+    context.mock.method(console, 'error', (message: string) => { logged.push(message); });
 
     const previous = [
       ['CSSStyleSheet', setGlobal('CSSStyleSheet', MockCssStyleSheet)],
@@ -567,55 +573,93 @@ describe('Link visibility guard completion contract', () => {
         baseURI: 'https://example.test/',
         head: {},
         createElement() {
-          const style = {
+          return {
             nonce: '',
             textContent: '',
             removed: false,
             sheet: { cssRules: [{}] },
             remove() { this.removed = true; },
           };
-          return style;
         },
       })],
     ] as const;
 
+    setLinkGuardHook((target, state, error) => {
+      assert.equal(target, host);
+      if (!state) events.push('start');
+      else events.push(error ? `error:${state > 1}:${error.message}` : `end:${state > 1}`);
+    });
+
     try {
-      // Fast path: already-loaded link returns undefined with no guard.
+      // Fast path: already-loaded link allocates nothing and notifies no hooks.
       const loaded = createMockLink('https://example.test/loaded.css', true);
       assert.equal(
         installComponentLinkStyles(host, root, [loaded as unknown as HTMLLinkElement]),
         undefined,
       );
       assert.equal(guards.length, 0);
+      assert.deepEqual(events, []);
 
-      // Pending load: installs guard and resolves only after guard is released.
+      // Pending load: installs guard and invokes end synchronously after guard.release().
       const pending = createMockLink('https://example.test/pending.css', false);
-      const loadReady = installComponentLinkStyles(host, root, [pending as unknown as HTMLLinkElement]);
-      assert.ok(loadReady instanceof Promise);
+      assert.equal(
+        installComponentLinkStyles(host, root, [pending as unknown as HTMLLinkElement]),
+        undefined,
+      );
       assert.equal(guards.length, 1);
       assert.equal(guards[0].removed, false);
-      let resolved = false;
-      const done = loadReady.then(() => {
-        resolved = true;
-        assert.equal(guards[0].removed, true, 'guard must be released before completion resolves');
-      });
-      await Promise.resolve();
-      assert.equal(resolved, false);
+      assert.deepEqual(events, ['start']);
       pending.dispatch('load');
-      await done;
+      assert.equal(guards[0].removed, true, 'guard must be released synchronously before end hook');
+      assert.deepEqual(events, ['start', 'end:true']);
       assert.equal(pending.listenerCount(), 0);
 
-      // Pending error: releases guard and rejects with actionable stylesheet error.
+      // Pending error: releases guard synchronously and delivers actionable error.
       const broken = createMockLink('https://example.test/broken.css', false);
-      const failReady = installComponentLinkStyles(host, root, [broken as unknown as HTMLLinkElement]);
-      assert.ok(failReady instanceof Promise);
+      installComponentLinkStyles(host, root, [broken as unknown as HTMLLinkElement]);
       assert.equal(guards.length, 2);
       assert.equal(guards[1].removed, false);
       broken.dispatch('error');
       assert.equal(guards[1].removed, true, 'guard must be released synchronously on link error');
-      await assert.rejects(failReady, /broken\.css.*<test-card>/);
       assert.equal(broken.listenerCount(), 0);
+      assert.equal(logged.length, 1);
+      assert.match(logged[0], /broken\.css.*<test-card>/);
+      assert.equal(events.length, 4);
+      assert.match(events[3], /^error:true:.*broken\.css.*<test-card>/);
+
+      // Cancellation on destroy removes listeners, releases guard, and prevents stale callbacks on reconnect.
+      events.length = 0;
+      const stale = createMockLink('https://example.test/stale.css', false);
+      installComponentLinkStyles(host, root, [stale as unknown as HTMLLinkElement]);
+      assert.equal(guards.length, 3);
+      assert.equal(stale.listenerCount(), 2);
+      assert.equal(cancelTemplateLinkStyleMount(null, host), false);
+      assert.equal(guards[2].removed, true);
+      assert.equal(stale.listenerCount(), 0);
+
+      const replacement = createMockLink('https://example.test/replacement.css', false);
+      installComponentLinkStyles(host, root, [replacement as unknown as HTMLLinkElement]);
+      stale.dispatch('error');
+      assert.equal(guards[3].removed, false, 'stale cancelled link must not touch replacement guard');
+      assert.deepEqual(events, ['start', 'start']);
+      assert.equal(logged.length, 1, 'cancelled link must not log errors');
+      replacement.dispatch('load');
+      assert.equal(guards[3].removed, true);
+      assert.deepEqual(events, ['start', 'start', 'end:true']);
+
+      // Concurrent guards on the same host only report completed=true after the last finishes.
+      events.length = 0;
+      const first = createMockLink('https://example.test/first.css', false);
+      const second = createMockLink('https://example.test/second.css', false);
+      installComponentLinkStyles(host, root, [first as unknown as HTMLLinkElement]);
+      installComponentLinkStyles(host, root, [second as unknown as HTMLLinkElement]);
+      assert.deepEqual(events, ['start']);
+      first.dispatch('load');
+      assert.deepEqual(events, ['start', 'end:false']);
+      second.dispatch('load');
+      assert.deepEqual(events, ['start', 'end:false', 'end:true']);
     } finally {
+      setLinkGuardHook();
       for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
     }
   });
