@@ -483,7 +483,12 @@ mod tests {
             .map(|i| serde_json::json!({ "id": i, "label": format!("Row {i}") }))
             .collect();
         let state = serde_json::json!({ "items": items });
-        let opts = RenderOptions::new("index.html", "/").with_nonce("n123");
+        let nonce = {
+            use std::collections::hash_map::RandomState;
+            use std::hash::BuildHasher;
+            format!("{:016x}", RandomState::new().hash_one(std::process::id()))
+        };
+        let opts = RenderOptions::new("index.html", "/").with_nonce(&nonce);
         let html = render_html(&protocol, &state, &opts);
 
         assert_eq!(
@@ -495,7 +500,9 @@ mod tests {
         assert!(!html.contains("Row 40</div>"));
         assert!(html.contains("data-wv-spacer=\"start\""));
         assert!(html.contains("data-wv-spacer=\"end\""));
-        assert!(html.contains("nonce=\"n123\">[data-wv-s=\"0\"]{block-size:20240px}</style>"));
+        assert!(html.contains(&format!(
+            "nonce=\"{nonce}\">[data-wv-s=\"0\"]{{block-size:20240px}}</style>"
+        )));
         assert!(html.contains("\"virtualSeeds\":[{\"v\":1,\"start\":0,\"count\":40,\"total\":500,\"topPx\":0.0,\"bottomPx\":20240.0}]"));
     }
 

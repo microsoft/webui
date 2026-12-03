@@ -2003,12 +2003,17 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
     let rust_handler = webui_handler::WebUIHandler::with_plugin(|| {
         Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
     });
+    let nonce_str = {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        format!("{:016x}", RandomState::new().hash_one(std::process::id()))
+    };
     let prepared_rust = webui_handler::Protocol::new(protocol);
     rust_handler
         .render(
             &prepared_rust,
             &state_val,
-            &webui_handler::RenderOptions::new("index.html", "/").with_nonce("ffi-nonce"),
+            &webui_handler::RenderOptions::new("index.html", "/").with_nonce(&nonce_str),
             &mut Sink(&mut rust_out),
         )
         .unwrap();
@@ -2017,7 +2022,7 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
         let plugin = CString::new("webui").unwrap();
         let handler = webui_handler_create_with_plugin(plugin.as_ptr());
         assert!(!handler.is_null());
-        let nonce = CString::new("ffi-nonce").unwrap();
+        let nonce = CString::new(nonce_str.as_str()).unwrap();
         webui_handler_set_nonce(handler, nonce.as_ptr());
         let prepared = prepare_protocol(&proto_bytes);
         let state_c = CString::new(state_json).unwrap();
@@ -2044,6 +2049,6 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
         assert!(ffi_out.contains("Row 250</div>"));
         assert!(ffi_out
             .contains("\"virtualSeeds\":[{\"v\":1,\"start\":250,\"count\":2,\"total\":100000"));
-        assert!(ffi_out.contains("nonce=\"ffi-nonce\""));
+        assert!(ffi_out.contains(&format!("nonce=\"{nonce_str}\"")));
     }
 }
