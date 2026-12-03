@@ -21,6 +21,7 @@ pub mod route_matcher;
 pub(crate) mod route_renderer;
 pub(crate) mod streaming;
 mod template_assets;
+pub(crate) mod virtual_ssr;
 
 #[doc(hidden)]
 pub use html_encode::{append_escaped_to_bytes, append_escaped_to_string};
@@ -1263,6 +1264,8 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     pub(crate) shadow_style_roots: Vec<ShadowStyleRoot>,
     /// Capacity-preserving pool for borrowed component scope maps.
     borrowed_scope_pool: Vec<BorrowedScope<'protocol, 'state>>,
+    /// Per-render virtualized `<for>` seeds and nonce-scoped spacer CSS.
+    pub(crate) virtual_ssr: virtual_ssr::VirtualSsrState,
 }
 
 /// Compiler-owned signal namespace. The leading `}}}` cannot be produced by
@@ -1535,6 +1538,7 @@ pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value
     pub(crate) style_specs: &'a [&'a str],
     pub(crate) component_styles: &'a ComponentStyles,
     pub(crate) templates: &'a [WebUiTemplatePayload<'a>],
+    pub(crate) virtual_seeds: &'a [virtual_ssr::VirtualSeedV1],
 }
 
 /// Get the component attribute name, stripping `:` prefix and converting to camelCase.
@@ -2316,6 +2320,15 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
     {
         write_json_field_name(writer, &mut wrote_field, "templates")?;
         write_webui_template_json_map(writer, scratch, bootstrap.templates)?;
+    }
+    if !bootstrap.virtual_seeds.is_empty() {
+        write_json_field(
+            writer,
+            scratch,
+            &mut wrote_field,
+            "virtualSeeds",
+            bootstrap.virtual_seeds,
+        )?;
     }
     writer.write("}")
 }
@@ -3606,6 +3619,9 @@ impl WebUIHandler {
                 "Shadow component `{component}` lost its active style root"
             ))
         })?;
+        context
+            .virtual_ssr
+            .trim_shadow_stack(context.shadow_style_roots.len());
         Ok(())
     }
 
@@ -3666,6 +3682,9 @@ impl WebUIHandler {
         target: Option<usize>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
+        if let Some(vcfg) = for_loop.virtual_config.as_ref() {
+            return self.process_virtual_for_loop(for_loop, vcfg, target, context);
+        }
         if let Some(items) = resolve_borrowed_collection(
             &for_loop.collection,
             &context.loop_vars,
@@ -3679,6 +3698,528 @@ impl WebUIHandler {
             return self.process_borrowed_for_loop(for_loop, target, items, context);
         }
         self.process_owned_for_loop(for_loop, target, context)
+    }
+
+    fn resolve_virtual_usize(
+        &self,
+        path: &str,
+        context: &WebUIProcessContext<'_, '_, '_>,
+    ) -> Option<usize> {
+        if path.is_empty() {
+            return None;
+        }
+        let owned = self.resolve_value_owned(path, context);
+        virtual_ssr::json_to_usize(owned.as_ref())
+    }
+
+    fn process_virtual_for_loop<'protocol, 'state>(
+        &self,
+        for_loop: &'protocol webui_protocol::WebUIFragmentFor,
+        vcfg: &'protocol webui_protocol::VirtualRepeatConfig,
+        target: Option<usize>,
+        context: &mut WebUIProcessContext<'protocol, 'state, '_>,
+    ) -> Result<()> {
+        let borrowed_items = resolve_borrowed_collection(
+            &for_loop.collection,
+            &context.loop_vars,
+            context.visible_loop_scope,
+            LocalValueSources {
+                owned: &context.local_vars,
+                borrowed: &context.local_borrowed_vars,
+            },
+            context.state,
+        );
+        if let Some(items) = borrowed_items {
+            return self.render_virtual_items_borrowed((for_loop, vcfg, target), items, context);
+        }
+        let items = match self.resolve_value_owned(&for_loop.collection, context) {
+            Some(Value::Array(arr)) => arr,
+            Some(_) => {
+                return Err(HandlerError::TypeError(format!(
+                    "Collection '{}' is not an array",
+                    for_loop.collection
+                )));
+            }
+            None => Vec::new(),
+        };
+        self.render_virtual_items_owned((for_loop, vcfg, target), &items, context)
+    }
+
+    fn render_virtual_items_borrowed<'protocol, 'state>(
+        &self,
+        spec: (
+            &'protocol webui_protocol::WebUIFragmentFor,
+            &'protocol webui_protocol::VirtualRepeatConfig,
+            Option<usize>,
+        ),
+        items: &'state [Value],
+        context: &mut WebUIProcessContext<'protocol, 'state, '_>,
+    ) -> Result<()> {
+        let (for_loop, vcfg, target) = spec;
+        let sparse_count = self.resolve_virtual_usize(&vcfg.count_path, context);
+        let sparse_start = self.resolve_virtual_usize(&vcfg.start_path, context);
+        let resolved_columns = self.resolve_virtual_usize(&vcfg.columns_path, context);
+        let window = virtual_ssr::compute_virtual_window(
+            vcfg,
+            items.len(),
+            sparse_count,
+            sparse_start,
+            resolved_columns,
+        );
+        let container_kind = webui_protocol::VirtualContainerKind::try_from(vcfg.container_kind)
+            .unwrap_or(webui_protocol::VirtualContainerKind::VirtualContainerBlock);
+        let is_grid =
+            container_kind == webui_protocol::VirtualContainerKind::VirtualContainerGrid2d;
+        let start_token = if is_grid { "grid-start" } else { "start" };
+        let end_token = if is_grid { "grid-end" } else { "end" };
+
+        let sticky_index = if vcfg.count_path.is_empty() && !is_grid && window.global_start > 0 {
+            self.find_preceding_sticky_index_borrowed(
+                (for_loop.item.as_str(), vcfg.sticky_condition.as_ref()),
+                items,
+                window.global_start,
+                context,
+            )?
+        } else {
+            None
+        };
+
+        if let Some(plugin) = &mut context.plugin {
+            plugin.on_for_start(&for_loop.fragment_id, context.writer)?;
+        }
+
+        let item_name = for_loop.item.as_str();
+        let saved_value = context.local_vars.remove(item_name);
+        let saved_borrowed = context.local_borrowed_vars.remove(item_name);
+        let saved_scope = context.visible_loop_scope;
+
+        let render_result = (|| -> Result<()> {
+            if let Some(s_idx) = sticky_index {
+                let before_px = (s_idx as f64) * vcfg.row_size;
+                let gap_px = (window.global_start.saturating_sub(s_idx + 1) as f64) * vcfg.row_size;
+                self.emit_virtual_spacer(
+                    (container_kind, start_token, vcfg.table_cols),
+                    before_px,
+                    context,
+                )?;
+                context.writer.write("<!--wvs-->")?;
+                context.loop_vars.push(LoopBinding {
+                    name: item_name,
+                    value: &items[s_idx],
+                });
+                context.visible_loop_scope.end = context.loop_vars.len();
+                let res = self.process_fragment_target(target, &for_loop.fragment_id, context);
+                context.loop_vars.pop();
+                context.visible_loop_scope = saved_scope;
+                res?;
+                context.writer.write("<!--/wvs-->")?;
+                self.emit_virtual_spacer(
+                    (container_kind, "gap", vcfg.table_cols),
+                    gap_px,
+                    context,
+                )?;
+            } else {
+                self.emit_virtual_spacer(
+                    (container_kind, start_token, vcfg.table_cols),
+                    window.top_px,
+                    context,
+                )?;
+            }
+
+            if let Some((col_start, col_count, total_cols, _, _)) = window.grid {
+                let available = items.len().saturating_sub(window.local_start);
+                let row_start = window.global_start / total_cols;
+                let max_rows = available
+                    .div_ceil(total_cols)
+                    .min(virtual_ssr::DEFAULT_SSR_GRID_ROWS);
+                let mut emitted = 0usize;
+                for r_off in 0..max_rows {
+                    let row_idx = row_start + r_off;
+                    let row_base_local = r_off * total_cols;
+                    if row_base_local >= available {
+                        break;
+                    }
+                    if vcfg.is_aria_grid {
+                        let row_num = row_idx + 1;
+                        context.writer.write("<div role=\"row\" aria-rowindex=\"")?;
+                        let mut num_buf = [0u8; 24];
+                        context
+                            .writer
+                            .write(virtual_ssr::format_usize(row_num, &mut num_buf))?;
+                        context.writer.write("\" data-wv-row=\"")?;
+                        context
+                            .writer
+                            .write(virtual_ssr::format_usize(row_idx, &mut num_buf))?;
+                        context.writer.write("\">")?;
+                    }
+                    for c_off in 0..col_count {
+                        let local_offset = row_base_local + col_start + c_off;
+                        if local_offset >= available
+                            || window.local_start + local_offset >= items.len()
+                        {
+                            break;
+                        }
+                        if let Some(plugin) = &mut context.plugin {
+                            plugin.on_repeat_item_start(emitted, context.writer)?;
+                            plugin.push_scope();
+                        }
+                        context.loop_vars.push(LoopBinding {
+                            name: item_name,
+                            value: &items[window.local_start + local_offset],
+                        });
+                        context.visible_loop_scope.end = context.loop_vars.len();
+                        let res =
+                            self.process_fragment_target(target, &for_loop.fragment_id, context);
+                        context.loop_vars.pop();
+                        context.visible_loop_scope = saved_scope;
+                        res?;
+                        if let Some(plugin) = &mut context.plugin {
+                            plugin.pop_scope();
+                            plugin.on_repeat_item_end(emitted, context.writer)?;
+                        }
+                        emitted += 1;
+                    }
+                    if vcfg.is_aria_grid {
+                        context.writer.write("</div>")?;
+                    }
+                }
+            } else {
+                for j in 0..window.count {
+                    if let Some(plugin) = &mut context.plugin {
+                        plugin.on_repeat_item_start(j, context.writer)?;
+                        plugin.push_scope();
+                    }
+                    context.loop_vars.push(LoopBinding {
+                        name: item_name,
+                        value: &items[window.local_start + j],
+                    });
+                    context.visible_loop_scope.end = context.loop_vars.len();
+                    let res = self.process_fragment_target(target, &for_loop.fragment_id, context);
+                    context.loop_vars.pop();
+                    context.visible_loop_scope = saved_scope;
+                    res?;
+                    if let Some(plugin) = &mut context.plugin {
+                        plugin.pop_scope();
+                        plugin.on_repeat_item_end(j, context.writer)?;
+                    }
+                }
+            }
+
+            self.emit_virtual_spacer(
+                (container_kind, end_token, vcfg.table_cols),
+                window.bottom_px,
+                context,
+            )
+        })();
+
+        if let Some(val) = saved_value {
+            context.local_vars.insert(item_name.to_string(), val);
+        }
+        if let Some(val) = saved_borrowed {
+            context.local_borrowed_vars.insert(item_name, val);
+        }
+        render_result?;
+
+        if let Some(plugin) = &mut context.plugin {
+            plugin.on_for_end(&for_loop.fragment_id, context.writer)?;
+        }
+
+        context.virtual_ssr.seeds.push(virtual_ssr::VirtualSeedV1 {
+            v: virtual_ssr::VIRTUAL_SEED_VERSION,
+            start: window.global_start,
+            count: window.count,
+            total: window.total,
+            top_px: window.top_px,
+            bottom_px: window.bottom_px,
+            grid: window.grid,
+            sticky_index,
+        });
+        Ok(())
+    }
+
+    fn render_virtual_items_owned<'protocol>(
+        &self,
+        spec: (
+            &'protocol webui_protocol::WebUIFragmentFor,
+            &'protocol webui_protocol::VirtualRepeatConfig,
+            Option<usize>,
+        ),
+        items: &[Value],
+        context: &mut WebUIProcessContext<'protocol, '_, '_>,
+    ) -> Result<()> {
+        let (for_loop, vcfg, target) = spec;
+        let sparse_count = self.resolve_virtual_usize(&vcfg.count_path, context);
+        let sparse_start = self.resolve_virtual_usize(&vcfg.start_path, context);
+        let resolved_columns = self.resolve_virtual_usize(&vcfg.columns_path, context);
+        let window = virtual_ssr::compute_virtual_window(
+            vcfg,
+            items.len(),
+            sparse_count,
+            sparse_start,
+            resolved_columns,
+        );
+        let container_kind = webui_protocol::VirtualContainerKind::try_from(vcfg.container_kind)
+            .unwrap_or(webui_protocol::VirtualContainerKind::VirtualContainerBlock);
+        let is_grid =
+            container_kind == webui_protocol::VirtualContainerKind::VirtualContainerGrid2d;
+        let start_token = if is_grid { "grid-start" } else { "start" };
+        let end_token = if is_grid { "grid-end" } else { "end" };
+
+        let sticky_index = if vcfg.count_path.is_empty() && !is_grid && window.global_start > 0 {
+            self.find_preceding_sticky_index(
+                (for_loop.item.as_str(), vcfg.sticky_condition.as_ref()),
+                items,
+                window.global_start,
+                context,
+            )?
+        } else {
+            None
+        };
+
+        if let Some(plugin) = &mut context.plugin {
+            plugin.on_for_start(&for_loop.fragment_id, context.writer)?;
+        }
+
+        if let Some(s_idx) = sticky_index {
+            let before_px = (s_idx as f64) * vcfg.row_size;
+            let gap_px = (window.global_start.saturating_sub(s_idx + 1) as f64) * vcfg.row_size;
+            self.emit_virtual_spacer(
+                (container_kind, start_token, vcfg.table_cols),
+                before_px,
+                context,
+            )?;
+            context.writer.write("<!--wvs-->")?;
+            self.render_single_virtual_item(
+                (for_loop.item.as_str(), target, &for_loop.fragment_id),
+                &items[s_idx],
+                context,
+            )?;
+            context.writer.write("<!--/wvs-->")?;
+            self.emit_virtual_spacer((container_kind, "gap", vcfg.table_cols), gap_px, context)?;
+        } else {
+            self.emit_virtual_spacer(
+                (container_kind, start_token, vcfg.table_cols),
+                window.top_px,
+                context,
+            )?;
+        }
+
+        if let Some((col_start, col_count, total_cols, _, _)) = window.grid {
+            self.render_virtual_grid_items(
+                (for_loop, vcfg, target),
+                (items, &window),
+                (col_start, col_count, total_cols),
+                context,
+            )?;
+        } else {
+            for j in 0..window.count {
+                if let Some(plugin) = &mut context.plugin {
+                    plugin.on_repeat_item_start(j, context.writer)?;
+                    plugin.push_scope();
+                }
+                self.render_single_virtual_item(
+                    (for_loop.item.as_str(), target, &for_loop.fragment_id),
+                    &items[window.local_start + j],
+                    context,
+                )?;
+                if let Some(plugin) = &mut context.plugin {
+                    plugin.pop_scope();
+                    plugin.on_repeat_item_end(j, context.writer)?;
+                }
+            }
+        }
+
+        self.emit_virtual_spacer(
+            (container_kind, end_token, vcfg.table_cols),
+            window.bottom_px,
+            context,
+        )?;
+
+        if let Some(plugin) = &mut context.plugin {
+            plugin.on_for_end(&for_loop.fragment_id, context.writer)?;
+        }
+
+        context.virtual_ssr.seeds.push(virtual_ssr::VirtualSeedV1 {
+            v: virtual_ssr::VIRTUAL_SEED_VERSION,
+            start: window.global_start,
+            count: window.count,
+            total: window.total,
+            top_px: window.top_px,
+            bottom_px: window.bottom_px,
+            grid: window.grid,
+            sticky_index,
+        });
+        Ok(())
+    }
+
+    fn find_preceding_sticky_index_borrowed<'protocol, 'state>(
+        &self,
+        sticky: (&'protocol str, Option<&webui_protocol::ConditionExpr>),
+        items: &'state [Value],
+        before_index: usize,
+        context: &mut WebUIProcessContext<'protocol, 'state, '_>,
+    ) -> Result<Option<usize>> {
+        let (item_name, condition) = sticky;
+        let Some(cond) = condition else {
+            return Ok(None);
+        };
+        let saved_value = context.local_vars.remove(item_name);
+        let saved_borrowed = context.local_borrowed_vars.remove(item_name);
+        let saved_scope = context.visible_loop_scope;
+        let mut found = None;
+        for idx in (0..before_index.min(items.len())).rev() {
+            context.loop_vars.push(LoopBinding {
+                name: item_name,
+                value: &items[idx],
+            });
+            context.visible_loop_scope.end = context.loop_vars.len();
+            let matched = self.evaluate_condition(cond, context);
+            context.loop_vars.pop();
+            context.visible_loop_scope = saved_scope;
+            if matched? {
+                found = Some(idx);
+                break;
+            }
+        }
+        if let Some(val) = saved_value {
+            context.local_vars.insert(item_name.to_string(), val);
+        }
+        if let Some(val) = saved_borrowed {
+            context.local_borrowed_vars.insert(item_name, val);
+        }
+        Ok(found)
+    }
+
+    fn emit_virtual_spacer(
+        &self,
+        spacer: (webui_protocol::VirtualContainerKind, &str, u32),
+        px: f64,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Result<()> {
+        let (kind, role_token, table_cols) = spacer;
+        let spacer_id = if px > 0.0 {
+            let id = context.virtual_ssr.alloc_spacer_id();
+            context.virtual_ssr.append_spacer_height_rule(kind, id, px);
+            Some(id)
+        } else {
+            None
+        };
+        virtual_ssr::write_virtual_spacer(context.writer, kind, role_token, table_cols, spacer_id)
+    }
+
+    fn render_single_virtual_item<'protocol>(
+        &self,
+        item_spec: (&'protocol str, Option<usize>, &'protocol str),
+        item: &Value,
+        context: &mut WebUIProcessContext<'protocol, '_, '_>,
+    ) -> Result<()> {
+        let (item_name, target, fragment_id) = item_spec;
+        let saved_value = context.local_vars.remove(item_name);
+        let saved_borrowed = context.local_borrowed_vars.remove(item_name);
+        context
+            .local_vars
+            .insert(item_name.to_string(), item.clone());
+        let res = self.process_fragment_target(target, fragment_id, context);
+        context.local_vars.remove(item_name);
+        if let Some(val) = saved_value {
+            context.local_vars.insert(item_name.to_string(), val);
+        }
+        if let Some(val) = saved_borrowed {
+            context.local_borrowed_vars.insert(item_name, val);
+        }
+        res
+    }
+
+    fn render_virtual_grid_items<'protocol>(
+        &self,
+        spec: (
+            &'protocol webui_protocol::WebUIFragmentFor,
+            &'protocol webui_protocol::VirtualRepeatConfig,
+            Option<usize>,
+        ),
+        data: (&[Value], &virtual_ssr::ComputedVirtualWindow),
+        grid_dims: (usize, usize, usize),
+        context: &mut WebUIProcessContext<'protocol, '_, '_>,
+    ) -> Result<()> {
+        let (for_loop, vcfg, target) = spec;
+        let (items, window) = data;
+        let (col_start, col_count, total_cols) = grid_dims;
+        let available = items.len().saturating_sub(window.local_start);
+        let row_start = window.global_start / total_cols;
+        let max_rows = available
+            .div_ceil(total_cols)
+            .min(virtual_ssr::DEFAULT_SSR_GRID_ROWS);
+        let mut emitted = 0usize;
+        for r_off in 0..max_rows {
+            let row_idx = row_start + r_off;
+            let row_base_local = r_off * total_cols;
+            if row_base_local >= available {
+                break;
+            }
+            if vcfg.is_aria_grid {
+                let row_num = row_idx + 1;
+                context.writer.write(&format!(
+                    "<div role=\"row\" aria-rowindex=\"{row_num}\" data-wv-row=\"{row_idx}\">"
+                ))?;
+            }
+            for c_off in 0..col_count {
+                let local_offset = row_base_local + col_start + c_off;
+                if local_offset >= available || window.local_start + local_offset >= items.len() {
+                    break;
+                }
+                if let Some(plugin) = &mut context.plugin {
+                    plugin.on_repeat_item_start(emitted, context.writer)?;
+                    plugin.push_scope();
+                }
+                self.render_single_virtual_item(
+                    (for_loop.item.as_str(), target, &for_loop.fragment_id),
+                    &items[window.local_start + local_offset],
+                    context,
+                )?;
+                if let Some(plugin) = &mut context.plugin {
+                    plugin.pop_scope();
+                    plugin.on_repeat_item_end(emitted, context.writer)?;
+                }
+                emitted += 1;
+            }
+            if vcfg.is_aria_grid {
+                context.writer.write("</div>")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn find_preceding_sticky_index<'protocol>(
+        &self,
+        sticky: (&'protocol str, Option<&webui_protocol::ConditionExpr>),
+        items: &[Value],
+        before_index: usize,
+        context: &mut WebUIProcessContext<'protocol, '_, '_>,
+    ) -> Result<Option<usize>> {
+        let (item_name, condition) = sticky;
+        let Some(cond) = condition else {
+            return Ok(None);
+        };
+        let saved_value = context.local_vars.remove(item_name);
+        let saved_borrowed = context.local_borrowed_vars.remove(item_name);
+        let mut found = None;
+        for idx in (0..before_index.min(items.len())).rev() {
+            context
+                .local_vars
+                .insert(item_name.to_string(), items[idx].clone());
+            if self.evaluate_condition(cond, context)? {
+                found = Some(idx);
+                break;
+            }
+        }
+        context.local_vars.remove(item_name);
+        if let Some(val) = saved_value {
+            context.local_vars.insert(item_name.to_string(), val);
+        }
+        if let Some(val) = saved_borrowed {
+            context.local_borrowed_vars.insert(item_name, val);
+        }
+        Ok(found)
     }
 
     fn process_borrowed_for_loop<'protocol, 'state>(
@@ -3838,7 +4379,21 @@ impl WebUIHandler {
         };
 
         if let Some(root) = structural_value.strip_prefix("shadow_styles:") {
+            context.virtual_ssr.push_shadow_root();
             return self.process_shadow_style_signal(root, context);
+        }
+
+        if structural_value == "shadow_virtual_styles" {
+            let rules = context
+                .virtual_ssr
+                .pop_shadow_root_styles()
+                .unwrap_or_default();
+            return virtual_ssr::write_virtual_ssr_style_tag(
+                context.writer,
+                context.nonce,
+                true,
+                &rules,
+            );
         }
 
         if context.streaming.is_some()
@@ -4123,6 +4678,13 @@ impl WebUIHandler {
                 } else {
                     route_handler::style_inventory(&component_styles, context.style_resource_index)?
                 };
+                let light_virtual_css = context.virtual_ssr.take_light_style_rules();
+                virtual_ssr::write_virtual_ssr_style_tag(
+                    context.writer,
+                    context.nonce,
+                    false,
+                    &light_virtual_css,
+                )?;
                 write_webui_data_block(
                     context.writer,
                     &mut context.json_scratch,
@@ -4144,6 +4706,7 @@ impl WebUIHandler {
                         style_specs: &style_specs,
                         component_styles: &component_styles,
                         templates: payloads,
+                        virtual_seeds: &context.virtual_ssr.seeds,
                     },
                 )?;
 
@@ -4641,6 +5204,7 @@ impl WebUIHandler {
             document_style_resources: HashSet::new(),
             shadow_style_roots: Vec::new(),
             borrowed_scope_pool: Vec::new(),
+            virtual_ssr: virtual_ssr::VirtualSsrState::default(),
         };
 
         if entry_owns_css_tree {

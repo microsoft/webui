@@ -435,9 +435,51 @@ pub struct WebUiFragmentComponent {
     #[prost(bool, tag = "2")]
     pub streaming_style_source: bool,
 }
+/// Compile-time configuration for a virtualized `<for>` directive.
+/// Absent on ordinary `<for>` fragments (zero wire bytes).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct VirtualRepeatConfig {
+    #[prost(enumeration = "VirtualMode", tag = "1")]
+    pub mode: i32,
+    #[prost(double, tag = "2")]
+    pub row_size: f64,
+    #[prost(enumeration = "VirtualAnchor", tag = "3")]
+    pub anchor: i32,
+    #[prost(enumeration = "VirtualContainerKind", tag = "4")]
+    pub container_kind: i32,
+    #[prost(uint32, tag = "5")]
+    pub table_cols: u32,
+    #[prost(double, tag = "6")]
+    pub column_size: f64,
+    #[prost(string, tag = "7")]
+    pub columns_path: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "8")]
+    pub columns_literal: u32,
+    #[prost(string, tag = "9")]
+    pub count_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "10")]
+    pub start_path: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "11")]
+    pub overscan: u32,
+    #[prost(bool, tag = "12")]
+    pub has_overscan: bool,
+    #[prost(message, optional, tag = "13")]
+    pub sticky_condition: ::core::option::Option<ConditionExpr>,
+    #[prost(bool, tag = "14")]
+    pub pure_flat_row: bool,
+    #[prost(bool, tag = "15")]
+    pub needs_rail: bool,
+    #[prost(string, tag = "16")]
+    pub key_path: ::prost::alloc::string::String,
+    #[prost(bool, tag = "17")]
+    pub has_key: bool,
+    #[prost(bool, tag = "18")]
+    pub is_aria_grid: bool,
+}
 /// Loop directive iterating over a collection.
 #[derive(serde::Serialize, serde::Deserialize)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WebUiFragmentFor {
     #[prost(string, tag = "1")]
     pub item: ::prost::alloc::string::String,
@@ -445,6 +487,9 @@ pub struct WebUiFragmentFor {
     pub collection: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub fragment_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "4")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_config: ::core::option::Option<VirtualRepeatConfig>,
 }
 /// Dynamic data binding via signal.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -741,6 +786,99 @@ impl BoundaryPhase {
         match value {
             "BOUNDARY_PHASE_START" => Some(Self::Start),
             "BOUNDARY_PHASE_END" => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+/// Virtualized `<for>` layout mode.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum VirtualMode {
+    Fixed = 0,
+    Measured = 1,
+    Grid = 2,
+}
+impl VirtualMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Fixed => "VIRTUAL_MODE_FIXED",
+            Self::Measured => "VIRTUAL_MODE_MEASURED",
+            Self::Grid => "VIRTUAL_MODE_GRID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "VIRTUAL_MODE_FIXED" => Some(Self::Fixed),
+            "VIRTUAL_MODE_MEASURED" => Some(Self::Measured),
+            "VIRTUAL_MODE_GRID" => Some(Self::Grid),
+            _ => None,
+        }
+    }
+}
+/// Virtualized `<for>` scroll anchoring edge.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum VirtualAnchor {
+    Start = 0,
+    End = 1,
+}
+impl VirtualAnchor {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Start => "VIRTUAL_ANCHOR_START",
+            Self::End => "VIRTUAL_ANCHOR_END",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "VIRTUAL_ANCHOR_START" => Some(Self::Start),
+            "VIRTUAL_ANCHOR_END" => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+/// Host container classification proven at build time for inert spacer tags.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum VirtualContainerKind {
+    VirtualContainerBlock = 0,
+    VirtualContainerList = 1,
+    VirtualContainerTableBody = 2,
+    VirtualContainerGrid2d = 3,
+}
+impl VirtualContainerKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::VirtualContainerBlock => "VIRTUAL_CONTAINER_BLOCK",
+            Self::VirtualContainerList => "VIRTUAL_CONTAINER_LIST",
+            Self::VirtualContainerTableBody => "VIRTUAL_CONTAINER_TABLE_BODY",
+            Self::VirtualContainerGrid2d => "VIRTUAL_CONTAINER_GRID_2D",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "VIRTUAL_CONTAINER_BLOCK" => Some(Self::VirtualContainerBlock),
+            "VIRTUAL_CONTAINER_LIST" => Some(Self::VirtualContainerList),
+            "VIRTUAL_CONTAINER_TABLE_BODY" => Some(Self::VirtualContainerTableBody),
+            "VIRTUAL_CONTAINER_GRID_2D" => Some(Self::VirtualContainerGrid2d),
             _ => None,
         }
     }

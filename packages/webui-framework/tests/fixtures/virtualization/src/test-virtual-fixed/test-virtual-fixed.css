@@ -1,0 +1,16 @@
+.vp, .pure-vp {
+  height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+.row {
+  height: 40px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pure-row {
+  height: 32px;
+  box-sizing: border-box;
+}

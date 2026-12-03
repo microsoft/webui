@@ -1940,3 +1940,110 @@ fn streaming_session_applies_the_handler_nonce() {
         webui_handler_destroy(handler);
     }
 }
+
+#[test]
+fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
+    use webui_protocol::{VirtualAnchor, VirtualContainerKind, VirtualMode, VirtualRepeatConfig};
+
+    let vcfg = VirtualRepeatConfig {
+        mode: VirtualMode::Fixed as i32,
+        row_size: 44.0,
+        anchor: VirtualAnchor::Start as i32,
+        container_kind: VirtualContainerKind::VirtualContainerBlock as i32,
+        count_path: "total".to_string(),
+        start_path: "offset".to_string(),
+        needs_rail: true,
+        key_path: "id".to_string(),
+        has_key: true,
+        ..Default::default()
+    };
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![
+                WebUIFragment::raw("<!doctype html><html><head>"),
+                structural_fragment("head_end"),
+                WebUIFragment::raw("</head><body><div class=\"list\">"),
+                WebUIFragment::for_loop_with_virtual("row", "rows", "for-0", Some(vcfg)),
+                WebUIFragment::raw("</div>"),
+                structural_fragment("body_end"),
+                WebUIFragment::raw("</body></html>"),
+            ],
+            contains_boundary: false,
+        },
+    );
+    fragments.insert(
+        "for-0".to_string(),
+        FragmentList {
+            fragments: vec![
+                WebUIFragment::raw("<div class=\"item\">"),
+                WebUIFragment::signal("row.name", false),
+                WebUIFragment::raw("</div>"),
+            ],
+            contains_boundary: false,
+        },
+    );
+    let protocol = WebUIProtocol::new(fragments);
+    let proto_bytes = protocol.to_protobuf().unwrap();
+    let state_json = r#"{"total":100000,"offset":250,"rows":[{"id":250,"name":"Row 250"},{"id":251,"name":"Row 251"}]}"#;
+
+    let mut rust_out = String::new();
+    struct Sink<'a>(&'a mut String);
+    impl webui_handler::ResponseWriter for Sink<'_> {
+        fn write(&mut self, data: &str) -> webui_handler::Result<()> {
+            self.0.push_str(data);
+            Ok(())
+        }
+        fn end(&mut self) -> webui_handler::Result<()> {
+            Ok(())
+        }
+    }
+    let state_val: serde_json::Value = serde_json::from_str(state_json).unwrap();
+    let rust_handler = webui_handler::WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let prepared_rust = webui_handler::Protocol::new(protocol);
+    rust_handler
+        .render(
+            &prepared_rust,
+            &state_val,
+            &webui_handler::RenderOptions::new("index.html", "/").with_nonce("ffi-nonce"),
+            &mut Sink(&mut rust_out),
+        )
+        .unwrap();
+
+    unsafe {
+        let plugin = CString::new("webui").unwrap();
+        let handler = webui_handler_create_with_plugin(plugin.as_ptr());
+        assert!(!handler.is_null());
+        let nonce = CString::new("ffi-nonce").unwrap();
+        webui_handler_set_nonce(handler, nonce.as_ptr());
+        let prepared = prepare_protocol(&proto_bytes);
+        let state_c = CString::new(state_json).unwrap();
+        let entry_c = CString::new("index.html").unwrap();
+        let path_c = CString::new("/").unwrap();
+        let render_ptr = webui_handler_render(
+            handler,
+            prepared,
+            state_c.as_ptr(),
+            entry_c.as_ptr(),
+            path_c.as_ptr(),
+        );
+        assert!(
+            !render_ptr.is_null(),
+            "FFI render failed: {}",
+            last_error_string().unwrap_or_default()
+        );
+        let ffi_out = take_rendered_document(render_ptr);
+        webui_protocol_destroy(prepared);
+        webui_handler_destroy(handler);
+
+        assert_eq!(ffi_out, rust_out);
+        assert!(ffi_out.contains("data-wv-spacer=\"start\""));
+        assert!(ffi_out.contains("Row 250</div>"));
+        assert!(ffi_out
+            .contains("\"virtualSeeds\":[{\"v\":1,\"start\":250,\"count\":2,\"total\":100000"));
+        assert!(ffi_out.contains("nonce=\"ffi-nonce\""));
+    }
+}

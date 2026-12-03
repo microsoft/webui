@@ -1,0 +1,7 @@
+{
+  "fallbackItems": [
+    { "id": "f-0", "label": "Fallback 0" },
+    { "id": "f-1", "label": "Fallback 1" },
+    { "id": "f-2", "label": "Fallback 2" }
+  ]
+}

@@ -449,6 +449,7 @@ mod tests {
             document_style_resources: HashSet::new(),
             shadow_style_roots: Vec::new(),
             borrowed_scope_pool: Vec::new(),
+            virtual_ssr: crate::virtual_ssr::VirtualSsrState::default(),
         };
 
         record_checkpoint_tag(&mut context, "route-shell");

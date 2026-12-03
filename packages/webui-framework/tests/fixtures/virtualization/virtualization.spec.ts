@@ -1,0 +1,366 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { expect, test } from '@playwright/test';
+import type {
+  TestVirtualChat,
+  TestVirtualFixed,
+  TestVirtualMeasured,
+  TestVirtualSparse,
+} from './element.js';
+
+test.describe('virtualization E2E', () => {
+  test('SSR windows initial HTML, adopts rows in place with zero remounts, and keeps logical DOM order', async ({ page }) => {
+    // Capture SSR HTML directly before client JS executes.
+    const resp = await page.request.get('/virtualization/fixture.html');
+    expect(resp.ok()).toBe(true);
+    const ssrHtml = await resp.text();
+    expect(ssrHtml).toContain('data-wv-spacer="start"');
+    expect(ssrHtml).toContain('data-wv-spacer="end"');
+    expect(ssrHtml).toContain('virtualSeeds');
+    // Resident 500-item list must be windowed to 40 rows in SSR, never 500.
+    expect((ssrHtml.match(/class="row"/g) ?? []).length).toBe(40);
+    // Record initial SSR row element reference before scripts run.
+    await page.addInitScript(() => {
+      document.addEventListener('DOMContentLoaded', () => {
+        const host = document.querySelector('test-virtual-fixed');
+        const row0 = host?.shadowRoot?.querySelector('.row[data-idx="0"]');
+        (window as unknown as { __ssrRow0?: Element | null }).__ssrRow0 = row0 ?? null;
+      }, { once: true });
+    });
+
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => {
+      const host = document.querySelector('test-virtual-fixed');
+      return host && (host as unknown as { $ready?: boolean }).$ready === true;
+    });
+
+    const adoption = await page.evaluate(() => {
+      const host = document.querySelector('test-virtual-fixed')!;
+      const vp = host.shadowRoot!.querySelector('.vp')!;
+      const rows = Array.from(vp.querySelectorAll('.row'));
+      const indices = rows.map(r => Number(r.getAttribute('data-idx')));
+      const row0 = vp.querySelector('.row[data-idx="0"]');
+      const ssrRow0 = (window as unknown as { __ssrRow0?: Element | null }).__ssrRow0;
+      const ariaPos = row0?.getAttribute('aria-posinset');
+      const ariaSet = row0?.getAttribute('aria-setsize');
+      return {
+        sameNode: ssrRow0 !== null && row0 === ssrRow0,
+        count: rows.length,
+        ascending: indices.every((v, i) => i === 0 || v > indices[i - 1]),
+        ariaPos,
+        ariaSet,
+      };
+    });
+    expect(adoption.sameNode).toBe(true);
+    expect(adoption.count).toBeLessThan(30);
+    expect(adoption.ascending).toBe(true);
+    expect(adoption.ariaPos).toBe('1');
+    expect(adoption.ariaSet).toBe('500');
+  });
+
+  test('scrolls 1D fixed + pure-flat lists with bounded O(K) DOM and supports $scrollToKey', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+
+    await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+      vp.scrollTop = 10_000;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const pureVp = host.shadowRoot!.querySelector('.pure-vp') as HTMLElement;
+      pureVp.scrollTop = 6_400;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    });
+
+    const state = await page.evaluate(() => {
+      const host = document.querySelector('test-virtual-fixed')!;
+      const rows = Array.from(host.shadowRoot!.querySelectorAll('.vp .row'));
+      const idxs = rows.map(r => Number(r.getAttribute('data-idx')));
+      const pureRows = Array.from(host.shadowRoot!.querySelectorAll('.pure-vp .pure-row'));
+      const pureIdxs = pureRows.map(r => Number(r.getAttribute('data-idx')));
+      return {
+        count: rows.length,
+        minIdx: idxs[0],
+        maxIdx: idxs[idxs.length - 1],
+        ascending: idxs.every((v, i) => i === 0 || v > idxs[i - 1]),
+        pureCount: pureRows.length,
+        pureMin: pureIdxs[0],
+        pureAscending: pureIdxs.every((v, i) => i === 0 || v > pureIdxs[i - 1]),
+      };
+    });
+    expect(state.count).toBeLessThan(35);
+    expect(state.minIdx).toBeGreaterThanOrEqual(240);
+    expect(state.maxIdx).toBeLessThanOrEqual(275);
+    expect(state.ascending).toBe(true);
+    expect(state.pureCount).toBeLessThan(35);
+    expect(state.pureMin).toBeGreaterThanOrEqual(190);
+    expect(state.pureAscending).toBe(true);
+
+    const jumped = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+      const ok = await host.$scrollToKey('item-420', { align: 'center', focus: true });
+      const row420 = host.shadowRoot!.querySelector('.vp .row[data-idx="420"]');
+      return {
+        ok,
+        present: row420 !== null,
+        focused: host.shadowRoot!.activeElement === row420,
+      };
+    });
+    expect(jumped.ok).toBe(true);
+    expect(jumped.present).toBe(true);
+    expect(jumped.focused).toBe(true);
+  });
+
+  test('preserves focus lease across scroll-away and recovers focus on confirmed deletion', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+
+    const leaseState = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+      const input0 = vp.querySelector('.row[data-idx="0"] .edit') as HTMLInputElement;
+      input0.focus();
+      input0.setSelectionRange(1, 4);
+
+      vp.scrollTop = 10_000;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const row0StillMounted = vp.querySelector('.row[data-idx="0"]');
+      const rows = Array.from(vp.querySelectorAll('.row'));
+      const idxs = rows.map(r => Number(r.getAttribute('data-idx')));
+      const stillFocused = host.shadowRoot!.activeElement === input0;
+      const selStart = input0.selectionStart;
+      const selEnd = input0.selectionEnd;
+
+      // Now confirm deletion of leased focused row 0.
+      host.deleteByIndex(0);
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const activeAfterDelete = host.shadowRoot!.activeElement;
+      return {
+        leaseKept: row0StillMounted !== null,
+        stillFocused,
+        selStart,
+        selEnd,
+        ascendingWithLease: idxs.every((v, i) => i === 0 || v > idxs[i - 1]),
+        focusRecoveredOffBody: document.activeElement !== document.body && activeAfterDelete !== null,
+        recoveredCount: host.recoveredEvents.length,
+        recoveredDeletedKey: host.recoveredEvents[0]?.deletedKey,
+      };
+    });
+    expect(leaseState.leaseKept).toBe(true);
+    expect(leaseState.stillFocused).toBe(true);
+    expect(leaseState.selStart).toBe(1);
+    expect(leaseState.selEnd).toBe(4);
+    expect(leaseState.ascendingWithLease).toBe(true);
+    expect(leaseState.focusRecoveredOffBody).toBe(true);
+    expect(leaseState.recoveredCount).toBe(1);
+    expect(leaseState.recoveredDeletedKey).toBe('item-0');
+  });
+
+  test('measured feed preserves anchor when an offscreen/above row grows', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as any)?.$ready === true);
+
+    const drift = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-measured') as TestVirtualMeasured;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+      vp.scrollTop = 1200;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const vpRect = vp.getBoundingClientRect();
+      const visibleCards = Array.from(vp.querySelectorAll('.card'))
+        .map(el => ({ el, idx: Number(el.getAttribute('data-idx')), top: el.getBoundingClientRect().top - vpRect.top }))
+        .filter(c => c.top >= 0 && c.top < 240);
+      const anchor = visibleCards[0];
+      const aboveIdx = anchor.idx - 1;
+      const beforeTop = anchor.top;
+
+      const beforeScroll = vp.scrollTop;
+      const beforeSpacer = (vp.querySelector('[data-wv-spacer="start"]') as HTMLElement)?.style.blockSize;
+      const beforeFirst = Number(vp.querySelector('.card')?.getAttribute('data-idx') ?? -1);
+
+      // Grow the row strictly above the visual anchor (sm 32px -> xl 180px).
+      host.growIndex(aboveIdx, 'xl');
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+      const afterEl = vp.querySelector(`.card[data-idx="${anchor.idx}"]`)!;
+      const afterTop = afterEl.getBoundingClientRect().top - vpRect.top;
+      const afterSpacer = (vp.querySelector('[data-wv-spacer="start"]') as HTMLElement)?.style.blockSize;
+      const afterFirst = Number(vp.querySelector('.card')?.getAttribute('data-idx') ?? -1);
+      return {
+        drift: Math.abs(afterTop - beforeTop),
+        anchorIdx: anchor.idx,
+        aboveIdx,
+        beforeTop,
+        afterTop,
+        beforeScroll,
+        afterScroll: vp.scrollTop,
+        beforeSpacer,
+        afterSpacer,
+        beforeFirst,
+        afterFirst,
+      };
+    });
+    expect(drift.drift, JSON.stringify(drift)).toBeLessThanOrEqual(1.5);
+  });
+
+  test('bottom-anchored chat opens at bottom, auto-follows appends, detaches on scroll-up, and preserves reading anchor on prepend', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-chat') as any)?.$ready === true);
+
+    const result = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-chat') as TestVirtualChat;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const initialAtBottom = Math.abs((vp.scrollHeight - vp.clientHeight) - vp.scrollTop) <= 4;
+      const hasLastInitially = vp.querySelector('.msg[data-idx="119"]') !== null;
+
+      // Append while pinned -> stays pinned to bottom.
+      host.appendMessage('Fresh message');
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const pinnedAfterAppend = Math.abs((vp.scrollHeight - vp.clientHeight) - vp.scrollTop) <= 4;
+
+      // Scroll up to detach auto-follow.
+      vp.scrollTop = 1800;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const vpRect = vp.getBoundingClientRect();
+      const firstVis = Array.from(vp.querySelectorAll('.msg'))
+        .map(el => ({ el, text: el.textContent, top: el.getBoundingClientRect().top - vpRect.top }))
+        .find(x => x.top >= 0)!;
+
+      // Prepend 20 older messages while detached -> reading row stays visually anchored!
+      host.prependOlder(20);
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const matchingAfter = Array.from(vp.querySelectorAll('.msg'))
+        .find(el => el.textContent === firstVis.text);
+      const afterTop = matchingAfter ? matchingAfter.getBoundingClientRect().top - vpRect.top : 9999;
+
+      return {
+        initialAtBottom,
+        hasLastInitially,
+        pinnedAfterAppend,
+        prependDrift: Math.abs(afterTop - firstVis.top),
+      };
+    });
+    expect(result.initialAtBottom).toBe(true);
+    expect(result.hasLastInitially).toBe(true);
+    expect(result.pinnedAfterAppend).toBe(true);
+    expect(result.prependDrift).toBeLessThanOrEqual(1.5);
+  });
+
+  test('outer virtual-scroll-root="#table-scroll" virtualizes <tbody> with colspan spacers', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-table') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-table')!;
+      const root = host.shadowRoot!;
+      const scroller = root.getElementById('table-scroll') as HTMLElement;
+      scroller.scrollTop = 3600;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const rows = Array.from(root.querySelectorAll('tbody .trow'));
+      const spacerTd = root.querySelector('tbody tr[data-wv-spacer="start"] > td');
+      return {
+        count: rows.length,
+        minIdx: Number(rows[0]?.getAttribute('data-idx') ?? -1),
+        colspan: spacerTd?.getAttribute('colspan'),
+      };
+    });
+    expect(res.count).toBeLessThan(35);
+    expect(res.minIdx).toBeGreaterThanOrEqual(90);
+    expect(res.colspan).toBe('3');
+  });
+
+  test('sparse 10M-row list uses rail.js + @virtual-range and jumps accurately to row 5,000,000', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+      const ok = await host.$scrollToIndex(5_000_000, { align: 'start', focus: true });
+      const row5m = vp.querySelector('.srow[data-idx="5000000"]');
+      return {
+        ok,
+        scrollHeight: vp.scrollHeight,
+        domCount: vp.querySelectorAll('.srow').length,
+        foundRow5m: row5m?.textContent?.trim(),
+        rangeCalls: host.rangeCalls.length,
+      };
+    });
+    expect(res.ok).toBe(true);
+    expect(res.scrollHeight).toBeLessThanOrEqual(8_005_000);
+    expect(res.domCount).toBeLessThan(60);
+    expect(res.foundRow5m).toBe('Sparse 5000000');
+    expect(res.rangeCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  test('2D ARIA grid uses single container inline padding (zero per-row horizontal spacers) and valid ARIA row/col indices', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-grid') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-grid')!;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+      vp.scrollTop = 2000;
+      vp.scrollLeft = 800;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const rows = Array.from(vp.querySelectorAll('[role="row"]'));
+      const cells = Array.from(vp.querySelectorAll('.gcell'));
+      const firstRow = rows[0];
+      const firstCell = firstRow?.querySelector('.gcell');
+      return {
+        rowCount: vp.getAttribute('aria-rowcount'),
+        colCount: vp.getAttribute('aria-colcount'),
+        renderedRows: rows.length,
+        renderedCells: cells.length,
+        inlineOffset: parseFloat((firstRow as HTMLElement | undefined)?.style.marginInlineStart || vp.style.paddingInlineStart || '0'),
+        rowSpacers: vp.querySelectorAll('[role="row"] [data-wv-spacer]').length,
+        firstRowIndex: Number(firstRow?.getAttribute('aria-rowindex') ?? 0),
+        firstColIndex: Number(firstCell?.getAttribute('aria-colindex') ?? 0),
+      };
+    });
+    expect(res.rowCount).toBe('200');
+    expect(res.colCount).toBe('20');
+    // 5 visible rows + up to 2 trailing + 16 velocity-aware leading overscan = max 23 rows.
+    expect(res.renderedRows).toBeLessThanOrEqual(25);
+    expect(res.renderedCells).toBeLessThan(200);
+    expect(res.inlineOffset).toBeGreaterThan(0);
+    expect(res.rowSpacers).toBe(0);
+    expect(res.firstRowIndex).toBeGreaterThanOrEqual(45);
+    expect(res.firstColIndex).toBeGreaterThanOrEqual(5);
+  });
+
+  test('sticky section headers stay pinned in exact logical order with zero duplicate headings', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sticky') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-sticky')!;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+      // Scroll to index 35 (inside Section 3, whose header is index 30).
+      vp.scrollTop = 35 * 40;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const headers = Array.from(vp.querySelectorAll('h2[data-wv-sticky]'));
+      const allNodes = Array.from(vp.querySelectorAll('[data-idx]'));
+      const idxs = allNodes.map(n => Number(n.getAttribute('data-idx')));
+      return {
+        headerTexts: headers.map(h => h.textContent?.trim()),
+        ascending: idxs.every((v, i) => i === 0 || v > idxs[i - 1]),
+      };
+    });
+    expect(res.headerTexts).toContain('Section 3');
+    // No duplicated heading text.
+    expect(new Set(res.headerTexts).size).toBe(res.headerTexts.length);
+    expect(res.ascending).toBe(true);
+  });
+});

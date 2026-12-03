@@ -1,0 +1,11 @@
+.vp {
+  height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+.shead, .sitem {
+  height: 40px;
+  margin: 0;
+  box-sizing: border-box;
+}
+.shead { background: #eef; }

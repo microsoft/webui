@@ -20,7 +20,15 @@
     "./src/streaming-entry.ts",
     "./src/streaming-coordinator.ts",
     "./src/streaming-deferred.ts",
-    "./src/lazy-hydration-entry.ts"
+    "./src/lazy-hydration-entry.ts",
+    "./dist/virtual/fixed.js",
+    "./dist/virtual/measured.js",
+    "./dist/virtual/grid.js",
+    "./dist/virtual/rail.js",
+    "./src/virtual/fixed.ts",
+    "./src/virtual/measured.ts",
+    "./src/virtual/grid.ts",
+    "./src/virtual/rail.ts"
   ],
   "description": "WebUI Framework Next — lightweight Web Component runtime with SSR hydration and compiled-template path mapping.",
   "license": "MIT",
@@ -89,6 +97,30 @@
       "import": {
         "types": "./dist/interaction-hydration.d.ts",
         "default": "./dist/interaction-hydration.js"
+      }
+    },
+    "./virtual/fixed.js": {
+      "import": {
+        "types": "./dist/virtual/fixed.d.ts",
+        "default": "./dist/virtual/fixed.js"
+      }
+    },
+    "./virtual/measured.js": {
+      "import": {
+        "types": "./dist/virtual/measured.d.ts",
+        "default": "./dist/virtual/measured.js"
+      }
+    },
+    "./virtual/grid.js": {
+      "import": {
+        "types": "./dist/virtual/grid.d.ts",
+        "default": "./dist/virtual/grid.js"
+      }
+    },
+    "./virtual/rail.js": {
+      "import": {
+        "types": "./dist/virtual/rail.d.ts",
+        "default": "./dist/virtual/rail.js"
       }
     }
   },

@@ -230,11 +230,22 @@ impl WebUiFragment {
         collection: impl Into<String>,
         fragment_id: impl Into<String>,
     ) -> Self {
+        Self::for_loop_with_virtual(item, collection, fragment_id, None)
+    }
+
+    /// Create a for-loop fragment with optional compile-time virtualization metadata.
+    pub fn for_loop_with_virtual(
+        item: impl Into<String>,
+        collection: impl Into<String>,
+        fragment_id: impl Into<String>,
+        virtual_config: Option<VirtualRepeatConfig>,
+    ) -> Self {
         Self {
             fragment: Some(web_ui_fragment::Fragment::ForLoop(WebUiFragmentFor {
                 item: item.into(),
                 collection: collection.into(),
                 fragment_id: fragment_id.into(),
+                virtual_config,
             })),
         }
     }

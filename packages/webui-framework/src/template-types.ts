@@ -116,6 +116,82 @@ export type CompiledSSRLayout = [
   ...elements: number[],
 ];
 
+export const VIRTUAL_PLAN_VERSION = 1;
+
+export interface VirtualPlanV1 {
+  /** Schema version; compiler and runtime must match (`1`). */
+  readonly v: typeof VIRTUAL_PLAN_VERSION;
+  /** Index into `meta.r` (leaving `CompiledRepeatMeta` untouched). */
+  readonly r: number;
+  /** 0 = fixed 1D, 1 = measured 1D, 2 = fixed 2D uniform grid. */
+  readonly m: 0 | 1 | 2;
+  /** Row pitch in CSS px (exact for modes 0/2; initial estimate for mode 1). */
+  readonly rs: number;
+  /** 0 = immediate parent, 1 = window, or compiled ancestor `[TemplateNodeIndex]`. */
+  readonly sr: 0 | 1 | readonly [ancestorIndex: TemplateNodeIndex];
+  /** 0 = start, 1 = end. */
+  readonly an: 0 | 1;
+  /** 0 = block, 1 = list, 2 = table-body, 3 = grid-2d. */
+  readonly ck: 0 | 1 | 2 | 3;
+  /** Bitmask: 1 = PURE_FLAT_ROW, 2 = NEEDS_RAIL, 4 = HAS_STICKY, 8 = IS_ARIA_GRID. */
+  readonly fl: number;
+  /** Optional static column span for `table-body` inert spacers. */
+  readonly tc?: number;
+  /** Optional 2D column pitch in CSS px (mode 2 only). */
+  readonly cs?: number;
+  /** Optional 2D columns path or literal (mode 2 only). */
+  readonly cp?: string | number;
+  /** Optional sparse total count state path (`virtual-count`). */
+  readonly ct?: string;
+  /** Optional sparse window start state path (`virtual-start`). */
+  readonly st?: string;
+  /** Optional sparse `@virtual-range` handler spec (`[handlerName, args]`). */
+  readonly rh?: readonly [handler: string, args: CompiledEventArgs];
+  /** Optional explicit overscan override (`0..=64`). */
+  readonly ov?: number;
+  /** Optional compiled `PlannedCondition` identifying `virtual-sticky` rows. */
+  readonly sk?: PlannedCondition;
+}
+
+export const VIRTUAL_SEED_VERSION = 1;
+
+export interface VirtualSeedV1 {
+  readonly v: typeof VIRTUAL_SEED_VERSION;
+  readonly start: number;
+  readonly count: number;
+  readonly total: number;
+  readonly topPx: number;
+  readonly bottomPx: number;
+  readonly grid?: readonly [
+    colStart: number,
+    colCount: number,
+    totalCols: number,
+    inlineStartPx: number,
+    inlineEndPx: number,
+  ];
+  readonly stickyIndex?: number;
+}
+
+export interface VirtualRangeDetail {
+  readonly start: number;
+  readonly end: number;
+  readonly overscanStart: number;
+  readonly overscanEnd: number;
+  readonly total: number;
+}
+
+export interface VirtualScrollToOptions {
+  readonly align?: 'start' | 'center' | 'end' | 'nearest';
+  readonly behavior?: ScrollBehavior;
+  readonly focus?: boolean;
+}
+
+export interface VirtualFocusRecoveredDetail {
+  readonly deletedKey: string | number;
+  readonly targetIndex: number;
+  readonly targetKey?: string | number;
+}
+
 export interface TemplateBlockMeta {
   /** Compiled owner refs using the same element ordinal space. */
   rf?: [name: string, target: TemplateNodeIndex][];
@@ -132,6 +208,8 @@ export interface TemplateBlockMeta {
   ag?: CompiledAttrGroupMeta[];
   c?: CompiledConditionalMeta[];
   r?: CompiledRepeatMeta[];
+  /** Additive compile-time virtualization plans; absent on ordinary templates. */
+  vp?: readonly VirtualPlanV1[];
   eg?: CompiledEventGroupMeta[];
 }
 

@@ -1507,6 +1507,17 @@ impl ContinuationVm {
             }
             Some(Fragment::ForLoop(for_loop)) => {
                 insert_top_level_key(keys, &for_loop.collection);
+                if let Some(vcfg) = for_loop.virtual_config.as_ref() {
+                    if !vcfg.count_path.is_empty() {
+                        insert_top_level_key(keys, &vcfg.count_path);
+                    }
+                    if !vcfg.start_path.is_empty() {
+                        insert_top_level_key(keys, &vcfg.start_path);
+                    }
+                    if !vcfg.columns_path.is_empty() {
+                        insert_top_level_key(keys, &vcfg.columns_path);
+                    }
+                }
                 pending.push(&for_loop.fragment_id);
             }
             Some(Fragment::IfCond(if_cond)) => {
@@ -1818,6 +1829,7 @@ mod tests {
                                 item: "item".to_string(),
                                 collection: "items".to_string(),
                                 fragment_id: "for-1".to_string(),
+                                virtual_config: None,
                             })),
                         },
                         WebUIFragment::signal("$structural:body_end", true),

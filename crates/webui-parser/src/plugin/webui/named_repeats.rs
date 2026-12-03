@@ -79,7 +79,9 @@ impl CompileBlocks {
                 let source = super::TemplateSource {
                     source: repeat.body.source,
                     range: repeat.offset..repeat.offset,
-                    repeat_key: None,
+                    repeat_keys: Vec::new(),
+                    sticky_offsets: Vec::new(),
+                    in_for: false,
                     trim_boundary_formatting: false,
                 };
                 source.locate_error(error)

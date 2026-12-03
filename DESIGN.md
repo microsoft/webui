@@ -730,6 +730,7 @@ engineering another; they are not public application-authoring guides.
 | Rust render and streaming APIs | `crates/webui-handler/src/`, `crates/webui/src/streaming.rs` |
 | Progressive response wire and host-step invariants | [`specs/streaming.md`](specs/streaming.md); `crates/webui-handler/src/streaming/`, `packages/webui-framework/src/streaming-protocol.ts` |
 | Client template metadata, SSR markers, and hydration | [`specs/hydration.md`](specs/hydration.md); `crates/webui-handler/src/plugin/webui.rs`, `packages/webui-framework/src/element/markers.ts`, `docs/build/hydration.md` |
+| Virtualized lists and uniform 2D grids | [`specs/virtualization.md`](specs/virtualization.md); `crates/webui-parser/src/virtual_repeat.rs`, `crates/webui-handler/src/virtual_ssr.rs`, `packages/webui-framework/src/virtual/`, `docs/learn/directives/virtual.md` |
 | Browser routing | `packages/webui-delivery/`, `docs/build/routing.md` |
 | Optional client delivery and inventory ownership | [`specs/client-delivery.md`](specs/client-delivery.md); `packages/webui-delivery/src/`, `packages/webui-framework/src/template-cache.ts` |
 | Desktop IPC trust, admission, and envelope contract | [`specs/desktop-ipc.md`](specs/desktop-ipc.md); `crates/webui-desktop/src/ipc/`, `packages/webui-desktop/src/envelope.ts` |

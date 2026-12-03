@@ -1,0 +1,7 @@
+<div class="vp" role="feed" aria-label="Measured Feed">
+  <for each="item in measuredItems" virtual-estimate-size="48">
+    <article key="{{item.id}}" class="card" role="article" data-idx="{{item.idx}}" data-size="{{item.size}}">
+      {{item.label}}
+    </article>
+  </for>
+</div>

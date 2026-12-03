@@ -850,6 +850,12 @@ export class TemplateElement extends HTMLElement {
         this.$updateInstance(this.$root, true);
       }
 
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        if (meta.vp?.length && !(this as { $virtualInstalled?: 1 }).$virtualInstalled) {
+          warnMissingVirtualRuntime(this.localName);
+        }
+      }
+
       // SSR only: warn when a pre-ready write left an observable disagreeing
       // with the server-rendered DOM. Client-created components have no SSR
       // content to diverge from. The compile-time guard drops it in production.
@@ -2510,6 +2516,16 @@ function patchRawText(binding: TextBinding, value: string, end: Comment): void {
 
 const defaultFinalizer = TemplateElement.prototype['$finalize'];
 const defaultUpdater = TemplateElement.prototype.$updateInstance;
+let warnedMissingVirtual = false;
+function warnMissingVirtualRuntime(tag: string): void {
+  if (warnedMissingVirtual) return;
+  warnedMissingVirtual = true;
+  console.warn(
+    `[WebUI] <${tag}> uses virtualized <for>, but ` +
+    "'@microsoft/webui-framework/virtual/fixed.js' was not imported before startRuntime(). " +
+    'Falling back to ordinary repeat rendering.',
+  );
+}
 
 function nearestHydrationBarrier(
   start: Element,
