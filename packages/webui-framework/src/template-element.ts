@@ -76,11 +76,13 @@ import {
   blockRenderWork,
   destroyRenderWork,
   finishRenderWork,
+  hasRenderWork,
   invokeRenderCallback,
   MOUNT_WORK,
   observingRender,
   queueRenderWork,
   renderWork,
+  STYLE_WORK,
   unblockRenderWork,
   UPDATE_WORK,
   whenRendered,
@@ -717,6 +719,7 @@ export class TemplateElement extends HTMLElement {
       if (this.$hydrated && !this.$deferredSSR) unblockRenderWork(this);
     } catch (error) {
       renderWork?.fail(this, error);
+      if (!this.$hydrated) destroyRenderWork(this);
       throw error;
     } finally {
       if (observed) renderWork?.leave(this, previous);
@@ -887,7 +890,6 @@ export class TemplateElement extends HTMLElement {
       instance.nodes = childNodesArray(stagingRoot);
       if (this.$deferClientTemplate(meta, root, stagingRoot, instance)) {
         this.$deferredClientMount = true;
-        queueRenderWork(this, MOUNT_WORK);
         this.$ready = false;
         return true;
       }
@@ -907,6 +909,8 @@ export class TemplateElement extends HTMLElement {
     return componentStyleRuntime!.installTemplateLinks(
       this, meta, this.shadowRoot, stagingRoot, instance.attrs,
       {
+        guarded: () => { queueRenderWork(this, MOUNT_WORK); },
+        settled: () => { finishRenderWork(this, MOUNT_WORK); },
         run: (append) => {
           const previous = renderWork?.enter(this);
           try {
@@ -936,7 +940,6 @@ export class TemplateElement extends HTMLElement {
           this.$deferredClientMount = false;
           this.$ready = true;
           this.$finishHydration();
-          finishRenderWork(this, MOUNT_WORK);
         },
       },
     );
@@ -957,9 +960,24 @@ export class TemplateElement extends HTMLElement {
       : styleTargetFor(this);
     const installation = styles.install(tag, styleTarget, this, freshShadow, meta);
     if (installation) {
-      void installation.catch((error) => {
-        console.error(error);
-      });
+      queueRenderWork(this, STYLE_WORK);
+      const settle = (failed?: boolean, error?: unknown): void => {
+        if (!hasRenderWork(this, STYLE_WORK)) return;
+        const previous = renderWork?.enter(this);
+        try {
+          if (failed) renderWork?.fail(this, error);
+        } finally {
+          finishRenderWork(this, STYLE_WORK);
+          renderWork?.leave(this, previous);
+        }
+      };
+      void installation.then(
+        () => { settle(); },
+        (error: unknown) => {
+          settle(true, error);
+          console.error(error);
+        },
+      );
     }
   }
 

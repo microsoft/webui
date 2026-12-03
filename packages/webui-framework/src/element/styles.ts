@@ -716,9 +716,11 @@ async function finishModuleLoads(
 /**
  * Install one root's ordered style closure into a Document or ShadowRoot.
  *
- * Link and Style resources complete synchronously and return undefined. Module
- * resources return a promise that rejects on import failure; failed pending
- * entries are removed for retry.
+ * Style resources and already-settled or adopted Link resources complete
+ * synchronously and return undefined. Guarded Link resources return a promise
+ * that settles after their visibility guard releases (rejecting on load failure
+ * while keeping native links). Module resources return a promise that rejects
+ * on import failure; failed pending entries are removed for retry.
  *
  * For a ShadowRoot with a `host`, Link resources an earlier root already
  * mounted are shared as constructable sheets instead of per-root links.
@@ -798,13 +800,14 @@ function finishLazyStyles(
       listenLink(link, settled);
     }));
   }
-  const finish = (): void => {
-    if (!isDocument(target) && linkElements?.length) {
-      installComponentLinkStyles(host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
-    }
+  const finish = (): Promise<void> | undefined => {
+    const ready = !isDocument(target) && linkElements?.length
+      ? installComponentLinkStyles(host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND)
+      : undefined;
     markClosureComplete(state, rootId);
+    return ready;
   };
-  return pending ? Promise.all(pending).then(finish) : (finish(), undefined);
+  return pending ? Promise.all(pending).then(finish) : finish();
 }
 
 /** Install the only resource in a fresh ShadowRoot, avoiding a record when possible. */
@@ -815,7 +818,7 @@ function tryInstallFreshStyle(
   host: HTMLElement,
   resource: ComponentStyleResource,
   flags: number,
-): boolean {
+): Promise<void> | boolean {
   let unsettledLink: HTMLLinkElement | undefined;
   if (resource.kind === 'style') {
     appendResource(target, id, resource);
@@ -828,6 +831,7 @@ function tryInstallFreshStyle(
   } else {
     return false;
   }
+  let ready: Promise<void> | undefined;
   if (rootId === id && !resource.members && !unsettledLink) {
     targetStates.set(target, rootId);
   } else {
@@ -840,10 +844,10 @@ function tryInstallFreshStyle(
     markResourceInstalled(state, id, resource);
     // The guard can call author code. Publish the installed resource first.
     targetStates.set(target, state);
-    if (unsettledLink) installComponentLinkStyles(host, target, [unsettledLink], flags);
+    if (unsettledLink) ready = installComponentLinkStyles(host, target, [unsettledLink], flags);
     markClosureComplete(state, rootId);
   }
-  return true;
+  return ready ?? true;
 }
 
 function installStyles(
@@ -862,8 +866,9 @@ function installStyles(
       !targetStates.has(target)) {
     const id = closure[0];
     const resource = catalog.resources.get(id);
-    if (resource && tryInstallFreshStyle(rootId, id, target, host, resource, flags)) {
-      return undefined;
+    if (resource) {
+      const fresh = tryInstallFreshStyle(rootId, id, target, host, resource, flags);
+      if (fresh) return fresh === true ? undefined : fresh;
     }
   }
   const claimed = mounting && host && catalog.resources.size !== 0
@@ -902,6 +907,7 @@ function installStyles(
   }
 
   let linkElements: HTMLLinkElement[] | undefined;
+  let linkReady: Promise<void> | undefined;
   if (hasElementWork) {
     const markers = onLazy
       ? undefined
@@ -927,7 +933,7 @@ function installStyles(
         linkElements,
       );
       if (host && !isDocument(target) && !onLazy) {
-        installComponentLinkStyles(host, target, linkElements, flags, linkStartedAt);
+        linkReady = installComponentLinkStyles(host, target, linkElements, flags, linkStartedAt);
       }
     }
   }
@@ -964,13 +970,16 @@ function installStyles(
       }
     }
   }
-  const ready = moduleLoads && moduleIds
+  const moduleReady = moduleLoads && moduleIds
     ? finishModuleLoads(target, onLazy ? undefined : rootId, moduleIds, moduleLoads, state)
     : undefined;
+  const ready = linkReady && moduleReady
+    ? Promise.all([linkReady, moduleReady]).then(() => {})
+    : linkReady ?? moduleReady;
   if (onLazy) {
     const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!, linkElements);
     return ready ? ready.then(finish) : finish();
   }
-  if (!ready) markClosureComplete(state, rootId);
+  if (!moduleReady) markClosureComplete(state, rootId);
   return ready;
 }

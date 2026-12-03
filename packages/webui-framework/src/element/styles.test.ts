@@ -1372,4 +1372,107 @@ describe('shared component link sheets', () => {
       assert.notEqual(shared.adoptedStyleSheets[0], original);
     });
   });
+
+  test('returns a guard promise for unsettled fresh native-only links and undefined when settled', async () => {
+    const previous = new Map<GlobalName | 'window', PropertyDescriptor | undefined>();
+    const define = (name: GlobalName | 'window', value: unknown): void => {
+      previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+      Object.defineProperty(globalThis, name, { configurable: true, value, writable: true });
+    };
+    Object.defineProperty(FakeShadowRoot.prototype, 'adoptedStyleSheets', {
+      configurable: true,
+      value: [],
+      writable: true,
+    });
+    const guards: Array<{ removed: boolean }> = [];
+    define('CSSStyleSheet', FakeConstructedSheet);
+    define('ShadowRoot', FakeShadowRoot);
+    define('window', {});
+    define('document', {
+      baseURI: BASE,
+      head: {},
+      createElement() {
+        const style = {
+          nonce: '',
+          textContent: '',
+          removed: false,
+          sheet: { cssRules: [{}] },
+          remove() { this.removed = true; },
+        };
+        guards.push(style);
+        return style;
+      },
+    });
+    Object.defineProperty(performance, 'getEntriesByName', {
+      configurable: true,
+      value: () => [{ ...AUTHORIZED_LOAD, redirectStart: 1, redirectEnd: 2 }],
+    });
+
+    try {
+      const owner = linkDocument();
+      let nextLoaded = true;
+      Object.assign(owner, {
+        createElement(name: string) {
+          if (name !== 'link') return new FakeElement(name);
+        const link = new FakeLink(owner) as FakeLink & {
+          _loaded: boolean;
+          _listeners: Map<string, Set<EventListener>>;
+          addEventListener(type: string, listener: EventListener): void;
+          removeEventListener(type: string, listener: EventListener): void;
+          dispatch(type: 'load' | 'error'): void;
+        };
+        link._loaded = nextLoaded;
+        link._listeners = new Map();
+        Object.defineProperty(link, 'sheet', {
+          get() { return this._loaded && !this.disabled && this.parent ? { cssRules: [] } : null; },
+        });
+        link.addEventListener = (type, listener) => {
+          let set = link._listeners.get(type);
+          if (!set) link._listeners.set(type, set = new Set());
+          set.add(listener);
+        };
+        link.removeEventListener = (type, listener) => {
+          link._listeners.get(type)?.delete(listener);
+        };
+        link.dispatch = (type) => {
+          if (type === 'load') link._loaded = true;
+          for (const listener of [...(link._listeners.get(type) ?? [])]) listener({ type } as Event);
+        };
+          return link;
+        },
+      });
+      registerComponentStyles(linkStyles(), owner);
+      const host = { localName: 'card' } as HTMLElement;
+
+      // Seed as native-only (redirected timing entry).
+      assert.equal(installComponentStyles('card', fakeShadow(owner), host), undefined);
+      assert.equal(guards.length, 0);
+
+      // Settled fresh native-only root returns undefined and installs no guard.
+      const settledFresh = fakeShadow(owner);
+      Object.defineProperty(settledFresh, 'firstChild', { get: () => null });
+      assert.equal(installMountedComponentStyles('card', settledFresh, host, COMPONENT_ROOT_FRESH), undefined);
+      assert.equal(guards.length, 0);
+
+      // Unsettled fresh native-only root returns a promise settling after guard release.
+      nextLoaded = false;
+      const pendingFresh = fakeShadow(owner);
+      Object.defineProperty(pendingFresh, 'firstChild', { get: () => null });
+      (pendingFresh as unknown as { prepend(node: unknown): void }).prepend = () => {};
+      const ready = installMountedComponentStyles('card', pendingFresh, host, COMPONENT_ROOT_FRESH);
+      assert.ok(ready instanceof Promise);
+      assert.equal(guards.length, 1);
+      assert.equal(guards[0].removed, false);
+      const pendingLink = links(pendingFresh)[0] as unknown as { dispatch(type: 'load'): void };
+      pendingLink.dispatch('load');
+      assert.equal(guards[0].removed, true);
+      await ready;
+    } finally {
+      Reflect.deleteProperty(performance, 'getEntriesByName');
+      for (const [name, descriptor] of previous) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+    }
+  });
 });

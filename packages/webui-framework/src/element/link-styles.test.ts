@@ -5,6 +5,8 @@ import { strict as assert } from 'node:assert';
 import { describe, test, type TestContext } from 'node:test';
 
 import {
+  installComponentLinkStyles,
+  installTemplateLinkStyles,
   prepareComponentStyleLinks,
   prepareComponentStyleRoots,
   prepareRegisteredLinkStyles,
@@ -496,5 +498,185 @@ describe('Speculative stylesheet preload priority', () => {
         ['https://example.test/app/declared.css', 'low'],
       ], 'the rest start once the window has loaded, and a mounted template does not start twice');
     });
+  });
+});
+
+describe('Link visibility guard completion contract', () => {
+  class MockCssStyleSheet {
+    replaceSync(): void {}
+  }
+  class MockShadowRoot {}
+  Object.defineProperty(MockShadowRoot.prototype, 'adoptedStyleSheets', {
+    value: [],
+    configurable: true,
+    writable: true,
+  });
+
+  function createMockLink(href: string, loaded: boolean) {
+    const listeners = new Map<string, Set<EventListener>>();
+    const link = {
+      localName: 'link',
+      rel: 'stylesheet',
+      relList: { contains: (token: string) => token === 'stylesheet' },
+      href,
+      type: '',
+      disabled: false,
+      crossOrigin: null,
+      integrity: '',
+      referrerPolicy: '',
+      sheet: loaded ? { cssRules: [] } : null,
+      hasAttribute: (name: string) => name === 'href',
+      addEventListener(type: string, listener: EventListener) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, set = new Set());
+        set.add(listener);
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        listeners.get(type)?.delete(listener);
+      },
+      dispatch(type: 'load' | 'error') {
+        if (type === 'load') this.sheet = { cssRules: [] };
+        for (const listener of [...(listeners.get(type) ?? [])]) {
+          listener({ type } as Event);
+        }
+      },
+      listenerCount() {
+        let total = 0;
+        for (const set of listeners.values()) total += set.size;
+        return total;
+      },
+    };
+    return link;
+  }
+
+  test('installComponentLinkStyles returns undefined on fast path and settles after guard release when pending', async () => {
+    const guards: Array<{ removed: boolean }> = [];
+    const owner = { baseURI: 'https://example.test/' } as unknown as Document;
+    const host = { localName: 'test-card' } as unknown as HTMLElement;
+    const root = {
+      ownerDocument: owner,
+      adoptedStyleSheets: [],
+      prepend(style: { removed: boolean }) { guards.push(style); },
+    } as unknown as ShadowRoot;
+
+    const previous = [
+      ['CSSStyleSheet', setGlobal('CSSStyleSheet', MockCssStyleSheet)],
+      ['ShadowRoot', setGlobal('ShadowRoot', MockShadowRoot)],
+      ['window', setGlobal('window', {})],
+      ['document', setGlobal('document', {
+        baseURI: 'https://example.test/',
+        head: {},
+        createElement() {
+          const style = {
+            nonce: '',
+            textContent: '',
+            removed: false,
+            sheet: { cssRules: [{}] },
+            remove() { this.removed = true; },
+          };
+          return style;
+        },
+      })],
+    ] as const;
+
+    try {
+      // Fast path: already-loaded link returns undefined with no guard.
+      const loaded = createMockLink('https://example.test/loaded.css', true);
+      assert.equal(
+        installComponentLinkStyles(host, root, [loaded as unknown as HTMLLinkElement]),
+        undefined,
+      );
+      assert.equal(guards.length, 0);
+
+      // Pending load: installs guard and resolves only after guard is released.
+      const pending = createMockLink('https://example.test/pending.css', false);
+      const loadReady = installComponentLinkStyles(host, root, [pending as unknown as HTMLLinkElement]);
+      assert.ok(loadReady instanceof Promise);
+      assert.equal(guards.length, 1);
+      assert.equal(guards[0].removed, false);
+      let resolved = false;
+      const done = loadReady.then(() => {
+        resolved = true;
+        assert.equal(guards[0].removed, true, 'guard must be released before completion resolves');
+      });
+      await Promise.resolve();
+      assert.equal(resolved, false);
+      pending.dispatch('load');
+      await done;
+      assert.equal(pending.listenerCount(), 0);
+
+      // Pending error: releases guard and rejects with actionable stylesheet error.
+      const broken = createMockLink('https://example.test/broken.css', false);
+      const failReady = installComponentLinkStyles(host, root, [broken as unknown as HTMLLinkElement]);
+      assert.ok(failReady instanceof Promise);
+      assert.equal(guards.length, 2);
+      assert.equal(guards[1].removed, false);
+      broken.dispatch('error');
+      assert.equal(guards[1].removed, true, 'guard must be released synchronously on link error');
+      await assert.rejects(failReady, /broken\.css.*<test-card>/);
+      assert.equal(broken.listenerCount(), 0);
+    } finally {
+      for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
+    }
+  });
+
+  test('installTemplateLinkStyles reports guarded/settled lifecycle when effective shadow guard is active', () => {
+    const guards: Array<{ removed: boolean }> = [];
+    const link = createMockLink('https://example.test/tpl.css', false);
+    const meta: TemplateMeta = { v: 5, h: '<p>No preload needed</p>' };
+    const host = { localName: 'test-tpl' } as unknown as HTMLElement;
+    const root = {
+      adoptedStyleSheets: [],
+      prepend(style: { removed: boolean }) { guards.push(style); },
+      querySelectorAll: () => [],
+      replaceChildren() {},
+    } as unknown as ShadowRoot;
+    const staging = {
+      firstChild: null,
+      querySelector: () => null,
+      querySelectorAll: () => [link],
+    } as unknown as ParentNode;
+
+    const previous = [
+      ['CSSStyleSheet', setGlobal('CSSStyleSheet', MockCssStyleSheet)],
+      ['ShadowRoot', setGlobal('ShadowRoot', MockShadowRoot)],
+      ['window', setGlobal('window', {})],
+      ['document', setGlobal('document', {
+        baseURI: 'https://example.test/',
+        head: {},
+        createElement() {
+          return {
+            nonce: '',
+            textContent: '',
+            removed: false,
+            sheet: { cssRules: [{}] },
+            remove() { this.removed = true; },
+          };
+        },
+      })],
+    ] as const;
+
+    try {
+      const events: string[] = [];
+      const deferred = installTemplateLinkStyles(host, meta, root, staging, [], {
+        guarded: () => { events.push('guarded'); },
+        run: (append) => { events.push('run:start'); append(); events.push('run:end'); },
+        settled: () => {
+          assert.equal(guards[0].removed, true, 'guard must be released before settled callback');
+          events.push('settled');
+        },
+        failed: () => { events.push('failed'); },
+      });
+      assert.equal(deferred, false, 'effective shadow guard does not defer DOM append');
+      assert.deepEqual(events, ['guarded']);
+      assert.equal(guards.length, 1);
+      assert.equal(guards[0].removed, false);
+
+      link.dispatch('load');
+      assert.deepEqual(events, ['guarded', 'run:start', 'settled', 'run:end']);
+      assert.equal(link.listenerCount(), 0);
+    } finally {
+      for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
+    }
   });
 });

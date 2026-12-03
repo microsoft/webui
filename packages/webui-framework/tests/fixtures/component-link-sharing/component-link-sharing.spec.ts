@@ -365,4 +365,307 @@ test.describe('component link sharing', () => {
       sameSheetAsFirstBatch: true,
     });
   });
+
+  test('waits for cold component Link guards before $whenRendered() resolves so newly mounted items can receive focus', async ({
+    page,
+  }) => {
+    const stylesheetGate = Promise.withResolvers<void>();
+    const requestSeen = Promise.withResolvers<void>();
+    await page.route('**/component-link-sharing/cold.css', async route => {
+      requestSeen.resolve();
+      await stylesheetGate.promise;
+      await route.continue();
+    });
+    await openFixture(page);
+    await register(page, 'test-cold-link-card', false);
+
+    await page.evaluate(() => {
+      const textarea = document.createElement('textarea');
+      textarea.id = 'composer';
+      const menu = document.createElement('test-link-menu') as HTMLElement & {
+        coldItems: Array<{ id: string }>;
+        $whenRendered(): Promise<void>;
+      };
+      document.body.append(textarea, menu);
+      textarea.focus();
+      const state = window as unknown as {
+        rendered: boolean;
+        focusCheck: Promise<{
+          visibilities: string[];
+          guards: number;
+          focusedTag: string | null;
+          focusedId: string | null;
+          textareaStillFocused: boolean;
+        }>;
+      };
+      state.rendered = false;
+      menu.coldItems = [{ id: 'first' }, { id: 'second' }, { id: 'third' }];
+      state.focusCheck = menu.$whenRendered().then(() => {
+        state.rendered = true;
+        const items = [...menu.shadowRoot!.querySelectorAll<HTMLElement>('test-cold-link-card')];
+        const first = items[0];
+        first.focus();
+        return {
+          visibilities: items.map(item => getComputedStyle(item).visibility),
+          guards: items.reduce(
+            (count, item) => count + item.shadowRoot!.querySelectorAll('style').length,
+            0,
+          ),
+          focusedTag: menu.shadowRoot!.activeElement?.localName ?? null,
+          focusedId: menu.shadowRoot!.activeElement?.getAttribute('data-id') ?? null,
+          textareaStillFocused: document.activeElement === textarea,
+        };
+      });
+    });
+
+    await requestSeen.promise;
+    await page.evaluate(async () => {
+      await new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+    });
+    expect(await page.evaluate(() => (window as unknown as { rendered: boolean }).rendered)).toBe(false);
+
+    stylesheetGate.resolve();
+    const result = await page.evaluate(() => (window as unknown as {
+      focusCheck: Promise<{
+        visibilities: string[];
+        guards: number;
+        focusedTag: string | null;
+        focusedId: string | null;
+        textareaStillFocused: boolean;
+      }>;
+    }).focusCheck);
+    expect(result).toEqual({
+      visibilities: ['visible', 'visible', 'visible'],
+      guards: 0,
+      focusedTag: 'test-cold-link-card',
+      focusedId: 'first',
+      textareaStillFocused: false,
+    });
+  });
+
+  test('waits for unpromotable native-only Link guards on reopen/filter before $whenRendered() resolves', async ({
+    page,
+  }) => {
+    let holdRequests = false;
+    let releaseSecondBatch!: () => void;
+    let secondBatchRequested!: () => void;
+    const secondBatchGate = new Promise<void>(resolve => { releaseSecondBatch = resolve; });
+    const secondBatchSeen = new Promise<void>(resolve => { secondBatchRequested = resolve; });
+    await page.route('**/component-link-sharing/import.css', async route => {
+      if (holdRequests) {
+        secondBatchRequested();
+        await secondBatchGate;
+      }
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        headers: {
+          ...response.headers(),
+          'cache-control': 'no-store',
+        },
+      });
+    });
+    await openFixture(page);
+    await register(page, 'test-import-link-card', false);
+
+    // Mount once so import.css (@import) is classified as unpromotable (native-only).
+    await page.evaluate(async () => {
+      const textarea = document.createElement('textarea');
+      textarea.id = 'composer';
+      const menu = document.createElement('test-link-menu') as HTMLElement & {
+        importItems: Array<{ id: string }>;
+        $whenRendered(): Promise<void>;
+      };
+      document.body.append(textarea, menu);
+      menu.importItems = [{ id: 'seed' }];
+      await menu.$whenRendered();
+      menu.importItems = [];
+      await menu.$whenRendered();
+    });
+
+    holdRequests = true;
+    await page.evaluate(() => {
+      const textarea = document.getElementById('composer') as HTMLTextAreaElement;
+      const menu = document.querySelector('test-link-menu') as HTMLElement & {
+        importItems: Array<{ id: string }>;
+        $whenRendered(): Promise<void>;
+      };
+      textarea.focus();
+      const state = window as unknown as {
+        rendered: boolean;
+        focusCheck: Promise<{ visibility: string; focusedId: string | null }>;
+      };
+      state.rendered = false;
+      menu.importItems = [{ id: 'filtered-1' }, { id: 'filtered-2' }];
+      state.focusCheck = menu.$whenRendered().then(() => {
+        state.rendered = true;
+        const first = menu.shadowRoot!.querySelector<HTMLElement>('test-import-link-card')!;
+        first.focus();
+        return {
+          visibility: getComputedStyle(first).visibility,
+          focusedId: menu.shadowRoot!.activeElement?.getAttribute('data-id') ?? null,
+        };
+      });
+    });
+
+    await secondBatchSeen;
+    await page.evaluate(async () => {
+      await new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+    });
+    expect(await page.evaluate(() => (window as unknown as { rendered: boolean }).rendered)).toBe(false);
+
+    releaseSecondBatch();
+    const result = await page.evaluate(() => (window as unknown as {
+      focusCheck: Promise<{ visibility: string; focusedId: string | null }>;
+    }).focusCheck);
+    expect(result).toEqual({ visibility: 'visible', focusedId: 'filtered-1' });
+  });
+
+  test('rejects $whenRendered() on component Link load failure while releasing the guard visibly', async ({
+    page,
+  }) => {
+    const stylesheetGate = Promise.withResolvers<void>();
+    await page.route('**/component-link-sharing/cold.css', async route => {
+      await stylesheetGate.promise;
+      await route.fulfill({ status: 404, body: 'not found', contentType: 'text/plain' });
+    });
+    await openFixture(page);
+    await register(page, 'test-cold-link-card', false);
+
+    await page.evaluate(() => {
+      const menu = document.createElement('test-link-menu') as HTMLElement & {
+        coldItems: Array<{ id: string }>;
+        $whenRendered(): Promise<void>;
+      };
+      document.body.append(menu);
+      menu.coldItems = [{ id: 'broken' }];
+      const state = window as unknown as {
+        outcome: Promise<{
+          rejected: boolean;
+          message: string;
+          visibility: string;
+          guards: number;
+          laterSucceeded: boolean;
+        }>;
+      };
+      state.outcome = menu.$whenRendered().then(
+        () => ({ rejected: false, message: '', visibility: '', guards: -1, laterSucceeded: false }),
+        async (error: unknown) => {
+          const item = menu.shadowRoot!.querySelector<HTMLElement>('test-cold-link-card')!;
+          const visibility = getComputedStyle(item).visibility;
+          const guards = item.shadowRoot!.querySelectorAll('style').length;
+          await menu.$whenRendered();
+          return {
+            rejected: true,
+            message: error instanceof Error ? error.message : String(error),
+            visibility,
+            guards,
+            laterSucceeded: true,
+          };
+        },
+      );
+    });
+
+    stylesheetGate.resolve();
+    const outcome = await page.evaluate(() => (window as unknown as {
+      outcome: Promise<{
+        rejected: boolean;
+        message: string;
+        visibility: string;
+        guards: number;
+        laterSucceeded: boolean;
+      }>;
+    }).outcome);
+    expect(outcome.rejected).toBe(true);
+    expect(outcome.message).toContain('cold.css');
+    expect(outcome.visibility).toBe('visible');
+    expect(outcome.guards).toBe(0);
+    expect(outcome.laterSucceeded).toBe(true);
+  });
+
+  test('retires pending component Link guards on structural removal and abandons on disconnect', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', error => { errors.push(error.message); });
+    const stylesheetGate = Promise.withResolvers<void>();
+    await page.route('**/component-link-sharing/cold.css', async route => {
+      await stylesheetGate.promise;
+      await route.continue();
+    });
+    await openFixture(page);
+    await register(page, 'test-cold-link-card', false);
+
+    try {
+      const result = await page.evaluate(async () => {
+        const menu = document.createElement('test-link-menu') as HTMLElement & {
+          coldItems: Array<{ id: string }>;
+          $whenRendered(): Promise<void>;
+        };
+        document.body.append(menu);
+        // 1. Structural removal retires the pending link guard on removed items.
+        menu.coldItems = [{ id: 'temp' }];
+        await Promise.resolve();
+        menu.coldItems = [];
+        await menu.$whenRendered();
+        const afterRemovalCount = menu.shadowRoot!.querySelectorAll('test-cold-link-card').length;
+
+        // 2. Root disconnect abandons pending await without resuming or rejecting.
+        menu.coldItems = [{ id: 'abandoned' }];
+        let staleEffects = 0;
+        void (async () => {
+          await menu.$whenRendered();
+          staleEffects++;
+        })();
+        await Promise.resolve();
+        menu.remove();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return { afterRemovalCount, staleEffects };
+      });
+      expect(result).toEqual({ afterRemovalCount: 0, staleEffects: 0 });
+      expect(errors).toEqual([]);
+    } finally {
+      stylesheetGate.resolve();
+    }
+  });
+
+  test('promoted shared component Links stay synchronous without guards on $whenRendered()', async ({
+    page,
+  }) => {
+    await openFixture(page);
+    await register(page, 'test-shared-link-card', true);
+    await mountNow(page, 'test-shared-link-card', 2);
+
+    const result = await page.evaluate(async () => {
+      const menu = document.createElement('test-link-menu') as HTMLElement & {
+        sharedItems: Array<{ id: string }>;
+        $whenRendered(): Promise<void>;
+      };
+      document.body.append(menu);
+      menu.sharedItems = [{ id: 'a' }, { id: 'b' }];
+      await menu.$whenRendered();
+      const items = [...menu.shadowRoot!.querySelectorAll<HTMLElement>('test-shared-link-card')];
+      items[0].focus();
+      return {
+        count: items.length,
+        guards: items.reduce((n, item) => n + item.shadowRoot!.querySelectorAll('style').length, 0),
+        links: items.reduce((n, item) => n + item.shadowRoot!.querySelectorAll('link').length, 0),
+        adopted: items.map(item => item.shadowRoot!.adoptedStyleSheets.length),
+        visibility: getComputedStyle(items[0]).visibility,
+        focusedId: menu.shadowRoot!.activeElement?.getAttribute('data-id') ?? null,
+      };
+    });
+    expect(result).toEqual({
+      count: 2,
+      guards: 0,
+      links: 0,
+      adopted: [1, 1],
+      visibility: 'visible',
+      focusedId: 'a',
+    });
+  });
 });
