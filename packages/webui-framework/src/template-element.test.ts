@@ -95,7 +95,8 @@ Object.defineProperty(globalThis, 'customElements', {
   configurable: true,
 });
 
-const { TemplateElement, writeComplexProperty } = await import('./template-element.js');
+const { consumePendingParentState, TemplateElement, writeComplexProperty } = await import('./template-element.js');
+const { blockRenderWork, unblockRenderWork, whenRendered } = await import('./render-completion.js');
 const { registerTemplateData } = await import('./template.js');
 const { activateTemplateDefinitions } = await import('./template-registry.js');
 activateTemplateDefinitions();
@@ -1442,5 +1443,279 @@ describe('TemplateElement — hydration lifecycle exceptions', () => {
     const state = __getLifecycleStateForTests();
     assert.equal(state.pendingCount, 0);
     assert.equal(state.completed, true);
+  });
+});
+
+describe('TemplateElement — deferred SSR seeding and hydration unblock ordering', () => {
+  type DeferredChildHost = {
+    localName: string;
+    isConnected: boolean;
+    parentElement: Element | null;
+    parentNode: ParentNode | null;
+    _label?: unknown;
+    $deferredSSR: boolean;
+    $deferredWrites?: Set<string>;
+    $applyPendingParentState(replayAfterHydration: boolean): void;
+  };
+
+  test('SSR complex-property seeding to an unhydrated deferred child does not block completion or wake dormant hosts', async () => {
+    const tag = 'test-ssr-seed-deferred-child';
+    registerTemplateData({ [tag]: { v: 5, h: '', l: [0], tr: ['label'] } });
+    let externalWrites = 0;
+
+    class DeferredChild extends TemplateElement {
+      protected override $observableNames(): Set<string> {
+        return new Set(['label']);
+      }
+
+      protected override $afterExternalStateWrite(applied: boolean): void {
+        if (applied) externalWrites++;
+      }
+    }
+
+    const parent = new TemplateElement() as unknown as Element & {
+      isConnected: boolean;
+    };
+    parent.isConnected = true;
+
+    const child = new DeferredChild();
+    const childRaw = child as unknown as DeferredChildHost;
+    childRaw.localName = tag;
+    childRaw.isConnected = true;
+    childRaw.parentElement = parent;
+    childRaw.parentNode = parent;
+    childRaw.$deferredSSR = true;
+
+    try {
+      writeComplexProperty(child, 'label', 'server', false);
+
+      assert.equal(externalWrites, 0, 'SSR seeding must not wake a dormant deferred host');
+      assert.equal(childRaw.$deferredWrites, undefined, 'SSR seeding must not schedule deferred replay');
+      await whenRendered(parent);
+
+      childRaw.$applyPendingParentState(true);
+      assert.equal(childRaw._label, 'server');
+    } finally {
+      unblockRenderWork(child);
+    }
+  });
+
+  test('hydration unblocks render work before hydratedCallback runs and when hydratedCallback throws', async () => {
+    const tag = 'test-unblock-before-hydrated-callback';
+    registerTemplateData({ [tag]: { v: 5, h: '', l: [0] } });
+
+    let inCallback: Promise<void> | undefined;
+    class ReadyInCallback extends TemplateElement {
+      protected override hydratedCallback(): void {
+        inCallback = this.$whenRendered();
+      }
+    }
+
+    const el = new ReadyInCallback();
+    const elRaw = el as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+    };
+    elRaw.tagName = tag;
+    elRaw.isConnected = true;
+    elRaw.childNodes.push({});
+    blockRenderWork(el, 'hydration is deferred');
+
+    try {
+      el.connectedCallback();
+      assert.ok(inCallback, 'hydratedCallback should have run');
+      await inCallback;
+    } finally {
+      unblockRenderWork(el);
+    }
+
+    const failure = new Error('hydratedCallback failed');
+    class ThrowingCallback extends TemplateElement {
+      protected override hydratedCallback(): void {
+        throw failure;
+      }
+    }
+
+    const failing = new ThrowingCallback();
+    const failingRaw = failing as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+    };
+    failingRaw.tagName = tag;
+    failingRaw.isConnected = true;
+    failingRaw.childNodes.push({});
+    blockRenderWork(failing, 'hydration is deferred');
+
+    try {
+      assert.throws(() => failing.connectedCallback(), error => error === failure);
+      await failing.$whenRendered();
+    } finally {
+      unblockRenderWork(failing);
+    }
+  });
+
+  test('deferred pending-parent application preserves pre-existing blockers and live deferred writes', async () => {
+    const tag = 'test-deferred-pending-parent-blocker';
+    registerTemplateData({ [tag]: { v: 5, h: '', l: [0], tr: ['label'] } });
+
+    class DeferredChild extends TemplateElement {
+      protected override $observableNames(): Set<string> {
+        return new Set(['label']);
+      }
+    }
+
+    const parent = new TemplateElement() as unknown as Element & {
+      isConnected: boolean;
+    };
+    parent.isConnected = true;
+
+    const child = new DeferredChild();
+    const childRaw = child as unknown as DeferredChildHost;
+    childRaw.localName = tag;
+    childRaw.isConnected = true;
+    childRaw.parentElement = parent;
+    childRaw.parentNode = parent;
+    childRaw.$deferredSSR = true;
+
+    try {
+      // Pre-existing live write while deferred must stay blocked when SSR seed is consumed.
+      childRaw._label = 'live';
+      childRaw.$deferredWrites = new Set(['label']);
+      blockRenderWork(child, 'hydration is deferred');
+      writeComplexProperty(child, 'label', 'server', false);
+
+      childRaw.$applyPendingParentState(true);
+      assert.equal(childRaw._label, 'live', 'newer live write must win over SSR parent seed');
+      await assert.rejects(whenRendered(parent), { name: 'InvalidStateError' });
+      unblockRenderWork(child);
+
+      // Live write queued before upgrade must remain blocked when upgrading into deferral.
+      const unupgraded = {
+        localName: tag,
+        isConnected: true,
+        parentElement: parent,
+        parentNode: parent,
+        getRootNode() { return document; },
+        contains(other: unknown) { return other === this; },
+      } as unknown as Element;
+      writeComplexProperty(unupgraded, 'label', 'live-pre-upgrade', true);
+      Object.setPrototypeOf(unupgraded, DeferredChild.prototype);
+      const upgraded = unupgraded as unknown as DeferredChildHost;
+      upgraded.$deferredSSR = true;
+
+      upgraded.$applyPendingParentState(true);
+      assert.equal(upgraded._label, 'live-pre-upgrade');
+      await assert.rejects(whenRendered(parent), { name: 'InvalidStateError' });
+      unblockRenderWork(unupgraded);
+    } finally {
+      unblockRenderWork(child);
+    }
+  });
+
+  test('reconnecting SSR parent and destroyed child do not retain stale pending parent state', () => {
+    const childTag = 'test-reconnect-leak-child';
+    const parentTag = 'test-reconnect-leak-parent';
+    registerTemplateData({
+      [childTag]: { v: 5, h: '', l: [0], tr: ['payload'] },
+      [parentTag]: {
+        v: 5,
+        h: `<${childTag}></${childTag}>`,
+        l: [2, 0],
+        a: [['payload', 1, 'payload']],
+        ag: [[1, 0, 1]],
+        tr: ['payload'],
+      },
+    });
+
+    class LeakChild extends TemplateElement {
+      protected override $observableNames(): Set<string> {
+        return new Set(['payload']);
+      }
+    }
+    Object.defineProperty(LeakChild.prototype, 'payload', {
+      get(this: { _payload?: unknown }) { return this._payload; },
+      set(this: { _payload?: unknown }, value: unknown) { this._payload = value; },
+      configurable: true,
+    });
+
+    const child = new LeakChild();
+    const childRaw = child as unknown as {
+      tagName: string;
+      localName: string;
+      nodeType: number;
+      isConnected: boolean;
+      childNodes: unknown[];
+      nextSibling: null;
+      _payload?: unknown;
+      $hydrated: boolean;
+      $mountPhase: number;
+    };
+    childRaw.tagName = childTag.toUpperCase();
+    childRaw.nodeType = 1;
+    childRaw.isConnected = true;
+    childRaw.childNodes.push({});
+    child.connectedCallback();
+    assert.equal(childRaw.$hydrated, true);
+    assert.notEqual(childRaw.$mountPhase, 0);
+
+    // Destroy simulates disconnect microtask teardown before reconnect.
+    child.$destroy();
+    assert.equal(childRaw.$hydrated, false);
+    assert.notEqual(childRaw.$mountPhase, 0);
+
+    const stale = { version: 1 };
+    writeComplexProperty(child, 'payload', stale, false);
+    assert.equal(
+      consumePendingParentState(child),
+      undefined,
+      'a previously mounted child must not retain pending parent state across reconnect',
+    );
+    assert.equal(childRaw._payload, stale);
+
+    // Reconnecting non-structural SSR parent must not double-write or re-queue SSR priming.
+    const writes: unknown[] = [];
+    Object.defineProperty(child, 'payload', {
+      get(this: { _payload?: unknown }) { return this._payload; },
+      set(this: { _payload?: unknown }, value: unknown) {
+        writes.push(value);
+        this._payload = value;
+      },
+      configurable: true,
+    });
+
+    class LeakParent extends TemplateElement {
+      payload: unknown = { version: 2 };
+      protected override $observableNames(): Set<string> {
+        return new Set(['payload']);
+      }
+    }
+    const parent = new LeakParent();
+    const parentRaw = parent as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+      $mountPhase: number;
+    };
+    parentRaw.tagName = parentTag.toUpperCase();
+    parentRaw.isConnected = true;
+    parentRaw.childNodes.push(child);
+    parentRaw.$mountPhase = 2;
+    parent.connectedCallback();
+
+    assert.equal(consumePendingParentState(child), undefined);
+    assert.deepEqual(writes, [{ version: 2 }], 'reconnecting parent should reconcile complex binding once');
+
+    // $destroy() must also drop any pending parent state queued on an unmounted element.
+    const unmounted = new LeakChild();
+    (unmounted as unknown as { localName: string }).localName = childTag;
+    writeComplexProperty(unmounted, 'payload', { version: 3 }, false);
+    unmounted.$destroy();
+    assert.equal(
+      consumePendingParentState(unmounted),
+      undefined,
+      '$destroy must clear queued pending parent state',
+    );
   });
 });
