@@ -50,6 +50,11 @@ export const ATTR_KIND_ATTRIBUTE = 0;
 export const ATTR_KIND_COMPLEX = 1;
 export const ATTR_KIND_BOOLEAN = 2;
 export const ATTR_KIND_TEMPLATE = 3;
+export const ATTR_KIND_PROP_STRING = 4;
+export const ATTR_KIND_PROP_STRING_PRIME = 5;
+export const ATTR_KIND_PROP_BOOL = 6;
+export const ATTR_KIND_PROP_BOOL_PRIME = 7;
+export const ATTR_KIND_PROP_DIRECT = 8;
 
 /**
  * Return whether an element has a native property with this attribute name.

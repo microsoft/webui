@@ -168,10 +168,13 @@ impl<'a> Compiler<'a> {
         for attr in &section.attr_bindings {
             match attr {
                 CompiledAttrBinding::Simple { value, .. }
-                | CompiledAttrBinding::Complex { value, .. } => {
+                | CompiledAttrBinding::Complex { value, .. }
+                | CompiledAttrBinding::NativeStringProp { value, .. }
+                | CompiledAttrBinding::NativeDirectProp { value, .. } => {
                     self.read(index, value, false, false)?;
                 }
-                CompiledAttrBinding::Boolean { condition, .. } => {
+                CompiledAttrBinding::Boolean { condition, .. }
+                | CompiledAttrBinding::NativeBoolProp { condition, .. } => {
                     self.add_condition(index, condition)?;
                 }
                 CompiledAttrBinding::Template { parts, .. } => self.add_parts(index, parts)?,

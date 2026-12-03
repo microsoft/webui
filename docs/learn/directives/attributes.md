@@ -73,10 +73,12 @@ On native controls, attribute bindings set HTML defaults. The browser
 decides how those defaults affect the live value, selection, and form reset.
 For example, `?checked` and `?selected` set attribute presence; they do not
 assign `checked` or `selected`. A plain `checked="0"` still counts as
-present, so use `?checked` for boolean state. Use a property binding such as `:value` when
-you intend to assign the live property, and `@input` or `@change` to read
-user edits into application state. A `<textarea>` takes its HTML default
-from its content: `<textarea>{{note}}</textarea>`.
+present, so use `?checked` for boolean state. Use an explicit property binding
+such as `:value`, `:checked`, or `:selected` when you intend to assign the live
+DOM property, and `@input` or `@change` to read user edits into application
+state. A `<textarea>` takes its HTML default from its content
+(`<textarea>{{note}}</textarea>`), or binds its live value with an empty body
+(`<textarea :value="{{note}}"></textarea>`).
 
 An unkeyed `<for>` reuses controls by position. If you remove or reorder
 items, an unsaved edit can stay on that position and appear on a different
@@ -135,19 +137,40 @@ Output:
 <input type="checkbox" />
 ```
 
-## Complex Attributes (`:` prefix)
+## Property Bindings (`:` prefix)
 
-Prefix a name with `:` to write a child DOM property, including structured
-values that do not fit in a string attribute:
+Prefix a name with `:` to write a DOM property directly — either structured
+values on a custom element or live control properties on supported native HTML
+elements:
 
 ```html
+<!-- Custom element properties (objects, arrays, primitives) -->
 <my-component :config="{{settings}}"></my-component>
 <my-component :prop1="{{val1}}" :prop2="{{val2}}"></my-component>
+
+<!-- Supported native control properties -->
+<input type="text" :value="{{query}}" @input="{onInput(e)}" />
+<input type="checkbox" :checked="{{isDone}}" :indeterminate="{{isMixed}}" />
+<input type="radio" name="group" value="{{g}}" :checked="{{selectedGroup == g}}" />
+<textarea :value="{{notes}}" @input="{onNotesInput(e)}"></textarea>
+<option value="{{item.id}}" :selected="{{item.id == selectedId}}">{{item.name}}</option>
 ```
 
-For client-created trees, initial property bindings are applied before the
-child's `connectedCallback`. Later parent updates flow through the same binding.
-See [Property Bindings](/learn/interactivity#property-bindings).
+On native elements, `:` supports a curated set of safe live DOM properties
+(`:value`, `:checked`, `:indeterminate`, `:selected`, `:disabled`, `:readOnly`,
+`:multiple`, `:open`, `:muted`, `:selectedIndex`, `:valueAsNumber`, and
+`:volume`) on their matching HTML elements. Boolean native property bindings
+accept the same condition expressions as `?` boolean attributes. SSR emits the
+corresponding HTML default when one exists (including escaped text content for
+an empty `<textarea :value="{{notes}}"></textarea>`), while hydration preserves
+pre-hydration user edits on SSR-emitted properties and primes client-only
+properties such as `:indeterminate`. For dynamic `<select>` option lists, bind
+`:selected` on `<option>` so SSR and list updates stay in sync. Unsupported
+properties or conflicting attribute pairs fail at build time.
+
+For client-created custom element trees, initial property bindings are applied
+before the child's `connectedCallback`. Later parent updates flow through the
+same binding. See [Property Bindings](/learn/interactivity#property-bindings).
 
 ## Mixed Attributes
 

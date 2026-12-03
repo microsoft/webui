@@ -12,7 +12,7 @@
           <circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" stroke-width="1.5"></circle>
           <path d="m12.5 12.5 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
         </svg>
-        <input class="search-input" type="search" aria-label="Search contacts" placeholder="Search contacts..." value="{{searchQuery}}" @input="{onInput(e)}" webui-no-drag />
+        <input class="search-input" type="search" aria-label="Search contacts" placeholder="Search contacts..." :value="{{searchQuery}}" @input="{onInput(e)}" webui-no-drag />
       </div>
     </div>
     <div class="header-right">

@@ -1,0 +1,17 @@
+{
+  "text": "Initial text",
+  "note": "Initial note",
+  "locked": false,
+  "done": true,
+  "mixed": true,
+  "groups": ["Work", "Friends"],
+  "selectedGroup": "Work",
+  "choices": [
+    { "value": "alpha", "label": "Alpha" },
+    { "value": "beta", "label": "Beta" }
+  ],
+  "selected": "beta",
+  "staticChoice": "three",
+  "staticIndex": 1,
+  "revision": 0
+}

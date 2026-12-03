@@ -143,6 +143,17 @@ test.describe('SSR without JavaScript', () => {
     await expect(card).toHaveCSS('display', 'flex');
     await expect(card).toHaveCSS('align-items', 'center');
   });
+
+  test('edit contact form renders saved notes without JavaScript', async ({ page, request }) => {
+    await request.put('/api/contacts/1', {
+      data: { notes: 'Met at the tech conference in Seattle' },
+    });
+    await page.goto('/contacts/1/edit');
+
+    const notes = page.locator('cb-contact-form textarea[name="notes"]');
+    await expect(notes).toHaveValue('Met at the tech conference in Seattle');
+    await expect(notes).not.toHaveAttribute('value');
+  });
 });
 
 // ── Navigation tests ──────────────────────────────────────────────
@@ -311,6 +322,150 @@ test.describe('contact edit does not corrupt sidebar groups', () => {
     await page.locator('cb-contact-form .save-btn').click();
     await expect(page).toHaveURL('/contacts/1');
     await expectSidebarGroupsStable(page);
+  });
+});
+
+// ── Regression: native form bindings (issue #703) ────────────────
+
+test.describe('contact form native bindings', () => {
+  test('client-created form initializes saved notes and fields', async ({ page }) => {
+    await page.goto('/contacts/add');
+    await expect(page.locator('cb-contact-form .form-title')).toHaveText('Add Contact');
+
+    const result = await page.evaluate(async () => {
+      const form = document.createElement('cb-contact-form') as HTMLElement & {
+        firstName: string;
+        notes: string;
+        groups: string[];
+        selectedGroup: string;
+        $whenRendered(): Promise<void>;
+      };
+      form.firstName = 'Ada';
+      form.notes = 'Existing saved note';
+      form.groups = ['Work', 'Friends'];
+      form.selectedGroup = 'Friends';
+      document.body.append(form);
+      await form.$whenRendered();
+
+      const textarea = form.shadowRoot?.querySelector<HTMLTextAreaElement>('textarea[name="notes"]');
+      const firstName = form.shadowRoot?.querySelector<HTMLInputElement>('input[name="firstName"]');
+      const friendsRadio = form.shadowRoot?.querySelector<HTMLInputElement>('input[type="radio"][value="Friends"]');
+      const snapshot = {
+        model: form.notes,
+        live: textarea?.value ?? null,
+        attribute: textarea?.getAttribute('value') ?? null,
+        firstName: firstName?.value ?? null,
+        friendsChecked: friendsRadio?.checked ?? null,
+      };
+      form.remove();
+      return snapshot;
+    });
+
+    expect(result).toEqual({
+      model: 'Existing saved note',
+      live: 'Existing saved note',
+      attribute: null,
+      firstName: 'Ada',
+      friendsChecked: true,
+    });
+  });
+
+  test('SSR and client-navigated edit forms display saved notes and reset dirty edits on contact change', async ({ page, request }) => {
+    await request.put('/api/contacts/1', {
+      data: {
+        firstName: 'Sarah',
+        group: 'Work',
+        notes: 'Met at the tech conference in Seattle',
+      },
+    });
+
+    // Direct SSR edit load
+    await page.goto('/contacts/1/edit');
+    await expect(page.locator('cb-contact-form .form-title')).toHaveText('Edit Contact');
+    await expect(page.locator('cb-contact-form textarea[name="notes"]'))
+      .toHaveValue('Met at the tech conference in Seattle');
+    await expect(page.locator('cb-contact-form input[name="firstName"]')).toHaveValue('Sarah');
+    await expect(page.locator('cb-contact-form input[type="radio"][value="Work"]')).toBeChecked();
+
+    // SPA navigation from detail to edit
+    await page.goto('/contacts/1');
+    await expect(page.locator('cb-contact-detail')).toBeVisible();
+    await page.evaluate(() => {
+      (window as Window & { __editNavSentinel?: boolean }).__editNavSentinel = true;
+    });
+    await page.locator('cb-contact-detail .icon-edit').click();
+    await expect(page).toHaveURL('/contacts/1/edit');
+    await expect(page.locator('cb-contact-form textarea[name="notes"]'))
+      .toHaveValue('Met at the tech conference in Seattle');
+    expect(await page.evaluate(
+      () => (window as Window & { __editNavSentinel?: boolean }).__editNavSentinel,
+    )).toBe(true);
+
+    // Dirty edits must reset when navigating directly to another contact's edit route
+    await page.locator('cb-contact-form input[name="firstName"]').fill('Unsaved Name');
+    await page.locator('cb-contact-form textarea[name="notes"]').fill('Unsaved draft note');
+    await page.locator('cb-contact-form .group-radio-label', { hasText: 'Friends' }).click();
+    await expect(page.locator('cb-contact-form input[type="radio"][value="Friends"]')).toBeChecked();
+
+    await page.evaluate(() => {
+      const link = document.createElement('a');
+      link.href = '/contacts/3/edit';
+      document.body.append(link);
+      link.click();
+      link.remove();
+    });
+
+    await expect(page).toHaveURL('/contacts/3/edit');
+    await expect(page.locator('cb-contact-form input[name="firstName"]')).toHaveValue('Yuki');
+    await expect(page.locator('cb-contact-form textarea[name="notes"]'))
+      .toHaveValue('Collaborating on the API redesign project');
+    await expect(page.locator('cb-contact-form input[type="radio"][value="Work"]')).toBeChecked();
+    expect(await page.evaluate(
+      () => (window as Window & { __editNavSentinel?: boolean }).__editNavSentinel,
+    )).toBe(true);
+  });
+
+  test('editing and saving notes updates contact detail', async ({ page, request }) => {
+    const originalNotes = 'Met at the tech conference in Seattle';
+    const updatedNotes = 'Follow up about WebUI roadmap';
+    await request.put('/api/contacts/1', { data: { notes: originalNotes } });
+
+    try {
+      await page.goto('/contacts/1');
+      await page.locator('cb-contact-detail .icon-edit').click();
+      await expect(page).toHaveURL('/contacts/1/edit');
+      const notesField = page.locator('cb-contact-form textarea[name="notes"]');
+      await expect(notesField).toHaveValue(originalNotes);
+
+      // Typing in the middle of existing notes must keep the caret in place
+      await notesField.focus();
+      await notesField.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(3, 3));
+      await page.keyboard.type(' up');
+      await expect(notesField).toHaveValue('Met up at the tech conference in Seattle');
+      expect(await notesField.evaluate((el: HTMLTextAreaElement) => el.selectionStart)).toBe(6);
+
+      await notesField.fill(updatedNotes);
+      await page.locator('cb-contact-form .save-btn').click();
+      await expect(page).toHaveURL('/contacts/1');
+      await expect(page.locator('cb-contact-detail .detail-field').filter({ hasText: 'Notes' }))
+        .toContainText(updatedNotes);
+    } finally {
+      await request.put('/api/contacts/1', { data: { notes: originalNotes } });
+    }
+  });
+
+  test('header search input syncs programmatic clear after user input', async ({ page }) => {
+    await page.goto('/');
+    const search = page.locator('cb-header .search-input');
+    await search.fill('Sarah');
+    await expect(search).toHaveValue('Sarah');
+    await expect(page.locator('cb-app')).toHaveJSProperty('searchQuery', 'Sarah');
+
+    await page.locator('cb-app').evaluate(async (app: HTMLElement & { searchQuery: string; $whenRendered(): Promise<void> }) => {
+      app.searchQuery = '';
+      await app.$whenRendered();
+    });
+    await expect(search).toHaveValue('');
   });
 });
 

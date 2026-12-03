@@ -233,11 +233,20 @@ Ordinary and conditional attribute bindings reconcile content attributes,
 not live form properties. SSR encodes carriage returns in whole-value
 `value` strings as `&#13;` so parsing preserves the attribute text. The
 browser owns any normalization or state changes of the live property.
-Explicit property bindings use the DOM property instead.
+Explicit `:prop` bindings on supported native controls write the live DOM
+property instead: string properties coerce nullish values to `""`, boolean
+properties evaluate compiled conditions to a boolean, and writes skip unchanged
+values to preserve input/textarea selection. SSR emits the corresponding HTML
+default when one exists (including escaped content for an empty
+`<textarea :value="{{note}}"></textarea>`), and hydration skips priming those
+SSR-emitted native properties so pre-hydration user edits are not overwritten,
+while priming client-only properties without HTML equivalents (such as
+`:indeterminate`, `<select :value>`, and `:selectedIndex`).
 
-A `textarea` takes its SSR default from authored content, not from its
-`value` attribute. Author the default as text, for example
-`<textarea>{{note}}</textarea>`.
+A `textarea` takes its HTML default from authored content, not from its
+`value` attribute: author `<textarea>{{note}}</textarea>` for an HTML default
+or an empty `<textarea :value="{{note}}"></textarea>` for live property
+assignment.
 
 ### Why markers exist for blocks but not bindings
 

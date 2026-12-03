@@ -1,0 +1,33 @@
+<label>Text <input type="text" :value="{{text}}" :read-only="{{locked}}" @input="{onTextInput(e)}"></label>
+<label>Note <textarea :value="{{note}}" @input="{onNoteInput(e)}"></textarea></label>
+<label>Done <input type="checkbox" :checked="{{done}}" :indeterminate="{{mixed}}" @change="{onDoneChange(e)}"></label>
+<fieldset>
+  <legend>Group</legend>
+  <for each="group in groups">
+    <label>{{group}} <input type="radio" name="group" value="{{group}}" :checked="{{selectedGroup == group}}"></label>
+  </for>
+</fieldset>
+<label>Dynamic choice
+  <select aria-label="Dynamic choice" :value="{{selected}}">
+    <for each="choice in choices">
+      <option value="{{choice.value}}" :selected="{{choice.value == selected}}">{{choice.label}}</option>
+    </for>
+  </select>
+</label>
+<label>Static choice
+  <select aria-label="Static choice" :value="{{staticChoice}}">
+    <option value="one">One</option>
+    <option value="two">Two</option>
+    <option value="three">Three</option>
+  </select>
+</label>
+<label>Indexed choice
+  <select aria-label="Indexed choice" :selected-index="{{staticIndex}}">
+    <option value="first">First</option>
+    <option value="second">Second</option>
+    <option value="third">Third</option>
+  </select>
+</label>
+<button @click="{applyModelUpdate()}">Apply model update</button>
+<button @click="{clearText()}">Clear text</button>
+<output aria-label="Revision">{{revision}}</output>
