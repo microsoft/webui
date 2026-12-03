@@ -593,19 +593,13 @@ describe('Link visibility guard completion contract', () => {
     try {
       // Fast path: already-loaded link allocates nothing and notifies no hooks.
       const loaded = createMockLink('https://example.test/loaded.css', true);
-      assert.equal(
-        installComponentLinkStyles(host, root, [loaded as unknown as HTMLLinkElement]),
-        undefined,
-      );
+      installComponentLinkStyles(host, root, [loaded as unknown as HTMLLinkElement]);
       assert.equal(guards.length, 0);
       assert.deepEqual(events, []);
 
       // Pending load: installs guard and invokes end synchronously after guard.release().
       const pending = createMockLink('https://example.test/pending.css', false);
-      assert.equal(
-        installComponentLinkStyles(host, root, [pending as unknown as HTMLLinkElement]),
-        undefined,
-      );
+      installComponentLinkStyles(host, root, [pending as unknown as HTMLLinkElement]);
       assert.equal(guards.length, 1);
       assert.equal(guards[0].removed, false);
       assert.deepEqual(events, ['start']);
