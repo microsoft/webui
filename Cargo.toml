@@ -73,7 +73,6 @@ memchr = "2.8.3"
 # Build-time pack size reports only; must stay out of the wasm32 crates.
 brotli = { version = "9.1.1", default-features = false, features = ["std"] }
 notify = "8.2.0"
-notify-debouncer-mini = "0.7.0"
 percent-encoding = "2.3.2"
 url = "2.5.9"
 cookie = { version = "0.18.3", features = ["percent-encode"] }
