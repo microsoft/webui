@@ -5,7 +5,10 @@ import { strict as assert } from 'node:assert';
 import { describe, test, type TestContext } from 'node:test';
 
 import {
+  adoptPromotedComponentLinks,
   cancelTemplateLinkStyleMount,
+  COMPONENT_LINKS_APPEND,
+  COMPONENT_LINKS_EAGER,
   installComponentLinkStyles,
   installTemplateLinkStyles,
   prepareComponentStyleLinks,
@@ -713,6 +716,160 @@ describe('Link visibility guard completion contract', () => {
       link.dispatch('load');
       assert.deepEqual(events, ['guarded', 'run:start', 'settled', 'run:end']);
       assert.equal(link.listenerCount(), 0);
+    } finally {
+      for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
+    }
+  });
+});
+
+describe('adoptPreparedSheets no-op guard', () => {
+  class MockCssStyleSheet {
+    cssText = '';
+    replaceSync(text: string): void {
+      this.cssText = text;
+    }
+  }
+  class MockShadowRoot {}
+  Object.defineProperty(MockShadowRoot.prototype, 'adoptedStyleSheets', {
+    value: [],
+    configurable: true,
+    writable: true,
+  });
+
+  function createPromotableLink(href: string, cssText: string): HTMLLinkElement {
+    return {
+      href,
+      disabled: false,
+      media: '',
+      rel: 'stylesheet',
+      relList: { contains: (token: string) => token === 'stylesheet' },
+      sheet: { cssRules: [{ cssText }] },
+      addEventListener() {},
+      removeEventListener() {},
+      remove() {},
+      getAttribute(name: string) {
+        return name === 'href' ? href : null;
+      },
+      hasAttribute() {
+        return false;
+      },
+    } as unknown as HTMLLinkElement;
+  }
+
+  function createTrackedRoot(owner: Document, initial: CSSStyleSheet[]): {
+    root: ShadowRoot;
+    getSetterCalls: () => number;
+    getSheets: () => CSSStyleSheet[];
+    setSheets: (sheets: CSSStyleSheet[]) => void;
+  } {
+    let current = initial;
+    let setterCalls = 0;
+    const root = {
+      ownerDocument: owner,
+      get adoptedStyleSheets(): CSSStyleSheet[] {
+        return current;
+      },
+      set adoptedStyleSheets(next: CSSStyleSheet[]) {
+        setterCalls += 1;
+        current = next;
+      },
+    } as unknown as ShadowRoot;
+    return {
+      root,
+      getSetterCalls: () => setterCalls,
+      getSheets: () => current,
+      setSheets: (sheets: CSSStyleSheet[]) => {
+        current = sheets;
+        setterCalls = 0;
+      },
+    };
+  }
+
+  test('skips adoptedStyleSheets assignment when sheets already match target prefix or suffix, and still updates on order/duplicate mismatches', (context) => {
+    const owner = { baseURI: 'https://example.test/' } as unknown as Document;
+    const host = { localName: 'test-adopted' } as unknown as HTMLElement;
+    const hrefA = 'https://example.test/a.css';
+    const hrefB = 'https://example.test/b.css';
+    context.mock.method(performance, 'getEntriesByName', (name: string) => {
+      if (name !== hrefA && name !== hrefB) return [];
+      return [{
+        initiatorType: 'link',
+        startTime: performance.now() + 10,
+        redirectStart: 0,
+        redirectEnd: 0,
+        workerStart: 0,
+        responseStatus: 200,
+        transferSize: 128,
+        encodedBodySize: 128,
+        decodedBodySize: 128,
+      }];
+    });
+    const previous = [
+      ['CSSStyleSheet', setGlobal('CSSStyleSheet', MockCssStyleSheet)],
+      ['ShadowRoot', setGlobal('ShadowRoot', MockShadowRoot)],
+      ['window', setGlobal('window', {})],
+      ['document', setGlobal('document', { baseURI: 'https://example.test/', head: {} })],
+    ] as const;
+
+    try {
+      const seedRoot = { ownerDocument: owner, adoptedStyleSheets: [] as CSSStyleSheet[] } as unknown as ShadowRoot;
+      installComponentLinkStyles(
+        host,
+        seedRoot,
+        [createPromotableLink(hrefA, '.a{color:red}'), createPromotableLink(hrefB, '.b{color:blue}')],
+        COMPONENT_LINKS_EAGER,
+      );
+      const [sheetA, sheetB] = seedRoot.adoptedStyleSheets;
+      assert.ok(sheetA && sheetB, 'expected promoted sheets');
+      const existing = new MockCssStyleSheet() as unknown as CSSStyleSheet;
+
+      // Prepend no-op: sheets already at prefix with no duplicates.
+      const tracked = createTrackedRoot(owner, [sheetA, sheetB, existing]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 0);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB, existing]);
+
+      // Append no-op: sheets already at suffix with no duplicates.
+      tracked.setSheets([existing, sheetA, sheetB]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB], COMPONENT_LINKS_APPEND), true);
+      assert.equal(tracked.getSetterCalls(), 0);
+      assert.deepEqual(tracked.getSheets(), [existing, sheetA, sheetB]);
+
+      // Order mismatch: must reassign to move sheets to prefix.
+      tracked.setSheets([existing, sheetA, sheetB]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB, existing]);
+
+      // Duplicate outside prefix slice: must reassign and deduplicate.
+      tracked.setSheets([sheetA, existing, sheetA]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, existing]);
+
+      // Duplicate outside suffix slice: must reassign and deduplicate.
+      tracked.setSheets([sheetA, existing, sheetA]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA], COMPONENT_LINKS_APPEND), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [existing, sheetA]);
+
+      // Missing sheet: must reassign.
+      tracked.setSheets([existing]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, existing]);
+
+      // Prepend boundary (current.length < sheets.length): partial overlap.
+      tracked.setSheets([sheetA]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB]);
+
+      // Prepend boundary (current.length < sheets.length): disjoint existing sheet.
+      tracked.setSheets([existing]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB, existing]);
     } finally {
       for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
     }
