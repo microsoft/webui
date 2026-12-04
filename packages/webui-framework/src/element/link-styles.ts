@@ -1346,8 +1346,31 @@ function adoptPreparedSheets(
   const current = (flags & COMPONENT_ROOT_FRESH) !== 0 ? undefined : root.adoptedStyleSheets;
   let next = sheets;
   if (current?.length) {
+    const curLen = current.length;
+    const sheetLen = sheets.length;
+    const append = (flags & COMPONENT_LINKS_APPEND) !== 0;
+    const start = append ? curLen - sheetLen : 0;
+    if (start >= 0) {
+      let same = true;
+      for (let i = 0; i < sheetLen; i++) {
+        if (current[start + i] !== sheets[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        const otherEnd = append ? start : curLen;
+        for (let i = append ? 0 : sheetLen; i < otherEnd; i++) {
+          if (sheets.includes(current[i])) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return true;
+      }
+    }
     const kept = current.filter(sheet => !sheets.includes(sheet));
-    next = (flags & COMPONENT_LINKS_APPEND) !== 0 ? [...kept, ...sheets] : [...sheets, ...kept];
+    next = append ? [...kept, ...sheets] : [...sheets, ...kept];
   }
   try {
     root.adoptedStyleSheets = next;
