@@ -142,3 +142,38 @@ def test_release_target_drift_is_rejected(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(validate_release_targets, "_read", drop_one_arm64_target)
 
     assert validate_release_targets.main() == 1
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (
+            "CARGO_CACHE_HOME: $(Agent.TempDirectory)/.cargo",
+            "CARGO_CACHE_HOME: $(Pipeline.Workspace)/.cargo",
+        ),
+        (
+            "PNPM_STORE_PATH: $(Agent.TempDirectory)/.pnpm-store",
+            "PNPM_STORE_PATH: $(Pipeline.Workspace)/.pnpm-store",
+        ),
+        (
+            "skipComponentGovernanceDetection: 'true'",
+            "# skipComponentGovernanceDetection: 'true'",
+        ),
+    ],
+)
+def test_azure_component_governance_cache_isolation_drift_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    old: str,
+    new: str,
+) -> None:
+    read_source = validate_release_targets._read
+
+    def mutate_pipeline(relative: Path) -> str:
+        text = read_source(relative)
+        if relative == validate_release_targets.AZURE_PIPELINE_SOURCE:
+            return text.replace(old, new, 1)
+        return text
+
+    monkeypatch.setattr(validate_release_targets, "_read", mutate_pipeline)
+
+    assert validate_release_targets.main() == 1
