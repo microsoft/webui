@@ -90,7 +90,7 @@ and [State management](https://microsoft.github.io/webui/learn/state-management/
 | `@attr` | Reactive state reflected to an HTML attribute |
 | `static define(tagName)` | Register the class as a custom element |
 | `$emit(name, detail?)` | Dispatch a bubbling, composed custom event |
-| `$whenRendered()` | Await pending DOM updates and affected WebUI descendants |
+| `$whenRendered(options?)` | Await pending DOM updates and affected WebUI descendants (`{ settleOnCancel: true }` resolves `true`/`false`) |
 | `<property>Changed(oldValue, newValue)` | Respond to initial and subsequent reactive property values |
 | `protected hydratedCallback()` | Run once when this component's DOM and refs are ready |
 
@@ -111,13 +111,16 @@ this.actionButton.focus(); // w-ref="{actionButton}" on the conditional button
 
 Call it after mounting. It includes affected WebUI
 descendants and activated lazy regions, not unrelated future work or paint.
-Disconnect or destruction abandons pending waits without rejection or resuming
-post-await code, even after reconnect. Calls while disconnected are also
-abandoned. Routine teardown needs no caller-side `try/catch`, connection checks,
-revision counters, or scheduling workarounds. Cancelled or moved captured
-descendant work also abandons the affected wait. Genuine failures still reject;
-handle them at the application's error boundary. Already-settled promises cannot
-be cancelled retroactively, and focus intent remains application policy. See
+By default, disconnect or destruction abandons pending waits without rejection
+or resuming post-await code, even after reconnect, and calls while disconnected
+are also abandoned. Routine teardown needs no caller-side `try/catch`,
+connection checks, revision counters, or scheduling workarounds. Cancelled or
+moved captured descendant work also abandons the affected wait. For async
+methods whose caller awaits a result or `try/finally` cleanup, pass
+`{ settleOnCancel: true }` to resolve `true` on completion or `false` if
+cancelled. Genuine failures still reject; handle them at the application's
+error boundary. Already-settled promises cannot be cancelled retroactively, and
+focus intent remains application policy. See
 [Wait for affected rendering](https://microsoft.github.io/webui/learn/interactivity#wait-for-affected-rendering)
 for the full contract and template example.
 

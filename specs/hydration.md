@@ -76,9 +76,10 @@ the captured value, including while the element remains detached.
 
 ### Affected-render completion
 
-`TemplateElement.$whenRendered(): Promise<void>` is the only public rendering
-control. Reactive update requests and synchronous host flushes use internal
-symbols, not public `$update` or `$flushUpdates` methods.
+`TemplateElement.$whenRendered(options?)` is the only public rendering
+control (`Promise<void>` by default, or `Promise<boolean>` with
+`{ settleOnCancel: true }`). Reactive update requests and synchronous host
+flushes use internal symbols, not public `$update` or `$flushUpdates` methods.
 
 A shared FIFO scheduler drains ready component updates and their synchronous
 consequences within one microtask. Later application microtasks do not
@@ -141,15 +142,20 @@ load/error/cancellation outcomes. A link failure may preserve native-link
 fallback rendering while rejecting the boundary. This does not impose a
 resource deadline or wait for all CSS on the page.
 
-Structural disposal retires removed descendant jobs. Root disconnection or
-explicit root destruction abandons that root's pending boundaries without
-fulfillment or rejection, including on same-stack reconnect. Calls made while
-disconnected return independent pending promises without starting observation.
-Reconnection requires a new boundary; it never revives old continuations.
-Abandonment releases observer membership and callbacks just like settlement,
-without keeping an application continuation alive in framework-owned storage.
-Loss or independent cancellation of captured descendant work also abandons
-the affected boundary rather than creating a synthetic error. Same-stack
+Structural disposal retires removed descendant jobs. By default, root
+disconnection or explicit root destruction abandons that root's pending
+boundaries without fulfillment or rejection, including on same-stack reconnect.
+Calls made while disconnected return independent pending promises without
+starting observation. Reconnection requires a new boundary; it never revives
+old continuations. Abandonment releases observer membership and callbacks just
+like settlement, without keeping an application continuation alive in
+framework-owned storage. Loss or independent cancellation of captured
+descendant work also abandons the affected boundary rather than creating a
+synthetic error. When `{ settleOnCancel: true }` is passed, the boundary
+resolves `true` on completion and `false` across all of those cancellation
+paths (including calls made while disconnected, without starting observation),
+allowing callers with `try/finally` cleanup or return values to settle without
+allocating an error or conflicting with plain overlapping waiters. Same-stack
 descendant moves that restore the scope remain valid.
 Destruction clears pending and weak blocked entries.
 Failures reject affected waiters with the original error without changing

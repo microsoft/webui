@@ -272,3 +272,23 @@ describe('WebUIElement — w-hydrate="eager" SSR escape hatch', () => {
     assert.equal(read, false, 'compiler metadata must short-circuit before any attribute lookup');
   });
 });
+
+describe('WebUIElement.$whenRendered', () => {
+  test('forwards settleOnCancel with narrowed return types', async () => {
+    class Panel extends WebUIElement {}
+    const el = new Panel();
+    const plain: Promise<void> = el.$whenRendered();
+    const explicitFalse: Promise<void> = el.$whenRendered({ settleOnCancel: false });
+    const settled: Promise<boolean> = el.$whenRendered({ settleOnCancel: true });
+    const dynamicOptions: import('./index.js').WhenRenderedOptions = { settleOnCancel: true };
+    const dynamic: Promise<boolean | void> = el.$whenRendered(dynamicOptions);
+
+    let abandoned = false;
+    void plain.then(() => { abandoned = true; }, () => { abandoned = true; });
+    void explicitFalse.then(() => { abandoned = true; }, () => { abandoned = true; });
+    assert.equal(await settled, false);
+    assert.equal(await dynamic, false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(abandoned, false);
+  });
+});

@@ -359,15 +359,39 @@ paint, loaded images or fonts, or finished animations. Use this method instead
 of timers or counting microtasks.
 
 Call it after the component mounts. If it disconnects or is destroyed while
-the wait is pending, the framework abandons that wait: it neither rejects nor
-resumes the code after `await`. Reconnecting does not revive an old wait;
-new interactions can await rendering normally. A call made while disconnected
-is also abandoned. The same cancellation behavior applies if captured
-descendant work is removed, moves outside the component, or an activated lazy
-region is cancelled independently. Structural removal performed by the captured
-render still completes normally for the parent.
-Abandoned promises stay pending, so do not use them as a general-purpose task
-or teardown signal.
+the wait is pending, the framework abandons that wait by default: it neither
+rejects nor resumes the code after `await`. Reconnecting does not revive an old
+wait; new interactions can await rendering normally. A call made while
+disconnected is also abandoned. The same cancellation behavior applies if
+captured descendant work is removed, moves outside the component, or an
+activated lazy region is cancelled independently. Structural removal performed
+by the captured render still completes normally for the parent.
+Abandoned promises stay pending, so do not use plain `$whenRendered()` as a
+general-purpose task or teardown signal.
+
+When an async method must return a result or run `try/finally` cleanup even if
+the component disconnects mid-render (such as a host awaiting
+`dialog.openFor(anchor)`), pass `{ settleOnCancel: true }`:
+
+```typescript
+async openFor(anchor: Element): Promise<boolean> {
+  this.opening = true;
+  try {
+    this.anchor = anchor;
+    this.visible = true;
+    if (!(await this.$whenRendered({ settleOnCancel: true }))) return false;
+    this.dialogEl.showModal();
+    return true;
+  } finally {
+    this.opening = false;
+  }
+}
+```
+
+With `{ settleOnCancel: true }`, the promise resolves `true` when rendering
+completes and `false` if the wait is cancelled (already disconnected,
+disconnected, destroyed, or captured descendant work lost/cancelled). Genuine
+failures still reject.
 
 Genuine failures still reject and belong at your application's error boundary:
 

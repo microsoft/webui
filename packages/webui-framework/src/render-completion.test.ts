@@ -1034,3 +1034,133 @@ test('lazy task removal or movement abandons the captured completion', async () 
   await moved;
   cancelRenderTask(second);
 });
+
+test('settleOnCancel resolves true on completion and false when already disconnected', async () => {
+  const root = new Host();
+  let completed = false;
+  const idle = whenRendered(root, undefined, true).then(value => {
+    completed = true;
+    return value;
+  });
+  assert.equal(completed, false);
+  assert.equal(await idle, true);
+  assert.equal(await whenRendered(root, undefined, false), undefined);
+
+  queueRenderWork(root, UPDATE_WORK);
+  const pending = whenRendered(root, undefined, true);
+  finish(root);
+  assert.equal(await pending, true);
+
+  await assert.rejects(whenRendered(root, 'hydration is deferred', true), { name: 'InvalidStateError' });
+
+  root.connected = false;
+  let settled = false;
+  const disconnected = whenRendered(root, 'the component has not mounted', true).then(value => {
+    settled = true;
+    return value;
+  });
+  assert.equal(settled, false);
+  assert.equal(observingRender, false);
+  root.connected = true;
+  assert.equal(await disconnected, false);
+});
+
+test('settleOnCancel resolves false on disconnect or destruction while plain waits stay abandoned', async () => {
+  const root = new Host();
+  queueRenderWork(root, UPDATE_WORK);
+  let plainSettled = false;
+  void whenRendered(root).then(() => { plainSettled = true; }, () => { plainSettled = true; });
+  const first = whenRendered(root, undefined, true);
+  const second = whenRendered(root, undefined, true);
+  root.connected = false;
+  disconnectRenderWork(root);
+  destroyRenderWork(root);
+  assert.equal(observingRender, false);
+  assert.deepEqual(await Promise.all([first, second]), [false, false]);
+
+  root.connected = true;
+  const beforeOpening = whenRendered(root, undefined, true);
+  root.connected = false;
+  disconnectRenderWork(root);
+  assert.equal(await beforeOpening, false);
+
+  root.connected = true;
+  queueRenderWork(root, UPDATE_WORK);
+  const afterReconnect = whenRendered(root, undefined, true);
+  finish(root);
+  assert.equal(await afterReconnect, true);
+  assert.equal(plainSettled, false);
+});
+
+test('settleOnCancel resolves false on lost descendant work and true on expected structural disposal', async () => {
+  const root = new Host();
+  const child = new Host();
+  child.parent = root;
+
+  queueRenderWork(child, UPDATE_WORK);
+  const reparented = whenRendered(root, undefined, true);
+  await Promise.resolve();
+  child.parent = null;
+  finish(child);
+  assert.equal(await reparented, false);
+
+  child.parent = root;
+  const task = startRenderTask(child);
+  const cancelledTask = whenRendered(root, undefined, true);
+  cancelRenderTask(task);
+  assert.equal(await cancelledTask, false);
+
+  queueRenderWork(root, UPDATE_WORK);
+  queueRenderWork(child, UPDATE_WORK);
+  const disposed = whenRendered(root, undefined, true);
+  await Promise.resolve();
+  const previous = enterRenderWork(root);
+  const previousRemoval = expectRenderRemoval(child);
+  child.connected = false;
+  disconnectRenderWork(child);
+  destroyRenderWork(child);
+  finishRenderRemoval(previousRemoval);
+  finishRenderWork(root, UPDATE_WORK);
+  leaveRenderWork(root, previous);
+  assert.equal(await disposed, true);
+});
+
+test('settleOnCancel preserves genuine failures including original AbortError', async () => {
+  const root = new Host();
+  const task = startRenderTask(root);
+  const abortFailure = new DOMException('resource request failed', 'AbortError');
+  const aborted = assert.rejects(whenRendered(root, undefined, true), error => error === abortFailure);
+  finishRenderTask(task, { value: abortFailure });
+  await aborted;
+
+  queueRenderWork(root, UPDATE_WORK);
+  const renderFailure = new Error('render failed before teardown');
+  const failed = assert.rejects(whenRendered(root, undefined, true), error => error === renderFailure);
+  failRenderWork(root, renderFailure);
+  root.connected = false;
+  disconnectRenderWork(root);
+  destroyRenderWork(root);
+  await failed;
+});
+
+test('settleOnCancel releases roots and suspended callers for garbage collection', async () => {
+  async function run(): Promise<[WeakRef<Host>, WeakRef<object>, boolean]> {
+    const root = new Host();
+    const captured = {};
+    queueRenderWork(root, UPDATE_WORK);
+    const waiting = (async () => {
+      const rendered = await whenRendered(root, undefined, true);
+      return rendered && Boolean(captured);
+    })();
+    root.connected = false;
+    disconnectRenderWork(root);
+    destroyRenderWork(root);
+    const result = await waiting;
+    return [new WeakRef(root), new WeakRef(captured), result];
+  }
+  const [rootRef, capturedRef, result] = await run();
+  assert.equal(result, false);
+  await collectAfterTurn();
+  assert.equal(rootRef.deref(), undefined);
+  assert.equal(capturedRef.deref(), undefined);
+});

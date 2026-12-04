@@ -2,11 +2,15 @@
 // Licensed under the MIT license.
 
 import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
+import type { WhenRenderedOptions } from '../../../src/index.js';
 import { expect, test, type Page } from '@playwright/test';
 
 type RenderHost = HTMLElement & {
   value: string;
   $whenRendered(): Promise<void>;
+  $whenRendered(options: { readonly settleOnCancel: true }): Promise<boolean>;
+  $whenRendered(options?: { readonly settleOnCancel?: false }): Promise<void>;
+  $whenRendered(options?: WhenRenderedOptions): Promise<boolean | void>;
   [FLUSH_UPDATES](): void;
   captureInChanged: boolean;
   throwInChanged: boolean;
@@ -555,3 +559,104 @@ for (const failed of [false, true]) {
     expect(result).toEqual({ failed, hasContent: !failed });
   });
 }
+
+for (const reconnect of ['same-turn', 'after-teardown'] as const) {
+  test(`settleOnCancel resolves false on disconnect and runs cleanup across ${reconnect} reconnect`, async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', error => { errors.push(error.message); });
+    await page.goto('/render-completion/fixture.html');
+    const result = await page.evaluate(async reconnect => {
+      const root = document.querySelector<RenderHost>('test-completion-root')!;
+      let plainEffects = 0;
+      let cleanedUp = false;
+      void (async () => {
+        await root.$whenRendered();
+        plainEffects++;
+      })();
+      const cancelled = (async () => {
+        try {
+          root.value = '2';
+          return await root.$whenRendered({ settleOnCancel: true });
+        } finally {
+          cleanedUp = true;
+        }
+      })();
+      root.remove();
+      const whileDetached = await root.$whenRendered({ settleOnCancel: true });
+      const cancelledOutcome = await cancelled;
+      if (reconnect === 'after-teardown') {
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      document.body.appendChild(root);
+      root.value = '9';
+      const afterReconnect = await root.$whenRendered({ settleOnCancel: true });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      return {
+        plainEffects,
+        cleanedUp,
+        whileDetached,
+        cancelledOutcome,
+        afterReconnect,
+        leaf: root.shadowRoot!.querySelector('test-completion-child')!
+          .shadowRoot!.querySelector('.action')!.textContent,
+      };
+    }, reconnect);
+    expect(result).toEqual({
+      plainEffects: 0,
+      cleanedUp: true,
+      whileDetached: false,
+      cancelledOutcome: false,
+      afterReconnect: true,
+      leaf: '10',
+    });
+    expect(errors).toEqual([]);
+  });
+}
+
+test('settleOnCancel resolves true on parent repeat updates and rejects genuine failures', async ({ page }) => {
+  await page.goto('/render-completion/fixture.html');
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    root.rows = [{ id: 'c', value: '5' }, { id: 'a', value: '1' }];
+    const reordered = await root.$whenRendered({ settleOnCancel: true });
+    root.showUnloaded = true;
+    let rejected = false;
+    try {
+      await root.$whenRendered({ settleOnCancel: true });
+    } catch (error) {
+      rejected = error instanceof DOMException && error.name === 'InvalidStateError';
+    }
+    return {
+      reordered,
+      rejected,
+      ids: Array.from(root.shadowRoot!.querySelectorAll('[data-row]'), el => el.getAttribute('data-row')),
+    };
+  });
+  expect(result).toEqual({ reordered: true, rejected: true, ids: ['c', 'a'] });
+});
+
+test('settleOnCancel resolves false immediately when disconnected during a stylesheet-gated mount', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await guardStyles(page);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/child.css', async route => {
+    await gate;
+    await route.continue();
+  });
+  await page.goto('/css-link/fixture.html', { waitUntil: 'domcontentloaded' });
+  const outcome = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-link-host')!;
+    root.shadowRoot!.querySelector('.slot')!.appendChild(document.createElement('test-link-child'));
+    const waiting = root.$whenRendered({ settleOnCancel: true });
+    root.remove();
+    return await waiting;
+  });
+  expect(outcome).toBe(false);
+  release();
+  await page.evaluate(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  expect(errors).toEqual([]);
+});

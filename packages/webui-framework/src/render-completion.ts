@@ -22,10 +22,21 @@ interface Completion {
   renderRoot: Node;
   readonly jobs: Set<Work>;
   group?: Set<Completion>;
-  readonly resolve: () => void;
+  readonly resolve: (value?: boolean) => void;
   readonly reject: (error: unknown) => void;
+  readonly settleOnCancel: boolean;
   tasks: number;
   blockers?: Set<BlockedTarget>;
+}
+
+/** Options for {@link TemplateElement.$whenRendered}. */
+export interface WhenRenderedOptions {
+  /**
+   * Resolve `false` instead of abandoning the wait when the component
+   * disconnects, is destroyed, or loses captured descendant work, and
+   * resolve `true` when rendering completes. Genuine errors still reject.
+   */
+  readonly settleOnCancel?: boolean;
 }
 
 export interface RenderTask {
@@ -269,9 +280,27 @@ function destroyUnobservedWork(element: WorkElement): void {
   finishRender(element);
 }
 
-export function whenRendered(element: Element, unavailable?: string): Promise<void> {
+export function whenRendered(element: Element, unavailable?: string, settleOnCancel?: false): Promise<void>;
+export function whenRendered(
+  element: Element,
+  unavailable: string | undefined,
+  settleOnCancel: true,
+): Promise<boolean>;
+export function whenRendered(
+  element: Element,
+  unavailable?: string,
+  settleOnCancel?: boolean,
+): Promise<boolean | void>;
+export function whenRendered(
+  element: Element,
+  unavailable?: string,
+  settleOnCancel = false,
+): Promise<boolean | void> {
+  const settle = !!settleOnCancel;
   // Each abandoned wait is independent so no shared promise retains callers.
-  if (!element.isConnected) return new Promise<void>(() => {});
+  if (!element.isConnected) {
+    return settle ? Promise.resolve(false) : new Promise<void>(() => {});
+  }
   if (unavailable) return Promise.reject(invalidState(element, unavailable));
   if (!renderState) {
     renderState = cachedState?.deref();
@@ -280,7 +309,7 @@ export function whenRendered(element: Element, unavailable?: string): Promise<vo
       cachedState = new WeakRef(renderState);
     }
   }
-  return renderState.complete(element);
+  return renderState.complete(element, settle);
 }
 
 function createRenderObserver() {
@@ -316,10 +345,14 @@ function createRenderObserver() {
     }
     completion.jobs.clear();
     completion.blockers?.clear();
-    // Teardown releases observation without resuming obsolete async effects.
-    if (error === null) return;
+    // Teardown releases observation without resuming obsolete async effects,
+    // unless the caller opted into settling cancelled waits.
+    if (error === null) {
+      if (completion.settleOnCancel) completion.resolve(false);
+      return;
+    }
     if (error) completion.reject(error.value);
-    else completion.resolve();
+    else completion.resolve(completion.settleOnCancel ? true : undefined);
   }
 
   function settle(completion: Completion): void {
@@ -549,15 +582,16 @@ function createRenderObserver() {
     removing = previous;
   }
 
-  function whenRendered(element: Element): Promise<void> {
+  function whenRendered(element: Element, settleOnCancel = false): Promise<boolean | void> {
     let completion!: Completion;
-    const promise = new Promise<void>((resolve, reject) => {
+    const promise = new Promise<boolean | void>((resolve, reject) => {
       completion = {
         root: element,
         renderRoot: element,
         jobs: new Set(),
         resolve,
         reject,
+        settleOnCancel,
         tasks: 0,
       };
     });

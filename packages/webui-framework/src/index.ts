@@ -27,4 +27,5 @@ export { WebUIElement } from './element.js';
 export { observable, attr } from './decorators.js';
 export { getTemplate, registerTemplateData } from './template-registry.js';
 export type { TemplateMeta } from './template-types.js';
+export type { WhenRenderedOptions } from './render-completion.js';
 export { hydrationStart, hydrationEnd } from './lifecycle.js';

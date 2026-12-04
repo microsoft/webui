@@ -84,6 +84,7 @@ import {
   unblockRenderWork,
   UPDATE_WORK,
   whenRendered,
+  type WhenRenderedOptions,
 } from './render-completion.js';
 import {
   ACTIVATION_ACTIVATED,
@@ -1438,16 +1439,23 @@ export class TemplateElement extends HTMLElement {
    *
    * Includes synchronous render consequences, activated lazy regions, and
    * started DOM-gated mounts, but not unrelated later work, layout, or paint.
-   * Disconnect or destruction abandons pending waits without resuming them.
-   * Blocked affected work and genuine rendering failures still reject.
+   * By default, disconnect, destruction, or loss of captured work abandons
+   * pending waits without resuming them. Pass `{ settleOnCancel: true }` to
+   * resolve `true` when rendering completes or `false` if the wait is
+   * cancelled. Blocked affected work and genuine rendering failures still
+   * reject.
    */
-  $whenRendered(): Promise<void> {
+  $whenRendered(): Promise<void>;
+  $whenRendered(options: { readonly settleOnCancel: true }): Promise<boolean>;
+  $whenRendered(options?: { readonly settleOnCancel?: false }): Promise<void>;
+  $whenRendered(options?: WhenRenderedOptions): Promise<boolean | void>;
+  $whenRendered(options?: WhenRenderedOptions): Promise<boolean | void> {
     const unavailable = this.$deferredSSR
       ? 'hydration is deferred'
       : !this.$hydrated || !this.$root
         ? 'the component has not mounted'
         : undefined;
-    return whenRendered(this, unavailable);
+    return whenRendered(this, unavailable, options?.settleOnCancel);
   }
 
   /** Reconcile authored state; false postpones hydration notification. */
