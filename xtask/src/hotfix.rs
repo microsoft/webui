@@ -721,6 +721,11 @@ mod tests {
 
         assert!(build.contains("ComponentGovernanceComponentDetection@0"));
         assert!(build.contains("sourceScanPath: $(Build.SourcesDirectory)"));
+        assert!(build.contains("CARGO_CACHE_HOME: $(Agent.TempDirectory)/.cargo"));
+        assert!(build.contains("PNPM_STORE_PATH: $(Agent.TempDirectory)/.pnpm-store"));
+        assert!(build.contains("skipComponentGovernanceDetection: 'true'"));
+        assert!(!build.contains("$(Pipeline.Workspace)/.cargo"));
+        assert!(!build.contains("$(Pipeline.Workspace)/.pnpm-store"));
         assert!(build.contains("- job: BuildWasmAssets"));
         assert!(build.contains("artifactName: stage-wasm"));
         assert!(build.contains("--prebuilt-wasm"));

@@ -20,6 +20,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).parents[3]
 CONTRACT_SOURCE = Path("xtask/src/publish.rs")
 AZURE_PIPELINE_SOURCE = Path(".ado/pipelines/azure-pipelines-build.yml")
+AZURE_CD_PIPELINE_SOURCE = Path(".ado/pipelines/azure-pipelines-cd.yml")
 MANYLINUX_SCRIPT_SOURCE = Path(
     "crates/webui-python/scripts/build-manylinux-wheel.sh"
 )
@@ -33,6 +34,21 @@ CONTRACT_TAG = re.compile(r'python_platform_tag:\s*"([^"]+)"')
 CONTRACT_CONST = re.compile(r'const PYTHON_(\w+):\s*&str\s*=\s*"([^"]+)"')
 WHEEL_TAG = re.compile(r"cp311-abi3-([A-Za-z0-9_.]+)")
 MATRIX_TAG = re.compile(r"^\s*platform_tag:\s*(\S+)\s*$", re.MULTILINE)
+STAGE_HEADER = re.compile(r"^- stage:\s*(\S+)\s*$", re.MULTILINE)
+WORKSPACE_CACHE_PATH = re.compile(
+    r"\$\((?:Pipeline\.Workspace|Agent\.BuildDirectory|Build\.SourcesDirectory)\)"
+    r"[^\r\n]*[/\\]\.(?:cargo|pnpm-store)\b"
+)
+CARGO_CACHE_ASSIGNMENT = re.compile(r"^\s*CARGO_CACHE_HOME:\s*(.+?)\s*$", re.MULTILINE)
+PNPM_STORE_ASSIGNMENT = re.compile(r"^\s*PNPM_STORE_PATH:\s*(.+?)\s*$", re.MULTILINE)
+SKIP_CG_ASSIGNMENT = re.compile(
+    r"^\s*skipComponentGovernanceDetection:\s*('true'|true)\s*$", re.MULTILINE
+)
+SKIP_CG_DIRECTIVE = re.compile(
+    r"^\s*(?:skipComponentGovernanceDetection\s*:|"
+    r"[^#\r\n]*variable=skipComponentGovernanceDetection\b)",
+    re.MULTILINE,
+)
 
 
 def _read(relative: Path) -> str:
@@ -82,8 +98,95 @@ def _job_block(source: str, job: str, next_job: str) -> str:
     return source[start:end]
 
 
+def _stage_blocks(source: str) -> dict[str, str]:
+    matches = list(STAGE_HEADER.finditer(source))
+    if not matches:
+        raise ValueError(f"{AZURE_PIPELINE_SOURCE}: could not locate stage definitions")
+    blocks: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        name = match.group(1)
+        start = match.start()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+        blocks[name] = source[start:end]
+    return blocks
+
+
+def _validate_component_governance_isolation(pipeline: str) -> None:
+    stages = _stage_blocks(pipeline)
+    if "PrepareRelease" not in stages:
+        raise ValueError(f"{AZURE_PIPELINE_SOURCE}: missing PrepareRelease stage")
+
+    prepare = stages["PrepareRelease"]
+    for required in (
+        "ComponentGovernanceComponentDetection@0",
+        "sourceScanPath: $(Build.SourcesDirectory)",
+    ):
+        if required not in prepare:
+            raise ValueError(
+                f"{AZURE_PIPELINE_SOURCE}: PrepareRelease must run the authoritative "
+                f"source Component Governance scan ({required!r} missing)"
+            )
+    if SKIP_CG_DIRECTIVE.search(prepare) is not None:
+        raise ValueError(
+            f"{AZURE_PIPELINE_SOURCE}: PrepareRelease must not disable Component Governance"
+        )
+
+    expected_cargo_cache = "$(Agent.TempDirectory)/.cargo"
+    expected_pnpm_store = "$(Agent.TempDirectory)/.pnpm-store"
+    for stage_name in ("ValidateHotfix", "BuildArtifacts"):
+        if stage_name not in stages:
+            raise ValueError(f"{AZURE_PIPELINE_SOURCE}: missing {stage_name} stage")
+        stage = stages[stage_name]
+        for required in (
+            f"CARGO_CACHE_HOME: {expected_cargo_cache}",
+            f"PNPM_STORE_PATH: {expected_pnpm_store}",
+        ):
+            if required not in stage:
+                raise ValueError(
+                    f"{AZURE_PIPELINE_SOURCE}: stage {stage_name} is missing Component "
+                    f"Governance / cache isolation setting {required!r}"
+                )
+
+    for stage_name, stage in stages.items():
+        if stage_name == "PrepareRelease":
+            continue
+        if SKIP_CG_ASSIGNMENT.search(stage) is None:
+            raise ValueError(
+                f"{AZURE_PIPELINE_SOURCE}: non-source stage {stage_name} must set "
+                "skipComponentGovernanceDetection: 'true' so auto-injected scans do not "
+                "re-scan build outputs or caches"
+            )
+
+    for value in CARGO_CACHE_ASSIGNMENT.findall(pipeline):
+        if value not in {expected_cargo_cache, "$(CARGO_CACHE_HOME)"}:
+            raise ValueError(
+                f"{AZURE_PIPELINE_SOURCE}: CARGO_CACHE_HOME must be {expected_cargo_cache!r} "
+                f"(outside Pipeline.Workspace), found {value!r}"
+            )
+    for value in PNPM_STORE_ASSIGNMENT.findall(pipeline):
+        if value not in {expected_pnpm_store, "$(PNPM_STORE_PATH)"}:
+            raise ValueError(
+                f"{AZURE_PIPELINE_SOURCE}: PNPM_STORE_PATH must be {expected_pnpm_store!r} "
+                f"(outside Pipeline.Workspace), found {value!r}"
+            )
+
+    for relative in (AZURE_PIPELINE_SOURCE, AZURE_CD_PIPELINE_SOURCE):
+        text = pipeline if relative == AZURE_PIPELINE_SOURCE else _read(relative)
+        match = WORKSPACE_CACHE_PATH.search(text)
+        if match is not None:
+            raise ValueError(
+                f"{relative}: package cache path {match.group(0)!r} must not live inside "
+                "Pipeline.Workspace / Build.SourcesDirectory where Component Governance scans"
+            )
+        if relative == AZURE_CD_PIPELINE_SOURCE and "CARGO_CACHE_HOME" in text:
+            raise ValueError(
+                f"{relative}: CD pipeline must not configure CARGO_CACHE_HOME or unpack crates"
+            )
+
+
 def _validate_azure_release_jobs() -> None:
     pipeline = _read(AZURE_PIPELINE_SOURCE)
+    _validate_component_governance_isolation(pipeline)
     linux = _job_block(pipeline, "BuildLinuxAssets", "BuildLinuxDesktop")
     macos = _job_block(pipeline, "BuildMacOSAssets", "BuildWindowsAssets")
     windows = _job_block(pipeline, "BuildWindowsAssets", "AssembleRelease")
