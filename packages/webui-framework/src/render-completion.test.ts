@@ -11,6 +11,7 @@ import {
   enterRenderTask,
   finishRenderTask,
   finishRenderWork,
+  hasRenderWork,
   invokeRenderCallback,
   inScope,
   leaveRenderTask,
@@ -20,6 +21,7 @@ import {
   queueRenderWork,
   renderWork,
   startRenderTask,
+  STYLE_WORK,
   unblockRenderWork,
   UPDATE_WORK,
   whenRendered,
@@ -1033,6 +1035,30 @@ test('lazy task removal or movement abandons the captured completion', async () 
   finishRenderTask(second);
   await moved;
   cancelRenderTask(second);
+});
+
+test('style work completes independently of mount/update work and clears on destroy', async () => {
+  const root = new Host();
+  queueRenderWork(root, STYLE_WORK);
+  queueRenderWork(root, MOUNT_WORK);
+  queueRenderWork(root, UPDATE_WORK);
+  assert.equal(hasRenderWork(root, STYLE_WORK), true);
+  let completed = false;
+  const waiting = whenRendered(root).then(() => { completed = true; });
+  finish(root, UPDATE_WORK);
+  finish(root, MOUNT_WORK);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(completed, false);
+  finish(root, STYLE_WORK);
+  await waiting;
+  assert.equal(completed, true);
+  assert.equal(hasRenderWork(root, STYLE_WORK), false);
+
+  queueRenderWork(root, STYLE_WORK);
+  assert.equal(hasRenderWork(root, STYLE_WORK), true);
+  destroyRenderWork(root);
+  assert.equal(hasRenderWork(root, STYLE_WORK), false);
 });
 
 test('settleOnCancel resolves true on completion and false when already disconnected', async () => {

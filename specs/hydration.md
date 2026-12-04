@@ -135,12 +135,15 @@ from an SSR parent is not pending render work: the server has already rendered
 that DOM. Live writes that remain blocked on hydration, streaming, definitions,
 or templates reject instead of succeeding partially. Check blockers raised
 during a captured render after that render can finish synchronous activation
-and insertion. Started stylesheet-gated DOM
-mounts participate even if they started before the request. Carry render
-membership through their reconciliation/append callbacks and report explicit
-load/error/cancellation outcomes. A link failure may preserve native-link
-fallback rendering while rejecting the boundary. This does not impose a
-resource deadline or wait for all CSS on the page.
+and insertion. Started stylesheet-gated DOM mounts and framework visibility-guarded component
+stylesheet installations participate even if they started before the request,
+so completion never resolves while a framework visibility guard hides an
+affected host. Carry render membership through their reconciliation/append
+callbacks and report explicit load/error/cancellation outcomes; already-adopted
+or synchronously settled stylesheets allocate no pending render work. A link
+failure may preserve native-link fallback rendering while releasing the guard
+and rejecting the boundary. This does not impose a resource deadline or wait
+for all CSS on the page.
 
 Structural disposal retires removed descendant jobs. By default, root
 disconnection or explicit root destruction abandons that root's pending

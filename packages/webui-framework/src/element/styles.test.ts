@@ -16,6 +16,7 @@ import {
   setCssModuleLoaderForTests,
   type ComponentStyles,
 } from './styles.js';
+import { setLinkGuardHook } from './link-styles.js';
 
 enableLazyComponentStyles();
 
@@ -1371,5 +1372,111 @@ describe('shared component link sheets', () => {
       assert.equal(shared.adoptedStyleSheets.length, 1);
       assert.notEqual(shared.adoptedStyleSheets[0], original);
     });
+  });
+
+  test('notifies link guard hooks without Promises for unsettled fresh native-only links and ignores settled links', () => {
+    const previous = new Map<GlobalName | 'window', PropertyDescriptor | undefined>();
+    const define = (name: GlobalName | 'window', value: unknown): void => {
+      previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+      Object.defineProperty(globalThis, name, { configurable: true, value, writable: true });
+    };
+    Object.defineProperty(FakeShadowRoot.prototype, 'adoptedStyleSheets', {
+      configurable: true,
+      value: [],
+      writable: true,
+    });
+    const guards: Array<{ removed: boolean }> = [];
+    const events: string[] = [];
+    define('CSSStyleSheet', FakeConstructedSheet);
+    define('ShadowRoot', FakeShadowRoot);
+    define('window', {});
+    define('document', {
+      baseURI: BASE,
+      head: {},
+      createElement() {
+        const style = {
+          nonce: '',
+          textContent: '',
+          removed: false,
+          sheet: { cssRules: [{}] },
+          remove() { this.removed = true; },
+        };
+        guards.push(style);
+        return style;
+      },
+    });
+    Object.defineProperty(performance, 'getEntriesByName', {
+      configurable: true,
+      value: () => [{ ...AUTHORIZED_LOAD, redirectStart: 1, redirectEnd: 2 }],
+    });
+    setLinkGuardHook((_host, state, error) => {
+      if (!state) events.push('start');
+      else events.push(error ? `err:${state > 1}` : `end:${state > 1}`);
+    });
+
+    try {
+      const owner = linkDocument();
+      let nextLoaded = true;
+      Object.assign(owner, {
+        createElement(name: string) {
+          if (name !== 'link') return new FakeElement(name);
+          const link = new FakeLink(owner) as FakeLink & {
+            _loaded: boolean;
+            _listeners: Map<string, Set<EventListener>>;
+            addEventListener(type: string, listener: EventListener): void;
+            removeEventListener(type: string, listener: EventListener): void;
+            dispatch(type: 'load' | 'error'): void;
+          };
+          link._loaded = nextLoaded;
+          link._listeners = new Map();
+          Object.defineProperty(link, 'sheet', {
+            get() { return this._loaded && !this.disabled && this.parent ? { cssRules: [] } : null; },
+          });
+          link.addEventListener = (type, listener) => {
+            let set = link._listeners.get(type);
+            if (!set) link._listeners.set(type, set = new Set());
+            set.add(listener);
+          };
+          link.removeEventListener = (type, listener) => {
+            link._listeners.get(type)?.delete(listener);
+          };
+          link.dispatch = (type) => {
+            if (type === 'load') link._loaded = true;
+            for (const listener of [...(link._listeners.get(type) ?? [])]) listener({ type } as Event);
+          };
+          return link;
+        },
+      });
+      registerComponentStyles(linkStyles(), owner);
+      const host = { localName: 'card' } as HTMLElement;
+
+      assert.equal(installComponentStyles('card', fakeShadow(owner), host), undefined);
+      assert.deepEqual(events, []);
+
+      const settledFresh = fakeShadow(owner);
+      Object.defineProperty(settledFresh, 'firstChild', { get: () => null });
+      assert.equal(installMountedComponentStyles('card', settledFresh, host, COMPONENT_ROOT_FRESH), undefined);
+      assert.deepEqual(events, []);
+
+      nextLoaded = false;
+      const pendingFresh = fakeShadow(owner);
+      Object.defineProperty(pendingFresh, 'firstChild', { get: () => null });
+      (pendingFresh as unknown as { prepend(node: unknown): void }).prepend = () => {};
+      assert.equal(installMountedComponentStyles('card', pendingFresh, host, COMPONENT_ROOT_FRESH), undefined);
+      assert.equal(guards.length, 1);
+      assert.equal(guards[0].removed, false);
+      assert.deepEqual(events, ['start']);
+      const pendingLink = links(pendingFresh)[0] as unknown as { dispatch(type: 'load'): void };
+      pendingLink.dispatch('load');
+      assert.equal(guards[0].removed, true);
+      assert.deepEqual(events, ['start', 'end:true']);
+    } finally {
+      setLinkGuardHook();
+      Reflect.deleteProperty(performance, 'getEntriesByName');
+      for (const [name, descriptor] of previous) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+    }
   });
 });

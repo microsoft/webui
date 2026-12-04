@@ -96,6 +96,7 @@ export function forEachWeakElement<T extends Element, R extends WeakRef<T>>(
 
 export const UPDATE_WORK = 1;
 export const MOUNT_WORK = 2;
+export const STYLE_WORK = 4;
 export let observingRender = false;
 
 const gated = new Map<WorkElement, number>();
@@ -234,6 +235,10 @@ export function queueRenderWork(element: WorkElement, kind: number, immediate = 
 
 function queueUnobservedWork(element: WorkElement, kind?: number): void {
   if (kind !== undefined) gated.set(element, (gated.get(element) ?? 0) | kind);
+}
+
+export function hasRenderWork(element: WorkElement, kind: number): boolean {
+  return gated.size !== 0 && ((gated.get(element) ?? 0) & kind) !== 0;
 }
 
 export function finishRenderWork(element: WorkElement, kind: number): void {

@@ -560,6 +560,124 @@ for (const failed of [false, true]) {
   });
 }
 
+for (const failed of [false, true]) {
+  test(`effective shadow-guarded template links ${failed ? 'reject failures visibly' : 'wait until visible and focusable'}`, async ({ page }) => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/child.css', async route => {
+      await gate;
+      if (failed) await route.fulfill({ status: 404, body: 'not found' });
+      else await route.continue();
+    });
+    await page.goto('/css-link/fixture.html', { waitUntil: 'domcontentloaded' });
+    await page.evaluate(() => {
+      const root = document.querySelector<RenderHost>('test-link-host')!;
+      const child = document.createElement('test-link-child') as RenderHost;
+      child.tabIndex = 0;
+      root.shadowRoot!.querySelector('.slot')!.appendChild(child);
+      const state = window as unknown as {
+        parentFinished: boolean;
+        childFinished: boolean;
+        hiddenWhilePending: boolean;
+        result: Promise<{
+          parentFailed: boolean;
+          childFailed: boolean;
+          visibility: string;
+          focused: boolean;
+        }>;
+      };
+      state.parentFinished = false;
+      state.childFinished = false;
+      state.hiddenWhilePending = getComputedStyle(child).visibility === 'hidden';
+      const parentDone = root.$whenRendered().then(
+        () => { state.parentFinished = true; return false; },
+        () => { state.parentFinished = true; return true; },
+      );
+      const childDone = child.$whenRendered().then(
+        () => { state.childFinished = true; return false; },
+        () => { state.childFinished = true; return true; },
+      );
+      state.result = Promise.all([parentDone, childDone]).then(([parentFailed, childFailed]) => {
+        child.focus();
+        return {
+          parentFailed,
+          childFailed,
+          visibility: getComputedStyle(child).visibility,
+          focused: root.shadowRoot!.activeElement === child,
+        };
+      });
+    });
+
+    await page.evaluate(async () => {
+      await new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+    });
+    const pendingState = await page.evaluate(() => {
+      const state = window as unknown as {
+        parentFinished: boolean;
+        childFinished: boolean;
+        hiddenWhilePending: boolean;
+      };
+      return {
+        parentFinished: state.parentFinished,
+        childFinished: state.childFinished,
+        hiddenWhilePending: state.hiddenWhilePending,
+      };
+    });
+    expect(pendingState).toEqual({
+      parentFinished: false,
+      childFinished: false,
+      hiddenWhilePending: true,
+    });
+
+    release();
+    const result = await page.evaluate(() => (window as unknown as {
+      result: Promise<{
+        parentFailed: boolean;
+        childFailed: boolean;
+        visibility: string;
+        focused: boolean;
+      }>;
+    }).result);
+    expect(result).toEqual({
+      parentFailed: failed,
+      childFailed: failed,
+      visibility: 'visible',
+      focused: true,
+    });
+  });
+}
+
+test('teardown abandons plain await while an effective shadow-guarded template link is pending', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/child.css', async route => {
+    await gate;
+    await route.continue();
+  });
+  await page.goto('/css-link/fixture.html', { waitUntil: 'domcontentloaded' });
+  await page.evaluate(() => {
+    const root = document.querySelector<RenderHost>('test-link-host')!;
+    root.shadowRoot!.querySelector('.slot')!.appendChild(document.createElement('test-link-child'));
+    const state = window as unknown as { staleEffects: number };
+    state.staleEffects = 0;
+    void (async () => {
+      await root.$whenRendered();
+      state.staleEffects++;
+    })();
+    root.remove();
+  });
+  release();
+  await page.evaluate(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  expect(await page.evaluate(() => (window as unknown as { staleEffects: number }).staleEffects)).toBe(0);
+  expect(errors).toEqual([]);
+});
+
 for (const reconnect of ['same-turn', 'after-teardown'] as const) {
   test(`settleOnCancel resolves false on disconnect and runs cleanup across ${reconnect} reconnect`, async ({ page }) => {
     const errors: string[] = [];

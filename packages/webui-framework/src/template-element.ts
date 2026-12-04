@@ -76,11 +76,13 @@ import {
   blockRenderWork,
   destroyRenderWork,
   finishRenderWork,
+  hasRenderWork,
   invokeRenderCallback,
   MOUNT_WORK,
   observingRender,
   queueRenderWork,
   renderWork,
+  STYLE_WORK,
   unblockRenderWork,
   UPDATE_WORK,
   whenRendered,
@@ -117,6 +119,7 @@ import {
   componentStyleRuntime,
   requireComponentStyleRuntime,
   styleTargetFor,
+  type ComponentStyleRuntime,
 } from './element/style-runtime.js';
 import {
   ATTR_KIND_BOOLEAN,
@@ -327,6 +330,20 @@ const FLAT_BINDINGS: PathBindings = {
 const STATIC_CLIENT_VIEW: TemplateInstance = Object.freeze({
   ...FLAT_BINDINGS, container: null, nodes: EMPTY_ARR,
 });
+
+let observedStyleRuntime: ComponentStyleRuntime | undefined;
+
+function handleStyleGuard(host: HTMLElement, state: number, error?: Error): void {
+  if (!state) { queueRenderWork(host, STYLE_WORK); return; }
+  const observed = observingRender;
+  const previous = observed ? renderWork?.enter(host) : undefined;
+  try {
+    if (observed && error) renderWork?.fail(host, error);
+  } finally {
+    if (state > 1) finishRenderWork(host, STYLE_WORK);
+    if (observed) renderWork?.leave(host, previous);
+  }
+}
 
 function bindingArray<T>(entries?: readonly unknown[]): T[] {
   return entries?.length ? new Array<T>(entries.length) : EMPTY_ARR;
@@ -718,6 +735,10 @@ export class TemplateElement extends HTMLElement {
       if (this.$hydrated && !this.$deferredSSR) unblockRenderWork(this);
     } catch (error) {
       renderWork?.fail(this, error);
+      if (!this.$hydrated && hasRenderWork(this, STYLE_WORK)) {
+        componentStyleRuntime?.cancelTemplateMount(null, this);
+        finishRenderWork(this, STYLE_WORK);
+      }
       throw error;
     } finally {
       if (observed) renderWork?.leave(this, previous);
@@ -888,7 +909,6 @@ export class TemplateElement extends HTMLElement {
       instance.nodes = childNodesArray(stagingRoot);
       if (this.$deferClientTemplate(meta, root, stagingRoot, instance)) {
         this.$deferredClientMount = true;
-        queueRenderWork(this, MOUNT_WORK);
         this.$ready = false;
         return true;
       }
@@ -908,6 +928,8 @@ export class TemplateElement extends HTMLElement {
     return componentStyleRuntime!.installTemplateLinks(
       this, meta, this.shadowRoot, stagingRoot, instance.attrs,
       {
+        guarded: () => { queueRenderWork(this, MOUNT_WORK); },
+        settled: () => { finishRenderWork(this, MOUNT_WORK); },
         run: (append) => {
           const previous = renderWork?.enter(this);
           try {
@@ -937,7 +959,6 @@ export class TemplateElement extends HTMLElement {
           this.$deferredClientMount = false;
           this.$ready = true;
           this.$finishHydration();
-          finishRenderWork(this, MOUNT_WORK);
         },
       },
     );
@@ -952,6 +973,10 @@ export class TemplateElement extends HTMLElement {
     const owner = this.ownerDocument;
     const styles = requireComponentStyleRuntime(tag, meta, owner);
     if (!styles) return;
+    if (observedStyleRuntime !== styles) {
+      observedStyleRuntime = styles;
+      styles.observeLinkGuard?.(handleStyleGuard);
+    }
     // Streamed static hosts call this without going through mount selection.
     const styleTarget = root && root.nodeType === 11 && 'host' in root
       ? root as ShadowRoot
@@ -969,7 +994,7 @@ export class TemplateElement extends HTMLElement {
     detachDeferredAncestor(this);
     // Schedule teardown on microtask — if the element is re-connected
     // before then (e.g. repeat reconciliation), skip the cleanup.
-    if (this.$root) {
+    if (this.$root || hasRenderWork(this, STYLE_WORK)) {
       queueMicrotask(() => {
         if (!this.isConnected) this.$destroy();
       });
@@ -982,9 +1007,13 @@ export class TemplateElement extends HTMLElement {
    * elements handle theirs via their own `disconnectedCallback`.
    */
   $destroy(): void {
+    const hasStyleGuard = hasRenderWork(this, STYLE_WORK);
     destroyRenderWork(this);
     const shadowRoot = this.shadowRoot;
-    if (shadowRoot && componentStyleRuntime?.cancelTemplateMount(shadowRoot)) {
+    if (
+      (shadowRoot || hasStyleGuard) &&
+      componentStyleRuntime?.cancelTemplateMount(shadowRoot, hasStyleGuard ? this : undefined)
+    ) {
       this.$resetClientShadow = true;
     }
     if (!this.$root) {
