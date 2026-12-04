@@ -14,7 +14,7 @@ fn test_payload_options() -> TemplatePayloadOptions<'static> {
         owner: "test-whitespace",
         shadow_dom: false,
         emit_static_host: false,
-        projected_events: false,
+        compile_hydration_reads: false,
     }
 }
 

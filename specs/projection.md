@@ -85,7 +85,7 @@ their compiled body roots. Preparation must not erase those roots through an
 intermediate full-state fallback. Packs and generated module content do not
 depend on projection; preparation and finalization share their original payloads.
 
-### Template-owned event state
+### Template-owned narrow hydration state
 
 The protobuf hydration read graph is separate from the JavaScript proof and
 the whole-root navigation surface. One node describes one lexical name in one
@@ -95,13 +95,22 @@ item name. Equivalent facts are not multiplied by combinations of outer
 scopes. A recursive edge participates in the same fixed point as any other
 edge. The compiler bounds graph construction and rejects excessive input.
 This bound covers the read graph, not the separate lexical name-set traversal
-that produces template root metadata. The final protocol keeps an owner's plan
-only if it reads a root that an event can select outside authored whole keys.
+that produces template root metadata. During finalization, once authored
+hydration keys and parent-to-child dynamic attribute bindings are known, the
+compiler also marks template-only reads driven by reactive component state:
+conditions, bodies, and nested non-lazy subtrees of reactive `<if>`/`<for>`
+blocks, sibling reads in mixed bindings that share a reactive root, and
+enclosing `<for>` scopes needed so reactive descendants keep known scope
+frames. The final protocol keeps an owner's plan only if it reads a root that
+an event or reactive template read can select outside authored whole keys.
 This includes display-only readers of the same root in other components.
 
-The handler chooses template-owned roots reachable from event reads, then
-unions the reads of selected roots across reachable components. This includes
+The handler chooses template-owned roots reachable from event reads or
+(for initial hydration and streaming checkpoints) reactive template reads,
+then unions the reads of selected roots across reachable components. This includes
 fields needed for text, attributes, conditions, and keyed reconciliation.
+Non-reactive root bindings and non-reactive `<if>`/`<for>` branches stay
+excluded from initial hydration.
 Repeat arrays keep their positions; missing paths stay missing and reads of
 complete values keep those values. String `.length` is the UTF-8 byte count in
 both SSR and the browser. When length is the only observable read of a long

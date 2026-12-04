@@ -60,6 +60,7 @@ message HydrationReadRoot {
   string key = 1;
   uint32 node = 2;
   bool reaches_event = 3;
+  bool reaches_reactive = 4;
 }
 
 message HydrationReadNode {
@@ -67,6 +68,7 @@ message HydrationReadNode {
   repeated HydrationReadRepeat repeats = 2;
   repeated HydrationReadScope scopes = 3;
   bool reads_event = 4;
+  bool reads_reactive = 5;
 }
 
 message HydrationReadPath {
@@ -198,7 +200,7 @@ message WebUIProtocol {
   // `$webui.assetBase`. Module preload hints are never prefixed: they name the
   // application's own scripts, which stay where the application put them.
   string asset_base = 15;
-  // Initial-state read plans by component tag, absent without projected events.
+  // Initial-state read plans by component tag, absent without projected narrow reads.
   map<string, HydrationReadPlan> hydration_reads = 16;
 }
 

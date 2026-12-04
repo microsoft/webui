@@ -1463,7 +1463,7 @@ impl ContinuationVm {
                 protocol,
                 visited.iter().copied(),
                 crate::KeyView::Borrowed(&whole),
-                true,
+                crate::hydration_reads::SelectMode::EventsWithLazyUpdates,
                 |count| {
                     if count > limit.saturating_sub(keys.len()) {
                         Err(state_key_limit_error(limit))

@@ -246,7 +246,7 @@ fn compile(
     register_components(&mut parser, files, entry)?;
     parser.parse(entry, entry_html)?;
     let component_delivery = component_delivery_snapshot(&parser);
-    let templates = match parser.take_plugin_artifacts()? {
+    let mut templates = match parser.take_plugin_artifacts()? {
         ParserPluginArtifacts::None => Vec::new(),
         ParserPluginArtifacts::ComponentTemplates(templates) => templates,
     };
@@ -285,7 +285,7 @@ fn compile(
             )));
         }
     }
-    for artifact in templates {
+    for artifact in &mut templates {
         let manifest_entry = if artifact.is_scripted {
             projection
                 .as_ref()
@@ -293,35 +293,35 @@ fn compile(
         } else {
             None
         };
-        if projection.is_some() {
-            if let Some(plan) = artifact.hydration_reads {
-                protocol
-                    .hydration_reads
-                    .insert(artifact.tag_name.clone(), plan);
-            }
-        }
-        let component = protocol.components.entry(artifact.tag_name).or_default();
-        component.template = artifact.template;
-        component.template_json = artifact.template_json;
-        let hydration = manifest_entry.map_or(artifact.hydration, |entry| {
-            StateSurface::Keys(entry.hydration_keys.clone())
-        });
-        let navigation = manifest_entry.map_or(artifact.navigation, |entry| {
-            StateSurface::Keys(union_keys(&entry.navigation_keys, &artifact.template_roots))
-        });
+        let component = protocol
+            .components
+            .entry(artifact.tag_name.clone())
+            .or_default();
+        component.template = std::mem::take(&mut artifact.template);
+        component.template_json = std::mem::take(&mut artifact.template_json);
+        let hydration = manifest_entry.map_or_else(
+            || std::mem::replace(&mut artifact.hydration, StateSurface::None),
+            |entry| StateSurface::Keys(entry.hydration_keys.clone()),
+        );
+        let navigation = manifest_entry.map_or_else(
+            || std::mem::replace(&mut artifact.navigation, StateSurface::None),
+            |entry| {
+                StateSurface::Keys(union_keys(&entry.navigation_keys, &artifact.template_roots))
+            },
+        );
         let (hydration_mode, hydration_keys) = encode_state_surface(hydration);
         component.hydration_mode = hydration_mode;
         component.hydration_keys = hydration_keys;
         let (navigation_mode, navigation_keys) = encode_state_surface(navigation);
         component.navigation_mode = Some(navigation_mode);
         component.navigation_keys = navigation_keys;
-        for fragment in artifact.lazy_templates {
+        for fragment in std::mem::take(&mut artifact.lazy_templates) {
             let mut data = fragment.data;
             data.inherit_owner_state(component);
             protocol.client_fragments.insert(fragment.id, data);
         }
     }
-    protocol.retain_projected_read_plans();
+    webui_parser::plugin::webui::finalize_hydration_reads(&mut protocol, &mut templates);
     apply_component_delivery(&mut protocol, component_delivery, entry);
     protocol.asset_base = asset_base;
 

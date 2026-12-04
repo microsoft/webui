@@ -268,7 +268,9 @@ This retained compilation is build-time ownership only, never request-time state
 Initial hydration and partial navigation have separate state surfaces.
 `None` means proven empty, `Keys` means an exact set, and `All` means full
 state is required. Initial state includes whole values for proven authored observable/attribute
-properties. Template event arguments can additionally select paths. The compiler
+properties. Template event arguments and template-only reads driven by reactive
+state (such as dynamic `<if>`/`<for>` branches and mixed bindings) can
+additionally select paths. The compiler
 plans lexical reads across shared blocks without expanding each callsite, and
 the handler writes the selected shape from borrowed state. Values passed to
 handlers as whole objects remain whole. Partial navigation keeps its own

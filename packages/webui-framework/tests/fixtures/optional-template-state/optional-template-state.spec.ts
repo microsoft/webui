@@ -96,4 +96,30 @@ test.describe('optional template state fixture', () => {
     await expect(page.locator('test-optional-state .details-link')).toHaveAttribute('href', '/items/123');
   });
 
+  test('retains template-only strings for initially inactive reactive <if> branches without leaking unused siblings', async ({ page }) => {
+    const response = await page.request.get('/optional-template-state/fixture.html');
+    expect(response.ok()).toBe(true);
+    const html = await response.text();
+    const match = html.match(/<script type="application\/json" id="webui-data">([\s\S]*?)<\/script>/);
+    expect(match).not.toBeNull();
+    const bootstrap = JSON.parse(match![1]) as { state: Record<string, unknown> };
+    expect(bootstrap.state).toEqual({
+      selected: 'off',
+      visible: false,
+      strings: { close: 'Localized Close' },
+    });
+
+    const host = page.locator('test-conditional-localized');
+    await expect(host.locator('.close-btn')).toHaveCount(0);
+    await host.locator('.toggle-dialog').click();
+    await expect(host.locator('.close-btn')).toHaveCount(1);
+    await expect(host.locator('.close-btn')).toHaveAttribute('aria-label', 'Localized Close');
+
+    // Verify toggling off and back on still preserves the localized label.
+    await host.locator('.toggle-dialog').click();
+    await expect(host.locator('.close-btn')).toHaveCount(0);
+    await host.locator('.toggle-dialog').click();
+    await expect(host.locator('.close-btn')).toHaveAttribute('aria-label', 'Localized Close');
+  });
+
 });

@@ -3991,7 +3991,7 @@ impl WebUIHandler {
                         context.protocol,
                         reachable.iter().map(String::as_str),
                         keys,
-                        false,
+                        hydration_reads::SelectMode::Hydration,
                     )?
                 } else {
                     None

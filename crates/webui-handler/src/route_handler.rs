@@ -3393,7 +3393,12 @@ fn render_partial_indexed_with_state<'a>(
     let tags = component_ids.iter().map(String::as_str);
     let whole = crate::collect_navigation_state(protocol, tags.clone());
     let events = match whole.key_view() {
-        Some(keys) => hydration_reads::select(protocol, tags, keys, false)?,
+        Some(keys) => hydration_reads::select(
+            protocol,
+            tags,
+            keys,
+            hydration_reads::SelectMode::EventsOnly,
+        )?,
         None => None,
     };
     let state_selection = NavigationState { whole, events };

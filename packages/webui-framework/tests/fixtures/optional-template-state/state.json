@@ -9,5 +9,10 @@
   ],
   "childPayload": { "label": "Server child payload" },
   "showDetails": false,
-  "details": "SSR details"
+  "details": "SSR details",
+  "visible": false,
+  "strings": {
+    "close": "Localized Close",
+    "unused": "Unused localized string"
+  }
 }

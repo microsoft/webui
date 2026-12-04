@@ -1,0 +1,6 @@
+<template shadowrootmode="open">
+  <button class="toggle-dialog" type="button" @click="{toggle()}">Toggle</button>
+  <if condition="visible">
+    <button class="close-btn" type="button" aria-label="{{strings.close}}">Close</button>
+  </if>
+</template>
