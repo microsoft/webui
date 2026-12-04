@@ -36,15 +36,16 @@ function pageSnapshot(html: string): { document: string; bootstrap: object; modu
 test('native builds retain the actionable parser error beneath page context', () => {
   const f = fixture();
   try {
-    write(path.join(f.site, 'content/doc.md'), '# Invalid example\n\n<input :value="{{count}}">');
+    write(path.join(f.site, 'content/doc.md'), '# Invalid example\n\n<div :value="{{count}}"></div>');
     const result = spawnSync(binary, ['build', '--show=content'], {
       cwd: f.site, encoding: 'utf8', timeout: 60_000,
     });
     assert.equal(result.error, undefined);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /\/fixture\/doc: Failed to parse index.html/);
-    assert.match(result.stderr, /:value complex binding is only allowed on custom elements/);
-    assert.match(result.stderr, /Use value=/);
+    assert.match(result.stderr, /:value property binding is not supported on <div>/);
+    assert.match(result.stderr, /\[unsupported-native-property\]/);
+    assert.match(result.stderr, /use value=/);
 
     write(path.join(f.site, 'content/doc.md'), '# Invalid nesting\n\n<div><test-catalog-text></div>');
     const nesting = spawnSync(binary, ['build', '--show=content'], {

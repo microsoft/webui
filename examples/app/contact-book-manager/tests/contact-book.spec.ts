@@ -330,6 +330,7 @@ test.describe('contact edit does not corrupt sidebar groups', () => {
 test.describe('contact form native bindings', () => {
   test('client-created form initializes saved notes and fields', async ({ page }) => {
     await page.goto('/contacts/add');
+    await expect(page.locator('cb-contact-form')).toHaveJSProperty('$ready', true);
     await expect(page.locator('cb-contact-form .form-title')).toHaveText('Add Contact');
 
     const result = await page.evaluate(async () => {
@@ -381,6 +382,7 @@ test.describe('contact form native bindings', () => {
 
     // Direct SSR edit load
     await page.goto('/contacts/1/edit');
+    await expect(page.locator('cb-contact-form')).toHaveJSProperty('$ready', true);
     await expect(page.locator('cb-contact-form .form-title')).toHaveText('Edit Contact');
     await expect(page.locator('cb-contact-form textarea[name="notes"]'))
       .toHaveValue('Met at the tech conference in Seattle');
@@ -389,12 +391,15 @@ test.describe('contact form native bindings', () => {
 
     // SPA navigation from detail to edit
     await page.goto('/contacts/1');
+    await expect(page.locator('cb-app')).toHaveJSProperty('$ready', true);
+    await expect(page.locator('cb-contact-detail')).toHaveJSProperty('$ready', true);
     await expect(page.locator('cb-contact-detail')).toBeVisible();
     await page.evaluate(() => {
       (window as Window & { __editNavSentinel?: boolean }).__editNavSentinel = true;
     });
     await page.locator('cb-contact-detail .icon-edit').click();
     await expect(page).toHaveURL('/contacts/1/edit');
+    await expect(page.locator('cb-contact-form')).toHaveJSProperty('$ready', true);
     await expect(page.locator('cb-contact-form textarea[name="notes"]'))
       .toHaveValue('Met at the tech conference in Seattle');
     expect(await page.evaluate(
@@ -432,8 +437,11 @@ test.describe('contact form native bindings', () => {
 
     try {
       await page.goto('/contacts/1');
+      await expect(page.locator('cb-app')).toHaveJSProperty('$ready', true);
+      await expect(page.locator('cb-contact-detail')).toHaveJSProperty('$ready', true);
       await page.locator('cb-contact-detail .icon-edit').click();
       await expect(page).toHaveURL('/contacts/1/edit');
+      await expect(page.locator('cb-contact-form')).toHaveJSProperty('$ready', true);
       const notesField = page.locator('cb-contact-form textarea[name="notes"]');
       await expect(notesField).toHaveValue(originalNotes);
 
@@ -456,6 +464,8 @@ test.describe('contact form native bindings', () => {
 
   test('header search input syncs programmatic clear after user input', async ({ page }) => {
     await page.goto('/');
+    await expect(page.locator('cb-app')).toHaveJSProperty('$ready', true);
+    await expect(page.locator('cb-header')).toHaveJSProperty('$ready', true);
     const search = page.locator('cb-header .search-input');
     await search.fill('Sarah');
     await expect(search).toHaveValue('Sarah');
