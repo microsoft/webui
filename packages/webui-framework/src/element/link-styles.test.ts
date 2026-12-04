@@ -858,6 +858,18 @@ describe('adoptPreparedSheets no-op guard', () => {
       assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA]), true);
       assert.equal(tracked.getSetterCalls(), 1);
       assert.deepEqual(tracked.getSheets(), [sheetA, existing]);
+
+      // Prepend boundary (current.length < sheets.length): partial overlap.
+      tracked.setSheets([sheetA]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB]);
+
+      // Prepend boundary (current.length < sheets.length): disjoint existing sheet.
+      tracked.setSheets([existing]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB, existing]);
     } finally {
       for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
     }
