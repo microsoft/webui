@@ -14,24 +14,14 @@ use webui_protocol::{
 
 use crate::condition_parser::ConditionParser;
 use crate::diagnostic::codes;
-use crate::html_parser::{self as html, find_matching_end, find_tag_close, parse_tag, Tag};
+use crate::html_parser::{self as html, parse_tag, Tag};
 use crate::{Diagnostic, ParserError, Result};
 
 /// Maximum allowed explicit `virtual-overscan` value.
 pub(crate) const MAX_VIRTUAL_OVERSCAN: u32 = 64;
 
-/// Static virtualizer base stylesheet emitted once only when a build contains
-/// at least one virtualized `<for>`.
-pub const VIRTUAL_BASE_CSS: &str = concat!(
-    "[data-wv-spacer]{display:block;block-size:0;margin:0;padding:0;border:0;",
-    "list-style:none;pointer-events:none;user-select:none;contain:strict}",
-    "tr[data-wv-spacer]{display:table-row;contain:none}",
-    "tr[data-wv-spacer]>td{padding:0;border:0;line-height:0}",
-    "[data-wv-spacer^=\"grid-\"]{grid-column:1 / -1}",
-    "[data-wv-sticky]{position:sticky;inset-block-start:0;z-index:1}",
-    ":has(>[data-wv-spacer]){overflow-anchor:none}",
-    "table:has(>tbody>tr[data-wv-spacer]){table-layout:fixed}",
-);
+/// Canonical static virtualizer base stylesheet re-exported from `webui-protocol`.
+pub use webui_protocol::VIRTUAL_BASE_CSS;
 
 /// Scroll-root specification authored on `<for virtual-scroll-root="...">`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +82,26 @@ pub(crate) struct OpenElementInfo {
     pub(crate) tag_name: String,
     pub(crate) static_id: Option<String>,
     pub(crate) static_role: Option<String>,
-    pub(crate) table_cols: u32,
+    pub(crate) table_inner_range: Option<Range<usize>>,
+}
+
+/// Returns true when `lower_tag` cannot host virtualized `<for>` spacers or rows directly.
+#[inline]
+pub(crate) fn is_unsupported_virtual_parent(lower_tag: &str) -> bool {
+    matches!(
+        lower_tag,
+        "select"
+            | "optgroup"
+            | "colgroup"
+            | "svg"
+            | "math"
+            | "table"
+            | "thead"
+            | "tfoot"
+            | "tr"
+            | "caption"
+            | "template"
+    )
 }
 
 #[derive(Default)]
@@ -425,6 +434,7 @@ pub(crate) fn classify_container_and_scroll_root(
     owner: &str,
     attrs: &ParsedVirtualAttrs,
     open_elements: &[OpenElementInfo],
+    source: &str,
     row_table_cols: u32,
 ) -> Result<(VirtualContainerKind, u32, bool)> {
     if let VirtualScrollRoot::AncestorId(target_id) = &attrs.scroll_root {
@@ -439,16 +449,14 @@ pub(crate) fn classify_container_and_scroll_root(
     let parent = open_elements.last();
     let parent_tag = parent.map(|el| el.tag_name.as_str()).unwrap_or("");
     let parent_role = parent.and_then(|el| el.static_role.as_deref());
+    let lower = parent_tag.to_ascii_lowercase();
 
-    if matches!(
-        parent_tag.to_ascii_lowercase().as_str(),
-        "select" | "optgroup" | "colgroup" | "svg" | "math"
-    ) {
+    if is_unsupported_virtual_parent(lower.as_str()) {
         return Err(invalid_host_container_error(owner, parent_tag).into());
     }
 
     if attrs.is_grid() {
-        if parent_tag.eq_ignore_ascii_case("tbody") {
+        if lower == "tbody" {
             return Err(invalid_host_container_error(owner, parent_tag).into());
         }
         let is_aria_grid = matches!(parent_role, Some("grid" | "treegrid"));
@@ -459,7 +467,6 @@ pub(crate) fn classify_container_and_scroll_root(
         ));
     }
 
-    let lower = parent_tag.to_ascii_lowercase();
     match lower.as_str() {
         "ul" | "ol" | "menu" => Ok((VirtualContainerKind::VirtualContainerList, 0, false)),
         "tbody" => {
@@ -467,7 +474,8 @@ pub(crate) fn classify_container_and_scroll_root(
                 .iter()
                 .rev()
                 .find(|el| el.tag_name.eq_ignore_ascii_case("table"))
-                .map(|el| el.table_cols)
+                .and_then(|el| el.table_inner_range.as_ref())
+                .map(|range| count_table_header_cols(&source[range.clone()]))
                 .unwrap_or(0);
             let cols = if table_cols > 0 {
                 table_cols
@@ -542,54 +550,80 @@ fn scan_top_level_row_roots(
     body: &str,
     acc: &mut RootScanAcc,
 ) -> Result<()> {
-    let mut cursor = 0usize;
-    let mut saw_concrete_root = false;
-    while cursor < body.len() {
-        cursor = skip_trivia(body, cursor);
-        if cursor >= body.len() {
-            break;
-        }
-        let Some(tag) = parse_tag(&body[cursor..]) else {
-            break;
-        };
-        if tag.closing {
-            break;
-        }
-        if tag.name == "if" {
-            let cond_raw = tag.attr("condition").unwrap_or_default();
-            let body_start = cursor + tag.close + 1;
-            let Some((rel_end, rel_close_end)) =
-                find_matching_end(&body[cursor..], "if", tag.close + 1)
-            else {
-                break;
-            };
-            let branch_end = cursor + rel_end;
-            let mut branch_cursor = skip_trivia(body, body_start);
-            if branch_cursor < branch_end {
-                if let Some(child_tag) = parse_tag(&body[branch_cursor..branch_end]) {
-                    if !child_tag.closing && !matches!(child_tag.name, "if" | "for" | "outlet") {
-                        inspect_root_element_tag(
-                            (owner, item_var),
-                            &child_tag,
-                            branch_cursor,
-                            Some(cond_raw),
-                            acc,
-                        )?;
-                        saw_concrete_root = true;
-                    }
+    let mut saw_direct_root = false;
+    let mut saw_if_branch = false;
+    for event in html::Walker::new_range(body, 0, body.len()) {
+        match event {
+            html::Event::Comment(_) | html::Event::Declaration(_) => {}
+            html::Event::Text(text) => {
+                if !text.trim().is_empty() {
+                    return Err(invalid_virtual_body_error(owner).into());
                 }
             }
-            branch_cursor = cursor + rel_close_end;
-            cursor = branch_cursor;
-            continue;
+            html::Event::ClosingTag(_) => {
+                return Err(invalid_virtual_body_error(owner).into());
+            }
+            html::Event::Element(el) => {
+                let name = el.name();
+                if name == "if" {
+                    if saw_direct_root {
+                        return Err(invalid_virtual_body_error(owner).into());
+                    }
+                    saw_if_branch = true;
+                    let cond_raw = el.attr("condition").unwrap_or_default();
+                    scan_single_branch_root(owner, item_var, &el, cond_raw, acc)?;
+                } else if matches!(name, "for" | "outlet") {
+                    return Err(invalid_virtual_nesting_error(owner).into());
+                } else {
+                    if saw_direct_root || saw_if_branch {
+                        return Err(invalid_virtual_body_error(owner).into());
+                    }
+                    saw_direct_root = true;
+                    inspect_root_element_tag((owner, item_var), &el.tag, el.start, None, acc)?;
+                }
+            }
         }
-        if matches!(tag.name, "for" | "outlet") {
-            return Err(invalid_virtual_nesting_error(owner).into());
+    }
+    Ok(())
+}
+
+fn scan_single_branch_root(
+    owner: &str,
+    item_var: &str,
+    if_el: &html::Element<'_>,
+    cond_raw: &str,
+    acc: &mut RootScanAcc,
+) -> Result<()> {
+    let mut saw_branch_el = false;
+    let inner = if_el.inner();
+    for event in html::Walker::new_range(if_el.source(), inner.start, inner.end) {
+        match event {
+            html::Event::Comment(_) | html::Event::Declaration(_) => {}
+            html::Event::Text(text) => {
+                if !text.trim().is_empty() {
+                    return Err(invalid_virtual_body_error(owner).into());
+                }
+            }
+            html::Event::ClosingTag(_) => {
+                return Err(invalid_virtual_body_error(owner).into());
+            }
+            html::Event::Element(child) => {
+                if matches!(child.name(), "if" | "for" | "outlet") {
+                    return Err(invalid_virtual_nesting_error(owner).into());
+                }
+                if saw_branch_el {
+                    return Err(invalid_virtual_body_error(owner).into());
+                }
+                saw_branch_el = true;
+                inspect_root_element_tag(
+                    (owner, item_var),
+                    &child.tag,
+                    child.start,
+                    Some(cond_raw),
+                    acc,
+                )?;
+            }
         }
-        if !saw_concrete_root {
-            inspect_root_element_tag((owner, item_var), &tag, cursor, None, acc)?;
-        }
-        break;
     }
     Ok(())
 }
@@ -839,29 +873,6 @@ pub(crate) fn count_table_header_cols(table_inner: &str) -> u32 {
     cols
 }
 
-fn skip_trivia(input: &str, mut cursor: usize) -> usize {
-    while cursor < input.len() {
-        let rest = &input[cursor..];
-        let trimmed = rest.trim_start();
-        cursor += rest.len().saturating_sub(trimmed.len());
-        let current = &input[cursor..];
-        if current.starts_with("<!--") {
-            let Some(end) = current.find("-->") else {
-                return input.len();
-            };
-            cursor += end + 3;
-        } else if current.starts_with("<!") {
-            let Some(end) = find_tag_close(current) else {
-                return input.len();
-            };
-            cursor += end + 1;
-        } else {
-            break;
-        }
-    }
-    cursor
-}
-
 /// Build the protobuf [`VirtualRepeatConfig`] carried on `WebUIFragmentFor`.
 pub(crate) fn build_virtual_proto_config(
     attrs: &ParsedVirtualAttrs,
@@ -886,13 +897,7 @@ pub(crate) fn build_virtual_proto_config(
         columns_literal,
         count_path: attrs.count_path.clone().unwrap_or_default(),
         start_path: attrs.start_path.clone().unwrap_or_default(),
-        overscan: attrs.overscan.unwrap_or(0),
-        has_overscan: attrs.overscan.is_some(),
         sticky_condition: analysis.sticky_condition.clone(),
-        pure_flat_row: analysis.pure_flat_row,
-        needs_rail: attrs.is_sparse(),
-        key_path: analysis.key_path.clone(),
-        has_key: true,
         is_aria_grid,
     }
 }
@@ -1079,6 +1084,36 @@ pub(crate) fn missing_table_cols_error(owner: &str) -> Diagnostic {
         .component(owner)
         .element("tbody")
         .help("include static <thead>/<tr>/<th> columns, <colgroup><col>, or static <td> cells inside the row template so table spacers can set colspan")
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn invalid_virtual_body_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("virtualized <for> body must render a single root element per item")
+        .code(codes::INVALID_VIRTUAL_NESTING)
+        .component(owner)
+        .element("for")
+        .help("wrap sibling elements or text nodes inside one root element with key=\"{{item.id}}\" (or use mutually exclusive top-level <if> branches each rendering a single root element)")
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn page_level_virtual_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("virtualized <for> cannot be authored directly in a page template")
+        .code(codes::INVALID_VIRTUAL_HOST_CONTAINER)
+        .component(owner)
+        .element("for")
+        .help("move this virtualized <for> into an interactive custom element component (with a sibling .ts or .js file) so the browser runtime can activate it")
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn scriptless_virtual_host_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("virtualized <for> requires an interactive component host")
+        .code(codes::INVALID_VIRTUAL_HOST_CONTAINER)
+        .component(owner)
+        .element("for")
+        .help("add a sibling .ts or .js component class extending WebUIElement; scriptless static hosts stay dormant and cannot activate scrolling virtualization")
 }
 
 #[cold]
@@ -1287,10 +1322,35 @@ mod tests {
             r#"<ul role="tree"><for id="fav-node" each="node in roots" virtual-row-size="32"><li key="{{node.id}}" role="treeitem"><span>{{node.title}}</span><if condition="node.children"><ul role="group"><for id="fav-node" each="node in node.children" /></ul></if></li></for></ul>"#,
             codes::INVALID_VIRTUAL_NESTING,
         );
-        // invalid-virtual-host-container
+        // invalid-virtual-host-container (select, table-only parents, shadow root, nested template)
         expect_diag_code(
             r#"<select><for each="x in xs" virtual-row-size="30"><option key="{{x.id}}">{{x.v}}</option></for></select>"#,
             codes::INVALID_VIRTUAL_HOST_CONTAINER,
+        );
+        expect_diag_code(
+            r#"<table><thead><for each="x in xs" virtual-row-size="30"><tr key="{{x.id}}"><th>{{x.v}}</th></tr></for></thead></table>"#,
+            codes::INVALID_VIRTUAL_HOST_CONTAINER,
+        );
+        expect_diag_code(
+            r#"<table><tfoot><for each="x in xs" virtual-row-size="30"><tr key="{{x.id}}"><td>{{x.v}}</td></tr></for></tfoot></table>"#,
+            codes::INVALID_VIRTUAL_HOST_CONTAINER,
+        );
+        expect_diag_code(
+            r#"<table><tbody><tr><for each="x in xs" virtual-row-size="30"><td key="{{x.id}}">{{x.v}}</td></for></tr></tbody></table>"#,
+            codes::INVALID_VIRTUAL_HOST_CONTAINER,
+        );
+        expect_diag_code(
+            r#"<template shadowrootmode="open"><for each="x in xs" virtual-row-size="40"><div key="{{x.id}}">{{x.v}}</div></for></template>"#,
+            codes::INVALID_VIRTUAL_HOST_CONTAINER,
+        );
+        expect_diag_code(
+            r##"<div id="sc"><template><for each="x in xs" virtual-row-size="40" virtual-scroll-root="#sc"><div key="{{x.id}}">{{x.v}}</div></for></template></div>"##,
+            codes::INVALID_VIRTUAL_HOST_CONTAINER,
+        );
+        // multi-root virtual body rejected
+        expect_diag_code(
+            r#"<div><for each="x in xs" virtual-row-size="40"><div key="{{x.id}}">{{x.a}}</div><div>{{x.b}}</div></for></div>"#,
+            codes::INVALID_VIRTUAL_NESTING,
         );
         // invalid-virtual-sticky outside virtual <for>
         expect_diag_code(
@@ -1300,27 +1360,105 @@ mod tests {
     }
 
     #[test]
-    fn rejects_virtual_range_in_scriptless_component() {
+    fn rejects_page_level_virtual_repeat() {
+        let err = HtmlParser::new()
+            .parse(
+                "index.html",
+                r#"<html><body><div><for each="x in xs" virtual-row-size="40"><div key="{{x.id}}">{{x.v}}</div></for></div></body></html>"#,
+            )
+            .expect_err("page-level virtual repeat should be rejected");
+        let ParserError::Template(diag) = err else {
+            panic!("expected template diagnostic, got {err:?}");
+        };
+        assert_eq!(
+            diag.error_code(),
+            Some(codes::INVALID_VIRTUAL_HOST_CONTAINER)
+        );
+    }
+
+    #[test]
+    fn rejects_virtual_plans_in_scriptless_component_root_and_local_blocks() {
+        for template in [
+            r#"<div><for each="x in xs" virtual-row-size="40"><div key="{{x.id}}">{{x.name}}</div></for></div>"#,
+            r#"<div><if condition="show"><for each="x in xs" virtual-row-size="40"><div key="{{x.id}}">{{x.name}}</div></for></if></div>"#,
+            r#"<div><for each="x in xs" virtual-row-size="40" virtual-count="{{total}}" virtual-start="{{offset}}" @virtual-range="{onRange(e)}"><div key="{{x.id}}">{{x.name}}</div></for></div>"#,
+        ] {
+            let mut parser =
+                HtmlParser::with_plugin(Box::new(crate::plugin::webui::WebUIParserPlugin::new()));
+            parser
+                .component_registry
+                .register_component(ComponentRegistration::new(
+                    "dormant-list",
+                    template,
+                    None,
+                    false,
+                ))
+                .expect("register ok");
+            parser
+                .parse("index.html", "<dormant-list></dormant-list>")
+                .expect("entry parse ok");
+            let err = parser
+                .take_plugin_artifacts()
+                .expect_err("scriptless virtual component should fail during template compilation");
+            let ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic, got {err:?}");
+            };
+            assert_eq!(
+                diag.error_code(),
+                Some(codes::INVALID_VIRTUAL_HOST_CONTAINER)
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_virtual_repeat_inherits_table_list_and_enclosing_scroll_root() {
+        let table_cond = r##"<div id="tscroll"><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><if condition="ready"><for each="row in rows" virtual-row-size="36" virtual-scroll-root="#tscroll"><tr key="{{row.id}}"><td>{{row.a}}</td><td>{{row.b}}</td></tr></for></if></tbody></table></div>"##;
+        let table_meta = generate_compiled_template("cond-table", table_cond).expect("table ok");
+        assert!(
+            table_meta.contains(r#""sr":"tscroll","an":0,"ck":2,"fl":1,"tc":2"#),
+            "{table_meta}"
+        );
+
+        let list_cond = r#"<ul><if condition="ready"><for each="item in items" virtual-row-size="32"><li key="{{item.id}}">{{item.name}}</li></for></if></ul>"#;
+        let list_meta = generate_compiled_template("cond-list", list_cond).expect("list ok");
+        assert!(list_meta.contains(r#""ck":1"#), "{list_meta}");
+    }
+
+    #[test]
+    fn shadow_wrapper_with_light_virtual_child_emits_closing_virtual_style_hook() {
         let mut parser =
             HtmlParser::with_plugin(Box::new(crate::plugin::webui::WebUIParserPlugin::new()));
         parser
             .component_registry
             .register_component(ComponentRegistration::new(
-                "sparse-list",
-                r#"<div><for each="x in xs" virtual-row-size="40" virtual-count="{{total}}" virtual-start="{{offset}}" @virtual-range="{onRange(e)}"><div key="{{x.id}}">{{x.name}}</div></for></div>"#,
+                "light-vlist",
+                r#"<div class="vp"><for each="item in items" virtual-row-size="40"><div key="{{item.id}}">{{item.name}}</div></for></div>"#,
                 None,
-                false,
+                true,
             ))
-            .expect("register ok");
+            .expect("register child");
         parser
-            .parse("index.html", "<sparse-list></sparse-list>")
-            .expect("entry parse ok");
-        let err = parser
-            .take_plugin_artifacts()
-            .expect_err("scriptless @virtual-range should fail during template compilation");
-        let ParserError::Template(diag) = err else {
-            panic!("expected template diagnostic, got {err:?}");
-        };
-        assert_eq!(diag.error_code(), Some(codes::INVALID_VIRTUAL_SPARSE));
+            .component_registry
+            .register_component(ComponentRegistration::new(
+                "shadow-host",
+                r#"<template shadowrootmode="open"><section><light-vlist></light-vlist></section></template>"#,
+                None,
+                true,
+            ))
+            .expect("register shadow parent");
+        parser
+            .parse("index.html", "<shadow-host></shadow-host>")
+            .expect("parse ok");
+        let records = parser.into_fragment_records();
+        let has_hook = records["shadow-host"].fragments.iter().any(|f| {
+            matches!(
+                f.fragment.as_ref(),
+                Some(Fragment::Signal(sig)) if sig.raw && sig.value == "}}}webui:shadow_virtual_styles"
+            )
+        });
+        assert!(
+            has_hook,
+            "enclosing shadow root must emit shadow_virtual_styles when build contains virtual lists"
+        );
     }
 }

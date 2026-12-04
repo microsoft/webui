@@ -21,13 +21,17 @@ test.describe('virtualization E2E', () => {
     expect(ssrHtml).toContain('virtualSeeds');
     // Resident 500-item list must be windowed to 40 rows in SSR, never 500.
     expect((ssrHtml.match(/class="row"/g) ?? []).length).toBe(40);
-    // Record initial SSR row element reference before scripts run.
+    // Record parser-created SSR row element reference at `interactive`, strictly
+    // BEFORE deferred `<script type="module">` hydration executes.
     await page.addInitScript(() => {
-      document.addEventListener('DOMContentLoaded', () => {
-        const host = document.querySelector('test-virtual-fixed');
-        const row0 = host?.shadowRoot?.querySelector('.row[data-idx="0"]');
-        (window as unknown as { __ssrRow0?: Element | null }).__ssrRow0 = row0 ?? null;
-      }, { once: true });
+      const capture = () => {
+        if (document.readyState !== 'interactive') return;
+        const host = document.querySelector('test-virtual-fixed') as (Element & { $ready?: boolean }) | null;
+        const row0 = host?.shadowRoot?.querySelector('.row[data-idx="0"]') ?? null;
+        (window as unknown as { __ssrRow0?: Element | null; __capturedBeforeHydration?: boolean }).__ssrRow0 = row0;
+        (window as unknown as { __capturedBeforeHydration?: boolean }).__capturedBeforeHydration = host?.$ready !== true;
+      };
+      document.addEventListener('readystatechange', capture);
     });
 
     await page.goto('/virtualization/fixture.html');
@@ -42,17 +46,19 @@ test.describe('virtualization E2E', () => {
       const rows = Array.from(vp.querySelectorAll('.row'));
       const indices = rows.map(r => Number(r.getAttribute('data-idx')));
       const row0 = vp.querySelector('.row[data-idx="0"]');
-      const ssrRow0 = (window as unknown as { __ssrRow0?: Element | null }).__ssrRow0;
+      const win = window as unknown as { __ssrRow0?: Element | null; __capturedBeforeHydration?: boolean };
       const ariaPos = row0?.getAttribute('aria-posinset');
       const ariaSet = row0?.getAttribute('aria-setsize');
       return {
-        sameNode: ssrRow0 !== null && row0 === ssrRow0,
+        capturedBeforeHydration: win.__capturedBeforeHydration === true,
+        sameNode: win.__ssrRow0 !== null && row0 === win.__ssrRow0,
         count: rows.length,
         ascending: indices.every((v, i) => i === 0 || v > indices[i - 1]),
         ariaPos,
         ariaSet,
       };
     });
+    expect(adoption.capturedBeforeHydration).toBe(true);
     expect(adoption.sameNode).toBe(true);
     expect(adoption.count).toBeLessThan(30);
     expect(adoption.ascending).toBe(true);
@@ -102,15 +108,23 @@ test.describe('virtualization E2E', () => {
       const host = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
       const ok = await host.$scrollToKey('item-420', { align: 'center', focus: true });
       const row420 = host.shadowRoot!.querySelector('.vp .row[data-idx="420"]');
+      const focused = host.shadowRoot!.activeElement === row420;
+      // Target the second virtual repeat inside the same host by repeat index.
+      const okSecond = await host.$scrollToIndex(320, { align: 'start', target: 1 });
+      const pure320 = host.shadowRoot!.querySelector('.pure-vp .pure-row[data-idx="320"]');
       return {
         ok,
         present: row420 !== null,
-        focused: host.shadowRoot!.activeElement === row420,
+        focused,
+        okSecond,
+        pure320Present: pure320 !== null,
       };
     });
     expect(jumped.ok).toBe(true);
     expect(jumped.present).toBe(true);
     expect(jumped.focused).toBe(true);
+    expect(jumped.okSecond).toBe(true);
+    expect(jumped.pure320Present).toBe(true);
   });
 
   test('preserves focus lease across scroll-away and recovers focus on confirmed deletion', async ({ page }) => {
@@ -269,16 +283,23 @@ test.describe('virtualization E2E', () => {
       scroller.scrollTop = 3600;
       await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const rows = Array.from(root.querySelectorAll('tbody .trow'));
+      const table = root.querySelector('table');
       const spacerTd = root.querySelector('tbody tr[data-wv-spacer="start"] > td');
       return {
         count: rows.length,
         minIdx: Number(rows[0]?.getAttribute('data-idx') ?? -1),
         colspan: spacerTd?.getAttribute('colspan'),
+        tableRowCount: table?.getAttribute('aria-rowcount'),
+        firstRowIndex: rows[0]?.getAttribute('aria-rowindex'),
+        firstRowPosInSet: rows[0]?.getAttribute('aria-posinset'),
       };
     });
     expect(res.count).toBeLessThan(35);
     expect(res.minIdx).toBeGreaterThanOrEqual(90);
     expect(res.colspan).toBe('3');
+    expect(res.tableRowCount).toBe('201');
+    expect(res.firstRowIndex).toBe(String(res.minIdx + 2));
+    expect(res.firstRowPosInSet).toBeNull();
   });
 
   test('sparse 10M-row list uses rail.js + @virtual-range and jumps accurately to row 5,000,000', async ({ page }) => {

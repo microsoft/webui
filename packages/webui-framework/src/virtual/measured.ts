@@ -11,7 +11,8 @@
  *   batched anchor-preserving scroll correction.
  */
 
-import { registerMeasuredEngine } from './fixed.js';
+import type { RepeatKey } from '../element/types.js';
+import { extractItemKey, registerMeasuredEngine } from './fixed.js';
 import type { MeasuredEngine, RenderedRow } from './types.js';
 
 // ── Resident O(log N) single-array deviation Fenwick tree ───────────
@@ -163,8 +164,30 @@ class BoundedSparseDeviations {
     this.sumDelta = sum;
   }
 
-  prune(keepIndices: ReadonlySet<number>): void {
-    this.reset(this.total, this.estimate, keepIndices);
+  /**
+   * Drop entries outside `keepIndices` and return the change to `offsetOf(anchorIndex)`
+   * caused by removing measured rows above the viewport anchor (`-sum(removed deltas < anchorIndex)`).
+   */
+  prune(keepIndices: ReadonlySet<number>, anchorIndex: number): number {
+    let write = 0;
+    let sum = 0;
+    let deltaAboveAnchor = 0;
+    for (let i = 0; i < this.indices.length; i++) {
+      const idx = this.indices[i];
+      const delta = this.deltas[i];
+      if (idx < this.total && keepIndices.has(idx)) {
+        this.indices[write] = idx;
+        this.deltas[write] = delta;
+        sum += delta;
+        write++;
+      } else if (idx < anchorIndex) {
+        deltaAboveAnchor -= delta;
+      }
+    }
+    this.indices.length = write;
+    this.deltas.length = write;
+    this.sumDelta = sum;
+    return deltaAboveAnchor;
   }
 
   setHeight(index: number, height: number): number {
@@ -354,36 +377,71 @@ class MeasuredEngineImpl implements MeasuredEngine {
     total: number,
     sparse: boolean,
     estimate: number,
-    materialized?: readonly RenderedRow[],
+    prevItems?: readonly unknown[],
+    nextItems?: readonly unknown[],
+    keyPath?: string,
   ): void {
     this.sparse = sparse;
     this.estimate = estimate;
     if (sparse) {
       this.fenwick = null;
       if (!this.sparseStore) this.sparseStore = new BoundedSparseDeviations(total, estimate);
-      const keep = materialized ? new Set(materialized.map((r) => r.index)) : undefined;
-      this.sparseStore.reset(total, estimate, keep);
+      else this.sparseStore.reset(total, estimate);
       return;
     }
 
-    // Preserve measured heights of currently materialized rows only (zero visited-key map).
     const prevTree = this.fenwick;
-    const preservedHeights: [number, number][] = [];
-    if (prevTree && materialized) {
-      for (let i = 0; i < materialized.length; i++) {
-        const row = materialized[i];
-        if (row.element) {
-          const h = row.element.getBoundingClientRect?.().height ?? 0;
-          if (h > 0) preservedHeights.push([row.index, h]);
+    const nextTree = new DeviationFenwickTree(total, estimate);
+    if (prevTree && prevTree.length > 0 && total > 0 && prevItems && nextItems) {
+      const prevLen = Math.min(prevTree.length, prevItems.length);
+      const nextLen = Math.min(total, nextItems.length);
+
+      // Fast path 1: pure append / tail truncate (shared prefix by reference).
+      let prefixLen = 0;
+      const minLen = Math.min(prevLen, nextLen);
+      while (prefixLen < minLen && prevItems[prefixLen] === nextItems[prefixLen]) prefixLen++;
+      if (prefixLen === minLen) {
+        for (let i = 0; i < prefixLen; i++) {
+          const dev = prevTree.pointQuery(i);
+          if (dev !== 0) nextTree.add(i, dev);
+        }
+      } else {
+        // Fast path 2: pure prepend (shared suffix by reference).
+        const shift = nextLen - prevLen;
+        let suffixMatch = shift > 0;
+        if (suffixMatch) {
+          for (let i = 0; i < prevLen; i++) {
+            if (prevItems[i] !== nextItems[i + shift]) { suffixMatch = false; break; }
+          }
+        }
+        if (suffixMatch) {
+          for (let i = 0; i < prevLen; i++) {
+            const dev = prevTree.pointQuery(i);
+            if (dev !== 0) nextTree.add(i + shift, dev);
+          }
+        } else {
+          // General path: transient non-retained map of non-zero measured deviations by surviving key.
+          const devsByKey = new Map<RepeatKey, number>();
+          for (let i = 0; i < prevLen; i++) {
+            const dev = prevTree.pointQuery(i);
+            if (dev !== 0) devsByKey.set(extractItemKey(prevItems[i], keyPath, i), dev);
+          }
+          if (devsByKey.size > 0) {
+            for (let i = 0; i < nextLen; i++) {
+              const dev = devsByKey.get(extractItemKey(nextItems[i], keyPath, i));
+              if (dev !== undefined) nextTree.add(i, dev);
+            }
+          }
         }
       }
     }
-    const nextTree = new DeviationFenwickTree(total, estimate);
-    for (let i = 0; i < preservedHeights.length; i++) {
-      nextTree.setHeight(preservedHeights[i][0], preservedHeights[i][1]);
-    }
     this.fenwick = nextTree;
     this.sparseStore = null;
+  }
+
+  pruneSparse(keepIndices: ReadonlySet<number>, anchorIndex: number): number {
+    if (!this.sparse || !this.sparseStore) return 0;
+    return this.sparseStore.prune(keepIndices, anchorIndex);
   }
 
   syncObserved(
@@ -412,11 +470,6 @@ class MeasuredEngineImpl implements MeasuredEngine {
       if (!nextSet.has(oldEl)) shared.unobserve(oldEl);
     }
     this.observedElements = nextSet;
-    if (this.sparse && this.sparseStore) {
-      const keep = new Set<number>();
-      for (let i = 0; i < rows.length; i++) keep.add(rows[i].index);
-      this.sparseStore.prune(keep);
-    }
   }
 
   offsetOf(index: number): number {

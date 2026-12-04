@@ -27,7 +27,7 @@ import type {
 } from '../template-types.js';
 import {
   announcePolite,
-  consumeNextSeed,
+  consumeSeedById,
   containsAcrossShadow,
   createSpacerElement,
   deepActiveElement,
@@ -39,6 +39,7 @@ import {
   hasOpenPopoverOrDialog,
   moveInstanceAfter,
   moveNodeBefore,
+  readSeedId,
   resolveNonNegativeInt,
   setRowAriaPosition,
   setSpacerHeight,
@@ -46,6 +47,7 @@ import {
 import {
   ANCHOR_END,
   CONTAINER_LIST,
+  CONTAINER_TABLE_BODY,
   DEFAULT_REST_OVERSCAN,
   FLAG_HAS_STICKY,
   FLAG_PURE_FLAT_ROW,
@@ -145,6 +147,10 @@ interface VState extends EventListenerObject {
   gr: boolean;
   ls: boolean;
   am: number;
+  ac: number;
+  tb: HTMLTableElement | null;
+  th: number;
+  tbc: boolean;
   kp: string | undefined;
   ss: Element;
   es: Element;
@@ -181,14 +187,64 @@ interface VState extends EventListenerObject {
   sv: number;
 }
 
+function isOnVerticalScrollbar(s: VState, e: PointerEvent): boolean {
+  const r = s.sr;
+  if (!r) return false;
+  const rtl = isElRtl(s);
+  if (isWin(r)) {
+    const cw = s.h.ownerDocument.documentElement.clientWidth;
+    return rtl ? e.clientX <= 0 : e.clientX >= cw;
+  }
+  const rect = r.getBoundingClientRect();
+  return rtl
+    ? e.clientX <= rect.left + r.clientLeft
+    : e.clientX >= rect.left + r.clientLeft + r.clientWidth;
+}
+
 function handleVirtualEvent(this: VState, e: Event): void {
   const t = e.type;
   if (t === 'scroll' || t === 'resize') scheduleScroll(this);
-  else if (t === 'wheel' || t === 'keydown') { if (this.rl) this.rl.lastInputKind = 0; }
-  else if (t === 'focusin') handleFocusIn(this, e);
+  else if (t === 'wheel' || t === 'keydown') {
+    if (this.rl) { this.rl.lastInputKind = 0; this.rl.setThumbDragging(false); }
+  } else if (t === 'pointerdown') {
+    if (this.rl && isOnVerticalScrollbar(this, e as PointerEvent)) this.rl.setThumbDragging(true);
+  } else if (t === 'pointerup' || t === 'pointercancel') {
+    if (this.rl && this.rl.thumbDragging) this.rl.setThumbDragging(false);
+  } else if (t === 'focusin') handleFocusIn(this, e);
   else if (t === 'focusout' || t === 'toggle') refreshLeases(this);
   else if (t === 'compositionstart') handleComp(this, e, true);
   else if (t === 'compositionend') handleComp(this, e, false);
+}
+
+function findEnclosingById(el: HTMLElement, id: string): HTMLElement | null {
+  let cur: HTMLElement | null = el.parentElement;
+  while (cur) {
+    if (cur.id === id) return cur;
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function resolveTableMeta(el: HTMLElement): { tb: HTMLTableElement | null; th: number; tbc: boolean } {
+  const tb = (el.parentElement?.localName === 'table'
+    ? el.parentElement
+    : el.closest('table')) as HTMLTableElement | null;
+  if (!tb) return { tb: null, th: 0, tbc: false };
+  let th = 0;
+  for (let c = tb.firstElementChild; c; c = c.nextElementSibling) {
+    if (c.localName === 'thead') {
+      for (let r = c.firstElementChild; r; r = r.nextElementSibling) {
+        if (r.localName === 'tr') th++;
+      }
+    }
+  }
+  return { tb, th, tbc: tb.hasAttribute('aria-rowcount') };
+}
+
+function syncTableRowCount(s: VState): void {
+  if (!s.tb || s.tbc || s.tot <= 0) return;
+  const val = String(s.th + s.tot);
+  if (s.tb.getAttribute('aria-rowcount') !== val) s.tb.setAttribute('aria-rowcount', val);
 }
 
 function createState(
@@ -212,10 +268,15 @@ function createState(
   if (gr && !gridStrategy && (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__)) {
     warnOnce('g', `[WebUI] <${host.localName}> uses virtual-column-size without '@microsoft/webui-framework/virtual/grid.js'.`);
   }
+  const ac = (el.hasAttribute('aria-rowcount') ? 1 : 0) | (el.hasAttribute('aria-colcount') ? 2 : 0);
+  const tMeta = plan.ck === CONTAINER_TABLE_BODY
+    ? resolveTableMeta(el)
+    : { tb: null, th: -1, tbc: false };
   const s: VState = {
     h: host, b: binding, p: plan, el, anc, sr: null,
     sp, gr, ls: plan.ck === CONTAINER_LIST,
     am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment)),
+    ac, tb: tMeta.tb, th: tMeta.th, tbc: tMeta.tbc,
     kp: binding.keyState?.path,
     ss: createSpacerElement(doc, plan, gr ? 'grid-start' : 'start'),
     es: createSpacerElement(doc, plan, gr ? 'grid-end' : 'end'),
@@ -238,17 +299,30 @@ function isWin(r: HTMLElement | Window): r is Window {
   return typeof (r as Window).scrollY === 'number';
 }
 
+function isElRtl(s: VState): boolean {
+  const win = s.h.ownerDocument.defaultView;
+  return Boolean(win && typeof win.getComputedStyle === 'function' && win.getComputedStyle(s.el).direction === 'rtl');
+}
+
 function refreshOrigin(s: VState): void {
   const r = s.sr;
   if (!r || r === s.el) { s.oy = s.ox = 0; return; }
   const cr = s.el.getBoundingClientRect();
+  const rtl = isElRtl(s);
   if (isWin(r)) {
     s.oy = Math.max(0, cr.top + r.scrollY);
-    s.ox = Math.max(0, cr.left + r.scrollX);
+    if (rtl) {
+      const vw = r.innerWidth || s.h.ownerDocument.documentElement.clientWidth || 0;
+      s.ox = Math.max(0, (vw - cr.right) - r.scrollX);
+    } else {
+      s.ox = Math.max(0, cr.left + r.scrollX);
+    }
   } else {
     const rr = r.getBoundingClientRect();
     s.oy = Math.max(0, cr.top - rr.top + r.scrollTop);
-    s.ox = Math.max(0, cr.left - rr.left + r.scrollLeft);
+    s.ox = rtl
+      ? Math.max(0, (rr.right - cr.right) - r.scrollLeft)
+      : Math.max(0, cr.left - rr.left + r.scrollLeft);
   }
 }
 
@@ -257,9 +331,11 @@ function relTop(s: VState): number {
   return r ? Math.max(0, (isWin(r) ? r.scrollY : r.scrollTop) - s.oy) : 0;
 }
 
-function relLeft(s: VState): number {
+function relLeft(s: VState, rtl: boolean): number {
   const r = s.sr;
-  return r ? Math.max(0, (isWin(r) ? r.scrollX : r.scrollLeft) - s.ox) : 0;
+  if (!r) return 0;
+  const raw = isWin(r) ? r.scrollX : r.scrollLeft;
+  return rtl ? Math.min(0, raw + s.ox) : Math.max(0, raw - s.ox);
 }
 
 function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'auto'): void {
@@ -274,10 +350,11 @@ function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'auto'): vo
   queueMicrotask(() => { s.prog = false; });
 }
 
-function writeLeft(s: VState, val: number): void {
+function writeLeft(s: VState, val: number, rtl: boolean): void {
   const r = s.sr;
   if (!r) return;
-  const target = Math.max(0, s.ox + val);
+  const mag = Math.max(0, s.ox + val);
+  const target = rtl ? -mag : mag;
   if (isWin(r)) r.scrollTo({ left: target });
   else r.scrollLeft = target;
 }
@@ -339,14 +416,26 @@ function scrollToBottom(s: VState): void {
 }
 
 function attach(s: VState): void {
-  const r: HTMLElement | Window = s.p.sr === 1
-    ? (s.h.ownerDocument.defaultView ?? window)
-    : (s.anc ?? s.el);
+  ensureVirtualBaseCss(s.el);
+  if (!s.anc && typeof s.p.sr === 'string') s.anc = findEnclosingById(s.el, s.p.sr);
+  if (s.p.ck === CONTAINER_TABLE_BODY && !s.tb) {
+    const tMeta = resolveTableMeta(s.el);
+    s.tb = tMeta.tb;
+    s.th = tMeta.th;
+    s.tbc = tMeta.tbc;
+  }
+  const win = s.h.ownerDocument.defaultView ?? window;
+  const r: HTMLElement | Window = s.p.sr === 1 ? win : (s.anc ?? s.el);
   s.sr = r;
   refreshOrigin(s);
   r.addEventListener('scroll', s, { passive: true });
   r.addEventListener('wheel', s, { passive: true });
   r.addEventListener('keydown', s, { passive: true });
+  if (s.rl) {
+    r.addEventListener('pointerdown', s, { passive: true });
+    win.addEventListener('pointerup', s, { passive: true });
+    win.addEventListener('pointercancel', s, { passive: true });
+  }
   if (isWin(r)) {
     r.addEventListener('resize', s, { passive: true });
   } else if (typeof ResizeObserver === 'function') {
@@ -366,6 +455,13 @@ function detach(s: VState): void {
     s.sr.removeEventListener('scroll', s);
     s.sr.removeEventListener('wheel', s);
     s.sr.removeEventListener('keydown', s);
+    if (s.rl) {
+      s.sr.removeEventListener('pointerdown', s);
+      const win = s.h.ownerDocument.defaultView ?? window;
+      win.removeEventListener('pointerup', s);
+      win.removeEventListener('pointercancel', s);
+      s.rl.setThumbDragging(false);
+    }
     if (isWin(s.sr)) s.sr.removeEventListener('resize', s);
     s.sr = null;
   }
@@ -603,12 +699,14 @@ function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, 
   setSpacerHeight(s.es, s.p, Math.max(0, cTot - Math.max(top, endPx)));
 }
 
-function reconcileViewport(s: VState, force: boolean): void {
+function reconcileViewport(s: VState, force: boolean, dataChanged = false): void {
   if (s.dis || s.sus) return;
+  if (s.le.size > 0) refreshLeases(s);
   const tot = s.tot;
   const vh = vpH(s);
   const totPx = totalPx(s);
   const phys = relTop(s);
+  syncTableRowCount(s);
 
   if (totPx > SAFE_NATIVE_EXTENT_PX && !s.rl && (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__)) {
     warnOnce('r', `[WebUI] <${s.h.localName}> extent exceeds ${SAFE_NATIVE_EXTENT_PX}px without '@microsoft/webui-framework/virtual/rail.js'. Clamping physical spacer height.`);
@@ -634,16 +732,19 @@ function reconcileViewport(s: VState, force: boolean): void {
 
   if (s.gr && gridStrategy) {
     const tc = totalCols(s);
-    const win = s.h.ownerDocument.defaultView;
-    const isRtl = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(s.el).direction === 'rtl' : false;
-    const gw = gridStrategy.computeWindow(s.p, tot, tc, logTop, vh, relLeft(s), vpW(s), isRtl, oBef, oAft);
-    if (!force && !rf?.rebased && s.lgw && gw.rowStart === s.lgw.rowStart && gw.rowEnd === s.lgw.rowEnd && gw.colStart === s.lgw.colStart && gw.colEnd === s.lgw.colEnd) return;
+    const isRtl = isElRtl(s);
+    const gw = gridStrategy.computeWindow(s.p, tot, tc, logTop, vh, relLeft(s, isRtl), vpW(s), isRtl, oBef, oAft);
+    if (!force && !dataChanged && !rf?.rebased && s.le.size === 0 && s.lgw && gw.rowStart === s.lgw.rowStart && gw.rowEnd === s.lgw.rowEnd && gw.colStart === s.lgw.colStart && gw.colEnd === s.lgw.colEnd) return;
     s.lgw = gw;
     s.ws = gw.rowStart * tc;
     s.we = Math.min(tot, gw.rowEnd * tc);
     if (s.sp) maybeDispatchRange(s, s.ws, s.we, s.ws, s.we);
-    gridStrategy.reconcile(s.h, s.b, s.p, s.el, s.ss, s.es, s.items, s.ds, tot, tc, gw, s.rows, s.gw, new Set(s.le.keys()));
-    applySpacers(s, gw.topPx, totPx - gw.bottomPx, totPx, rf);
+    const [bStart, bEnd] = gridStrategy.reconcile(
+      s.h, s.b, s.p, s.el, s.ss, s.es, s.gs,
+      s.items, s.ds, tot, tc, gw, s.rows, s.gw,
+      new Set(s.le.keys()), dataChanged, s.am, s.ac,
+    );
+    applySpacers(s, bStart, bEnd, totPx, rf);
     syncInstances(s);
     return;
   }
@@ -719,7 +820,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
       if (!inst) return null;
       row = { index: g, key, instance: inst, element: firstRowElement(inst) };
     }
-    setRowAriaPosition(row.element, g, tot, s.ls, s.am);
+    setRowAriaPosition(row.element, g, tot, s.ls, s.am, s.th);
     next.set(g, row);
     return row;
   };
@@ -735,11 +836,26 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
       const sv = itemAt(s, sIdx);
       const inst = s.h.$createBlockInstance(s.b.blockIndex, { name: s.b.itemVar, value: sv, parent: s.b.scope, known: true }, s.b.owner, s.el);
       s.st = inst ? { index: sIdx, key: extractItemKey(sv, s.kp, sIdx), instance: inst, element: firstRowElement(inst) } : null;
-      if (s.st) setRowAriaPosition(s.st.element, sIdx, tot, s.ls, s.am);
+      if (s.st) setRowAriaPosition(s.st.element, sIdx, tot, s.ls, s.am, s.th);
     }
   } else if (s.st) {
     s.h.$removeInstance(s.st.instance);
     s.st = null;
+  }
+
+  // Prune departed sparse deviations BEFORE writing spacers so scroll anchor and
+  // spacer heights stay atomically consistent within the same frame.
+  if (s.me && s.sp) {
+    const keepSet = new Set<number>(next.keys());
+    if (s.st) keepSet.add(s.st.index);
+    const pruneDelta = s.me.pruneSparse(keepSet, s.ai);
+    if (pruneDelta !== 0) {
+      if (!(s.pin && s.p.an === ANCHOR_END)) {
+        const c = relTop(s);
+        if (c > 0 || s.p.an === ANCHOR_END) writeTop(s, Math.max(0, c + pruneDelta));
+      }
+      totPx = totalPx(s);
+    }
   }
 
   let cur: Node | null = s.b.start;
@@ -837,9 +953,8 @@ function adoptSSR(
   if (endMarker) stale.push(endMarker);
 
   if (s.gr && gridStrategy && anchor) {
-    const a = gridStrategy.adoptSSR(s.h, s.b, s.p, seed, s.el, anchor, endMarker, blockMeta, items, stale);
-    s.ss = a.startSpacer; s.es = a.endSpacer; s.rows = a.cells; s.gw = a.rowWrappers; s.lgw = a.window;
-    syncInstances(s); attach(s); detectPreActivation(s); reconcileViewport(s, true);
+    [s.ss, s.es, s.rows, s.gw, s.lgw] = gridStrategy.adoptSSR(s.h, s.b, s.p, seed, s.el, anchor, endMarker, blockMeta, items, stale, s.am, s.ac);
+    syncInstances(s); attach(s); detectPreActivation(s); reconcileViewport(s, true, false);
     return;
   }
 
@@ -889,7 +1004,7 @@ function adoptSSR(
     const inst = s.h.$hydrate(s.el, blockMeta, { name: s.b.itemVar, value: val, parent: s.b.scope, known: has }, im[j], nextB);
     inst.parent = s.b.owner;
     const el = firstRowElement(inst);
-    setRowAriaPosition(el, g, tot, s.ls, s.am);
+    setRowAriaPosition(el, g, tot, s.ls, s.am, s.th);
     s.rows.set(g, { index: g, key: extractItemKey(val, s.kp, g), instance: inst, element: el });
     stale.push(im[j]);
   }
@@ -922,8 +1037,8 @@ function syncData(s: VState): void {
   const prevItems = s.items;
   const prevTot = s.tot;
   const prevAk = s.ak;
-  const prevAo = s.ao;
   const prevAi = s.ai;
+  const prevAo = s.me && prevAi >= 0 ? s.me.offsetOf(prevAi) : s.ao;
 
   s.items = items;
   const tot = resolveTotal(s, items);
@@ -933,16 +1048,22 @@ function syncData(s: VState): void {
 
   const del = reconcileLeasesOnData(s, items, ds, tot);
 
+  if (s.me) {
+    if (!s.sp && (tot !== prevTot || items !== prevItems)) {
+      s.me.reset(tot, false, s.p.rs, prevItems, items, s.kp);
+    } else if (s.sp && tot !== prevTot) {
+      s.me.reset(tot, true, s.p.rs);
+    }
+  }
+
   let shiftPx = 0;
   if (!s.sp && !s.gr && prevAk !== undefined && prevAi >= 0 && items !== prevItems) {
     const ni = findKey(s, prevAk, items);
-    if (ni >= 0 && ni !== prevAi) {
-      if (s.me) { s.me.reset(tot, false, s.p.rs, rowsSnap(s)); shiftPx = s.me.offsetOf(ni) - prevAo; }
-      else shiftPx = (ni - prevAi) * s.p.rs;
+    if (ni >= 0) {
+      if (s.me) shiftPx = s.me.offsetOf(ni) - prevAo;
+      else if (ni !== prevAi) shiftPx = (ni - prevAi) * s.p.rs;
       s.ai = ni;
-    } else if (s.me && tot !== prevTot) s.me.reset(tot, false, s.p.rs, rowsSnap(s));
-  } else if (s.me && (tot !== prevTot || s.sp)) {
-    s.me.reset(tot, s.sp, s.p.rs, rowsSnap(s));
+    }
   }
 
   if (!s.gr && s.rows.size > 0) {
@@ -959,7 +1080,7 @@ function syncData(s: VState): void {
         ex.index = g;
         if (ex.instance.scope) { ex.instance.scope.value = items[i]; ex.instance.scope.known = true; }
         s.h.$updateInstance(ex.instance);
-        setRowAriaPosition(ex.element, g, tot, s.ls, s.am);
+        setRowAriaPosition(ex.element, g, tot, s.ls, s.am, s.th);
         remapped.set(g, ex);
       }
     }
@@ -971,21 +1092,21 @@ function syncData(s: VState): void {
   }
 
   if (s.pin && s.p.an === ANCHOR_END) {
-    reconcileViewport(s, true);
+    reconcileViewport(s, true, true);
     scrollToBottom(s);
   } else {
     if (shiftPx !== 0 && !s.pin) {
       const c = relTop(s);
       if (c > 0 || s.p.an === ANCHOR_END) writeTop(s, Math.max(0, c + shiftPx));
     }
-    reconcileViewport(s, true);
+    reconcileViewport(s, true, true);
   }
 
   if (del) recoverFocus(s, del.key, del.idx);
   if (s.sw && hasItem(s, s.sw.i)) {
     const w = s.sw;
     s.sw = null;
-    reconcileViewport(s, true);
+    reconcileViewport(s, true, false);
     w.r(true);
   }
 }
@@ -1023,9 +1144,10 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
     const tc = totalCols(s);
     const colOff = (ci % tc) * s.p.cs;
     const vw = vpW(s);
-    const cl = relLeft(s);
+    const rtl = isElRtl(s);
+    const cl = Math.abs(relLeft(s, rtl));
     if (colOff < cl || colOff + s.p.cs > cl + vw) {
-      writeLeft(s, Math.max(0, colOff - Math.floor((vw - s.p.cs) / 2)));
+      writeLeft(s, Math.max(0, colOff - Math.floor((vw - s.p.cs) / 2)), rtl);
     }
   }
 
@@ -1145,8 +1267,11 @@ function installVirtualRuntime(): void {
       instance.repeats[i] = binding;
 
       if (bm && el.nodeType === 1) {
-        const anc = Array.isArray(plan.sr) ? ((ctx.index.elements[plan.sr[0]] as HTMLElement | undefined) ?? null) : null;
-        adoptSSR(createState(this, binding, plan, el, anc), bm, marker, consumeNextSeed(), ctx.stale);
+        const anc = Array.isArray(plan.sr)
+          ? ((ctx.index.elements[plan.sr[0]] as HTMLElement | undefined) ?? null)
+          : (typeof plan.sr === 'string' ? findEnclosingById(el, plan.sr) : null);
+        const seed = consumeSeedById(readSeedId(anchor, marker?.end ?? null));
+        adoptSSR(createState(this, binding, plan, el, anc), bm, marker, seed, ctx.stale);
       }
     }
   };
@@ -1165,8 +1290,11 @@ function installVirtualRuntime(): void {
       const plan = plans[i];
       const binding = instance.repeats[plan.r];
       if (!binding?.container || binding.container.nodeType !== 1) continue;
-      const anc = Array.isArray(plan.sr) ? ((elements[plan.sr[0]] as HTMLElement | undefined) ?? null) : null;
-      const st = createState(this, binding, plan, binding.container as HTMLElement, anc);
+      const el = binding.container as HTMLElement;
+      const anc = Array.isArray(plan.sr)
+        ? ((elements[plan.sr[0]] as HTMLElement | undefined) ?? null)
+        : (typeof plan.sr === 'string' ? findEnclosingById(el, plan.sr) : null);
+      const st = createState(this, binding, plan, el, anc);
       queueMicrotask(() => { if (!st.dis && this.isConnected) syncData(st); });
     }
     return res;
@@ -1253,14 +1381,32 @@ function installVirtualRuntime(): void {
     origDisconnected.call(this);
   };
 
+  const resolveTarget = (host: VirtualHostElement, target?: number | Element): VState | undefined => {
+    const states = hostStates.get(host);
+    if (!states || states.size === 0) return undefined;
+    if (target === undefined) return states.values().next().value;
+    if (typeof target === 'number') {
+      let idx = 0;
+      for (const s of states) {
+        if (idx === target) return s;
+        idx++;
+      }
+      return undefined;
+    }
+    for (const s of states) {
+      if (s.el === target || s.anc === target) return s;
+    }
+    return undefined;
+  };
+
   proto.$scrollToIndex = function (this: VirtualHostElement, index, opts) {
-    const first = hostStates.get(this)?.values().next().value;
-    return first ? scrollToIdx(first, index, opts) : Promise.resolve(false);
+    const target = resolveTarget(this, opts?.target);
+    return target ? scrollToIdx(target, index, opts) : Promise.resolve(false);
   };
 
   proto.$scrollToKey = function (this: VirtualHostElement, key, opts) {
-    const first = hostStates.get(this)?.values().next().value;
-    return first ? scrollToKey(first, key, opts) : Promise.resolve(false);
+    const target = resolveTarget(this, opts?.target);
+    return target ? scrollToKey(target, key, opts) : Promise.resolve(false);
   };
 }
 

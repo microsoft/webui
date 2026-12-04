@@ -18,7 +18,7 @@ import {
 const styledRoots = new WeakSet<Node>();
 const sharedSheets = new WeakMap<Document, CSSStyleSheet>();
 const politeRegions = new WeakMap<Document, HTMLElement>();
-const SEMANTIC_POS_ROLES = new Set(['option', 'listitem', 'article', 'row']);
+const SEMANTIC_POS_ROLES = new Set(['option', 'listitem', 'article']);
 
 export function rootNodeFor(node: Node): Node {
   let cur: Node = node;
@@ -31,10 +31,15 @@ export function ensureVirtualBaseCss(node: Node): void {
   const doc = node.ownerDocument;
   if (!doc) return;
   const root = rootNodeFor(node);
+  const isDoc = root.nodeType === 9;
+  const isShadow = root.nodeType === 11 && Boolean((root as ShadowRoot).host);
+  // Detached client staging roots (DocumentFragment / staging element) are not
+  // cached so CSS installs once the list attaches to its real Document/ShadowRoot.
+  if (!isDoc && !isShadow) return;
   if (styledRoots.has(root)) return;
   styledRoots.add(root);
 
-  if (root.nodeType === 9) {
+  if (isDoc) {
     if (doc.querySelector('style[data-webui-render-policy],style[data-webui-resource="webui-virtual-ssr"]')) {
       return;
     }
@@ -42,27 +47,25 @@ export function ensureVirtualBaseCss(node: Node): void {
     if (target) appendBaseStyle(doc, target);
     return;
   }
-  if (root.nodeType === 11) {
-    const sr = root as ShadowRoot;
-    if (sr.querySelector('style[data-webui-resource="webui-virtual-ssr"]')) return;
-    if ('adoptedStyleSheets' in sr && typeof CSSStyleSheet === 'function') {
-      try {
-        let sheet = sharedSheets.get(doc);
-        if (!sheet) {
-          sheet = new CSSStyleSheet();
-          sheet.replaceSync(VIRTUAL_BASE_CSS);
-          sharedSheets.set(doc, sheet);
-        }
-        if (!sr.adoptedStyleSheets.includes(sheet)) {
-          sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, sheet];
-        }
-        return;
-      } catch {
-        // Fall back to <style> element.
+  const sr = root as ShadowRoot;
+  if (sr.querySelector('style[data-webui-resource="webui-virtual-ssr"]')) return;
+  if ('adoptedStyleSheets' in sr && typeof CSSStyleSheet === 'function') {
+    try {
+      let sheet = sharedSheets.get(doc);
+      if (!sheet) {
+        sheet = new CSSStyleSheet();
+        sheet.replaceSync(VIRTUAL_BASE_CSS);
+        sharedSheets.set(doc, sheet);
       }
+      if (!sr.adoptedStyleSheets.includes(sheet)) {
+        sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, sheet];
+      }
+      return;
+    } catch {
+      // Fall back to <style> element.
     }
-    appendBaseStyle(doc, sr);
   }
+  appendBaseStyle(doc, sr);
 }
 
 function appendBaseStyle(doc: Document, target: ParentNode): void {
@@ -98,7 +101,7 @@ export function containsAcrossShadow(ancestor: Node, descendant: Node | null): b
 export function createSpacerElement(
   doc: Document,
   plan: VirtualPlanV1,
-  token: 'start' | 'end' | 'gap' | 'grid-start' | 'grid-end',
+  token: 'start' | 'end' | 'gap' | 'grid-start' | 'grid-end' | 'grid-gap',
 ): HTMLElement {
   const tag = plan.ck === CONTAINER_LIST ? 'li' : plan.ck === CONTAINER_TABLE_BODY ? 'tr' : 'div';
   const el = doc.createElement(tag);
@@ -177,18 +180,25 @@ export function extractItemKey(
   return fallbackIndex;
 }
 
-/** Detect whether a row template explicitly authors `aria-setsize` / `aria-posinset`. */
+/**
+ * Detect whether a row/cell template explicitly authors positional ARIA
+ * attributes (`1=aria-setsize`, `2=aria-posinset`, `4=aria-colindex`, `8=aria-rowindex`).
+ */
 export function detectAuthoredAriaPosMask(meta: TemplateBlockMeta | undefined): number {
   if (!meta) return 0;
   let mask = 0;
   if (meta.h.includes('aria-setsize')) mask |= 1;
   if (meta.h.includes('aria-posinset')) mask |= 2;
+  if (meta.h.includes('aria-colindex')) mask |= 4;
+  if (meta.h.includes('aria-rowindex')) mask |= 8;
   const attrs = meta.a;
   if (attrs) {
     for (let i = 0; i < attrs.length; i++) {
       const name = attrs[i][0];
       if (name === 'aria-setsize') mask |= 1;
       else if (name === 'aria-posinset') mask |= 2;
+      else if (name === 'aria-colindex') mask |= 4;
+      else if (name === 'aria-rowindex') mask |= 8;
     }
   }
   return mask;
@@ -200,11 +210,20 @@ export function setRowAriaPosition(
   total: number,
   isListContainer: boolean,
   authoredMask = 0,
+  tableHeaderRows = -1,
 ): void {
-  if (!el || total <= 0 || authoredMask === 3) return;
+  if (!el || total <= 0) return;
   const role = el.getAttribute('role');
   // `role="treeitem"` uses sibling-scoped counts, never flat global list indices.
   if (role === 'treeitem') return;
+  if (tableHeaderRows >= 0 || el.localName === 'tr' || role === 'row') {
+    if ((authoredMask & 8) === 0) {
+      const rowIdx = String((tableHeaderRows >= 0 ? tableHeaderRows : 0) + globalIndex + 1);
+      if (el.getAttribute('aria-rowindex') !== rowIdx) el.setAttribute('aria-rowindex', rowIdx);
+    }
+    return;
+  }
+  if (authoredMask === 3) return;
   if (!isListContainer && (!role || !SEMANTIC_POS_ROLES.has(role))) return;
   if ((authoredMask & 1) === 0) {
     const setSize = String(total);
@@ -225,14 +244,38 @@ export function resolveNonNegativeInt(value: unknown, fallback: number): number 
   return fallback;
 }
 
-export function consumeNextSeed(): VirtualSeedV1 | undefined {
-  if (typeof window === 'undefined') return undefined;
+export function readSeedId(anchor: Comment | null, endMarker: Comment | null): number | null {
+  if (!anchor) return null;
+  for (let c = anchor.nextSibling; c && c !== endMarker; c = c.nextSibling) {
+    if (c.nodeType === 1) {
+      const el = c as Element;
+      const sp = el.getAttribute('data-wv-spacer');
+      if (sp === 'start' || sp === 'grid-start') {
+        const raw = el.getAttribute('data-wv-seed');
+        if (raw !== null) {
+          const parsed = Number(raw);
+          if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+        }
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export function consumeSeedById(seedId: number | null): VirtualSeedV1 | undefined {
+  if (seedId === null || typeof window === 'undefined') return undefined;
   const w = window.__webui as (Record<string, unknown> & { virtualSeeds?: VirtualSeedV1[] }) | undefined;
   const seeds = w?.virtualSeeds;
   if (!Array.isArray(seeds) || seeds.length === 0) return undefined;
-  const seed = seeds.shift();
-  if (seeds.length === 0 && w) delete w.virtualSeeds;
-  return seed;
+  for (let i = 0; i < seeds.length; i++) {
+    if (seeds[i]?.id === seedId) {
+      const seed = seeds.splice(i, 1)[0];
+      if (seeds.length === 0 && w) delete w.virtualSeeds;
+      return seed;
+    }
+  }
+  return undefined;
 }
 
 export function announcePolite(doc: Document, message: string): void {
@@ -273,28 +316,34 @@ export function focusRowElement(el: Element | null, fallbackContainer: HTMLEleme
   fallbackContainer.focus({ preventScroll: true });
 }
 
+/** Iteratively inspect `el` and any open descendant ShadowRoots for active popovers or dialogs. */
 export function hasOpenPopoverOrDialog(el: Element): boolean {
-  try {
-    if (el.matches(':popover-open') || el.querySelector(':popover-open')) return true;
-  } catch {
-    // Ignore engines lacking :popover-open.
-  }
-  if ((el.localName === 'dialog' && (el as HTMLDialogElement).open) || el.querySelector('dialog[open]')) {
-    return true;
-  }
-  const invokers = el.querySelectorAll('[popovertarget]');
-  for (let i = 0; i < invokers.length; i++) {
-    const id = invokers[i].getAttribute('popovertarget');
-    if (!id) continue;
-    const root = rootNodeFor(el) as Document | ShadowRoot;
-    const pop = typeof root.getElementById === 'function' ? root.getElementById(id) : null;
-    if (pop) {
-      try {
-        if (pop.matches(':popover-open')) return true;
-      } catch {
-        // Ignore.
+  const stack: Element[] = [el];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    try {
+      if (cur.matches(':popover-open')) return true;
+    } catch {
+      // Ignore engines lacking :popover-open.
+    }
+    if (cur.localName === 'dialog' && (cur as HTMLDialogElement).open) return true;
+    const targetId = cur.getAttribute('popovertarget');
+    if (targetId) {
+      const root = rootNodeFor(cur) as Document | ShadowRoot;
+      const pop = typeof root.getElementById === 'function' ? root.getElementById(targetId) : null;
+      if (pop) {
+        try {
+          if (pop.matches(':popover-open')) return true;
+        } catch {
+          // Ignore.
+        }
       }
     }
+    const sr = cur.shadowRoot;
+    if (sr) {
+      for (let c = sr.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
+    }
+    for (let c = cur.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
   }
   return false;
 }

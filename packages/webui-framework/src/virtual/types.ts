@@ -120,8 +120,17 @@ export interface RenderedRow {
 }
 
 export interface MeasuredEngine {
-  /** Reset/resize for a new total item count `n` and optional surviving row map. */
-  reset(total: number, sparse: boolean, estimate: number, materialized?: readonly RenderedRow[]): void;
+  /** Reset/resize for a new total item count `n`, preserving prior measurements by surviving keyed indices. */
+  reset(
+    total: number,
+    sparse: boolean,
+    estimate: number,
+    prevItems?: readonly unknown[],
+    nextItems?: readonly unknown[],
+    keyPath?: string,
+  ): void;
+  /** Prune departed sparse deviations before spacer writes; returns delta above `anchorIndex`. */
+  pruneSparse(keepIndices: ReadonlySet<number>, anchorIndex: number): number;
   /** Observe all currently materialized row elements (and unobserve departed ones). */
   syncObserved(
     doc: Document,
@@ -166,20 +175,15 @@ export interface RailState {
   logicalOriginPx: number;
   lastPhysicalScrollTop: number;
   lastInputKind: 0 | 1;
+  thumbDragging: boolean;
+  /** Explicitly mark scrollbar thumb drag interaction start/end. */
+  setThumbDragging(active: boolean): void;
   /** Advance rail once per scroll frame: resolves logicalScrollTop and rebases if needed. */
   beginFrame(
     physicalScrollTop: number,
     viewportHeight: number,
     totalLogicalPx: number,
   ): RailFrameResult;
-  /** Compute logical scroll position and physical spacer heights in one call (helper/oracle). */
-  sync(
-    physicalScrollTop: number,
-    viewportHeight: number,
-    totalLogicalPx: number,
-    windowStartPx: number,
-    windowEndPx: number,
-  ): RailRebaseResult;
   scrollToLogical(
     targetLogicalScrollTop: number,
     viewportHeight: number,
@@ -188,7 +192,6 @@ export interface RailState {
     windowEndPx: number,
   ): RailRebaseResult;
   toPhysicalOffset(logicalPx: number): number;
-  reset(): void;
 }
 
 export interface RailEngineFactory {
@@ -232,13 +235,9 @@ export interface GridStrategy {
     blockMeta: TemplateBlockMeta,
     items: readonly unknown[],
     staleMarkers: Node[],
-  ): {
-    startSpacer: Element;
-    endSpacer: Element;
-    cells: Map<number, RenderedRow>;
-    rowWrappers: Map<number, HTMLElement>;
-    window: GridViewportResult;
-  };
+    authoredCellMask: number,
+    authoredContainerMask: number,
+  ): [Element, Element, Map<number, RenderedRow>, Map<number, HTMLElement>, GridViewportResult];
   reconcile(
     host: VirtualHostElement,
     binding: RepeatBinding,
@@ -246,6 +245,7 @@ export interface GridStrategy {
     container: HTMLElement,
     startSpacer: Element,
     endSpacer: Element,
+    gapSpacers: Element[],
     items: readonly unknown[],
     dataStart: number,
     totalItems: number,
@@ -254,6 +254,9 @@ export interface GridStrategy {
     cells: Map<number, RenderedRow>,
     rowWrappers: Map<number, HTMLElement>,
     leasedKeys: ReadonlySet<RepeatKey>,
-  ): void;
+    dataChanged: boolean,
+    authoredCellMask: number,
+    authoredContainerMask: number,
+  ): [number, number];
   dispose(container: HTMLElement, rowWrappers: Map<number, HTMLElement>): void;
 }

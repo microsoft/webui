@@ -1952,9 +1952,6 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
         container_kind: VirtualContainerKind::VirtualContainerBlock as i32,
         count_path: "total".to_string(),
         start_path: "offset".to_string(),
-        needs_rail: true,
-        key_path: "id".to_string(),
-        has_key: true,
         ..Default::default()
     };
     let mut fragments = HashMap::new();
@@ -2045,10 +2042,11 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
         webui_handler_destroy(handler);
 
         assert_eq!(ffi_out, rust_out);
-        assert!(ffi_out.contains("data-wv-spacer=\"start\""));
+        assert!(ffi_out.contains("data-wv-spacer=\"start\" data-wv-seed=\"0\""));
         assert!(ffi_out.contains("Row 250</div>"));
-        assert!(ffi_out
-            .contains("\"virtualSeeds\":[{\"v\":1,\"start\":250,\"count\":2,\"total\":100000"));
+        assert!(ffi_out.contains(
+            "\"virtualSeeds\":[{\"v\":1,\"id\":0,\"start\":250,\"count\":2,\"total\":100000"
+        ));
         assert!(ffi_out.contains(&format!("nonce=\"{nonce_str}\"")));
     }
 }

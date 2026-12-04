@@ -25,6 +25,12 @@ export class SegmentedRail implements RailState {
   logicalOriginPx = 0;
   lastPhysicalScrollTop = 0;
   lastInputKind: 0 | 1 = 0;
+  thumbDragging = false;
+
+  setThumbDragging(active: boolean): void {
+    this.thumbDragging = active;
+    if (active) this.lastInputKind = 1;
+  }
 
   beginFrame(
     physicalScrollTop: number,
@@ -48,7 +54,18 @@ export class SegmentedRail implements RailState {
     const clampedPhys = Math.max(0, Math.min(maxPhysicalScroll, physicalScrollTop));
     const jumpDelta = Math.abs(clampedPhys - this.lastPhysicalScrollTop);
 
-    // Detect discontinuous scrollbar thumb drag (> 2 * viewportHeight in one tick without wheel/key).
+    // Explicit scrollbar thumb drag maps 0%..100% proportionally across the full
+    // dataset without rebasing the physical thumb under the user's pointer.
+    if (this.thumbDragging) {
+      const ratio = clampedPhys / maxPhysicalScroll;
+      const logicalScrollTop = Math.max(0, Math.min(maxLogicalScroll, ratio * maxLogicalScroll));
+      this.logicalOriginPx = clampOrigin(logicalScrollTop - clampedPhys, totalLogicalPx);
+      this.lastPhysicalScrollTop = clampedPhys;
+      this.lastInputKind = 1;
+      return { logicalScrollTop, physicalScrollTop: clampedPhys, rebased: false };
+    }
+
+    // Discontinuous scrollbar track click (> 2 * viewportHeight in one tick without wheel/key).
     const isThumbJump = jumpDelta > vpH * 2 && this.lastInputKind !== 0;
     let logicalScrollTop: number;
     let rebased = false;
@@ -81,34 +98,6 @@ export class SegmentedRail implements RailState {
     this.lastPhysicalScrollTop = nextPhys;
     this.lastInputKind = 1;
     return { logicalScrollTop, physicalScrollTop: nextPhys, rebased };
-  }
-
-  sync(
-    physicalScrollTop: number,
-    viewportHeight: number,
-    totalLogicalPx: number,
-    windowStartPx: number,
-    windowEndPx: number,
-  ): RailRebaseResult {
-    const frame = this.beginFrame(physicalScrollTop, viewportHeight, totalLogicalPx);
-    if (totalLogicalPx <= SAFE_NATIVE_EXTENT_PX) {
-      const topPx = Math.max(0, windowStartPx);
-      const bottomPx = Math.max(0, totalLogicalPx - Math.max(topPx, windowEndPx));
-      return {
-        ...frame,
-        physicalTopPx: topPx,
-        physicalBottomPx: bottomPx,
-        physicalTotalPx: totalLogicalPx,
-      };
-    }
-    const physStart = this.toPhysicalOffset(windowStartPx);
-    const physEnd = Math.max(physStart, this.toPhysicalOffset(windowEndPx));
-    return {
-      ...frame,
-      physicalTopPx: physStart,
-      physicalBottomPx: Math.max(0, SAFE_NATIVE_EXTENT_PX - physEnd),
-      physicalTotalPx: SAFE_NATIVE_EXTENT_PX,
-    };
   }
 
   scrollToLogical(
@@ -156,12 +145,6 @@ export class SegmentedRail implements RailState {
 
   toPhysicalOffset(logicalPx: number): number {
     return Math.max(0, Math.min(SAFE_NATIVE_EXTENT_PX, logicalPx - this.logicalOriginPx));
-  }
-
-  reset(): void {
-    this.logicalOriginPx = 0;
-    this.lastPhysicalScrollTop = 0;
-    this.lastInputKind = 0;
   }
 }
 

@@ -387,14 +387,8 @@ message VirtualRepeatConfig {
   uint32 columns_literal = 8;
   string count_path = 9;
   string start_path = 10;
-  uint32 overscan = 11;
-  bool has_overscan = 12;
-  ConditionExpr sticky_condition = 13;
-  bool pure_flat_row = 14;
-  bool needs_rail = 15;
-  string key_path = 16;
-  bool has_key = 17;
-  bool is_aria_grid = 18;
+  ConditionExpr sticky_condition = 11;
+  bool is_aria_grid = 12;
 }
 
 // Loop directive iterating over a collection.

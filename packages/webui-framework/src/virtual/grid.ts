@@ -20,6 +20,7 @@ import {
   moveInstanceAfter,
   moveNodeBefore,
   registerGridStrategy,
+  setSpacerHeight,
 } from './fixed.js';
 import {
   DEFAULT_REST_OVERSCAN,
@@ -29,6 +30,14 @@ import {
   type RenderedRow,
   type VirtualHostElement,
 } from './types.js';
+
+function setStyle(el: HTMLElement, prop: 'inlineSize' | 'blockSize' | 'paddingInlineStart' | 'paddingInlineEnd' | 'marginInlineStart' | 'display' | 'gridTemplateColumns' | 'gridTemplateRows' | 'gridRowStart' | 'gridColumnStart', val: string): void {
+  if (el.style[prop] !== val) el.style[prop] = val;
+}
+
+function setAttr(el: Element, name: string, val: string): void {
+  if (el.getAttribute(name) !== val) el.setAttribute(name, val);
+}
 
 function computeGridWindow(
   plan: VirtualPlanV1,
@@ -44,42 +53,22 @@ function computeGridWindow(
 ): GridViewportResult {
   const safeCols = Math.max(1, totalCols);
   const totalRows = Math.ceil(totalItems / safeCols);
-  const rowSize = plan.rs;
-  const colSize = plan.cs ?? rowSize;
-
+  const rs = plan.rs;
+  const cs = plan.cs ?? rs;
   let rowStart = 0;
   let rowEnd = 0;
   if (totalRows > 0) {
-    const visRowStart = Math.max(0, Math.floor(scrollTop / rowSize));
-    const visRowEnd = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / rowSize));
-    rowStart = Math.max(0, visRowStart - rowOverscanBefore);
-    rowEnd = Math.min(totalRows, visRowEnd + rowOverscanAfter);
+    rowStart = Math.max(0, Math.floor(scrollTop / rs) - rowOverscanBefore);
+    rowEnd = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / rs) + rowOverscanAfter);
   }
-
-  // Normalize horizontal logical offset for RTL scroll containers.
-  const logicalScrollInline = isRtl ? Math.abs(scrollLeft) : Math.max(0, scrollLeft);
-  const colOverscan = plan.ov !== undefined ? Math.min(8, plan.ov) : DEFAULT_REST_OVERSCAN;
-  const visColStart = Math.max(0, Math.floor(logicalScrollInline / colSize));
-  const visColEnd = Math.min(safeCols, Math.ceil((logicalScrollInline + viewportWidth) / colSize));
-  const colStart = Math.max(0, visColStart - colOverscan);
-  const colEnd = Math.min(safeCols, visColEnd + colOverscan);
-
-  const topPx = rowStart * rowSize;
-  const bottomPx = Math.max(0, (totalRows - rowEnd) * rowSize);
-  const inlineStartPx = colStart * colSize;
-  const inlineEndPx = Math.max(0, (safeCols - colEnd) * colSize);
-
+  const inline = isRtl ? Math.abs(scrollLeft) : Math.max(0, scrollLeft);
+  const co = plan.ov !== undefined ? Math.min(8, plan.ov) : DEFAULT_REST_OVERSCAN;
+  const colStart = Math.max(0, Math.floor(inline / cs) - co);
+  const colEnd = Math.min(safeCols, Math.ceil((inline + viewportWidth) / cs) + co);
   return {
-    rowStart,
-    rowEnd,
-    colStart,
-    colEnd,
-    totalRows,
-    totalCols: safeCols,
-    topPx,
-    bottomPx,
-    inlineStartPx,
-    inlineEndPx,
+    rowStart, rowEnd, colStart, colEnd, totalRows, totalCols: safeCols,
+    topPx: rowStart * rs, bottomPx: Math.max(0, (totalRows - rowEnd) * rs),
+    inlineStartPx: colStart * cs, inlineEndPx: Math.max(0, (safeCols - colEnd) * cs),
   };
 }
 
@@ -87,349 +76,419 @@ function applyContainerGridStyles(
   container: HTMLElement,
   startSpacer: Element,
   plan: VirtualPlanV1,
-  window: GridViewportResult,
-  isSelfScrolling: boolean,
+  win: GridViewportResult,
+  selfScroll: boolean,
+  acMask: number,
+  hasLead: boolean,
+  hasTrail: boolean,
 ): void {
-  const colSize = plan.cs ?? plan.rs;
-  const colCount = Math.max(1, window.colEnd - window.colStart);
-  const isAriaGrid = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
-
-  // Set exact scrollable inline extent on the inert block spacer so scrollWidth
-  // stays `totalCols * colSize` without distorting `container.clientWidth` when
-  // the grid container itself is the scrollport.
-  const spacerEl = startSpacer as HTMLElement;
-  if (isSelfScrolling) {
-    if (container.style.paddingInlineStart) container.style.paddingInlineStart = '';
-    if (container.style.paddingInlineEnd) container.style.paddingInlineEnd = '';
-    const fullInline = `${window.totalCols * colSize}px`;
-    if (spacerEl.style.inlineSize !== fullInline) spacerEl.style.inlineSize = fullInline;
+  const cs = plan.cs ?? plan.rs;
+  const cols = Math.max(1, win.colEnd - win.colStart);
+  const sp = startSpacer as HTMLElement;
+  if (selfScroll) {
+    setStyle(container, 'paddingInlineStart', '');
+    setStyle(container, 'paddingInlineEnd', '');
+    setStyle(sp, 'inlineSize', `${win.totalCols * cs}px`);
   } else {
-    const padStart = `${window.inlineStartPx}px`;
-    const padEnd = `${window.inlineEndPx}px`;
-    if (container.style.paddingInlineStart !== padStart) container.style.paddingInlineStart = padStart;
-    if (container.style.paddingInlineEnd !== padEnd) container.style.paddingInlineEnd = padEnd;
-    const remInline = `${Math.max(0, window.totalCols * colSize - window.inlineStartPx)}px`;
-    if (spacerEl.style.inlineSize !== remInline) spacerEl.style.inlineSize = remInline;
+    setStyle(container, 'paddingInlineStart', `${win.inlineStartPx}px`);
+    setStyle(container, 'paddingInlineEnd', `${win.inlineEndPx}px`);
+    setStyle(sp, 'inlineSize', `${Math.max(0, win.totalCols * cs - win.inlineStartPx)}px`);
   }
-
-  if (isAriaGrid) {
-    if (container.getAttribute('aria-rowcount') !== String(window.totalRows)) {
-      container.setAttribute('aria-rowcount', String(window.totalRows));
-    }
-    if (container.getAttribute('aria-colcount') !== String(window.totalCols)) {
-      container.setAttribute('aria-colcount', String(window.totalCols));
-    }
+  if ((plan.fl & FLAG_IS_ARIA_GRID) !== 0) {
+    if ((acMask & 1) === 0) setAttr(container, 'aria-rowcount', String(win.totalRows));
+    if ((acMask & 2) === 0) setAttr(container, 'aria-colcount', String(win.totalCols));
   } else {
-    if (container.style.display !== 'grid') container.style.display = 'grid';
-    const colsTemplate = isSelfScrolling && window.inlineStartPx > 0
-      ? `${window.inlineStartPx}px repeat(${colCount}, ${colSize}px) ${window.inlineEndPx}px`
-      : `repeat(${colCount}, ${colSize}px)`;
-    if (container.style.gridTemplateColumns !== colsTemplate) {
-      container.style.gridTemplateColumns = colsTemplate;
-    }
+    setStyle(container, 'display', 'grid');
+    let tpl = `repeat(${cols}, ${cs}px)`;
+    if (selfScroll && (win.inlineStartPx > 0 || hasLead)) tpl = `${win.inlineStartPx}px ${tpl}`;
+    if (selfScroll && (win.inlineEndPx > 0 || hasTrail)) tpl = `${tpl} ${win.inlineEndPx}px`;
+    setStyle(container, 'gridTemplateColumns', tpl);
   }
 }
 
-function styleAriaRowWrapper(
+function styleAriaRow(
   rowEl: HTMLElement,
-  rowIndex: number,
-  colCount: number,
-  colSize: number,
-  rowSize: number,
-  marginInlineStartPx: number,
-): void {
-  const rowNum = String(rowIndex + 1);
-  if (rowEl.getAttribute('aria-rowindex') !== rowNum) rowEl.setAttribute('aria-rowindex', rowNum);
-  if (rowEl.style.display !== 'grid') rowEl.style.display = 'grid';
-  const tpl = `repeat(${Math.max(1, colCount)}, ${colSize}px)`;
-  if (rowEl.style.gridTemplateColumns !== tpl) rowEl.style.gridTemplateColumns = tpl;
-  const w = `${Math.max(1, colCount) * colSize}px`;
-  if (rowEl.style.inlineSize !== w) rowEl.style.inlineSize = w;
-  const h = `${rowSize}px`;
-  if (rowEl.style.blockSize !== h) rowEl.style.blockSize = h;
-  const mis = marginInlineStartPx > 0 ? `${marginInlineStartPx}px` : '0px';
-  if (rowEl.style.marginInlineStart !== mis) rowEl.style.marginInlineStart = mis;
+  r: number,
+  colStart: number,
+  colEnd: number,
+  cs: number,
+  rs: number,
+  selfScroll: boolean,
+  winInlineStartPx: number,
+  offCols: readonly number[],
+): number {
+  setAttr(rowEl, 'aria-rowindex', String(r + 1));
+  setStyle(rowEl, 'display', 'grid');
+  setStyle(rowEl, 'blockSize', `${rs}px`);
+  let minCol = colStart;
+  let maxCol = colEnd - 1;
+  for (let i = 0; i < offCols.length; i++) {
+    if (offCols[i] < minCol) minCol = offCols[i];
+    if (offCols[i] > maxCol) maxCol = offCols[i];
+  }
+  const span = Math.max(1, maxCol - minCol + 1);
+  setStyle(rowEl, 'gridTemplateColumns', `repeat(${span}, ${cs}px)`);
+  setStyle(rowEl, 'inlineSize', `${span * cs}px`);
+  const misPx = offCols.length > 0
+    ? (selfScroll ? minCol * cs : (minCol - colStart) * cs)
+    : (selfScroll ? winInlineStartPx : 0);
+  setStyle(rowEl, 'marginInlineStart', `${misPx}px`);
+  return minCol;
+}
+
+function hydrateCell(
+  host: VirtualHostElement,
+  binding: RepeatBinding,
+  blockMeta: TemplateBlockMeta,
+  parent: HTMLElement,
+  marker: Comment,
+  boundary: Node | null,
+  globalIdx: number,
+  colIdx: number,
+  itemVal: unknown,
+  keyPath: string | undefined,
+  isAriaGrid: boolean,
+  amMask: number,
+): RenderedRow {
+  const inst = host.$hydrate(parent, blockMeta, {
+    name: binding.itemVar, value: itemVal, parent: binding.scope, known: itemVal !== undefined,
+  }, marker, boundary);
+  inst.parent = binding.owner;
+  const el = firstRowElement(inst);
+  if (isAriaGrid && el && (amMask & 4) === 0) setAttr(el, 'aria-colindex', String(colIdx + 1));
+  return { index: globalIdx, key: extractItemKey(itemVal, keyPath, globalIdx), instance: inst, element: el };
 }
 
 const gridStrategyImpl: GridStrategy = {
   computeWindow: computeGridWindow,
 
-  adoptSSR(
-    host: VirtualHostElement,
-    binding: RepeatBinding,
-    plan: VirtualPlanV1,
-    seed: VirtualSeedV1 | undefined,
-    container: HTMLElement,
-    anchor: Comment,
-    endMarker: Comment | null,
-    blockMeta: TemplateBlockMeta,
-    items: readonly unknown[],
-    staleMarkers: Node[],
-  ) {
+  adoptSSR(host, binding, plan, seed, container, anchor, endMarker, blockMeta, items, staleMarkers, amMask, acMask) {
     const doc = host.ownerDocument;
-    const isAriaGrid = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
-    const totalCols = seed?.grid ? seed.grid[2] : (typeof plan.cp === 'number' ? plan.cp : 1);
+    const isAria = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
+    const totalCols = Math.max(1, seed?.grid ? seed.grid[2] : (typeof plan.cp === 'number' ? plan.cp : 1));
     const colStart = seed?.grid ? seed.grid[0] : 0;
     const colCount = seed?.grid ? seed.grid[1] : totalCols;
+    const colEnd = colStart + colCount;
     const totalItems = seed?.total ?? items.length;
     const startIdx = seed?.start ?? 0;
-    const rowStart = Math.floor(startIdx / Math.max(1, totalCols));
-
-    let foundStart: Element | null = null;
-    let foundEnd: Element | null = null;
-    const cells = new Map<number, RenderedRow>();
-    const rowWrappers = new Map<number, HTMLElement>();
+    const rowStart = Math.floor(startIdx / totalCols);
+    const isSparse = plan.ct !== undefined;
+    const avail = isSparse ? Math.min(items.length, Math.max(0, totalItems - startIdx)) : Math.max(0, totalItems - startIdx);
+    const sliceEnd = startIdx + avail;
     const keyPath = binding.keyState?.path;
 
-    let cursor: ChildNode | null = anchor.nextSibling;
-    const flatItemMarkers: Comment[] = [];
+    let fStart: Element | null = null;
+    let fEnd: Element | null = null;
+    const cells = new Map<number, RenderedRow>();
+    const rowWrappers = new Map<number, HTMLElement>();
+    const flatMarkers: Comment[] = [];
 
-    while (cursor && cursor !== endMarker) {
-      if (cursor.nodeType === 1) {
-        const el = cursor as HTMLElement;
+    for (let cur = anchor.nextSibling; cur && cur !== endMarker; cur = cur.nextSibling) {
+      if (cur.nodeType === 1) {
+        const el = cur as HTMLElement;
         const sp = el.getAttribute('data-wv-spacer');
-        if (sp === 'grid-start' || sp === 'start') {
-          foundStart = el;
-        } else if (sp === 'grid-end' || sp === 'end') {
-          foundEnd = el;
-        } else if (isAriaGrid && el.hasAttribute('data-wv-row')) {
-          const rowIdx = Number(el.getAttribute('data-wv-row'));
-          rowWrappers.set(rowIdx, el);
-          const rowMarkers: Comment[] = [];
-          let child = el.firstChild;
-          while (child) {
-            if (child.nodeType === 8 && (child as Comment).data === 'wi') {
-              rowMarkers.push(child as Comment);
-            }
-            child = child.nextSibling;
+        if (sp === 'grid-start' || sp === 'start') fStart = el;
+        else if (sp === 'grid-end' || sp === 'end') fEnd = el;
+        else if (isAria && el.hasAttribute('data-wv-row')) {
+          const r = Number(el.getAttribute('data-wv-row'));
+          rowWrappers.set(r, el);
+          const rm: Comment[] = [];
+          for (let ch = el.firstChild; ch; ch = ch.nextSibling) {
+            if (ch.nodeType === 8 && (ch as Comment).data === 'wi') rm.push(ch as Comment);
           }
-          for (let c = 0; c < rowMarkers.length; c++) {
-            const globalIdx = rowIdx * totalCols + colStart + c;
-            const localIdx = plan.ct ? globalIdx - startIdx : globalIdx;
-            const itemVal = localIdx >= 0 && localIdx < items.length ? items[localIdx] : undefined;
-            const scope: ScopeFrame = {
-              name: binding.itemVar,
-              value: itemVal,
-              parent: binding.scope,
-              known: itemVal !== undefined,
-            };
-            const boundary = c + 1 < rowMarkers.length ? rowMarkers[c + 1] : null;
-            const inst = host.$hydrate(el, blockMeta, scope, rowMarkers[c], boundary);
-            inst.parent = binding.owner;
-            const cellEl = firstRowElement(inst);
-            if (cellEl) cellEl.setAttribute('aria-colindex', String(colStart + c + 1));
-            const key = extractItemKey(itemVal, keyPath, globalIdx);
-            cells.set(globalIdx, { index: globalIdx, key, instance: inst, element: cellEl });
-            staleMarkers.push(rowMarkers[c]);
+          const c0 = Math.max(r * totalCols + colStart, startIdx);
+          for (let k = 0; k < rm.length; k++) {
+            const g = c0 + k;
+            const l = isSparse ? g - startIdx : g;
+            cells.set(g, hydrateCell(host, binding, blockMeta, el, rm[k], k + 1 < rm.length ? rm[k + 1] : null, g, g - r * totalCols, l >= 0 && l < items.length ? items[l] : undefined, keyPath, true, amMask));
+            staleMarkers.push(rm[k]);
           }
-          styleAriaRowWrapper(el, rowIdx, colCount, plan.cs ?? plan.rs, plan.rs, plan.sr === 0 ? (seed?.grid ? seed.grid[3] : 0) : 0);
+          styleAriaRow(el, r, colStart, colEnd, plan.cs ?? plan.rs, plan.rs, plan.sr === 0, seed?.grid ? seed.grid[3] : 0, []);
         }
-      } else if (!isAriaGrid && cursor.nodeType === 8 && (cursor as Comment).data === 'wi') {
-        flatItemMarkers.push(cursor as Comment);
-      }
-      cursor = cursor.nextSibling;
-    }
-
-    if (!isAriaGrid && flatItemMarkers.length > 0) {
-      for (let i = 0; i < flatItemMarkers.length; i++) {
-        const rOff = Math.floor(i / Math.max(1, colCount));
-        const cOff = i % Math.max(1, colCount);
-        const globalIdx = (rowStart + rOff) * totalCols + colStart + cOff;
-        const localIdx = plan.ct ? globalIdx - startIdx : globalIdx;
-        const itemVal = localIdx >= 0 && localIdx < items.length ? items[localIdx] : undefined;
-        const scope: ScopeFrame = {
-          name: binding.itemVar,
-          value: itemVal,
-          parent: binding.scope,
-          known: itemVal !== undefined,
-        };
-        const boundary: Node | null = i + 1 < flatItemMarkers.length
-          ? flatItemMarkers[i + 1]
-          : (foundEnd ?? endMarker);
-        const inst = host.$hydrate(container, blockMeta, scope, flatItemMarkers[i], boundary);
-        inst.parent = binding.owner;
-        const cellEl = firstRowElement(inst);
-        const key = extractItemKey(itemVal, keyPath, globalIdx);
-        cells.set(globalIdx, { index: globalIdx, key, instance: inst, element: cellEl });
-        staleMarkers.push(flatItemMarkers[i]);
+      } else if (!isAria && cur.nodeType === 8 && (cur as Comment).data === 'wi') {
+        flatMarkers.push(cur as Comment);
       }
     }
 
-    const startSpacer = foundStart ?? createSpacerElement(doc, plan, 'grid-start');
-    const endSpacer = foundEnd ?? createSpacerElement(doc, plan, 'grid-end');
-    if (!foundStart) moveNodeBefore(container, startSpacer, anchor.nextSibling);
-    if (!foundEnd) moveNodeBefore(container, endSpacer, endMarker && endMarker.parentNode === container ? endMarker : null);
+    if (!isAria && flatMarkers.length > 0) {
+      let m = 0;
+      const totalRows = Math.ceil(totalItems / totalCols);
+      for (let r = rowStart; r < totalRows && m < flatMarkers.length; r++) {
+        const c0 = Math.max(r * totalCols + colStart, startIdx);
+        const c1 = Math.min(r * totalCols + colEnd, sliceEnd);
+        for (let g = c0; g < c1 && m < flatMarkers.length; g++, m++) {
+          const l = isSparse ? g - startIdx : g;
+          cells.set(g, hydrateCell(host, binding, blockMeta, container, flatMarkers[m], m + 1 < flatMarkers.length ? flatMarkers[m + 1] : (fEnd ?? endMarker), g, g - r * totalCols, l >= 0 && l < items.length ? items[l] : undefined, keyPath, false, amMask));
+          staleMarkers.push(flatMarkers[m]);
+        }
+      }
+    }
 
-    const totalRows = Math.ceil(totalItems / Math.max(1, totalCols));
-    const renderedRows = colCount > 0 ? Math.ceil(cells.size / colCount) : 0;
+    const ss = fStart ?? createSpacerElement(doc, plan, 'grid-start');
+    const es = fEnd ?? createSpacerElement(doc, plan, 'grid-end');
+    if (!fStart) moveNodeBefore(container, ss, anchor.nextSibling);
+    if (!fEnd) moveNodeBefore(container, es, endMarker && endMarker.parentNode === container ? endMarker : null);
+
+    const totalRows = Math.ceil(totalItems / totalCols);
+    const rRows = isAria ? rowWrappers.size : (avail > 0 ? Math.min(totalRows - rowStart, Math.ceil((sliceEnd - rowStart * totalCols) / totalCols)) : 0);
     const win: GridViewportResult = {
-      rowStart,
-      rowEnd: Math.min(totalRows, rowStart + renderedRows),
-      colStart,
-      colEnd: Math.min(totalCols, colStart + colCount),
-      totalRows,
-      totalCols,
+      rowStart, rowEnd: Math.min(totalRows, rowStart + rRows), colStart, colEnd: Math.min(totalCols, colEnd),
+      totalRows, totalCols,
       topPx: seed?.topPx ?? rowStart * plan.rs,
-      bottomPx: seed?.bottomPx ?? Math.max(0, (totalRows - rowStart - renderedRows) * plan.rs),
+      bottomPx: seed?.bottomPx ?? Math.max(0, (totalRows - rowStart - rRows) * plan.rs),
       inlineStartPx: seed?.grid ? seed.grid[3] : colStart * (plan.cs ?? plan.rs),
-      inlineEndPx: seed?.grid ? seed.grid[4] : Math.max(0, (totalCols - colStart - colCount) * (plan.cs ?? plan.rs)),
+      inlineEndPx: seed?.grid ? seed.grid[4] : Math.max(0, (totalCols - colEnd) * (plan.cs ?? plan.rs)),
     };
-    applyContainerGridStyles(container, startSpacer, plan, win, plan.sr === 0);
-    return { startSpacer, endSpacer, cells, rowWrappers, window: win };
+    applyContainerGridStyles(container, ss, plan, win, plan.sr === 0, acMask, false, false);
+    return [ss, es, cells, rowWrappers, win];
   },
 
   reconcile(
-    host: VirtualHostElement,
-    binding: RepeatBinding,
-    plan: VirtualPlanV1,
-    container: HTMLElement,
-    startSpacer: Element,
-    endSpacer: Element,
-    items: readonly unknown[],
-    dataStart: number,
-    totalItems: number,
-    totalCols: number,
-    win: GridViewportResult,
-    cells: Map<number, RenderedRow>,
-    rowWrappers: Map<number, HTMLElement>,
-    leasedKeys: ReadonlySet<RepeatKey>,
-  ): void {
+    host, binding, plan, container, startSpacer, endSpacer, gapSpacers,
+    items, dataStart, totalItems, totalCols, win, cells, rowWrappers,
+    leasedKeys, dataChanged, amMask, acMask,
+  ) {
     const isSparse = plan.ct !== undefined;
-    const isAriaGrid = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
-    const colSize = plan.cs ?? plan.rs;
+    const isAria = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
+    const cs = plan.cs ?? plan.rs;
     const keyPath = binding.keyState?.path;
+    const selfScroll = plan.sr === 0;
 
-    const isSelfScrolling = plan.sr === 0;
-    applyContainerGridStyles(container, startSpacer, plan, win, isSelfScrolling);
+    let byKey: Map<RepeatKey, RenderedRow> | null = null;
+    if (dataChanged && cells.size > 0) {
+      byKey = new Map<RepeatKey, RenderedRow>();
+      for (const row of cells.values()) byKey.set(row.key, row);
+      cells.clear();
+    }
 
-    // Determine exact desired set of global cell indices in strictly ascending row-major order.
     const desired = new Set<number>();
-    const activeRows: number[] = [];
     for (let r = win.rowStart; r < win.rowEnd; r++) {
-      let rowHasCell = false;
       for (let c = win.colStart; c < win.colEnd; c++) {
         const idx = r * totalCols + c;
         if (idx >= totalItems) break;
-        const localIdx = isSparse ? idx - dataStart : idx;
-        if (localIdx < 0 || localIdx >= items.length) continue;
-        desired.add(idx);
-        rowHasCell = true;
-      }
-      if (rowHasCell) activeRows.push(r);
-    }
-
-    // Remove departed non-leased cells.
-    for (const [idx, row] of cells) {
-      if (!desired.has(idx) && !leasedKeys.has(row.key)) {
-        host.$removeInstance(row.instance);
-        cells.delete(idx);
+        const l = isSparse ? idx - dataStart : idx;
+        if (l >= 0 && l < items.length) desired.add(idx);
       }
     }
 
-    // Helper to get or create a cell instance inside `parentNode`.
-    const ensureCell = (globalIdx: number, colIdx: number, parentNode: HTMLElement): RenderedRow | null => {
-      const localIdx = isSparse ? globalIdx - dataStart : globalIdx;
-      if (localIdx < 0 || localIdx >= items.length) return null;
-      const itemVal = items[localIdx];
-      const existing = cells.get(globalIdx);
-      if (existing) {
-        if (existing.instance.scope) {
-          existing.instance.scope.value = itemVal;
-          existing.instance.scope.known = true;
-        }
-        host.$updateInstance(existing.instance);
-        if (isAriaGrid && existing.element) {
-          const colNum = String(colIdx + 1);
-          if (existing.element.getAttribute('aria-colindex') !== colNum) {
-            existing.element.setAttribute('aria-colindex', colNum);
-          }
-        }
-        return existing;
+    if (!byKey) {
+      for (const [idx, row] of cells) {
+        if (!desired.has(idx) && !leasedKeys.has(row.key)) { host.$removeInstance(row.instance); cells.delete(idx); }
       }
-      const scope: ScopeFrame = {
-        name: binding.itemVar,
-        value: itemVal,
-        parent: binding.scope,
-        known: true,
-      };
-      const inst = host.$createBlockInstance(binding.blockIndex, scope, binding.owner, parentNode);
+    }
+
+    const ensureCell = (g: number, c: number, parent: HTMLElement): RenderedRow | null => {
+      const l = isSparse ? g - dataStart : g;
+      if (l < 0 || l >= items.length) return null;
+      const val = items[l];
+      const key = extractItemKey(val, keyPath, g);
+      let row = byKey ? byKey.get(key) : cells.get(g);
+      if (row) {
+        if (byKey) {
+          byKey.delete(key);
+          row.index = g;
+          if (row.instance.scope) { row.instance.scope.value = val; row.instance.scope.known = true; }
+          host.$updateInstance(row.instance);
+          cells.set(g, row);
+        }
+        if (isAria && row.element && (amMask & 4) === 0) setAttr(row.element, 'aria-colindex', String(c + 1));
+        return row;
+      }
+      const inst = host.$createBlockInstance(binding.blockIndex, { name: binding.itemVar, value: val, parent: binding.scope, known: true }, binding.owner, parent);
       if (!inst) return null;
       const el = firstRowElement(inst);
-      if (isAriaGrid && el) el.setAttribute('aria-colindex', String(colIdx + 1));
-      const key = extractItemKey(itemVal, keyPath, globalIdx);
-      const created: RenderedRow = { index: globalIdx, key, instance: inst, element: el };
-      cells.set(globalIdx, created);
-      return created;
+      if (isAria && el && (amMask & 4) === 0) setAttr(el, 'aria-colindex', String(c + 1));
+      row = { index: g, key, instance: inst, element: el };
+      cells.set(g, row);
+      return row;
     };
 
-    const anchor = binding.start;
-    let cursor: Node | null = anchor;
-    moveNodeBefore(container, startSpacer, cursor ? cursor.nextSibling : container.firstChild);
-    cursor = startSpacer;
-
-    if (isAriaGrid) {
-      const activeRowSet = new Set(activeRows);
-      // Retain row wrappers that still contain a leased cell.
-      for (const [idx, cell] of cells) {
-        if (leasedKeys.has(cell.key)) {
-          activeRowSet.add(Math.floor(idx / totalCols));
+    const leasedCells = new Map<number, RenderedRow>();
+    if (byKey) {
+      for (const [k, row] of byKey) {
+        if (!leasedKeys.has(k)) continue;
+        let ng = -1;
+        for (let i = 0; i < items.length; i++) {
+          const g = isSparse ? dataStart + i : i;
+          if (g >= totalItems) break;
+          if (extractItemKey(items[i], keyPath, g) === k) {
+            ng = g;
+            if (row.instance.scope) { row.instance.scope.value = items[i]; row.instance.scope.known = true; }
+            host.$updateInstance(row.instance);
+            break;
+          }
         }
-      }
-      for (const [rIdx, wrapper] of rowWrappers) {
-        if (!activeRowSet.has(rIdx)) {
-          wrapper.remove();
-          rowWrappers.delete(rIdx);
-        }
-      }
-      const orderedRows = Array.from(activeRowSet).sort((a, b) => a - b);
-      const colSpan = Math.max(1, win.colEnd - win.colStart);
-      for (let ri = 0; ri < orderedRows.length; ri++) {
-        const r = orderedRows[ri];
-        let wrapper = rowWrappers.get(r);
-        if (!wrapper) {
-          wrapper = host.ownerDocument.createElement('div');
-          wrapper.setAttribute('role', 'row');
-          wrapper.setAttribute('data-wv-row', String(r));
-          rowWrappers.set(r, wrapper);
-        }
-        styleAriaRowWrapper(wrapper, r, colSpan, colSize, plan.rs, isSelfScrolling ? win.inlineStartPx : 0);
-        moveNodeBefore(container, wrapper, cursor ? cursor.nextSibling : null);
-        cursor = wrapper;
-
-        let cellCursor: Node | null = null;
-        for (let c = win.colStart; c < win.colEnd; c++) {
-          const idx = r * totalCols + c;
-          if (idx >= totalItems) break;
-          const cell = ensureCell(idx, c, wrapper);
-          if (cell) cellCursor = moveInstanceAfter(cellCursor, wrapper, cell.instance);
+        if (ng >= 0) {
+          row.index = ng;
+          if (!desired.has(ng)) { byKey.delete(k); cells.set(ng, row); leasedCells.set(ng, row); }
+        } else if (isSparse && row.index < totalItems) {
+          byKey.delete(k); cells.set(row.index, row); leasedCells.set(row.index, row);
         }
       }
     } else {
-      for (let r = win.rowStart; r < win.rowEnd; r++) {
+      for (const [idx, row] of cells) if (!desired.has(idx) && leasedKeys.has(row.key)) leasedCells.set(idx, row);
+    }
+
+    const aboveSet = new Set<number>();
+    const belowSet = new Set<number>();
+    const leasedCols = new Map<number, number[]>();
+    let hasLead = false;
+    let hasTrail = false;
+    for (const idx of leasedCells.keys()) {
+      const r = Math.floor(idx / totalCols);
+      const c = idx % totalCols;
+      if (r < win.rowStart) aboveSet.add(r);
+      else if (r >= win.rowEnd) belowSet.add(r);
+      if (c < win.colStart) hasLead = true;
+      else if (c >= win.colEnd) hasTrail = true;
+      let arr = leasedCols.get(r);
+      if (!arr) { arr = []; leasedCols.set(r, arr); }
+      arr.push(c);
+    }
+    for (const arr of leasedCols.values()) if (arr.length > 1) arr.sort((a, b) => a - b);
+
+    const above = Array.from(aboveSet).sort((a, b) => a - b);
+    const below = Array.from(belowSet).sort((a, b) => a - b);
+    const firstRow = above.length > 0 ? above[0] : win.rowStart;
+    const lastRowEnd = below.length > 0 ? below[below.length - 1] + 1 : win.rowEnd;
+
+    applyContainerGridStyles(container, startSpacer, plan, win, selfScroll, acMask, hasLead, hasTrail);
+
+    let cursor: Node | null = binding.start;
+    moveNodeBefore(container, startSpacer, cursor ? cursor.nextSibling : container.firstChild);
+    cursor = startSpacer;
+
+    let gu = 0;
+    const allocGap = (px: number): HTMLElement => {
+      let sp = gapSpacers[gu];
+      if (!sp) { sp = createSpacerElement(host.ownerDocument, plan, 'grid-gap'); gapSpacers.push(sp); }
+      gu++;
+      setSpacerHeight(sp, plan, px);
+      return sp as HTMLElement;
+    };
+
+    // Positive numbers are row indices; negative numbers are `-gapRows`.
+    const bands: number[] = [];
+    for (let i = 0; i < above.length; i++) {
+      bands.push(above[i]);
+      const nxt = i + 1 < above.length ? above[i + 1] : win.rowStart;
+      if (nxt > above[i] + 1) bands.push(-(nxt - (above[i] + 1)));
+    }
+    for (let r = win.rowStart; r < win.rowEnd; r++) bands.push(r);
+    let prevEnd = win.rowEnd;
+    for (let i = 0; i < below.length; i++) {
+      if (below[i] > prevEnd) bands.push(-(below[i] - prevEnd));
+      bands.push(below[i]);
+      prevEnd = below[i] + 1;
+    }
+
+    const visitRowCells = (r: number, off: readonly number[], parent: HTMLElement, onCell: (c: number, cell: RenderedRow) => void) => {
+      for (let i = 0; i < off.length && off[i] < win.colStart; i++) {
+        const cell = leasedCells.get(r * totalCols + off[i]);
+        if (cell) onCell(off[i], cell);
+      }
+      if (r >= win.rowStart && r < win.rowEnd) {
         for (let c = win.colStart; c < win.colEnd; c++) {
           const idx = r * totalCols + c;
           if (idx >= totalItems) break;
-          const cell = ensureCell(idx, c, container);
-          if (cell) {
-            if (isSelfScrolling && cell.element) {
-              const colPos = c === win.colStart && win.inlineStartPx > 0 ? '2' : '';
-              const hEl = cell.element as HTMLElement;
-              if (hEl.style.gridColumnStart !== colPos) hEl.style.gridColumnStart = colPos;
-            }
-            cursor = moveInstanceAfter(cursor, container, cell.instance);
-          }
+          const cell = ensureCell(idx, c, parent);
+          if (cell) onCell(c, cell);
         }
       }
+      for (let i = 0; i < off.length; i++) {
+        if (off[i] < win.colEnd) continue;
+        const cell = leasedCells.get(r * totalCols + off[i]);
+        if (cell) onCell(off[i], cell);
+      }
+    };
+
+    if (isAria) {
+      const keep = new Set<number>(bands.filter(b => b >= 0));
+      for (const [rIdx, w] of rowWrappers) if (!keep.has(rIdx)) { w.remove(); rowWrappers.delete(rIdx); }
+      for (let bi = 0; bi < bands.length; bi++) {
+        const b = bands[bi];
+        if (b < 0) {
+          const g = allocGap(-b * plan.rs);
+          moveNodeBefore(container, g, cursor ? cursor.nextSibling : null);
+          cursor = g;
+          continue;
+        }
+        const off = leasedCols.get(b) ?? [];
+        let w = rowWrappers.get(b);
+        if (!w) {
+          w = host.ownerDocument.createElement('div');
+          w.setAttribute('role', 'row');
+          w.setAttribute('data-wv-row', String(b));
+          rowWrappers.set(b, w);
+        }
+        const minCol = styleAriaRow(w, b, win.colStart, win.colEnd, cs, plan.rs, selfScroll, win.inlineStartPx, off);
+        moveNodeBefore(container, w, cursor ? cursor.nextSibling : null);
+        cursor = w;
+        let cc: Node | null = null;
+        visitRowCells(b, off, w, (c, cell) => {
+          if (cell.element) {
+            if ((amMask & 4) === 0) setAttr(cell.element, 'aria-colindex', String(c + 1));
+            setStyle(cell.element as HTMLElement, 'gridColumnStart', String(c - minCol + 1));
+          }
+          cc = moveInstanceAfter(cc, w!, cell.instance);
+        });
+      }
+    } else {
+      const tracks = new Array<string>(bands.length + 2);
+      tracks[0] = 'auto';
+      for (let bi = 0; bi < bands.length; bi++) tracks[bi + 1] = bands[bi] < 0 ? 'auto' : `${plan.rs}px`;
+      tracks[bands.length + 1] = 'auto';
+      setStyle(container, 'gridTemplateRows', tracks.join(' '));
+      setStyle(startSpacer as HTMLElement, 'gridRowStart', '1');
+
+      const colSpan = Math.max(1, win.colEnd - win.colStart);
+      const leadTrack = selfScroll && (win.inlineStartPx > 0 || hasLead);
+      const baseCol = leadTrack ? 2 : 1;
+
+      for (let bi = 0; bi < bands.length; bi++) {
+        const tn = String(bi + 2);
+        const b = bands[bi];
+        if (b < 0) {
+          const g = allocGap(-b * plan.rs);
+          setStyle(g, 'gridRowStart', tn);
+          moveNodeBefore(container, g, cursor ? cursor.nextSibling : null);
+          cursor = g;
+          continue;
+        }
+        visitRowCells(b, leasedCols.get(b) ?? [], container, (c, cell) => {
+          const h = cell.element as HTMLElement | null;
+          if (h) {
+            setStyle(h, 'gridRowStart', tn);
+            if (c < win.colStart) {
+              setStyle(h, 'gridColumnStart', '1');
+              setStyle(h, 'marginInlineStart', `${selfScroll ? c * cs : (c - win.colStart) * cs}px`);
+            } else if (c >= win.colEnd) {
+              setStyle(h, 'gridColumnStart', String(baseCol + colSpan));
+              const ox = (c - win.colEnd) * cs;
+              setStyle(h, 'marginInlineStart', ox > 0 ? `${ox}px` : '');
+            } else {
+              setStyle(h, 'gridColumnStart', String(baseCol + (c - win.colStart)));
+              setStyle(h, 'marginInlineStart', '');
+            }
+          }
+          cursor = moveInstanceAfter(cursor, container, cell.instance);
+        });
+      }
+      setStyle(endSpacer as HTMLElement, 'gridRowStart', String(bands.length + 2));
     }
 
+    if (byKey) for (const row of byKey.values()) host.$removeInstance(row.instance);
+    while (gapSpacers.length > gu) gapSpacers.pop()!.remove();
     moveNodeBefore(container, endSpacer, cursor ? cursor.nextSibling : null);
+    return [firstRow * plan.rs, lastRowEnd * plan.rs];
   },
 
-  dispose(container: HTMLElement, rowWrappers: Map<number, HTMLElement>): void {
-    for (const wrapper of rowWrappers.values()) wrapper.remove();
+  dispose(container, rowWrappers) {
+    for (const w of rowWrappers.values()) w.remove();
     rowWrappers.clear();
     container.style.paddingInlineStart = '';
     container.style.paddingInlineEnd = '';
+    container.style.gridTemplateRows = '';
   },
 };
 

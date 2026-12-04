@@ -88,7 +88,9 @@ mod template_dependencies;
 mod virtual_plan;
 use named_repeats::CompileBlocks;
 use ssr_layout::{SsrChildren, SsrLayout};
-use virtual_plan::{emit_virtual_plans_json, finalize_virtual_plans, CompiledVirtualPlan};
+use virtual_plan::{
+    emit_virtual_plans_json, finalize_virtual_plans, CompiledVirtualPlan, InheritedVirtualContext,
+};
 
 /// A component whose plugin-facing template HTML has been captured for compilation.
 /// Repeated tracking for the same tag updates the stored template so the plugin
@@ -761,7 +763,7 @@ struct TemplateBuildMetadata {
     // repeating a root anywhere promotes it to the whole navigation surface.
     event_only: Vec<bool>,
     has_events: bool,
-    has_virtual_range: bool,
+    has_virtual_plans: bool,
     #[cfg(test)]
     scope_count: usize,
 }
@@ -878,6 +880,7 @@ fn generate_compiled_template_with_root_source(
     {
         root_events = extract_root_events(tag_name, raw_root)?;
     }
+    let is_shadow_root = options.shadow_dom || shadow_body.is_some();
     let body = shadow_body.map_or_else(
         || source.clone().trim_boundary_formatting(),
         |range| {
@@ -885,14 +888,14 @@ fn generate_compiled_template_with_root_source(
             source.slice(leading + range.start..leading + range.end)
         },
     );
-    let meta = compile_to_metadata(tag_name, body, root_events)?;
+    let meta = compile_to_metadata_with_dom(tag_name, body, root_events, is_shadow_root)?;
     let mut build_meta = collect_template_build_metadata(&meta);
-    if options.emit_static_host && build_meta.has_virtual_range {
-        return Err(crate::virtual_repeat::invalid_sparse_error(
-            tag_name,
-            "@virtual-range requires an interactive component with a sibling .ts or .js file",
-        )
-        .into());
+    if options.emit_static_host
+        && (build_meta.has_virtual_plans
+            || !meta.root.virtual_plans.is_empty()
+            || meta.blocks.iter().any(|b| !b.virtual_plans.is_empty()))
+    {
+        return Err(crate::virtual_repeat::scriptless_virtual_host_error(tag_name).into());
     }
     if options.emit_static_host && build_meta.has_events {
         return Err(scriptless_component_events(tag_name).into());
@@ -1293,6 +1296,7 @@ fn collect_template_roots<const SHARED: bool, const STOP_LAZY: bool>(
         }
 
         for plan in &block.virtual_plans {
+            roots.has_virtual_plans = true;
             if let Some(ct) = &plan.count_path {
                 add_root(&mut roots, ct, &scopes, visit.scope);
             }
@@ -1304,7 +1308,6 @@ fn collect_template_roots<const SHARED: bool, const STOP_LAZY: bool>(
             }
             if let Some((_, args)) = &plan.range_handler {
                 roots.has_events = true;
-                roots.has_virtual_range = true;
                 if !STOP_LAZY {
                     for arg in args {
                         if let EventArg::Path(path) = arg {
@@ -1634,18 +1637,67 @@ fn emit_json_template_section(
 ///   SSR `data-ev="COUNT"` markers that are later replaced by client locators.
 /// - **Everything else** — copied verbatim to the intermediate static HTML.
 ///
+#[cfg(test)]
 fn compile_to_metadata(
     component: &str,
     input: TemplateSource<'_>,
     root_events: Vec<EventBinding>,
 ) -> Result<TemplateMeta> {
+    compile_to_metadata_with_dom(component, input, root_events, false)
+}
+
+fn compile_to_metadata_with_dom(
+    component: &str,
+    input: TemplateSource<'_>,
+    root_events: Vec<EventBinding>,
+    is_shadow_root: bool,
+) -> Result<TemplateMeta> {
     let mut blocks = CompileBlocks::default();
     let source = input.source;
     let mut root = compile_section(component, input, &mut blocks)?;
     blocks.resolve(component, source, &mut root)?;
-    finalize_template_section(component, &mut root)?;
-    for block in &mut blocks.blocks {
-        finalize_template_section(component, block)?;
+    let has_any_virtual =
+        !root.virtual_plans.is_empty() || blocks.blocks.iter().any(|b| !b.virtual_plans.is_empty());
+    let root_ctx = InheritedVirtualContext {
+        ancestors: Vec::new(),
+        is_shadow_root,
+    };
+    let root_cond_contexts =
+        finalize_template_section(component, &mut root, &root_ctx, has_any_virtual)?;
+    if has_any_virtual {
+        let mut finalized = vec![false; blocks.blocks.len()];
+        let mut worklist: Vec<(usize, InheritedVirtualContext)> = root_cond_contexts
+            .into_iter()
+            .filter_map(|(cond_idx, ctx)| {
+                root.conditionals
+                    .get(cond_idx)
+                    .map(|&(_, block_idx)| (block_idx, ctx))
+            })
+            .collect();
+        while let Some((block_idx, ctx)) = worklist.pop() {
+            if block_idx >= blocks.blocks.len() || finalized[block_idx] {
+                continue;
+            }
+            finalized[block_idx] = true;
+            let block = &mut blocks.blocks[block_idx];
+            let child_conds = finalize_template_section(component, block, &ctx, true)?;
+            for (cond_idx, child_ctx) in child_conds {
+                if let Some(&(_, child_block_idx)) = block.conditionals.get(cond_idx) {
+                    worklist.push((child_block_idx, child_ctx));
+                }
+            }
+        }
+        let empty_ctx = InheritedVirtualContext::default();
+        for (block_idx, block) in blocks.blocks.iter_mut().enumerate() {
+            if !finalized[block_idx] {
+                finalize_template_section(component, block, &empty_ctx, false)?;
+            }
+        }
+    } else {
+        let empty_ctx = InheritedVirtualContext::default();
+        for block in &mut blocks.blocks {
+            finalize_template_section(component, block, &empty_ctx, false)?;
+        }
     }
     Ok(TemplateMeta {
         root,
@@ -1977,12 +2029,23 @@ struct FragmentAttr {
     value: Option<String>,
 }
 
-fn finalize_template_section(component: &str, meta: &mut TemplateSectionMeta) -> Result<()> {
+fn finalize_template_section(
+    component: &str,
+    meta: &mut TemplateSectionMeta,
+    inherited_virtual: &InheritedVirtualContext,
+    capture_cond_contexts: bool,
+) -> Result<Vec<(usize, InheritedVirtualContext)>> {
     let raw_html = std::mem::take(&mut meta.html);
     let text_marker_offsets = std::mem::take(&mut meta.text_marker_offsets);
     let mut nodes = parse_fragment_nodes(&raw_html, &text_marker_offsets);
     insert_implied_table_containers(&mut nodes);
-    finalize_virtual_plans(component, &nodes, &mut meta.virtual_plans)?;
+    let cond_contexts = finalize_virtual_plans(
+        component,
+        &nodes,
+        &mut meta.virtual_plans,
+        inherited_virtual,
+        capture_cond_contexts,
+    )?;
     if raw_html.contains("w-ref") {
         let mut pending: Vec<&FragmentNode> = nodes.iter().rev().collect();
         let mut index = 0usize;
@@ -2044,7 +2107,7 @@ fn finalize_template_section(component: &str, meta: &mut TemplateSectionMeta) ->
     meta.repeat_slots = repeat_slots.into_iter().flatten().collect();
     meta.event_targets = event_targets.into_iter().flatten().collect();
     meta.ssr_layout = ssr_layout;
-    Ok(())
+    Ok(cond_contexts)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -43,6 +43,19 @@ pub use plugin::FastElementData;
 pub use plugin::WebUIElementData;
 pub use proto::*;
 
+/// Canonical static base stylesheet shared across compiler, SSR, and browser
+/// runtime for virtualized `<for>` loops.
+pub const VIRTUAL_BASE_CSS: &str = concat!(
+    "[data-wv-spacer]{display:block;block-size:0;margin:0;padding:0;border:0;",
+    "list-style:none;pointer-events:none;user-select:none;contain:strict}",
+    "tr[data-wv-spacer]{display:table-row;contain:none}",
+    "tr[data-wv-spacer]>td{padding:0;border:0;line-height:0}",
+    "[data-wv-spacer^=\"grid-\"]{grid-column:1 / -1}",
+    "[data-wv-sticky]{position:sticky;inset-block-start:0;z-index:1}",
+    ":has(>[data-wv-spacer]){overflow-anchor:none}",
+    "table:has(>tbody>tr[data-wv-spacer]){table-layout:fixed}",
+);
+
 // Type aliases preserving the `WebUI` naming convention.
 // prost generates `WebUi*` from the proto `WebUI*` messages.
 pub type WebUIProtocol = WebUiProtocol;

@@ -2,12 +2,16 @@
 // Licensed under the MIT license.
 
 import { strict as assert } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   RAIL_CENTER_PX,
   RAIL_GUARD_HIGH_PX,
   RAIL_GUARD_LOW_PX,
   SAFE_NATIVE_EXTENT_PX,
+  VIRTUAL_BASE_CSS,
 } from './types.js';
 
 // Provide a minimal HTMLElement base in Node before importing browser modules.
@@ -15,9 +19,10 @@ if (typeof (globalThis as { HTMLElement?: unknown }).HTMLElement === 'undefined'
   (globalThis as { HTMLElement?: unknown }).HTMLElement = class {};
 }
 
-const [{ DeviationFenwickTree }, { SegmentedRail }] = await Promise.all([
+const [{ DeviationFenwickTree }, { SegmentedRail }, dom] = await Promise.all([
   import('./measured.js'),
   import('./rail.js'),
+  import('./dom.js'),
 ]);
 
 /** Deterministic xorshift32 PRNG for reproducible property-based oracles. */
@@ -30,6 +35,97 @@ function makeRng(seed: number): () => number {
     return (state >>> 0) / 0x1_0000_0000;
   };
 }
+
+describe('Cross-language VIRTUAL_BASE_CSS parity', () => {
+  test('TS VIRTUAL_BASE_CSS matches canonical Rust webui-protocol definition byte-for-byte', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+    const rustProtoSrc = readFileSync(resolve(repoRoot, 'crates', 'webui-protocol', 'src', 'lib.rs'), 'utf8');
+    const match = rustProtoSrc.match(/pub const VIRTUAL_BASE_CSS: &str = concat!\(([\s\S]*?)\);/);
+    assert.ok(match, 'expected VIRTUAL_BASE_CSS concat! definition in crates/webui-protocol/src/lib.rs');
+    const rustCss = [...match[1].matchAll(/"((?:\\.|[^"\\])*)"/g)]
+      .map((m) => JSON.parse(`"${m[1]}"`) as string)
+      .join('');
+    assert.equal(VIRTUAL_BASE_CSS, rustCss);
+  });
+});
+
+describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
+  test('setRowAriaPosition uses aria-rowindex for <tr> and role="row", never aria-posinset', () => {
+    const attrs = new Map<string, string>();
+    const makeEl = (localName: string, role?: string) => ({
+      localName,
+      getAttribute: (k: string) => (k === 'role' ? (role ?? null) : (attrs.get(k) ?? null)),
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+    }) as unknown as Element;
+
+    // Native <tr> with 1 <thead> header row -> row 0 gets aria-rowindex="2".
+    dom.setRowAriaPosition(makeEl('tr'), 0, 500, false, 0, 1);
+    assert.equal(attrs.get('aria-rowindex'), '2');
+    assert.equal(attrs.has('aria-posinset'), false);
+    assert.equal(attrs.has('aria-setsize'), false);
+
+    // Authored aria-rowindex (mask bit 8) is never overwritten.
+    attrs.clear();
+    dom.setRowAriaPosition(makeEl('tr'), 5, 500, false, 8, 1);
+    assert.equal(attrs.has('aria-rowindex'), false);
+
+    // Explicit role="row" uses aria-rowindex, not aria-posinset/setsize.
+    attrs.clear();
+    dom.setRowAriaPosition(makeEl('div', 'row'), 4, 50, false, 0, -1);
+    assert.equal(attrs.get('aria-rowindex'), '5');
+    assert.equal(attrs.has('aria-posinset'), false);
+  });
+
+  test('consumeSeedById matches out-of-order hydration seeds without consuming other lists', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const seeds = [
+      { v: 1 as const, id: 0, start: 0, count: 40, total: 500, topPx: 0, bottomPx: 18400 },
+      { v: 1 as const, id: 1, start: 60, count: 40, total: 100, topPx: 2400, bottomPx: 0 },
+    ];
+    (globalThis as { window?: unknown }).window = { __webui: { virtualSeeds: seeds } };
+    try {
+      const second = dom.consumeSeedById(1);
+      assert.equal(second?.id, 1);
+      assert.equal(second?.start, 60);
+      assert.equal(dom.consumeSeedById(99), undefined);
+      const first = dom.consumeSeedById(0);
+      assert.equal(first?.id, 0);
+      assert.equal(first?.total, 500);
+      assert.equal(((globalThis as { window: { __webui: { virtualSeeds?: unknown } } }).window.__webui).virtualSeeds, undefined);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  test('hasOpenPopoverOrDialog inspects open descendant shadow roots iteratively', () => {
+    const innerPop = {
+      localName: 'div',
+      matches: (sel: string) => sel === ':popover-open',
+      getAttribute: () => null,
+      shadowRoot: null,
+      firstElementChild: null,
+      nextElementSibling: null,
+    };
+    const childHost = {
+      localName: 'x-menu',
+      matches: () => false,
+      getAttribute: () => null,
+      shadowRoot: { firstElementChild: innerPop },
+      firstElementChild: null,
+      nextElementSibling: null,
+    };
+    const rowEl = {
+      localName: 'div',
+      matches: () => false,
+      getAttribute: () => null,
+      shadowRoot: null,
+      firstElementChild: childHost,
+      nextElementSibling: null,
+    } as unknown as Element;
+
+    assert.equal(dom.hasOpenPopoverOrDialog(rowEl), true);
+  });
+});
 
 describe('DeviationFenwickTree (resident measured geometry)', () => {
   test('allocates exactly one Float64Array(N + 1) and matches prefix-sum oracle across DPRs', () => {
@@ -90,12 +186,41 @@ describe('DeviationFenwickTree (resident measured geometry)', () => {
 describe('SegmentedRail (10M+ row scroll rail oracle)', () => {
   test('transparent 1:1 passthrough below SAFE_NATIVE_EXTENT_PX', () => {
     const rail = new SegmentedRail();
-    const res = rail.sync(1200, 600, 500_000, 1000, 2000);
-    assert.equal(res.rebased, false);
-    assert.equal(res.logicalScrollTop, 1200);
-    assert.equal(res.physicalScrollTop, 1200);
-    assert.equal(res.physicalTopPx, 1000);
-    assert.equal(res.physicalBottomPx, 498_000);
+    const frame = rail.beginFrame(1200, 600, 500_000);
+    assert.equal(frame.rebased, false);
+    assert.equal(frame.logicalScrollTop, 1200);
+    assert.equal(frame.physicalScrollTop, 1200);
+    assert.equal(rail.toPhysicalOffset(1000), 1000);
+    assert.equal(rail.toPhysicalOffset(2000), 2000);
+  });
+
+  test('gradual small-step scrollbar thumb drag maps proportionally across 440M px without mid-drag rebase', () => {
+    const totalLogicalPx = 10_000_000 * 44; // 440,000,000 CSS px
+    const vpH = 800;
+    const maxPhys = SAFE_NATIVE_EXTENT_PX - vpH;
+    const maxLogical = totalLogicalPx - vpH;
+    const rail = new SegmentedRail();
+
+    rail.setThumbDragging(true);
+    // Gradual 400px (< 2*vpH) thumb drags from 0% toward 100% must map proportionally
+    // and never rewrite physicalScrollTop while the user holds the thumb.
+    for (let step = 1; step <= 20; step++) {
+      const phys = step * 400_000;
+      const clamped = Math.min(maxPhys, phys);
+      const frame = rail.beginFrame(clamped, vpH, totalLogicalPx);
+      assert.equal(frame.rebased, false, 'must not rebase physical scrollTop during thumb drag');
+      assert.equal(frame.physicalScrollTop, clamped);
+      const expectedLogical = (clamped / maxPhys) * maxLogical;
+      assert.ok(
+        Math.abs(frame.logicalScrollTop - expectedLogical) <= 1,
+        `step ${step}: proportional logical mismatch (${frame.logicalScrollTop} vs ${expectedLogical})`,
+      );
+      assert.ok(
+        Math.abs(rail.toPhysicalOffset(frame.logicalScrollTop) - clamped) <= 1,
+        'viewport content must align with thumb position',
+      );
+    }
+    rail.setThumbDragging(false);
   });
 
   test('randomized wheel scrolls, guard-band rebases, and thumb jumps across 440M px maintain <= 1px anchor error', () => {

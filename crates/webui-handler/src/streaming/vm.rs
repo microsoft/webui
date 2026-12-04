@@ -1113,6 +1113,13 @@ impl ContinuationVm {
                 "the active boundary occurrence changed before its body completed",
             ));
         }
+        let light_virtual_css = context.virtual_ssr.take_light_style_rules();
+        crate::virtual_ssr::write_virtual_ssr_style_tag(
+            context.writer,
+            context.nonce,
+            false,
+            &light_virtual_css,
+        )?;
         super::write_range_marker(context.writer, "<!--/wb:", active.instance_id.raw())?;
         let enclosing_span_instance_id = streaming_state(context)?.current_span;
         handler.emit_streaming_range_record(
@@ -1211,6 +1218,13 @@ impl ContinuationVm {
                 "component host closed before its boundary body committed",
             ));
         }
+        let light_virtual_css = context.virtual_ssr.take_light_style_rules();
+        crate::virtual_ssr::write_virtual_ssr_style_tag(
+            context.writer,
+            context.nonce,
+            false,
+            &light_virtual_css,
+        )?;
         super::write_range_marker(context.writer, "<!--/ws:", span.id.raw())?;
         streaming_state(context)?.swap_capture(&mut span.capture);
         let result = handler.emit_streaming_range_record(

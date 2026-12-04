@@ -127,8 +127,8 @@ export interface VirtualPlanV1 {
   readonly m: 0 | 1 | 2;
   /** Row pitch in CSS px (exact for modes 0/2; initial estimate for mode 1). */
   readonly rs: number;
-  /** 0 = immediate parent, 1 = window, or compiled ancestor `[TemplateNodeIndex]`. */
-  readonly sr: 0 | 1 | readonly [ancestorIndex: TemplateNodeIndex];
+  /** 0 = immediate parent, 1 = window, compiled `[TemplateNodeIndex]`, or enclosing ancestor static ID. */
+  readonly sr: 0 | 1 | readonly [ancestorIndex: TemplateNodeIndex] | string;
   /** 0 = start, 1 = end. */
   readonly an: 0 | 1;
   /** 0 = block, 1 = list, 2 = table-body, 3 = grid-2d. */
@@ -157,6 +157,7 @@ export const VIRTUAL_SEED_VERSION = 1;
 
 export interface VirtualSeedV1 {
   readonly v: typeof VIRTUAL_SEED_VERSION;
+  readonly id: number;
   readonly start: number;
   readonly count: number;
   readonly total: number;
@@ -184,6 +185,8 @@ export interface VirtualScrollToOptions {
   readonly align?: 'start' | 'center' | 'end' | 'nearest';
   readonly behavior?: ScrollBehavior;
   readonly focus?: boolean;
+  /** Select a specific repeat when a host contains multiple virtualized lists (0-based repeat index or container/scroll-root element). */
+  readonly target?: number | Element;
 }
 
 export interface VirtualFocusRecoveredDetail {

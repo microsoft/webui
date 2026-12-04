@@ -12,8 +12,9 @@ use super::{
     FragmentElement, FragmentNode,
 };
 use crate::virtual_repeat::{
-    invalid_host_container_error, missing_scroll_root_ancestor_error, missing_table_cols_error,
-    ParsedVirtualAttrs, VirtualBodyAnalysis, VirtualColumns, VirtualScrollRoot,
+    invalid_host_container_error, is_unsupported_virtual_parent,
+    missing_scroll_root_ancestor_error, missing_table_cols_error, ParsedVirtualAttrs,
+    VirtualBodyAnalysis, VirtualColumns, VirtualScrollRoot,
 };
 use crate::Result;
 
@@ -29,6 +30,21 @@ pub(super) enum ResolvedScrollRoot {
     Window,
     PendingId(String),
     Ancestor(usize),
+    EnclosingId(String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct InheritedAncestor {
+    pub(super) tag_name: String,
+    pub(super) static_id: Option<String>,
+    pub(super) static_role: Option<String>,
+    pub(super) table_cols: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct InheritedVirtualContext {
+    pub(super) ancestors: Vec<InheritedAncestor>,
+    pub(super) is_shadow_root: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +65,7 @@ pub(super) struct CompiledVirtualPlan {
     pub(super) overscan: Option<u32>,
     pub(super) sticky_condition: Option<ConditionExpr>,
     pub(super) flags: u8,
+    pub(super) finalized: bool,
 }
 
 impl CompiledVirtualPlan {
@@ -95,6 +112,7 @@ impl CompiledVirtualPlan {
             overscan: attrs.overscan,
             sticky_condition: analysis.sticky_condition.clone(),
             flags,
+            finalized: false,
         }
     }
 }
@@ -113,17 +131,21 @@ enum WalkStep<'a> {
 }
 
 /// Iteratively walk `nodes` in pre-order to resolve every virtual repeat's
-/// container classification, table `colspan`, and `#id` ancestor index.
+/// container classification, table `colspan`, and `#id` ancestor index, and
+/// capture inherited DOM contexts for conditional child blocks.
 pub(super) fn finalize_virtual_plans(
     component: &str,
     nodes: &[FragmentNode],
     plans: &mut [CompiledVirtualPlan],
-) -> Result<()> {
-    if plans.is_empty() {
-        return Ok(());
+    inherited: &InheritedVirtualContext,
+    capture_cond_contexts: bool,
+) -> Result<Vec<(usize, InheritedVirtualContext)>> {
+    if plans.is_empty() && !capture_cond_contexts {
+        return Ok(Vec::new());
     }
     let mut stack: Vec<WalkStep<'_>> = nodes.iter().rev().map(WalkStep::Enter).collect();
     let mut ancestors: Vec<AncestorFrame<'_>> = Vec::new();
+    let mut cond_contexts: Vec<(usize, InheritedVirtualContext)> = Vec::new();
     let mut element_cursor = 0usize;
 
     while let Some(step) = stack.pop() {
@@ -145,14 +167,47 @@ pub(super) fn finalize_virtual_plans(
             WalkStep::Enter(FragmentNode::Comment(data)) => {
                 if let Some(repeat_idx) = parse_marker_index(data, "r:") {
                     if let Some(plan) = plans.iter_mut().find(|p| p.repeat_index == repeat_idx) {
-                        resolve_plan_context(component, plan, &ancestors)?;
+                        resolve_plan_context(component, plan, &ancestors, inherited)?;
+                    }
+                } else if capture_cond_contexts {
+                    if let Some(cond_idx) = parse_marker_index(data, "c:") {
+                        cond_contexts.push((cond_idx, snapshot_context(inherited, &ancestors)));
                     }
                 }
             }
             WalkStep::Enter(_) => {}
         }
     }
-    Ok(())
+
+    for plan in plans.iter() {
+        if !plan.finalized {
+            return Err(invalid_host_container_error(component, "template").into());
+        }
+        if let ResolvedScrollRoot::PendingId(target_id) = &plan.scroll_root {
+            return Err(missing_scroll_root_ancestor_error(component, target_id).into());
+        }
+    }
+    Ok(cond_contexts)
+}
+
+fn snapshot_context(
+    inherited: &InheritedVirtualContext,
+    local: &[AncestorFrame<'_>],
+) -> InheritedVirtualContext {
+    let mut ancestors = Vec::with_capacity(inherited.ancestors.len() + local.len());
+    ancestors.extend(inherited.ancestors.iter().cloned());
+    for frame in local {
+        ancestors.push(InheritedAncestor {
+            tag_name: frame.tag_name.to_owned(),
+            static_id: frame.static_id.map(str::to_owned),
+            static_role: frame.static_role.map(str::to_owned),
+            table_cols: frame.table_cols,
+        });
+    }
+    InheritedVirtualContext {
+        ancestors,
+        is_shadow_root: inherited.is_shadow_root,
+    }
 }
 
 fn build_ancestor_frame<'a>(
@@ -230,27 +285,43 @@ fn resolve_plan_context(
     component: &str,
     plan: &mut CompiledVirtualPlan,
     ancestors: &[AncestorFrame<'_>],
+    inherited: &InheritedVirtualContext,
 ) -> Result<()> {
     if let ResolvedScrollRoot::PendingId(target_id) = &plan.scroll_root {
-        let Some(found) = ancestors
+        if let Some(found) = ancestors
             .iter()
             .rev()
             .find(|frame| frame.static_id == Some(target_id.as_str()))
-        else {
+        {
+            plan.scroll_root = ResolvedScrollRoot::Ancestor(found.element_index);
+        } else if inherited
+            .ancestors
+            .iter()
+            .rev()
+            .any(|frame| frame.static_id.as_deref() == Some(target_id.as_str()))
+        {
+            plan.scroll_root = ResolvedScrollRoot::EnclosingId(target_id.clone());
+        } else {
             return Err(missing_scroll_root_ancestor_error(component, target_id).into());
-        };
-        plan.scroll_root = ResolvedScrollRoot::Ancestor(found.element_index);
+        }
     }
 
-    let parent = ancestors.last();
-    let parent_tag = parent.map(|frame| frame.tag_name).unwrap_or("");
-    let parent_role = parent.and_then(|frame| frame.static_role);
+    let (parent_tag, parent_role) = if let Some(frame) = ancestors.last() {
+        (Some(frame.tag_name), frame.static_role)
+    } else if let Some(frame) = inherited.ancestors.last() {
+        (Some(frame.tag_name.as_str()), frame.static_role.as_deref())
+    } else {
+        (None, None)
+    };
+
+    if parent_tag.is_none() && inherited.is_shadow_root {
+        return Err(invalid_host_container_error(component, "shadow-root").into());
+    }
+
+    let parent_tag = parent_tag.unwrap_or("");
     let lower = parent_tag.to_ascii_lowercase();
 
-    if matches!(
-        lower.as_str(),
-        "select" | "optgroup" | "colgroup" | "svg" | "math"
-    ) {
+    if is_unsupported_virtual_parent(lower.as_str()) {
         return Err(invalid_host_container_error(component, parent_tag).into());
     }
 
@@ -262,6 +333,7 @@ fn resolve_plan_context(
         if matches!(parent_role, Some("grid" | "treegrid")) {
             plan.flags |= FLAG_IS_ARIA_GRID;
         }
+        plan.finalized = true;
         return Ok(());
     }
 
@@ -278,6 +350,14 @@ fn resolve_plan_context(
                 .rev()
                 .find(|frame| frame.tag_name.eq_ignore_ascii_case("table"))
                 .map(|frame| frame.table_cols)
+                .or_else(|| {
+                    inherited
+                        .ancestors
+                        .iter()
+                        .rev()
+                        .find(|frame| frame.tag_name.eq_ignore_ascii_case("table"))
+                        .map(|frame| frame.table_cols)
+                })
                 .unwrap_or(0);
             let cols = if table_cols > 0 {
                 table_cols
@@ -294,6 +374,7 @@ fn resolve_plan_context(
             plan.container_kind = VirtualContainerKind::VirtualContainerBlock;
         }
     }
+    plan.finalized = true;
     Ok(())
 }
 
@@ -326,7 +407,14 @@ fn emit_single_plan(plan: &CompiledVirtualPlan, out: &mut String) {
         ResolvedScrollRoot::Ancestor(index) => {
             let _ = write!(out, "[{index}]");
         }
-        ResolvedScrollRoot::PendingId(_) => out.push('0'),
+        ResolvedScrollRoot::EnclosingId(id) => emit_js_string(id, out),
+        ResolvedScrollRoot::PendingId(_) => {
+            debug_assert!(
+                false,
+                "unresolved virtual scroll root reached JSON emission"
+            );
+            out.push('0');
+        }
     }
     let _ = write!(
         out,

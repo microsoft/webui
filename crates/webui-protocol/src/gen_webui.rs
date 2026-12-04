@@ -460,21 +460,9 @@ pub struct VirtualRepeatConfig {
     pub count_path: ::prost::alloc::string::String,
     #[prost(string, tag = "10")]
     pub start_path: ::prost::alloc::string::String,
-    #[prost(uint32, tag = "11")]
-    pub overscan: u32,
-    #[prost(bool, tag = "12")]
-    pub has_overscan: bool,
-    #[prost(message, optional, tag = "13")]
+    #[prost(message, optional, tag = "11")]
     pub sticky_condition: ::core::option::Option<ConditionExpr>,
-    #[prost(bool, tag = "14")]
-    pub pure_flat_row: bool,
-    #[prost(bool, tag = "15")]
-    pub needs_rail: bool,
-    #[prost(string, tag = "16")]
-    pub key_path: ::prost::alloc::string::String,
-    #[prost(bool, tag = "17")]
-    pub has_key: bool,
-    #[prost(bool, tag = "18")]
+    #[prost(bool, tag = "12")]
     pub is_aria_grid: bool,
 }
 /// Loop directive iterating over a collection.

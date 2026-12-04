@@ -194,6 +194,9 @@ data source and jump directly to matches with `$scrollToKey()` or
 ```ts
 await this.$scrollToKey(matchId, { align: 'center', focus: true });
 await this.$scrollToIndex(0, { align: 'start', focus: true });
+
+// When a component hosts multiple virtualized lists, select the target repeat by 0-based index or container element:
+await this.$scrollToKey(matchId, { target: 1, align: 'start' });
 ```
 
 ## Accessibility and screen-reader browse mode

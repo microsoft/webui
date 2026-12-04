@@ -455,13 +455,13 @@ export interface VirtualPlanV1 {
   readonly m: 0 | 1 | 2;
   /** Row pitch in CSS px (exact for modes 0/2; initial estimate for mode 1). */
   readonly rs: number;
-  /** 0 = immediate parent, 1 = window, or [ancestorIndex] (compiled TemplateNodeIndex >= 1). */
-  readonly sr: 0 | 1 | readonly [ancestorIndex: TemplateNodeIndex];
+  /** 0 = immediate parent, 1 = window, [ancestorIndex] (same section), or static ancestor ID string (enclosing section). */
+  readonly sr: 0 | 1 | readonly [ancestorIndex: TemplateNodeIndex] | string;
   /** 0 = start, 1 = end. */
   readonly an: 0 | 1;
   /** 0 = block, 1 = list, 2 = table-body, 3 = grid-2d. */
   readonly ck: 0 | 1 | 2 | 3;
-  /** Bitmask: 1 = PURE_FLAT_ROW, 2 = NEEDS_RAIL, 4 = HAS_STICKY. */
+  /** Bitmask: 1 = PURE_FLAT_ROW, 2 = NEEDS_RAIL, 4 = HAS_STICKY, 8 = IS_ARIA_GRID. */
   readonly fl: number;
   /** Optional static column span for `table-body` inert spacers. */
   readonly tc?: number;
@@ -494,6 +494,8 @@ export const VIRTUAL_SEED_VERSION = 1;
 
 export interface VirtualSeedV1 {
   readonly v: typeof VIRTUAL_SEED_VERSION;
+  /** Stable request-local repeat occurrence ID matching `data-wv-seed` on the SSR start spacer. */
+  readonly id: number;
   /** 0-based global index of the first SSR-rendered row. */
   readonly start: number;
   /** Number of SSR-rendered rows emitted between spacers (`K_ssr`). */

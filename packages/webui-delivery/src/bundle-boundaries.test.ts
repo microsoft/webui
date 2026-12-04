@@ -234,9 +234,9 @@ test('virtual subpaths are strictly opt-in and tree-shake unselected strategies'
   const measuredDelta = vMeasured.initialBrotli - vFixed.initialBrotli;
   const gridDelta = vGrid.initialBrotli - vFixed.initialBrotli;
   const railDelta = vRail.initialBrotli - vFixed.initialBrotli;
-  assert.ok(fixedDelta <= 7_600, `virtual/fixed.js adds ${fixedDelta} brotli bytes`);
+  assert.ok(fixedDelta <= 8_800, `virtual/fixed.js adds ${fixedDelta} brotli bytes`);
   assert.ok(measuredDelta <= 2_000, `virtual/measured.js adds ${measuredDelta} brotli bytes`);
-  assert.ok(gridDelta <= 2_000, `virtual/grid.js adds ${gridDelta} brotli bytes`);
+  assert.ok(gridDelta <= 3_000, `virtual/grid.js adds ${gridDelta} brotli bytes`);
   assert.ok(railDelta <= 800, `virtual/rail.js adds ${railDelta} brotli bytes`);
 });
 
