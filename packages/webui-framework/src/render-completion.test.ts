@@ -1060,3 +1060,31 @@ test('style work completes independently of mount/update work and clears on dest
   destroyRenderWork(root);
   assert.equal(hasRenderWork(root, STYLE_WORK), false);
 });
+
+test('blockers resolved synchronously while enrollment is open do not reject, and remaining blockers still reject without waiting for mounts', async () => {
+  const root = new Host();
+  const child = new Host();
+  child.parent = root;
+
+  // Pre-existing blocker unblocked synchronously in the same turn (e.g. ancestor barrier release).
+  blockRenderWork(child, 'hydration is deferred');
+  const resolvedPreBlocked = whenRendered(root);
+  unblockRenderWork(child);
+  await resolvedPreBlocked;
+
+  // Blocker raised during opening and unblocked synchronously in the same turn.
+  const resolvedRaisedDuringOpen = whenRendered(root);
+  blockRenderWork(child, 'hydration is deferred');
+  unblockRenderWork(child);
+  await resolvedRaisedDuringOpen;
+
+  // Blocker that stays blocked after opening closes rejects without waiting for MOUNT_WORK.
+  queueRenderWork(root, MOUNT_WORK);
+  blockRenderWork(child, 'hydration is deferred');
+  try {
+    await assert.rejects(whenRendered(root), { name: 'InvalidStateError' });
+  } finally {
+    unblockRenderWork(child);
+    destroyRenderWork(root);
+  }
+});

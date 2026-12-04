@@ -13,5 +13,6 @@
   "payload": { "label": "loaded" },
   "note": "initial",
   "items": ["First", "Second"],
-  "notice": false
+  "notice": false,
+  "earlyLabel": "server"
 }

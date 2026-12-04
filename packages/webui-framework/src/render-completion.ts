@@ -327,19 +327,22 @@ function createRenderObserver() {
     else completion.resolve();
   }
 
-  function settle(completion: Completion): void {
-    if (completion.jobs.size || opening.has(completion)) return;
-    if (completion.blockers) {
-      for (const reference of completion.blockers) {
-        const element = reference.deref();
-        const state = element && blocked[1].get(element);
-        if (element && state === reference && within(element, completion)) {
-          release(completion, { value: invalidState(element, state.reason) });
-          return;
-        }
+  function rejectBlocked(completion: Completion): boolean {
+    if (!completion.blockers) return false;
+    for (const reference of completion.blockers) {
+      const element = reference.deref();
+      const state = element && blocked[1].get(element);
+      if (element && state === reference && within(element, completion)) {
+        release(completion, { value: invalidState(element, state.reason) });
+        return true;
       }
     }
-    release(completion);
+    return false;
+  }
+
+  function settle(completion: Completion): void {
+    if (completion.jobs.size || opening.has(completion)) return;
+    if (!rejectBlocked(completion)) release(completion);
   }
 
   function include(element: WorkElement, completion: Completion, work: Work = element): void {
@@ -373,18 +376,6 @@ function createRenderObserver() {
 
   function cancelRenderScope(completion: Completion): void {
     release(completion, null);
-  }
-
-  function blockCompletion(
-    completion: Completion,
-    state: BlockedTarget,
-    element: Element,
-  ): void {
-    if (completion.tasks) {
-      (completion.blockers ??= new Set()).add(state);
-    } else {
-      release(completion, { value: invalidState(element, state.reason) });
-    }
   }
 
   function detach(element: WorkElement): void {
@@ -585,14 +576,12 @@ function createRenderObserver() {
       }
       forEachWeakElement(blocked, (target, reference) => {
         if (within(target, completion)) {
-          blockCompletion(completion, reference, target);
-          if (!completions.has(completion)) return true;
+          (completion.blockers ??= new Set()).add(reference);
         }
-        return false;
       });
-      if (!completions.has(completion)) return promise;
       queueMicrotask(() => {
         opening.delete(completion);
+        if (!completion.tasks && rejectBlocked(completion)) return;
         settle(completion);
       });
     } catch (error) {
@@ -635,7 +624,7 @@ function createRenderObserver() {
   };
 
   function observeBlocked(element: Element, state: BlockedTarget): void {
-    // A write in a captured render can activate a dormant host synchronously.
+    // A write in a captured render or while enrollment is open can unblock synchronously.
     if (active) {
       for (const completion of active) {
         (completion.blockers ??= new Set()).add(state);
@@ -643,7 +632,7 @@ function createRenderObserver() {
     }
     for (const completion of opening) {
       if (!active?.has(completion) && within(element, completion)) {
-        blockCompletion(completion, state, element);
+        (completion.blockers ??= new Set()).add(state);
       }
     }
   }
