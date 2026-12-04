@@ -122,9 +122,10 @@ stages:
       env:
         ALLOW_EXISTING_RELEASE: ${{ parameters.validationMode }}
 
-    # A manual source-only scan takes precedence over the auto-injected scan.
-    # Running it before the matrix avoids rescanning restored Cargo caches in
-    # every release job.
+    # PrepareRelease runs the authoritative source-only Component Detection scan
+    # before any build outputs or package caches exist. Downstream build stages
+    # set skipComponentGovernanceDetection and keep caches under
+    # Agent.TempDirectory so per-job auto-injection never scans unpacked crates.
     - task: ComponentGovernanceComponentDetection@0
       displayName: Scan source dependencies
       inputs:
@@ -141,8 +142,9 @@ stages:
       startsWith(variables['Build.SourceBranch'], 'refs/heads/hotfix/')
     )
   variables:
-    CARGO_CACHE_HOME: $(Pipeline.Workspace)/.cargo
-    PNPM_STORE_PATH: $(Pipeline.Workspace)/.pnpm-store
+    CARGO_CACHE_HOME: $(Agent.TempDirectory)/.cargo
+    PNPM_STORE_PATH: $(Agent.TempDirectory)/.pnpm-store
+    skipComponentGovernanceDetection: 'true'
   jobs:
   - job: QualityGate
     displayName: Run full quality gate
@@ -211,8 +213,9 @@ stages:
     releaseVersion: $[ stageDependencies.PrepareRelease.SelectRelease.outputs['release.releaseVersion'] ]
     pythonVersion: $[ stageDependencies.PrepareRelease.SelectRelease.outputs['release.pythonVersion'] ]
     sourceDateEpoch: $[ stageDependencies.PrepareRelease.SelectRelease.outputs['release.sourceDateEpoch'] ]
-    CARGO_CACHE_HOME: $(Pipeline.Workspace)/.cargo
-    PNPM_STORE_PATH: $(Pipeline.Workspace)/.pnpm-store
+    CARGO_CACHE_HOME: $(Agent.TempDirectory)/.cargo
+    PNPM_STORE_PATH: $(Agent.TempDirectory)/.pnpm-store
+    skipComponentGovernanceDetection: 'true'
   jobs:
   - job: BuildWasmAssets
     displayName: Build WASM release assets
