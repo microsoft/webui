@@ -62,6 +62,284 @@ test('the first live property write supersedes scriptless SSR property seeding',
   expect(items).toEqual(['Updated']);
 });
 
+test('$whenRendered resolves in hydratedCallback and Changed when a child is defined before its parent', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    type Outcome = { ok: true } | { ok: false; name: string; message: string };
+    const parent = document.querySelector<HTMLElement & {
+      hydratedCompletion?: Promise<Outcome>;
+      $whenRendered(): Promise<void>;
+    }>('test-completion-early-parent')!;
+    const child = parent.shadowRoot!.querySelector<HTMLElement & {
+      label: string;
+      hydratedCompletion?: Promise<Outcome>;
+      changedCompletion?: Promise<Outcome>;
+    }>('test-completion-early-child')!;
+
+    const parentHydrated = await parent.hydratedCompletion;
+    const childHydrated = await child.hydratedCompletion;
+    const childChanged = await child.changedCompletion;
+    return {
+      parentHydrated,
+      childHydrated,
+      childChanged,
+      label: child.label,
+      text: child.shadowRoot!.querySelector('span')!.textContent,
+    };
+  });
+
+  expect(result).toEqual({
+    parentHydrated: { ok: true },
+    childHydrated: { ok: true },
+    childChanged: { ok: true },
+    label: 'server',
+    text: 'server',
+  });
+  expect(errors).toEqual([]);
+});
+
+test('SSR seeding to a lazy child defined before its parent does not block completion, and activation unblocks before hydratedCallback', async ({ page }) => {
+  await page.addInitScript(() => {
+    type ObserverRecord = {
+      callback: IntersectionObserverCallback;
+      elements: Set<Element>;
+    };
+    const records: ObserverRecord[] = [];
+    (window as unknown as { __triggerLazyIntersect?: (target: Element) => void }).__triggerLazyIntersect =
+      (target: Element) => {
+        for (const record of records) {
+          if (!record.elements.has(target)) continue;
+          record.callback(
+            [{
+              target,
+              isIntersecting: true,
+              intersectionRatio: 1,
+              time: performance.now(),
+            } as IntersectionObserverEntry],
+            {} as IntersectionObserver,
+          );
+        }
+      };
+    Object.defineProperty(window, 'IntersectionObserver', {
+      value: class {
+        private readonly record: ObserverRecord;
+        constructor(callback: IntersectionObserverCallback) {
+          this.record = { callback, elements: new Set() };
+          records.push(this.record);
+        }
+        observe(target: Element): void { this.record.elements.add(target); }
+        unobserve(target: Element): void { this.record.elements.delete(target); }
+        disconnect(): void { this.record.elements.clear(); }
+      },
+    });
+  });
+
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    type Outcome = { ok: true } | { ok: false; name: string; message: string };
+    const parent = document.querySelector<HTMLElement & {
+      hydratedCompletion?: Promise<Outcome>;
+      $whenRendered(): Promise<void>;
+    }>('test-completion-early-parent')!;
+    const lazy = parent.shadowRoot!.querySelector<HTMLElement & {
+      note: string;
+      hydratedCompletion?: Promise<Outcome>;
+    }>('test-completion-early-lazy')!;
+
+    const parentHydrated = await parent.hydratedCompletion;
+    // Dormant lazy child received only SSR seeding, so parent completion resolves.
+    await parent.$whenRendered();
+
+    // A genuine live write while dormant still blocks completion.
+    lazy.note = 'changed while dormant';
+    let blockedWhileDormant = false;
+    try {
+      await parent.$whenRendered();
+    } catch (error) {
+      blockedWhileDormant = error instanceof DOMException && error.name === 'InvalidStateError';
+    }
+
+    // Activating the lazy child must unblock it before hydratedCallback() runs.
+    (window as unknown as { __triggerLazyIntersect(target: Element): void }).__triggerLazyIntersect(lazy);
+    const lazyHydrated = await lazy.hydratedCompletion;
+    await parent.$whenRendered();
+
+    return {
+      parentHydrated,
+      blockedWhileDormant,
+      lazyHydrated,
+      text: (lazy.shadowRoot ?? lazy).querySelector('span')!.textContent,
+    };
+  });
+
+  expect(result).toEqual({
+    parentHydrated: { ok: true },
+    blockedWhileDormant: true,
+    lazyHydrated: { ok: true },
+    text: 'changed while dormant',
+  });
+  expect(errors).toEqual([]);
+});
+
+test('a scriptless child defined before its parent stays dormant through SSR seeding and wakes on live writes', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/render-completion/fixture.html');
+  await page.evaluate(async () => {
+    await customElements.whenDefined('test-completion-list');
+    (window as unknown as { __defineCompletionLateParent(): void }).__defineCompletionLateParent();
+  });
+
+  const result = await page.evaluate(async () => {
+    const parent = document.querySelector<HTMLElement & {
+      items: string[];
+      $whenRendered(): Promise<void>;
+    }>('test-completion-late-parent')!;
+    const list = parent.shadowRoot!.querySelector('test-completion-list')!;
+    const dormantBeforeLiveWrite = list.shadowRoot!.innerHTML.includes('<!--/wr-->');
+
+    await parent.$whenRendered();
+    parent.items = ['Updated'];
+    await parent.$whenRendered();
+
+    return {
+      dormantBeforeLiveWrite,
+      hydratedAfterLiveWrite: !list.shadowRoot!.innerHTML.includes('<!--/wr-->'),
+      items: Array.from(list.shadowRoot!.querySelectorAll('li'), item => item.textContent),
+    };
+  });
+
+  expect(result).toEqual({
+    dormantBeforeLiveWrite: true,
+    hydratedAfterLiveWrite: true,
+    items: ['Updated'],
+  });
+  expect(errors).toEqual([]);
+});
+
+test('parent hydratedCallback $whenRendered resolves after live writes to a barrier-deferred child, and rejects for a lazy child', async ({ page }) => {
+  await page.addInitScript(() => {
+    const win = window as unknown as {
+      __beforeEarlyParentDefine?: () => void;
+      __onEarlyParentHydrated?: (parent: HTMLElement & {
+        earlyChild: HTMLElement & { label: string };
+        $whenRendered(): Promise<void>;
+      }) => Promise<void>;
+    };
+    win.__beforeEarlyParentDefine = () => {
+      const parent = document.querySelector('test-completion-early-parent')!;
+      const child = parent.shadowRoot!.querySelector<HTMLElement & { label: string }>('test-completion-early-child')!;
+      child.label = 'before-parent-defined';
+    };
+    win.__onEarlyParentHydrated = (parent) => {
+      const wait = parent.$whenRendered();
+      parent.earlyChild.label = 'from-parent-hydrated';
+      return wait;
+    };
+  });
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/render-completion/fixture.html');
+
+  const resolved = await page.evaluate(async () => {
+    type Outcome = { ok: true } | { ok: false; name: string; message: string };
+    const parent = document.querySelector<HTMLElement & {
+      hydratedCompletion?: Promise<Outcome>;
+      hookCompletion?: Promise<Outcome>;
+    }>('test-completion-early-parent')!;
+    const child = parent.shadowRoot!.querySelector<HTMLElement & { label: string }>('test-completion-early-child')!;
+    return {
+      hookCompletion: await parent.hookCompletion,
+      hydratedCompletion: await parent.hydratedCompletion,
+      label: child.label,
+      text: child.shadowRoot!.querySelector('span')!.textContent,
+    };
+  });
+  expect(resolved).toEqual({
+    hookCompletion: { ok: true },
+    hydratedCompletion: { ok: true },
+    label: 'from-parent-hydrated',
+    text: 'from-parent-hydrated',
+  });
+  expect(errors).toEqual([]);
+
+  // Now verify a live write to a lazy child inside parent.hydratedCallback still rejects.
+  const lazyPage = await page.context().newPage();
+  try {
+    await lazyPage.addInitScript(() => {
+      Object.defineProperty(window, 'IntersectionObserver', {
+        value: class { observe(): void {} unobserve(): void {} disconnect(): void {} },
+      });
+      const win = window as unknown as {
+        __onEarlyParentHydrated?: (parent: HTMLElement & {
+          earlyLazy: HTMLElement & { note: string };
+          $whenRendered(): Promise<void>;
+        }) => Promise<void>;
+      };
+      win.__onEarlyParentHydrated = (parent) => {
+        const wait = parent.$whenRendered();
+        parent.earlyLazy.note = 'lazy-write-in-hydrated';
+        return wait;
+      };
+    });
+    await lazyPage.goto('/render-completion/fixture.html');
+    const lazyResult = await lazyPage.evaluate(async () => {
+      type Outcome = { ok: true } | { ok: false; name: string; message: string };
+      const parent = document.querySelector<HTMLElement & {
+        hydratedCompletion?: Promise<Outcome>;
+        hookCompletion?: Promise<Outcome>;
+      }>('test-completion-early-parent')!;
+      return {
+        hook: await parent.hookCompletion,
+        hydrated: await parent.hydratedCompletion,
+      };
+    });
+    expect(lazyResult).toMatchObject({
+      hook: { ok: false, name: 'InvalidStateError' },
+      hydrated: { ok: false, name: 'InvalidStateError' },
+    });
+  } finally {
+    await lazyPage.close();
+  }
+});
+
+test('a live write before a scriptless static host upgrades activates it and unblocks completion', async ({ page }) => {
+  await page.addInitScript(() => {
+    const win = window as unknown as { __afterStartRuntime?: () => void };
+    win.__afterStartRuntime = () => {
+      const notice = document.querySelector<HTMLElement & { items: string[] }>('test-completion-notice')!;
+      notice.items = ['Early live update'];
+    };
+  });
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('/render-completion/fixture.html');
+  await page.evaluate(async () => { await customElements.whenDefined('test-completion-list'); });
+
+  const result = await page.evaluate(async () => {
+    const notice = document.querySelector<HTMLElement & {
+      $whenRendered(): Promise<void>;
+    }>('test-completion-notice')!;
+    const list = notice.shadowRoot!.querySelector('test-completion-list')!;
+    await notice.$whenRendered();
+    return {
+      hydrated: !list.shadowRoot!.innerHTML.includes('<!--/wr-->'),
+      items: Array.from(list.shadowRoot!.querySelectorAll('li'), item => item.textContent),
+    };
+  });
+  expect(result).toEqual({
+    hydrated: true,
+    items: ['Early live update'],
+  });
+  expect(errors).toEqual([]);
+});
+
 test('only completion is exposed as a public rendering control', async ({ page }) => {
   await page.goto('/render-completion/fixture.html');
   const controls = await page.evaluate(() => {
