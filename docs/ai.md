@@ -897,7 +897,7 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | Method / property | Description |
 |---|---|
 | `this.$emit(name, detail?)` | Dispatch a bubbling CustomEvent |
-| `await this.$whenRendered()` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM |
+| `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM; pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
 | `protected hydratedCallback()` | Run synchronously once after the first successful hydration or client mount |
 | `static define(tagName)` | Register as a custom element |
@@ -913,13 +913,18 @@ this.actionButton.focus(); // w-ref="{actionButton}" on the conditional button
 ```
 
 Call it after mounting. It includes affected WebUI descendants, not unrelated
-future work or paint. Routine disconnect or destruction abandons pending waits
-without rejection or post-await effects; reconnect does not revive them.
-Calls while disconnected are also abandoned. No caller-side teardown checks,
-revision counters, or scheduling workarounds are needed. Cancelled or moved
-captured descendant work also abandons the affected wait. Genuine failures still
-reject at your application's error boundary. A settled promise cannot be
-cancelled retroactively, and focus intent remains application policy. See
+future work or paint. By default, routine disconnect or destruction abandons
+pending waits without rejection or post-await effects; reconnect does not
+revive them, and calls while disconnected are also abandoned. No caller-side
+teardown checks, revision counters, or scheduling workarounds are needed.
+Cancelled or moved captured descendant work also abandons the affected wait.
+When an async method must run cleanup or return a result to its caller on
+teardown (for example `await dialog.openFor(anchor)`), pass a callback to
+`this.$whenRendered(() => { ... })`: WebUI invokes it only while the same
+connection remains active and otherwise skips it and resolves `undefined`,
+avoiding manual `isConnected` checks. Genuine failures still reject at your
+application's error boundary. A settled plain promise cannot be cancelled
+retroactively, and focus intent remains application policy. See
 [affected rendering](/learn/interactivity#wait-for-affected-rendering)
 for the complete contract. Do not count microtasks or use timers to guess when
 rendering has finished.

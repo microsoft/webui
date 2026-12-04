@@ -7,6 +7,7 @@ import { expect, test, type Page } from '@playwright/test';
 type RenderHost = HTMLElement & {
   value: string;
   $whenRendered(): Promise<void>;
+  $whenRendered<T>(callback: () => T): Promise<Awaited<T> | undefined>;
   [FLUSH_UPDATES](): void;
   captureInChanged: boolean;
   throwInChanged: boolean;
@@ -949,5 +950,142 @@ test('teardown abandons plain await while an effective shadow-guarded template l
     await new Promise(resolve => setTimeout(resolve, 0));
   });
   expect(await page.evaluate(() => (window as unknown as { staleEffects: number }).staleEffects)).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+for (const reconnect of ['same-turn', 'after-teardown'] as const) {
+  test(`guarded callback skips on disconnect and runs cleanup across ${reconnect} reconnect`, async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', error => { errors.push(error.message); });
+    await page.goto('/render-completion/fixture.html');
+    const result = await page.evaluate(async reconnect => {
+      const root = document.querySelector<RenderHost>('test-completion-root')!;
+      let plainEffects = 0;
+      let staleCallbackRuns = 0;
+      let cleanedUp = false;
+      void (async () => {
+        await root.$whenRendered();
+        plainEffects++;
+      })();
+      const cancelled = (async () => {
+        try {
+          root.value = '2';
+          return await root.$whenRendered(() => {
+            staleCallbackRuns++;
+            return true;
+          });
+        } finally {
+          cleanedUp = true;
+        }
+      })();
+      root.remove();
+      const whileDetached = await root.$whenRendered(() => {
+        staleCallbackRuns++;
+        return true;
+      });
+      const cancelledOutcome = await cancelled;
+      if (reconnect === 'after-teardown') {
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      document.body.appendChild(root);
+      root.value = '9';
+      const afterReconnect = await root.$whenRendered(() => ({
+        connected: root.isConnected,
+        leaf: root.shadowRoot!.querySelector('test-completion-child')!
+          .shadowRoot!.querySelector('.action')!.textContent,
+      }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      return {
+        plainEffects,
+        staleCallbackRuns,
+        cleanedUp,
+        whileDetached: whileDetached ?? null,
+        cancelledOutcome: cancelledOutcome ?? null,
+        afterReconnect,
+      };
+    }, reconnect);
+    expect(result).toEqual({
+      plainEffects: 0,
+      staleCallbackRuns: 0,
+      cleanedUp: true,
+      whileDetached: null,
+      cancelledOutcome: null,
+      afterReconnect: { connected: true, leaf: '10' },
+    });
+    expect(errors).toEqual([]);
+  });
+}
+
+test('guarded callback skips when a sibling microtask disconnects and reconnects before delivery', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    let ran = 0;
+    const waited = root.$whenRendered(() => {
+      ran++;
+      return 'ran';
+    });
+    queueMicrotask(() => {
+      root.remove();
+      document.body.appendChild(root);
+    });
+    const outcome = await waited;
+    const fresh = await root.$whenRendered(() => root.isConnected);
+    return { ran, outcome: outcome ?? null, fresh };
+  });
+  expect(result).toEqual({ ran: 0, outcome: null, fresh: true });
+  expect(errors).toEqual([]);
+});
+
+test('guarded callback runs on parent repeat updates and skips on genuine failures', async ({ page }) => {
+  await page.goto('/render-completion/fixture.html');
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    root.rows = [{ id: 'c', value: '5' }, { id: 'a', value: '1' }];
+    const ids = await root.$whenRendered(() =>
+      Array.from(root.shadowRoot!.querySelectorAll('[data-row]'), el => el.getAttribute('data-row')),
+    );
+    root.showUnloaded = true;
+    let ranOnError = false;
+    let rejected = false;
+    try {
+      await root.$whenRendered(() => { ranOnError = true; });
+    } catch (error) {
+      rejected = error instanceof DOMException && error.name === 'InvalidStateError';
+    }
+    return { ids, ranOnError, rejected };
+  });
+  expect(result).toEqual({ ids: ['c', 'a'], ranOnError: false, rejected: true });
+});
+
+test('guarded callback skips immediately when disconnected during a stylesheet-gated mount', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await guardStyles(page);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/child.css', async route => {
+    await gate;
+    await route.continue();
+  });
+  await page.goto('/css-link/fixture.html', { waitUntil: 'domcontentloaded' });
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-link-host')!;
+    root.shadowRoot!.querySelector('.slot')!.appendChild(document.createElement('test-link-child'));
+    let ran = false;
+    const waiting = root.$whenRendered(() => {
+      ran = true;
+      return true;
+    });
+    root.remove();
+    return { ran, outcome: (await waiting) ?? null };
+  });
+  expect(result).toEqual({ ran: false, outcome: null });
+  release();
+  await page.evaluate(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
   expect(errors).toEqual([]);
 });

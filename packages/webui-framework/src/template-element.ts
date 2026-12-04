@@ -1476,16 +1476,23 @@ export class TemplateElement extends HTMLElement {
    *
    * Includes synchronous render consequences, activated lazy regions, and
    * started DOM-gated mounts, but not unrelated later work, layout, or paint.
-   * Disconnect or destruction abandons pending waits without resuming them.
-   * Blocked affected work and genuine rendering failures still reject.
+   * Without a callback, disconnect, destruction, or loss of captured work
+   * abandons pending waits without resuming them. With a callback, the
+   * framework invokes `callback` only if the component stays connected in the
+   * same connection until delivery and resolves with its return value; if
+   * cancelled or disconnected, `callback` is skipped and the promise resolves
+   * `undefined`. Blocked affected work and genuine rendering failures still
+   * reject without invoking `callback`.
    */
-  $whenRendered(): Promise<void> {
+  $whenRendered(): Promise<void>;
+  $whenRendered<T>(callback: () => T): Promise<Awaited<T> | undefined>;
+  $whenRendered<T>(callback?: () => T): Promise<Awaited<T> | undefined | void> {
     const unavailable = this.$deferredSSR
       ? 'hydration is deferred'
       : !this.$hydrated || !this.$root
         ? 'the component has not mounted'
         : undefined;
-    return whenRendered(this, unavailable);
+    return whenRendered(this, unavailable, callback);
   }
 
   /** Reconcile authored state; false postpones hydration notification. */
