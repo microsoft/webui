@@ -76,10 +76,11 @@ the captured value, including while the element remains detached.
 
 ### Affected-render completion
 
-`TemplateElement.$whenRendered(options?)` is the only public rendering
-control (`Promise<void>` by default, or `Promise<boolean>` with
-`{ settleOnCancel: true }`). Reactive update requests and synchronous host
-flushes use internal symbols, not public `$update` or `$flushUpdates` methods.
+`TemplateElement.$whenRendered(callback?)` is the only public rendering
+control (`Promise<void>` without a callback, or
+`Promise<Awaited<T> | undefined>` with a guarded post-render callback).
+Reactive update requests and synchronous host flushes use internal symbols,
+not public `$update` or `$flushUpdates` methods.
 
 A shared FIFO scheduler drains ready component updates and their synchronous
 consequences within one microtask. Later application microtasks do not
@@ -154,11 +155,15 @@ old continuations. Abandonment releases observer membership and callbacks just
 like settlement, without keeping an application continuation alive in
 framework-owned storage. Loss or independent cancellation of captured
 descendant work also abandons the affected boundary rather than creating a
-synthetic error. When `{ settleOnCancel: true }` is passed, the boundary
-resolves `true` on completion and `false` across all of those cancellation
-paths (including calls made while disconnected, without starting observation),
-allowing callers with `try/finally` cleanup or return values to settle without
-allocating an error or conflicting with plain overlapping waiters. Same-stack
+synthetic error. When a `callback` is passed, completion stays cancellable until
+the delivery microtask enters `callback`: if the root stays connected in the
+same connection, `callback` runs synchronously with its result (or thrown
+error) settling the returned promise; across all cancellation paths (including
+calls made while disconnected, without starting observation, and disconnects or
+same-turn reconnects before delivery), `callback` is skipped and the promise
+resolves `undefined` so callers with `try/finally` cleanup or return values
+settle without sprinkling `isConnected` checks, allocating errors, or
+conflicting with plain overlapping waiters. Same-stack
 descendant moves that restore the scope remain valid.
 Destruction clears pending and weak blocked entries.
 Failures reject affected waiters with the original error without changing

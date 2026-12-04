@@ -486,8 +486,9 @@ work cannot be reported as successful completion. Interaction policy, including
 focus recovery, remains owned by the application. Component teardown abandons
 its pending completion observations without success or failure by default, so
 obsolete async effects do not resume on a later connection; callers that must
-always run cleanup or return a result can opt into settling cancelled
-observations as incomplete. Genuine rendering failures remain distinguishable
+always run cleanup or return a result can pass a guarded post-render callback
+that executes only while the same connection remains active and otherwise
+settles without running. Genuine rendering failures remain distinguishable
 from this lifecycle cancellation.
 
 The framework treats compiled HTML and metadata as trusted output of its own

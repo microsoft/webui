@@ -371,7 +371,7 @@ general-purpose task or teardown signal.
 
 When an async method must return a result or run `try/finally` cleanup even if
 the component disconnects mid-render (such as a host awaiting
-`dialog.openFor(anchor)`), pass `{ settleOnCancel: true }`:
+`dialog.openFor(anchor)`), pass a post-render callback:
 
 ```typescript
 async openFor(anchor: Element): Promise<boolean> {
@@ -379,19 +379,23 @@ async openFor(anchor: Element): Promise<boolean> {
   try {
     this.anchor = anchor;
     this.visible = true;
-    if (!(await this.$whenRendered({ settleOnCancel: true }))) return false;
-    this.dialogEl.showModal();
-    return true;
+    return (await this.$whenRendered(() => {
+      this.dialogEl.showModal();
+      return true;
+    })) ?? false;
   } finally {
     this.opening = false;
   }
 }
 ```
 
-With `{ settleOnCancel: true }`, the promise resolves `true` when rendering
-completes and `false` if the wait is cancelled (already disconnected,
-disconnected, destroyed, or captured descendant work lost/cancelled). Genuine
-failures still reject.
+With a callback, WebUI checks connection state right before invoking it, so
+the callback only runs while the same connection is still active and never
+needs manual `isConnected` checks. If the wait is cancelled (already
+disconnected, disconnected, destroyed, same-turn reconnected before delivery,
+or captured descendant work lost/cancelled), the callback is skipped and the
+promise resolves `undefined`. Genuine rendering failures and errors thrown by
+the callback still reject.
 
 Genuine failures still reject and belong at your application's error boundary:
 

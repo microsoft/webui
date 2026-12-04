@@ -22,21 +22,11 @@ interface Completion {
   renderRoot: Node;
   readonly jobs: Set<Work>;
   group?: Set<Completion>;
-  readonly resolve: (value?: boolean) => void;
+  readonly resolve: (value?: unknown) => void;
   readonly reject: (error: unknown) => void;
-  readonly settleOnCancel: boolean;
+  callback: (() => unknown) | undefined;
   tasks: number;
   blockers?: Set<BlockedTarget>;
-}
-
-/** Options for {@link TemplateElement.$whenRendered}. */
-export interface WhenRenderedOptions {
-  /**
-   * Resolve `false` instead of abandoning the wait when the component
-   * disconnects, is destroyed, or loses captured descendant work, and
-   * resolve `true` when rendering completes. Genuine errors still reject.
-   */
-  readonly settleOnCancel?: boolean;
 }
 
 export interface RenderTask {
@@ -111,7 +101,13 @@ let retiring = false;
 
 function retireRenderObserver(): void {
   retiring = false;
-  if (!observingRender) renderState = undefined;
+  if (!observingRender && !renderState?.delivering) renderState = undefined;
+}
+
+function scheduleRetire(): void {
+  if (observingRender || retiring || renderState?.delivering) return;
+  retiring = true;
+  queueMicrotask(retireRenderObserver);
 }
 
 export function inScope(
@@ -285,26 +281,28 @@ function destroyUnobservedWork(element: WorkElement): void {
   finishRender(element);
 }
 
-export function whenRendered(element: Element, unavailable?: string, settleOnCancel?: false): Promise<void>;
-export function whenRendered(
+export function whenRendered(element: Element, unavailable?: string): Promise<void>;
+export function whenRendered<T>(
   element: Element,
   unavailable: string | undefined,
-  settleOnCancel: true,
-): Promise<boolean>;
-export function whenRendered(
+  callback: () => T,
+): Promise<Awaited<T> | undefined>;
+export function whenRendered<T>(
   element: Element,
   unavailable?: string,
-  settleOnCancel?: boolean,
-): Promise<boolean | void>;
-export function whenRendered(
+  callback?: () => T,
+): Promise<Awaited<T> | undefined | void>;
+export function whenRendered<T>(
   element: Element,
   unavailable?: string,
-  settleOnCancel = false,
-): Promise<boolean | void> {
-  const settle = !!settleOnCancel;
+  callback?: () => T,
+): Promise<Awaited<T> | undefined | void> {
+  if (callback !== undefined && typeof callback !== 'function') {
+    return Promise.reject(new TypeError('Expected a function callback.'));
+  }
   // Each abandoned wait is independent so no shared promise retains callers.
   if (!element.isConnected) {
-    return settle ? Promise.resolve(false) : new Promise<void>(() => {});
+    return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
   }
   if (unavailable) return Promise.reject(invalidState(element, unavailable));
   if (!renderState) {
@@ -314,18 +312,32 @@ export function whenRendered(
       cachedState = new WeakRef(renderState);
     }
   }
-  return renderState.complete(element, settle);
+  return renderState.complete(element, callback) as Promise<Awaited<T> | undefined | void>;
 }
 
 function createRenderObserver() {
   let active: Set<Completion> | undefined;
   const completions = new Set<Completion>();
   const opening = new Set<Completion>();
+  let pendingCallbacks: Set<Completion> | undefined;
   const observersByWork = new WeakMap<Work, Set<Completion>>();
   // Execution is LIFO; destruction tombstones only the old generation's frames.
   const executing: Array<WorkElement | undefined> = [];
   let expectedRemovals: WeakMap<Work, Set<Completion>> | undefined;
   let removing: readonly Node[] | undefined;
+
+  function settleCallback(completion: Completion, run: boolean): void {
+    const callback = completion.callback;
+    completion.callback = undefined;
+    if (!pendingCallbacks?.delete(completion)) return;
+    try {
+      completion.resolve(run && callback && completion.root.isConnected ? callback() : undefined);
+    } catch (error) {
+      completion.reject(error);
+    } finally {
+      scheduleRetire();
+    }
+  }
 
   function release(completion: Completion, error?: { readonly value: unknown } | null): void {
     if (!completions.delete(completion)) return;
@@ -333,10 +345,6 @@ function createRenderObserver() {
     if (!observingRender) {
       observeRender(undefined);
       expectedRemovals = undefined;
-      if (!retiring) {
-        retiring = true;
-        queueMicrotask(retireRenderObserver);
-      }
     }
     opening.delete(completion);
     for (const work of completion.jobs) {
@@ -350,14 +358,23 @@ function createRenderObserver() {
     }
     completion.jobs.clear();
     completion.blockers?.clear();
-    // Teardown releases observation without resuming obsolete async effects,
-    // unless the caller opted into settling cancelled waits.
-    if (error === null) {
-      if (completion.settleOnCancel) completion.resolve(false);
+    const callback = completion.callback;
+    // Teardown releases observation without resuming obsolete async effects;
+    // guarded callbacks skip invocation and settle to undefined so cleanup runs.
+    if (error !== undefined) {
+      completion.callback = undefined;
+      if (error) completion.reject(error.value);
+      else if (callback) completion.resolve(undefined);
+    } else if (callback) {
+      // Keep the completion cancellable until the microtask actually enters the
+      // callback so disconnects or same-turn reconnects in between still win.
+      (pendingCallbacks ??= new Set()).add(completion);
+      queueMicrotask(() => { settleCallback(completion, true); });
       return;
+    } else {
+      completion.resolve();
     }
-    if (error) completion.reject(error.value);
-    else completion.resolve(completion.settleOnCancel ? true : undefined);
+    scheduleRetire();
   }
 
   function settle(completion: Completion): void {
@@ -545,6 +562,11 @@ function createRenderObserver() {
         cancelRenderScope(completion);
       }
     }
+    if (pendingCallbacks) {
+      for (const completion of pendingCallbacks) {
+        if (completion.root === element) settleCallback(completion, false);
+      }
+    }
   }
 
   function destroyRenderWork(element: WorkElement): void {
@@ -587,16 +609,16 @@ function createRenderObserver() {
     removing = previous;
   }
 
-  function whenRendered(element: Element, settleOnCancel = false): Promise<boolean | void> {
+  function whenRendered(element: Element, callback?: () => unknown): Promise<unknown> {
     let completion!: Completion;
-    const promise = new Promise<boolean | void>((resolve, reject) => {
+    const promise = new Promise<unknown>((resolve, reject) => {
       completion = {
         root: element,
         renderRoot: element,
         jobs: new Set(),
         resolve,
         reject,
-        settleOnCancel,
+        callback,
         tasks: 0,
       };
     });
@@ -662,6 +684,7 @@ function createRenderObserver() {
     enroll, include, release, settle, cancel: cancelRenderScope, prune: pruneObservers, observers: observersByWork,
     get active() { return active; },
     set active(previous: Set<Completion> | undefined) { active = previous; },
+    get delivering() { return !!pendingCallbacks?.size; },
     enter: enterRenderWork, leave: leaveRenderWork, fail: failRenderWork,
     disconnect: disconnectRenderWork, destroy: destroyRenderWork, cancelRoot,
     remove: expectRenderRemoval, restoreRemoval: finishRenderRemoval, complete: whenRendered,

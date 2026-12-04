@@ -1061,84 +1061,128 @@ test('style work completes independently of mount/update work and clears on dest
   assert.equal(hasRenderWork(root, STYLE_WORK), false);
 });
 
-test('settleOnCancel resolves true on completion and false when already disconnected', async () => {
+test('guarded callback runs on completion, returns its value, and skips when disconnected', async () => {
   const root = new Host();
-  let completed = false;
-  const idle = whenRendered(root, undefined, true).then(value => {
-    completed = true;
-    return value;
+  let calls = 0;
+  const idle = whenRendered(root, undefined, () => {
+    calls++;
+    return 'ready';
   });
-  assert.equal(completed, false);
-  assert.equal(await idle, true);
-  assert.equal(await whenRendered(root, undefined, false), undefined);
+  assert.equal(calls, 0);
+  assert.equal(await idle, 'ready');
+  assert.equal(calls, 1);
 
   queueRenderWork(root, UPDATE_WORK);
-  const pending = whenRendered(root, undefined, true);
+  const asyncResult = whenRendered(root, undefined, async () => {
+    calls++;
+    return Promise.resolve(42);
+  });
   finish(root);
-  assert.equal(await pending, true);
+  assert.equal(await asyncResult, 42);
+  assert.equal(calls, 2);
 
-  await assert.rejects(whenRendered(root, 'hydration is deferred', true), { name: 'InvalidStateError' });
+  await assert.rejects(
+    whenRendered(root, 'hydration is deferred', () => { calls++; return true; }),
+    { name: 'InvalidStateError' },
+  );
+  await assert.rejects(
+    whenRendered(root, undefined, 123 as unknown as () => void),
+    { name: 'TypeError' },
+  );
+  assert.equal(calls, 2);
 
   root.connected = false;
-  let settled = false;
-  const disconnected = whenRendered(root, 'the component has not mounted', true).then(value => {
-    settled = true;
-    return value;
+  const disconnected = whenRendered(root, 'the component has not mounted', () => {
+    calls++;
+    return true;
   });
-  assert.equal(settled, false);
   assert.equal(observingRender, false);
   root.connected = true;
-  assert.equal(await disconnected, false);
+  assert.equal(await disconnected, undefined);
+  assert.equal(calls, 2);
 });
 
-test('settleOnCancel resolves false on disconnect or destruction while plain waits stay abandoned', async () => {
+test('guarded callback skips on disconnect, destruction, and post-settlement microtask race', async () => {
   const root = new Host();
-  queueRenderWork(root, UPDATE_WORK);
+  let calls = 0;
   let plainSettled = false;
+  queueRenderWork(root, UPDATE_WORK);
   void whenRendered(root).then(() => { plainSettled = true; }, () => { plainSettled = true; });
-  const first = whenRendered(root, undefined, true);
-  const second = whenRendered(root, undefined, true);
+  const first = whenRendered(root, undefined, () => { calls++; return 1; });
+  const second = whenRendered(root, undefined, () => { calls++; return 2; });
   root.connected = false;
   disconnectRenderWork(root);
   destroyRenderWork(root);
   assert.equal(observingRender, false);
-  assert.deepEqual(await Promise.all([first, second]), [false, false]);
+  assert.deepEqual(await Promise.all([first, second]), [undefined, undefined]);
+  assert.equal(calls, 0);
 
+  // Disconnect before opening microtask
   root.connected = true;
-  const beforeOpening = whenRendered(root, undefined, true);
+  const beforeOpening = whenRendered(root, undefined, () => { calls++; return true; });
   root.connected = false;
   disconnectRenderWork(root);
-  assert.equal(await beforeOpening, false);
+  assert.equal(await beforeOpening, undefined);
+  assert.equal(calls, 0);
+
+  // Post-settlement microtask disconnect + same-turn reconnect before callback delivery
+  root.connected = true;
+  const raced = whenRendered(root, undefined, () => { calls++; return true; });
+  queueMicrotask(() => {
+    root.connected = false;
+    disconnectRenderWork(root);
+    root.connected = true;
+  });
+  assert.equal(await raced, undefined);
+  assert.equal(calls, 0);
+
+  // First callback removing root prevents second callback from running
+  const cb1 = whenRendered(root, undefined, () => {
+    calls++;
+    root.connected = false;
+    disconnectRenderWork(root);
+    return 'first';
+  });
+  const cb2 = whenRendered(root, undefined, () => {
+    calls++;
+    return 'second';
+  });
+  assert.deepEqual(await Promise.all([cb1, cb2]), ['first', undefined]);
+  assert.equal(calls, 1);
 
   root.connected = true;
   queueRenderWork(root, UPDATE_WORK);
-  const afterReconnect = whenRendered(root, undefined, true);
+  const afterReconnect = whenRendered(root, undefined, () => { calls++; return 'ok'; });
   finish(root);
-  assert.equal(await afterReconnect, true);
+  assert.equal(await afterReconnect, 'ok');
+  assert.equal(calls, 2);
   assert.equal(plainSettled, false);
 });
 
-test('settleOnCancel resolves false on lost descendant work and true on expected structural disposal', async () => {
+test('guarded callback skips on lost descendant work and runs on expected structural disposal', async () => {
   const root = new Host();
   const child = new Host();
   child.parent = root;
+  let calls = 0;
 
   queueRenderWork(child, UPDATE_WORK);
-  const reparented = whenRendered(root, undefined, true);
+  const reparented = whenRendered(root, undefined, () => { calls++; return true; });
   await Promise.resolve();
   child.parent = null;
   finish(child);
-  assert.equal(await reparented, false);
+  assert.equal(await reparented, undefined);
+  assert.equal(calls, 0);
 
   child.parent = root;
   const task = startRenderTask(child);
-  const cancelledTask = whenRendered(root, undefined, true);
+  const cancelledTask = whenRendered(root, undefined, () => { calls++; return true; });
   cancelRenderTask(task);
-  assert.equal(await cancelledTask, false);
+  assert.equal(await cancelledTask, undefined);
+  assert.equal(calls, 0);
 
   queueRenderWork(root, UPDATE_WORK);
   queueRenderWork(child, UPDATE_WORK);
-  const disposed = whenRendered(root, undefined, true);
+  const disposed = whenRendered(root, undefined, () => { calls++; return true; });
   await Promise.resolve();
   const previous = enterRenderWork(root);
   const previousRemoval = expectRenderRemoval(child);
@@ -1149,44 +1193,65 @@ test('settleOnCancel resolves false on lost descendant work and true on expected
   finishRenderWork(root, UPDATE_WORK);
   leaveRenderWork(root, previous);
   assert.equal(await disposed, true);
+  assert.equal(calls, 1);
 });
 
-test('settleOnCancel preserves genuine failures including original AbortError', async () => {
+test('guarded callback preserves genuine render failures and propagates callback errors', async () => {
   const root = new Host();
+  let calls = 0;
   const task = startRenderTask(root);
   const abortFailure = new DOMException('resource request failed', 'AbortError');
-  const aborted = assert.rejects(whenRendered(root, undefined, true), error => error === abortFailure);
+  const aborted = assert.rejects(
+    whenRendered(root, undefined, () => { calls++; return true; }),
+    error => error === abortFailure,
+  );
   finishRenderTask(task, { value: abortFailure });
   await aborted;
 
   queueRenderWork(root, UPDATE_WORK);
   const renderFailure = new Error('render failed before teardown');
-  const failed = assert.rejects(whenRendered(root, undefined, true), error => error === renderFailure);
+  const failed = assert.rejects(
+    whenRendered(root, undefined, () => { calls++; return true; }),
+    error => error === renderFailure,
+  );
   failRenderWork(root, renderFailure);
   root.connected = false;
   disconnectRenderWork(root);
   destroyRenderWork(root);
   await failed;
+  assert.equal(calls, 0);
+
+  root.connected = true;
+  const callbackError = new Error('callback threw');
+  await assert.rejects(
+    whenRendered(root, undefined, () => { throw callbackError; }),
+    error => error === callbackError,
+  );
 });
 
-test('settleOnCancel releases roots and suspended callers for garbage collection', async () => {
-  async function run(): Promise<[WeakRef<Host>, WeakRef<object>, boolean]> {
+test('guarded callback releases roots and closures for garbage collection', async () => {
+  async function run(cancel: boolean): Promise<[WeakRef<Host>, WeakRef<object>, boolean | undefined]> {
     const root = new Host();
     const captured = {};
     queueRenderWork(root, UPDATE_WORK);
-    const waiting = (async () => {
-      const rendered = await whenRendered(root, undefined, true);
-      return rendered && Boolean(captured);
-    })();
-    root.connected = false;
-    disconnectRenderWork(root);
-    destroyRenderWork(root);
+    const waiting = whenRendered(root, undefined, () => Boolean(captured));
+    if (cancel) {
+      root.connected = false;
+      disconnectRenderWork(root);
+      destroyRenderWork(root);
+    } else {
+      finish(root);
+    }
     const result = await waiting;
     return [new WeakRef(root), new WeakRef(captured), result];
   }
-  const [rootRef, capturedRef, result] = await run();
-  assert.equal(result, false);
+  const [cancelledRoot, cancelledCaptured, cancelledResult] = await run(true);
+  const [doneRoot, doneCaptured, doneResult] = await run(false);
+  assert.equal(cancelledResult, undefined);
+  assert.equal(doneResult, true);
   await collectAfterTurn();
-  assert.equal(rootRef.deref(), undefined);
-  assert.equal(capturedRef.deref(), undefined);
+  assert.equal(cancelledRoot.deref(), undefined);
+  assert.equal(cancelledCaptured.deref(), undefined);
+  assert.equal(doneRoot.deref(), undefined);
+  assert.equal(doneCaptured.deref(), undefined);
 });
