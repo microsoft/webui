@@ -46,7 +46,6 @@ tempfile = { workspace = true, optional = true }
 actix-web = { workspace = true }
 tokio = { workspace = true }
 notify = { workspace = true }
-notify-debouncer-mini = { workspace = true }
 percent-encoding = { workspace = true }
 futures-util = { workspace = true }
 async-stream = { workspace = true }

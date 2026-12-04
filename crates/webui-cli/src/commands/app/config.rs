@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
@@ -108,4 +109,65 @@ pub(super) fn validate_relative(path: &Path) -> Result<(), NativeError> {
         )));
     }
     Ok(())
+}
+
+/// Convert a canonical filesystem path into an ordinary path for external
+/// host commands (such as Node.js, CMake, or Go) without Windows `\\?\`
+/// verbatim prefixes. Canonical paths stay authoritative for Rust I/O and
+/// containment checks.
+pub(super) fn host_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(ordinary) = strip_windows_verbatim(path) {
+        return Cow::Owned(ordinary);
+    }
+    Cow::Borrowed(path)
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        let (server, share) = unc.split_once('\\')?;
+        if !server.is_empty() && !share.is_empty() && !share.starts_with('\\') {
+            let mut ordinary = String::with_capacity(2 + unc.len());
+            ordinary.push_str(r"\\");
+            ordinary.push_str(unc);
+            return Some(PathBuf::from(ordinary));
+        }
+        return None;
+    }
+    let disk = text.strip_prefix(r"\\?\")?;
+    let bytes = disk.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Some(PathBuf::from(disk));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_verbatim_drive_and_unc_paths_strip_cleanly_for_host_commands() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\Users\dev\app\server\main.mjs")),
+            Some(PathBuf::from(r"C:\Users\dev\app\server\main.mjs"))
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\d:\app")),
+            Some(PathBuf::from(r"d:\app"))
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\app\main.mjs")),
+            Some(PathBuf::from(r"\\server\share\app\main.mjs"))
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\Volume{test}\app")),
+            None
+        );
+        assert_eq!(strip_windows_verbatim(Path::new(r"\\?\UNC\server\")), None);
+        assert_eq!(strip_windows_verbatim(Path::new(r"C:\Users\dev\app")), None);
+        assert_eq!(strip_windows_verbatim(Path::new("/tmp/app")), None);
+    }
 }

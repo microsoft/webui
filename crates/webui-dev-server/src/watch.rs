@@ -3,9 +3,9 @@
 
 //! Debounced filesystem watcher.
 //!
-//! Wraps `notify-debouncer-mini` so callers don't need to deal with the
-//! debouncer event type. Returns a [`WatcherHandle`] that owns the
-//! background thread; **the handle must be kept alive** for the watcher
+//! Wraps `notify` behind an internal trailing-edge debouncer so callers receive
+//! coalesced, deduplicated path batches. Returns a [`WatcherHandle`] that owns
+//! the background threads; **the handle must be kept alive** for the watcher
 //! to run.
 
 use std::collections::{HashMap, HashSet};
@@ -18,12 +18,11 @@ use notify::{
     event::{AccessKind, AccessMode},
     Event, EventKind,
 };
-use notify_debouncer_mini::{
-    new_debouncer_opt, Config as DebouncerConfig, DebounceEventResult, DebouncedEvent, Debouncer,
-};
 
 #[path = "watch_backend.rs"]
 mod backend;
+#[path = "watch_debouncer.rs"]
+mod debouncer;
 #[path = "watch_hash.rs"]
 mod hash;
 #[path = "watch_subscriptions.rs"]
@@ -33,20 +32,23 @@ mod subscriptions;
 #[path = "watch_hash_tests.rs"]
 mod hash_tests;
 
-use backend::ContentChangeWatcher;
+use debouncer::{DebouncedPath, EventDebouncer};
 use hash::{hash_file, HASH_BUFFER_SIZE};
 use subscriptions::Subscriptions;
 
+/// Maximum directory entries inspected when scanning a newly created or moved-in
+/// directory so a large copy/move cannot stall the watcher thread.
+const MAX_DIRECTORY_SCAN_ENTRIES: usize = 4096;
+
 /// Owns the watcher background thread. Drop to stop watching.
 ///
-/// `notify-debouncer-mini` spawns its background thread inside the
-/// debouncer struct; dropping the struct kills the thread and discards
-/// events still inside the debounce window. Consumers should hold this
-/// handle for the lifetime of their server and call
+/// Dropping the handle stops the OS watchers and joins the debouncer thread,
+/// discarding events still inside the debounce window. Consumers should hold
+/// this handle for the lifetime of their server and call
 /// [`WatcherHandle::retarget`] when their inputs change instead of
 /// replacing it.
 pub struct WatcherHandle {
-    debouncer: Debouncer<ContentChangeWatcher>,
+    debouncer: EventDebouncer,
     filter: Arc<Mutex<EventFilter>>,
     subscriptions: Subscriptions,
 }
@@ -55,10 +57,7 @@ impl WatcherHandle {
     /// Change owned-output exclusions without resetting source content baselines
     /// or replacing native subscriptions and their pending events.
     pub fn set_ignored_paths(&mut self, paths: Vec<PathBuf>) {
-        let paths = paths
-            .into_iter()
-            .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
-            .collect();
+        let paths = paths.into_iter().map(normalize_ignore_path).collect();
         self.filter
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -86,13 +85,10 @@ impl WatcherHandle {
             explicit_files,
             ignore,
         } = targets;
-        // Canonicalize ignore paths once. Non-existent entries are kept as-is
-        // so they still match if the path appears mid-session (e.g. a fresh
-        // `dist/` created by the first build).
-        let ignore = ignore
-            .into_iter()
-            .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
-            .collect();
+        // Normalize ignore paths once. Non-existent absolute entries normalize
+        // through their nearest existing ancestor so they still match if the
+        // path appears mid-session (e.g. a fresh `dist/` or `target/`).
+        let ignore = ignore.into_iter().map(normalize_ignore_path).collect();
         let explicit_files: Vec<PathBuf> = explicit_files
             .iter()
             .filter_map(|path| normalize_explicit_file(path))
@@ -103,8 +99,12 @@ impl WatcherHandle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .reset(ignore, explicit_files.clone());
+        let watcher = self
+            .debouncer
+            .watcher()
+            .context("file watcher backend is not active")?;
         self.subscriptions
-            .retarget(self.debouncer.watcher(), &paths, &explicit_files)
+            .retarget(watcher, &paths, &explicit_files)
     }
 }
 
@@ -197,19 +197,13 @@ impl EventFilter {
     }
 
     /// Changed source paths in one debounce window.
-    fn changed_paths(&mut self, events: &[DebouncedEvent], retry_unchanged: bool) -> Vec<PathBuf> {
+    fn changed_paths(&mut self, events: &[DebouncedPath], retry_unchanged: bool) -> Vec<PathBuf> {
         // Filter out ignored paths and dedupe (notify can emit
         // duplicate events for the same path within a window).
         let mut paths: Vec<PathBuf> = Vec::with_capacity(events.len());
         let mut seen: HashSet<PathBuf> = HashSet::with_capacity(events.len());
         for event in events {
-            collect_event_paths(
-                &event.path,
-                &self.ignore,
-                &self.explicit_files,
-                &mut seen,
-                &mut paths,
-            );
+            self.collect_event_paths(event, &mut seen, &mut paths);
         }
         // Recursive backends emit directory metadata events alongside
         // file writes. Existing directories are not source changes and
@@ -232,6 +226,84 @@ impl EventFilter {
             )
         });
         paths
+    }
+
+    fn collect_event_paths(
+        &self,
+        event: &DebouncedPath,
+        seen: &mut HashSet<PathBuf>,
+        paths: &mut Vec<PathBuf>,
+    ) {
+        let is_directory = event.path.is_dir();
+        if is_directory || !event.path.exists() {
+            if let Some(directory) = normalize_explicit_file(&event.path) {
+                // Recursive backends can attach after a new directory is populated,
+                // leaving its creation event as the only signal for included files.
+                for file in &self.explicit_files {
+                    if file != &directory
+                        && file.starts_with(&directory)
+                        && seen.insert(file.clone())
+                    {
+                        paths.push(file.clone());
+                    }
+                }
+            }
+        }
+        if is_directory && event.scan_directory && !is_ignored(&event.path, &self.ignore) {
+            self.collect_directory_files(&event.path, seen, paths);
+        }
+        if !is_directory
+            && !should_ignore_event(&event.path, &self.ignore, &self.explicit_files)
+            && seen.insert(event.path.clone())
+        {
+            paths.push(event.path.clone());
+        }
+    }
+
+    /// Iteratively scan a newly created or moved-in directory so files written
+    /// before recursive watches (notably Linux inotify) attached are not lost.
+    fn collect_directory_files(
+        &self,
+        root: &Path,
+        seen: &mut HashSet<PathBuf>,
+        paths: &mut Vec<PathBuf>,
+    ) {
+        let Ok(metadata) = std::fs::symlink_metadata(root) else {
+            return;
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        let mut visited = 0usize;
+        while let Some(directory) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if visited >= MAX_DIRECTORY_SCAN_ENTRIES {
+                    return;
+                }
+                visited += 1;
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
+                let entry_path = entry.path();
+                if file_type.is_dir() {
+                    if !is_ignored(&entry_path, &self.ignore) {
+                        stack.push(entry_path);
+                    }
+                } else if file_type.is_file()
+                    && !should_ignore_event(&entry_path, &self.ignore, &self.explicit_files)
+                    && seen.insert(entry_path.clone())
+                {
+                    paths.push(entry_path);
+                }
+            }
+        }
     }
 }
 
@@ -271,28 +343,24 @@ where
     let filter = Arc::new(Mutex::new(EventFilter::new()));
     let events_filter = Arc::clone(&filter);
     let notify_config = notify::Config::default().with_follow_symlinks(false);
-    let debouncer_config = DebouncerConfig::default()
-        .with_timeout(debounce)
-        .with_notify_config(notify_config);
-    let debouncer = new_debouncer_opt::<_, ContentChangeWatcher>(
-        debouncer_config,
-        move |res: DebounceEventResult| match res {
-            Ok(events) => {
-                // Ask the host before taking the filter lock.
-                let retry_unchanged = retry_unchanged_when
-                    .as_ref()
-                    .is_some_and(|predicate| predicate());
-                let paths = events_filter
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .changed_paths(&events, retry_unchanged);
-                if !paths.is_empty() {
-                    on_event(paths);
-                }
+    let debouncer = EventDebouncer::new(
+        debounce,
+        notify_config,
+        move |events| {
+            // Ask the host before taking the filter lock.
+            let retry_unchanged = retry_unchanged_when
+                .as_ref()
+                .is_some_and(|predicate| predicate());
+            let paths = events_filter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .changed_paths(&events, retry_unchanged);
+            if !paths.is_empty() {
+                on_event(paths);
             }
-            Err(e) => {
-                eprintln!("watcher error: {e:?}");
-            }
+        },
+        |error| {
+            eprintln!("watcher error: {error:?}");
         },
     )
     .context("Cannot start file watcher")?;
@@ -308,6 +376,13 @@ where
         ignore,
     })?;
     Ok(handle)
+}
+
+fn normalize_ignore_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return normalize_explicit_file(&path).unwrap_or(path);
+    }
+    std::fs::canonicalize(&path).unwrap_or(path)
 }
 
 fn normalize_explicit_file(path: &Path) -> Option<PathBuf> {
@@ -332,33 +407,6 @@ fn should_ignore_event(event_path: &Path, ignore: &[PathBuf], explicit_files: &[
     is_ignored(event_path, ignore) && !is_explicit_file(event_path, explicit_files)
 }
 
-fn collect_event_paths(
-    event_path: &Path,
-    ignore: &[PathBuf],
-    explicit_files: &[PathBuf],
-    seen: &mut HashSet<PathBuf>,
-    paths: &mut Vec<PathBuf>,
-) {
-    let is_directory = event_path.is_dir();
-    if is_directory || !event_path.exists() {
-        if let Some(directory) = normalize_explicit_file(event_path) {
-            // Recursive backends can attach after a new directory is populated,
-            // leaving its creation event as the only signal for included files.
-            for file in explicit_files {
-                if file != &directory && file.starts_with(&directory) && seen.insert(file.clone()) {
-                    paths.push(file.clone());
-                }
-            }
-        }
-    }
-    if !is_directory
-        && !should_ignore_event(event_path, ignore, explicit_files)
-        && seen.insert(event_path.to_path_buf())
-    {
-        paths.push(event_path.to_path_buf());
-    }
-}
-
 /// Returns true when `event_path` lives under any ignored root.
 ///
 /// Matching uses two strategies:
@@ -375,7 +423,9 @@ fn is_ignored(event_path: &Path, ignore: &[PathBuf]) -> bool {
     if ignore.is_empty() {
         return false;
     }
-    let canon = std::fs::canonicalize(event_path).ok();
+    let canon = std::fs::canonicalize(event_path)
+        .ok()
+        .or_else(|| normalize_explicit_file(event_path));
     let candidate: &Path = canon.as_deref().unwrap_or(event_path);
 
     for root in ignore {
@@ -438,7 +488,7 @@ fn content_changed(
             None => true,
         },
         None => {
-            cache.remove(path);
+            cache.retain(|cached, _| cached != path && !cached.starts_with(path));
             true
         }
     }
@@ -457,11 +507,20 @@ fn should_forward_path(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use notify_debouncer_mini::DebouncedEventKind;
     use std::sync::mpsc::{self, RecvTimeoutError};
 
-    fn event(path: &Path) -> DebouncedEvent {
-        DebouncedEvent::new(path.to_path_buf(), DebouncedEventKind::Any)
+    fn event(path: &Path) -> DebouncedPath {
+        DebouncedPath {
+            path: path.to_path_buf(),
+            scan_directory: false,
+        }
+    }
+
+    fn scan_event(path: &Path) -> DebouncedPath {
+        DebouncedPath {
+            path: path.to_path_buf(),
+            scan_directory: true,
+        }
     }
 
     #[test]
@@ -660,15 +719,11 @@ mod tests {
         let explicit = vec![normalize_explicit_file(&file).unwrap()];
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(&file, "{}").unwrap();
+        let mut filter = EventFilter::new();
+        filter.reset(vec![PathBuf::from("target")], explicit.clone());
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
-        collect_event_paths(
-            &directory,
-            &[PathBuf::from("target")],
-            &explicit,
-            &mut seen,
-            &mut paths,
-        );
+        filter.collect_event_paths(&event(&directory), &mut seen, &mut paths);
         assert_eq!(paths, explicit);
     }
 
@@ -680,19 +735,15 @@ mod tests {
         let file = directory.join("state.json");
         std::fs::write(&file, "{}").unwrap();
         let explicit = vec![normalize_explicit_file(&file).unwrap()];
+        let mut filter = EventFilter::new();
+        filter.reset(vec![PathBuf::from("target")], explicit.clone());
         let mut hashes = HashMap::new();
         let mut buffer = [0_u8; HASH_BUFFER_SIZE];
         assert!(content_changed(&mut hashes, &explicit[0], &mut buffer));
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
         for _ in 0..2 {
-            collect_event_paths(
-                &directory,
-                &[PathBuf::from("target")],
-                &explicit,
-                &mut seen,
-                &mut paths,
-            );
+            filter.collect_event_paths(&event(&directory), &mut seen, &mut paths);
         }
         assert_eq!(paths, explicit);
         assert!(!should_forward_path(
@@ -720,15 +771,153 @@ mod tests {
         let file = directory.join("state.json");
         std::fs::write(&file, "{}").unwrap();
         let explicit = vec![normalize_explicit_file(&file).unwrap()];
-        let ignore = vec![PathBuf::from("target")];
+        let mut filter = EventFilter::new();
+        filter.reset(vec![PathBuf::from("target")], explicit.clone());
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
-        collect_event_paths(&unrelated, &ignore, &explicit, &mut seen, &mut paths);
+        filter.collect_event_paths(&event(&unrelated), &mut seen, &mut paths);
         assert!(paths.is_empty());
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&directory).unwrap();
-        collect_event_paths(&directory, &ignore, &explicit, &mut seen, &mut paths);
+        filter.collect_event_paths(&event(&directory), &mut seen, &mut paths);
         assert_eq!(paths, explicit);
+    }
+
+    #[test]
+    fn created_directory_event_discovers_nested_files_while_parent_metadata_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("web/home-page/nested");
+        let deep = nested.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        let note = deep.join("note.txt");
+        std::fs::write(&note, "new nested directory").unwrap();
+
+        let mut filter = EventFilter::new();
+        // A plain metadata event on an existing directory must not scan its tree.
+        assert!(filter.changed_paths(&[event(&nested)], false).is_empty());
+        // A directory-creation or rename-destination event scans newly populated files.
+        assert_eq!(
+            filter.changed_paths(&[scan_event(&nested)], false),
+            [note.clone()]
+        );
+        // A trailing direct file event with identical bytes is deduplicated via the cached hash.
+        assert!(filter.changed_paths(&[event(&note)], false).is_empty());
+        // Subsequent edits to the discovered file still trigger a rebuild.
+        std::fs::write(&note, "nested edit").unwrap();
+        assert_eq!(filter.changed_paths(&[event(&note)], false), [note]);
+    }
+
+    #[test]
+    fn created_ignored_directory_and_deleted_ignored_entries_stay_suppressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let ignored_file = target.join("nested/generated.txt");
+
+        let mut filter = EventFilter::new();
+        // Ignore path normalized before `target` exists on disk.
+        filter.reset(vec![normalize_ignore_path(target.clone())], Vec::new());
+
+        std::fs::create_dir_all(ignored_file.parent().unwrap()).unwrap();
+        std::fs::write(&ignored_file, "generated").unwrap();
+        assert!(filter
+            .changed_paths(&[scan_event(&target)], false)
+            .is_empty());
+        assert!(filter
+            .changed_paths(&[event(&ignored_file)], false)
+            .is_empty());
+
+        std::fs::remove_dir_all(&target).unwrap();
+        assert!(filter
+            .changed_paths(&[event(&ignored_file)], false)
+            .is_empty());
+    }
+
+    #[test]
+    fn removed_directory_prunes_cached_descendant_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        let deep = nested.join("deep");
+        let note = deep.join("note.txt");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(&note, "same content").unwrap();
+
+        let mut filter = EventFilter::new();
+        assert_eq!(
+            filter.changed_paths(&[scan_event(&nested)], false),
+            [note.clone()]
+        );
+        assert!(filter.changed_paths(&[event(&note)], false).is_empty());
+
+        std::fs::remove_dir_all(&nested).unwrap();
+        assert_eq!(
+            filter.changed_paths(&[event(&nested)], false),
+            [nested.clone()]
+        );
+
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(&note, "same content").unwrap();
+        assert_eq!(filter.changed_paths(&[scan_event(&nested)], false), [note]);
+    }
+
+    #[test]
+    fn spawn_watcher_detects_rapid_nested_directory_creation_and_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (sender, receiver) = mpsc::channel();
+        let _watcher = spawn_watcher(
+            WatchConfig {
+                paths: vec![dir.path().to_path_buf()],
+                explicit_files: Vec::new(),
+                ignore: Vec::new(),
+                debounce: Duration::from_millis(25),
+                retry_unchanged_when: None,
+            },
+            move |paths| {
+                let _ = sender.send(paths);
+            },
+        )?;
+
+        for index in 0..5 {
+            let deep = dir.path().join(format!("nested-{index}/deep"));
+            std::fs::create_dir_all(&deep)?;
+            let note = deep.join("note.txt");
+            std::fs::write(&note, format!("new nested directory {index}"))?;
+
+            let canonical = std::fs::canonicalize(&note)?;
+            let changed = receiver.recv_timeout(Duration::from_secs(5))?;
+            assert!(
+                changed
+                    .iter()
+                    .any(|path| std::fs::canonicalize(path).is_ok_and(|path| path == canonical)),
+                "iteration {index}: missing {} in {changed:?}",
+                canonical.display()
+            );
+
+            std::fs::write(&note, format!("nested edit {index}"))?;
+            let edited = receiver.recv_timeout(Duration::from_secs(5))?;
+            assert!(
+                edited
+                    .iter()
+                    .any(|path| std::fs::canonicalize(path).is_ok_and(|path| path == canonical)),
+                "iteration {index} edit: missing {} in {edited:?}",
+                canonical.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_symlink_directory_is_not_followed() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let secret = outside.path().join("outside.txt");
+        std::fs::write(&secret, "do not scan")?;
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink(outside.path(), &link)?;
+
+        let mut filter = EventFilter::new();
+        assert!(filter.changed_paths(&[scan_event(&link)], false).is_empty());
+        Ok(())
     }
 
     #[test]
