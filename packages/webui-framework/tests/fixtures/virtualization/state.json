@@ -28406,5 +28406,107 @@
       "isHeader": false,
       "label": "Entry 119"
     }
+  ],
+  "favoriteRows": [
+    {
+      "id": "folder-bar",
+      "title": "Favorites bar",
+      "level": 1,
+      "siblingCount": 2,
+      "siblingPos": 1,
+      "isFolder": true,
+      "expandedAttr": "true",
+      "twist": "▾"
+    },
+    {
+      "id": "fav-home",
+      "title": "Microsoft",
+      "level": 2,
+      "siblingCount": 3,
+      "siblingPos": 1,
+      "isFolder": false,
+      "expandedAttr": null,
+      "twist": "•"
+    },
+    {
+      "id": "folder-eng",
+      "title": "Engineering",
+      "level": 2,
+      "siblingCount": 3,
+      "siblingPos": 2,
+      "isFolder": true,
+      "expandedAttr": "true",
+      "twist": "▾"
+    },
+    {
+      "id": "folder-work",
+      "title": "Work Links (1500)",
+      "level": 3,
+      "siblingCount": 2,
+      "siblingPos": 1,
+      "isFolder": true,
+      "expandedAttr": "false",
+      "twist": "▸"
+    },
+    {
+      "id": "folder-deep",
+      "title": "Specs",
+      "level": 3,
+      "siblingCount": 2,
+      "siblingPos": 2,
+      "isFolder": true,
+      "expandedAttr": "true",
+      "twist": "▾"
+    },
+    {
+      "id": "fav-deep-0",
+      "title": "Deep Spec 0",
+      "level": 4,
+      "siblingCount": 3,
+      "siblingPos": 1,
+      "isFolder": false,
+      "expandedAttr": null,
+      "twist": "•"
+    },
+    {
+      "id": "fav-deep-1",
+      "title": "Deep Spec 1",
+      "level": 4,
+      "siblingCount": 3,
+      "siblingPos": 2,
+      "isFolder": false,
+      "expandedAttr": null,
+      "twist": "•"
+    },
+    {
+      "id": "fav-deep-2",
+      "title": "Deep Spec 2",
+      "level": 4,
+      "siblingCount": 3,
+      "siblingPos": 3,
+      "isFolder": false,
+      "expandedAttr": null,
+      "twist": "•"
+    },
+    {
+      "id": "fav-news",
+      "title": "News",
+      "level": 2,
+      "siblingCount": 3,
+      "siblingPos": 3,
+      "isFolder": false,
+      "expandedAttr": null,
+      "twist": "•"
+    },
+    {
+      "id": "folder-other",
+      "title": "Other favorites",
+      "level": 1,
+      "siblingCount": 2,
+      "siblingPos": 2,
+      "isFolder": true,
+      "expandedAttr": "false",
+      "twist": "▸"
+    }
   ]
 }

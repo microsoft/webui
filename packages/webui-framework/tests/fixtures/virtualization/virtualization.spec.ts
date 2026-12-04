@@ -7,6 +7,7 @@ import type {
   TestVirtualFixed,
   TestVirtualMeasured,
   TestVirtualSparse,
+  TestVirtualTree,
 } from './element.js';
 
 test.describe('virtualization E2E', () => {
@@ -362,5 +363,90 @@ test.describe('virtualization E2E', () => {
     // No duplicated heading text.
     expect(new Set(res.headerTexts).size).toBe(res.headerTexts.length);
     expect(res.ascending).toBe(true);
+  });
+
+  test('virtualized Favorites tree preserves sibling ARIA attributes, bounds DOM on large folder expand, supports $scrollToKey, and recovers focus on collapse', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-tree') as any)?.$ready === true);
+
+    const initial = await page.evaluate(() => {
+      const host = document.querySelector('test-virtual-tree')!;
+      const vp = host.shadowRoot!.querySelector('.vp')!;
+      const getAria = (id: string) => {
+        const el = vp.querySelector(`.tree-row[data-id="${id}"]`);
+        return el ? {
+          level: el.getAttribute('aria-level'),
+          setsize: el.getAttribute('aria-setsize'),
+          posinset: el.getAttribute('aria-posinset'),
+          expanded: el.getAttribute('aria-expanded'),
+          depth: el.getAttribute('data-depth'),
+        } : null;
+      };
+      return {
+        rowCount: vp.querySelectorAll('.tree-row').length,
+        bar: getAria('folder-bar'),
+        eng: getAria('folder-eng'),
+        deep1: getAria('fav-deep-1'),
+        other: getAria('folder-other'),
+      };
+    });
+
+    // Initial expanded tree has 10 visible rows; sibling aria-setsize/aria-posinset
+    // MUST reflect each node's parent folder, NEVER the flat list total (10).
+    expect(initial.rowCount).toBe(10);
+    expect(initial.bar).toEqual({ level: '1', setsize: '2', posinset: '1', expanded: 'true', depth: '1' });
+    expect(initial.eng).toEqual({ level: '2', setsize: '3', posinset: '2', expanded: 'true', depth: '2' });
+    expect(initial.deep1).toEqual({ level: '4', setsize: '3', posinset: '2', expanded: null, depth: '4' });
+    expect(initial.other).toEqual({ level: '1', setsize: '2', posinset: '2', expanded: 'false', depth: '1' });
+
+    // Expand the 1,500-bookmark Work folder: DOM stays strictly O(K) and sibling ARIA stays intact.
+    const expandedState = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-tree') as TestVirtualTree;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+      host.toggleFolder('folder-work');
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const domCountAfterExpand = vp.querySelectorAll('.tree-row').length;
+      const totalLogical = host.favoriteRows.length;
+
+      // Jump directly to bookmark #1200 inside the expanded folder and focus it.
+      const jumped = await host.$scrollToKey('fav-work-1200', { align: 'center', focus: true });
+      const row1200 = vp.querySelector('.tree-row[data-id="fav-work-1200"]');
+      const aria1200 = row1200 ? {
+        level: row1200.getAttribute('aria-level'),
+        setsize: row1200.getAttribute('aria-setsize'),
+        posinset: row1200.getAttribute('aria-posinset'),
+        focused: host.shadowRoot!.activeElement === row1200,
+      } : null;
+
+      // Collapse the folder while focus is on fav-work-1200 -> focus recovers cleanly.
+      host.toggleFolder('folder-work');
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      return {
+        domCountAfterExpand,
+        totalLogical,
+        jumped,
+        aria1200,
+        focusOffBody: document.activeElement !== document.body && host.shadowRoot!.activeElement !== null,
+        recoveredDeletedKey: host.recoveredEvents[0]?.deletedKey,
+        rowsAfterCollapse: host.favoriteRows.length,
+      };
+    });
+
+    expect(expandedState.totalLogical).toBe(1510);
+    expect(expandedState.domCountAfterExpand).toBeLessThan(35);
+    expect(expandedState.jumped).toBe(true);
+    expect(expandedState.aria1200).toEqual({
+      level: '4',
+      setsize: '1500',
+      posinset: '1201',
+      focused: true,
+    });
+    expect(expandedState.focusOffBody).toBe(true);
+    expect(expandedState.recoveredDeletedKey).toBe('fav-work-1200');
+    expect(expandedState.rowsAfterCollapse).toBe(10);
   });
 });

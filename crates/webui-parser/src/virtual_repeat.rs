@@ -1278,9 +1278,13 @@ mod tests {
             r#"<div><for each="x in xs" virtual-row-size="40" virtual-overscan="100"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
             codes::INVALID_VIRTUAL_OVERSCAN,
         );
-        // invalid-virtual-nesting
+        // invalid-virtual-nesting (nested <for> and recursive <for id="...">)
         expect_diag_code(
             r#"<div><for each="g in groups"><for each="x in g.xs" virtual-row-size="40"><div key="{{x.id}}">{{x.v}}</div></for></for></div>"#,
+            codes::INVALID_VIRTUAL_NESTING,
+        );
+        expect_diag_code(
+            r#"<ul role="tree"><for id="fav-node" each="node in roots" virtual-row-size="32"><li key="{{node.id}}" role="treeitem"><span>{{node.title}}</span><if condition="node.children"><ul role="group"><for id="fav-node" each="node in node.children" /></ul></if></li></for></ul>"#,
             codes::INVALID_VIRTUAL_NESTING,
         );
         // invalid-virtual-host-container

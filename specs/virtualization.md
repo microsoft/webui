@@ -983,11 +983,23 @@ Consequently:
 - Inert spacers always carry `aria-hidden="true" role="presentation"` so
   assistive technologies never count or announce them.
 - When total count `N` is known (resident `items.length` or sparse
-  `virtual-count`), both SSR and the client runtime maintain accurate
-  `aria-setsize="<N>"` and `aria-posinset="<globalIndex + 1>"` on semantic
-  list/option/article/treeitem roots (and `aria-rowcount` / `aria-colcount` /
-  `aria-rowindex` / `aria-colindex` on 2D grids and ARIA tables), without
-  overwriting an explicitly authored binding on those attributes.
+  `virtual-count`), the client runtime maintains accurate `aria-setsize="<N>"`
+  and `aria-posinset="<globalIndex + 1>"` on flat semantic list/option/article/row
+  roots (and `aria-rowcount` / `aria-colcount` / `aria-rowindex` / `aria-colindex`
+  on 2D grids and ARIA tables), **never overwriting** explicitly authored
+  bindings on those attributes. `role="treeitem"` is excluded from automatic
+  flat list injection because treeitem `aria-setsize` and `aria-posinset` are
+  sibling-scoped within each parent folder, not global flat list counts.
+- **Virtualized trees (e.g., Favorites, File Explorer):** Recursive `<for id="...">`
+  generates nested DOM (`<ul><li><ul>...`) and is rejected with
+  `invalid-virtual-nesting` when combined with `virtual-*`, because nested DOM
+  trees force expanded ancestors to wrap unbounded subtrees and break `O(K)`
+  memory, fixed row pitch, and windowed SSR. Instead, project visible expanded
+  tree nodes into a flat 1D array (or sparse server slice via `virtual-count` +
+  `virtual-start` + `@virtual-range`) inside `<div role="tree">` using
+  `<for each="row in visibleRows" virtual-row-size="32">` with `role="treeitem"`,
+  `aria-level`, sibling `aria-setsize`/`aria-posinset`, `aria-expanded`, and
+  CSS `data-depth` indentation.
 - `virtual-sticky` headings are real heading elements (`<h2>`..`<h6>`) in exact
   logical DOM order, never cloned visual overlays—so Narrator's Headings list
   never sees duplicates.

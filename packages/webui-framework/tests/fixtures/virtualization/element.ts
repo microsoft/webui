@@ -95,3 +95,124 @@ export class TestVirtualSticky extends WebUIElement {
   @observable groupedRows: Array<{ id: string; idx: number; isHeader: boolean; label: string }> = [];
 }
 TestVirtualSticky.define('test-virtual-sticky');
+
+export interface FavoriteTreeNode {
+  id: string;
+  title: string;
+  children?: FavoriteTreeNode[];
+}
+
+export interface FlatFavoriteRow {
+  id: string;
+  title: string;
+  level: number;
+  siblingCount: number;
+  siblingPos: number;
+  isFolder: boolean;
+  expandedAttr: 'true' | 'false' | null;
+  twist: string;
+}
+
+/** Iterative pre-order DFS projecting expanded nodes of a nested tree to flat rows. */
+export function flattenVisibleFavorites(
+  roots: readonly FavoriteTreeNode[],
+  expanded: ReadonlySet<string>,
+): FlatFavoriteRow[] {
+  const out: FlatFavoriteRow[] = [];
+  const stack: Array<{
+    nodes: readonly FavoriteTreeNode[];
+    index: number;
+    level: number;
+  }> = [{ nodes: roots, index: 0, level: 1 }];
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.index >= frame.nodes.length) {
+      stack.pop();
+      continue;
+    }
+    const pos = frame.index;
+    const node = frame.nodes[pos];
+    frame.index = pos + 1;
+    const hasChildren = Array.isArray(node.children);
+    const isExpanded = hasChildren && expanded.has(node.id);
+    out.push({
+      id: node.id,
+      title: node.title,
+      level: frame.level,
+      siblingCount: frame.nodes.length,
+      siblingPos: pos + 1,
+      isFolder: hasChildren,
+      expandedAttr: hasChildren ? (isExpanded ? 'true' : 'false') : null,
+      twist: hasChildren ? (isExpanded ? '▾' : '▸') : '•',
+    });
+    if (isExpanded && node.children && node.children.length > 0) {
+      stack.push({ nodes: node.children, index: 0, level: frame.level + 1 });
+    }
+  }
+  return out;
+}
+
+function buildFavoritesTree(): FavoriteTreeNode[] {
+  const workChildren: FavoriteTreeNode[] = [];
+  for (let i = 0; i < 1500; i++) {
+    workChildren.push({ id: `fav-work-${i}`, title: `Work Bookmark ${i}` });
+  }
+  const deepLeafChildren: FavoriteTreeNode[] = [
+    { id: 'fav-deep-0', title: 'Deep Spec 0' },
+    { id: 'fav-deep-1', title: 'Deep Spec 1' },
+    { id: 'fav-deep-2', title: 'Deep Spec 2' },
+  ];
+  return [
+    {
+      id: 'folder-bar',
+      title: 'Favorites bar',
+      children: [
+        { id: 'fav-home', title: 'Microsoft' },
+        {
+          id: 'folder-eng',
+          title: 'Engineering',
+          children: [
+            { id: 'folder-work', title: 'Work Links (1500)', children: workChildren },
+            { id: 'folder-deep', title: 'Specs', children: deepLeafChildren },
+          ],
+        },
+        { id: 'fav-news', title: 'News' },
+      ],
+    },
+    {
+      id: 'folder-other',
+      title: 'Other favorites',
+      children: [
+        { id: 'fav-other-0', title: 'Archive 0' },
+        { id: 'fav-other-1', title: 'Archive 1' },
+      ],
+    },
+  ];
+}
+
+export class TestVirtualTree extends WebUIElement {
+  @observable favoriteRows: FlatFavoriteRow[] = [];
+  recoveredEvents: VirtualFocusRecoveredDetail[] = [];
+  private readonly tree: FavoriteTreeNode[] = buildFavoritesTree();
+  private readonly expanded = new Set<string>(['folder-bar', 'folder-eng', 'folder-deep']);
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    this.addEventListener('virtualfocusrecovered', (e) => {
+      this.recoveredEvents.push(e.detail);
+    });
+  }
+
+  toggleFolder(folderId: string): void {
+    if (this.expanded.has(folderId)) this.expanded.delete(folderId);
+    else this.expanded.add(folderId);
+    this.favoriteRows = flattenVisibleFavorites(this.tree, this.expanded);
+  }
+
+  onRowClick(id: string): void {
+    const row = this.favoriteRows.find(r => r.id === id);
+    if (row?.isFolder) this.toggleFolder(id);
+  }
+}
+TestVirtualTree.define('test-virtual-tree');

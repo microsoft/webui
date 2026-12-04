@@ -157,6 +157,33 @@ element.
 </div>
 ```
 
+### Virtualized tree (Favorites, File Explorer)
+
+Recursive `<for id="...">` produces nested DOM (`<ul>`/`<li>`) and cannot be
+combined with `virtual-*` (`invalid-virtual-nesting`). To virtualize a large
+tree such as Favorites with bounded memory and uniform row height, flatten
+currently visible expanded nodes into a 1D array (or sparse server slice) and
+render flat `role="treeitem"` rows with WAI-ARIA hierarchy attributes and CSS
+`data-depth` indentation:
+
+```html
+<div class="favorites-tree" role="tree" aria-label="Favorites">
+  <for each="row in visibleFavorites" virtual-row-size="32">
+    <div key="{{row.id}}"
+      role="treeitem"
+      tabindex="-1"
+      aria-level="{{row.level}}"
+      aria-setsize="{{row.siblingCount}}"
+      aria-posinset="{{row.siblingPos}}"
+      aria-expanded="{{row.expandedAttr}}"
+      data-depth="{{row.level}}"
+      @click="{toggleOrOpen(row.id)}">
+      {{row.title}}
+    </div>
+  </for>
+</div>
+```
+
 ## Programmatic jump and source-backed Find
 
 Virtualization keeps unmounted items out of the DOM, so native browser `Ctrl+F`

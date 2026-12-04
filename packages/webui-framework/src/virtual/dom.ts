@@ -8,7 +8,7 @@
 
 import { dotWalk } from '../element/diff.js';
 import type { RepeatKey, TemplateInstance } from '../element/types.js';
-import type { VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
+import type { TemplateBlockMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
 import {
   CONTAINER_LIST,
   CONTAINER_TABLE_BODY,
@@ -18,7 +18,7 @@ import {
 const styledRoots = new WeakSet<Node>();
 const sharedSheets = new WeakMap<Document, CSSStyleSheet>();
 const politeRegions = new WeakMap<Document, HTMLElement>();
-const SEMANTIC_POS_ROLES = new Set(['option', 'listitem', 'article', 'treeitem', 'row']);
+const SEMANTIC_POS_ROLES = new Set(['option', 'listitem', 'article', 'row']);
 
 export function rootNodeFor(node: Node): Node {
   let cur: Node = node;
@@ -177,19 +177,43 @@ export function extractItemKey(
   return fallbackIndex;
 }
 
+/** Detect whether a row template explicitly authors `aria-setsize` / `aria-posinset`. */
+export function detectAuthoredAriaPosMask(meta: TemplateBlockMeta | undefined): number {
+  if (!meta) return 0;
+  let mask = 0;
+  if (meta.h.includes('aria-setsize')) mask |= 1;
+  if (meta.h.includes('aria-posinset')) mask |= 2;
+  const attrs = meta.a;
+  if (attrs) {
+    for (let i = 0; i < attrs.length; i++) {
+      const name = attrs[i][0];
+      if (name === 'aria-setsize') mask |= 1;
+      else if (name === 'aria-posinset') mask |= 2;
+    }
+  }
+  return mask;
+}
+
 export function setRowAriaPosition(
   el: Element | null,
   globalIndex: number,
   total: number,
   isListContainer: boolean,
+  authoredMask = 0,
 ): void {
-  if (!el || total <= 0) return;
+  if (!el || total <= 0 || authoredMask === 3) return;
   const role = el.getAttribute('role');
+  // `role="treeitem"` uses sibling-scoped counts, never flat global list indices.
+  if (role === 'treeitem') return;
   if (!isListContainer && (!role || !SEMANTIC_POS_ROLES.has(role))) return;
-  const setSize = String(total);
-  const posInSet = String(globalIndex + 1);
-  if (el.getAttribute('aria-setsize') !== setSize) el.setAttribute('aria-setsize', setSize);
-  if (el.getAttribute('aria-posinset') !== posInSet) el.setAttribute('aria-posinset', posInSet);
+  if ((authoredMask & 1) === 0) {
+    const setSize = String(total);
+    if (el.getAttribute('aria-setsize') !== setSize) el.setAttribute('aria-setsize', setSize);
+  }
+  if ((authoredMask & 2) === 0) {
+    const posInSet = String(globalIndex + 1);
+    if (el.getAttribute('aria-posinset') !== posInSet) el.setAttribute('aria-posinset', posInSet);
+  }
 }
 
 export function resolveNonNegativeInt(value: unknown, fallback: number): number {

@@ -31,6 +31,7 @@ import {
   containsAcrossShadow,
   createSpacerElement,
   deepActiveElement,
+  detectAuthoredAriaPosMask,
   ensureVirtualBaseCss,
   extractItemKey,
   firstRowElement,
@@ -143,6 +144,7 @@ interface VState extends EventListenerObject {
   sp: boolean;
   gr: boolean;
   ls: boolean;
+  am: number;
   kp: string | undefined;
   ss: Element;
   es: Element;
@@ -212,7 +214,9 @@ function createState(
   }
   const s: VState = {
     h: host, b: binding, p: plan, el, anc, sr: null,
-    sp, gr, ls: plan.ck === CONTAINER_LIST, kp: binding.keyState?.path,
+    sp, gr, ls: plan.ck === CONTAINER_LIST,
+    am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment)),
+    kp: binding.keyState?.path,
     ss: createSpacerElement(doc, plan, gr ? 'grid-start' : 'start'),
     es: createSpacerElement(doc, plan, gr ? 'grid-end' : 'end'),
     gs: [], rows: new Map(), gw: new Map(), le: new Map(),
@@ -715,7 +719,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
       if (!inst) return null;
       row = { index: g, key, instance: inst, element: firstRowElement(inst) };
     }
-    setRowAriaPosition(row.element, g, tot, s.ls);
+    setRowAriaPosition(row.element, g, tot, s.ls, s.am);
     next.set(g, row);
     return row;
   };
@@ -731,7 +735,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
       const sv = itemAt(s, sIdx);
       const inst = s.h.$createBlockInstance(s.b.blockIndex, { name: s.b.itemVar, value: sv, parent: s.b.scope, known: true }, s.b.owner, s.el);
       s.st = inst ? { index: sIdx, key: extractItemKey(sv, s.kp, sIdx), instance: inst, element: firstRowElement(inst) } : null;
-      if (s.st) setRowAriaPosition(s.st.element, sIdx, tot, s.ls);
+      if (s.st) setRowAriaPosition(s.st.element, sIdx, tot, s.ls, s.am);
     }
   } else if (s.st) {
     s.h.$removeInstance(s.st.instance);
@@ -885,7 +889,7 @@ function adoptSSR(
     const inst = s.h.$hydrate(s.el, blockMeta, { name: s.b.itemVar, value: val, parent: s.b.scope, known: has }, im[j], nextB);
     inst.parent = s.b.owner;
     const el = firstRowElement(inst);
-    setRowAriaPosition(el, g, tot, s.ls);
+    setRowAriaPosition(el, g, tot, s.ls, s.am);
     s.rows.set(g, { index: g, key: extractItemKey(val, s.kp, g), instance: inst, element: el });
     stale.push(im[j]);
   }
@@ -945,7 +949,7 @@ function syncData(s: VState): void {
     const byKey = new Map<RepeatKey, RenderedRow>();
     for (const r of s.rows.values()) byKey.set(r.key, r);
     const remapped = new Map<number, RenderedRow>();
-    for (let i = 0; i < items.length; i++) {
+    for (let i = 0; i < items.length && byKey.size > 0; i++) {
       const g = s.sp ? ds + i : i;
       if (g >= tot) break;
       const key = extractItemKey(items[i], s.kp, g);
@@ -955,7 +959,7 @@ function syncData(s: VState): void {
         ex.index = g;
         if (ex.instance.scope) { ex.instance.scope.value = items[i]; ex.instance.scope.known = true; }
         s.h.$updateInstance(ex.instance);
-        setRowAriaPosition(ex.element, g, tot, s.ls);
+        setRowAriaPosition(ex.element, g, tot, s.ls, s.am);
         remapped.set(g, ex);
       }
     }
