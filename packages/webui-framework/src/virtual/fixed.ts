@@ -361,14 +361,22 @@ function writeLeft(s: VState, val: number, rtl: boolean): void {
 
 function vpH(s: VState): number {
   const r = s.sr;
-  if (!r) return 600;
-  return isWin(r) ? (r.innerHeight || s.h.ownerDocument.documentElement.clientHeight || 600) : (r.clientHeight || 600);
+  const doc = s.h.ownerDocument;
+  const winH = doc.defaultView?.innerHeight || doc.documentElement.clientHeight || 600;
+  if (!r || isWin(r)) return winH;
+  const ch = r.clientHeight;
+  if (!ch) return winH;
+  return ch > winH && r.scrollHeight <= ch + 2 ? winH : ch;
 }
 
 function vpW(s: VState): number {
   const r = s.sr;
-  if (!r) return 800;
-  return isWin(r) ? (r.innerWidth || s.h.ownerDocument.documentElement.clientWidth || 800) : (r.clientWidth || 800);
+  const doc = s.h.ownerDocument;
+  const winW = doc.defaultView?.innerWidth || doc.documentElement.clientWidth || 800;
+  if (!r || isWin(r)) return winW;
+  const cw = r.clientWidth;
+  if (!cw) return winW;
+  return cw > winW && r.scrollWidth <= cw + 2 ? winW : cw;
 }
 
 function totalCols(s: VState): number {

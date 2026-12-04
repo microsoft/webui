@@ -1936,20 +1936,21 @@ export class TemplateElement extends HTMLElement {
 
       let itemMarkers: readonly Comment[] = marker?.items ?? EMPTY_ARR;
       const endMarker = marker?.end ?? null;
-      let virtualOffset = 0;
       let isVirtualFallback = false;
-      if (virtualPlans && virtualPlans.length > 0) {
-        const plan = virtualPlans.find(p => p.r === i);
-        if (plan) {
-          isVirtualFallback = true;
-          [itemMarkers, virtualOffset] = stripVirtualFallbackScaffolding(anchor, endMarker, itemMarkers, plan.ct !== undefined);
+      if (virtualPlans?.some(p => p.r === i)) {
+        isVirtualFallback = true;
+        for (let n = anchor.nextSibling; n && n !== endMarker; ) {
+          const next = n.nextSibling;
+          n.remove();
+          n = next;
         }
+        itemMarkers = EMPTY_ARR;
       }
 
       const container = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
       const count = blockMeta && anchor.parentNode ? itemMarkers.length : 0;
       const instances = new Array<TemplateInstance>(count);
-      const needsFullSync = isVirtualFallback && hasCollectionState && (virtualOffset > 0 || count !== items.length);
+      const needsFullSync = isVirtualFallback && hasCollectionState && items.length > 0;
       if (needsFullSync) this.$fallbackVirtualPending = true;
       const binding: RepeatBinding = {
         collection, itemVar, blockIndex,
@@ -1960,17 +1961,16 @@ export class TemplateElement extends HTMLElement {
         fixed: !hasRootStructuralSlot(blockMeta),
       };
       if (blockMeta && count > 0) {
-        if (!isVirtualFallback && !this.$activatingDeferredSSR && hasCollectionState && count !== items.length) {
+        if (!this.$activatingDeferredSSR && hasCollectionState && count !== items.length) {
           console.warn(
             `[webui] hydration: repeat marker count (${count}) ≠ data length (${items.length}) for "${collection}"`,
           );
         }
         for (let j = 0; j < count; j++) {
-          const dataIndex = virtualOffset + j;
-          const known = hasCollectionState && dataIndex < items.length;
+          const known = hasCollectionState && j < items.length;
           if (!known) this.$hasUnknownScopes = true;
           const itemScope: ScopeFrame = {
-            name: itemVar, value: items[dataIndex], parent: scope, known,
+            name: itemVar, value: items[j], parent: scope, known,
           };
           const itemEnd = j + 1 < count ? itemMarkers[j + 1] : endMarker;
           const item = this.$hydrate(container, blockMeta, itemScope, itemMarkers[j], itemEnd);
@@ -1990,11 +1990,8 @@ export class TemplateElement extends HTMLElement {
 
       if (keyPath !== undefined) {
         binding.keyState = createRepeatKeyState(keyPath);
-        if (hasCollectionState) {
-          const seedSlice = virtualOffset > 0 || (isVirtualFallback && count !== items.length)
-            ? items.slice(virtualOffset, virtualOffset + count)
-            : items;
-          seedHydratedRepeatKeys(binding, seedSlice);
+        if (hasCollectionState && count > 0) {
+          seedHydratedRepeatKeys(binding, items);
         }
       }
       instance.repeats[i] = binding;
@@ -2546,54 +2543,6 @@ function hasVirtualPlans(meta: TemplateMeta): boolean {
     }
   }
   return false;
-}
-function stripVirtualFallbackScaffolding(
-  anchor: Comment,
-  endMarker: Comment | null,
-  initialItems: readonly Comment[],
-  isSparse: boolean,
-): [readonly Comment[], number] {
-  const parent = anchor.parentNode;
-  if (!parent) return [initialItems, 0];
-  let seedId = -1;
-  let sticky = false;
-  let items: Comment[] | null = null;
-  for (let cur = anchor.nextSibling, next: ChildNode | null; cur && cur !== endMarker; cur = next) {
-    next = cur.nextSibling;
-    if (cur.nodeType === 8) {
-      const d = (cur as Comment).data;
-      if (d === 'wvs' || d === '/wvs') { sticky = d === 'wvs'; parent.removeChild(cur); continue; }
-    }
-    if (sticky) { parent.removeChild(cur); continue; }
-    if (cur.nodeType === 1) {
-      const el = cur as Element;
-      if (el.hasAttribute('data-wv-spacer')) {
-        const raw = seedId < 0 ? el.getAttribute('data-wv-seed') : null;
-        if (raw !== null) seedId = +raw;
-        parent.removeChild(el);
-      } else if (el.hasAttribute('data-wv-row')) {
-        items ??= [];
-        for (let ch = el.firstChild; ch; ch = el.firstChild) {
-          if (ch.nodeType === 8 && (ch as Comment).data === 'wi') items.push(ch as Comment);
-          parent.insertBefore(ch, el);
-        }
-        parent.removeChild(el);
-      }
-    }
-  }
-  let offset = 0;
-  const w = !isSparse && seedId >= 0 && typeof window !== 'undefined'
-    ? (window.__webui as { virtualSeeds?: Array<{ id?: number; start?: number }> } | undefined)
-    : undefined;
-  const seeds = w?.virtualSeeds;
-  if (Array.isArray(seeds)) {
-    const idx = seeds.findIndex(s => s?.id === seedId);
-    if (idx >= 0) {
-      offset = seeds.splice(idx, 1)[0]?.start || 0;
-      if (seeds.length === 0) delete w!.virtualSeeds;
-    }
-  }
-  return [items ?? initialItems, offset];
 }
 function warnMissingVirtualRuntime(tag: string): void {
   if (warnedMissingVirtual) return;
