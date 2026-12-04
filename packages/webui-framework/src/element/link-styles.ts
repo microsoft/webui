@@ -1337,6 +1337,25 @@ function hasUnredirectedNativeTiming(
   return false;
 }
 
+function hasAdoptedSheetsInOrder(
+  current: readonly CSSStyleSheet[],
+  sheets: readonly CSSStyleSheet[],
+  append: boolean,
+): boolean {
+  const curLen = current.length;
+  const sheetLen = sheets.length;
+  const start = append ? curLen - sheetLen : 0;
+  if (start < 0) return false;
+  for (let i = 0; i < sheetLen; i++) {
+    if (current[start + i] !== sheets[i]) return false;
+  }
+  const otherEnd = append ? start : curLen;
+  for (let i = append ? 0 : sheetLen; i < otherEnd; i++) {
+    if (sheets.includes(current[i])) return false;
+  }
+  return true;
+}
+
 function adoptPreparedSheets(
   root: ShadowRoot,
   sheets: CSSStyleSheet[],
@@ -1346,29 +1365,8 @@ function adoptPreparedSheets(
   const current = (flags & COMPONENT_ROOT_FRESH) !== 0 ? undefined : root.adoptedStyleSheets;
   let next = sheets;
   if (current?.length) {
-    const curLen = current.length;
-    const sheetLen = sheets.length;
     const append = (flags & COMPONENT_LINKS_APPEND) !== 0;
-    const start = append ? curLen - sheetLen : 0;
-    if (start >= 0) {
-      let same = true;
-      for (let i = 0; i < sheetLen; i++) {
-        if (current[start + i] !== sheets[i]) {
-          same = false;
-          break;
-        }
-      }
-      if (same) {
-        const otherEnd = append ? start : curLen;
-        for (let i = append ? 0 : sheetLen; i < otherEnd; i++) {
-          if (sheets.includes(current[i])) {
-            same = false;
-            break;
-          }
-        }
-        if (same) return true;
-      }
-    }
+    if (hasAdoptedSheetsInOrder(current, sheets, append)) return true;
     const kept = current.filter(sheet => !sheets.includes(sheet));
     next = append ? [...kept, ...sheets] : [...sheets, ...kept];
   }
