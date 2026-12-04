@@ -17,6 +17,7 @@ import {
   prepareComponentStyleRoots,
   prepareRegisteredLinkStyles,
   prepareTemplateLinkStyles,
+  setLinkGuardHook,
   templateMayContainAuthorStyles,
   templateMayContainLinkStyles,
 } from './element/link-styles.js';
@@ -39,6 +40,7 @@ const runtime: ComponentStyleRuntime = {
   hasTemplateLinks: templateMayContainLinkStyles,
   installTemplateLinks: installTemplateLinkStyles,
   cancelTemplateMount: cancelTemplateLinkStyleMount,
+  observeLinkGuard: setLinkGuardHook,
 };
 
 function registerStyles(value: unknown): Promise<void> | undefined {
