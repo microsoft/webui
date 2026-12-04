@@ -233,15 +233,16 @@ Ordinary and conditional attribute bindings reconcile content attributes,
 not live form properties. SSR encodes carriage returns in whole-value
 `value` strings as `&#13;` so parsing preserves the attribute text. The
 browser owns any normalization or state changes of the live property.
-Explicit `:prop` bindings on supported native controls write the live DOM
+Explicit `:prop` bindings on supported native form controls write the live DOM
 property instead: string properties coerce nullish values to `""`, boolean
 properties evaluate compiled conditions to a boolean, and writes skip unchanged
 values to preserve input/textarea selection. SSR emits the corresponding HTML
-default when one exists (including escaped content for an empty
-`<textarea :value="{{note}}"></textarea>`), and hydration skips priming those
-SSR-emitted native properties so pre-hydration user edits are not overwritten,
-while priming client-only properties without HTML equivalents (such as
-`:indeterminate`, `<select :value>`, and `:selectedIndex`).
+default when one exists (including a leading LF plus escaped content inside an
+empty `<textarea :value="{{note}}"></textarea>` so HTML5 parsing preserves
+leading newlines), and hydration skips priming those SSR-emitted native
+properties so pre-hydration user edits are not overwritten, while priming
+client-only `:indeterminate` from projected hydration reads (requiring an
+authored component module).
 
 A `textarea` takes its HTML default from authored content, not from its
 `value` attribute: author `<textarea>{{note}}</textarea>` for an HTML default

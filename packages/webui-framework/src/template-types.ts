@@ -82,8 +82,8 @@ export type CompiledAttrMeta =
   | [name: string, kind: 1, value: string]
   | [name: string, kind: 2, condition: TemplateCondition]
   | [name: string, kind: 3, parts: CompiledAttrPart[]]
-  | [name: string, kind: 4 | 5 | 8, value: string]
-  | [name: string, kind: 6 | 7, condition: TemplateCondition];
+  | [name: string, kind: 4, value: string]
+  | [name: string, kind: 5 | 6, condition: TemplateCondition];
 
 export type CompiledRepeatMeta = [
   collection: string,

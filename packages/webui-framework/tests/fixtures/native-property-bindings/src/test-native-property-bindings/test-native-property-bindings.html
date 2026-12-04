@@ -8,26 +8,14 @@
   </for>
 </fieldset>
 <label>Dynamic choice
-  <select aria-label="Dynamic choice" :value="{{selected}}">
+  <select aria-label="Dynamic choice">
     <for each="choice in choices">
       <option value="{{choice.value}}" :selected="{{choice.value == selected}}">{{choice.label}}</option>
     </for>
   </select>
 </label>
-<label>Static choice
-  <select aria-label="Static choice" :value="{{staticChoice}}">
-    <option value="one">One</option>
-    <option value="two">Two</option>
-    <option value="three">Three</option>
-  </select>
-</label>
-<label>Indexed choice
-  <select aria-label="Indexed choice" :selected-index="{{staticIndex}}">
-    <option value="first">First</option>
-    <option value="second">Second</option>
-    <option value="third">Third</option>
-  </select>
-</label>
-<button @click="{applyModelUpdate()}">Apply model update</button>
+<ext-demo-box :payload="{{payload}}"></ext-demo-box>
+<button @click="{applySelectedFirst()}">Select then add</button>
+<button @click="{applyChoicesFirst()}">Add then select</button>
 <button @click="{clearText()}">Clear text</button>
 <output aria-label="Revision">{{revision}}</output>

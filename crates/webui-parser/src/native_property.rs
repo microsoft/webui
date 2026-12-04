@@ -4,21 +4,19 @@
 //! Compile-time allowlist and SSR mapping for native HTML `:prop` bindings.
 //!
 //! Custom elements accept arbitrary `:prop="{{expr}}"` bindings (except blocked
-//! HTML/script injection sinks). Native HTML elements instead accept a curated
-//! set of safe live DOM properties so templates can drive live form/control
-//! state without exposing XSS or prototype-pollution sinks.
+//! HTML/script/prototype sinks). Native HTML elements instead accept a curated
+//! set of safe live form-control DOM properties so templates can drive live
+//! control state without exposing XSS or prototype-pollution sinks.
 
 /// Runtime patching behavior for an allowed native DOM property binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativePropertyKind {
-    /// String DOM property (`value`). Nullish values coerce to `""`.
+    /// String DOM property (`value` on `<input>` / `<textarea>`). Nullish
+    /// values coerce to `""`.
     String,
-    /// Boolean DOM property (`checked`, `selected`, `indeterminate`, `disabled`,
-    /// `readOnly`, `multiple`, `open`, `muted`). Accepts condition expressions.
+    /// Boolean DOM property (`checked`, `indeterminate`, `selected`,
+    /// `disabled`, `readOnly`, `multiple`). Accepts condition expressions.
     Boolean,
-    /// Direct non-string scalar DOM property (`selectedIndex`, `valueAsNumber`,
-    /// `volume`). Assigned directly when non-nullish.
-    Direct,
 }
 
 /// How SSR reflects the initial value of a native `:prop` binding into HTML.
@@ -28,9 +26,12 @@ pub(crate) enum NativePropertySsr {
     Attribute(&'static str),
     /// Emit a boolean HTML attribute when the condition is truthy.
     BooleanAttribute(&'static str),
-    /// Emit an escaped text binding inside an empty `<textarea>...</textarea>`.
+    /// Emit a leading `\n` plus an escaped text binding inside an empty
+    /// `<textarea>...</textarea>` so HTML5's initial-LF rule preserves leading
+    /// newlines in the bound value.
     TextareaContent,
-    /// No HTML attribute represents this property; client hydration must prime it.
+    /// No HTML attribute represents this property; client hydration primes it
+    /// from projected initial state.
     None,
 }
 
@@ -58,6 +59,23 @@ pub(crate) fn is_blocked_complex_property(name: &str) -> bool {
         || (name.len() >= 2 && name.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
 }
 
+/// Fast ASCII case-insensitive scan for client-only `:indeterminate` bindings
+/// so builds without events or primed properties skip read-plan compilation.
+pub(crate) fn contains_primed_native_property(html: &str) -> bool {
+    const NEEDLE: &[u8] = b":indeterminate";
+    let bytes = html.as_bytes();
+    let mut cursor = 0;
+    while let Some(offset) = html[cursor..].find(':') {
+        let start = cursor + offset;
+        let end = start + NEEDLE.len();
+        if end <= bytes.len() && bytes[start..end].eq_ignore_ascii_case(NEEDLE) {
+            return true;
+        }
+        cursor = start + 1;
+    }
+    false
+}
+
 /// Resolve an authored `:prop` binding on a native HTML element.
 ///
 /// Returns `None` when `prop_name` is not an allowed live DOM property on
@@ -76,19 +94,7 @@ pub(crate) fn resolve_native_property(
                 ssr: NativePropertySsr::TextareaContent,
             });
         }
-        if tag_name.eq_ignore_ascii_case("select") {
-            return Some(NativePropertySpec {
-                js_name: "value",
-                kind: NativePropertyKind::String,
-                ssr: NativePropertySsr::None,
-            });
-        }
-        if matches_any_tag(
-            tag_name,
-            &[
-                "input", "option", "button", "data", "meter", "progress", "param", "li",
-            ],
-        ) {
+        if tag_name.eq_ignore_ascii_case("input") {
             return Some(NativePropertySpec {
                 js_name: "value",
                 kind: NativePropertyKind::String,
@@ -158,54 +164,6 @@ pub(crate) fn resolve_native_property(
         });
     }
 
-    if prop_name.eq_ignore_ascii_case("open") {
-        return matches_any_tag(tag_name, &["details", "dialog"]).then_some(NativePropertySpec {
-            js_name: "open",
-            kind: NativePropertyKind::Boolean,
-            ssr: NativePropertySsr::BooleanAttribute("open"),
-        });
-    }
-
-    if prop_name.eq_ignore_ascii_case("muted") {
-        return matches_any_tag(tag_name, &["audio", "video"]).then_some(NativePropertySpec {
-            js_name: "muted",
-            kind: NativePropertyKind::Boolean,
-            ssr: NativePropertySsr::BooleanAttribute("muted"),
-        });
-    }
-
-    if prop_name.eq_ignore_ascii_case("selectedindex")
-        || prop_name.eq_ignore_ascii_case("selected-index")
-    {
-        return tag_name
-            .eq_ignore_ascii_case("select")
-            .then_some(NativePropertySpec {
-                js_name: "selectedIndex",
-                kind: NativePropertyKind::Direct,
-                ssr: NativePropertySsr::None,
-            });
-    }
-
-    if prop_name.eq_ignore_ascii_case("valueasnumber")
-        || prop_name.eq_ignore_ascii_case("value-as-number")
-    {
-        return tag_name
-            .eq_ignore_ascii_case("input")
-            .then_some(NativePropertySpec {
-                js_name: "valueAsNumber",
-                kind: NativePropertyKind::Direct,
-                ssr: NativePropertySsr::None,
-            });
-    }
-
-    if prop_name.eq_ignore_ascii_case("volume") {
-        return matches_any_tag(tag_name, &["audio", "video"]).then_some(NativePropertySpec {
-            js_name: "volume",
-            kind: NativePropertyKind::Direct,
-            ssr: NativePropertySsr::None,
-        });
-    }
-
     None
 }
 
@@ -215,23 +173,15 @@ pub(crate) fn resolve_native_property(
 #[inline(never)]
 pub(crate) fn supported_properties_for_tag(tag_name: &str) -> Option<&'static str> {
     if tag_name.eq_ignore_ascii_case("input") {
-        Some(":value, :checked, :indeterminate, :disabled, :readOnly, :multiple, :valueAsNumber")
+        Some(":value, :checked, :indeterminate, :disabled, :readOnly, :multiple")
     } else if tag_name.eq_ignore_ascii_case("textarea") {
         Some(":value, :disabled, :readOnly")
     } else if tag_name.eq_ignore_ascii_case("select") {
-        Some(":value, :selectedIndex, :disabled, :multiple")
+        Some(":disabled, :multiple")
     } else if tag_name.eq_ignore_ascii_case("option") {
-        Some(":value, :selected, :disabled")
-    } else if tag_name.eq_ignore_ascii_case("button") {
-        Some(":value, :disabled")
-    } else if matches_any_tag(tag_name, &["fieldset", "optgroup"]) {
+        Some(":selected, :disabled")
+    } else if matches_any_tag(tag_name, &["button", "fieldset", "optgroup"]) {
         Some(":disabled")
-    } else if matches_any_tag(tag_name, &["details", "dialog"]) {
-        Some(":open")
-    } else if matches_any_tag(tag_name, &["audio", "video"]) {
-        Some(":muted, :volume")
-    } else if matches_any_tag(tag_name, &["data", "meter", "progress", "param", "li"]) {
-        Some(":value")
     } else {
         None
     }
@@ -283,14 +233,6 @@ mod tests {
             })
         );
         assert_eq!(
-            resolve_native_property("select", "value"),
-            Some(NativePropertySpec {
-                js_name: "value",
-                kind: NativePropertyKind::String,
-                ssr: NativePropertySsr::None,
-            })
-        );
-        assert_eq!(
             resolve_native_property("option", "selected"),
             Some(NativePropertySpec {
                 js_name: "selected",
@@ -307,11 +249,11 @@ mod tests {
             })
         );
         assert_eq!(
-            resolve_native_property("select", "selected-index"),
+            resolve_native_property("select", "multiple"),
             Some(NativePropertySpec {
-                js_name: "selectedIndex",
-                kind: NativePropertyKind::Direct,
-                ssr: NativePropertySsr::None,
+                js_name: "multiple",
+                kind: NativePropertyKind::Boolean,
+                ssr: NativePropertySsr::BooleanAttribute("multiple"),
             })
         );
     }
@@ -322,9 +264,28 @@ mod tests {
         assert_eq!(resolve_native_property("div", "data"), None);
         assert_eq!(resolve_native_property("div", "innerHTML"), None);
         assert_eq!(resolve_native_property("a", "href"), None);
+        assert_eq!(resolve_native_property("select", "value"), None);
+        assert_eq!(resolve_native_property("select", "selectedIndex"), None);
+        assert_eq!(resolve_native_property("dialog", "open"), None);
+        assert_eq!(resolve_native_property("progress", "value"), None);
+        assert_eq!(resolve_native_property("meter", "value"), None);
+        assert_eq!(resolve_native_property("li", "value"), None);
         assert_eq!(resolve_native_property("textarea", "checked"), None);
         assert_eq!(resolve_native_property("input", "selected"), None);
         assert_eq!(resolve_native_property("option", "checked"), None);
+    }
+
+    #[test]
+    fn detects_primed_native_properties_case_insensitively() {
+        assert!(contains_primed_native_property(
+            r#"<input type="checkbox" :indeterminate="{{mixed}}" />"#
+        ));
+        assert!(contains_primed_native_property(
+            r#"<input type="checkbox" :INDETERMINATE="{{mixed}}" />"#
+        ));
+        assert!(!contains_primed_native_property(
+            r#"<div style="color: red"><input :value="{{name}}" /></div>"#
+        ));
     }
 
     #[test]

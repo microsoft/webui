@@ -3006,6 +3006,10 @@ impl HtmlParser {
                 self.enter_opaque_style_source_scope(ops);
             }
             if let Some(textarea_signal) = tag_attrs.textarea_value {
+                // HTML5 strips one leading LF immediately after `<textarea>`,
+                // so emit a static `\n` before the signal to preserve any
+                // leading newline in the bound value.
+                self.add_raw_fragment("\n");
                 self.add_fragment(WebUIFragment::signal(&textarea_signal, false), fragments);
             } else {
                 ops.push(ParseOp::Parse {
@@ -4218,7 +4222,8 @@ impl HtmlParser {
                     result.binding_count += 1;
                 }
             } else if let Some(prop_name) = attr_name.strip_prefix(':') {
-                if !is_component {
+                let is_custom_element = is_component || element.name().contains('-');
+                if !is_custom_element {
                     self.process_native_property_attribute(element, &attr, fragments, &mut result)?;
                     result.binding_count += 1;
                     continue;
@@ -4232,11 +4237,13 @@ impl HtmlParser {
                 }
                 if let Some(val) = attr_value {
                     if let Some(signal_name) = Self::extract_single_handlebars(val) {
-                        let frag = Self::maybe_mark_attr_start(
-                            WebUIFragment::attribute_complex(attr_name, signal_name),
-                            &mut first_dynamic_emitted,
-                        );
-                        self.add_fragment(frag, fragments);
+                        if is_component {
+                            let frag = Self::maybe_mark_attr_start(
+                                WebUIFragment::attribute_complex(attr_name, signal_name),
+                                &mut first_dynamic_emitted,
+                            );
+                            self.add_fragment(frag, fragments);
+                        }
                         result.binding_count += 1;
                     }
                 }
@@ -4359,6 +4366,7 @@ impl HtmlParser {
         Ok(result)
     }
 
+    #[inline(never)]
     fn process_native_property_attribute(
         &mut self,
         element: &Element<'_>,
@@ -4372,25 +4380,41 @@ impl HtmlParser {
                 .unsupported_native_property_error(element, attr, prop_name)
                 .into());
         };
+        if element.name().eq_ignore_ascii_case("input")
+            && spec.js_name == "value"
+            && element.attrs().any(|candidate| {
+                candidate.name.eq_ignore_ascii_case("type")
+                    && candidate
+                        .value
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("file"))
+            })
+        {
+            return Err(self.file_input_value_error(element, attr).into());
+        }
         let Some(expr_str) = attr.value.and_then(Self::extract_single_handlebars) else {
             return Err(self
                 .invalid_native_property_error(element, attr, prop_name)
                 .into());
         };
         self.check_native_property_conflicts(element, attr, spec)?;
+        let parsed_condition = if spec.kind == native_property::NativePropertyKind::Boolean {
+            Some(self.condition_parser.parse(expr_str).map_err(|err| {
+                self.invalid_native_property_condition_error(element, attr, prop_name, &err)
+            })?)
+        } else {
+            None
+        };
         match spec.ssr {
             native_property::NativePropertySsr::Attribute(attr_name) => {
                 self.add_fragment(WebUIFragment::attribute(attr_name, expr_str), fragments);
             }
             native_property::NativePropertySsr::BooleanAttribute(attr_name) => {
-                let condition = self
-                    .condition_parser
-                    .parse(expr_str)
-                    .unwrap_or_else(|_| ConditionExpr::identifier(expr_str));
-                self.add_fragment(
-                    WebUIFragment::attribute_boolean(attr_name, condition),
-                    fragments,
-                );
+                if let Some(condition) = parsed_condition {
+                    self.add_fragment(
+                        WebUIFragment::attribute_boolean(attr_name, condition),
+                        fragments,
+                    );
+                }
             }
             native_property::NativePropertySsr::TextareaContent => {
                 if !element.inner().is_empty() {
@@ -4472,6 +4496,15 @@ impl HtmlParser {
                 "HTML/script/prototype property bindings are blocked; use {{{expr}}} for trusted raw HTML or @event for event listeners",
             );
         }
+        if element.name().eq_ignore_ascii_case("select")
+            && (prop_name.eq_ignore_ascii_case("value")
+                || prop_name.eq_ignore_ascii_case("selectedindex")
+                || prop_name.eq_ignore_ascii_case("selected-index"))
+        {
+            return diag.help(
+                "bind :selected=\"{{item == selected}}\" on each <option> instead so SSR and dynamic <for> option lists stay in sync",
+            );
+        }
         let help = match native_property::supported_properties_for_tag(element.name()) {
             Some(supported) => format!(
                 "use {prop_name}=\"{{{{expr}}}}\" for an HTML attribute; supported property bindings on <{}> are {supported}",
@@ -4482,6 +4515,42 @@ impl HtmlParser {
             ),
         };
         diag.help(help)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn file_input_value_error(&self, element: &Element<'_>, attr: &html::Attr<'_>) -> Diagnostic {
+        self.authoring_error(
+            codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ":value property binding is not supported on <input type=\"file\">",
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(
+            "browsers forbid assigning non-empty values to file inputs; use form.reset() to clear a file selection",
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_native_property_condition_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        prop_name: &str,
+        err: &ParserError,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::INVALID_NATIVE_PROPERTY,
+            format!("invalid condition expression in :{prop_name} binding"),
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(format!(
+            "{err}; use a valid WebUI condition such as :{prop_name}=\"{{{{isActive}}}}\" or :{prop_name}=\"{{{{selected == item}}}}\""
+        ))
     }
 
     #[cold]
@@ -7152,7 +7221,8 @@ mod tests {
         let (fragments, _) = parse_and_get_fragments(concat!(
             r#"<input :value="{{name}}" :checked="{{done}}" :indeterminate="{{mixed}}" :read-only="{{locked}}" />"#,
             r#"<textarea :value="{{notes}}"></textarea>"#,
-            r#"<select :value="{{choice}}" :selected-index="{{idx}}"><option :selected="{{choice == 'a'}}">A</option></select>"#,
+            r#"<select :multiple="{{multi}}"><option :selected="{{choice == 'a'}}">A</option></select>"#,
+            r#"<md-checkbox :checked="{{externalChecked}}"></md-checkbox>"#,
         ));
         assert_fragments!(
             fragments,
@@ -7161,16 +7231,18 @@ mod tests {
                 attr("value", "name"),
                 bool_attr("checked", "done"),
                 bool_attr("readonly", "locked"),
-                raw("/><textarea>"),
+                raw("/><textarea>\n"),
                 signal("notes"),
-                raw("</textarea><select><option"),
+                raw("</textarea><select"),
+                bool_attr("multiple", "multi"),
+                raw("><option"),
                 bool_attr_predicate(
                     "selected",
                     "choice",
                     webui_protocol::ComparisonOperator::Equal as i32,
                     "'a'"
                 ),
-                raw(">A</option></select>"),
+                raw(">A</option></select><md-checkbox></md-checkbox>"),
             ]
         );
     }
@@ -7183,6 +7255,14 @@ mod tests {
                 codes::INVALID_NATIVE_PROPERTY,
             ),
             (r#"<input :checked />"#, codes::INVALID_NATIVE_PROPERTY),
+            (
+                r#"<input :checked="{{(a && b)}}" />"#,
+                codes::INVALID_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :indeterminate="{{a + b}}" />"#,
+                codes::INVALID_NATIVE_PROPERTY,
+            ),
             (
                 r#"<textarea :value="{{notes}}" />"#,
                 codes::INVALID_NATIVE_PROPERTY,
@@ -7202,6 +7282,22 @@ mod tests {
             (
                 r#"<input :readOnly="{{a}}" :read-only="{{b}}" />"#,
                 codes::CONFLICTING_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="file" :value="{{path}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<select :value="{{choice}}"></select>"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<dialog :open="{{isOpen}}"></dialog>"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<progress :value="{{pct}}"></progress>"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
             ),
             (
                 r#"<a :href="{{url}}">Link</a>"#,

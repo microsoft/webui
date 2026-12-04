@@ -153,9 +153,11 @@ impl<'a> Compiler<'a> {
         &mut self,
         section: usize,
         condition: &'a webui_protocol::ConditionExpr,
+        reads_at_hydration: bool,
     ) -> Option<()> {
         condition_plan::visit_read_paths(condition, |path, truthy| {
-            self.read(section, path, truthy, false).is_some()
+            self.read(section, path, truthy, reads_at_hydration)
+                .is_some()
         })
         .then_some(())
     }
@@ -169,19 +171,22 @@ impl<'a> Compiler<'a> {
             match attr {
                 CompiledAttrBinding::Simple { value, .. }
                 | CompiledAttrBinding::Complex { value, .. }
-                | CompiledAttrBinding::NativeStringProp { value, .. }
-                | CompiledAttrBinding::NativeDirectProp { value, .. } => {
+                | CompiledAttrBinding::NativeStringProp { value, .. } => {
                     self.read(index, value, false, false)?;
                 }
-                CompiledAttrBinding::Boolean { condition, .. }
-                | CompiledAttrBinding::NativeBoolProp { condition, .. } => {
-                    self.add_condition(index, condition)?;
+                CompiledAttrBinding::Boolean { condition, .. } => {
+                    self.add_condition(index, condition, false)?;
+                }
+                CompiledAttrBinding::NativeBoolProp {
+                    condition, prime, ..
+                } => {
+                    self.add_condition(index, condition, *prime)?;
                 }
                 CompiledAttrBinding::Template { parts, .. } => self.add_parts(index, parts)?,
             }
         }
         for (condition, _) in &section.conditionals {
-            self.add_condition(index, condition)?;
+            self.add_condition(index, condition, false)?;
         }
         for repeat in &section.repeats {
             let symbol = (repeat.block_index + 1, repeat.item_var.as_str());

@@ -222,6 +222,8 @@ pub mod codes {
     pub const INVALID_NATIVE_PROPERTY: &str = "invalid-native-property";
     /// A native `:prop` binding conflicts with another attribute or `<textarea>` body.
     pub const CONFLICTING_NATIVE_PROPERTY: &str = "conflicting-native-property";
+    /// A scriptless component uses a client-only native property (such as `:indeterminate`) that has no SSR attribute.
+    pub const SCRIPTLESS_CLIENT_PROPERTY: &str = "scriptless-client-property";
 }
 
 /// A build-time template-authoring diagnostic.

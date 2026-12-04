@@ -122,9 +122,7 @@ import {
   ATTR_KIND_COMPLEX,
   ATTR_KIND_PROP_BOOL,
   ATTR_KIND_PROP_BOOL_PRIME,
-  ATTR_KIND_PROP_DIRECT,
   ATTR_KIND_PROP_STRING,
-  ATTR_KIND_PROP_STRING_PRIME,
   ATTR_KIND_TEMPLATE,
 } from './element/types.js';
 import { templateHasRoot } from './template-roots.js';
@@ -2000,21 +1998,14 @@ export class TemplateElement extends HTMLElement {
         const entry = a[start + j];
         if (!entry) continue;
         const [name, kind, operand] = entry;
-        const field = kind === ATTR_KIND_BOOLEAN
-          || kind === ATTR_KIND_PROP_BOOL
-          || kind === ATTR_KIND_PROP_BOOL_PRIME
+        const field = kind === ATTR_KIND_BOOLEAN || kind >= ATTR_KIND_PROP_BOOL
           ? 'condition'
           : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
         const binding: AttrBinding = { element, name, kind, scope, [field]: operand };
         attrs[attrCount++] = binding;
         if (
           primeSSRComplexProperties
-          && (
-            kind === ATTR_KIND_COMPLEX
-            || kind === ATTR_KIND_PROP_STRING_PRIME
-            || kind === ATTR_KIND_PROP_BOOL_PRIME
-            || kind === ATTR_KIND_PROP_DIRECT
-          )
+          && (kind === ATTR_KIND_COMPLEX || kind === ATTR_KIND_PROP_BOOL_PRIME)
           && bindingStateIsKnown(this, binding)
         ) {
           if (kind === ATTR_KIND_COMPLEX) {
@@ -2131,9 +2122,9 @@ export class TemplateElement extends HTMLElement {
     const gated = this.$hasUnknownScopes;
     const known = requireKnownState ? bindingStateIsKnown : undefined;
     updateBindings(this, bindings.texts, patchText, known, gated);
+    updateBindings(this, bindings.attrs, this.$patchAttr, known, gated);
     updateBindings(this, bindings.conds, this.$toggleCond, requireKnownState ? condStateIsKnown : undefined, gated);
     updateBindings(this, bindings.repeats, updateRepeat, requireKnownState ? repeatStateIsKnown : undefined, gated);
-    updateBindings(this, bindings.attrs, this.$patchAttr, known, gated);
   }
 
   private $patchAttr(b: AttrBinding): void {
@@ -2144,12 +2135,9 @@ export class TemplateElement extends HTMLElement {
     }
     if (kind >= ATTR_KIND_PROP_STRING) {
       const target = el as unknown as Record<string, unknown>;
-      const next = kind === ATTR_KIND_PROP_BOOL || kind === ATTR_KIND_PROP_BOOL_PRIME
+      const next = kind >= ATTR_KIND_PROP_BOOL
         ? evaluateCondition(condition!, this.$conditionResolver(), scope)
-        : kind === ATTR_KIND_PROP_DIRECT
-          ? this.$resolveValue(path!, scope)
-          : String(this.$resolveValue(path!, scope) ?? '');
-      if (kind === ATTR_KIND_PROP_DIRECT && next == null) return;
+        : String(this.$resolveValue(path!, scope) ?? '');
       if (target[name] !== next) target[name] = next;
       return;
     }

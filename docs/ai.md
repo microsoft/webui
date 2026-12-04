@@ -432,16 +432,17 @@ CSS rather than touching `classList` from JavaScript.
 Native form attributes update HTML defaults. The browser owns live
 selection, edits, and form reset. Use `value="{{...}}"`, `?checked`,
 `?selected`, and `<textarea>{{note}}</textarea>` for HTML defaults, or explicit
-`:prop` bindings on supported native controls (`:value`, `:checked`,
-`:indeterminate`, `:selected`, `:disabled`, `:readOnly`, `:multiple`, `:open`,
-`:muted`, `:selectedIndex`, `:valueAsNumber`, `:volume`) to assign live DOM
-properties directly. Boolean native property bindings accept condition
-expressions such as `:checked="{{selectedGroup == g}}"` and
+`:prop` bindings on supported native form controls (`:value` on `<input>`
+except `type="file"` and `<textarea>`, `:checked` on `<input>`,
+`:indeterminate` on `<input>`, `:selected` on `<option>`, `:disabled`,
+`:readOnly`, and `:multiple`) to assign live DOM properties directly. Boolean
+native property bindings accept condition expressions such as
+`:checked="{{selectedGroup == g}}"` and
 `:selected="{{item.id == selectedId}}"`. SSR emits matching HTML defaults
 (including escaped content inside an empty `<textarea :value="{{note}}"></textarea>`),
-while client-only properties such as `:indeterminate` apply on hydration. For
-dynamic `<select>` lists, bind `:selected` on `<option>` so SSR and list
-updates stay in sync.
+while client-only `:indeterminate` primes on hydration and requires an authored
+`.ts`/`.js` component file. For `<select>` selection, bind `:selected` on each
+`<option>`.
 
 Unkeyed `<for>` loops keep edits at their DOM positions, so removing or
 reordering items can leave an unsaved edit on another item. Use
@@ -449,7 +450,7 @@ reordering items can leave an unsaved edit on another item. Use
 item.
 
 Property bindings use `:` to write directly to DOM properties on custom
-elements or supported native controls. For client-created trees, initial
+elements or supported native form controls. For client-created trees, initial
 property bindings are applied before a child's `connectedCallback` runs, so
 children can read parent-provided values during setup and still receive later
 updates through the live binding.

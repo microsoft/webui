@@ -20,8 +20,7 @@ pub(super) fn single_root<'a>(meta: &TemplateSectionMeta, roots: &'a [String]) -
         && meta.attr_bindings.iter().all(|binding| match binding {
             CompiledAttrBinding::Simple { value, .. }
             | CompiledAttrBinding::Complex { value, .. }
-            | CompiledAttrBinding::NativeStringProp { value, .. }
-            | CompiledAttrBinding::NativeDirectProp { value, .. } => path_root(value) == root,
+            | CompiledAttrBinding::NativeStringProp { value, .. } => path_root(value) == root,
             CompiledAttrBinding::Template { parts, .. } => parts_use_root(parts, root),
             CompiledAttrBinding::Boolean { condition, .. }
             | CompiledAttrBinding::NativeBoolProp { condition, .. } => {

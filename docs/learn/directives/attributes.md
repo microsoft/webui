@@ -156,17 +156,22 @@ elements:
 <option value="{{item.id}}" :selected="{{item.id == selectedId}}">{{item.name}}</option>
 ```
 
-On native elements, `:` supports a curated set of safe live DOM properties
-(`:value`, `:checked`, `:indeterminate`, `:selected`, `:disabled`, `:readOnly`,
-`:multiple`, `:open`, `:muted`, `:selectedIndex`, `:valueAsNumber`, and
-`:volume`) on their matching HTML elements. Boolean native property bindings
-accept the same condition expressions as `?` boolean attributes. SSR emits the
-corresponding HTML default when one exists (including escaped text content for
-an empty `<textarea :value="{{notes}}"></textarea>`), while hydration preserves
+On native elements, `:` supports a curated set of safe live form-control DOM
+properties on their matching HTML elements: `:value` (`<input>` except
+`type="file"`, `<textarea>`), `:checked` (`<input>`), `:indeterminate`
+(`<input>`), `:selected` (`<option>`), `:disabled`, `:readOnly`, and
+`:multiple`. Boolean native property bindings accept the same condition
+expressions as `?` boolean attributes. SSR emits the corresponding HTML default
+when one exists (including escaped text content for an empty
+`<textarea :value="{{notes}}"></textarea>`), while hydration preserves
 pre-hydration user edits on SSR-emitted properties and primes client-only
-properties such as `:indeterminate`. For dynamic `<select>` option lists, bind
-`:selected` on `<option>` so SSR and list updates stay in sync. Unsupported
-properties or conflicting attribute pairs fail at build time.
+`:indeterminate` (which requires an authored `.ts`/`.js` component file). For
+`<select>` selection, bind `:selected` on each `<option>` so SSR and dynamic
+option lists stay in sync. Note that client-created `:value`/`:checked`
+bindings assign live properties without setting `defaultValue`/`defaultChecked`,
+so use attribute bindings (`value`, `?checked`, `<textarea>{{notes}}</textarea>`)
+when native `form.reset()` defaults are needed. Unsupported properties,
+malformed conditions, or conflicting attribute pairs fail at build time.
 
 For client-created custom element trees, initial property bindings are applied
 before the child's `connectedCallback`. Later parent updates flow through the

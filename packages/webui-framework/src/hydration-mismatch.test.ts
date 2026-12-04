@@ -10,9 +10,7 @@ import {
   ATTR_KIND_COMPLEX,
   ATTR_KIND_PROP_BOOL,
   ATTR_KIND_PROP_BOOL_PRIME,
-  ATTR_KIND_PROP_DIRECT,
   ATTR_KIND_PROP_STRING,
-  ATTR_KIND_PROP_STRING_PRIME,
   ATTR_KIND_TEMPLATE,
   type AttrBinding,
   type CondBinding,
@@ -132,13 +130,11 @@ describe('attrDiffersFromDom', () => {
   test('native live-property bindings never trigger hydration mismatch', () => {
     const cases: AttrBinding[] = [
       { element: fakeEl({}, '', 'input'), name: 'value', kind: ATTR_KIND_PROP_STRING, path: 'text' },
-      { element: fakeEl({}, '', 'select'), name: 'value', kind: ATTR_KIND_PROP_STRING_PRIME, path: 'choice' },
       { element: fakeEl({}, '', 'input'), name: 'checked', kind: ATTR_KIND_PROP_BOOL, condition: cond(() => true) },
       { element: fakeEl({}, '', 'input'), name: 'indeterminate', kind: ATTR_KIND_PROP_BOOL_PRIME, condition: cond(() => true) },
-      { element: fakeEl({}, '', 'select'), name: 'selectedIndex', kind: ATTR_KIND_PROP_DIRECT, path: 'idx' },
     ];
     for (const binding of cases) {
-      assert.equal(attrDiffersFromDom(binding, makeCtx({ text: 'x', choice: 'b', idx: 1 })), false);
+      assert.equal(attrDiffersFromDom(binding, makeCtx({ text: 'x' })), false);
     }
   });
 

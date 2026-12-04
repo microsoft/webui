@@ -179,10 +179,11 @@ impl WebUIParserPlugin {
     /// contains an invalid `@event` handler or a non-braced `w-ref` binding.
     fn take_component_templates(&self) -> Result<Vec<ComponentTemplateArtifact>> {
         let mut out = Vec::with_capacity(self.components.len());
-        let projected_events = self
-            .components
-            .iter()
-            .any(|c| c.client_module.is_authored() && c.root_event_source.contains('@'));
+        let projected_events = self.components.iter().any(|c| {
+            c.client_module.is_authored()
+                && (c.root_event_source.contains('@')
+                    || crate::native_property::contains_primed_native_property(&c.template_html))
+        });
         for c in &self.components {
             let is_authored = c.client_module.is_authored();
             let mut payload = generate_compiled_template_with_root_source(
@@ -709,16 +710,11 @@ enum CompiledAttrBinding {
     NativeStringProp {
         name: &'static str,
         value: String,
-        prime: bool,
     },
     NativeBoolProp {
         name: &'static str,
         condition: ConditionExpr,
         prime: bool,
-    },
-    NativeDirectProp {
-        name: &'static str,
-        value: String,
     },
 }
 
@@ -764,6 +760,7 @@ struct TemplateBuildMetadata {
     // repeating a root anywhere promotes it to the whole navigation surface.
     event_only: Vec<bool>,
     has_events: bool,
+    has_primed_native_props: bool,
     #[cfg(test)]
     scope_count: usize,
 }
@@ -891,6 +888,9 @@ fn generate_compiled_template_with_root_source(
     let mut build_meta = collect_template_build_metadata(&meta);
     if options.emit_static_host && build_meta.has_events {
         return Err(scriptless_component_events(tag_name).into());
+    }
+    if options.emit_static_host && build_meta.has_primed_native_props {
+        return Err(scriptless_client_property(tag_name).into());
     }
     let read_plan = if options.projected_events && !build_meta.roots.is_empty() {
         let plan = hydration_reads::compile(tag_name, &meta)?;
@@ -1179,9 +1179,9 @@ fn emit_json_attr_binding(binding: &CompiledAttrBinding, out: &mut String) {
             }
             out.push(']');
         }
-        CompiledAttrBinding::NativeStringProp { name, value, prime } => {
+        CompiledAttrBinding::NativeStringProp { name, value } => {
             emit_js_string(name, out);
-            out.push_str(if *prime { ",5," } else { ",4," });
+            out.push_str(",4,");
             emit_js_string(value, out);
         }
         CompiledAttrBinding::NativeBoolProp {
@@ -1190,13 +1190,8 @@ fn emit_json_attr_binding(binding: &CompiledAttrBinding, out: &mut String) {
             prime,
         } => {
             emit_js_string(name, out);
-            out.push_str(if *prime { ",7," } else { ",6," });
+            out.push_str(if *prime { ",6," } else { ",5," });
             condition_plan::emit(condition, out);
-        }
-        CompiledAttrBinding::NativeDirectProp { name, value } => {
-            emit_js_string(name, out);
-            out.push_str(",8,");
-            emit_js_string(value, out);
         }
     }
     out.push(']');
@@ -1262,12 +1257,18 @@ fn collect_template_roots<const SHARED: bool, const STOP_LAZY: bool>(
             match binding {
                 CompiledAttrBinding::Simple { value, .. }
                 | CompiledAttrBinding::Complex { value, .. }
-                | CompiledAttrBinding::NativeStringProp { value, .. }
-                | CompiledAttrBinding::NativeDirectProp { value, .. } => {
+                | CompiledAttrBinding::NativeStringProp { value, .. } => {
                     add_root(&mut roots, value, &scopes, visit.scope);
                 }
-                CompiledAttrBinding::Boolean { condition, .. }
-                | CompiledAttrBinding::NativeBoolProp { condition, .. } => {
+                CompiledAttrBinding::Boolean { condition, .. } => {
+                    add_condition_roots(&mut roots, condition, &scopes, visit.scope);
+                }
+                CompiledAttrBinding::NativeBoolProp {
+                    condition, prime, ..
+                } => {
+                    if *prime {
+                        roots.has_primed_native_props = true;
+                    }
                     add_condition_roots(&mut roots, condition, &scopes, visit.scope);
                 }
                 CompiledAttrBinding::Template { parts, .. } => {
@@ -3087,6 +3088,17 @@ fn scriptless_component_events(component: &str) -> Diagnostic {
         )
 }
 
+#[cold]
+#[inline(never)]
+fn scriptless_client_property(component: &str) -> Diagnostic {
+    Diagnostic::error("scriptless component uses a client-only native property binding")
+        .code(codes::SCRIPTLESS_CLIENT_PROPERTY)
+        .component(component)
+        .help(
+            "add a .ts or .js file that defines a WebUIElement for this tag so client hydration can apply :indeterminate",
+        )
+}
+
 /// Parse `@event="{handler()}"` or `@event={handler()}` into event metadata.
 ///
 /// Supports three value quoting styles:
@@ -3337,7 +3349,6 @@ fn parse_regular_tag(
                             CompiledAttrBinding::NativeStringProp {
                                 name: spec.js_name,
                                 value: raw_value,
-                                prime,
                             }
                         }
                         crate::native_property::NativePropertyKind::Boolean => {
@@ -3345,12 +3356,6 @@ fn parse_regular_tag(
                                 name: spec.js_name,
                                 condition: compile_condition_expr(&raw_value),
                                 prime,
-                            }
-                        }
-                        crate::native_property::NativePropertyKind::Direct => {
-                            CompiledAttrBinding::NativeDirectProp {
-                                name: spec.js_name,
-                                value: raw_value,
                             }
                         }
                     };
@@ -4622,22 +4627,32 @@ mod tests {
             concat!(
                 r#"<input :value="{{name}}" :checked="{{done}}" :indeterminate="{{mixed}}" :read-only="{{locked}}" />"#,
                 r#"<textarea :value="{{notes}}"></textarea>"#,
-                r#"<select :value="{{choice}}" :selected-index="{{idx}}"><option :selected="{{choice == 'a'}}">A</option></select>"#,
+                r#"<select :multiple="{{multi}}"><option :selected="{{choice == 'a'}}">A</option></select>"#,
+                r#"<md-checkbox :checked="{{externalChecked}}"></md-checkbox>"#,
             ),
         );
         assert_no_client_markers(&result);
         assert!(result.contains(r#"["value",4,"name"]"#), "got: {result}");
-        assert!(result.contains(r#"["checked",6,"#), "got: {result}");
-        assert!(result.contains(r#"["indeterminate",7,"#), "got: {result}");
-        assert!(result.contains(r#"["readOnly",6,"#), "got: {result}");
+        assert!(result.contains(r#"["checked",5,"#), "got: {result}");
+        assert!(result.contains(r#"["indeterminate",6,"#), "got: {result}");
+        assert!(result.contains(r#"["readOnly",5,"#), "got: {result}");
         assert!(result.contains(r#"["value",4,"notes"]"#), "got: {result}");
-        assert!(result.contains(r#"["value",5,"choice"]"#), "got: {result}");
+        assert!(result.contains(r#"["multiple",5,"#), "got: {result}");
+        assert!(result.contains(r#"["selected",5,"#), "got: {result}");
         assert!(
-            result.contains(r#"["selectedIndex",8,"idx"]"#),
+            result.contains(r#"["checked",1,"externalChecked"]"#),
             "got: {result}"
         );
-        assert!(result.contains(r#"["selected",6,"#), "got: {result}");
-        for root in ["name", "done", "mixed", "locked", "notes", "choice", "idx"] {
+        for root in [
+            "name",
+            "done",
+            "mixed",
+            "locked",
+            "notes",
+            "multi",
+            "choice",
+            "externalChecked",
+        ] {
             assert!(
                 result.contains(&format!(r#""{root}""#)),
                 "missing root {root} in {result}"

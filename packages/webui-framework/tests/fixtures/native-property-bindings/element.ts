@@ -4,6 +4,11 @@
 import { observable, WebUIElement } from '../../../src/index.js';
 import { startRuntime } from '../../../src/runtime.js';
 
+export class ExtDemoBox extends HTMLElement {
+  payload: unknown;
+}
+customElements.define('ext-demo-box', ExtDemoBox);
+
 export class TestNativePropertyBindings extends WebUIElement {
   @observable text: string | null | undefined = '';
   @observable note: string | null | undefined = '';
@@ -14,8 +19,7 @@ export class TestNativePropertyBindings extends WebUIElement {
   @observable selectedGroup = '';
   @observable choices: { value: string; label: string }[] = [];
   @observable selected = '';
-  @observable staticChoice = 'one';
-  @observable staticIndex = 0;
+  @observable payload: Record<string, unknown> | null = null;
   @observable revision = 0;
 
   onTextInput(e: Event): void {
@@ -30,20 +34,28 @@ export class TestNativePropertyBindings extends WebUIElement {
     this.done = (e.currentTarget as HTMLInputElement).checked;
   }
 
-  applyModelUpdate(): void {
+  applySelectedFirst(): void {
     this.text = 'Reset text';
-    this.note = 'Reset note';
+    this.note = '\nReset note';
     this.locked = true;
     this.done = true;
     this.mixed = false;
     this.selectedGroup = 'Friends';
+    this.selected = 'gamma';
     this.choices = [
       ...this.choices,
       { value: 'gamma', label: 'Gamma' },
     ];
-    this.selected = 'gamma';
-    this.staticChoice = 'two';
-    this.staticIndex = 0;
+    this.payload = { source: 'updated' };
+    this.revision++;
+  }
+
+  applyChoicesFirst(): void {
+    this.choices = [
+      ...this.choices,
+      { value: 'delta', label: 'Delta' },
+    ];
+    this.selected = 'delta';
     this.revision++;
   }
 

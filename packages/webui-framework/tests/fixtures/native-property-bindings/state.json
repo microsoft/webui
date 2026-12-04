@@ -1,6 +1,6 @@
 {
   "text": "Initial text",
-  "note": "Initial note",
+  "note": "\nInitial note",
   "locked": false,
   "done": true,
   "mixed": true,
@@ -11,7 +11,6 @@
     { "value": "beta", "label": "Beta" }
   ],
   "selected": "beta",
-  "staticChoice": "three",
-  "staticIndex": 1,
+  "payload": { "source": "ssr" },
   "revision": 0
 }
