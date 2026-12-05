@@ -11,6 +11,7 @@ import {
   enterRenderTask,
   finishRenderTask,
   finishRenderWork,
+  hasRenderWork,
   invokeRenderCallback,
   inScope,
   leaveRenderTask,
@@ -20,6 +21,7 @@ import {
   queueRenderWork,
   renderWork,
   startRenderTask,
+  STYLE_WORK,
   unblockRenderWork,
   UPDATE_WORK,
   whenRendered,
@@ -1033,4 +1035,251 @@ test('lazy task removal or movement abandons the captured completion', async () 
   finishRenderTask(second);
   await moved;
   cancelRenderTask(second);
+});
+
+test('style work completes independently of mount/update work and clears on destroy', async () => {
+  const root = new Host();
+  queueRenderWork(root, STYLE_WORK);
+  queueRenderWork(root, MOUNT_WORK);
+  queueRenderWork(root, UPDATE_WORK);
+  assert.equal(hasRenderWork(root, STYLE_WORK), true);
+  let completed = false;
+  const waiting = whenRendered(root).then(() => { completed = true; });
+  finish(root, UPDATE_WORK);
+  finish(root, MOUNT_WORK);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(completed, false);
+  finish(root, STYLE_WORK);
+  await waiting;
+  assert.equal(completed, true);
+  assert.equal(hasRenderWork(root, STYLE_WORK), false);
+
+  queueRenderWork(root, STYLE_WORK);
+  assert.equal(hasRenderWork(root, STYLE_WORK), true);
+  destroyRenderWork(root);
+  assert.equal(hasRenderWork(root, STYLE_WORK), false);
+});
+
+test('blockers resolved synchronously while enrollment is open do not reject, and remaining blockers still reject without waiting for mounts', async () => {
+  const root = new Host();
+  const child = new Host();
+  child.parent = root;
+
+  // Pre-existing blocker unblocked synchronously in the same turn (e.g. ancestor barrier release).
+  blockRenderWork(child, 'hydration is deferred');
+  const resolvedPreBlocked = whenRendered(root);
+  unblockRenderWork(child);
+  await resolvedPreBlocked;
+
+  // Blocker raised during opening and unblocked synchronously in the same turn.
+  const resolvedRaisedDuringOpen = whenRendered(root);
+  blockRenderWork(child, 'hydration is deferred');
+  unblockRenderWork(child);
+  await resolvedRaisedDuringOpen;
+
+  // Blocker that stays blocked after opening closes rejects without waiting for MOUNT_WORK.
+  queueRenderWork(root, MOUNT_WORK);
+  blockRenderWork(child, 'hydration is deferred');
+  try {
+    await assert.rejects(whenRendered(root), { name: 'InvalidStateError' });
+  } finally {
+    unblockRenderWork(child);
+    destroyRenderWork(root);
+  }
+});
+
+test('guarded callback runs on completion, returns its value, and skips when disconnected', async () => {
+  const root = new Host();
+  let calls = 0;
+  const idle = whenRendered(root, undefined, () => {
+    calls++;
+    return 'ready';
+  });
+  assert.equal(calls, 0);
+  assert.equal(await idle, 'ready');
+  assert.equal(calls, 1);
+
+  queueRenderWork(root, UPDATE_WORK);
+  const asyncResult = whenRendered(root, undefined, async () => {
+    calls++;
+    return Promise.resolve(42);
+  });
+  finish(root);
+  assert.equal(await asyncResult, 42);
+  assert.equal(calls, 2);
+
+  await assert.rejects(
+    whenRendered(root, 'hydration is deferred', () => { calls++; return true; }),
+    { name: 'InvalidStateError' },
+  );
+  await assert.rejects(
+    whenRendered(root, undefined, 123 as unknown as () => void),
+    { name: 'TypeError' },
+  );
+  assert.equal(calls, 2);
+
+  root.connected = false;
+  const disconnected = whenRendered(root, 'the component has not mounted', () => {
+    calls++;
+    return true;
+  });
+  assert.equal(observingRender, false);
+  root.connected = true;
+  assert.equal(await disconnected, undefined);
+  assert.equal(calls, 2);
+});
+
+test('guarded callback skips on disconnect, destruction, and post-settlement microtask race', async () => {
+  const root = new Host();
+  let calls = 0;
+  let plainSettled = false;
+  queueRenderWork(root, UPDATE_WORK);
+  void whenRendered(root).then(() => { plainSettled = true; }, () => { plainSettled = true; });
+  const first = whenRendered(root, undefined, () => { calls++; return 1; });
+  const second = whenRendered(root, undefined, () => { calls++; return 2; });
+  root.connected = false;
+  disconnectRenderWork(root);
+  destroyRenderWork(root);
+  assert.equal(observingRender, false);
+  assert.deepEqual(await Promise.all([first, second]), [undefined, undefined]);
+  assert.equal(calls, 0);
+
+  // Disconnect before opening microtask
+  root.connected = true;
+  const beforeOpening = whenRendered(root, undefined, () => { calls++; return true; });
+  root.connected = false;
+  disconnectRenderWork(root);
+  assert.equal(await beforeOpening, undefined);
+  assert.equal(calls, 0);
+
+  // Post-settlement microtask disconnect + same-turn reconnect before callback delivery
+  root.connected = true;
+  const raced = whenRendered(root, undefined, () => { calls++; return true; });
+  queueMicrotask(() => {
+    root.connected = false;
+    disconnectRenderWork(root);
+    root.connected = true;
+  });
+  assert.equal(await raced, undefined);
+  assert.equal(calls, 0);
+
+  // First callback removing root prevents second callback from running
+  const cb1 = whenRendered(root, undefined, () => {
+    calls++;
+    root.connected = false;
+    disconnectRenderWork(root);
+    return 'first';
+  });
+  const cb2 = whenRendered(root, undefined, () => {
+    calls++;
+    return 'second';
+  });
+  assert.deepEqual(await Promise.all([cb1, cb2]), ['first', undefined]);
+  assert.equal(calls, 1);
+
+  root.connected = true;
+  queueRenderWork(root, UPDATE_WORK);
+  const afterReconnect = whenRendered(root, undefined, () => { calls++; return 'ok'; });
+  finish(root);
+  assert.equal(await afterReconnect, 'ok');
+  assert.equal(calls, 2);
+  assert.equal(plainSettled, false);
+});
+
+test('guarded callback skips on lost descendant work and runs on expected structural disposal', async () => {
+  const root = new Host();
+  const child = new Host();
+  child.parent = root;
+  let calls = 0;
+
+  queueRenderWork(child, UPDATE_WORK);
+  const reparented = whenRendered(root, undefined, () => { calls++; return true; });
+  await Promise.resolve();
+  child.parent = null;
+  finish(child);
+  assert.equal(await reparented, undefined);
+  assert.equal(calls, 0);
+
+  child.parent = root;
+  const task = startRenderTask(child);
+  const cancelledTask = whenRendered(root, undefined, () => { calls++; return true; });
+  cancelRenderTask(task);
+  assert.equal(await cancelledTask, undefined);
+  assert.equal(calls, 0);
+
+  queueRenderWork(root, UPDATE_WORK);
+  queueRenderWork(child, UPDATE_WORK);
+  const disposed = whenRendered(root, undefined, () => { calls++; return true; });
+  await Promise.resolve();
+  const previous = enterRenderWork(root);
+  const previousRemoval = expectRenderRemoval(child);
+  child.connected = false;
+  disconnectRenderWork(child);
+  destroyRenderWork(child);
+  finishRenderRemoval(previousRemoval);
+  finishRenderWork(root, UPDATE_WORK);
+  leaveRenderWork(root, previous);
+  assert.equal(await disposed, true);
+  assert.equal(calls, 1);
+});
+
+test('guarded callback preserves genuine render failures and propagates callback errors', async () => {
+  const root = new Host();
+  let calls = 0;
+  const task = startRenderTask(root);
+  const abortFailure = new DOMException('resource request failed', 'AbortError');
+  const aborted = assert.rejects(
+    whenRendered(root, undefined, () => { calls++; return true; }),
+    error => error === abortFailure,
+  );
+  finishRenderTask(task, { value: abortFailure });
+  await aborted;
+
+  queueRenderWork(root, UPDATE_WORK);
+  const renderFailure = new Error('render failed before teardown');
+  const failed = assert.rejects(
+    whenRendered(root, undefined, () => { calls++; return true; }),
+    error => error === renderFailure,
+  );
+  failRenderWork(root, renderFailure);
+  root.connected = false;
+  disconnectRenderWork(root);
+  destroyRenderWork(root);
+  await failed;
+  assert.equal(calls, 0);
+
+  root.connected = true;
+  const callbackError = new Error('callback threw');
+  await assert.rejects(
+    whenRendered(root, undefined, () => { throw callbackError; }),
+    error => error === callbackError,
+  );
+});
+
+test('guarded callback releases roots and closures for garbage collection', async () => {
+  async function run(cancel: boolean): Promise<[WeakRef<Host>, WeakRef<object>, boolean | undefined]> {
+    const root = new Host();
+    const captured = {};
+    queueRenderWork(root, UPDATE_WORK);
+    const waiting = whenRendered(root, undefined, () => Boolean(captured));
+    if (cancel) {
+      root.connected = false;
+      disconnectRenderWork(root);
+      destroyRenderWork(root);
+    } else {
+      finish(root);
+    }
+    const result = await waiting;
+    return [new WeakRef(root), new WeakRef(captured), result];
+  }
+  const [cancelledRoot, cancelledCaptured, cancelledResult] = await run(true);
+  const [doneRoot, doneCaptured, doneResult] = await run(false);
+  assert.equal(cancelledResult, undefined);
+  assert.equal(doneResult, true);
+  await collectAfterTurn();
+  assert.equal(cancelledRoot.deref(), undefined);
+  assert.equal(cancelledCaptured.deref(), undefined);
+  assert.equal(doneRoot.deref(), undefined);
+  assert.equal(doneCaptured.deref(), undefined);
 });

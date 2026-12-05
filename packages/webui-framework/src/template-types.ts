@@ -81,7 +81,9 @@ export type CompiledAttrMeta =
   | [name: string, kind: 0, value: string]
   | [name: string, kind: 1, value: string]
   | [name: string, kind: 2, condition: TemplateCondition]
-  | [name: string, kind: 3, parts: CompiledAttrPart[]];
+  | [name: string, kind: 3, parts: CompiledAttrPart[]]
+  | [name: string, kind: 4, value: string]
+  | [name: string, kind: 5 | 6, condition: TemplateCondition];
 
 export type CompiledRepeatMeta = [
   collection: string,
@@ -220,7 +222,7 @@ export interface TemplateBlockMeta {
   eg?: CompiledEventGroupMeta[];
 }
 
-export const TEMPLATE_META_VERSION = 5;
+export const TEMPLATE_META_VERSION = 6;
 
 export interface TemplateMeta extends TemplateBlockMeta {
   /** Current compiled-template format; compiler and runtime must match. */

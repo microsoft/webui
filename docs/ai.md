@@ -467,19 +467,30 @@ when needed).
 CSS rather than touching `classList` from JavaScript.
 
 Native form attributes update HTML defaults. The browser owns live
-selection, edits, and form reset. Use `?checked` and `?selected` for
-attribute presence, `<textarea>{{note}}</textarea>` for a textarea's HTML
-default, and `:value` or `:checked` for explicit live property assignments.
+selection, edits, and form reset. Use `value="{{...}}"`, `?checked`,
+`?selected`, and `<textarea>{{note}}</textarea>` for HTML defaults, or explicit
+`:prop` bindings on supported native form controls (`:value` on `<input>` with
+an omitted or static non-file `type` and `<textarea>`, `:checked` on `<input>`,
+`:indeterminate` on `<input>`, `:selected` on `<option>`, `:disabled`,
+`:readOnly`, and `:multiple`) to assign live DOM properties directly. Boolean
+native property bindings accept condition expressions such as
+`:checked="{{selectedGroup == g}}"` and
+`:selected="{{item.id == selectedId}}"`. SSR emits matching HTML defaults
+(including escaped content inside an empty `<textarea :value="{{note}}"></textarea>`),
+while client-only `:indeterminate` primes on hydration and requires an authored
+`.ts`/`.js` component file. For `<select>` selection, bind `:selected` on each
+`<option>`.
 
 Unkeyed `<for>` loops keep edits at their DOM positions, so removing or
 reordering items can leave an unsaved edit on another item. Use
 [explicit keys](/learn/directives/for#explicit-keys) to keep edits with their
 item.
 
-Property bindings use `:` to write directly to DOM properties. For
-client-created trees, initial property bindings are applied before a child's
-`connectedCallback` runs, so children can read parent-provided values during
-setup and still receive later updates through the live binding.
+Property bindings use `:` to write directly to DOM properties on custom
+elements or supported native form controls. For client-created trees, initial
+property bindings are applied before a child's `connectedCallback` runs, so
+children can read parent-provided values during setup and still receive later
+updates through the live binding.
 
 ### Events
 
@@ -934,7 +945,7 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | Method / property | Description |
 |---|---|
 | `this.$emit(name, detail?)` | Dispatch a bubbling CustomEvent |
-| `await this.$whenRendered()` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM |
+| `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM; pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
 | `protected hydratedCallback()` | Run synchronously once after the first successful hydration or client mount |
 | `static define(tagName)` | Register as a custom element |
@@ -950,13 +961,18 @@ this.actionButton.focus(); // w-ref="{actionButton}" on the conditional button
 ```
 
 Call it after mounting. It includes affected WebUI descendants, not unrelated
-future work or paint. Routine disconnect or destruction abandons pending waits
-without rejection or post-await effects; reconnect does not revive them.
-Calls while disconnected are also abandoned. No caller-side teardown checks,
-revision counters, or scheduling workarounds are needed. Cancelled or moved
-captured descendant work also abandons the affected wait. Genuine failures still
-reject at your application's error boundary. A settled promise cannot be
-cancelled retroactively, and focus intent remains application policy. See
+future work or paint. By default, routine disconnect or destruction abandons
+pending waits without rejection or post-await effects; reconnect does not
+revive them, and calls while disconnected are also abandoned. No caller-side
+teardown checks, revision counters, or scheduling workarounds are needed.
+Cancelled or moved captured descendant work also abandons the affected wait.
+When an async method must run cleanup or return a result to its caller on
+teardown (for example `await dialog.openFor(anchor)`), pass a callback to
+`this.$whenRendered(() => { ... })`: WebUI invokes it only while the same
+connection remains active and otherwise skips it and resolves `undefined`,
+avoiding manual `isConnected` checks. Genuine failures still reject at your
+application's error boundary. A settled plain promise cannot be cancelled
+retroactively, and focus intent remains application policy. See
 [affected rendering](/learn/interactivity#wait-for-affected-rendering)
 for the complete contract. Do not count microtasks or use timers to guess when
 rendering has finished.

@@ -19,6 +19,7 @@ mod error;
 mod handlebars_parser;
 mod html_parser;
 mod lazy;
+mod native_property;
 mod outlet_warnings;
 pub mod plugin;
 mod route_parser;
@@ -44,7 +45,7 @@ use crate::component_policy::{
     RENDER_ATTR as COMPONENT_RENDER_ATTR,
     RESERVE_BLOCK_SIZE_ATTR as COMPONENT_RESERVE_BLOCK_SIZE_ATTR,
 };
-use crate::html_parser::{self as html, Attrs, Element, Event, Walker};
+use crate::html_parser::{self as html, Element, Event, Walker};
 use crate::plugin::{
     AttributeAction, AttributeContext, ComponentBuildContext, ComponentProcessing,
     ElementStartContext, FragmentContext, ParserPlugin, ParserPluginArtifacts,
@@ -56,6 +57,11 @@ use webui_protocol::{
     WebUIFragment, WebUIFragmentAttribute, WebUIFragmentRecords, WebUiFragmentBoundary,
     WebUiFragmentRoute,
 };
+
+struct TagAttributesResult {
+    binding_count: u32,
+    textarea_value: Option<String>,
+}
 
 /// Maximum template size accepted by the parser.
 ///
@@ -3080,17 +3086,20 @@ impl HtmlParser {
         self.add_raw_fragment("<");
         self.add_raw_fragment(element.name());
 
-        let binding_count = self.process_tag_attributes(element.attrs(), fragments, false)?;
+        let tag_attrs = self.process_tag_attributes(element, fragments, false)?;
         if let Some(ref mut p) = self.plugin {
             if let Some(data) = p.finish_opening_tag(ElementStartContext {
                 tag_name: element.name(),
-                binding_count,
+                binding_count: tag_attrs.binding_count,
             }) {
                 self.add_fragment(WebUIFragment::plugin(data), fragments);
             }
         }
 
         if element.self_closing() {
+            if tag_attrs.textarea_value.is_some() {
+                return Err(self.self_closing_textarea_value_error(element).into());
+            }
             self.add_raw_fragment("/>");
             return Ok(());
         }
@@ -3161,10 +3170,18 @@ impl HtmlParser {
             {
                 self.enter_opaque_style_source_scope(ops);
             }
-            ops.push(ParseOp::Parse {
-                range: element.inner(),
-                depth: depth + 1,
-            });
+            if let Some(textarea_signal) = tag_attrs.textarea_value {
+                // HTML5 strips one leading LF immediately after `<textarea>`,
+                // so emit a static `\n` before the signal to preserve any
+                // leading newline in the bound value.
+                self.add_raw_fragment("\n");
+                self.add_fragment(WebUIFragment::signal(&textarea_signal, false), fragments);
+            } else {
+                ops.push(ParseOp::Parse {
+                    range: element.inner(),
+                    depth: depth + 1,
+                });
+            }
         }
         Ok(())
     }
@@ -3226,7 +3243,9 @@ impl HtmlParser {
             // separate case-insensitive streaming structure.
             self.add_raw_fragment("<");
             self.add_raw_fragment(element.name());
-            let binding_count = self.process_tag_attributes(element.attrs(), fragments, false)?;
+            let binding_count = self
+                .process_tag_attributes(element, fragments, false)?
+                .binding_count;
             if let Some(ref mut p) = self.plugin {
                 if let Some(data) = p.finish_opening_tag(ElementStartContext {
                     tag_name: element.name(),
@@ -3261,7 +3280,9 @@ impl HtmlParser {
     ) -> Result<()> {
         self.add_raw_fragment("<");
         self.add_raw_fragment(element.name());
-        let binding_count = self.process_tag_attributes(element.attrs(), fragments, false)?;
+        let binding_count = self
+            .process_tag_attributes(element, fragments, false)?
+            .binding_count;
         if let Some(ref mut p) = self.plugin {
             if let Some(data) = p.finish_opening_tag(ElementStartContext {
                 tag_name: element.name(),
@@ -4184,7 +4205,9 @@ impl HtmlParser {
             self.add_raw_fragment(" data-webui-interaction");
         }
 
-        let binding_count = self.process_tag_attributes(element.attrs(), fragments, true)?;
+        let binding_count = self
+            .process_tag_attributes(element, fragments, true)?
+            .binding_count;
         if let Some(ref mut p) = self.plugin {
             if let Some(data) = p.finish_opening_tag(ElementStartContext {
                 tag_name: element.name(),
@@ -4379,13 +4402,16 @@ impl HtmlParser {
 
     fn process_tag_attributes(
         &mut self,
-        attrs: Attrs<'_>,
+        element: &Element<'_>,
         fragments: &mut Vec<WebUIFragment>,
         is_component: bool,
-    ) -> Result<u32> {
+    ) -> Result<TagAttributesResult> {
         let mut first_dynamic_emitted = false;
-        let mut binding_count: u32 = 0;
-        for attr in attrs {
+        let mut result = TagAttributesResult {
+            binding_count: 0,
+            textarea_value: None,
+        };
+        for attr in element.attrs() {
             let attr_name = attr.name;
             let attr_value = attr.value;
             if attr_name == "virtual-sticky" {
@@ -4412,7 +4438,7 @@ impl HtmlParser {
                         AttributeAction::Keep => {}
                         AttributeAction::Skip => continue,
                         AttributeAction::SkipAndCountBinding => {
-                            binding_count += 1;
+                            result.binding_count += 1;
                             continue;
                         }
                     }
@@ -4427,17 +4453,17 @@ impl HtmlParser {
                             &mut first_dynamic_emitted,
                         );
                         self.add_fragment(frag, fragments);
-                        binding_count += 1;
+                        result.binding_count += 1;
                     }
                 } else if self.process_boolean_attribute(bool_name, attr_value, fragments)? {
-                    binding_count += 1;
+                    result.binding_count += 1;
                 }
             } else if let Some(prop_name) = attr_name.strip_prefix(':') {
-                if !is_component {
-                    return Err(ParserError::Parse(format!(
-                        ":{prop_name} complex binding is only allowed on custom elements. \
-                         Use {prop_name}=\"{{{{expr}}}}\" for native HTML elements."
-                    )));
+                let is_custom_element = is_component || element.name().contains('-');
+                if !is_custom_element {
+                    self.process_native_property_attribute(element, &attr, fragments, &mut result)?;
+                    result.binding_count += 1;
+                    continue;
                 }
                 if Self::is_blocked_complex_property(prop_name) {
                     return Err(ParserError::Parse(format!(
@@ -4448,12 +4474,14 @@ impl HtmlParser {
                 }
                 if let Some(val) = attr_value {
                     if let Some(signal_name) = Self::extract_single_handlebars(val) {
-                        let frag = Self::maybe_mark_attr_start(
-                            WebUIFragment::attribute_complex(attr_name, signal_name),
-                            &mut first_dynamic_emitted,
-                        );
-                        self.add_fragment(frag, fragments);
-                        binding_count += 1;
+                        if is_component {
+                            let frag = Self::maybe_mark_attr_start(
+                                WebUIFragment::attribute_complex(attr_name, signal_name),
+                                &mut first_dynamic_emitted,
+                            );
+                            self.add_fragment(frag, fragments);
+                        }
+                        result.binding_count += 1;
                     }
                 }
             } else if is_component && Self::is_skipped_attribute(attr_name) {
@@ -4470,7 +4498,7 @@ impl HtmlParser {
                             )),
                         };
                         self.add_fragment(frag, fragments);
-                        binding_count += 1;
+                        result.binding_count += 1;
                     } else if Self::contains_handlebars(val) {
                         let template_id = self.next_fragment_id("attr");
                         let parsed = self.parse_attribute_template(val)?;
@@ -4492,7 +4520,7 @@ impl HtmlParser {
                             )),
                         };
                         self.add_fragment(frag, fragments);
-                        binding_count += 1;
+                        result.binding_count += 1;
                     } else {
                         let frag = WebUIFragment {
                             fragment: Some(web_ui_fragment::Fragment::Attribute(
@@ -4520,7 +4548,7 @@ impl HtmlParser {
                                 &mut first_dynamic_emitted,
                             );
                             self.add_fragment(frag, fragments);
-                            binding_count += 1;
+                            result.binding_count += 1;
                         } else {
                             let template_id = self.next_fragment_id("attr");
                             let parsed = self.parse_attribute_template(val)?;
@@ -4536,11 +4564,11 @@ impl HtmlParser {
                                 &mut first_dynamic_emitted,
                             );
                             self.add_fragment(frag, fragments);
-                            binding_count += 1;
+                            result.binding_count += 1;
                         }
                     } else {
                         self.process_dynamic_attribute(attr_name, val, fragments)?;
-                        binding_count += 1;
+                        result.binding_count += 1;
                     }
                 } else if is_component {
                     let frag = Self::maybe_mark_attr_start(
@@ -4572,7 +4600,305 @@ impl HtmlParser {
                 self.add_raw_fragment(attr_name);
             }
         }
-        Ok(binding_count)
+        Ok(result)
+    }
+
+    #[inline(never)]
+    fn process_native_property_attribute(
+        &mut self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        fragments: &mut Vec<WebUIFragment>,
+        result: &mut TagAttributesResult,
+    ) -> Result<()> {
+        let prop_name = attr.name.strip_prefix(':').unwrap_or(attr.name);
+        let Some(spec) = native_property::resolve_native_property(element.name(), prop_name) else {
+            return Err(self
+                .unsupported_native_property_error(element, attr, prop_name)
+                .into());
+        };
+        if element.name().eq_ignore_ascii_case("input") && spec.js_name == "value" {
+            self.validate_native_input_value_type(element, attr)?;
+        }
+        let Some(expr_str) = attr.value.and_then(Self::extract_single_handlebars) else {
+            return Err(self
+                .invalid_native_property_error(element, attr, prop_name)
+                .into());
+        };
+        self.check_native_property_conflicts(element, attr, spec)?;
+        let parsed_condition = if spec.kind == native_property::NativePropertyKind::Boolean {
+            Some(self.condition_parser.parse(expr_str).map_err(|err| {
+                self.invalid_native_property_condition_error(element, attr, prop_name, &err)
+            })?)
+        } else {
+            None
+        };
+        match spec.ssr {
+            native_property::NativePropertySsr::Attribute(attr_name) => {
+                self.add_fragment(WebUIFragment::attribute(attr_name, expr_str), fragments);
+            }
+            native_property::NativePropertySsr::BooleanAttribute(attr_name) => {
+                if let Some(condition) = parsed_condition {
+                    self.add_fragment(
+                        WebUIFragment::attribute_boolean(attr_name, condition),
+                        fragments,
+                    );
+                }
+            }
+            native_property::NativePropertySsr::TextareaContent => {
+                if !element.inner().is_empty() {
+                    return Err(self
+                        .textarea_value_body_conflict_error(element, attr)
+                        .into());
+                }
+                result.textarea_value = Some(expr_str.to_string());
+            }
+            native_property::NativePropertySsr::None => {}
+        }
+        Ok(())
+    }
+
+    fn validate_native_input_value_type(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> Result<()> {
+        for candidate in element.attrs() {
+            if !candidate.name.eq_ignore_ascii_case("type") {
+                continue;
+            }
+            let Some(value) = candidate.value else {
+                continue;
+            };
+            if Self::contains_handlebars(value) {
+                return Err(self.dynamic_input_value_error(element, attr).into());
+            }
+            if html_escape::decode_html_entities(value)
+                .trim()
+                .eq_ignore_ascii_case("file")
+            {
+                return Err(self.file_input_value_error(element, attr).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_native_property_conflicts(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        spec: native_property::NativePropertySpec,
+    ) -> Result<()> {
+        for other in element.attrs() {
+            if other.raw_range == attr.raw_range {
+                continue;
+            }
+            if let Some(other_prop) = other.name.strip_prefix(':') {
+                if native_property::resolve_native_property(element.name(), other_prop)
+                    .is_some_and(|other_spec| other_spec.js_name == spec.js_name)
+                {
+                    return Err(self
+                        .conflicting_native_property_error(element, attr, other.name)
+                        .into());
+                }
+                continue;
+            }
+            let conflicts = match spec.ssr {
+                native_property::NativePropertySsr::Attribute(html_name) => {
+                    other.name.eq_ignore_ascii_case(html_name)
+                }
+                native_property::NativePropertySsr::BooleanAttribute(html_name) => {
+                    other.name.eq_ignore_ascii_case(html_name)
+                        || other
+                            .name
+                            .strip_prefix('?')
+                            .is_some_and(|name| name.eq_ignore_ascii_case(html_name))
+                }
+                native_property::NativePropertySsr::TextareaContent
+                | native_property::NativePropertySsr::None => false,
+            };
+            if conflicts {
+                return Err(self
+                    .conflicting_native_property_error(element, attr, other.name)
+                    .into());
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsupported_native_property_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        prop_name: &str,
+    ) -> Diagnostic {
+        let diag = self
+            .authoring_error(
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+                format!(
+                    ":{prop_name} property binding is not supported on <{}>",
+                    element.name()
+                ),
+            )
+            .at_offset(element.source(), attr.raw_range.start)
+            .element(element.name())
+            .snippet(attr.raw);
+        if Self::is_blocked_complex_property(prop_name) {
+            return diag.help(
+                "HTML/script/prototype property bindings are blocked; use {{{expr}}} for trusted raw HTML or @event for event listeners",
+            );
+        }
+        if element.name().eq_ignore_ascii_case("select")
+            && (prop_name.eq_ignore_ascii_case("value")
+                || prop_name.eq_ignore_ascii_case("selectedindex")
+                || prop_name.eq_ignore_ascii_case("selected-index"))
+        {
+            return diag.help(
+                "bind :selected=\"{{item == selected}}\" on each <option> instead so SSR and dynamic <for> option lists stay in sync",
+            );
+        }
+        let help = match native_property::supported_properties_for_tag(element.name()) {
+            Some(supported) => format!(
+                "use {prop_name}=\"{{{{expr}}}}\" for an HTML attribute; supported property bindings on <{}> are {supported}",
+                element.name()
+            ),
+            None => format!(
+                "use {prop_name}=\"{{{{expr}}}}\" for an HTML attribute, or use :{prop_name} on a custom element"
+            ),
+        };
+        diag.help(help)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn file_input_value_error(&self, element: &Element<'_>, attr: &html::Attr<'_>) -> Diagnostic {
+        self.authoring_error(
+            codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ":value property binding is not supported on <input type=\"file\">",
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(
+            "browsers forbid assigning non-empty values to file inputs; use form.reset() to clear a file selection",
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dynamic_input_value_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ":value requires a statically known non-file input type",
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(
+            "use a static non-file type with :value; render separate inputs in <if> branches when switching between file and non-file controls",
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_native_property_condition_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        prop_name: &str,
+        err: &ParserError,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::INVALID_NATIVE_PROPERTY,
+            format!("invalid condition expression in :{prop_name} binding"),
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(format!(
+            "{err}; use a valid WebUI condition such as :{prop_name}=\"{{{{isActive}}}}\" or :{prop_name}=\"{{{{selected == item}}}}\""
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_native_property_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        prop_name: &str,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::INVALID_NATIVE_PROPERTY,
+            format!(":{prop_name} property binding requires a {{{{expr}}}} value"),
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(format!(
+            "bind a state path or condition expression with double braces, e.g. :{prop_name}=\"{{{{value}}}}\""
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn conflicting_native_property_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        other_attr: &str,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::CONFLICTING_NATIVE_PROPERTY,
+            format!(
+                "{} conflicts with {other_attr} on <{}>",
+                attr.name,
+                element.name()
+            ),
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(format!(
+            "keep either {} for the live DOM property or {other_attr} for the HTML attribute",
+            attr.name
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn textarea_value_body_conflict_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::CONFLICTING_NATIVE_PROPERTY,
+            ":value cannot be combined with <textarea> child content",
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help("leave <textarea :value=\"{{expr}}\"></textarea> empty, or bind <textarea>{{expr}}</textarea> as content")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn self_closing_textarea_value_error(&self, element: &Element<'_>) -> Diagnostic {
+        self.authoring_error_at(
+            codes::INVALID_NATIVE_PROPERTY,
+            "<textarea> with :value must use an explicit closing tag",
+            element,
+        )
+        .element(element.name())
+        .snippet(element.opening())
+        .help("write <textarea :value=\"{{expr}}\"></textarea> so SSR can emit its initial text content")
     }
 
     fn parse_attribute_template(&mut self, value: &str) -> Result<Vec<WebUIFragment>> {
@@ -5197,7 +5523,7 @@ impl HtmlParser {
     /// Properties that must never be set via `:attr` complex bindings.
     /// These enable XSS (HTML injection) or arbitrary code execution.
     fn is_blocked_complex_property(name: &str) -> bool {
-        matches!(name, "innerHTML" | "outerHTML" | "srcdoc" | "content") || name.starts_with("on")
+        native_property::is_blocked_complex_property(name)
     }
 
     /// Build both SSR-facing and plugin-facing component template views.
@@ -7136,11 +7462,12 @@ mod tests {
             result.is_err(),
             "Expected error for :innerHTML on native element"
         );
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("only allowed on custom elements"),
-            "Error: {err}"
-        );
+        let err = result.unwrap_err();
+        let ParserError::Template(diag) = &err else {
+            panic!("expected structured diagnostic, got: {err}");
+        };
+        assert_eq!(diag.error_code(), Some(codes::UNSUPPORTED_NATIVE_PROPERTY));
+        assert!(err.to_string().contains("blocked"), "Error: {err}");
     }
 
     #[test]
@@ -7151,11 +7478,154 @@ mod tests {
             result.is_err(),
             "Expected error for :data on native element"
         );
-        let err = result.unwrap_err().to_string();
+        let err = result.unwrap_err();
+        let ParserError::Template(diag) = &err else {
+            panic!("expected structured diagnostic, got: {err}");
+        };
+        assert_eq!(diag.error_code(), Some(codes::UNSUPPORTED_NATIVE_PROPERTY));
         assert!(
-            err.contains("only allowed on custom elements"),
+            err.to_string().contains("not supported on <div>"),
             "Error: {err}"
         );
+    }
+
+    #[test]
+    fn test_native_property_bindings_parse_and_emit_ssr_fragments() {
+        let (fragments, _) = parse_and_get_fragments(concat!(
+            r#"<input :value="{{name}}" :checked="{{done}}" :indeterminate="{{mixed}}" :read-only="{{locked}}" />"#,
+            r#"<input type="file" :disabled="{{off}}" />"#,
+            r#"<input type="{{kind}}" value="{{fallback}}" />"#,
+            r#"<textarea :value="{{notes}}"></textarea>"#,
+            r#"<select :multiple="{{multi}}"><option :selected="{{choice == 'a'}}">A</option></select>"#,
+            r#"<md-checkbox :checked="{{externalChecked}}"></md-checkbox>"#,
+        ));
+        assert_fragments!(
+            fragments,
+            [
+                raw("<input"),
+                attr("value", "name"),
+                bool_attr("checked", "done"),
+                bool_attr("readonly", "locked"),
+                raw("/><input type=\"file\""),
+                bool_attr("disabled", "off"),
+                raw("/><input"),
+                attr("type", "kind"),
+                attr("value", "fallback"),
+                raw("/><textarea>\n"),
+                signal("notes"),
+                raw("</textarea><select"),
+                bool_attr("multiple", "multi"),
+                raw("><option"),
+                bool_attr_predicate(
+                    "selected",
+                    "choice",
+                    webui_protocol::ComparisonOperator::Equal as i32,
+                    "'a'"
+                ),
+                raw(">A</option></select><md-checkbox></md-checkbox>"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_native_property_diagnostics() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"<input :value="literal" />"#,
+                codes::INVALID_NATIVE_PROPERTY,
+            ),
+            (r#"<input :checked />"#, codes::INVALID_NATIVE_PROPERTY),
+            (
+                r#"<input :checked="{{(a && b)}}" />"#,
+                codes::INVALID_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :indeterminate="{{a + b}}" />"#,
+                codes::INVALID_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<textarea :value="{{notes}}" />"#,
+                codes::INVALID_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<textarea :value="{{notes}}">body</textarea>"#,
+                codes::CONFLICTING_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input value="{{a}}" :value="{{b}}" />"#,
+                codes::CONFLICTING_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input ?checked="{{a}}" :checked="{{b}}" />"#,
+                codes::CONFLICTING_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :readOnly="{{a}}" :read-only="{{b}}" />"#,
+                codes::CONFLICTING_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="file" :value="{{path}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="f&#105;le" :value="{{path}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="&#x46;ILE" :value="{{path}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :value="{{path}}" type="f&#x69;le" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="{{kind}}" :value="{{text}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="fi{{rest}}" :value="{{text}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :value="{{text}}" type="{{kind}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<select :value="{{choice}}"></select>"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<dialog :open="{{isOpen}}"></dialog>"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<progress :value="{{pct}}"></progress>"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<a :href="{{url}}">Link</a>"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :selected="{{flag}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+        ];
+        for &(template, expected_code) in cases {
+            let mut parser = HtmlParser::new();
+            let err = parser
+                .parse("index.html", template)
+                .expect_err(&format!("expected parse failure for {template}"));
+            let ParserError::Template(diag) = err else {
+                panic!("expected structured diagnostic for {template}, got: {err}");
+            };
+            assert_eq!(
+                diag.error_code(),
+                Some(expected_code),
+                "wrong diagnostic code for {template}: {diag}"
+            );
+        }
     }
 
     #[test]

@@ -19,9 +19,13 @@ pub(super) fn single_root<'a>(meta: &TemplateSectionMeta, roots: &'a [String]) -
         .all(|(_, parts, _)| parts_use_root(parts, root))
         && meta.attr_bindings.iter().all(|binding| match binding {
             CompiledAttrBinding::Simple { value, .. }
-            | CompiledAttrBinding::Complex { value, .. } => path_root(value) == root,
+            | CompiledAttrBinding::Complex { value, .. }
+            | CompiledAttrBinding::NativeStringProp { value, .. } => path_root(value) == root,
             CompiledAttrBinding::Template { parts, .. } => parts_use_root(parts, root),
-            CompiledAttrBinding::Boolean { condition, .. } => condition_uses_root(condition, root),
+            CompiledAttrBinding::Boolean { condition, .. }
+            | CompiledAttrBinding::NativeBoolProp { condition, .. } => {
+                condition_uses_root(condition, root)
+            }
         }))
     .then_some(root.as_str())
 }

@@ -5,9 +5,31 @@ use super::*;
 use objc2_foundation::NSURL;
 
 #[cfg(feature = "local-server")]
+fn pump_runloop_until(timeout: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
+    use std::time::{Duration, Instant};
+
+    let runloop = NSRunLoop::currentRunLoop();
+    let deadline = Instant::now() + timeout;
+    while !done() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let step = remaining.min(Duration::from_millis(25));
+        let limit = NSDate::dateWithTimeIntervalSinceNow(step.as_secs_f64());
+        // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation constant.
+        let mode = unsafe { NSDefaultRunLoopMode };
+        if !runloop.runMode_beforeDate(mode, &limit) {
+            break;
+        }
+    }
+    done()
+}
+
+#[cfg(feature = "local-server")]
 #[test]
 fn idle_native_cursor_is_retired_by_the_runloop_without_another_message() {
-    use objc2_foundation::{NSDate, NSRunLoop};
     use std::time::{Duration, Instant};
 
     let owner = owner();
@@ -19,7 +41,9 @@ fn idle_native_cursor_is_retired_by_the_runloop_without_another_message() {
     );
     state.arm_data_deadline();
     assert!(state.data_timer.borrow().is_some());
-    NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.1));
+    assert!(pump_runloop_until(Duration::from_secs(5), || {
+        state.data.borrow().next_deadline().is_none() && state.data_timer.borrow().is_none()
+    }));
     assert!(state.data.borrow().next_deadline().is_none());
     assert!(state.data_timer.borrow().is_none());
     state.close();
@@ -28,7 +52,6 @@ fn idle_native_cursor_is_retired_by_the_runloop_without_another_message() {
 #[cfg(feature = "local-server")]
 #[test]
 fn idle_native_output_lease_is_released_by_the_runloop() {
-    use objc2_foundation::{NSDate, NSRunLoop};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -48,10 +71,48 @@ fn idle_native_output_lease_is_released_by_the_runloop() {
         Instant::now() + Duration::from_millis(20),
     );
     state.arm_data_deadline();
-    NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.1));
+    assert!(state.data_timer.borrow().is_some());
+    assert!(pump_runloop_until(Duration::from_secs(5), || {
+        dropped.load(Ordering::Acquire) && state.data_timer.borrow().is_none()
+    }));
     assert!(dropped.load(Ordering::Acquire));
     assert!(state.data_timer.borrow().is_none());
     state.close();
+}
+
+#[cfg(feature = "local-server")]
+#[test]
+fn early_timer_firing_rearms_runloop_deadline_without_dropping_live_lease() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let owner = owner();
+    let state = MacIpc::new(owner.bridge());
+    state.commit_for_test();
+    let dropped = Arc::new(AtomicBool::new(false));
+    state.data.borrow_mut().seed_test_outgoing(
+        crate::DesktopResponseBody::with_guard(vec![1; 4096], DropFlag(Arc::clone(&dropped))),
+        Instant::now() + Duration::from_secs(5),
+    );
+    state.arm_data_deadline();
+    let first = state.data_timer.borrow().clone().unwrap();
+    let first_ptr = Retained::as_ptr(&first);
+    first.fire();
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(!first.isValid());
+    let second = state.data_timer.borrow().clone().unwrap();
+    assert_ne!(Retained::as_ptr(&second), first_ptr);
+    assert!(second.isValid());
+    state.close();
+    assert!(!second.isValid());
+    assert!(dropped.load(Ordering::Acquire));
 }
 
 fn owner() -> crate::ipc::IpcWindowOwner {

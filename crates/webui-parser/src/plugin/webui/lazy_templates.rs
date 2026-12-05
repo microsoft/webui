@@ -98,10 +98,13 @@ impl Plan {
     fn leaf_key(section: &TemplateSectionMeta) -> Option<String> {
         if !section.conditionals.is_empty()
             || !section.repeats.is_empty()
-            || section
-                .attr_bindings
-                .iter()
-                .any(|binding| matches!(binding, super::CompiledAttrBinding::Boolean { .. }))
+            || section.attr_bindings.iter().any(|binding| {
+                matches!(
+                    binding,
+                    super::CompiledAttrBinding::Boolean { .. }
+                        | super::CompiledAttrBinding::NativeBoolProp { .. }
+                )
+            })
         {
             return None;
         }

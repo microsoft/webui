@@ -116,7 +116,7 @@ async fn run(args: &AppArgs, stop: &mut Stop) -> Result<i32> {
                 frontend::prepare_resources(&project)?;
                 let checker = super::toolchain::resolve().map_err(NativeError::from)?;
                 let mut command = Command::new(checker.compiler);
-                command.current_dir(&project.root).args([
+                command.current_dir(config::host_path(&project.root)).args([
                     "--project",
                     "tsconfig.json",
                     "--noEmit",
@@ -238,8 +238,8 @@ async fn development(args: &AppArgs, mut project: Project, stop: &mut Stop) -> R
                 {
                     return Err(error);
                 }
-                output::error(&error);
                 failed.store(true, Ordering::Release);
+                output::error(&error);
             }
         }
         if version.load(Ordering::Acquire) != current {

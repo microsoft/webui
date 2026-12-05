@@ -3,15 +3,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::Sender;
 
-use notify::{
-    Config, Event, EventHandler, RecommendedWatcher, RecursiveMode, Watcher, WatcherKind,
-};
+use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 
+use super::debouncer::DebouncerMessage;
 use super::is_read_only_access_event;
-
-type SharedHandler = Arc<Mutex<dyn EventHandler>>;
 
 /// Notify backends that feed one debouncer.
 ///
@@ -23,52 +20,58 @@ pub(super) struct ContentChangeWatcher {
     roots: RecommendedWatcher,
     files: Option<RecommendedWatcher>,
     file_paths: HashSet<PathBuf>,
-    handler: SharedHandler,
+    sender: Sender<DebouncerMessage>,
     config: Config,
 }
 
-fn backend(handler: &SharedHandler, config: Config) -> notify::Result<RecommendedWatcher> {
-    let handler = Arc::clone(handler);
+fn backend(
+    sender: &Sender<DebouncerMessage>,
+    config: Config,
+) -> notify::Result<RecommendedWatcher> {
+    let sender = sender.clone();
     RecommendedWatcher::new(
         move |event: notify::Result<Event>| {
             if matches!(&event, Ok(event) if is_read_only_access_event(event)) {
                 return;
             }
-            handler
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .handle_event(event);
+            let _ = sender.send(DebouncerMessage::Event(event));
         },
         config,
     )
 }
 
-impl Watcher for ContentChangeWatcher {
-    fn new<F: EventHandler>(event_handler: F, config: Config) -> notify::Result<Self> {
-        let handler: SharedHandler = Arc::new(Mutex::new(event_handler));
+impl ContentChangeWatcher {
+    pub(super) fn from_sender(
+        sender: Sender<DebouncerMessage>,
+        config: Config,
+    ) -> notify::Result<Self> {
         Ok(Self {
-            roots: backend(&handler, config)?,
+            roots: backend(&sender, config)?,
             files: None,
             file_paths: HashSet::new(),
-            handler,
+            sender,
             config,
         })
     }
 
-    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
+    pub(super) fn watch(
+        &mut self,
+        path: &Path,
+        recursive_mode: RecursiveMode,
+    ) -> notify::Result<()> {
         if recursive_mode == RecursiveMode::Recursive {
             return self.roots.watch(path, recursive_mode);
         }
         let files = match self.files.take() {
             Some(files) => files,
-            None => backend(&self.handler, self.config)?,
+            None => backend(&self.sender, self.config)?,
         };
         self.files.insert(files).watch(path, recursive_mode)?;
         self.file_paths.insert(path.to_path_buf());
         Ok(())
     }
 
-    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+    pub(super) fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
         if !self.file_paths.remove(path) {
             return self.roots.unwatch(path);
         }
@@ -76,17 +79,5 @@ impl Watcher for ContentChangeWatcher {
             Some(files) => files.unwatch(path),
             None => Ok(()),
         }
-    }
-
-    fn configure(&mut self, config: Config) -> notify::Result<bool> {
-        self.config = config;
-        if let Some(files) = &mut self.files {
-            files.configure(config)?;
-        }
-        self.roots.configure(config)
-    }
-
-    fn kind() -> WatcherKind {
-        RecommendedWatcher::kind()
     }
 }

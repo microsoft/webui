@@ -95,7 +95,7 @@ function shouldDefer(el: object, wp?: 1 | 2 | 3 | 4): boolean {
     el as unknown as {
       $shouldDeferSSRHydration(meta: TemplateMeta): boolean;
     }
-  ).$shouldDeferSSRHydration({ v: 5, h: '', wp });
+  ).$shouldDeferSSRHydration({ v: 6, h: '', wp });
 }
 
 function withConsoleWarn<T>(run: (calls: unknown[][]) => T): T {
@@ -270,5 +270,26 @@ describe('WebUIElement — w-hydrate="eager" SSR escape hatch', () => {
     };
     assert.equal(shouldDefer(el), false);
     assert.equal(read, false, 'compiler metadata must short-circuit before any attribute lookup');
+  });
+});
+
+describe('WebUIElement.$whenRendered', () => {
+  test('supports guarded callbacks with narrowed return types', async () => {
+    class Panel extends WebUIElement {}
+    const el = new Panel();
+    const plain: Promise<void> = el.$whenRendered();
+    let invoked = false;
+    const guardedVoid: Promise<void> = el.$whenRendered(() => { invoked = true; });
+    const guardedValue: Promise<boolean | undefined> = el.$whenRendered(() => true);
+    const guardedAsync: Promise<number | undefined> = el.$whenRendered(async () => 7);
+
+    let abandoned = false;
+    void plain.then(() => { abandoned = true; }, () => { abandoned = true; });
+    assert.equal(await guardedVoid, undefined);
+    assert.equal(await guardedValue, undefined);
+    assert.equal(await guardedAsync, undefined);
+    assert.equal(invoked, false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(abandoned, false);
   });
 });

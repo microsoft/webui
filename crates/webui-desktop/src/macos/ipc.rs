@@ -10,9 +10,9 @@ use objc2::rc::Retained;
 use objc2::rc::Weak;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadOnly;
-#[cfg(feature = "local-server")]
-use objc2_foundation::NSTimer;
 use objc2_foundation::{NSError, NSString};
+#[cfg(feature = "local-server")]
+use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use objc2_web_kit::{WKContentWorld, WKWebView};
 
 use crate::ipc::{
@@ -481,28 +481,55 @@ impl MacIpc {
         if let Some(timer) = self.data_timer.borrow_mut().take() {
             timer.invalidate();
         }
-        let Some(until) = self.data.borrow().next_deadline() else {
+        let navigation = self.navigation();
+        if !self.is_current(navigation) {
+            return;
+        }
+        let Some(delay) = self.data.borrow().next_delay(std::time::Instant::now()) else {
             return;
         };
-        let interval = until
-            .saturating_duration_since(std::time::Instant::now())
-            .as_secs_f64()
-            .max(0.001);
-        let navigation = self.navigation();
+        let interval = delay.as_secs_f64();
         let weak = Rc::downgrade(self);
-        let block = RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| {
+        let block = RcBlock::new(move |fired: std::ptr::NonNull<NSTimer>| {
             let Some(state) = weak.upgrade().filter(|state| state.is_current(navigation)) else {
                 return;
             };
-            state.data.borrow_mut().expire(std::time::Instant::now());
-            state.arm_data_deadline();
+            state.expire_data_deadline(navigation, fired.as_ptr().cast_const());
         });
         // SAFETY: This callback and its timer are created/invalidated only on
-        // WebKit's main run loop; it captures a weak document owner.
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(interval, false, &block)
-        };
+        // the owning run loop; it captures a weak document owner and runs in
+        // common modes so AppKit event-tracking modes do not stall expiry.
+        let timer =
+            unsafe { NSTimer::timerWithTimeInterval_repeats_block(interval, false, &block) };
+        // SAFETY: `NSRunLoopCommonModes` is an immutable Foundation constant,
+        // and the timer is attached to the current thread's run loop.
+        unsafe {
+            NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
         *self.data_timer.borrow_mut() = Some(timer);
+    }
+
+    #[cfg(feature = "local-server")]
+    fn expire_data_deadline(self: &Rc<Self>, navigation: u64, fired: *const NSTimer) {
+        let matches_current = self
+            .data_timer
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| std::ptr::eq(Retained::as_ptr(current), fired));
+        if !matches_current {
+            return;
+        }
+        if let Some(timer) = self.data_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+        let expired = self
+            .data
+            .borrow_mut()
+            .take_expired(std::time::Instant::now());
+        drop(expired);
+        if self.is_current(navigation) {
+            self.arm_data_deadline();
+        }
     }
 }
 

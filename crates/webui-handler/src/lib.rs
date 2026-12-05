@@ -6245,6 +6245,57 @@ mod tests {
     }
 
     #[test]
+    fn native_property_bindings_emit_ssr_defaults() -> Result<()> {
+        let mut parser = HtmlParser::new();
+        parser
+            .parse(
+                "index.html",
+                concat!(
+                    r#"<input type="text" :value="{{text}}" :read-only="{{locked}}">"#,
+                    r#"<input type="checkbox" :checked="{{done}}" :indeterminate="{{mixed}}">"#,
+                    r#"<textarea :value="{{note}}"></textarea>"#,
+                    r#"<textarea :value="{{emptyNote}}"></textarea>"#,
+                    r#"<select :multiple="{{multi}}">"#,
+                    r#"<option value="a" :selected="{{choice == 'a'}}">A</option>"#,
+                    r#"<option value="b" :selected="{{choice == 'b'}}">B</option>"#,
+                    r#"</select>"#,
+                ),
+            )
+            .expect("parse native property fixture");
+        let protocol = WebUIProtocol::new(parser.into_fragment_records());
+        let mut writer = TestWriter::new();
+        handle(
+            &protocol,
+            &test_json!({
+                "text": "a\r\nb",
+                "locked": true,
+                "done": true,
+                "mixed": true,
+                "note": "\n<note & \"quote\">",
+                "emptyNote": "",
+                "multi": false,
+                "choice": "b",
+            }),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )?;
+        assert_eq!(
+            writer.get_content(),
+            concat!(
+                "<input type=\"text\" value=\"a&#13;\nb\" readonly>",
+                "<input type=\"checkbox\" checked>",
+                "<textarea>\n\n&lt;note &amp; &quot;quote&quot;&gt;</textarea>",
+                "<textarea>\n</textarea>",
+                "<select>",
+                "<option value=\"a\">A</option>",
+                "<option value=\"b\" selected>B</option>",
+                "</select>",
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_dynamic_attribute_preserves_nullish_and_falsy_values() -> Result<()> {
         let mut fragments = HashMap::new();
         fragments.insert(

@@ -1592,7 +1592,7 @@ mod tests {
             let metadata: serde_json::Value =
                 serde_json::from_str(&built.protocol.components["app-owner"].template_json)
                     .unwrap();
-            assert_eq!(metadata["v"], 5);
+            assert_eq!(metadata["v"], 6);
             assert_eq!(metadata["rf"], serde_json::json!([["rootInput", 1]]));
             assert_eq!(metadata["l"], serde_json::json!([3, 1]));
             let block = if lazy.is_empty() {
@@ -2143,6 +2143,82 @@ mod tests {
             Some(webui_protocol::StateProjectionMode::Keys as i32)
         );
         assert_eq!(component.navigation_keys, vec!["count", "ctaHref", "name"]);
+    }
+
+    #[test]
+    fn test_build_projects_indeterminate_state_and_rejects_scriptless_indeterminate() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><tri-check></tri-check></body></html>",
+            ),
+            (
+                "tri-check.html",
+                concat!(
+                    r#"<input type="checkbox" :checked="{{done}}" :indeterminate="{{mixed}}" />"#,
+                    r#"<p>{{serverLabel}}</p>"#,
+                ),
+            ),
+            (
+                "tri-check.ts",
+                "import { WebUIElement } from '@microsoft/webui-framework';
+                 class TriCheck extends WebUIElement {}
+                 TriCheck.define('tri-check');",
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        assert!(built.protocol.hydration_reads.contains_key("tri-check"));
+
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let protocol = Protocol::new(built.protocol);
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &protocol,
+                &serde_json::json!({
+                    "done": false,
+                    "mixed": true,
+                    "serverLabel": "Select all",
+                    "unused": "omitted",
+                }),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .unwrap();
+        assert!(writer.buf.contains("Select all"));
+        assert!(
+            writer.buf.contains(r#""state":{"mixed":true}"#),
+            "expected projected indeterminate state in {}",
+            writer.buf
+        );
+
+        let scriptless = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><static-check></static-check></body></html>",
+            ),
+            (
+                "static-check.html",
+                r#"<input type="checkbox" :indeterminate="{{mixed}}" />"#,
+            ),
+        ]);
+        let mut scriptless_opts = default_options(scriptless.path());
+        scriptless_opts.plugin = Some(Plugin::WebUI);
+        let err = build(scriptless_opts).expect_err("scriptless :indeterminate must fail");
+        let WebUIError::Parse {
+            source: webui_parser::ParserError::Template(diag),
+            ..
+        } = &err
+        else {
+            panic!("expected structured template diagnostic, got: {err:?}");
+        };
+        assert_eq!(
+            diag.error_code(),
+            Some(webui_parser::codes::SCRIPTLESS_CLIENT_PROPERTY),
+            "unexpected diagnostic: {diag}"
+        );
     }
 
     #[test]

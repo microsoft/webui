@@ -67,18 +67,91 @@ class CompletionNotice extends WebUIElement {
   }
 }
 
-declare global {
-  interface Window {
-    __defineCompletionUnloaded?: () => void;
+type CompletionOutcome =
+  | { ok: true }
+  | { ok: false; name: string; message: string };
+
+function settleOutcome(promise: Promise<void>): Promise<CompletionOutcome> {
+  return promise.then(
+    () => ({ ok: true }),
+    (error: unknown) => ({
+      ok: false,
+      name: error instanceof Error ? error.name : 'Error',
+      message: error instanceof Error ? error.message : String(error),
+    }),
+  );
+}
+
+class CompletionEarlyChild extends WebUIElement {
+  @observable label = '';
+  hydratedCompletion?: Promise<CompletionOutcome>;
+  changedCompletion?: Promise<CompletionOutcome>;
+
+  labelChanged(): void {
+    if (!this.changedCompletion) {
+      this.changedCompletion = settleOutcome(this.$whenRendered());
+    }
+  }
+
+  protected override hydratedCallback(): void {
+    this.hydratedCompletion = settleOutcome(this.$whenRendered());
   }
 }
 
-((window.__webui ??= {}).templateHostExclusions ??= new Set()).add('test-completion-unloaded');
+class CompletionEarlyLazy extends WebUIElement {
+  @observable note = '';
+  hydratedCompletion?: Promise<CompletionOutcome>;
+
+  protected override hydratedCallback(): void {
+    this.hydratedCompletion = settleOutcome(this.$whenRendered());
+  }
+}
+
+class CompletionEarlyParent extends WebUIElement {
+  @observable earlyLabel = '';
+  @observable note = '';
+  declare earlyChild: CompletionEarlyChild;
+  declare earlyLazy: CompletionEarlyLazy;
+  hydratedCompletion?: Promise<CompletionOutcome>;
+  hookCompletion?: Promise<CompletionOutcome>;
+
+  protected override hydratedCallback(): void {
+    const hook = window.__onEarlyParentHydrated;
+    if (hook) {
+      this.hookCompletion = settleOutcome(hook(this));
+    }
+    this.hydratedCompletion = settleOutcome(this.$whenRendered());
+  }
+}
+
+class CompletionLateParent extends WebUIElement {
+  @observable items: string[] = [];
+}
+
+declare global {
+  interface Window {
+    __defineCompletionUnloaded?: () => void;
+    __defineCompletionLateParent?: () => void;
+    __beforeEarlyParentDefine?: () => void;
+    __onEarlyParentHydrated?: (parent: CompletionEarlyParent) => Promise<void>;
+    __afterStartRuntime?: () => void;
+  }
+}
+
+((window.__webui ??= {}).templateHostExclusions ??= new Set())
+  .add('test-completion-unloaded')
+  .add('test-completion-late-parent');
 window.__defineCompletionUnloaded = () => CompletionUnloaded.define('test-completion-unloaded');
+window.__defineCompletionLateParent = () => CompletionLateParent.define('test-completion-late-parent');
 
 CompletionRoot.define('test-completion-root');
 CompletionChild.define('test-completion-child');
 CompletionLeaf.define('test-completion-leaf');
 CompletionLazy.define('test-completion-lazy');
 CompletionNotice.define('test-completion-notice');
+CompletionEarlyChild.define('test-completion-early-child');
+CompletionEarlyLazy.define('test-completion-early-lazy');
 startRuntime();
+window.__afterStartRuntime?.();
+window.__beforeEarlyParentDefine?.();
+CompletionEarlyParent.define('test-completion-early-parent');

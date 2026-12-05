@@ -5,12 +5,19 @@ import { strict as assert } from 'node:assert';
 import { describe, test, type TestContext } from 'node:test';
 
 import {
+  adoptPromotedComponentLinks,
+  cancelTemplateLinkStyleMount,
+  COMPONENT_LINKS_APPEND,
+  COMPONENT_LINKS_EAGER,
+  installComponentLinkStyles,
+  installTemplateLinkStyles,
   prepareComponentStyleLinks,
   prepareComponentStyleRoots,
   prepareRegisteredLinkStyles,
   prepareTemplateLinkStyles,
   preloadComponentAssetStyles,
   rewriteCssUrls,
+  setLinkGuardHook,
   templateMayContainAuthorStyles,
   templateMayContainLinkStyles,
 } from './link-styles.js';
@@ -52,20 +59,20 @@ describe('Link stylesheet scanning', () => {
 
   test('finds author styles in any template block', () => {
     assert.equal(
-      templateMayContainAuthorStyles({ v: 5, h: '<p class="card">Ready</p>' }),
+      templateMayContainAuthorStyles({ v: 6, h: '<p class="card">Ready</p>' }),
       false,
     );
     assert.equal(
-      templateMayContainAuthorStyles({ v: 5, h: '<style-card></style-card><link-card></link-card>' }),
+      templateMayContainAuthorStyles({ v: 6, h: '<style-card></style-card><link-card></link-card>' }),
       false,
     );
     assert.equal(
-      templateMayContainAuthorStyles({ v: 5, h: '<STYLE>.a{}</STYLE><p></p>' }),
+      templateMayContainAuthorStyles({ v: 6, h: '<STYLE>.a{}</STYLE><p></p>' }),
       true,
     );
     assert.equal(
       templateMayContainAuthorStyles({
-        v: 5,
+        v: 6,
         h: '<p></p>',
         b: [{ h: '<span></span>' }, { h: '<link rel="stylesheet" href="x.css">' }],
       }),
@@ -447,7 +454,7 @@ describe('Speculative stylesheet preload priority', () => {
 
   /** A template whose only stylesheet is `href`. */
   function linked(href: string): TemplateMeta {
-    return { v: 5, h: `<link rel="stylesheet" href="${href}"><p></p>` };
+    return { v: 6, h: `<link rel="stylesheet" href="${href}"><p></p>` };
   }
 
   test('after the window loads, templates a speculative lazy load registers preload their stylesheets at low priority', async (context) => {
@@ -476,7 +483,7 @@ describe('Speculative stylesheet preload priority', () => {
       const speculative = linked('owned.css');
       const declared = linked('declared.css');
       const mounted = linked('mounted.css');
-      const plain: TemplateMeta = { v: 5, h: '<p></p>' };
+      const plain: TemplateMeta = { v: 6, h: '<p></p>' };
       for (const meta of [speculative, declared, mounted, plain]) speculativeTemplates.add(meta);
       assert.equal(prepareRegisteredLinkStyles({ 'owned-card': speculative, 'plain-card': plain }), undefined);
       assert.equal(prepareTemplateLinkStyles(declared), undefined);
@@ -496,5 +503,375 @@ describe('Speculative stylesheet preload priority', () => {
         ['https://example.test/app/declared.css', 'low'],
       ], 'the rest start once the window has loaded, and a mounted template does not start twice');
     });
+  });
+});
+
+describe('Link visibility guard completion contract', () => {
+  class MockCssStyleSheet {
+    replaceSync(): void {}
+  }
+  class MockShadowRoot {}
+  Object.defineProperty(MockShadowRoot.prototype, 'adoptedStyleSheets', {
+    value: [],
+    configurable: true,
+    writable: true,
+  });
+
+  function createMockLink(href: string, loaded: boolean) {
+    const listeners = new Map<string, Set<EventListener>>();
+    const link = {
+      localName: 'link',
+      rel: 'stylesheet',
+      relList: { contains: (token: string) => token === 'stylesheet' },
+      href,
+      type: '',
+      disabled: false,
+      crossOrigin: null,
+      integrity: '',
+      referrerPolicy: '',
+      sheet: loaded ? { cssRules: [] } : null,
+      hasAttribute: (name: string) => name === 'href',
+      addEventListener(type: string, listener: EventListener) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, set = new Set());
+        set.add(listener);
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        listeners.get(type)?.delete(listener);
+      },
+      dispatch(type: 'load' | 'error') {
+        if (type === 'load') this.sheet = { cssRules: [] };
+        for (const listener of [...(listeners.get(type) ?? [])]) {
+          listener({ type } as Event);
+        }
+      },
+      listenerCount() {
+        let total = 0;
+        for (const set of listeners.values()) total += set.size;
+        return total;
+      },
+    };
+    return link;
+  }
+
+  test('installComponentLinkStyles uses zero Promises, notifies hooks synchronously after guard release, and cancels cleanly', (context) => {
+    const guards: Array<{ removed: boolean }> = [];
+    const events: string[] = [];
+    const owner = { baseURI: 'https://example.test/' } as unknown as Document;
+    const host = { localName: 'test-card' } as unknown as HTMLElement;
+    const root = {
+      ownerDocument: owner,
+      adoptedStyleSheets: [],
+      prepend(style: { removed: boolean }) { guards.push(style); },
+    } as unknown as ShadowRoot;
+
+    const logged: string[] = [];
+    context.mock.method(console, 'error', (message: string) => { logged.push(message); });
+
+    const previous = [
+      ['CSSStyleSheet', setGlobal('CSSStyleSheet', MockCssStyleSheet)],
+      ['ShadowRoot', setGlobal('ShadowRoot', MockShadowRoot)],
+      ['window', setGlobal('window', {})],
+      ['document', setGlobal('document', {
+        baseURI: 'https://example.test/',
+        head: {},
+        createElement() {
+          return {
+            nonce: '',
+            textContent: '',
+            removed: false,
+            sheet: { cssRules: [{}] },
+            remove() { this.removed = true; },
+          };
+        },
+      })],
+    ] as const;
+
+    setLinkGuardHook((target, state, error) => {
+      assert.equal(target, host);
+      if (!state) events.push('start');
+      else events.push(error ? `error:${state > 1}:${error.message}` : `end:${state > 1}`);
+    });
+
+    try {
+      // Fast path: already-loaded link allocates nothing and notifies no hooks.
+      const loaded = createMockLink('https://example.test/loaded.css', true);
+      installComponentLinkStyles(host, root, [loaded as unknown as HTMLLinkElement]);
+      assert.equal(guards.length, 0);
+      assert.deepEqual(events, []);
+
+      // Pending load: installs guard and invokes end synchronously after guard.release().
+      const pending = createMockLink('https://example.test/pending.css', false);
+      installComponentLinkStyles(host, root, [pending as unknown as HTMLLinkElement]);
+      assert.equal(guards.length, 1);
+      assert.equal(guards[0].removed, false);
+      assert.deepEqual(events, ['start']);
+      pending.dispatch('load');
+      assert.equal(guards[0].removed, true, 'guard must be released synchronously before end hook');
+      assert.deepEqual(events, ['start', 'end:true']);
+      assert.equal(pending.listenerCount(), 0);
+
+      // Pending error: releases guard synchronously and delivers actionable error.
+      const broken = createMockLink('https://example.test/broken.css', false);
+      installComponentLinkStyles(host, root, [broken as unknown as HTMLLinkElement]);
+      assert.equal(guards.length, 2);
+      assert.equal(guards[1].removed, false);
+      broken.dispatch('error');
+      assert.equal(guards[1].removed, true, 'guard must be released synchronously on link error');
+      assert.equal(broken.listenerCount(), 0);
+      assert.equal(logged.length, 1);
+      assert.match(logged[0], /broken\.css.*<test-card>/);
+      assert.equal(events.length, 4);
+      assert.match(events[3], /^error:true:.*broken\.css.*<test-card>/);
+
+      // Cancellation on destroy removes listeners, releases guard, and prevents stale callbacks on reconnect.
+      events.length = 0;
+      const stale = createMockLink('https://example.test/stale.css', false);
+      installComponentLinkStyles(host, root, [stale as unknown as HTMLLinkElement]);
+      assert.equal(guards.length, 3);
+      assert.equal(stale.listenerCount(), 2);
+      assert.equal(cancelTemplateLinkStyleMount(null, host), false);
+      assert.equal(guards[2].removed, true);
+      assert.equal(stale.listenerCount(), 0);
+
+      const replacement = createMockLink('https://example.test/replacement.css', false);
+      installComponentLinkStyles(host, root, [replacement as unknown as HTMLLinkElement]);
+      stale.dispatch('error');
+      assert.equal(guards[3].removed, false, 'stale cancelled link must not touch replacement guard');
+      assert.deepEqual(events, ['start', 'start']);
+      assert.equal(logged.length, 1, 'cancelled link must not log errors');
+      replacement.dispatch('load');
+      assert.equal(guards[3].removed, true);
+      assert.deepEqual(events, ['start', 'start', 'end:true']);
+
+      // Concurrent guards on the same host only report completed=true after the last finishes.
+      events.length = 0;
+      const first = createMockLink('https://example.test/first.css', false);
+      const second = createMockLink('https://example.test/second.css', false);
+      installComponentLinkStyles(host, root, [first as unknown as HTMLLinkElement]);
+      installComponentLinkStyles(host, root, [second as unknown as HTMLLinkElement]);
+      assert.deepEqual(events, ['start']);
+      first.dispatch('load');
+      assert.deepEqual(events, ['start', 'end:false']);
+      second.dispatch('load');
+      assert.deepEqual(events, ['start', 'end:false', 'end:true']);
+    } finally {
+      setLinkGuardHook();
+      for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
+    }
+  });
+
+  test('installTemplateLinkStyles reports guarded/settled lifecycle when effective shadow guard is active', () => {
+    const guards: Array<{ removed: boolean }> = [];
+    const link = createMockLink('https://example.test/tpl.css', false);
+    const meta: TemplateMeta = { v: 6, h: '<p>No preload needed</p>' };
+    const host = { localName: 'test-tpl' } as unknown as HTMLElement;
+    const root = {
+      adoptedStyleSheets: [],
+      prepend(style: { removed: boolean }) { guards.push(style); },
+      querySelectorAll: () => [],
+      replaceChildren() {},
+    } as unknown as ShadowRoot;
+    const staging = {
+      firstChild: null,
+      querySelector: () => null,
+      querySelectorAll: () => [link],
+    } as unknown as ParentNode;
+
+    const previous = [
+      ['CSSStyleSheet', setGlobal('CSSStyleSheet', MockCssStyleSheet)],
+      ['ShadowRoot', setGlobal('ShadowRoot', MockShadowRoot)],
+      ['window', setGlobal('window', {})],
+      ['document', setGlobal('document', {
+        baseURI: 'https://example.test/',
+        head: {},
+        createElement() {
+          return {
+            nonce: '',
+            textContent: '',
+            removed: false,
+            sheet: { cssRules: [{}] },
+            remove() { this.removed = true; },
+          };
+        },
+      })],
+    ] as const;
+
+    try {
+      const events: string[] = [];
+      const deferred = installTemplateLinkStyles(host, meta, root, staging, [], {
+        guarded: () => { events.push('guarded'); },
+        run: (append) => { events.push('run:start'); append(); events.push('run:end'); },
+        settled: () => {
+          assert.equal(guards[0].removed, true, 'guard must be released before settled callback');
+          events.push('settled');
+        },
+        failed: () => { events.push('failed'); },
+      });
+      assert.equal(deferred, false, 'effective shadow guard does not defer DOM append');
+      assert.deepEqual(events, ['guarded']);
+      assert.equal(guards.length, 1);
+      assert.equal(guards[0].removed, false);
+
+      link.dispatch('load');
+      assert.deepEqual(events, ['guarded', 'run:start', 'settled', 'run:end']);
+      assert.equal(link.listenerCount(), 0);
+    } finally {
+      for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
+    }
+  });
+});
+
+describe('adoptPreparedSheets no-op guard', () => {
+  class MockCssStyleSheet {
+    cssText = '';
+    replaceSync(text: string): void {
+      this.cssText = text;
+    }
+  }
+  class MockShadowRoot {}
+  Object.defineProperty(MockShadowRoot.prototype, 'adoptedStyleSheets', {
+    value: [],
+    configurable: true,
+    writable: true,
+  });
+
+  function createPromotableLink(href: string, cssText: string): HTMLLinkElement {
+    return {
+      href,
+      disabled: false,
+      media: '',
+      rel: 'stylesheet',
+      relList: { contains: (token: string) => token === 'stylesheet' },
+      sheet: { cssRules: [{ cssText }] },
+      addEventListener() {},
+      removeEventListener() {},
+      remove() {},
+      getAttribute(name: string) {
+        return name === 'href' ? href : null;
+      },
+      hasAttribute() {
+        return false;
+      },
+    } as unknown as HTMLLinkElement;
+  }
+
+  function createTrackedRoot(owner: Document, initial: CSSStyleSheet[]): {
+    root: ShadowRoot;
+    getSetterCalls: () => number;
+    getSheets: () => CSSStyleSheet[];
+    setSheets: (sheets: CSSStyleSheet[]) => void;
+  } {
+    let current = initial;
+    let setterCalls = 0;
+    const root = {
+      ownerDocument: owner,
+      get adoptedStyleSheets(): CSSStyleSheet[] {
+        return current;
+      },
+      set adoptedStyleSheets(next: CSSStyleSheet[]) {
+        setterCalls += 1;
+        current = next;
+      },
+    } as unknown as ShadowRoot;
+    return {
+      root,
+      getSetterCalls: () => setterCalls,
+      getSheets: () => current,
+      setSheets: (sheets: CSSStyleSheet[]) => {
+        current = sheets;
+        setterCalls = 0;
+      },
+    };
+  }
+
+  test('skips adoptedStyleSheets assignment when sheets already match target prefix or suffix, and still updates on order/duplicate mismatches', (context) => {
+    const owner = { baseURI: 'https://example.test/' } as unknown as Document;
+    const host = { localName: 'test-adopted' } as unknown as HTMLElement;
+    const hrefA = 'https://example.test/a.css';
+    const hrefB = 'https://example.test/b.css';
+    context.mock.method(performance, 'getEntriesByName', (name: string) => {
+      if (name !== hrefA && name !== hrefB) return [];
+      return [{
+        initiatorType: 'link',
+        startTime: performance.now() + 10,
+        redirectStart: 0,
+        redirectEnd: 0,
+        workerStart: 0,
+        responseStatus: 200,
+        transferSize: 128,
+        encodedBodySize: 128,
+        decodedBodySize: 128,
+      }];
+    });
+    const previous = [
+      ['CSSStyleSheet', setGlobal('CSSStyleSheet', MockCssStyleSheet)],
+      ['ShadowRoot', setGlobal('ShadowRoot', MockShadowRoot)],
+      ['window', setGlobal('window', {})],
+      ['document', setGlobal('document', { baseURI: 'https://example.test/', head: {} })],
+    ] as const;
+
+    try {
+      const seedRoot = { ownerDocument: owner, adoptedStyleSheets: [] as CSSStyleSheet[] } as unknown as ShadowRoot;
+      installComponentLinkStyles(
+        host,
+        seedRoot,
+        [createPromotableLink(hrefA, '.a{color:red}'), createPromotableLink(hrefB, '.b{color:blue}')],
+        COMPONENT_LINKS_EAGER,
+      );
+      const [sheetA, sheetB] = seedRoot.adoptedStyleSheets;
+      assert.ok(sheetA && sheetB, 'expected promoted sheets');
+      const existing = new MockCssStyleSheet() as unknown as CSSStyleSheet;
+
+      // Prepend no-op: sheets already at prefix with no duplicates.
+      const tracked = createTrackedRoot(owner, [sheetA, sheetB, existing]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 0);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB, existing]);
+
+      // Append no-op: sheets already at suffix with no duplicates.
+      tracked.setSheets([existing, sheetA, sheetB]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB], COMPONENT_LINKS_APPEND), true);
+      assert.equal(tracked.getSetterCalls(), 0);
+      assert.deepEqual(tracked.getSheets(), [existing, sheetA, sheetB]);
+
+      // Order mismatch: must reassign to move sheets to prefix.
+      tracked.setSheets([existing, sheetA, sheetB]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB, existing]);
+
+      // Duplicate outside prefix slice: must reassign and deduplicate.
+      tracked.setSheets([sheetA, existing, sheetA]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, existing]);
+
+      // Duplicate outside suffix slice: must reassign and deduplicate.
+      tracked.setSheets([sheetA, existing, sheetA]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA], COMPONENT_LINKS_APPEND), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [existing, sheetA]);
+
+      // Missing sheet: must reassign.
+      tracked.setSheets([existing]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, existing]);
+
+      // Prepend boundary (current.length < sheets.length): partial overlap.
+      tracked.setSheets([sheetA]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB]);
+
+      // Prepend boundary (current.length < sheets.length): disjoint existing sheet.
+      tracked.setSheets([existing]);
+      assert.equal(adoptPromotedComponentLinks(tracked.root, [hrefA, hrefB]), true);
+      assert.equal(tracked.getSetterCalls(), 1);
+      assert.deepEqual(tracked.getSheets(), [sheetA, sheetB, existing]);
+    } finally {
+      for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
+    }
   });
 });

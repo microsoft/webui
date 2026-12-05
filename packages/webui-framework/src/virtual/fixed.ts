@@ -1350,7 +1350,7 @@ function installVirtualRuntime(): void {
       const plan = byIdx.get(i);
       if (!plan) {
         const tmp: TemplateInstance = { ...instance, repeats: new Array<RepeatBinding>(1) };
-        origHydrateRepeats.call(this, tmp, [repeats[i]], { ...ctx, index: { ...ctx.index, repeats: markers ? [markers[i]] : [] } });
+        origHydrateRepeats.call(this, tmp, [repeats[i]], { ...ctx, vp: undefined, index: { ...ctx.index, repeats: markers ? [markers[i]] : [] } });
         instance.repeats[i] = tmp.repeats[0];
         continue;
       }

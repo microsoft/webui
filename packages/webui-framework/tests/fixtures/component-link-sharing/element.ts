@@ -6,7 +6,7 @@ import {
   registerComponentStyles,
   type ComponentStyles,
 } from '../../../src/styles-entry.js';
-import { registerTemplateData, WebUIElement } from '../../../src/index.js';
+import { observable, registerTemplateData, WebUIElement } from '../../../src/index.js';
 
 startRuntime();
 
@@ -43,21 +43,42 @@ class TestSharedLinkCard extends WebUIElement {}
 class TestColdLinkCard extends WebUIElement {}
 class TestImportLinkCard extends WebUIElement {}
 class TestStyledLinkCard extends WebUIElement {}
+class TestLinkMenu extends WebUIElement {
+  @observable coldItems: Array<{ id: string }> = [];
+  @observable importItems: Array<{ id: string }> = [];
+  @observable sharedItems: Array<{ id: string }> = [];
+}
 
 registerTemplateData({
-  'test-shared-link-card': { v: 5, h: '<p class="label">Shared</p>', sd: 1 },
-  'test-cold-link-card': { v: 5, h: '<p class="label">Cold</p>', sd: 1 },
-  'test-import-link-card': { v: 5, h: '<p class="label">Import</p>', sd: 1 },
+  'test-shared-link-card': { v: 6, h: '<p class="label">Shared</p>', sd: 1 },
+  'test-cold-link-card': { v: 6, h: '<p class="label">Cold</p>', sd: 1 },
+  'test-import-link-card': { v: 6, h: '<p class="label">Import</p>', sd: 1 },
   'test-styled-link-card': {
-    v: 5,
+    v: 6,
     h: '<style>.label { font-weight: 700; }</style><p class="label">Styled</p>',
     sd: 1,
+  },
+  'test-link-menu': {
+    v: 6,
+    h: '<div class="cold"></div><div class="import"></div><div class="shared"></div>',
+    sd: 1,
+    r: [
+      ['coldItems', 'item', 0, [1, 0], 'item.id'],
+      ['importItems', 'item', 1, [2, 0], 'item.id'],
+      ['sharedItems', 'item', 2, [3, 0], 'item.id'],
+    ],
+    b: [
+      { h: '<test-cold-link-card tabindex="0"></test-cold-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
+      { h: '<test-import-link-card tabindex="0"></test-import-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
+      { h: '<test-shared-link-card tabindex="0"></test-shared-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
+    ],
   },
 });
 TestSharedLinkCard.define('test-shared-link-card');
 TestColdLinkCard.define('test-cold-link-card');
 TestImportLinkCard.define('test-import-link-card');
 TestStyledLinkCard.define('test-styled-link-card');
+TestLinkMenu.define('test-link-menu');
 
 function linkCatalog(tag: string): ComponentStyles {
   return {

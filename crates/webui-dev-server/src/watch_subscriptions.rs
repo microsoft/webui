@@ -5,7 +5,25 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use notify::{RecursiveMode, Watcher};
+use notify::RecursiveMode;
+
+use super::backend::ContentChangeWatcher;
+
+/// Minimal registration interface shared by the live watcher backend and test doubles.
+pub(super) trait WatchRegistry {
+    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()>;
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()>;
+}
+
+impl WatchRegistry for ContentChangeWatcher {
+    fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
+        ContentChangeWatcher::watch(self, path, recursive_mode)
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        ContentChangeWatcher::unwatch(self, path)
+    }
+}
 
 /// A recursive root registered with the backend.
 struct Root {
@@ -38,7 +56,7 @@ impl Subscriptions {
     /// registered; the first failure is returned afterwards.
     pub(super) fn retarget(
         &mut self,
-        watcher: &mut dyn Watcher,
+        watcher: &mut dyn WatchRegistry,
         paths: &[PathBuf],
         explicit_files: &[PathBuf],
     ) -> Result<()> {
@@ -131,7 +149,7 @@ fn is_outermost(requested: &[Root], path: &Path) -> bool {
 }
 
 fn watch_explicit_parents(
-    watcher: &mut dyn Watcher,
+    watcher: &mut dyn WatchRegistry,
     explicit_files: &[PathBuf],
     roots: &[Root],
     registered: &mut HashSet<PathBuf>,
@@ -163,7 +181,6 @@ fn watch_explicit_parents(
 mod tests {
     use super::super::normalize_explicit_file;
     use super::*;
-    use notify::{EventHandler, RecommendedWatcher, WatcherKind};
 
     #[derive(Debug, PartialEq)]
     enum Call {
@@ -177,11 +194,7 @@ mod tests {
         denied: Option<PathBuf>,
     }
 
-    impl Watcher for RecordingWatcher {
-        fn new<F: EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
-            Ok(Self::default())
-        }
-
+    impl WatchRegistry for RecordingWatcher {
         fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
             if self.denied.as_deref() == Some(path) {
                 return Err(notify::Error::generic("permission denied"));
@@ -193,10 +206,6 @@ mod tests {
         fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
             self.calls.push(Call::Unwatch(path.to_path_buf()));
             Ok(())
-        }
-
-        fn kind() -> WatcherKind {
-            RecommendedWatcher::kind()
         }
     }
 

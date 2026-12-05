@@ -24,6 +24,23 @@ pub(crate) const CHUNK_BYTES: usize = 24 * 1024;
 pub(crate) const CHUNK_BASE64: usize = 4 * (CHUNK_BYTES / 3);
 pub(crate) const MAX_MESSAGE_UNITS: usize = CHUNK_BASE64 + 1024;
 const CURSOR_DEADLINE: Duration = Duration::from_secs(5);
+const CURSOR_DEADLINE_MS: u64 = 5_000;
+
+/// Compute a positive, bounded timer delay for a held cursor deadline.
+///
+/// Rounds sub-millisecond remainders up to whole milliseconds and clamps to
+/// `[1ms, CURSOR_DEADLINE]` so integer-millisecond timers do not wake early
+/// from truncation and overdue or far-future deadlines remain bounded.
+pub(crate) fn deadline_delay(now: Instant, until: Instant) -> Duration {
+    let remaining = until.saturating_duration_since(now);
+    if remaining >= CURSOR_DEADLINE {
+        return CURSOR_DEADLINE;
+    }
+    let whole_ms = remaining.as_secs() * 1_000 + u64::from(remaining.subsec_millis());
+    let has_sub_ms = !remaining.subsec_nanos().is_multiple_of(1_000_000);
+    let millis = (whole_ms + u64::from(has_sub_ms)).clamp(1, CURSOR_DEADLINE_MS);
+    Duration::from_millis(millis)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -123,6 +140,12 @@ struct Outgoing {
     until: Instant,
 }
 
+/// Detached expired cursors dropped after releasing `RefCell<NativeData>`.
+pub(crate) struct ExpiredCursors {
+    _incoming: Option<Incoming>,
+    _outgoing: Option<Outgoing>,
+}
+
 #[derive(Default)]
 pub(crate) struct NativeData {
     incoming: Option<Incoming>,
@@ -150,23 +173,37 @@ impl NativeData {
             .min()
     }
 
-    /// Release expired input credits and output leases on the native timer
-    /// callback, even if the page never sends another message.
-    pub(crate) fn expire(&mut self, now: Instant) {
-        if self
+    /// Bounded delay until the earliest held cursor deadline, if any.
+    pub(crate) fn next_delay(&self, now: Instant) -> Option<Duration> {
+        self.next_deadline().map(|until| deadline_delay(now, until))
+    }
+
+    /// Detach expired input credits and output leases so callers can drop them
+    /// after releasing their `RefCell` borrow.
+    pub(crate) fn take_expired(&mut self, now: Instant) -> ExpiredCursors {
+        let incoming = self
             .incoming
             .as_ref()
             .is_some_and(|cursor| now >= cursor.until)
-        {
-            self.incoming = None;
-        }
-        if self
+            .then(|| self.incoming.take())
+            .flatten();
+        let outgoing = self
             .outgoing
             .as_ref()
             .is_some_and(|cursor| now >= cursor.until)
-        {
-            self.outgoing = None;
+            .then(|| self.outgoing.take())
+            .flatten();
+        ExpiredCursors {
+            _incoming: incoming,
+            _outgoing: outgoing,
         }
+    }
+
+    /// Release expired input credits and output leases on the native timer
+    /// callback, even if the page never sends another message.
+    #[cfg(test)]
+    pub(crate) fn expire(&mut self, now: Instant) {
+        drop(self.take_expired(now));
     }
 
     #[cfg(test)]
@@ -835,5 +872,127 @@ mod tests {
             );
             assert_eq!(response_error(&response), code);
         }
+    }
+
+    #[test]
+    fn deadline_delay_rounds_sub_millisecond_up_and_bounds_extremes() {
+        let now = Instant::now();
+        assert_eq!(
+            deadline_delay(
+                now,
+                now.checked_sub(Duration::from_millis(5)).unwrap_or(now)
+            ),
+            Duration::from_millis(1)
+        );
+        assert_eq!(deadline_delay(now, now), Duration::from_millis(1));
+        assert_eq!(
+            deadline_delay(now, now + Duration::from_nanos(1)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            deadline_delay(now, now + Duration::from_micros(999)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            deadline_delay(now, now + Duration::from_millis(1)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            deadline_delay(now, now + Duration::from_nanos(19_000_001)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            deadline_delay(now, now + Duration::from_millis(20)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            deadline_delay(now, now + Duration::from_nanos(4_999_999_999)),
+            CURSOR_DEADLINE
+        );
+        assert_eq!(deadline_delay(now, now + CURSOR_DEADLINE), CURSOR_DEADLINE);
+        assert_eq!(
+            deadline_delay(now, now + Duration::from_secs(60)),
+            CURSOR_DEADLINE
+        );
+    }
+
+    #[test]
+    fn next_delay_tracks_earliest_cursor_and_releases_leases_outside_borrow() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        thread_local! {
+            static ACTIVE_DATA: RefCell<Option<Rc<RefCell<NativeData>>>> =
+                const { RefCell::new(None) };
+        }
+
+        struct BorrowCheckGuard(Arc<AtomicBool>);
+        impl Drop for BorrowCheckGuard {
+            fn drop(&mut self) {
+                ACTIVE_DATA.with(|slot| {
+                    if let Some(data) = slot.borrow().as_ref() {
+                        assert!(
+                            data.try_borrow().is_ok(),
+                            "NativeData RefCell must not stay mutably borrowed while dropping expired leases"
+                        );
+                    }
+                });
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let ipc = crate::ipc::IpcWindowOwner::new(
+            Arc::new(crate::ipc::IpcRegistry::default()),
+            IpcOptions::default(),
+            crate::ipc::IpcHost::Source {
+                origin: "webui://app".into(),
+            },
+        )
+        .unwrap();
+        let bridge = ipc.bridge();
+        let state = Rc::new(RefCell::new(NativeData::default()));
+        ACTIVE_DATA.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&state)));
+        let t0 = Instant::now();
+        assert_eq!(state.borrow().next_delay(t0), None);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let incoming_until = t0 + Duration::from_millis(20);
+        let outgoing_until = t0 + Duration::from_millis(45);
+        state
+            .borrow_mut()
+            .seed_test_incoming(bridge.reserve_input(4096).unwrap(), incoming_until);
+        state.borrow_mut().seed_test_outgoing(
+            DesktopResponseBody::with_guard(vec![1; 1024], BorrowCheckGuard(Arc::clone(&dropped))),
+            outgoing_until,
+        );
+        assert_eq!(
+            state.borrow().next_delay(t0),
+            Some(Duration::from_millis(20))
+        );
+
+        // Early wakeup before incoming_until leaves both cursors live and re-arms promptly.
+        let early = t0 + Duration::from_micros(19_500);
+        let expired = state.borrow_mut().take_expired(early);
+        drop(expired);
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(
+            state.borrow().next_delay(early),
+            Some(Duration::from_millis(1))
+        );
+
+        // First deadline retires only incoming and advances delay to outgoing.
+        let expired = state.borrow_mut().take_expired(incoming_until);
+        drop(expired);
+        assert!(!dropped.load(Ordering::Acquire));
+        assert_eq!(
+            state.borrow().next_delay(incoming_until),
+            Some(Duration::from_millis(25))
+        );
+
+        // Final deadline drops the outgoing guard outside the RefCell borrow.
+        let expired = state.borrow_mut().take_expired(outgoing_until);
+        drop(expired);
+        assert!(dropped.load(Ordering::Acquire));
+        assert_eq!(state.borrow().next_delay(outgoing_until), None);
+        ACTIVE_DATA.with(|slot| *slot.borrow_mut() = None);
     }
 }
