@@ -104,6 +104,7 @@ import {
   seedHydratedRepeatKeys,
   syncRepeat,
   dotWalk,
+  hasOwnPath,
 } from './element/diff.js';
 import {
   findByOrdinal,
@@ -1972,11 +1973,15 @@ export class TemplateElement extends HTMLElement {
             `[webui] hydration: repeat marker count (${count}) ≠ data length (${items.length}) for "${collection}"`,
           );
         }
+        const parentScope = findScope(collection, scope);
+        const partial = parentScope
+          ? parentScope.partial === true
+          : !hasAuthoredMember(this, pathRoot(collection));
         for (let j = 0; j < count; j++) {
           const known = hasCollectionState && j < items.length;
           if (!known) this.$hasUnknownScopes = true;
           const itemScope: ScopeFrame = {
-            name: itemVar, value: items[j], parent: scope, known,
+            name: itemVar, value: items[j], parent: scope, known, partial,
           };
           const itemEnd = j + 1 < count ? itemMarkers[j + 1] : endMarker;
           const item = this.$hydrate(container, blockMeta, itemScope, itemMarkers[j], itemEnd);
@@ -2225,15 +2230,20 @@ export class TemplateElement extends HTMLElement {
       (path: string, scope?: unknown) => unknown;
   }
 
-  /** Return whether a binding path's scope or component root is available. */
+  /** Return whether a binding path's scope or component value is available. */
   $hasStateRoot(path: string, scope?: ScopeFrame): boolean {
     const frame = findScope(path, scope);
-    if (frame) return frame.known !== false;
+    if (frame) {
+      return frame.known !== false
+        && (!frame.partial
+          || path.length === frame.name.length
+          || hasOwnPath(frame.value, path, frame.name.length + 1));
+    }
 
     const root = pathRoot(path);
     return hasAuthoredMember(this, root)
       || (this.$templateState !== null
-        && Object.hasOwn(this.$templateState, root));
+        && hasOwnPath(this.$templateState, path, 0));
   }
 
   // ── Block instance management ─────────────────────────────────
@@ -2259,7 +2269,7 @@ export class TemplateElement extends HTMLElement {
     const context = container.nodeType === 1 ? container as Element : undefined;
     const staging = createStagingRoot(this.ownerDocument, bm, context);
     const inst = this.$wire(staging, bm, scope);
-    this.$updateInstance(inst);
+    this.$updateInstance(inst, false);
     inst.nodes = childNodesArray(staging);
     if (inst.repeats.length !== 0 || inst.conds.length !== 0) {
       replaceInstanceContainer(inst, staging, container);

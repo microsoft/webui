@@ -812,6 +812,7 @@ async fn serve_projects_inactive_conditional_template_only_strings_narrowly() ->
         root.join("fixture-card.html"),
         concat!(
             r#"<template shadowrootmode="open">"#,
+            r#"<h1>{{strings.pageTitle}}</h1>"#,
             r#"<p>{{staticTitle}}</p>"#,
             r#"<if condition="visible"><button aria-label="{{strings.close}}">Close</button></if>"#,
             r#"</template>"#,
@@ -834,6 +835,7 @@ async fn serve_projects_inactive_conditional_template_only_strings_narrowly() ->
             "visible": false,
             "staticTitle": "Rendered only on server",
             "strings": {
+                "pageTitle": "Static SSR Heading",
                 "close": "Localized Close",
                 "unused": "Unused sibling must not ship",
             },

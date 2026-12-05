@@ -17,24 +17,27 @@ const MAX_PLAN_ENTRIES: usize = 262_144;
 
 type Symbol<'a> = (usize, &'a str);
 
-/// Build-time trigger metadata linking a component's reactive root keys to the
-/// [`HydrationReadPlan`] nodes that become needed on the client when those keys
-/// change. Consumed during build finalization and never serialized.
+/// Build-time trigger metadata linking a component's reactive root keys and
+/// event reads to the exact `(node_id, value_index)` entries in
+/// [`HydrationReadPlan`]. Consumed during build finalization and never
+/// serialized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReactiveReadTriggers {
     pub(super) section_count: usize,
     pub(super) node_sections: Vec<u32>,
-    pub(super) direct_read_nodes: Vec<bool>,
+    pub(super) value_is_event: Vec<Vec<bool>>,
     pub(super) conditionals: Vec<ReactiveConditionalEdge>,
     pub(super) repeats: Vec<ReactiveRepeatEdge>,
     pub(super) mixed_bindings: Vec<ReactiveMixedBinding>,
 }
 
+pub(super) type ReadRef = (u32, u32);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReactiveConditionalEdge {
     pub(super) section: u32,
     pub(super) child_section: u32,
-    pub(super) cond_nodes: Vec<u32>,
+    pub(super) cond_reads: Vec<ReadRef>,
     pub(super) is_lazy: bool,
 }
 
@@ -44,12 +47,13 @@ pub(super) struct ReactiveRepeatEdge {
     pub(super) child_section: u32,
     pub(super) collection_node: u32,
     pub(super) item_node: u32,
+    pub(super) key_read: Option<ReadRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReactiveMixedBinding {
     pub(super) section: u32,
-    pub(super) nodes: Vec<u32>,
+    pub(super) reads: Vec<ReadRef>,
 }
 
 pub(super) struct CompiledHydrationReads {
@@ -79,6 +83,7 @@ struct PendingRepeat<'a> {
     child_section: usize,
     collection: &'a str,
     item_node: u32,
+    key_read: Option<ReadRef>,
 }
 
 struct Compiler<'a> {
@@ -86,7 +91,7 @@ struct Compiler<'a> {
     ids: HashMap<Symbol<'a>, u32>,
     symbols: Vec<Symbol<'a>>,
     nodes: Vec<HydrationReadNode>,
-    direct_read_nodes: Vec<bool>,
+    raw_value_is_event: Vec<Vec<bool>>,
     conditionals: Vec<ReactiveConditionalEdge>,
     pending_repeats: Vec<PendingRepeat<'a>>,
     mixed_bindings: Vec<ReactiveMixedBinding>,
@@ -100,7 +105,7 @@ pub(super) fn compile(owner: &str, meta: &TemplateMeta) -> Result<CompiledHydrat
         ids: HashMap::new(),
         symbols: Vec::new(),
         nodes: Vec::new(),
-        direct_read_nodes: Vec::new(),
+        raw_value_is_event: Vec::new(),
         conditionals: Vec::new(),
         pending_repeats: Vec::new(),
         mixed_bindings: Vec::new(),
@@ -155,7 +160,7 @@ impl<'a> Compiler<'a> {
         self.ids.insert(symbol, id);
         self.symbols.push(symbol);
         self.nodes.push(HydrationReadNode::default());
-        self.direct_read_nodes.push(false);
+        self.raw_value_is_event.push(Vec::new());
         Some(id)
     }
 
@@ -165,26 +170,27 @@ impl<'a> Compiler<'a> {
         path: &str,
         truthy: bool,
         event: bool,
-    ) -> Option<u32> {
+    ) -> Option<ReadRef> {
         self.charge()?;
         let id = self.node(symbol)?;
-        self.direct_read_nodes[id as usize] = true;
         let node = &mut self.nodes[id as usize];
+        let val_idx = u32::try_from(node.values.len()).ok()?;
         node.values.push(HydrationReadPath {
             path: fields(path),
             truthy,
         });
+        self.raw_value_is_event[id as usize].push(event);
         node.reads_event |= event;
-        Some(id)
+        Some((id, val_idx))
     }
 
-    fn read_node(
+    fn read_ref(
         &mut self,
         section: usize,
         path: &'a str,
         truthy: bool,
         event: bool,
-    ) -> Option<Option<u32>> {
+    ) -> Option<Option<ReadRef>> {
         if path.is_empty() {
             return Some(None);
         }
@@ -197,7 +203,7 @@ impl<'a> Compiler<'a> {
         for (_, _, args) in events {
             for arg in args {
                 if let EventArg::Path(path) = arg {
-                    self.read_node(section, path, false, true)?;
+                    self.read_ref(section, path, false, true)?;
                 }
             }
         }
@@ -208,20 +214,20 @@ impl<'a> Compiler<'a> {
         &mut self,
         section: usize,
         parts: &'a [CompiledAttrPart],
-        nodes: &mut Vec<u32>,
+        reads: &mut Vec<ReadRef>,
     ) -> Option<()> {
-        nodes.clear();
+        reads.clear();
         for part in parts {
             if let CompiledAttrPart::Dynamic(path) = part {
-                if let Some(id) = self.read_node(section, path, false, false)? {
-                    push_unique(nodes, id);
+                if let Some(read) = self.read_ref(section, path, false, false)? {
+                    push_unique(reads, read);
                 }
             }
         }
-        if nodes.len() >= 2 {
+        if has_distinct_nodes(reads) {
             self.mixed_bindings.push(ReactiveMixedBinding {
                 section: u32::try_from(section).ok()?,
-                nodes: nodes.clone(),
+                reads: reads.clone(),
             });
         }
         Some(())
@@ -231,15 +237,15 @@ impl<'a> Compiler<'a> {
         &mut self,
         section: usize,
         condition: &'a webui_protocol::ConditionExpr,
-        nodes: &mut Vec<u32>,
+        reads: &mut Vec<ReadRef>,
     ) -> Option<()> {
-        nodes.clear();
+        reads.clear();
         condition_plan::visit_read_paths(condition, |path, truthy| {
-            let Some(id) = self.read_node(section, path, truthy, false) else {
+            let Some(read) = self.read_ref(section, path, truthy, false) else {
                 return false;
             };
-            if let Some(id) = id {
-                push_unique(nodes, id);
+            if let Some(read) = read {
+                push_unique(reads, read);
             }
             true
         })
@@ -248,54 +254,54 @@ impl<'a> Compiler<'a> {
 
     fn add_section(&mut self, index: usize, section: &'a TemplateSectionMeta) -> Option<()> {
         self.add_events(index, &section.events)?;
-        let mut binding_nodes = Vec::new();
+        let mut binding_reads = Vec::new();
         for (_, parts, _) in &section.text_runs {
-            self.add_parts(index, parts, &mut binding_nodes)?;
+            self.add_parts(index, parts, &mut binding_reads)?;
         }
         for attr in &section.attr_bindings {
             match attr {
                 CompiledAttrBinding::Simple { value, .. }
                 | CompiledAttrBinding::Complex { value, .. } => {
-                    self.read_node(index, value, false, false)?;
+                    self.read_ref(index, value, false, false)?;
                 }
                 CompiledAttrBinding::Boolean { condition, .. } => {
-                    self.add_condition(index, condition, &mut binding_nodes)?;
-                    if binding_nodes.len() >= 2 {
+                    self.add_condition(index, condition, &mut binding_reads)?;
+                    if has_distinct_nodes(&binding_reads) {
                         self.mixed_bindings.push(ReactiveMixedBinding {
                             section: u32::try_from(index).ok()?,
-                            nodes: binding_nodes.clone(),
+                            reads: binding_reads.clone(),
                         });
                     }
                 }
                 CompiledAttrBinding::Template { parts, .. } => {
-                    self.add_parts(index, parts, &mut binding_nodes)?;
+                    self.add_parts(index, parts, &mut binding_reads)?;
                 }
             }
         }
         for (position, (condition, block_index)) in section.conditionals.iter().enumerate() {
-            self.add_condition(index, condition, &mut binding_nodes)?;
+            self.add_condition(index, condition, &mut binding_reads)?;
             self.conditionals.push(ReactiveConditionalEdge {
                 section: u32::try_from(index).ok()?,
                 child_section: u32::try_from(block_index + 1).ok()?,
-                cond_nodes: binding_nodes.clone(),
+                cond_reads: binding_reads.clone(),
                 is_lazy: section.is_lazy_condition(position),
             });
         }
         for repeat in &section.repeats {
             let symbol = (repeat.block_index + 1, repeat.item_var.as_str());
-            let item_node = if let Some(key) = &repeat.key_path {
-                self.add_path(symbol, key, false, false)?
+            let (item_node, key_read) = if let Some(key) = &repeat.key_path {
+                let read = self.add_path(symbol, key, false, false)?;
+                (read.0, Some(read))
             } else {
                 // The collection's positions matter even if no item fields are read.
-                let id = self.node(symbol)?;
-                self.direct_read_nodes[id as usize] = true;
-                id
+                (self.node(symbol)?, None)
             };
             self.pending_repeats.push(PendingRepeat {
                 section: index,
                 child_section: repeat.block_index + 1,
                 collection: repeat.collection.as_str(),
                 item_node,
+                key_read,
             });
         }
         Some(())
@@ -313,7 +319,6 @@ impl<'a> Compiler<'a> {
                 let from = self.node(symbol)?;
                 let node = &mut self.nodes[from as usize];
                 if let Some(collection) = collection {
-                    self.direct_read_nodes[from as usize] = true;
                     node.repeats.push(HydrationReadRepeat {
                         collection: fields(collection),
                         item: child,
@@ -337,6 +342,7 @@ impl<'a> Compiler<'a> {
                     child_section: u32::try_from(pending.child_section).ok()?,
                     collection_node,
                     item_node: pending.item_node,
+                    key_read: pending.key_read,
                 });
             }
         }
@@ -356,21 +362,25 @@ impl<'a> Compiler<'a> {
                     key: (*name).to_owned(),
                     node: u32::try_from(id).ok()?,
                     reaches_event: reaches_event[id],
-                    reaches_reactive: false,
                 })
             })
             .collect::<Option<_>>()?;
         roots.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        for node in &mut self.nodes {
-            node.values.sort_unstable_by(|a, b| {
-                a.path
-                    .iter()
-                    .map(|field| field.key.as_str())
-                    .cmp(b.path.iter().map(|field| field.key.as_str()))
-                    .then_with(|| a.truthy.cmp(&b.truthy))
-            });
-            node.values.dedup();
+
+        let mut value_is_event = Vec::with_capacity(self.nodes.len());
+        let mut value_remaps = Vec::with_capacity(self.nodes.len());
+        for (node, raw_events) in self.nodes.iter_mut().zip(self.raw_value_is_event) {
+            let (deduped_events, remap) = sort_and_dedup_values(&mut node.values, raw_events)?;
+            value_is_event.push(deduped_events);
+            value_remaps.push(remap);
         }
+        remap_read_refs(
+            &value_remaps,
+            &mut self.conditionals,
+            &mut repeats,
+            &mut self.mixed_bindings,
+        );
+
         Some(CompiledHydrationReads {
             plan: HydrationReadPlan {
                 nodes: self.nodes,
@@ -380,7 +390,7 @@ impl<'a> Compiler<'a> {
             triggers: ReactiveReadTriggers {
                 section_count: self.incoming.len(),
                 node_sections,
-                direct_read_nodes: self.direct_read_nodes,
+                value_is_event,
                 conditionals: self.conditionals,
                 repeats,
                 mixed_bindings: self.mixed_bindings,
@@ -411,7 +421,79 @@ impl<'a> Compiler<'a> {
     }
 }
 
-fn push_unique(list: &mut Vec<u32>, value: u32) {
+fn sort_and_dedup_values(
+    values: &mut Vec<HydrationReadPath>,
+    raw_events: Vec<bool>,
+) -> Option<(Vec<bool>, Vec<u32>)> {
+    let count = values.len();
+    if count == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let mut entries: Vec<(HydrationReadPath, bool, usize)> = std::mem::take(values)
+        .into_iter()
+        .zip(raw_events)
+        .enumerate()
+        .map(|(idx, (path, is_event))| (path, is_event, idx))
+        .collect();
+    entries.sort_unstable_by(|a, b| {
+        a.0.path
+            .iter()
+            .map(|field| field.key.as_str())
+            .cmp(b.0.path.iter().map(|field| field.key.as_str()))
+            .then_with(|| a.0.truthy.cmp(&b.0.truthy))
+    });
+    let mut deduped_events = Vec::with_capacity(count);
+    let mut remap = vec![0u32; count];
+    for (path, is_event, orig_idx) in entries {
+        if values.last() == Some(&path) {
+            if let Some(last_event) = deduped_events.last_mut() {
+                *last_event |= is_event;
+            }
+            remap[orig_idx] = u32::try_from(values.len() - 1).ok()?;
+        } else {
+            let new_idx = u32::try_from(values.len()).ok()?;
+            values.push(path);
+            deduped_events.push(is_event);
+            remap[orig_idx] = new_idx;
+        }
+    }
+    Some((deduped_events, remap))
+}
+
+fn remap_read_refs(
+    remaps: &[Vec<u32>],
+    conditionals: &mut [ReactiveConditionalEdge],
+    repeats: &mut [ReactiveRepeatEdge],
+    mixed_bindings: &mut [ReactiveMixedBinding],
+) {
+    let remap_list = |list: &mut Vec<ReadRef>| {
+        for (node, val) in list.iter_mut() {
+            *val = remaps[*node as usize][*val as usize];
+        }
+        list.sort_unstable();
+        list.dedup();
+    };
+    for cond in conditionals {
+        remap_list(&mut cond.cond_reads);
+    }
+    for repeat in repeats {
+        if let Some((node, val)) = repeat.key_read.as_mut() {
+            *val = remaps[*node as usize][*val as usize];
+        }
+    }
+    for binding in mixed_bindings {
+        remap_list(&mut binding.reads);
+    }
+}
+
+fn has_distinct_nodes(reads: &[ReadRef]) -> bool {
+    let Some(&(first, _)) = reads.first() else {
+        return false;
+    };
+    reads.iter().any(|&(node, _)| node != first)
+}
+
+fn push_unique(list: &mut Vec<ReadRef>, value: ReadRef) {
     if !list.contains(&value) {
         list.push(value);
     }

@@ -32,6 +32,22 @@ export function dotWalk(cursor: unknown, path: string, from: number): unknown {
   return cursor;
 }
 
+/** Return whether every segment from `from` is an own property (or string `.length`). */
+export function hasOwnPath(cursor: unknown, path: string, from: number): boolean {
+  while (from <= path.length) {
+    const dot = path.indexOf('.', from);
+    const segment = path.slice(from, dot < 0 ? undefined : dot);
+    if (cursor == null || typeof cursor !== 'object') {
+      return typeof cursor === 'string' && dot < 0 && segment === 'length';
+    }
+    if (!Object.hasOwn(cursor, segment)) return false;
+    cursor = (cursor as Record<string, unknown>)[segment];
+    if (dot < 0) return true;
+    from = dot + 1;
+  }
+  return true;
+}
+
 function utf8Length(value: string): number {
   let bytes = value.length;
   let point: number | undefined;
@@ -73,6 +89,7 @@ function setItemScope(instance: TemplateInstance, item: unknown): void {
   if (!instance.scope) return;
   instance.scope.value = item;
   instance.scope.known = true;
+  instance.scope.partial = false;
 }
 
 function syncPositional(

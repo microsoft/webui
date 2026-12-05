@@ -104,28 +104,20 @@ impl ClientFragmentData {
 
 impl WebUiProtocol {
     /// Discard build-time read plans that cannot contribute to projected hydration.
-    /// An owner still contributes if it reads another owner's projected root.
     pub fn retain_projected_read_plans(&mut self) {
-        let mut selected = HashSet::new();
-        for (owner, plan) in &self.hydration_reads {
+        self.hydration_reads.retain(|owner, plan| {
             let Some(component) = self.components.get(owner) else {
-                continue;
+                return false;
             };
             if component.hydration_mode == StateProjectionMode::All as i32 {
-                continue;
+                return false;
             }
-            for root in &plan.roots {
-                if (root.reaches_event || root.reaches_reactive)
+            plan.roots.iter().any(|root| {
+                root.reaches_event
                     && root.key != STATE_INJECT_KEY
                     && component.hydration_keys.binary_search(&root.key).is_err()
-                    && !selected.contains(&root.key)
-                {
-                    selected.insert(root.key.clone());
-                }
-            }
-        }
-        self.hydration_reads
-            .retain(|_, plan| plan.roots.iter().any(|root| selected.contains(&root.key)));
+            })
+        });
         self.hydration_reads.shrink_to_fit();
     }
 }
@@ -2296,7 +2288,6 @@ mod tests {
                 key: "selection".into(),
                 node: 0,
                 reaches_event: true,
-                reaches_reactive: false,
             }],
             nodes: vec![HydrationReadNode {
                 values: vec![HydrationReadPath {
@@ -2340,31 +2331,6 @@ mod tests {
         protocol.hydration_reads.insert("my-card".into(), reserved);
         protocol.retain_projected_read_plans();
         assert!(protocol.hydration_reads.is_empty());
-
-        let reactive = HydrationReadPlan {
-            roots: vec![HydrationReadRoot {
-                key: "strings".into(),
-                node: 0,
-                reaches_event: false,
-                reaches_reactive: true,
-            }],
-            nodes: vec![HydrationReadNode {
-                values: vec![HydrationReadPath {
-                    path: vec![HydrationReadField {
-                        key: "close".into(),
-                        array_index: None,
-                    }],
-                    truthy: false,
-                }],
-                reads_reactive: true,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        protocol.hydration_reads.insert("my-card".into(), reactive);
-        protocol.retain_projected_read_plans();
-        assert!(protocol.hydration_reads.contains_key("my-card"));
-        protocol.hydration_reads.clear();
 
         plan.nodes[0].scopes.push(HydrationReadScope {
             node: 1,

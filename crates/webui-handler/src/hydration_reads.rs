@@ -9,44 +9,9 @@ pub(crate) use owned::project_owned_paths;
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value};
-use webui_protocol::{
-    HydrationReadField, HydrationReadNode, HydrationReadPlan, HydrationReadRoot,
-    HydrationReadScope, WebUIProtocol,
-};
+use webui_protocol::{HydrationReadField, HydrationReadPlan, HydrationReadScope, WebUIProtocol};
 
 use crate::{HandlerError, KeyView, Result, STATE_INJECT_KEY};
-
-#[derive(Clone, Copy)]
-pub(crate) enum SelectMode {
-    /// Initial SSR hydration and streaming checkpoints: include event
-    /// arguments and template-only reads driven by reactive state, excluding
-    /// inactive lazy regions.
-    Hydration,
-    /// Partial navigation: include event-only reads, excluding inactive lazy
-    /// regions.
-    EventsOnly,
-    /// Streaming updates and continuations: include event reads across lazy
-    /// regions that may open after the checkpoint.
-    EventsWithLazyUpdates,
-}
-
-impl SelectMode {
-    fn includes_reactive(self) -> bool {
-        matches!(self, Self::Hydration)
-    }
-
-    fn allow_lazy_updates(self) -> bool {
-        matches!(self, Self::EventsWithLazyUpdates)
-    }
-
-    fn root_selected(self, root: &HydrationReadRoot) -> bool {
-        root.reaches_event || (self.includes_reactive() && root.reaches_reactive)
-    }
-
-    fn node_selected(self, node: &HydrationReadNode) -> bool {
-        node.reads_event || (self.includes_reactive() && node.reads_reactive)
-    }
-}
 
 pub(crate) fn compact_string_length(byte_len: usize) -> bool {
     // A small string can cost less than a one-field object in both a parked
@@ -390,7 +355,6 @@ pub(crate) fn has_narrow_roots<'a>(
     protocol: &WebUIProtocol,
     mut tags: impl Iterator<Item = &'a str>,
     whole: KeyView<'_>,
-    mode: SelectMode,
 ) -> bool {
     !protocol.hydration_reads.is_empty()
         && tags.any(|tag| {
@@ -400,9 +364,7 @@ pub(crate) fn has_narrow_roots<'a>(
                 .map_or(tag, |frag| frag.owner.as_str());
             protocol.hydration_reads.get(owner).is_some_and(|plan| {
                 plan.roots.iter().any(|root| {
-                    mode.root_selected(root)
-                        && root.key != STATE_INJECT_KEY
-                        && !whole.contains(&root.key)
+                    root.reaches_event && root.key != STATE_INJECT_KEY && !whole.contains(&root.key)
                 })
             })
         })
@@ -412,25 +374,25 @@ pub(crate) fn select<'a, 'b>(
     protocol: &'a WebUIProtocol,
     tags: impl Iterator<Item = &'b str> + Clone,
     whole: KeyView<'_>,
-    mode: SelectMode,
+    allow_lazy_updates: bool,
 ) -> Result<Option<ReadSelection<'a>>> {
-    select_checked(protocol, tags, whole, mode, |_| Ok(()))
+    select_checked(protocol, tags, whole, allow_lazy_updates, |_| Ok(()))
 }
 
 pub(crate) fn select_checked<'a, 'b>(
     protocol: &'a WebUIProtocol,
     tags: impl Iterator<Item = &'b str> + Clone,
     whole: KeyView<'_>,
-    mode: SelectMode,
+    allow_lazy_updates: bool,
     check_root_count: impl Fn(usize) -> Result<()>,
 ) -> Result<Option<ReadSelection<'a>>> {
-    if !has_narrow_roots(protocol, tags.clone(), whole, mode) {
+    if !has_narrow_roots(protocol, tags.clone(), whole) {
         return Ok(None);
     }
     let mut plans = Vec::new();
     let mut owners = HashSet::new();
     // Updates may open a lazy region not present at its checkpoint.
-    let mut active_lazy = (!mode.allow_lazy_updates()).then(HashSet::new);
+    let mut active_lazy = (!allow_lazy_updates).then(HashSet::new);
     for tag in tags {
         let owner = match protocol.client_fragments.get_key_value(tag) {
             Some((id, fragment)) => {
@@ -451,15 +413,15 @@ pub(crate) fn select_checked<'a, 'b>(
     }
 
     let mut roots = BTreeMap::<&str, Vec<Selector<'_>>>::new();
-    let mut search = ReadSearch::default();
+    let mut search = EventSearch::default();
     for plan in &plans {
         for root in &plan.roots {
-            if mode.root_selected(root)
+            if root.reaches_event
                 && root.key != STATE_INJECT_KEY
                 && !whole.contains(&root.key)
                 && (!plan.has_lazy_edges
                     || active_lazy.is_none()
-                    || search.reaches(plan, root.node, active_lazy.as_ref(), mode)?)
+                    || search.reaches_event(plan, root.node, active_lazy.as_ref())?)
             {
                 roots.entry(&root.key).or_default();
                 check_root_count(roots.len())?;
@@ -484,18 +446,17 @@ pub(crate) fn select_checked<'a, 'b>(
 }
 
 #[derive(Default)]
-struct ReadSearch {
+struct EventSearch {
     pending: Vec<u32>,
     seen: HashSet<u32>,
 }
 
-impl ReadSearch {
-    fn reaches(
+impl EventSearch {
+    fn reaches_event(
         &mut self,
         plan: &HydrationReadPlan,
         node: u32,
         active_lazy: Option<&HashSet<&str>>,
-        mode: SelectMode,
     ) -> Result<bool> {
         self.pending.clear();
         self.seen.clear();
@@ -505,7 +466,7 @@ impl ReadSearch {
                 continue;
             }
             let node = plan.nodes.get(id as usize).ok_or_else(invalid_plan)?;
-            if mode.node_selected(node) {
+            if node.reads_event {
                 return Ok(true);
             }
             self.pending.extend(

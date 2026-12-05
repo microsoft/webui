@@ -2418,7 +2418,7 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         options.projection_manifests = vec![manifest.into()];
         let build = build(options).unwrap();
-        assert!(build.protocol.hydration_reads.contains_key("read-card"));
+        assert!(!build.protocol.hydration_reads.contains_key("read-card"));
         assert!(!build.protocol.hydration_reads.contains_key("other-card"));
         let protocol = Protocol::from_protobuf(&build.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
@@ -2444,12 +2444,14 @@ mod tests {
             writer.buf
         };
         let closed = render(false);
+        assert!(closed.contains("<b>Visible</b>"));
         assert!(closed.contains(
-            r#""state":{"options":{"authored":{"whole":true}},"shell":{"action":{"id":"a"},"shared":{"title":"Visible"}}}"#
+            r#""state":{"options":{"authored":{"whole":true}},"shell":{"action":{"id":"a"}}}"#
         ));
         let open = render(true);
+        assert!(open.contains("Preview"));
         assert!(open.contains(
-            r#""state":{"options":{"authored":{"whole":true}},"preview":{"id":"p"},"shell":{"action":{"id":"a"},"preview":{"label":"Preview"},"shared":{"title":"Visible"}}}"#
+            r#""state":{"options":{"authored":{"whole":true}},"preview":{"id":"p"},"shell":{"action":{"id":"a"}}}"#
         ));
         for show in [false, true] {
             let text = "note".repeat(1024);
@@ -2587,14 +2589,41 @@ mod tests {
         let app = create_app_dir(&[
             (
                 "index.html",
-                "<html><head></head><body><fixture-card></fixture-card></body></html>",
+                concat!(
+                    "<html><head></head><body>",
+                    "<header-bar></header-bar>",
+                    "<scripted-banner></scripted-banner>",
+                    "<fixture-card></fixture-card>",
+                    "</body></html>",
+                ),
+            ),
+            (
+                "header-bar.html",
+                "<header>{{strings.headerTitle}}</header>",
+            ),
+            (
+                "scripted-banner.html",
+                "<section><h2>{{strings.bannerTitle}}</h2><span>{{badge}}</span></section>",
+            ),
+            (
+                "scripted-banner.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ScriptedBanner extends WebUIElement {\n",
+                    "  @observable badge = '';\n",
+                    "}\n",
+                    "ScriptedBanner.define('scripted-banner');\n",
+                ),
             ),
             (
                 "fixture-card.html",
                 concat!(
                     r#"<template shadowrootmode="open">"#,
+                    r#"<h1>{{strings.pageTitle}}</h1>"#,
+                    r#"<p>{{strings.footer}}</p>"#,
                     r#"<p>{{pageTitle}}</p>"#,
-                    r#"<if condition="serverOnly"><span>{{serverOnlyLabel}}</span></if>"#,
+                    r#"<if condition="serverOnly"><span>{{strings.serverOnly}} {{serverOnlyLabel}}</span></if>"#,
+                    r#"<for each="row in strings.staticList"><span>{{row.name}}</span></for>"#,
                     r#"<for each="row in serverRows"><span>{{row.summary}}</span></for>"#,
                     r#"<if condition="visible"><button aria-label="{{strings.close}}">Close</button></if>"#,
                     r#"</template>"#,
@@ -2617,15 +2646,30 @@ mod tests {
 
         let manifest_json = projection::test_support::build_valid_manifest_json(
             app.path(),
-            &[("fixture-card.ts", "source")],
-            &[("fixture-card.js", "output")],
-            &[(
-                "fixture-card",
-                "fixture-card.ts",
-                &["fixture-card.js"],
-                &["visible"],
-                &["visible"],
-            )],
+            &[
+                ("fixture-card.ts", "source"),
+                ("scripted-banner.ts", "banner-source"),
+            ],
+            &[
+                ("fixture-card.js", "output"),
+                ("scripted-banner.js", "banner-output"),
+            ],
+            &[
+                (
+                    "fixture-card",
+                    "fixture-card.ts",
+                    &["fixture-card.js"],
+                    &["visible"],
+                    &["visible"],
+                ),
+                (
+                    "scripted-banner",
+                    "scripted-banner.ts",
+                    &["scripted-banner.js"],
+                    &["badge"],
+                    &["badge"],
+                ),
+            ],
         );
         let manifest =
             projection::test_support::write_manifest(app.path(), "projection.json", &manifest_json);
@@ -2635,6 +2679,14 @@ mod tests {
             automatic.protocol.hydration_reads,
             managed.protocol.hydration_reads
         );
+        assert!(!automatic
+            .protocol
+            .hydration_reads
+            .contains_key("header-bar"));
+        assert!(!automatic
+            .protocol
+            .hydration_reads
+            .contains_key("scripted-banner"));
 
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let extract_state = |html: &str| -> serde_json::Value {
@@ -2648,12 +2700,19 @@ mod tests {
 
         for visible in [false, true] {
             let state = serde_json::json!({
+                "badge": "New",
                 "visible": visible,
                 "pageTitle": "Static SSR Title",
                 "serverOnly": false,
                 "serverOnlyLabel": "Never toggles on client",
                 "serverRows": [{"summary": "SSR only row"}],
                 "strings": {
+                    "headerTitle": "Static Header",
+                    "bannerTitle": "Static Banner",
+                    "pageTitle": "Static Card Heading",
+                    "footer": "Static Card Footer",
+                    "serverOnly": "Static Conditional Text",
+                    "staticList": [{"name": "Static Row"}],
                     "close": "Localized Close",
                     "unused": "Must stay excluded from bootstrap",
                 },
@@ -2671,15 +2730,108 @@ mod tests {
                         &mut writer,
                     )
                     .unwrap();
+                assert!(writer.buf.contains("Static Header"));
+                assert!(writer.buf.contains("Static Banner"));
+                assert!(writer.buf.contains("Static Card Heading"));
+                assert!(writer.buf.contains("Static Row"));
                 assert_eq!(
                     extract_state(&writer.buf),
                     serde_json::json!({
+                        "badge": "New",
                         "visible": visible,
                         "strings": { "close": "Localized Close" }
                     })
                 );
             }
         }
+    }
+
+    #[test]
+    fn strict_leaf_pruning_keeps_only_mixed_sibling_and_guards_string_length_conflicts() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><mixed-card></mixed-card><reader-card></reader-card></body></html>",
+            ),
+            (
+                "mixed-card.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<h1>{{strings.title}}</h1>"#,
+                    r#"<p>{{strings.prefix}}: {{count}}</p>"#,
+                    r#"<button @click="{open(sameComp.length, crossComp.length)}">Click</button>"#,
+                    r#"<b>{{sameComp}}</b>"#,
+                    r#"<if condition="visible"><span>{{strings.longLabel.length}}</span></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "mixed-card.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class MixedCard extends WebUIElement {\n",
+                    "  @observable count = 0;\n",
+                    "  @observable visible = false;\n",
+                    "  open() {}\n",
+                    "}\n",
+                    "MixedCard.define('mixed-card');\n",
+                ),
+            ),
+            ("reader-card.html", "<p>{{crossComp}}</p>"),
+            (
+                "reader-card.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class ReaderCard extends WebUIElement {}\n",
+                    "ReaderCard.define('reader-card');\n",
+                ),
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let long_text = "x".repeat(2048);
+        let state = serde_json::json!({
+            "count": 3,
+            "visible": false,
+            "sameComp": long_text,
+            "crossComp": long_text,
+            "strings": {
+                "title": "Static title must be pruned",
+                "prefix": "Items",
+                "longLabel": long_text,
+                "unused": "Drop",
+            },
+        });
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &protocol,
+                &state,
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .unwrap();
+        let marker = r#"<script type="application/json" id="webui-data">"#;
+        let start = writer.buf.find(marker).unwrap() + marker.len();
+        let end = writer.buf[start..].find("</script>").unwrap();
+        let bootstrap: serde_json::Value =
+            serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+        assert_eq!(
+            bootstrap["state"],
+            serde_json::json!({
+                "count": 3,
+                "visible": false,
+                "sameComp": long_text,
+                "crossComp": long_text,
+                "strings": {
+                    "prefix": "Items",
+                    "longLabel": { "length": 2048 },
+                },
+            })
+        );
     }
 
     #[test]

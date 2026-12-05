@@ -79,8 +79,6 @@ pub struct HydrationReadRoot {
     pub node: u32,
     #[prost(bool, tag = "3")]
     pub reaches_event: bool,
-    #[prost(bool, tag = "4")]
-    pub reaches_reactive: bool,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Eq)]
@@ -94,8 +92,6 @@ pub struct HydrationReadNode {
     pub scopes: ::prost::alloc::vec::Vec<HydrationReadScope>,
     #[prost(bool, tag = "4")]
     pub reads_event: bool,
-    #[prost(bool, tag = "5")]
-    pub reads_reactive: bool,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Eq)]
@@ -237,7 +233,7 @@ pub struct WebUiProtocol {
     /// application's own scripts, which stay where the application put them.
     #[prost(string, tag = "15")]
     pub asset_base: ::prost::alloc::string::String,
-    /// Initial-state read plans by component tag, absent without projected narrow reads.
+    /// Initial-state read plans by component tag, absent without projected events.
     #[prost(map = "string, message", tag = "16")]
     #[serde(default, skip_serializing_if = "::std::collections::HashMap::is_empty")]
     pub hydration_reads: ::std::collections::HashMap<

@@ -1,4 +1,10 @@
 <template shadowrootmode="open">
+  <h2 class="static-title">{{strings.pageTitle}}</h2>
+  <ul class="static-list">
+    <for each="entry in strings.staticList">
+      <li class="static-row">{{entry.name}}</li>
+    </for>
+  </ul>
   <button class="toggle-dialog" type="button" @click="{toggle()}">Toggle</button>
   <if condition="visible">
     <button class="close-btn" type="button" aria-label="{{strings.close}}">Close</button>

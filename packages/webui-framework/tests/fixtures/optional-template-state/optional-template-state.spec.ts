@@ -96,7 +96,17 @@ test.describe('optional template state fixture', () => {
     await expect(page.locator('test-optional-state .details-link')).toHaveAttribute('href', '/items/123');
   });
 
-  test('retains template-only strings for initially inactive reactive <if> branches without leaking unused siblings', async ({ page }) => {
+  test('retains template-only strings for initially inactive reactive <if> branches without leaking static or unused siblings', async ({ page }) => {
+    const warnings: string[] = [];
+    page.on('console', msg => {
+      if (msg.type() === 'warning' || msg.type() === 'error') warnings.push(msg.text());
+    });
+    await page.reload();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('test-conditional-localized');
+      return el && (el as unknown as { $ready?: boolean }).$ready === true;
+    });
+
     const response = await page.request.get('/optional-template-state/fixture.html');
     expect(response.ok()).toBe(true);
     const html = await response.text();
@@ -110,16 +120,21 @@ test.describe('optional template state fixture', () => {
     });
 
     const host = page.locator('test-conditional-localized');
+    await expect(host.locator('.static-title')).toHaveText('Static SSR Heading');
+    await expect(host.locator('.static-row')).toHaveText(['Static One', 'Static Two']);
     await expect(host.locator('.close-btn')).toHaveCount(0);
     await host.locator('.toggle-dialog').click();
     await expect(host.locator('.close-btn')).toHaveCount(1);
     await expect(host.locator('.close-btn')).toHaveAttribute('aria-label', 'Localized Close');
+    await expect(host.locator('.static-title')).toHaveText('Static SSR Heading');
+    await expect(host.locator('.static-row')).toHaveText(['Static One', 'Static Two']);
 
-    // Verify toggling off and back on still preserves the localized label.
+    // Verify toggling off and back on still preserves the localized label and static SSR DOM.
     await host.locator('.toggle-dialog').click();
     await expect(host.locator('.close-btn')).toHaveCount(0);
     await host.locator('.toggle-dialog').click();
     await expect(host.locator('.close-btn')).toHaveAttribute('aria-label', 'Localized Close');
+    expect(warnings).toEqual([]);
   });
 
 });

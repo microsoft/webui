@@ -1176,7 +1176,7 @@ mod tests {
             protocol.protocol(),
             std::iter::once(ISLAND_TAG),
             crate::KeyView::Borrowed(&[]),
-            crate::hydration_reads::SelectMode::EventsOnly,
+            false,
         )?
         .unwrap();
         let mut projected = serde_json::Map::new();

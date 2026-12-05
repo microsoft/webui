@@ -187,7 +187,7 @@ impl WebUIHandler {
                     ids: &state_key_ids,
                     index: checkpoint_reachability,
                 }),
-                crate::hydration_reads::SelectMode::Hydration,
+                false,
             )?
         };
         let has_narrow_state = hydration_reads.is_some();
@@ -490,7 +490,6 @@ impl WebUIHandler {
                             ids: &plan.key_ids,
                             index: checkpoint_reachability,
                         }),
-                        crate::hydration_reads::SelectMode::EventsWithLazyUpdates,
                     ))
             {
                 plan.read_resources.extend_from_slice(&checkpoint_tags);
@@ -581,7 +580,7 @@ impl WebUIHandler {
                         context.protocol,
                         plan.read_resources.iter().filter_map(|&id| index.name(id)),
                         crate::KeyView::Ids(keys),
-                        crate::hydration_reads::SelectMode::EventsWithLazyUpdates,
+                        true,
                     )?
                 };
                 if let Some(reads) = reads {

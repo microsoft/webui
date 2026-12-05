@@ -20,9 +20,9 @@ struct ParentAttrEdge<'a> {
     source_roots: Vec<String>,
 }
 
-/// Attach compiled hydration read plans to `protocol`, mark reads driven by
-/// reactive component state, and prune plans that cannot contribute to
-/// projected initial hydration.
+/// Attach compiled hydration read plans to `protocol`, prune each plan to only
+/// event arguments and template-only reads driven by reactive component state,
+/// and drop plans that cannot contribute to projected initial hydration.
 pub fn finalize_hydration_reads(
     protocol: &mut WebUIProtocol,
     artifacts: &mut [ComponentTemplateArtifact],
@@ -31,25 +31,36 @@ pub fn finalize_hydration_reads(
         return;
     }
     let reactive = propagate_reactive_keys(protocol);
+    let empty_keys = HashSet::new();
+    let mut staged: Vec<(String, HydrationReadPlan, NeededReads)> = Vec::new();
+    let mut length_roots: HashSet<String> = HashSet::new();
+
     for artifact in artifacts {
         let plan = artifact.hydration_reads.take();
         let triggers = artifact.reactive_read_triggers.take();
-        if !protocol.components.contains_key(&artifact.tag_name) {
-            continue;
-        }
-        let Some(mut plan) = plan else {
+        let Some(component) = protocol.components.get(&artifact.tag_name) else {
             continue;
         };
-        if artifact.is_scripted {
-            if let (Some(triggers), Some(keys)) = (triggers, reactive.get(&artifact.tag_name)) {
-                if !keys.is_empty() {
-                    triggers.apply(&mut plan, keys);
-                }
-            }
+        if !artifact.is_scripted || component.hydration_mode == StateProjectionMode::All as i32 {
+            continue;
         }
-        protocol
-            .hydration_reads
-            .insert(artifact.tag_name.clone(), plan);
+        let (Some(plan), Some(triggers)) = (plan, triggers) else {
+            continue;
+        };
+        let keys = reactive.get(&artifact.tag_name).unwrap_or(&empty_keys);
+        let needed = triggers.compute_needed(&plan, keys);
+        record_top_level_length_roots(&plan, &needed, &component.hydration_keys, &mut length_roots);
+        staged.push((artifact.tag_name.clone(), plan, needed));
+    }
+
+    for (tag, mut plan, mut needed) in staged {
+        let Some(component) = protocol.components.get(&tag) else {
+            continue;
+        };
+        preserve_cross_component_length_conflicts(&plan, &length_roots, &mut needed);
+        if prune_plan(&mut plan, &needed, &component.hydration_keys) {
+            protocol.hydration_reads.insert(tag, plan);
+        }
     }
     protocol.retain_projected_read_plans();
 }
@@ -215,39 +226,47 @@ fn push_unique_string(list: &mut Vec<String>, value: String) {
     }
 }
 
+struct NeededReads {
+    values: Vec<Vec<bool>>,
+    repeat_items: Vec<bool>,
+}
+
 impl ReactiveReadTriggers {
-    pub(super) fn apply(&self, plan: &mut HydrationReadPlan, reactive_roots: &HashSet<String>) {
+    fn compute_needed(
+        &self,
+        plan: &HydrationReadPlan,
+        reactive_roots: &HashSet<String>,
+    ) -> NeededReads {
         let node_count = plan.nodes.len();
+        let mut needed = NeededReads {
+            values: self.value_is_event.clone(),
+            repeat_items: vec![false; node_count],
+        };
         if node_count == 0 {
-            return;
+            return needed;
         }
         let node_reactive = mark_reactive_nodes(plan, reactive_roots);
-        let mut node_needed = vec![false; node_count];
-        let (section_mountable, section_active) =
-            self.propagate_mountable_sections(&node_reactive, &mut node_needed);
-        for id in 0..node_count {
-            let section = self.node_sections[id] as usize;
-            if section_mountable[section] && self.direct_read_nodes[id] {
-                node_needed[id] = true;
+        let (section_mountable, mut section_active) =
+            self.propagate_mountable_sections(&node_reactive, &mut needed);
+        for (id, events) in self.value_is_event.iter().enumerate() {
+            if events.iter().any(|&is_event| is_event) {
+                section_active[self.node_sections[id] as usize] = true;
             }
         }
-        self.propagate_active_repeat_scopes(section_active, &mut node_needed);
-        let mut any_reactive = false;
-        for (id, (node, needed)) in plan.nodes.iter_mut().zip(node_needed).enumerate() {
-            if needed && !node_reactive[id] {
-                node.reads_reactive = true;
-                any_reactive = true;
+        for (id, needed_vals) in needed.values.iter_mut().enumerate() {
+            if section_mountable[self.node_sections[id] as usize] && !node_reactive[id] {
+                needed_vals.fill(true);
             }
         }
-        if any_reactive {
-            propagate_reactive_reachability(plan);
-        }
+        self.propagate_active_repeat_scopes(section_active, &node_reactive, &mut needed);
+        preserve_same_component_length_conflicts(plan, &mut needed);
+        needed
     }
 
     fn propagate_mountable_sections(
         &self,
         node_reactive: &[bool],
-        node_needed: &mut [bool],
+        needed: &mut NeededReads,
     ) -> (Vec<bool>, Vec<bool>) {
         let mut outgoing_conds = vec![Vec::new(); self.section_count];
         let mut outgoing_repeats = vec![Vec::new(); self.section_count];
@@ -264,55 +283,58 @@ impl ReactiveReadTriggers {
 
         for edge in &self.conditionals {
             if edge
-                .cond_nodes
+                .cond_reads
                 .iter()
-                .any(|&node| node_reactive[node as usize])
+                .any(|&(node, _)| node_reactive[node as usize])
             {
                 section_active[edge.section as usize] = true;
-                for &node in &edge.cond_nodes {
-                    node_needed[node as usize] = true;
-                }
+                mark_reads(&edge.cond_reads, node_reactive, needed);
                 enqueue_section(&mut section_mountable, &mut queue, edge.child_section);
             }
         }
         for edge in &self.repeats {
             if node_reactive[edge.collection_node as usize] {
                 section_active[edge.section as usize] = true;
-                node_needed[edge.collection_node as usize] = true;
                 enqueue_section(&mut section_mountable, &mut queue, edge.child_section);
             }
         }
         for binding in &self.mixed_bindings {
             if binding
-                .nodes
+                .reads
                 .iter()
-                .any(|&node| node_reactive[node as usize])
+                .any(|&(node, _)| node_reactive[node as usize])
             {
                 section_active[binding.section as usize] = true;
-                for &node in &binding.nodes {
-                    node_needed[node as usize] = true;
-                }
+                mark_reads(&binding.reads, node_reactive, needed);
             }
         }
 
         while let Some(section) = queue.pop() {
             for &idx in &outgoing_conds[section] {
                 let edge = &self.conditionals[idx];
-                for &node in &edge.cond_nodes {
-                    node_needed[node as usize] = true;
-                }
+                mark_reads(&edge.cond_reads, node_reactive, needed);
                 enqueue_section(&mut section_mountable, &mut queue, edge.child_section);
             }
             for &idx in &outgoing_repeats[section] {
                 let edge = &self.repeats[idx];
-                node_needed[edge.collection_node as usize] = true;
+                if !node_reactive[edge.item_node as usize] {
+                    needed.repeat_items[edge.item_node as usize] = true;
+                    if let Some((node, val)) = edge.key_read {
+                        needed.values[node as usize][val as usize] = true;
+                    }
+                }
                 enqueue_section(&mut section_mountable, &mut queue, edge.child_section);
             }
         }
         (section_mountable, section_active)
     }
 
-    fn propagate_active_repeat_scopes(&self, mut active: Vec<bool>, node_needed: &mut [bool]) {
+    fn propagate_active_repeat_scopes(
+        &self,
+        mut active: Vec<bool>,
+        node_reactive: &[bool],
+        needed: &mut NeededReads,
+    ) {
         let mut incoming_conds = vec![Vec::new(); self.section_count];
         let mut incoming_repeats: Vec<Vec<&ReactiveRepeatEdge>> =
             vec![Vec::new(); self.section_count];
@@ -336,12 +358,26 @@ impl ReactiveReadTriggers {
                 }
             }
             for edge in &incoming_repeats[section] {
-                node_needed[edge.item_node as usize] = true;
+                if !node_reactive[edge.item_node as usize] {
+                    needed.repeat_items[edge.item_node as usize] = true;
+                    if let Some((node, val)) = edge.key_read {
+                        needed.values[node as usize][val as usize] = true;
+                    }
+                }
                 let parent = edge.section as usize;
                 if !std::mem::replace(&mut active[parent], true) {
                     queue.push(parent);
                 }
             }
+        }
+    }
+}
+
+fn mark_reads(reads: &[(u32, u32)], node_reactive: &[bool], needed: &mut NeededReads) {
+    for &(node, val) in reads {
+        let idx = node as usize;
+        if !node_reactive[idx] {
+            needed.values[idx][val as usize] = true;
         }
     }
 }
@@ -382,10 +418,171 @@ fn mark_reactive_nodes(plan: &HydrationReadPlan, reactive_roots: &HashSet<String
     reactive
 }
 
-fn propagate_reactive_reachability(plan: &mut HydrationReadPlan) {
+/// If a needed read accesses `P.length`, preserve any unpruned read of `P`
+/// on the same lexical value (across scope edges, including lazy scopes) so
+/// long-string length compaction cannot collide with a value/truthy read of `P`.
+fn preserve_same_component_length_conflicts(plan: &HydrationReadPlan, needed: &mut NeededReads) {
     let node_count = plan.nodes.len();
-    let mut parents = vec![Vec::new(); node_count];
+    let mut scope_adj = vec![Vec::new(); node_count];
     for (id, node) in plan.nodes.iter().enumerate() {
+        for edge in &node.scopes {
+            let child = edge.node as usize;
+            scope_adj[id].push(child);
+            scope_adj[child].push(id);
+        }
+    }
+    let mut visited = vec![false; node_count];
+    let mut component = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..node_count {
+        if visited[start] {
+            continue;
+        }
+        component.clear();
+        visited[start] = true;
+        stack.push(start);
+        while let Some(id) = stack.pop() {
+            component.push(id);
+            for &next in &scope_adj[id] {
+                if !std::mem::replace(&mut visited[next], true) {
+                    stack.push(next);
+                }
+            }
+        }
+        let mut length_parents = Vec::new();
+        for &id in &component {
+            for (val_idx, &is_needed) in needed.values[id].iter().enumerate() {
+                if !is_needed {
+                    continue;
+                }
+                if let Some((last, parent)) = plan.nodes[id].values[val_idx].path.split_last() {
+                    if last.key == "length" {
+                        length_parents.push(parent);
+                    }
+                }
+            }
+        }
+        if length_parents.is_empty() {
+            continue;
+        }
+        for &id in &component {
+            for (val_idx, read) in plan.nodes[id].values.iter().enumerate() {
+                if !needed.values[id][val_idx] && length_parents.contains(&read.path.as_slice()) {
+                    needed.values[id][val_idx] = true;
+                }
+            }
+        }
+    }
+}
+
+fn record_top_level_length_roots(
+    plan: &HydrationReadPlan,
+    needed: &NeededReads,
+    hydration_keys: &[String],
+    out: &mut HashSet<String>,
+) {
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    for root in &plan.roots {
+        if root.key == "$webui" || hydration_keys.binary_search(&root.key).is_ok() {
+            continue;
+        }
+        visited.clear();
+        stack.clear();
+        stack.push(root.node as usize);
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let has_top_length = needed.values[id].iter().enumerate().any(|(idx, &keep)| {
+                keep && matches!(
+                    plan.nodes[id].values[idx].path.as_slice(),
+                    [field] if field.key == "length"
+                )
+            });
+            if has_top_length {
+                out.insert(root.key.clone());
+                break;
+            }
+            for edge in &plan.nodes[id].scopes {
+                stack.push(edge.node as usize);
+            }
+        }
+    }
+}
+
+fn preserve_cross_component_length_conflicts(
+    plan: &HydrationReadPlan,
+    length_roots: &HashSet<String>,
+    needed: &mut NeededReads,
+) {
+    if length_roots.is_empty() {
+        return;
+    }
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    for root in &plan.roots {
+        if !length_roots.contains(&root.key) {
+            continue;
+        }
+        visited.clear();
+        stack.clear();
+        stack.push(root.node as usize);
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            for (idx, read) in plan.nodes[id].values.iter().enumerate() {
+                if read.path.is_empty() {
+                    needed.values[id][idx] = true;
+                }
+            }
+            for edge in &plan.nodes[id].scopes {
+                stack.push(edge.node as usize);
+            }
+        }
+    }
+}
+
+/// Prune `plan` in place to only surviving needed reads, live edges, and
+/// compacted node indices. Returns `true` if at least one root survives.
+fn prune_plan(
+    plan: &mut HydrationReadPlan,
+    needed: &NeededReads,
+    hydration_keys: &[String],
+) -> bool {
+    let node_count = plan.nodes.len();
+    let mut direct_need = vec![false; node_count];
+    for (id, node) in plan.nodes.iter_mut().enumerate() {
+        let mut keep = needed.values[id].iter();
+        node.values
+            .retain(|_| keep.next().copied().unwrap_or(false));
+        direct_need[id] = !node.values.is_empty() || needed.repeat_items[id];
+    }
+
+    let reaches_need = backward_reachability(&plan.nodes, &direct_need);
+    plan.roots.retain(|root| {
+        reaches_need[root.node as usize]
+            && root.key != "$webui"
+            && hydration_keys.binary_search(&root.key).is_err()
+    });
+    if plan.roots.is_empty() {
+        plan.nodes.clear();
+        plan.has_lazy_edges = false;
+        return false;
+    }
+
+    let live = forward_live_nodes(&plan.nodes, &plan.roots, &reaches_need);
+    compact_plan(plan, &live, &direct_need);
+    !plan.roots.is_empty()
+}
+
+fn backward_reachability(
+    nodes: &[webui_protocol::HydrationReadNode],
+    direct_need: &[bool],
+) -> Vec<bool> {
+    let mut parents = vec![Vec::new(); nodes.len()];
+    for (id, node) in nodes.iter().enumerate() {
         for edge in &node.scopes {
             parents[edge.node as usize].push(id);
         }
@@ -393,14 +590,12 @@ fn propagate_reactive_reachability(plan: &mut HydrationReadPlan) {
             parents[edge.item as usize].push(id);
         }
     }
-    let mut reaching = vec![false; node_count];
-    let mut queue = Vec::new();
-    for (id, node) in plan.nodes.iter().enumerate() {
-        if node.reads_reactive {
-            reaching[id] = true;
-            queue.push(id);
-        }
-    }
+    let mut reaching = direct_need.to_vec();
+    let mut queue: Vec<usize> = reaching
+        .iter()
+        .enumerate()
+        .filter_map(|(id, &hit)| hit.then_some(id))
+        .collect();
     while let Some(id) = queue.pop() {
         for &parent in &parents[id] {
             if !std::mem::replace(&mut reaching[parent], true) {
@@ -408,7 +603,79 @@ fn propagate_reactive_reachability(plan: &mut HydrationReadPlan) {
             }
         }
     }
+    reaching
+}
+
+fn forward_live_nodes(
+    nodes: &[webui_protocol::HydrationReadNode],
+    roots: &[webui_protocol::HydrationReadRoot],
+    reaches_need: &[bool],
+) -> Vec<bool> {
+    let mut live = vec![false; nodes.len()];
+    let mut queue = Vec::new();
+    for root in roots {
+        let id = root.node as usize;
+        if !std::mem::replace(&mut live[id], true) {
+            queue.push(id);
+        }
+    }
+    while let Some(id) = queue.pop() {
+        let node = &nodes[id];
+        for edge in &node.scopes {
+            let next = edge.node as usize;
+            if reaches_need[next] && !std::mem::replace(&mut live[next], true) {
+                queue.push(next);
+            }
+        }
+        for edge in &node.repeats {
+            let next = edge.item as usize;
+            if reaches_need[next] && !std::mem::replace(&mut live[next], true) {
+                queue.push(next);
+            }
+        }
+    }
+    live
+}
+
+fn compact_plan(plan: &mut HydrationReadPlan, live: &[bool], direct_need: &[bool]) {
+    let mut remap = vec![None; plan.nodes.len()];
+    let mut next_id = 0u32;
+    for (old_id, &is_live) in live.iter().enumerate() {
+        if is_live {
+            remap[old_id] = Some(next_id);
+            next_id += 1;
+        }
+    }
+    let mut compacted = Vec::with_capacity(next_id as usize);
+    let mut has_lazy_edges = false;
+    for (old_id, mut node) in std::mem::take(&mut plan.nodes).into_iter().enumerate() {
+        if remap[old_id].is_none() {
+            continue;
+        }
+        node.reads_event = direct_need[old_id];
+        node.scopes.retain_mut(|edge| {
+            let Some(mapped) = remap[edge.node as usize] else {
+                return false;
+            };
+            edge.node = mapped;
+            has_lazy_edges |= !edge.lazy_fragment.is_empty();
+            true
+        });
+        node.repeats.retain_mut(|edge| {
+            let Some(mapped) = remap[edge.item as usize] else {
+                return false;
+            };
+            edge.item = mapped;
+            true
+        });
+        compacted.push(node);
+    }
+    plan.nodes = compacted;
+    plan.has_lazy_edges = has_lazy_edges;
     for root in &mut plan.roots {
-        root.reaches_reactive |= reaching[root.node as usize];
+        if let Some(mapped) = remap[root.node as usize] {
+            root.node = mapped;
+            root.reaches_event = true;
+        }
     }
 }
