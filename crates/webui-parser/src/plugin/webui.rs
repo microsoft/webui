@@ -83,10 +83,14 @@ mod hydration_reads;
 mod lazy_templates;
 mod named_repeats;
 mod reactive_plan;
+mod reactive_reads;
 mod ssr_layout;
 mod template_dependencies;
 use named_repeats::CompileBlocks;
 use ssr_layout::{SsrChildren, SsrLayout};
+
+pub use hydration_reads::ReactiveReadTriggers;
+pub use reactive_reads::finalize_hydration_reads;
 
 /// A component whose plugin-facing template HTML has been captured for compilation.
 /// Repeated tracking for the same tag updates the stored template so the plugin
@@ -179,10 +183,10 @@ impl WebUIParserPlugin {
     /// contains an invalid `@event` handler or a non-braced `w-ref` binding.
     fn take_component_templates(&self) -> Result<Vec<ComponentTemplateArtifact>> {
         let mut out = Vec::with_capacity(self.components.len());
-        let projected_events = self
+        let has_authored_components = self
             .components
             .iter()
-            .any(|c| c.client_module.is_authored() && c.root_event_source.contains('@'));
+            .any(|c| c.client_module.is_authored());
         for c in &self.components {
             let is_authored = c.client_module.is_authored();
             let mut payload = generate_compiled_template_with_root_source(
@@ -192,7 +196,7 @@ impl WebUIParserPlugin {
                     owner: &c.tag_name,
                     shadow_dom: c.uses_shadow_dom,
                     emit_static_host: !is_authored,
-                    projected_events,
+                    compile_hydration_reads: has_authored_components,
                 },
             )?;
             append_render_policy(&mut payload.template_json, &c.render_policy);
@@ -219,6 +223,7 @@ impl WebUIParserPlugin {
             .scripted(is_authored);
             artifact.lazy_templates = payload.lazy_templates;
             artifact.hydration_reads = payload.hydration_reads;
+            artifact.reactive_read_triggers = payload.reactive_read_triggers;
             out.push(artifact);
         }
         Ok(out)
@@ -719,6 +724,7 @@ struct CompiledTemplatePayload {
     // contract. Event-only roots belong to the read plan, not this allowlist.
     navigation_roots: Vec<String>,
     hydration_reads: Option<webui_protocol::HydrationReadPlan>,
+    reactive_read_triggers: Option<ReactiveReadTriggers>,
     lazy_templates: Vec<super::LazyTemplateArtifact>,
 }
 
@@ -784,7 +790,7 @@ struct TemplatePayloadOptions<'a> {
     shadow_dom: bool,
     emit_static_host: bool,
     owner: &'a str,
-    projected_events: bool,
+    compile_hydration_reads: bool,
 }
 
 struct RootScope<'a> {
@@ -838,7 +844,7 @@ pub fn generate_compiled_template(tag_name: &str, html_content: &str) -> Result<
             owner: tag_name,
             shadow_dom: false,
             emit_static_host: false,
-            projected_events: false,
+            compile_hydration_reads: false,
         },
     )?
     .template_json)
@@ -878,21 +884,27 @@ fn generate_compiled_template_with_root_source(
     if options.emit_static_host && build_meta.has_events {
         return Err(scriptless_component_events(tag_name).into());
     }
-    let read_plan = if options.projected_events && !build_meta.roots.is_empty() {
-        let plan = hydration_reads::compile(tag_name, &meta)?;
-        for root in plan.roots.iter().filter(|root| root.reaches_event) {
-            build_meta.record(&root.key, true);
-        }
-        (!plan.roots.is_empty()).then_some(plan)
-    } else {
-        None
-    };
+    let (read_plan, reactive_triggers) =
+        if options.compile_hydration_reads && !build_meta.roots.is_empty() {
+            let compiled = hydration_reads::compile(tag_name, &meta)?;
+            for root in compiled.plan.roots.iter().filter(|root| root.reaches_event) {
+                build_meta.record(&root.key, true);
+            }
+            if compiled.plan.roots.is_empty() {
+                (None, None)
+            } else {
+                (Some(compiled.plan), Some(compiled.triggers))
+            }
+        } else {
+            (None, None)
+        };
     let (template_json, lazy_templates) =
         emit_compiled_template_payload(html_content, &meta, &build_meta.roots, options);
     Ok(CompiledTemplatePayload {
         template_json,
         navigation_roots: build_meta.into_navigation_roots(),
         hydration_reads: read_plan,
+        reactive_read_triggers: reactive_triggers,
         lazy_templates,
     })
 }
@@ -3747,7 +3759,7 @@ mod tests {
             )],
         )
         .unwrap();
-        let plan = hydration_reads::compile("event-roots", &meta).unwrap();
+        let plan = hydration_reads::compile("event-roots", &meta).unwrap().plan;
         let roots: Vec<_> = plan
             .roots
             .iter()
@@ -3949,7 +3961,7 @@ mod tests {
                 owner: tag_name,
                 shadow_dom: false,
                 emit_static_host: false,
-                projected_events: false,
+                compile_hydration_reads: false,
             },
         )
         .expect("valid template compiles")

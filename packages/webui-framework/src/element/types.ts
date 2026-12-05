@@ -78,6 +78,8 @@ export interface ScopeFrame {
   parent?: ScopeFrame;
   /** False while an SSR repeat item is preserved without its collection state. */
   known?: boolean;
+  /** True when hydrated from projected template-only state that may omit unread fields. */
+  partial?: boolean;
 }
 
 export interface TemplateInstance {

@@ -38,3 +38,13 @@ export class TestNonobservableChild extends WebUIElement {
 }
 
 TestNonobservableChild.define('test-nonobservable-child');
+
+export class TestConditionalLocalized extends WebUIElement {
+  @observable visible!: boolean;
+
+  toggle(): void {
+    this.visible = !this.visible;
+  }
+}
+
+TestConditionalLocalized.define('test-conditional-localized');

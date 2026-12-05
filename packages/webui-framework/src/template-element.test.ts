@@ -175,6 +175,38 @@ test('an unavailable inner scope shadows both an outer scope and component state
   assert.equal(host.$hasStateRoot('item.label', scope), false);
 });
 
+test('$hasStateRoot checks dotted path ownership on projected template state and partial scopes', () => {
+  const host = new TemplateElement();
+  (host as unknown as { $templateState: Record<string, unknown> }).$templateState = {
+    strings: {
+      close: 'Localized Close',
+      compact: { length: 2048 },
+      list: [{ id: 'a' }],
+    },
+  };
+  assert.equal(host.$hasStateRoot('strings'), true);
+  assert.equal(host.$hasStateRoot('strings.close'), true);
+  assert.equal(host.$hasStateRoot('strings.close.length'), true);
+  assert.equal(host.$hasStateRoot('strings.compact.length'), true);
+  assert.equal(host.$hasStateRoot('strings.list.length'), true);
+  assert.equal(host.$hasStateRoot('strings.list.0.id'), true);
+  assert.equal(host.$hasStateRoot('strings.title'), false);
+  assert.equal(host.$hasStateRoot('strings.staticList'), false);
+  assert.equal(host.$hasStateRoot('strings.toString'), false);
+
+  const partialScope = {
+    name: 'project', value: { id: 'p1' }, known: true, partial: true,
+  };
+  assert.equal(host.$hasStateRoot('project', partialScope), true);
+  assert.equal(host.$hasStateRoot('project.id', partialScope), true);
+  assert.equal(host.$hasStateRoot('project.title', partialScope), false);
+
+  const authoredScope = {
+    name: 'item', value: { id: 'i1' }, known: true, partial: false,
+  };
+  assert.equal(host.$hasStateRoot('item.flagged', authoredScope), true);
+});
+
 for (const wildcard of [false, true]) {
   test(`an unindexed reactive write preserves batching with wildcard=${wildcard}`, async () => {
     const element = new TemplateElement();

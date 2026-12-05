@@ -9,5 +9,15 @@
   ],
   "childPayload": { "label": "Server child payload" },
   "showDetails": false,
-  "details": "SSR details"
+  "details": "SSR details",
+  "visible": false,
+  "strings": {
+    "pageTitle": "Static SSR Heading",
+    "staticList": [
+      { "name": "Static One" },
+      { "name": "Static Two" }
+    ],
+    "close": "Localized Close",
+    "unused": "Unused localized string"
+  }
 }

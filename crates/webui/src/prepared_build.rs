@@ -195,21 +195,10 @@ fn apply_projection(raw: &mut RawBuildOutput, options: &BuildOptions) -> Result<
 }
 
 fn finalize_hydration_reads(raw: &mut RawBuildOutput) {
-    if raw.protocol.initial_state_strategy
-        != webui_protocol::InitialStateStrategy::Components as i32
-    {
-        return;
-    }
-    for artifact in &mut raw.component_templates {
-        if raw.protocol.components.contains_key(&artifact.tag_name) {
-            if let Some(plan) = artifact.hydration_reads.take() {
-                raw.protocol
-                    .hydration_reads
-                    .insert(artifact.tag_name.clone(), plan);
-            }
-        }
-    }
-    raw.protocol.retain_projected_read_plans();
+    webui_parser::plugin::webui::finalize_hydration_reads(
+        &mut raw.protocol,
+        &mut raw.component_templates,
+    );
 }
 
 fn inherit_fragment_state(raw: &mut RawBuildOutput) {
