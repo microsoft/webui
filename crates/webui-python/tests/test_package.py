@@ -152,12 +152,34 @@ def test_release_target_drift_is_rejected(monkeypatch: pytest.MonkeyPatch) -> No
             "CARGO_CACHE_HOME: $(Pipeline.Workspace)/.cargo",
         ),
         (
+            "CARGO_CACHE_HOME: $(Agent.TempDirectory)/.cargo",
+            "# CARGO_CACHE_HOME: $(Agent.TempDirectory)/.cargo",
+        ),
+        (
             "PNPM_STORE_PATH: $(Agent.TempDirectory)/.pnpm-store",
             "PNPM_STORE_PATH: $(Pipeline.Workspace)/.pnpm-store",
         ),
         (
+            "- task: ComponentGovernanceComponentDetection@0",
+            "# - task: ComponentGovernanceComponentDetection@0",
+        ),
+        (
+            "sourceScanPath: $(Build.SourcesDirectory)",
+            "# sourceScanPath: $(Build.SourcesDirectory)",
+        ),
+        (
             "skipComponentGovernanceDetection: 'true'",
             "# skipComponentGovernanceDetection: 'true'",
+        ),
+        (
+            "    skipComponentGovernanceDetection: 'true'\n  jobs:\n  - job: QualityGate",
+            "  jobs:\n  - job: QualityGate\n    variables:\n      "
+            "skipComponentGovernanceDetection: 'true'",
+        ),
+        (
+            "  - job: QualityGate\n    displayName: Run full quality gate",
+            "  - job: QualityGate\n    displayName: Run full quality gate\n    variables:\n"
+            "      skipComponentGovernanceDetection: 'false'",
         ),
     ],
 )
@@ -171,6 +193,7 @@ def test_azure_component_governance_cache_isolation_drift_is_rejected(
     def mutate_pipeline(relative: Path) -> str:
         text = read_source(relative)
         if relative == validate_release_targets.AZURE_PIPELINE_SOURCE:
+            assert old in text
             return text.replace(old, new, 1)
         return text
 

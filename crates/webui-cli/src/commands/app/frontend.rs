@@ -315,4 +315,15 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(attempts, 1);
     }
+
+    #[test]
+    fn retry_windows_dir_op_stops_after_retry_budget_on_persistent_access_denied() {
+        let mut attempts = 0_u8;
+        let result: std::io::Result<()> = retry_windows_dir_op(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(5))
+        });
+        assert_eq!(attempts, 6);
+        assert_eq!(result.err().and_then(|err| err.raw_os_error()), Some(5));
+    }
 }

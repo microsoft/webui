@@ -35,6 +35,7 @@ CONTRACT_CONST = re.compile(r'const PYTHON_(\w+):\s*&str\s*=\s*"([^"]+)"')
 WHEEL_TAG = re.compile(r"cp311-abi3-([A-Za-z0-9_.]+)")
 MATRIX_TAG = re.compile(r"^\s*platform_tag:\s*(\S+)\s*$", re.MULTILINE)
 STAGE_HEADER = re.compile(r"^- stage:\s*(\S+)\s*$", re.MULTILINE)
+STAGE_JOBS_MARKER = re.compile(r"^  jobs:\s*$", re.MULTILINE)
 WORKSPACE_CACHE_PATH = re.compile(
     r"\$\((?:Pipeline\.Workspace|Agent\.BuildDirectory|Build\.SourcesDirectory)\)"
     r"[^\r\n]*[/\\]\.(?:cargo|pnpm-store)\b"
@@ -98,6 +99,21 @@ def _job_block(source: str, job: str, next_job: str) -> str:
     return source[start:end]
 
 
+def _strip_yaml_comments(source: str) -> str:
+    return "\n".join(
+        line for line in source.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+def _split_stage_header_and_jobs(stage_name: str, stage: str) -> tuple[str, str]:
+    match = STAGE_JOBS_MARKER.search(stage)
+    if match is None:
+        raise ValueError(
+            f"{AZURE_PIPELINE_SOURCE}: stage {stage_name} is missing a jobs section"
+        )
+    return stage[: match.start()], stage[match.end() :]
+
+
 def _stage_blocks(source: str) -> dict[str, str]:
     matches = list(STAGE_HEADER.finditer(source))
     if not matches:
@@ -112,7 +128,8 @@ def _stage_blocks(source: str) -> dict[str, str]:
 
 
 def _validate_component_governance_isolation(pipeline: str) -> None:
-    stages = _stage_blocks(pipeline)
+    uncommented = _strip_yaml_comments(pipeline)
+    stages = _stage_blocks(uncommented)
     if "PrepareRelease" not in stages:
         raise ValueError(f"{AZURE_PIPELINE_SOURCE}: missing PrepareRelease stage")
 
@@ -136,34 +153,40 @@ def _validate_component_governance_isolation(pipeline: str) -> None:
     for stage_name in ("ValidateHotfix", "BuildArtifacts"):
         if stage_name not in stages:
             raise ValueError(f"{AZURE_PIPELINE_SOURCE}: missing {stage_name} stage")
-        stage = stages[stage_name]
+        stage_header, _ = _split_stage_header_and_jobs(stage_name, stages[stage_name])
         for required in (
             f"CARGO_CACHE_HOME: {expected_cargo_cache}",
             f"PNPM_STORE_PATH: {expected_pnpm_store}",
         ):
-            if required not in stage:
+            if required not in stage_header:
                 raise ValueError(
-                    f"{AZURE_PIPELINE_SOURCE}: stage {stage_name} is missing Component "
-                    f"Governance / cache isolation setting {required!r}"
+                    f"{AZURE_PIPELINE_SOURCE}: stage {stage_name} is missing stage-level "
+                    f"Component Governance / cache isolation setting {required!r}"
                 )
 
     for stage_name, stage in stages.items():
         if stage_name == "PrepareRelease":
             continue
-        if SKIP_CG_ASSIGNMENT.search(stage) is None:
+        stage_header, stage_jobs = _split_stage_header_and_jobs(stage_name, stage)
+        if SKIP_CG_ASSIGNMENT.search(stage_header) is None:
             raise ValueError(
                 f"{AZURE_PIPELINE_SOURCE}: non-source stage {stage_name} must set "
-                "skipComponentGovernanceDetection: 'true' so auto-injected scans do not "
-                "re-scan build outputs or caches"
+                "stage-level skipComponentGovernanceDetection: 'true' so auto-injected "
+                "scans do not re-scan build outputs or caches"
+            )
+        if SKIP_CG_DIRECTIVE.search(stage_jobs) is not None:
+            raise ValueError(
+                f"{AZURE_PIPELINE_SOURCE}: stage {stage_name} jobs must not override "
+                "skipComponentGovernanceDetection"
             )
 
-    for value in CARGO_CACHE_ASSIGNMENT.findall(pipeline):
+    for value in CARGO_CACHE_ASSIGNMENT.findall(uncommented):
         if value not in {expected_cargo_cache, "$(CARGO_CACHE_HOME)"}:
             raise ValueError(
                 f"{AZURE_PIPELINE_SOURCE}: CARGO_CACHE_HOME must be {expected_cargo_cache!r} "
                 f"(outside Pipeline.Workspace), found {value!r}"
             )
-    for value in PNPM_STORE_ASSIGNMENT.findall(pipeline):
+    for value in PNPM_STORE_ASSIGNMENT.findall(uncommented):
         if value not in {expected_pnpm_store, "$(PNPM_STORE_PATH)"}:
             raise ValueError(
                 f"{AZURE_PIPELINE_SOURCE}: PNPM_STORE_PATH must be {expected_pnpm_store!r} "
@@ -171,7 +194,9 @@ def _validate_component_governance_isolation(pipeline: str) -> None:
             )
 
     for relative in (AZURE_PIPELINE_SOURCE, AZURE_CD_PIPELINE_SOURCE):
-        text = pipeline if relative == AZURE_PIPELINE_SOURCE else _read(relative)
+        text = uncommented if relative == AZURE_PIPELINE_SOURCE else _strip_yaml_comments(
+            _read(relative)
+        )
         match = WORKSPACE_CACHE_PATH.search(text)
         if match is not None:
             raise ValueError(
