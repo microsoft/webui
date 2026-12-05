@@ -247,11 +247,22 @@ Ordinary and conditional attribute bindings reconcile content attributes,
 not live form properties. SSR encodes carriage returns in whole-value
 `value` strings as `&#13;` so parsing preserves the attribute text. The
 browser owns any normalization or state changes of the live property.
-Explicit property bindings use the DOM property instead.
+Explicit `:prop` bindings on supported native form controls write the live DOM
+property instead (`<input :value>` requires an omitted or statically known
+non-file `type`, entity-decoded at build time): string properties coerce
+nullish values to `""`, boolean properties evaluate compiled conditions to a
+boolean, and writes skip unchanged values to preserve input/textarea selection. SSR emits the corresponding HTML
+default when one exists (including a leading LF plus escaped content inside an
+empty `<textarea :value="{{note}}"></textarea>` so HTML5 parsing preserves
+leading newlines), and hydration skips priming those SSR-emitted native
+properties so pre-hydration user edits are not overwritten, while priming
+client-only `:indeterminate` from projected hydration reads (requiring an
+authored component module).
 
-A `textarea` takes its SSR default from authored content, not from its
-`value` attribute. Author the default as text, for example
-`<textarea>{{note}}</textarea>`.
+A `textarea` takes its HTML default from authored content, not from its
+`value` attribute: author `<textarea>{{note}}</textarea>` for an HTML default
+or an empty `<textarea :value="{{note}}"></textarea>` for live property
+assignment.
 
 ### Why markers exist for blocks but not bindings
 
@@ -369,7 +380,7 @@ resources deliver the same metadata as JSON.
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
 | `sd` | Truthy when client-created instances should attach a shadow root. |
 | `re` | Root-level host events (attached to the host element; observe events targeted at the host itself plus anything bubbling to it - `composed` is required only to cross a shadow boundary). |
-| `v` | Required format `5`, shared by ordinary components and hostless sections. Missing or different versions are rejected. |
+| `v` | Required format `6`, shared by ordinary components and hostless sections (adds native live-property attribute kinds `4..6`). Missing or different versions are rejected. |
 | `tr`, `ta` | Component-level state roots and corresponding observed attributes. When `tr` is present and `ta` is absent, each uppercase ASCII letter after the first character in a root becomes a hyphen and its lowercase form. Registration validates these roots. The renderer derives names at element definition or when resolving an attribute against refreshed metadata. Irregular and non-ASCII mappings use explicit `ta`. |
 | `d` | Sorted direct ordinary resource dependencies. Absence is empty. Route activation and nested lazy edges are excluded. |
 | `f`, `o` | External section resource identity and owning template. These sections have no component host or DOM mode of their own. |
@@ -461,7 +472,7 @@ capability boundaries, and partial-stream ownership.
 
 ### Condition references
 
-Template metadata version `5` stores conditions as `[plan, paths]`. The compiler interns operand paths
+Template metadata version `6` stores conditions as `[plan, paths]`. The compiler interns operand paths
 into `paths`, which also drives the reactive path index. Boolean literals
 (`true` and `false`) do not contribute hydration roots. `[0]` tests the
 truthiness of the first path and `[1]` negates it. A single non-negated comparison

@@ -219,7 +219,7 @@ fn not_found_build_preserves_underlying_parser_error() -> TestResult {
         concat!(
             "<html><body>",
             "<webui-press-region name=\"doc.invalid\" layout=\"doc\">",
-            "<input :value=\"{{count}}\">",
+            "<div :data=\"{{count}}\"></div>",
             "</webui-press-region><main>{{{page.content}}}</main></body></html>"
         ),
     )?;
@@ -238,8 +238,8 @@ fn not_found_build_preserves_underlying_parser_error() -> TestResult {
         .ok_or("invalid 404 template must fail")?;
     let message = error.to_string();
     assert!(message.contains("404 build failed: Failed to parse index.html"));
-    assert!(message.contains(":value complex binding is only allowed on custom elements"));
-    assert!(message.contains("Use value="));
+    assert!(message.contains("unsupported-native-property"));
+    assert!(message.contains("use data="));
     Ok(())
 }
 

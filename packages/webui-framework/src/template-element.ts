@@ -123,6 +123,9 @@ import {
 import {
   ATTR_KIND_BOOLEAN,
   ATTR_KIND_COMPLEX,
+  ATTR_KIND_PROP_BOOL,
+  ATTR_KIND_PROP_BOOL_PRIME,
+  ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
 } from './element/types.js';
 import { templateHasRoot } from './template-roots.js';
@@ -2040,10 +2043,17 @@ export class TemplateElement extends HTMLElement {
         const entry = a[start + j];
         if (!entry) continue;
         const [name, kind, operand] = entry;
-        const field = kind === ATTR_KIND_BOOLEAN ? 'condition' : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
-        attrs[attrCount++] = { element, name, kind, scope, [field]: operand };
-        if (primeSSRComplexProperties && kind === ATTR_KIND_COMPLEX && this.$hasStateRoot(operand, scope)) {
-          writeComplexProperty(element, name, this.$resolveValue(operand, scope), false);
+        const field = kind === ATTR_KIND_BOOLEAN || kind >= ATTR_KIND_PROP_BOOL
+          ? 'condition'
+          : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
+        const binding: AttrBinding = { element, name, kind, scope, [field]: operand };
+        attrs[attrCount++] = binding;
+        if (
+          primeSSRComplexProperties
+          && (kind === ATTR_KIND_COMPLEX || kind === ATTR_KIND_PROP_BOOL_PRIME)
+          && bindingStateIsKnown(this, binding)
+        ) {
+          this.$patchAttr(binding, false);
         }
       }
     }
@@ -2158,17 +2168,22 @@ export class TemplateElement extends HTMLElement {
     updateBindings(this, bindings.repeats, updateRepeat, requireKnownState ? repeatStateIsKnown : undefined, gated);
   }
 
-  private $patchAttr(b: AttrBinding): void {
+  private $patchAttr(b: AttrBinding, replay = true): void {
     const { element: el, name, kind, path, parts, condition, scope } = b;
+    const value = condition ? evaluateCondition(condition, this.$conditionResolver(), scope)
+      : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
     if (kind === ATTR_KIND_COMPLEX) {
-      writeComplexProperty(el, name, this.$resolveValue(path!, scope), true);
+      writeComplexProperty(el, name, value, replay);
       return;
     }
-    const boolean = kind === ATTR_KIND_BOOLEAN;
-    const value = boolean ? evaluateCondition(condition!, this.$conditionResolver(), scope)
-      : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
-    const text = boolean ? value ? '' : null : value == null ? null : String(value);
-    if (boolean ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
+    if (kind >= ATTR_KIND_PROP_STRING) {
+      const next = condition ? value : String(value ?? '');
+      const target = el as unknown as Record<string, unknown>;
+      if (target[name] !== next) target[name] = next;
+      return;
+    }
+    const text = condition ? value ? '' : null : value == null ? null : String(value);
+    if (condition ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
     if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
       blockRenderWork(el, 'the component has not upgraded');
     }

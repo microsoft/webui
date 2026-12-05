@@ -64,7 +64,7 @@ function region(ordinal: number): string {
 }
 
 function template(id: string): TemplateMeta {
-  return { v: 5, f: id, o: 'test-shell', e: 1, h: '<p></p>' };
+  return { v: 6, f: id, o: 'test-shell', e: 1, h: '<p></p>' };
 }
 
 /** Answer a pack request with the region's template. */
@@ -150,7 +150,7 @@ function shell(packs: Record<string, string>): Shell {
   const Owner = class extends TemplateElement {};
   const host = new Owner() as unknown as Shell;
   markMounted(host, 'test-shell');
-  host.$meta = { v: 5, h: '', lp: packs };
+  host.$meta = { v: 6, h: '', lp: packs };
   return host;
 }
 
@@ -441,10 +441,10 @@ test('an owner host hears intent that the shadow tree around it keeps from the d
   // that tree's host. An owner nested in the tree is on the path when the move enters it.
   const id = 'tree-owner::lazy:@0';
   const url = '_webui/packs/tree-owner.0000.json';
-  const meta: TemplateMeta = { v: 5, h: '', c: [[[[0], ['open']], id, [0, 0], 1]], lp: { [id]: url } };
+  const meta: TemplateMeta = { v: 6, h: '', c: [[[[0], ['open']], id, [0, 0], 1]], lp: { [id]: url } };
   const owner = ownerHost('tree-owner');
   const sibling = ownerHost('tree-sibling');
-  sibling.$mount({ v: 5, h: '' });
+  sibling.$mount({ v: 6, h: '' });
   owner.$mount(meta);
   owner.$mount(meta);
   assert.equal(getEventListeners(sibling, 'pointerover').length, 0, 'a host without waiting intent regions is not watched');
@@ -467,7 +467,7 @@ test('an owner host hears intent for a region that a block reveals after the own
   const id = 'reveal-owner::lazy:@0';
   const url = '_webui/packs/reveal-owner.0000.json';
   const block: TemplateBlockMeta = { h: '', c: [[[[0], ['open']], id, [0, 0], 1]] };
-  const meta: TemplateMeta = { v: 5, h: '', b: [block], lp: { [id]: url } };
+  const meta: TemplateMeta = { v: 6, h: '', b: [block], lp: { [id]: url } };
   const owner = ownerHost('reveal-owner');
   owner.$mount(meta);
   assert.equal(getEventListeners(owner, 'pointerover').length, 0, 'the closed block arms nothing');
@@ -699,7 +699,7 @@ test('development warns once when a pack registers scripted components nothing l
     class PackDeclared extends TemplateElement {}
     PackDeclared.define('pack-declared');
     defined.set('pack-defined', class {});
-    const component = (extra: Partial<TemplateMeta> = {}): TemplateMeta => ({ v: 5, h: '<p></p>', ...extra });
+    const component = (extra: Partial<TemplateMeta> = {}): TemplateMeta => ({ v: 6, h: '<p></p>', ...extra });
     const install = async (id: string, url: string, templates: Record<string, TemplateMeta>): Promise<void> => {
       const host = shell({ [id]: url });
       host.$toggleCond(binding(id));
