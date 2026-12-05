@@ -50,16 +50,16 @@ class TestLinkMenu extends WebUIElement {
 }
 
 registerTemplateData({
-  'test-shared-link-card': { v: 5, h: '<p class="label">Shared</p>', sd: 1 },
-  'test-cold-link-card': { v: 5, h: '<p class="label">Cold</p>', sd: 1 },
-  'test-import-link-card': { v: 5, h: '<p class="label">Import</p>', sd: 1 },
+  'test-shared-link-card': { v: 6, h: '<p class="label">Shared</p>', sd: 1 },
+  'test-cold-link-card': { v: 6, h: '<p class="label">Cold</p>', sd: 1 },
+  'test-import-link-card': { v: 6, h: '<p class="label">Import</p>', sd: 1 },
   'test-styled-link-card': {
-    v: 5,
+    v: 6,
     h: '<style>.label { font-weight: 700; }</style><p class="label">Styled</p>',
     sd: 1,
   },
   'test-link-menu': {
-    v: 5,
+    v: 6,
     h: '<div class="cold"></div><div class="import"></div><div class="shared"></div>',
     sd: 1,
     r: [

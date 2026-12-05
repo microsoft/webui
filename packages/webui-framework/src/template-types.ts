@@ -137,7 +137,7 @@ export interface TemplateBlockMeta {
   eg?: CompiledEventGroupMeta[];
 }
 
-export const TEMPLATE_META_VERSION = 5;
+export const TEMPLATE_META_VERSION = 6;
 
 export interface TemplateMeta extends TemplateBlockMeta {
   /** Current compiled-template format; compiler and runtime must match. */

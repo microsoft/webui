@@ -432,8 +432,8 @@ CSS rather than touching `classList` from JavaScript.
 Native form attributes update HTML defaults. The browser owns live
 selection, edits, and form reset. Use `value="{{...}}"`, `?checked`,
 `?selected`, and `<textarea>{{note}}</textarea>` for HTML defaults, or explicit
-`:prop` bindings on supported native form controls (`:value` on `<input>`
-except `type="file"` and `<textarea>`, `:checked` on `<input>`,
+`:prop` bindings on supported native form controls (`:value` on `<input>` with
+an omitted or static non-file `type` and `<textarea>`, `:checked` on `<input>`,
 `:indeterminate` on `<input>`, `:selected` on `<option>`, `:disabled`,
 `:readOnly`, and `:multiple`) to assign live DOM properties directly. Boolean
 native property bindings accept condition expressions such as

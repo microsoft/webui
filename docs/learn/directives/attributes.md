@@ -157,10 +157,13 @@ elements:
 ```
 
 On native elements, `:` supports a curated set of safe live form-control DOM
-properties on their matching HTML elements: `:value` (`<input>` except
-`type="file"`, `<textarea>`), `:checked` (`<input>`), `:indeterminate`
-(`<input>`), `:selected` (`<option>`), `:disabled`, `:readOnly`, and
-`:multiple`. Boolean native property bindings accept the same condition
+properties on their matching HTML elements: `:value` (`<input>` with an omitted
+or static non-file `type`, `<textarea>`), `:checked` (`<input>`),
+`:indeterminate` (`<input>`), `:selected` (`<option>`), `:disabled`,
+`:readOnly`, and `:multiple`. Pairing `:value` with a file or dynamic `<input>`
+`type` fails at build time; render separate `<input>` elements in `<if>`
+branches when switching between file and non-file controls. Boolean native
+property bindings accept the same condition
 expressions as `?` boolean attributes. SSR emits the corresponding HTML default
 when one exists (including escaped text content for an empty
 `<textarea :value="{{notes}}"></textarea>`), while hydration preserves

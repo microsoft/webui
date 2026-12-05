@@ -265,7 +265,7 @@ describe('WebUIRouter', () => {
       let respond!: (response: Response) => void;
       const response = new Promise<Response>(resolve => { respond = resolve; });
       const requested: string[] = [];
-      const resident = { v: 5, h: '<p>resident</p>' };
+      const resident = { v: 6, h: '<p>resident</p>' };
       globals().__webui!.templates!['x-resident'] = resident;
       globalThis.fetch = async input => {
         requested.push(String(input));
@@ -283,7 +283,7 @@ describe('WebUIRouter', () => {
         const joined = router.ensureLoaded('x-resident', 'x-missing');
         router.gc();
         assert.equal(globals().__webui!.templates!['x-resident'], undefined);
-        respond(Response.json({ templates: { 'x-missing': { v: 5, h: '<p>missing</p>' } }, inventory: '03' }));
+        respond(Response.json({ templates: { 'x-missing': { v: 6, h: '<p>missing</p>' } }, inventory: '03' }));
         await Promise.all([first, joined]);
         assert.equal(requested.length, 1, 'concurrent calls share the missing fetch');
         assert.match(requested[0], /\?t=x-missing&/);

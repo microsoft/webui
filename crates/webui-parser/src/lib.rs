@@ -4380,16 +4380,8 @@ impl HtmlParser {
                 .unsupported_native_property_error(element, attr, prop_name)
                 .into());
         };
-        if element.name().eq_ignore_ascii_case("input")
-            && spec.js_name == "value"
-            && element.attrs().any(|candidate| {
-                candidate.name.eq_ignore_ascii_case("type")
-                    && candidate
-                        .value
-                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("file"))
-            })
-        {
-            return Err(self.file_input_value_error(element, attr).into());
+        if element.name().eq_ignore_ascii_case("input") && spec.js_name == "value" {
+            self.validate_native_input_value_type(element, attr)?;
         }
         let Some(expr_str) = attr.value.and_then(Self::extract_single_handlebars) else {
             return Err(self
@@ -4425,6 +4417,31 @@ impl HtmlParser {
                 result.textarea_value = Some(expr_str.to_string());
             }
             native_property::NativePropertySsr::None => {}
+        }
+        Ok(())
+    }
+
+    fn validate_native_input_value_type(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> Result<()> {
+        for candidate in element.attrs() {
+            if !candidate.name.eq_ignore_ascii_case("type") {
+                continue;
+            }
+            let Some(value) = candidate.value else {
+                continue;
+            };
+            if Self::contains_handlebars(value) {
+                return Err(self.dynamic_input_value_error(element, attr).into());
+            }
+            if html_escape::decode_html_entities(value)
+                .trim()
+                .eq_ignore_ascii_case("file")
+            {
+                return Err(self.file_input_value_error(element, attr).into());
+            }
         }
         Ok(())
     }
@@ -4529,6 +4546,25 @@ impl HtmlParser {
         .snippet(attr.raw)
         .help(
             "browsers forbid assigning non-empty values to file inputs; use form.reset() to clear a file selection",
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dynamic_input_value_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ":value requires a statically known non-file input type",
+        )
+        .at_offset(element.source(), attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(
+            "use a static non-file type with :value; render separate inputs in <if> branches when switching between file and non-file controls",
         )
     }
 
@@ -7220,6 +7256,8 @@ mod tests {
     fn test_native_property_bindings_parse_and_emit_ssr_fragments() {
         let (fragments, _) = parse_and_get_fragments(concat!(
             r#"<input :value="{{name}}" :checked="{{done}}" :indeterminate="{{mixed}}" :read-only="{{locked}}" />"#,
+            r#"<input type="file" :disabled="{{off}}" />"#,
+            r#"<input type="{{kind}}" value="{{fallback}}" />"#,
             r#"<textarea :value="{{notes}}"></textarea>"#,
             r#"<select :multiple="{{multi}}"><option :selected="{{choice == 'a'}}">A</option></select>"#,
             r#"<md-checkbox :checked="{{externalChecked}}"></md-checkbox>"#,
@@ -7231,6 +7269,11 @@ mod tests {
                 attr("value", "name"),
                 bool_attr("checked", "done"),
                 bool_attr("readonly", "locked"),
+                raw("/><input type=\"file\""),
+                bool_attr("disabled", "off"),
+                raw("/><input"),
+                attr("type", "kind"),
+                attr("value", "fallback"),
                 raw("/><textarea>\n"),
                 signal("notes"),
                 raw("</textarea><select"),
@@ -7285,6 +7328,30 @@ mod tests {
             ),
             (
                 r#"<input type="file" :value="{{path}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="f&#105;le" :value="{{path}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="&#x46;ILE" :value="{{path}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :value="{{path}}" type="f&#x69;le" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="{{kind}}" :value="{{text}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input type="fi{{rest}}" :value="{{text}}" />"#,
+                codes::UNSUPPORTED_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :value="{{text}}" type="{{kind}}" />"#,
                 codes::UNSUPPORTED_NATIVE_PROPERTY,
             ),
             (
