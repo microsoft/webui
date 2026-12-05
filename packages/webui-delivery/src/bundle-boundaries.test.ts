@@ -53,6 +53,7 @@ const entries = {
   resources: `export { fetchComponentTemplates, readJsonPartial } from '@microsoft/webui-delivery/resources.js';`,
   records: `export { ndjson } from '@microsoft/webui-delivery/resources.js';`,
   lazyRegions: `import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js'; registerGeneratedLazyScripts({}, {}); ${renderer}`,
+  formElement: `import { WebUIFormElement } from '@microsoft/webui-framework/form.js'; ${renderer} window.FormWidget = class extends WebUIFormElement {};`,
   combined: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import '@microsoft/webui-framework/lazy.js'; ${renderer} new WebUIRouter().start();`,
   componentAssets: assetConsumer,
   routedAssets: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; ${renderer} ${assetConsumer} new WebUIRouter().start();`,
@@ -168,6 +169,7 @@ test('normal bootstrap includes styling once and keeps optional coordinators sep
   excludes(core.inputs, [
     'styles-entry.js',
     'template-cache.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
+    'form.js',
   ]);
   assert.ok(core.initialBytes <= 89_350, `default startup: ${core.initialBytes} bytes`);
   assert.ok(core.initialGzip <= 29_619, `default startup gzip: ${core.initialGzip} bytes`);
@@ -262,6 +264,19 @@ test('lazy regions add one small framework runtime and no delivery code', async 
   // feature, including script loading through `registerGeneratedLazyScripts()`.
   const added = lazy.initialBrotli - core.initialBrotli;
   assert.ok(added <= 3_100, `lazy runtime adds ${added} brotli bytes`);
+});
+
+test('opt-in WebUIFormElement adds a compact delta and zero bytes to normal bootstrap', async () => {
+  const [core, form] = await Promise.all([bundle('buffered'), bundle('formElement')]);
+  excludes(core.inputs, ['form.js']);
+  assert.ok([...form.initialInputs].some(input => input.endsWith('/form.js')));
+  const addedRaw = form.initialBytes - core.initialBytes;
+  const addedGzip = form.initialGzip - core.initialGzip;
+  const addedBrotli = form.initialBrotli - core.initialBrotli;
+  // Includes form.js plus @attr reflection (absent from bare buffered).
+  assert.ok(addedRaw <= 6_500, `form.js adds ${addedRaw} raw bytes`);
+  assert.ok(addedGzip <= 2_000, `form.js adds ${addedGzip} gzip bytes`);
+  assert.ok(addedBrotli <= 1_800, `form.js adds ${addedBrotli} brotli bytes`);
 });
 test('early progressive HTML remains separate from network partial decoding and authored rendering', async () => {
   const progressive = await bundle('progressive');

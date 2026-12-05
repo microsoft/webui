@@ -53,6 +53,7 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | `streaming.js` | Progressive HTML streaming hydration |
 | `lazy-hydration.js` | Visibility-based hydration coordination |
 | `interaction-hydration.js` | Interaction-based activation |
+| `form.js` | Opt-in tree-shakeable `WebUIFormElement` base class for Form-Associated Custom Elements (0 B when unused) |
 
 ### Releasing unused templates
 
@@ -749,6 +750,141 @@ onColorChange(e: CustomEvent): void {
 ```
 
 The child emits data without depending on the parent's implementation.
+
+## Form-Associated Components and `ElementInternals`
+
+When a component participates in native HTML `<form>` submission, reset,
+`<fieldset disabled>`, or constraint validation, extend the opt-in
+`WebUIFormElement` base class from `@microsoft/webui-framework/form.js`:
+
+```typescript
+import { attr } from '@microsoft/webui-framework';
+import { WebUIFormElement } from '@microsoft/webui-framework/form.js';
+
+export class EmailField extends WebUIFormElement {
+  @attr name = '';
+  @attr value = '';
+  @attr({ mode: 'boolean' }) required = false;
+
+  inputEl!: HTMLInputElement;
+  private defaultValue = '';
+
+  protected override hydratedCallback(): void {
+    this.defaultValue = this.value;
+    this.$delegateNativeValidation(this.inputEl);
+    this.$setFormValue(this.value);
+    this.syncValidity();
+  }
+
+  protected override $syncFormDisabled(disabled: boolean): void {
+    this.inputEl.disabled = disabled;
+    this.$setFormValue(this.value);
+  }
+
+  onInput(e: Event): void {
+    this.value = (e.target as HTMLInputElement).value;
+    this.$setState('dirty', true);
+    this.$setFormValue(this.value);
+    this.syncValidity();
+  }
+
+  formResetCallback(): void {
+    this.value = this.defaultValue;
+    this.inputEl.value = this.defaultValue;
+    this.$setState('dirty', false);
+    this.$setFormValue(this.value);
+    this.syncValidity();
+  }
+
+  private syncValidity(): void {
+    if (this.required && !this.value.trim()) {
+      this.$setValidity({ valueMissing: true }, 'Please enter an email.', this.inputEl);
+    } else {
+      this.$setValidity({});
+    }
+  }
+}
+
+EmailField.define('email-field');
+```
+
+```html
+<!-- email-field.html -->
+<input
+  w-ref="{inputEl}"
+  type="email"
+  value="{{value}}"
+  ?required="{{required}}"
+  ?disabled="{{isDisabled}}"
+  @input="{onInput(e)}"
+/>
+```
+
+```css
+/* email-field.css */
+:host(:state(dirty)) input {
+  border-color: var(--accent);
+}
+```
+
+`@microsoft/webui-framework/form.js` is side-effect-free and completely
+separate from the default entry point — applications that do not import it pay
+**0 bytes**. Build-time state projection recognizes `WebUIFormElement` (including
+its inherited `disabled` attribute) and `static formAssociated = true` directly.
+
+### What `WebUIFormElement` provides
+
+- `static formAssociated = true` and `protected readonly internals: ElementInternals`
+  attached in the constructor.
+- `@attr({ mode: 'boolean' }) disabled = false` merged cleanly with subclass
+  `@attr` declarations, plus `isDisabled` (`this.disabled || formDisabled`).
+- Hydration-safe `formDisabledCallback(disabled)`: stores ancestor
+  `<fieldset disabled>` state without mutating the authored `disabled` attribute
+  and invokes `protected $syncFormDisabled(disabled)` only once hydrated and
+  connected (so `w-ref` targets always exist, even under `w-hydrate="lazy"`).
+- Spec-compliant getters and methods: `form`, `labels` (zero-allocation direct
+  return of `this.internals.labels`), `validity`, `validationMessage` (`""` when
+  valid), `willValidate`, `checkValidity()`, `reportValidity()`, and
+  `setCustomValidity(message)`.
+- Protected helpers:
+  - `$setFormValue(value, state?)` — automatically submits `null` when `this.isDisabled`.
+  - `$setValidity(flags?, message?, anchor?)` — automatically clears validity
+    when `this.isDisabled`, snapshots live `ValidityState` flags, preserves any
+    active `setCustomValidity()` message across constraint updates, and omits
+    detached/pre-hydration anchors so `NotFoundError` cannot be thrown.
+  - `$setState(name, active)` — toggles `CustomStateSet` entries on
+    `this.internals.states` for CSS `:state(...)` matching without DOM attribute mutations.
+  - `$delegateNativeValidation(control)` and `$reportNativeValidity(control?)` —
+    opt-in workaround for Chromium's silent validation-popup bug on shadow-wrapped
+    `<input>`/`<textarea>`/`<select>` controls, with automatic listener and timer
+    cleanup on disconnect and teardown.
+
+### `ElementInternals` lifecycle best practices
+
+Follow these rules whether extending `WebUIFormElement` or calling
+`this.attachInternals()` directly on `WebUIElement`:
+
+- **Prefer semantic shadow elements for zero-JS SSR landmarks and controls.**
+  Native `<button>`, `<input>`, `<nav>`, and `<label>` elements expose full
+  accessibility semantics from the first SSR paint before JavaScript loads.
+  Reserve `internals.role` and `internals.aria*` for host-level custom controls
+  where an inner semantic element cannot carry the role.
+- **Attach `internals` and set static `internals.role` in `constructor()`.**
+  Call `this.attachInternals()` once in field initialization or the constructor
+  and configure static `internals.role` there — never mutate host DOM attributes
+  in the constructor.
+- **Preserve pre-hydration FACE callbacks until `hydratedCallback()`.**
+  `formDisabledCallback(disabled)` and `formStateRestoreCallback(state, mode)`
+  can fire during element upgrade or while `w-hydrate="lazy"` is deferred,
+  before `w-ref` targets are wired. Record the incoming value on the instance
+  without mutating the authored `disabled` attribute or touching `w-ref`s, then
+  apply it once hydrated (`$syncFormDisabled()` handles this automatically for
+  disabled state).
+- **Split CSS state by SSR visibility: HTML attributes for SSR, `:state(...)` for runtime-only.**
+  Use HTML attributes (`?data-*`) and native `:disabled` for states that must
+  render styled on the server's first paint. Use `internals.states`
+  (`:state(dirty)`, `:state(dragging)`) via `$setState()` for internal
+  runtime-only states so you avoid mutating host DOM attributes.
 
 ## Loading Static Component Assets
 

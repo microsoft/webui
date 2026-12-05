@@ -1,0 +1,135 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { startRuntime } from '../../../src/runtime.js';
+import '../../../src/styles-entry.js';
+import '../../../src/lazy-hydration-entry.js';
+import { attr } from '../../../src/index.js';
+import { WebUIFormElement } from '../../../src/form.js';
+
+startRuntime();
+
+export interface DisabledSyncEntry {
+  disabled: boolean;
+  refReady: boolean;
+}
+
+export class FormTextField extends WebUIFormElement {
+  @attr name = '';
+  @attr value = '';
+  @attr({ mode: 'boolean' }) required = false;
+  @attr({ attribute: 'min-length' }) minLength = '';
+
+  inputEl!: HTMLInputElement;
+  syncLog: DisabledSyncEntry[] = [];
+  private defaultValue = '';
+  private hydrated = false;
+
+  protected override hydratedCallback(): void {
+    this.hydrated = true;
+    this.defaultValue = this.value;
+    this.$delegateNativeValidation(this.inputEl);
+    this.$setFormValue(this.value);
+    this.$setState('empty', this.value === '');
+    this.syncValidity();
+    this.setAttribute('data-hydrated', '');
+  }
+
+  protected override $syncFormDisabled(disabled: boolean): void {
+    const refReady = this.inputEl instanceof HTMLInputElement;
+    this.syncLog.push({ disabled, refReady });
+    if (refReady) {
+      this.inputEl.disabled = disabled;
+    }
+    this.$setFormValue(this.value);
+  }
+
+  valueChanged(): void {
+    if (!this.hydrated) return;
+    if (this.inputEl && this.inputEl.value !== this.value) {
+      this.inputEl.value = this.value;
+    }
+    this.$setFormValue(this.value);
+    this.$setState('empty', this.value === '');
+    this.syncValidity();
+  }
+
+  requiredChanged(): void {
+    if (!this.hydrated) return;
+    this.syncValidity();
+  }
+
+  minLengthChanged(): void {
+    if (!this.hydrated) return;
+    this.syncValidity();
+  }
+
+  onInput(e: Event): void {
+    const target = e.target as HTMLInputElement;
+    this.value = target.value;
+    this.$setState('dirty', true);
+  }
+
+  formResetCallback(): void {
+    this.value = this.defaultValue;
+    if (this.inputEl) {
+      this.inputEl.value = this.defaultValue;
+    }
+    this.$setState('dirty', false);
+    this.$setState('empty', this.value === '');
+    this.$setFormValue(this.value);
+    this.syncValidity();
+  }
+
+  syncValidity(): void {
+    if (this.required && this.value.trim() === '') {
+      this.$setValidity(
+        { valueMissing: true },
+        'Please fill out this field.',
+        this.inputEl,
+      );
+      return;
+    }
+    const min = Number(this.minLength);
+    if (min > 0 && this.value.length > 0 && this.value.length < min) {
+      this.$setValidity(
+        { tooShort: true },
+        `Must be at least ${min} characters.`,
+        this.inputEl,
+      );
+      return;
+    }
+    this.$setValidity({});
+  }
+}
+
+FormTextField.define('form-text-field');
+
+export class FormLazyField extends WebUIFormElement {
+  @attr name = '';
+  @attr value = '';
+
+  inputEl!: HTMLInputElement;
+  syncLog: DisabledSyncEntry[] = [];
+
+  protected override hydratedCallback(): void {
+    this.$setFormValue(this.value);
+    this.setAttribute('data-hydrated', '');
+  }
+
+  protected override $syncFormDisabled(disabled: boolean): void {
+    const refReady = this.inputEl instanceof HTMLInputElement;
+    this.syncLog.push({ disabled, refReady });
+    if (refReady) {
+      this.inputEl.disabled = disabled;
+    }
+    this.$setFormValue(this.value);
+  }
+
+  onInput(e: Event): void {
+    this.value = (e.target as HTMLInputElement).value;
+    this.$setFormValue(this.value);
+  }
+}
+
+FormLazyField.define('form-lazy-field');

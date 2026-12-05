@@ -1,0 +1,9 @@
+<template w-hydrate="lazy">
+  <input
+    class="control"
+    w-ref="{inputEl}"
+    value="{{value}}"
+    ?disabled="{{isDisabled}}"
+    @input="{onInput(e)}"
+  />
+</template>

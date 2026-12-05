@@ -13,6 +13,8 @@ use crate::source::SourceEvidence;
 use crate::{diagnostic, AnalysisReport, ComponentSurface, ModuleGraph, ProjectionDiagnostic};
 
 const FRAMEWORK: &str = "\0framework:@microsoft/webui-framework";
+const FRAMEWORK_FORM: &str = "\0framework:@microsoft/webui-framework/form.js";
+const FRAMEWORK_PACKAGE: &str = "\0framework:@microsoft/webui-framework/*";
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Target {
@@ -34,7 +36,10 @@ enum Identity {
     Factory(String, SymbolId),
     Namespace(String),
     Framework,
+    FrameworkForm,
+    FrameworkPackage,
     Element,
+    FormElement,
     Observable,
     Attr,
     NeutralDecorator(analysis::DecoratorEffect),
@@ -198,12 +203,12 @@ impl<'a> Compiler<'a> {
             let Evidence::Source(evidence) = &self.evidence else {
                 return Err(Identity::Invalid("PROJ-C002"));
             };
-            let resolved = if specifier == "@microsoft/webui-framework" {
-                FRAMEWORK.to_owned()
-            } else {
-                evidence
+            let resolved = match specifier {
+                "@microsoft/webui-framework" => FRAMEWORK.to_owned(),
+                "@microsoft/webui-framework/form.js" => FRAMEWORK_FORM.to_owned(),
+                _ => evidence
                     .relative_import(module, specifier)
-                    .ok_or(Identity::Invalid("PROJ-C002"))?
+                    .ok_or(Identity::Invalid("PROJ-C002"))?,
             };
             return Ok(Query::Export(resolved, name.unwrap_or("").to_owned()));
         };
@@ -218,8 +223,13 @@ impl<'a> Compiler<'a> {
             })
             .ok_or(Identity::Invalid("PROJ-C002"))?;
         if graph::package_name(graph, edge) == Some("@microsoft/webui-framework") {
+            let target = match edge.specifier.as_str() {
+                "@microsoft/webui-framework" => FRAMEWORK,
+                "@microsoft/webui-framework/form.js" => FRAMEWORK_FORM,
+                _ => FRAMEWORK_PACKAGE,
+            };
             return Ok(Query::Export(
-                FRAMEWORK.to_owned(),
+                target.to_owned(),
                 name.unwrap_or("").to_owned(),
             ));
         }
@@ -306,12 +316,29 @@ impl<'a> Compiler<'a> {
 
     fn step(&mut self, query: Query) -> Step {
         if let Query::Export(module, name) = &query {
-            if module == FRAMEWORK {
-                return Step::Done(if name.is_empty() {
-                    Identity::Framework
-                } else {
-                    framework_name(name)
-                });
+            match module.as_str() {
+                FRAMEWORK => {
+                    return Step::Done(if name.is_empty() {
+                        Identity::Framework
+                    } else {
+                        framework_name(name)
+                    });
+                }
+                FRAMEWORK_FORM => {
+                    return Step::Done(if name.is_empty() {
+                        Identity::FrameworkForm
+                    } else {
+                        framework_form_name(name)
+                    });
+                }
+                FRAMEWORK_PACKAGE => {
+                    return Step::Done(if name.is_empty() {
+                        Identity::FrameworkPackage
+                    } else {
+                        framework_package_name(name)
+                    });
+                }
+                _ => {}
             }
         }
         let module = match &query {
@@ -411,6 +438,8 @@ impl<'a> Compiler<'a> {
             Continuation::Member(name) => match identity {
                 Identity::Namespace(module) => Step::Next(Query::Export(module, name)),
                 Identity::Framework => Step::Done(framework_name(&name)),
+                Identity::FrameworkForm => Step::Done(framework_form_name(&name)),
+                Identity::FrameworkPackage => Step::Done(framework_package_name(&name)),
                 _ => Step::Done(Identity::Other),
             },
             Continuation::Call(site, arguments) => {
@@ -492,6 +521,23 @@ enum Step {
 fn framework_name(name: &str) -> Identity {
     match name {
         "WebUIElement" => Identity::Element,
+        "observable" => Identity::Observable,
+        "attr" => Identity::Attr,
+        _ => Identity::Invalid("PROJ-C003"),
+    }
+}
+
+fn framework_form_name(name: &str) -> Identity {
+    match name {
+        "WebUIFormElement" => Identity::FormElement,
+        _ => Identity::Invalid("PROJ-C003"),
+    }
+}
+
+fn framework_package_name(name: &str) -> Identity {
+    match name {
+        "WebUIElement" => Identity::Element,
+        "WebUIFormElement" => Identity::FormElement,
         "observable" => Identity::Observable,
         "attr" => Identity::Attr,
         _ => Identity::Invalid("PROJ-C003"),

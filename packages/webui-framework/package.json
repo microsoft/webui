@@ -90,6 +90,12 @@
         "types": "./dist/interaction-hydration.d.ts",
         "default": "./dist/interaction-hydration.js"
       }
+    },
+    "./form.js": {
+      "import": {
+        "types": "./dist/form.d.ts",
+        "default": "./dist/form.js"
+      }
     }
   },
   "files": [
