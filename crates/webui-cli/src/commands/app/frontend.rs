@@ -202,11 +202,37 @@ fn write_outputs(project: &Project, outputs: &BTreeMap<PathBuf, Vec<u8>>) -> Res
     Ok(())
 }
 
+#[cfg(windows)]
+fn retry_windows_dir_op<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    // Antivirus scanners and short-lived handles inside a directory tree can
+    // transiently fail Windows directory renames/removals with ACCESS_DENIED (5)
+    // or SHARING_VIOLATION (32).
+    let mut delay = std::time::Duration::from_millis(10);
+    let mut remaining = 5_u8;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if remaining > 0 && matches!(error.raw_os_error(), Some(5 | 32)) => {
+                remaining -= 1;
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn retry_windows_dir_op<T>(op: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    op()
+}
+
 fn remove_stage(project: &Project) -> Result<()> {
     let path = project.root.join(STAGE);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            fs::remove_dir_all(&path).map_err(|source| native::io(&path, source))?
+            retry_windows_dir_op(|| fs::remove_dir_all(&path))
+                .map_err(|source| native::io(&path, source))?
         }
         Ok(_) => {
             return Err(NativeError::Assets(
@@ -231,7 +257,8 @@ pub(super) fn publish(project: &Project) -> Result<()> {
     }
     let previous = match fs::symlink_metadata(&dist) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            fs::rename(&dist, &backup).map_err(|source| native::io(&dist, source))?;
+            retry_windows_dir_op(|| fs::rename(&dist, &backup))
+                .map_err(|source| native::io(&dist, source))?;
             true
         }
         Ok(_) => {
@@ -243,9 +270,10 @@ pub(super) fn publish(project: &Project) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(source) => return Err(native::io(&dist, source).into()),
     };
-    if let Err(source) = fs::rename(project.root.join(STAGE), &dist) {
+    let stage = project.root.join(STAGE);
+    if let Err(source) = retry_windows_dir_op(|| fs::rename(&stage, &dist)) {
         if previous {
-            if let Err(rollback) = fs::rename(&backup, &dist) {
+            if let Err(rollback) = retry_windows_dir_op(|| fs::rename(&backup, &dist)) {
                 return Err(NativeError::Assets(format!(
                     "promotion failed ({source}) and rollback failed ({rollback}); preserve .webui/previous and dist for recovery")).into());
             }
@@ -253,7 +281,38 @@ pub(super) fn publish(project: &Project) -> Result<()> {
         return Err(native::io(&dist, source).into());
     }
     if previous {
-        fs::remove_dir_all(&backup).map_err(|source| native::io(&backup, source))?;
+        retry_windows_dir_op(|| fs::remove_dir_all(&backup))
+            .map_err(|source| native::io(&backup, source))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_windows_dir_op_recovers_from_transient_access_and_sharing_errors() {
+        let mut attempts = 0_u8;
+        let result = retry_windows_dir_op(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(5)),
+                2 => Err(std::io::Error::from_raw_os_error(32)),
+                _ => Ok(attempts),
+            }
+        });
+        assert!(matches!(result, Ok(3)));
+    }
+
+    #[test]
+    fn retry_windows_dir_op_does_not_retry_non_transient_errors() {
+        let mut attempts = 0_u8;
+        let result: std::io::Result<()> = retry_windows_dir_op(|| {
+            attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
 }
