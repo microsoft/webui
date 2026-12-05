@@ -11,6 +11,12 @@
   "showDetails": false,
   "details": "SSR details",
   "visible": false,
+  "picked": "",
+  "label": "Global Label Must Not Override",
+  "partialRows": [
+    { "id": "r1", "title": "SSR Row One", "unused": "drop" },
+    { "id": "r2", "title": "SSR Row Two", "unused": "drop" }
+  ],
   "strings": {
     "pageTitle": "Static SSR Heading",
     "staticList": [
@@ -18,6 +24,7 @@
       { "name": "Static Two" }
     ],
     "close": "Localized Close",
+    "confirm": "Localized Confirm",
     "unused": "Unused localized string"
   }
 }

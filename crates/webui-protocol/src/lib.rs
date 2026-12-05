@@ -104,19 +104,31 @@ impl ClientFragmentData {
 
 impl WebUiProtocol {
     /// Discard build-time read plans that cannot contribute to projected hydration.
+    /// Plans whose roots only constrain a root selected by another component are
+    /// retained while any component selects that root; dead constrain-only roots
+    /// are pruned.
     pub fn retain_projected_read_plans(&mut self) {
-        self.hydration_reads.retain(|owner, plan| {
+        let mut selected = HashSet::new();
+        for (owner, plan) in &self.hydration_reads {
             let Some(component) = self.components.get(owner) else {
-                return false;
+                continue;
             };
             if component.hydration_mode == StateProjectionMode::All as i32 {
-                return false;
+                continue;
             }
-            plan.roots.iter().any(|root| {
-                root.reaches_event
+            for root in &plan.roots {
+                if root.reaches_event
                     && root.key != STATE_INJECT_KEY
                     && component.hydration_keys.binary_search(&root.key).is_err()
-            })
+                    && !selected.contains(&root.key)
+                {
+                    selected.insert(root.key.clone());
+                }
+            }
+        }
+        self.hydration_reads.retain(|_, plan| {
+            plan.roots.retain(|root| selected.contains(&root.key));
+            !plan.roots.is_empty()
         });
         self.hydration_reads.shrink_to_fit();
     }

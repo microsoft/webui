@@ -3107,6 +3107,346 @@ mod tests {
     }
 
     #[test]
+    fn mountable_descendants_project_free_reads_and_respect_bound_props_and_lazy_gates() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/" component="modal-host"></route>"#,
+                    r#"<route path="/static" component="confirm-dialog"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            (
+                "modal-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="visible"><wrapper-box></wrapper-box></if>"#,
+                    r#"<if condition="showLazy" lazy><lazy-dialog></lazy-dialog></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "modal-host.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ModalHost extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "  @observable showLazy = false;\n",
+                    "}\n",
+                    "ModalHost.define('modal-host');\n",
+                ),
+            ),
+            (
+                "wrapper-box.html",
+                r#"<template shadowrootmode="open"><confirm-dialog label="Custom"></confirm-dialog></template>"#,
+            ),
+            (
+                "confirm-dialog.html",
+                r#"<template shadowrootmode="open"><button aria-label="{{strings.confirm}}">{{label}}</button></template>"#,
+            ),
+            (
+                "lazy-dialog.html",
+                r#"<template shadowrootmode="open"><p>{{lazyStrings.open}}</p></template>"#,
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+
+        let modal_meta = &built.protocol.components["modal-host"].template_json;
+        let wrapper_meta = &built.protocol.components["wrapper-box"].template_json;
+        assert!(
+            modal_meta.contains(r#""ds":["lazyStrings","strings"]"#)
+                || modal_meta.contains(r#""ds":["strings","lazyStrings"]"#),
+            "modal-host template_json should capture descendant roots: {modal_meta}"
+        );
+        assert!(
+            wrapper_meta.contains(r#""ds":["strings"]"#),
+            "wrapper-box template_json should capture free child roots (excluding bound label): {wrapper_meta}"
+        );
+
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let extract = |route: &str, show_lazy: bool| -> serde_json::Value {
+            let state = serde_json::json!({
+                "visible": false,
+                "showLazy": show_lazy,
+                "label": "Global Label Must Stay Excluded",
+                "strings": { "confirm": "Are you sure?", "unused": "Drop" },
+                "lazyStrings": { "open": "Lazy Opened", "unused": "Drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", route),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        // Dynamic route with closed lazy: includes strings.confirm only, drops bound label & lazyStrings.
+        assert_eq!(
+            extract("/", false),
+            serde_json::json!({
+                "visible": false,
+                "showLazy": false,
+                "strings": { "confirm": "Are you sure?" },
+            })
+        );
+        // Dynamic route with open lazy: also projects lazyStrings.open narrowly.
+        assert_eq!(
+            extract("/", true),
+            serde_json::json!({
+                "visible": false,
+                "showLazy": true,
+                "strings": { "confirm": "Are you sure?" },
+                "lazyStrings": { "open": "Lazy Opened" },
+            })
+        );
+        // Static-only route rendering <confirm-dialog> directly: zero bootstrap state!
+        assert_eq!(extract("/static", false), serde_json::json!({}));
+    }
+
+    #[test]
+    fn shared_named_repeat_and_multi_callsite_children_never_drop_needed_reads() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/" component="home-page"></route>"#,
+                    r#"<route path="/page-b" component="badge-chip"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            (
+                "home-page.html",
+                "<repeat-host></repeat-host><parent-a></parent-a>",
+            ),
+            (
+                "repeat-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<for id="row-tpl" each="row in liveRows"><if condition="visible"><span>{{row.title}}</span></if></for>"#,
+                    r#"<for id="row-tpl" each="row in archivedRows" />"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "repeat-host.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class RepeatHost extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "  @observable liveRows: Array<{ title: string }> = [];\n",
+                    "}\n",
+                    "RepeatHost.define('repeat-host');\n",
+                ),
+            ),
+            (
+                "parent-a.html",
+                r#"<template shadowrootmode="open"><badge-chip open="{{isOpen}}"></badge-chip></template>"#,
+            ),
+            (
+                "parent-a.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ParentA extends WebUIElement {\n",
+                    "  @observable isOpen = false;\n",
+                    "}\n",
+                    "ParentA.define('parent-a');\n",
+                ),
+            ),
+            (
+                "badge-chip.html",
+                r#"<template shadowrootmode="open"><if condition="open"><span>{{strings.tip}}</span></if></template>"#,
+            ),
+            (
+                "badge-chip.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class BadgeChip extends WebUIElement {}\n",
+                    "BadgeChip.define('badge-chip');\n",
+                ),
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+
+        let extract = |route: &str| -> serde_json::Value {
+            let state = serde_json::json!({
+                "visible": false,
+                "isOpen": false,
+                "open": true,
+                "liveRows": [{ "title": "Live", "extra": "keep-whole" }],
+                "archivedRows": [{ "title": "Archived", "unused": "drop" }],
+                "strings": { "tip": "Helpful tip", "unused": "drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", route),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        let index_state = extract("/");
+        assert_eq!(
+            index_state["archivedRows"],
+            serde_json::json!([{ "title": "Archived" }])
+        );
+        assert_eq!(
+            index_state["liveRows"],
+            serde_json::json!([{ "title": "Live", "extra": "keep-whole" }])
+        );
+
+        // Callsite 2 (/page-b) has no parent-a, so badge-chip must receive BOTH `open` and `strings.tip`.
+        let page_b_state = extract("/page-b");
+        assert_eq!(
+            page_b_state,
+            serde_json::json!({
+                "open": true,
+                "strings": { "tip": "Helpful tip" },
+            })
+        );
+    }
+
+    #[test]
+    fn cross_component_nested_length_and_complex_prop_guards_never_bloat_unrelated_routes() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/both" component="both-page"></route>"#,
+                    r#"<route path="/len-only" component="len-reader"></route>"#,
+                    r#"<route path="/static-only" component="static-viewer"></route>"#,
+                    r#"<route path="/prop-unselected" component="static-prop-host"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            (
+                "both-page.html",
+                "<len-reader></len-reader><static-viewer></static-viewer><prop-host></prop-host>",
+            ),
+            (
+                "len-reader.html",
+                r#"<template shadowrootmode="open"><if condition="visible"><span>{{copy.body.length}}</span></if></template>"#,
+            ),
+            (
+                "len-reader.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class LenReader extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "}\n",
+                    "LenReader.define('len-reader');\n",
+                ),
+            ),
+            ("static-viewer.html", "<p>{{copy.body}}</p>"),
+            (
+                "prop-host.html",
+                r#"<template shadowrootmode="open"><user-card :user="{{profile}}"></user-card><button @click="{pick(profile.id)}">Pick</button></template>"#,
+            ),
+            (
+                "prop-host.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class PropHost extends WebUIElement { pick() {} }\n",
+                    "PropHost.define('prop-host');\n",
+                ),
+            ),
+            (
+                "static-prop-host.html",
+                r#"<template shadowrootmode="open"><user-card :user="{{otherProfile}}"></user-card></template>"#,
+            ),
+            (
+                "static-prop-host.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class StaticPropHost extends WebUIElement {}\n",
+                    "StaticPropHost.define('static-prop-host');\n",
+                ),
+            ),
+            ("user-card.html", "<p>{{user.name}}</p>"),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let long_body = "x".repeat(2048);
+
+        let extract = |route: &str| -> serde_json::Value {
+            let state = serde_json::json!({
+                "visible": false,
+                "copy": { "body": long_body, "unused": "drop" },
+                "profile": { "id": 7, "name": "Ada" },
+                "otherProfile": { "id": 9, "name": "Grace" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", route),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        // Co-resident route keeps full copy.body string AND full profile object (no partial leak).
+        assert_eq!(
+            extract("/both"),
+            serde_json::json!({
+                "visible": false,
+                "copy": { "body": long_body },
+                "profile": { "id": 7, "name": "Ada" },
+            })
+        );
+        // Length-only route compacts copy.body to { length: 2048 }.
+        assert_eq!(
+            extract("/len-only"),
+            serde_json::json!({
+                "visible": false,
+                "copy": { "body": { "length": 2048 } },
+            })
+        );
+        // Static-viewer-only route does NOT select copy (0 bytes!).
+        assert_eq!(extract("/static-only"), serde_json::json!({}));
+        // Unselected :user prop route does NOT select otherProfile (0 bytes!).
+        assert_eq!(extract("/prop-unselected"), serde_json::json!({}));
+    }
+
+    #[test]
     fn test_build_unresolved_component_base_falls_back_to_full_state() {
         let app = create_app_dir(&[
             (

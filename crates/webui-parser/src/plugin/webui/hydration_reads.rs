@@ -17,18 +17,21 @@ const MAX_PLAN_ENTRIES: usize = 262_144;
 
 type Symbol<'a> = (usize, &'a str);
 
-/// Build-time trigger metadata linking a component's reactive root keys and
-/// event reads to the exact `(node_id, value_index)` entries in
-/// [`HydrationReadPlan`]. Consumed during build finalization and never
-/// serialized.
+/// Build-time trigger metadata linking a component's reactive root keys,
+/// event/primed reads, and child component callsites to the exact
+/// `(node_id, value_index)` entries in [`HydrationReadPlan`]. Consumed during
+/// build finalization and never serialized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReactiveReadTriggers {
     pub(super) section_count: usize,
     pub(super) node_sections: Vec<u32>,
+    pub(super) section_lazy: Vec<Option<String>>,
     pub(super) value_is_event: Vec<Vec<bool>>,
     pub(super) conditionals: Vec<ReactiveConditionalEdge>,
     pub(super) repeats: Vec<ReactiveRepeatEdge>,
     pub(super) mixed_bindings: Vec<ReactiveMixedBinding>,
+    pub(super) child_uses: Vec<ChildUseTrigger>,
+    pub(super) complex_prop_reads: Vec<ReadRef>,
 }
 
 pub(super) type ReadRef = (u32, u32);
@@ -53,6 +56,20 @@ pub(super) struct ReactiveRepeatEdge {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReactiveMixedBinding {
     pub(super) section: u32,
+    pub(super) reads: Vec<ReadRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChildUseTrigger {
+    pub(super) section: u32,
+    pub(super) child_tag: String,
+    pub(super) bound_props: Vec<String>,
+    pub(super) dynamic_props: Vec<ChildDynamicProp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChildDynamicProp {
+    pub(super) prop: String,
     pub(super) reads: Vec<ReadRef>,
 }
 
@@ -95,6 +112,8 @@ struct Compiler<'a> {
     conditionals: Vec<ReactiveConditionalEdge>,
     pending_repeats: Vec<PendingRepeat<'a>>,
     mixed_bindings: Vec<ReactiveMixedBinding>,
+    child_uses: Vec<ChildUseTrigger>,
+    complex_prop_reads: Vec<ReadRef>,
     remaining: usize,
 }
 
@@ -109,6 +128,8 @@ pub(super) fn compile(owner: &str, meta: &TemplateMeta) -> Result<CompiledHydrat
         conditionals: Vec::new(),
         pending_repeats: Vec::new(),
         mixed_bindings: Vec::new(),
+        child_uses: Vec::new(),
+        complex_prop_reads: Vec::new(),
         remaining: MAX_PLAN_ENTRIES,
     };
     let lazy_ids: HashMap<_, _> = meta
@@ -220,7 +241,7 @@ impl<'a> Compiler<'a> {
         for part in parts {
             if let CompiledAttrPart::Dynamic(path) = part {
                 if let Some(read) = self.read_ref(section, path, false, false)? {
-                    push_unique(reads, read);
+                    reads.push(read);
                 }
             }
         }
@@ -246,7 +267,7 @@ impl<'a> Compiler<'a> {
                 return false;
             };
             if let Some(read) = read {
-                push_unique(reads, read);
+                reads.push(read);
             }
             true
         })
@@ -259,12 +280,21 @@ impl<'a> Compiler<'a> {
         for (_, parts, _) in &section.text_runs {
             self.add_parts(index, parts, &mut binding_reads)?;
         }
+        let mut attr_reads: Vec<Vec<ReadRef>> = Vec::with_capacity(section.attr_bindings.len());
         for attr in &section.attr_bindings {
+            binding_reads.clear();
             match attr {
                 CompiledAttrBinding::Simple { value, .. }
-                | CompiledAttrBinding::Complex { value, .. }
                 | CompiledAttrBinding::NativeStringProp { value, .. } => {
-                    self.read_ref(index, value, false, false)?;
+                    if let Some(read) = self.read_ref(index, value, false, false)? {
+                        binding_reads.push(read);
+                    }
+                }
+                CompiledAttrBinding::Complex { value, .. } => {
+                    if let Some(read) = self.read_ref(index, value, false, false)? {
+                        self.complex_prop_reads.push(read);
+                        binding_reads.push(read);
+                    }
                 }
                 CompiledAttrBinding::Boolean { condition, .. } => {
                     self.add_condition(index, condition, false, &mut binding_reads)?;
@@ -290,11 +320,32 @@ impl<'a> Compiler<'a> {
                     self.add_parts(index, parts, &mut binding_reads)?;
                 }
             }
+            attr_reads.push(binding_reads.clone());
+        }
+        let section_u32 = u32::try_from(index).ok()?;
+        for child in &section.child_uses {
+            let mut dynamic_props = Vec::with_capacity(child.dynamic_props.len());
+            for (prop, _, attr_idx) in &child.dynamic_props {
+                if let Some(reads) = attr_reads.get(*attr_idx) {
+                    if !reads.is_empty() {
+                        dynamic_props.push(ChildDynamicProp {
+                            prop: prop.clone(),
+                            reads: reads.clone(),
+                        });
+                    }
+                }
+            }
+            self.child_uses.push(ChildUseTrigger {
+                section: section_u32,
+                child_tag: child.tag_name.clone(),
+                bound_props: child.bound_props.clone(),
+                dynamic_props,
+            });
         }
         for (position, (condition, block_index)) in section.conditionals.iter().enumerate() {
             self.add_condition(index, condition, false, &mut binding_reads)?;
             self.conditionals.push(ReactiveConditionalEdge {
-                section: u32::try_from(index).ok()?,
+                section: section_u32,
                 child_section: u32::try_from(block_index + 1).ok()?,
                 cond_reads: binding_reads.clone(),
                 is_lazy: section.is_lazy_condition(position),
@@ -359,6 +410,7 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
+        let section_lazy = compute_section_lazy(&self.incoming);
         let reaches_event = self.event_reachability();
         let node_sections: Vec<u32> = self
             .symbols
@@ -392,6 +444,7 @@ impl<'a> Compiler<'a> {
             &mut self.conditionals,
             &mut repeats,
             &mut self.mixed_bindings,
+            (&mut self.child_uses, &mut self.complex_prop_reads),
         );
 
         Some(CompiledHydrationReads {
@@ -403,10 +456,13 @@ impl<'a> Compiler<'a> {
             triggers: ReactiveReadTriggers {
                 section_count: self.incoming.len(),
                 node_sections,
+                section_lazy,
                 value_is_event,
                 conditionals: self.conditionals,
                 repeats,
                 mixed_bindings: self.mixed_bindings,
+                child_uses: self.child_uses,
+                complex_prop_reads: self.complex_prop_reads,
             },
         })
     }
@@ -432,6 +488,58 @@ impl<'a> Compiler<'a> {
         }
         reaching
     }
+}
+
+/// For each section, determine whether it is only reachable behind a lazy
+/// conditional edge, returning the enclosing lazy fragment id when so.
+/// Sections reachable via any eager path (including shared named repeats used
+/// both eagerly and lazily) return `None`.
+fn compute_section_lazy(incoming: &[Vec<Incoming<'_>>]) -> Vec<Option<String>> {
+    let count = incoming.len();
+    let mut children = vec![Vec::new(); count];
+    for (child, edges) in incoming.iter().enumerate() {
+        for edge in edges {
+            children[edge.section].push((child, edge.lazy));
+        }
+    }
+    let mut eager = vec![false; count];
+    let mut queue = Vec::new();
+    if count > 0 {
+        eager[0] = true;
+        queue.push(0);
+    }
+    while let Some(section) = queue.pop() {
+        for &(child, lazy) in &children[section] {
+            if lazy.is_none() && !std::mem::replace(&mut eager[child], true) {
+                queue.push(child);
+            }
+        }
+    }
+    let mut section_lazy: Vec<Option<String>> = vec![None; count];
+    for (section, edges) in incoming.iter().enumerate() {
+        if eager[section] {
+            continue;
+        }
+        for edge in edges {
+            if let Some(id) = edge.lazy {
+                section_lazy[section] = Some(id.to_owned());
+                queue.push(section);
+                break;
+            }
+        }
+    }
+    while let Some(section) = queue.pop() {
+        let Some(owner_lazy) = section_lazy[section].clone() else {
+            continue;
+        };
+        for &(child, lazy) in &children[section] {
+            if !eager[child] && lazy.is_none() && section_lazy[child].is_none() {
+                section_lazy[child] = Some(owner_lazy.clone());
+                queue.push(child);
+            }
+        }
+    }
+    section_lazy
 }
 
 fn sort_and_dedup_values(
@@ -478,6 +586,7 @@ fn remap_read_refs(
     conditionals: &mut [ReactiveConditionalEdge],
     repeats: &mut [ReactiveRepeatEdge],
     mixed_bindings: &mut [ReactiveMixedBinding],
+    (child_uses, complex_prop_reads): (&mut [ChildUseTrigger], &mut Vec<ReadRef>),
 ) {
     let remap_list = |list: &mut Vec<ReadRef>| {
         for (node, val) in list.iter_mut() {
@@ -497,6 +606,12 @@ fn remap_read_refs(
     for binding in mixed_bindings {
         remap_list(&mut binding.reads);
     }
+    for child in child_uses {
+        for prop in &mut child.dynamic_props {
+            remap_list(&mut prop.reads);
+        }
+    }
+    remap_list(complex_prop_reads);
 }
 
 fn has_distinct_nodes(reads: &[ReadRef]) -> bool {
@@ -504,12 +619,6 @@ fn has_distinct_nodes(reads: &[ReadRef]) -> bool {
         return false;
     };
     reads.iter().any(|&(node, _)| node != first)
-}
-
-fn push_unique(list: &mut Vec<ReadRef>, value: ReadRef) {
-    if !list.contains(&value) {
-        list.push(value);
-    }
 }
 
 fn split_path(path: &str) -> (&str, &str) {

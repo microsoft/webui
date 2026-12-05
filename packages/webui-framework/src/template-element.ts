@@ -104,7 +104,6 @@ import {
   seedHydratedRepeatKeys,
   syncRepeat,
   dotWalk,
-  hasOwnPath,
 } from './element/diff.js';
 import {
   findByOrdinal,
@@ -335,6 +334,8 @@ const STATIC_CLIENT_VIEW: TemplateInstance = Object.freeze({
 });
 
 let observedStyleRuntime: ComponentStyleRuntime | undefined;
+let activeBootstrapState: Record<string, unknown> | undefined;
+let strictPartial = true;
 
 function handleStyleGuard(host: HTMLElement, state: number, error?: Error): void {
   if (!state) { queueRenderWork(host, STYLE_WORK); return; }
@@ -520,6 +521,8 @@ export class TemplateElement extends HTMLElement {
    *  so their update loop skips the walk entirely. */
   private $hasUnknownScopes = false;
   private $templateState: Record<string, unknown> | null = null;
+  declare private $pr: Set<string> | undefined;
+  declare private $ds: Record<string, unknown> | undefined;
   private $dirtyPaths: string | Set<string> | null = null;
   [RENDER_PENDING] = 0;
   /** Observable paths written while connected but before hydration finished
@@ -834,19 +837,27 @@ export class TemplateElement extends HTMLElement {
     hydrationStart();
     try {
       if (!reconnecting) {
-        if (isSSR) {
-          // Seed explicit authored state. A streamed activation (forceSSR)
-          // supplies its boundary-local state directly; ordinary hydration
-          // defaults to the global `window.__webui.state` handoff. Passing a
-          // boundary's state as-is (even when undefined) keeps a stateless
-          // streamed boundary from falling back to a later boundary's global
-          // state.
-          if (this.$shouldApplySSRBootstrapState()) {
-            this.$applyInitialState(
-              hasBoundaryState ? ssrState : window.__webui?.state,
-            );
+        if (hasBoundaryState) {
+          this.$ds = this.$pr = undefined;
+          const state = this.$templateState;
+          if (state) {
+            for (const k of Object.keys(state)) {
+              if (!this.$deferredWrites?.has(k)) delete state[k];
+            }
           }
         }
+        // Seed explicit authored state. A streamed activation (forceSSR)
+        // supplies its boundary-local state directly; ordinary hydration
+        // defaults to the global `window.__webui.state` handoff. Passing a
+        // boundary's state as-is (even when undefined) keeps a stateless
+        // streamed boundary from falling back to a later boundary's global
+        // state.
+        const initial = isSSR
+          ? (this.$shouldApplySSRBootstrapState()
+            ? (hasBoundaryState ? ssrState : window.__webui?.state)
+            : undefined)
+          : activeBootstrapState;
+        if (initial) this.$applyInitialState(initial);
         this.$applyPendingParentState(isSSR);
       }
 
@@ -937,7 +948,7 @@ export class TemplateElement extends HTMLElement {
         run: (append) => {
           const previous = renderWork?.enter(this);
           try {
-            append();
+            withBootstrap(this, append);
           } catch (error) {
             renderWork?.fail(this, error);
             finishRenderWork(this, MOUNT_WORK);
@@ -1021,6 +1032,7 @@ export class TemplateElement extends HTMLElement {
     ) {
       this.$resetClientShadow = true;
     }
+    this.$pr = this.$ds = undefined;
     if (!this.$root) {
       clearAncestorDeferral(this);
       abandonDeferredDescendants(this);
@@ -1069,6 +1081,7 @@ export class TemplateElement extends HTMLElement {
   setState(state: Record<string, unknown>): void {
     const wasDeferred = this.$deferredSSR;
     this.$beforeExternalStateWrite();
+    captureDescendantState(this, state);
     const keys = Object.keys(state);
     let owned = false;
     for (let i = 0; i < keys.length; i++) {
@@ -1291,17 +1304,20 @@ export class TemplateElement extends HTMLElement {
   }
 
   /** Decide whether hidden template state should be initialized from SSR state. */
-  protected $shouldApplyTemplateStateFromSSR(_key: string): boolean {
-    return true;
+  protected $shouldApplyTemplateStateFromSSR(key: string): boolean {
+    const meta = this.$templateMeta();
+    const attr = meta?.tr && templateAttributes(meta)?.[meta.tr.indexOf(key)];
+    return !attr || !this.hasAttribute(attr);
   }
 
   /** Write hidden template state and update bindings that read this root. */
   protected $setTemplateState(key: string, value: unknown): boolean {
     const changed = this.$writeTemplateState(key, value);
-    if (changed) {
+    if (this.$pr?.delete(key) || changed) {
       this[REQUEST_UPDATE](key);
+      return true;
     }
-    return changed;
+    return false;
   }
 
   private $writeTemplateState(key: string, value: unknown): boolean {
@@ -1373,18 +1389,24 @@ export class TemplateElement extends HTMLElement {
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
       if (deferredWrites?.has(key)) continue;
+      const value = state[key];
       if (observableNames.has(key)) {
         if (fromParent || this.$shouldApplySSRState(key)) {
-          (this as Record<string, unknown>)[`_${key}`] = state[key];
+          (this as Record<string, unknown>)[`_${key}`] = value;
         }
       } else if (this.$usesTemplateState(key)) {
         if (fromParent || this.$shouldApplyTemplateStateFromSSR(key)) {
-          this.$writeTemplateState(key, state[key]);
+          this.$writeTemplateState(key, value);
+          if (fromParent) this.$pr?.delete(key);
+          else if (value && typeof value === 'object') {
+            (this.$pr ??= new Set()).add(key);
+          }
         }
       } else if (fromParent) {
-        (this as Record<string, unknown>)[key] = state[key];
+        (this as Record<string, unknown>)[key] = value;
       }
     }
+    if (!fromParent) captureDescendantState(this, state);
   }
 
   /**
@@ -1530,6 +1552,8 @@ export class TemplateElement extends HTMLElement {
       finishRender(this);
       return;
     }
+    const previousStrict = strictPartial;
+    strictPartial = false;
     try {
       while (this.$dirtyPaths) {
         // Detach the current batch so re-entrant writes are not consumed by it.
@@ -1560,6 +1584,7 @@ export class TemplateElement extends HTMLElement {
       renderWork?.fail(this, error);
       throw error;
     } finally {
+      strictPartial = previousStrict;
       // A rejected sink still propagates its error. Release scheduling and keep
       // unprocessed and re-entrant writes, without retrying the failed path.
       finishRender(this);
@@ -1992,10 +2017,7 @@ export class TemplateElement extends HTMLElement {
             `[webui] hydration: repeat marker count (${count}) ≠ data length (${items.length}) for "${collection}"`,
           );
         }
-        const parentScope = findScope(collection, scope);
-        const partial = parentScope
-          ? parentScope.partial === true
-          : !hasAuthoredMember(this, pathRoot(collection));
+        const partial = isPartialScope(this, collection, scope);
         for (let j = 0; j < count; j++) {
           const known = hasCollectionState && j < items.length;
           if (!known) this.$hasUnknownScopes = true;
@@ -2264,17 +2286,17 @@ export class TemplateElement extends HTMLElement {
   /** Return whether a binding path's scope or component value is available. */
   $hasStateRoot(path: string, scope?: ScopeFrame): boolean {
     const frame = findScope(path, scope);
-    if (frame) {
-      return frame.known !== false
-        && (!frame.partial
-          || path.length === frame.name.length
-          || hasOwnPath(frame.value, path, frame.name.length + 1));
+    const root = frame?.name ?? pathRoot(path);
+    if (frame
+      ? frame.known === false
+      : !hasAuthoredMember(this, root)
+        && !(this.$templateState && Object.hasOwn(this.$templateState, root))) {
+      return false;
     }
-
-    const root = pathRoot(path);
-    return hasAuthoredMember(this, root)
-      || (this.$templateState !== null
-        && hasOwnPath(this.$templateState, path, 0));
+    return !strictPartial
+      || path.length === root.length
+      || !(frame ? frame.partial : this.$pr?.has(root))
+      || !!dotWalk(frame ? frame.value : this.$templateState![root], path, root.length + 1, true);
   }
 
   // ── Block instance management ─────────────────────────────────
@@ -2361,9 +2383,34 @@ export class TemplateElement extends HTMLElement {
     if (nodes.length === 0) return cursor;
     const ref = cursor ? cursor.nextSibling : container.firstChild;
     if (nodes[0] === ref) return nodes[nodes.length - 1];
-    for (let i = 0; i < nodes.length; i++) container.insertBefore(nodes[i], ref);
+    withBootstrap(this, () => {
+      for (let i = 0; i < nodes.length; i++) container.insertBefore(nodes[i], ref);
+    });
     return nodes[nodes.length - 1];
   }
+}
+
+function withBootstrap(host: TemplateElement, fn: () => void): void {
+  const previous = activeBootstrapState;
+  activeBootstrapState = host['$ds'];
+  try {
+    fn();
+  } finally {
+    activeBootstrapState = previous;
+  }
+}
+
+function captureDescendantState(host: TemplateElement, state: Record<string, unknown>): void {
+  const ds = host['$templateMeta']()?.ds;
+  if (!ds) return;
+  for (const key of ds) {
+    if (Object.hasOwn(state, key)) (host['$ds'] ??= {})[key] = state[key];
+  }
+}
+
+function isPartialScope(host: TemplateElement, path: string, scope?: ScopeFrame): boolean {
+  const frame = findScope(path, scope);
+  return frame ? !!frame.partial : !!host['$pr']?.has(pathRoot(path));
 }
 
 function createStagingRoot(
@@ -2386,19 +2433,15 @@ function createStagingRoot(
 function appendStagedChildren(root: Node, stagingRoot: Node, host: TemplateElement): void {
   const first = stagingRoot.firstChild;
   if (!first) return;
-  if (stagingRoot.nodeType === 11) {
-    root.appendChild(stagingRoot);
-    return;
+  let node: Node = stagingRoot;
+  if (stagingRoot.nodeType !== 11) {
+    if (!first.nextSibling) node = first;
+    else {
+      node = host.ownerDocument.createDocumentFragment();
+      while (stagingRoot.firstChild) node.appendChild(stagingRoot.firstChild);
+    }
   }
-  if (!first.nextSibling) {
-    root.appendChild(first);
-    return;
-  }
-  const fragment = host.ownerDocument.createDocumentFragment();
-  while (stagingRoot.firstChild) {
-    fragment.appendChild(stagingRoot.firstChild);
-  }
-  root.appendChild(fragment);
+  withBootstrap(host, () => { root.appendChild(node); });
 }
 
 function removeInstanceNodes(nodes: readonly Node[]): void {
@@ -2424,9 +2467,9 @@ export function writeComplexProperty(
   const setStateKey = target[WEBUI_SET_STATE_KEY];
   if (typeof setStateKey === 'function') {
     if (
-      !replayAfterHydration &&
       !(element as TemplateElement)['$hydrated'] &&
-      !(element as TemplateElement)['$mountPhase']
+      !(element as TemplateElement)['$mountPhase'] &&
+      (!replayAfterHydration || !element.isConnected)
     ) {
       queuePendingParentState(element, name, value, false);
       return;
@@ -2502,7 +2545,14 @@ function updateBindings<T extends { scope?: ScopeFrame }>(
 }
 
 function updateRepeat(this: TemplateElement, binding: RepeatBinding): void {
-  syncRepeat(this, binding);
+  const prev = strictPartial;
+  strictPartial = true;
+  binding.partial = isPartialScope(this, binding.collection, binding.scope);
+  try {
+    syncRepeat(this, binding);
+  } finally {
+    strictPartial = prev;
+  }
 }
 
 function condStateIsKnown(host: TemplateElement, binding: CondBinding): boolean {

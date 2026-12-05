@@ -5,8 +5,15 @@
       <li class="static-row">{{entry.name}}</li>
     </for>
   </ul>
+  <ul class="partial-rows">
+    <for each="row in partialRows">
+      <li class="partial-row"><span class="row-title">{{row.title}}</span><button class="pick-row" type="button" @click="{pick(row.id)}">Pick</button></li>
+    </for>
+  </ul>
+  <output class="picked">{{picked}}</output>
   <button class="toggle-dialog" type="button" @click="{toggle()}">Toggle</button>
   <if condition="visible">
     <button class="close-btn" type="button" aria-label="{{strings.close}}">Close</button>
+    <test-localized-dialog label="Custom"></test-localized-dialog>
   </if>
 </template>

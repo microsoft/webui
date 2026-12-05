@@ -549,7 +549,16 @@ struct TemplateSectionMeta {
     /// Client event target element indices aligned to `events`.
     event_targets: Vec<usize>,
     refs: Vec<(String, usize)>,
+    child_uses: Vec<ChildElementUse>,
     ssr_layout: SsrLayout,
+}
+
+/// Build-time record of a custom-element instantiation inside one template
+/// section, including its explicitly bound props and dynamic binding indices.
+struct ChildElementUse {
+    tag_name: String,
+    bound_props: Vec<String>,
+    dynamic_props: Vec<(String, bool, usize)>,
 }
 
 impl TemplateSectionMeta {
@@ -897,20 +906,20 @@ fn generate_compiled_template_with_root_source(
     if options.emit_static_host && build_meta.has_primed_native_props {
         return Err(scriptless_client_property(tag_name).into());
     }
-    let (read_plan, reactive_triggers) =
-        if options.compile_hydration_reads && !build_meta.roots.is_empty() {
-            let compiled = hydration_reads::compile(tag_name, &meta)?;
-            for root in compiled.plan.roots.iter().filter(|root| root.reaches_event) {
-                build_meta.record(&root.key, true);
-            }
-            if compiled.plan.roots.is_empty() {
-                (None, None)
-            } else {
-                (Some(compiled.plan), Some(compiled.triggers))
-            }
-        } else {
-            (None, None)
-        };
+    let (read_plan, reactive_triggers) = if options.compile_hydration_reads
+        && (!build_meta.roots.is_empty() || meta_has_child_elements(&meta))
+    {
+        let compiled = hydration_reads::compile(tag_name, &meta)?;
+        for root in compiled.plan.roots.iter().filter(|root| root.reaches_event) {
+            build_meta.record(&root.key, true);
+        }
+        let plan = (!compiled.plan.roots.is_empty()).then_some(compiled.plan);
+        let triggers = (plan.is_some() || !compiled.triggers.child_uses.is_empty())
+            .then_some(compiled.triggers);
+        (plan, triggers)
+    } else {
+        (None, None)
+    };
     let (template_json, lazy_templates) =
         emit_compiled_template_payload(html_content, &meta, &build_meta.roots, options);
     Ok(CompiledTemplatePayload {
@@ -920,6 +929,10 @@ fn generate_compiled_template_with_root_source(
         reactive_read_triggers: reactive_triggers,
         lazy_templates,
     })
+}
+
+fn meta_has_child_elements(meta: &TemplateMeta) -> bool {
+    !meta.root.child_uses.is_empty() || meta.blocks.iter().any(|block| !block.child_uses.is_empty())
 }
 
 fn emit_compiled_template_payload(
@@ -1668,6 +1681,7 @@ fn compile_section(
         events: Vec::new(),
         event_targets: Vec::new(),
         refs: Vec::new(),
+        child_uses: Vec::new(),
         ssr_layout: SsrLayout::default(),
     };
 
@@ -3221,6 +3235,12 @@ fn parse_regular_tag(
     let binding_start = meta.attr_bindings.len();
     let event_start = meta.events.len();
     let mut binding_count = 0usize;
+    let is_custom = tag_name.contains('-');
+    let mut child_use = is_custom.then(|| ChildElementUse {
+        tag_name: tag_name.to_ascii_lowercase(),
+        bound_props: Vec::new(),
+        dynamic_props: Vec::new(),
+    });
 
     while cursor < body_bytes.len() {
         while cursor < body_bytes.len() && body_bytes[cursor].is_ascii_whitespace() {
@@ -3331,26 +3351,36 @@ fn parse_regular_tag(
 
         if let Some(bool_name) = name.strip_prefix('?') {
             if let Some(raw_value) = value.and_then(extract_single_handlebars) {
+                let attr_index = meta.attr_bindings.len();
                 meta.attr_bindings.push(CompiledAttrBinding::Boolean {
                     name: bool_name.to_string(),
                     condition: compile_condition_expr(&raw_value),
                 });
                 binding_count += 1;
+                if let Some(child) = &mut child_use {
+                    if !is_skipped_host_attr(bool_name) {
+                        record_child_prop(child, bool_name, false, Some(attr_index));
+                    }
+                }
             }
             continue;
         }
 
         if let Some(prop) = name.strip_prefix(':') {
             if let Some(raw_value) = value.and_then(extract_single_handlebars) {
-                if tag_name.contains('-') {
+                if is_custom {
                     // Strip the ':' prefix and convert to camelCase for the JS property name.
                     // The runtime uses el[name] = value directly — no conversion needed.
+                    let attr_index = meta.attr_bindings.len();
                     let prop_name = webui_protocol::attrs::attribute_to_camel(prop);
                     meta.attr_bindings.push(CompiledAttrBinding::Complex {
-                        name: prop_name,
+                        name: prop_name.clone(),
                         value: raw_value,
                     });
                     binding_count += 1;
+                    if let Some(child) = &mut child_use {
+                        record_child_prop_camel(child, prop_name, true, Some(attr_index));
+                    }
                 } else if let Some(spec) =
                     crate::native_property::resolve_native_property(tag_name, prop)
                 {
@@ -3379,6 +3409,7 @@ fn parse_regular_tag(
 
         if let Some(raw_value) = value {
             if let Some(parts) = parse_attr_parts(raw_value) {
+                let attr_index = meta.attr_bindings.len();
                 let is_simple =
                     parts.len() == 1 && matches!(parts.first(), Some(CompiledAttrPart::Dynamic(_)));
                 if is_simple {
@@ -3395,12 +3426,27 @@ fn parse_regular_tag(
                     });
                 }
                 binding_count += 1;
+                if let Some(child) = &mut child_use {
+                    if !is_skipped_host_attr(name) {
+                        record_child_prop(child, name, false, Some(attr_index));
+                    }
+                }
                 continue;
+            }
+        }
+
+        if let Some(child) = &mut child_use {
+            if !is_skipped_host_attr(name) {
+                record_child_prop(child, name, false, None);
             }
         }
 
         out.push(' ');
         out.push_str(raw_attr);
+    }
+
+    if let Some(child) = child_use {
+        meta.child_uses.push(child);
     }
 
     if binding_count == 1 {
@@ -3427,6 +3473,36 @@ fn parse_regular_tag(
     }
 
     Ok(Some((out, end + 1)))
+}
+
+fn is_skipped_host_attr(name: &str) -> bool {
+    matches!(name, "class" | "style" | "role" | "id" | "slot" | "part")
+        || name.starts_with("data-")
+        || name.starts_with("w-")
+}
+
+fn record_child_prop(
+    child: &mut ChildElementUse,
+    attr_name: &str,
+    is_complex: bool,
+    attr_index: Option<usize>,
+) {
+    let prop = webui_protocol::attrs::attribute_to_camel(attr_name);
+    record_child_prop_camel(child, prop, is_complex, attr_index);
+}
+
+fn record_child_prop_camel(
+    child: &mut ChildElementUse,
+    prop: String,
+    is_complex: bool,
+    attr_index: Option<usize>,
+) {
+    if !child.bound_props.contains(&prop) {
+        child.bound_props.push(prop.clone());
+    }
+    if let Some(idx) = attr_index {
+        child.dynamic_props.push((prop, is_complex, idx));
+    }
 }
 
 enum EventHandler {

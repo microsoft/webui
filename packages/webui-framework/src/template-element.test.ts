@@ -176,14 +176,19 @@ test('an unavailable inner scope shadows both an outer scope and component state
 });
 
 test('$hasStateRoot checks dotted path ownership on projected template state and partial scopes', () => {
+  const tag = 'test-partial-root-check';
+  registerTemplateData({
+    [tag]: { v: 6, h: '<p></p>', tr: ['strings'] },
+  });
   const host = new TemplateElement();
-  (host as unknown as { $templateState: Record<string, unknown> }).$templateState = {
+  (host as unknown as { localName: string }).localName = tag;
+  host['$applyInitialState']({
     strings: {
       close: 'Localized Close',
       compact: { length: 2048 },
       list: [{ id: 'a' }],
     },
-  };
+  });
   assert.equal(host.$hasStateRoot('strings'), true);
   assert.equal(host.$hasStateRoot('strings.close'), true);
   assert.equal(host.$hasStateRoot('strings.close.length'), true);
@@ -193,6 +198,10 @@ test('$hasStateRoot checks dotted path ownership on projected template state and
   assert.equal(host.$hasStateRoot('strings.title'), false);
   assert.equal(host.$hasStateRoot('strings.staticList'), false);
   assert.equal(host.$hasStateRoot('strings.toString'), false);
+
+  // Explicit $setTemplateState clears partiality so authoritative deletions apply.
+  host['$setTemplateState']('strings', {});
+  assert.equal(host.$hasStateRoot('strings.close'), true);
 
   const partialScope = {
     name: 'project', value: { id: 'p1' }, known: true, partial: true,
@@ -205,6 +214,63 @@ test('$hasStateRoot checks dotted path ownership on projected template state and
     name: 'item', value: { id: 'i1' }, known: true, partial: false,
   };
   assert.equal(host.$hasStateRoot('item.flagged', authoredScope), true);
+});
+
+test('$shouldApplyTemplateStateFromSSR honors existing host attributes including kebab-case names', () => {
+  const tag = 'test-attr-precedence-check';
+  registerTemplateData({
+    [tag]: { v: 6, h: '<p></p>', tr: ['label', 'itemLabel', 'strings'] },
+  });
+  const host = new TemplateElement();
+  (host as unknown as { localName: string }).localName = tag;
+  host.setAttribute('label', 'Local');
+  host.setAttribute('item-label', 'Local Item');
+  host['$applyInitialState']({
+    label: 'Global',
+    itemLabel: 'Global Item',
+    strings: { close: 'Close' },
+  });
+  assert.equal(host.$resolveValue('label'), undefined);
+  assert.equal(host.$resolveValue('itemLabel'), undefined);
+  assert.equal(host.$resolveValue('strings.close'), 'Close');
+});
+
+test('targeted reactive flush updates when a partial root exists even if an optional leaf is absent', () => {
+  const tag = 'test-optional-leaf-flush';
+  registerTemplateData({
+    [tag]: { v: 6, h: '<p></p>', tr: ['strings'] },
+  });
+  const host = new TemplateElement();
+  (host as unknown as { localName: string }).localName = tag;
+  host['$applyInitialState']({ strings: { close: 'Close' } });
+  // Strict partial check rejects unprojected sibling during hydration/reconnect.
+  assert.equal(host.$hasStateRoot('strings.suffix'), false);
+  // During a targeted reactive flush (e.g. deferred host with $guardUnknownState),
+  // root presence is sufficient so genuinely absent optional leaves never freeze updates.
+  let seenDuringFlush: boolean | undefined;
+  let seenMissingRoot: boolean | undefined;
+  (host as unknown as {
+    $ready: boolean;
+    $root: Record<string, unknown>;
+    $guardUnknownState: boolean;
+    $pathIndex: Map<string, Record<string, unknown>>;
+    $updateInstance: () => void;
+  }).$ready = true;
+  (host as unknown as { $root: Record<string, unknown> }).$root = {
+    texts: [], attrs: [], conds: [], repeats: [],
+  };
+  (host as unknown as { $guardUnknownState: boolean }).$guardUnknownState = true;
+  (host as unknown as { $pathIndex: Map<string, Record<string, unknown>> }).$pathIndex = new Map([
+    ['count', { texts: [], attrs: [], conds: [], repeats: [] }],
+  ]);
+  (host as unknown as { $updateInstance: () => void }).$updateInstance = () => {
+    seenDuringFlush = host.$hasStateRoot('strings.suffix');
+    seenMissingRoot = host.$hasStateRoot('serverOnly');
+  };
+  (host as unknown as Record<symbol, (p: string) => void>)[Symbol.for('microsoft.webui.requestUpdate')]('count');
+  (host as unknown as Record<symbol, () => void>)[Symbol.for('microsoft.webui.flushUpdates')]();
+  assert.equal(seenDuringFlush, true);
+  assert.equal(seenMissingRoot, false);
 });
 
 for (const wildcard of [false, true]) {
