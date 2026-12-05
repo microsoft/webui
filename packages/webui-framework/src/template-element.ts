@@ -756,30 +756,32 @@ export class TemplateElement extends HTMLElement {
   ): void {
     // Auto-detect shadow vs light DOM
     const shadow = this.shadowRoot;
-    const wantShadow = !!shadow || !!meta.sd;
+    const renderShadow = shadow ?? (meta.sd
+      ? this.attachShadow({
+          mode: 'open',
+          delegatesFocus: !!(meta.sd & 2),
+          referenceTarget: meta.rt,
+        } as ShadowRootInit)
+      : null);
     const resetClientShadow = this.$resetClientShadow;
     this.$resetClientShadow = false;
     const remountStructuralTemplate = reconnecting &&
       ((meta.c?.length ?? 0) !== 0 || (meta.r?.length ?? 0) !== 0);
 
-    let root: ShadowRoot | HTMLElement;
-    let isSSR: boolean;
+    let root: ShadowRoot | HTMLElement = this;
+    let isSSR = false;
     let clientRoot: Element | DocumentFragment | null = null;
     let freshShadow = false;
 
     if (remountStructuralTemplate) {
-      const renderRoot = wantShadow
-        ? shadow ?? this.attachShadow({ mode: 'open' })
-        : this;
+      root = renderShadow ?? this;
       const retainedStyles: Element[] = [];
-      let child = renderRoot.firstElementChild;
+      let child = root.firstElementChild;
       while (child) {
         if (isComponentStyleMarker(child)) retainedStyles.push(child);
         child = child.nextElementSibling;
       }
-      renderRoot.replaceChildren(...retainedStyles);
-      root = renderRoot;
-      isSSR = false;
+      root.replaceChildren(...retainedStyles);
     } else if (shadow && !resetClientShadow) {
       // Shadow DOM SSR — declarative shadow root already has content
       root = shadow;
@@ -789,21 +791,14 @@ export class TemplateElement extends HTMLElement {
       // Only treat as SSR when the template does NOT explicitly declare
       // shadow DOM (meta.sd).  When meta.sd is set, existing children
       // are slot content from an SPA partial, not SSR output.
-      root = this;
       isSSR = true;
-    } else if (wantShadow) {
+    } else if (renderShadow) {
       // Shadow DOM client-created (or SPA partial with slot content).
       // Existing children are slot content — they stay in light DOM
       // and project through the template's <slot>.
       freshShadow = shadow === null;
-      const renderRoot = shadow ?? this.attachShadow({ mode: 'open' });
-      if (resetClientShadow) renderRoot.replaceChildren();
-      root = renderRoot;
-      isSSR = false;
-    } else {
-      // Light DOM client-created — populate from template (no shadow = no link issue)
-      root = this;
-      isSSR = false;
+      if (resetClientShadow) renderShadow.replaceChildren();
+      root = renderShadow;
     }
 
     // Styles are required even when a compiler-owned SSR host remains dormant.

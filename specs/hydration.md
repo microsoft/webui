@@ -378,7 +378,8 @@ resources deliver the same metadata as JSON.
 | `r` | Repeat blocks with `[collection, itemVar, blockRef, slot]`. |
 | `eg` | Event bindings grouped by event name, with handler argument specs and target paths. |
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
-| `sd` | Truthy when client-created instances should attach a shadow root. |
+| `sd` | Shadow DOM bitmask when client-created instances attach a shadow root: bit `0` (`1`) attaches an open shadow root, bit `1` (`2`) enables `delegatesFocus` (`3` = open shadow root with `delegatesFocus: true`). Omitted for Light DOM. |
+| `rt` | Optional static `ShadowRootInit.referenceTarget` element ID string forwarded to `attachShadow`. Omitted when absent. |
 | `re` | Root-level host events (attached to the host element; observe events targeted at the host itself plus anything bubbling to it - `composed` is required only to cross a shadow boundary). |
 | `v` | Required format `6`, shared by ordinary components and hostless sections (adds native live-property attribute kinds `4..6`). Missing or different versions are rejected. |
 | `tr`, `ta` | Component-level state roots and corresponding observed attributes. When `tr` is present and `ta` is absent, each uppercase ASCII letter after the first character in a root becomes a hyphen and its lowercase form. Registration validates these roots. The renderer derives names at element definition or when resolving an attribute against refreshed metadata. Irregular and non-ASCII mappings use explicit `ta`. |
@@ -803,9 +804,18 @@ authorization is remembered for the Document's response.
 Unwrapped components follow the build fallback: Shadow by default, or Light with
 `dom: "light"`. A sole bare top-level `<template>` explicitly selects Light and
 is unwrapped; a sole top-level `<template shadowrootmode="open">` always selects
-Shadow. The effective result is surfaced as `meta.sd`:
+Shadow. Static `shadowrootdelegatesfocus` and `shadowrootreferencetarget="<id>"`
+attributes on that top-level wrapper are preserved verbatim in SSR Declarative
+Shadow DOM and rejected at build time if dynamically bound, duplicated, invalid,
+or placed outside the wrapper. The effective result is surfaced as `meta.sd`
+(and optional `meta.rt`):
 
-- **Shadow DOM** (`meta.sd` truthy): SSR uses Declarative Shadow DOM. Client-created instances call `attachShadow({ mode: 'open' })`. Slot content stays in light DOM and projects through.
+- **Shadow DOM** (`meta.sd` truthy): SSR uses Declarative Shadow DOM.
+  Client-created instances (including structural reconnect remounts) call
+  `attachShadow({ mode: 'open', delegatesFocus: Boolean(meta.sd & 2), referenceTarget: meta.rt })`
+  for SSR/client parity; per WebIDL, browsers without `referenceTarget` support
+  ignore unknown dictionary members and treat `undefined` as absent. Slot
+  content stays in light DOM and projects through.
 - **Light DOM**: SSR renders children directly into the host. Client-created
   instances populate the host. Authored/global CSS is installed in the owning
   Document or ShadowRoot, and native `<slot>` is rejected at build time.

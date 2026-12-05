@@ -160,8 +160,14 @@ export interface TemplateMeta extends TemplateBlockMeta {
   rp?: string;
   /** Observed host attributes index-aligned with `tr`; omitted for derived names. */
   ta?: string[];
-  /** Compact shadow DOM flag - when present, client-created components use a shadow root. */
-  sd?: 1;
+  /**
+   * Compact Shadow DOM bitmask — when present, client-created components attach
+   * an open shadow root. Bit 0 (`1`) enables Shadow DOM; bit 1 (`2`) enables
+   * `delegatesFocus` (`3` = open shadow root with `delegatesFocus: true`).
+   */
+  sd?: 1 | 3;
+  /** Optional `ShadowRootInit.referenceTarget` ID forwarded to `attachShadow`. */
+  rt?: string;
   /** Internal compiler-owned dormant TemplateElement host flag. */
   th?: boolean | 1;
   /**
