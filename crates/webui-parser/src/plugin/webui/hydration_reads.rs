@@ -237,11 +237,12 @@ impl<'a> Compiler<'a> {
         &mut self,
         section: usize,
         condition: &'a webui_protocol::ConditionExpr,
+        reads_at_hydration: bool,
         reads: &mut Vec<ReadRef>,
     ) -> Option<()> {
         reads.clear();
         condition_plan::visit_read_paths(condition, |path, truthy| {
-            let Some(read) = self.read_ref(section, path, truthy, false) else {
+            let Some(read) = self.read_ref(section, path, truthy, reads_at_hydration) else {
                 return false;
             };
             if let Some(read) = read {
@@ -261,11 +262,23 @@ impl<'a> Compiler<'a> {
         for attr in &section.attr_bindings {
             match attr {
                 CompiledAttrBinding::Simple { value, .. }
-                | CompiledAttrBinding::Complex { value, .. } => {
+                | CompiledAttrBinding::Complex { value, .. }
+                | CompiledAttrBinding::NativeStringProp { value, .. } => {
                     self.read_ref(index, value, false, false)?;
                 }
                 CompiledAttrBinding::Boolean { condition, .. } => {
-                    self.add_condition(index, condition, &mut binding_reads)?;
+                    self.add_condition(index, condition, false, &mut binding_reads)?;
+                    if has_distinct_nodes(&binding_reads) {
+                        self.mixed_bindings.push(ReactiveMixedBinding {
+                            section: u32::try_from(index).ok()?,
+                            reads: binding_reads.clone(),
+                        });
+                    }
+                }
+                CompiledAttrBinding::NativeBoolProp {
+                    condition, prime, ..
+                } => {
+                    self.add_condition(index, condition, *prime, &mut binding_reads)?;
                     if has_distinct_nodes(&binding_reads) {
                         self.mixed_bindings.push(ReactiveMixedBinding {
                             section: u32::try_from(index).ok()?,
@@ -279,7 +292,7 @@ impl<'a> Compiler<'a> {
             }
         }
         for (position, (condition, block_index)) in section.conditionals.iter().enumerate() {
-            self.add_condition(index, condition, &mut binding_reads)?;
+            self.add_condition(index, condition, false, &mut binding_reads)?;
             self.conditionals.push(ReactiveConditionalEdge {
                 section: u32::try_from(index).ok()?,
                 child_section: u32::try_from(block_index + 1).ok()?,

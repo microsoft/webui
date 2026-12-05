@@ -124,6 +124,9 @@ import {
 import {
   ATTR_KIND_BOOLEAN,
   ATTR_KIND_COMPLEX,
+  ATTR_KIND_PROP_BOOL,
+  ATTR_KIND_PROP_BOOL_PRIME,
+  ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
 } from './element/types.js';
 import { templateHasRoot } from './template-roots.js';
@@ -388,11 +391,12 @@ function queuePendingParentState(
 /** Internal seam for compiler-owned hosts defined after a parent state write. */
 export function consumePendingParentState(
   element: Element,
+  unblock = true,
 ): PendingParentState | undefined {
   const pending = pendingParentStateByElement.get(element);
   if (pending) {
     pendingParentStateByElement.delete(element);
-    unblockRenderWork(element);
+    if (unblock && pending.replay) unblockRenderWork(element);
   }
   return pending;
 }
@@ -732,7 +736,6 @@ export class TemplateElement extends HTMLElement {
     const previous = observed ? renderWork?.enter(this) : undefined;
     try {
       this.$mountTemplate(meta, forceSSR, ssrState, hasBoundaryState, reconnecting);
-      if (this.$hydrated && !this.$deferredSSR) unblockRenderWork(this);
     } catch (error) {
       renderWork?.fail(this, error);
       if (!this.$hydrated && hasRenderWork(this, STYLE_WORK)) {
@@ -862,6 +865,7 @@ export class TemplateElement extends HTMLElement {
       this.$meta = meta;
       this.$hydrated = true;
       this.$ready = true;
+      unblockRenderWork(this);
       this.$syncAuthoredAttributes();
       if (isSSR && this.$deferredWrites) this.$replayDeferredWrites();
       if (isSSR && reconnecting) {
@@ -1009,6 +1013,7 @@ export class TemplateElement extends HTMLElement {
   $destroy(): void {
     const hasStyleGuard = hasRenderWork(this, STYLE_WORK);
     destroyRenderWork(this);
+    pendingParentStateByElement.delete(this);
     const shadowRoot = this.shadowRoot;
     if (
       (shadowRoot || hasStyleGuard) &&
@@ -1121,6 +1126,12 @@ export class TemplateElement extends HTMLElement {
   /** Return this instance's compiled component metadata when available. */
   protected $currentTemplateMetadata(): TemplateMeta | undefined {
     return this.$meta ?? this.$templateMeta();
+  }
+
+  /** True when deferred live writes are waiting to replay on activation. */
+  protected $hasDeferredWrites(): boolean {
+    return this.$deferredWrites !== undefined ||
+      pendingParentStateByElement.get(this)?.replay !== undefined;
   }
 
   /** @internal */
@@ -1381,12 +1392,13 @@ export class TemplateElement extends HTMLElement {
    * walks its own bindings. Parent values override page-wide bootstrap keys.
    */
   private $applyPendingParentState(replayAfterHydration: boolean): void {
-    const pending = consumePendingParentState(this);
+    const pending = consumePendingParentState(this, false);
     if (!pending) return;
 
     this.$applyInitialState(pending.values, true);
     const replay = pending.replay;
     if (replayAfterHydration && replay) {
+      if (this.$deferredSSR) blockRenderWork(this, 'hydration is deferred');
       const deferredWrites = this.$deferredWrites;
       if (deferredWrites) {
         for (const key of replay) deferredWrites.add(key);
@@ -1468,16 +1480,23 @@ export class TemplateElement extends HTMLElement {
    *
    * Includes synchronous render consequences, activated lazy regions, and
    * started DOM-gated mounts, but not unrelated later work, layout, or paint.
-   * Disconnect or destruction abandons pending waits without resuming them.
-   * Blocked affected work and genuine rendering failures still reject.
+   * Without a callback, disconnect, destruction, or loss of captured work
+   * abandons pending waits without resuming them. With a callback, the
+   * framework invokes `callback` only if the component stays connected in the
+   * same connection until delivery and resolves with its return value; if
+   * cancelled or disconnected, `callback` is skipped and the promise resolves
+   * `undefined`. Blocked affected work and genuine rendering failures still
+   * reject without invoking `callback`.
    */
-  $whenRendered(): Promise<void> {
+  $whenRendered(): Promise<void>;
+  $whenRendered<T>(callback: () => T): Promise<Awaited<T> | undefined>;
+  $whenRendered<T>(callback?: () => T): Promise<Awaited<T> | undefined | void> {
     const unavailable = this.$deferredSSR
       ? 'hydration is deferred'
       : !this.$hydrated || !this.$root
         ? 'the component has not mounted'
         : undefined;
-    return whenRendered(this, unavailable);
+    return whenRendered(this, unavailable, callback);
   }
 
   /** Reconcile authored state; false postpones hydration notification. */
@@ -1831,7 +1850,7 @@ export class TemplateElement extends HTMLElement {
       instance,
       meta,
       ssrElements,
-      true,
+      !this.$mountPhase,
     );
 
     if (meta.c || meta.r) {
@@ -2029,10 +2048,17 @@ export class TemplateElement extends HTMLElement {
         const entry = a[start + j];
         if (!entry) continue;
         const [name, kind, operand] = entry;
-        const field = kind === ATTR_KIND_BOOLEAN ? 'condition' : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
-        attrs[attrCount++] = { element, name, kind, scope, [field]: operand };
-        if (primeSSRComplexProperties && kind === ATTR_KIND_COMPLEX && this.$hasStateRoot(operand, scope)) {
-          writeComplexProperty(element, name, this.$resolveValue(operand, scope), false);
+        const field = kind === ATTR_KIND_BOOLEAN || kind >= ATTR_KIND_PROP_BOOL
+          ? 'condition'
+          : kind === ATTR_KIND_TEMPLATE ? 'parts' : 'path';
+        const binding: AttrBinding = { element, name, kind, scope, [field]: operand };
+        attrs[attrCount++] = binding;
+        if (
+          primeSSRComplexProperties
+          && (kind === ATTR_KIND_COMPLEX || kind === ATTR_KIND_PROP_BOOL_PRIME)
+          && bindingStateIsKnown(this, binding)
+        ) {
+          this.$patchAttr(binding, false);
         }
       }
     }
@@ -2147,17 +2173,22 @@ export class TemplateElement extends HTMLElement {
     updateBindings(this, bindings.repeats, updateRepeat, requireKnownState ? repeatStateIsKnown : undefined, gated);
   }
 
-  private $patchAttr(b: AttrBinding): void {
+  private $patchAttr(b: AttrBinding, replay = true): void {
     const { element: el, name, kind, path, parts, condition, scope } = b;
+    const value = condition ? evaluateCondition(condition, this.$conditionResolver(), scope)
+      : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
     if (kind === ATTR_KIND_COMPLEX) {
-      writeComplexProperty(el, name, this.$resolveValue(path!, scope), true);
+      writeComplexProperty(el, name, value, replay);
       return;
     }
-    const boolean = kind === ATTR_KIND_BOOLEAN;
-    const value = boolean ? evaluateCondition(condition!, this.$conditionResolver(), scope)
-      : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
-    const text = boolean ? value ? '' : null : value == null ? null : String(value);
-    if (boolean ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
+    if (kind >= ATTR_KIND_PROP_STRING) {
+      const next = condition ? value : String(value ?? '');
+      const target = el as unknown as Record<string, unknown>;
+      if (target[name] !== next) target[name] = next;
+      return;
+    }
+    const text = condition ? value ? '' : null : value == null ? null : String(value);
+    if (condition ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
     if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
       blockRenderWork(el, 'the component has not upgraded');
     }
@@ -2392,6 +2423,14 @@ export function writeComplexProperty(
   const target = element as unknown as Record<string | symbol, unknown>;
   const setStateKey = target[WEBUI_SET_STATE_KEY];
   if (typeof setStateKey === 'function') {
+    if (
+      !replayAfterHydration &&
+      !(element as TemplateElement)['$hydrated'] &&
+      !(element as TemplateElement)['$mountPhase']
+    ) {
+      queuePendingParentState(element, name, value, false);
+      return;
+    }
     if ((setStateKey as (key: string, value: unknown) => boolean).call(element, name, value)) {
       const flush = !batchingRender && (element as TemplateElement)[FLUSH_UPDATES];
       if (typeof flush === 'function') flush.call(element);

@@ -1,0 +1,21 @@
+<label>Text <input type="text" :value="{{text}}" :read-only="{{locked}}" @input="{onTextInput(e)}"></label>
+<label>Note <textarea :value="{{note}}" @input="{onNoteInput(e)}"></textarea></label>
+<label>Done <input type="checkbox" :checked="{{done}}" :indeterminate="{{mixed}}" @change="{onDoneChange(e)}"></label>
+<fieldset>
+  <legend>Group</legend>
+  <for each="group in groups">
+    <label>{{group}} <input type="radio" name="group" value="{{group}}" :checked="{{selectedGroup == group}}"></label>
+  </for>
+</fieldset>
+<label>Dynamic choice
+  <select aria-label="Dynamic choice">
+    <for each="choice in choices">
+      <option value="{{choice.value}}" :selected="{{choice.value == selected}}">{{choice.label}}</option>
+    </for>
+  </select>
+</label>
+<ext-demo-box :payload="{{payload}}"></ext-demo-box>
+<button @click="{applySelectedFirst()}">Select then add</button>
+<button @click="{applyChoicesFirst()}">Add then select</button>
+<button @click="{clearText()}">Clear text</button>
+<output aria-label="Revision">{{revision}}</output>

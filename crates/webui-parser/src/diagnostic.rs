@@ -216,6 +216,14 @@ pub mod codes {
     pub const MISSING_RENDER_RESERVATION: &str = "missing-render-reservation";
     /// A lazy-render intrinsic block-size estimate is malformed or misplaced.
     pub const INVALID_RENDER_RESERVATION: &str = "invalid-render-reservation";
+    /// A `:prop` binding names a property not supported on that native HTML element.
+    pub const UNSUPPORTED_NATIVE_PROPERTY: &str = "unsupported-native-property";
+    /// A native `:prop` binding has a missing or non-handlebars value.
+    pub const INVALID_NATIVE_PROPERTY: &str = "invalid-native-property";
+    /// A native `:prop` binding conflicts with another attribute or `<textarea>` body.
+    pub const CONFLICTING_NATIVE_PROPERTY: &str = "conflicting-native-property";
+    /// A scriptless component uses a client-only native property (such as `:indeterminate`) that has no SSR attribute.
+    pub const SCRIPTLESS_CLIENT_PROPERTY: &str = "scriptless-client-property";
 }
 
 /// A build-time template-authoring diagnostic.

@@ -31,6 +31,7 @@ import { evaluateCondition } from './template-conditions.js';
 import {
   ATTR_KIND_BOOLEAN,
   ATTR_KIND_COMPLEX,
+  ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
   hasNativeLiveProperty,
   type AttrBinding,
@@ -137,8 +138,9 @@ export function attrDiffersFromDom(b: AttrBinding, ctx: MismatchContext): boolea
     case ATTR_KIND_TEMPLATE:
       return (el.getAttribute(b.name) ?? '') !== ctx.resolveParts(b.parts!, b.scope);
     default: {
-      // Form-control properties diverge from their attribute after user
-      // interaction, so an attribute comparison would be misleading.
+      // Native live-property bindings and form-control properties can diverge
+      // from SSR after user interaction or have no HTML attribute equivalent.
+      if (b.kind >= ATTR_KIND_PROP_STRING) return false;
       if (
         (b.name === 'value' || b.name === 'checked' || b.name === 'selected')
         && hasNativeLiveProperty(el, b.name)

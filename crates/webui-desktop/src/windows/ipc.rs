@@ -461,16 +461,16 @@ impl WindowsIpc {
     #[cfg(feature = "local-server")]
     pub(super) fn arm_data_deadline(&self) -> Result<(), IpcError> {
         use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-        let deadline = self.data.borrow().next_deadline();
         // SAFETY: The owning STA manipulates only this window's reserved timer.
         let _ = unsafe { KillTimer(Some(self.hwnd), DATA_TIMER_ID) };
-        let Some(until) = deadline else { return Ok(()) };
-        let millis = until
-            .saturating_duration_since(std::time::Instant::now())
-            .as_millis()
-            .clamp(1, 5000);
-        let millis =
-            u32::try_from(millis).map_err(|_| super::ipc_policy::error(IpcErrorCode::Transport))?;
+        if self.document.borrow().epoch.closed {
+            return Ok(());
+        }
+        let Some(delay) = self.data.borrow().next_delay(std::time::Instant::now()) else {
+            return Ok(());
+        };
+        let millis = u32::try_from(delay.as_millis())
+            .map_err(|_| super::ipc_policy::error(IpcErrorCode::Transport))?;
         // SAFETY: HWND is live; the null callback routes WM_TIMER to the STA
         // window procedure with no cross-thread payload or callback pointer.
         if unsafe { SetTimer(Some(self.hwnd), DATA_TIMER_ID, millis, None) } == 0 {
@@ -485,7 +485,11 @@ impl WindowsIpc {
         if timer_id != DATA_TIMER_ID || !self.is_local() || self.document.borrow().epoch.closed {
             return;
         }
-        self.data.borrow_mut().expire(std::time::Instant::now());
+        let expired = self
+            .data
+            .borrow_mut()
+            .take_expired(std::time::Instant::now());
+        drop(expired);
         if self.arm_data_deadline().is_err() {
             self.transport_failed(IpcErrorCode::Transport);
         }
