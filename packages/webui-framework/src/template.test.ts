@@ -13,6 +13,7 @@ import {
   releaseSSRBootstrapState,
   type TemplateMeta,
 } from './template.js';
+import { TEMPLATE_META_VERSION } from './template-types.js';
 
 describe('compiled condition truthiness', () => {
   test('matches server scalar and collection semantics', () => {
@@ -40,13 +41,13 @@ describe('template registry helpers', () => {
       value: { __webui: { templates: {} } },
     });
     try {
-      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":6,"h":""}']) {
+      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":7,"h":""}']) {
         assert.throws(
           () => prepareAssetTemplateData({ invalid: JSON.parse(json) }),
           /Unsupported template metadata version/,
         );
       }
-      const current: TemplateMeta = { v: 5, h: '<p>Current</p>', tr: ['displayValue'] };
+      const current: TemplateMeta = { v: TEMPLATE_META_VERSION, h: '<p>Current</p>', tr: ['displayValue'] };
       prepareAssetTemplateData({ current });
       registerTemplateData({ current });
       assert.equal(getTemplate('current'), current);
@@ -64,14 +65,14 @@ describe('template registry helpers', () => {
       value: { __webui: { templates: {} } },
     });
     try {
-      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":2,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":6,"h":""}']) {
+      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":2,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":7,"h":""}']) {
         assert.throws(
           () => registerTemplateData({ invalid: JSON.parse(json) }),
           /Unsupported template metadata version/,
         );
         assert.equal(window.__webui!.templates!.invalid, undefined);
       }
-      registerTemplateData({ current: { v: 5, h: '<p>Current</p>' } });
+      registerTemplateData({ current: { v: TEMPLATE_META_VERSION, h: '<p>Current</p>' } });
       assert.equal(getTemplate('current')?.h, '<p>Current</p>');
     } finally {
       if (previous) Object.defineProperty(globalThis, 'window', previous);
@@ -81,7 +82,7 @@ describe('template registry helpers', () => {
 
   test('getTemplate returns registered metadata from window', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
-    const template: TemplateMeta = { v: 5, h: '<p>Hello</p>' };
+    const template: TemplateMeta = { v: TEMPLATE_META_VERSION, h: '<p>Hello</p>' };
 
     try {
       Object.defineProperty(globalThis, 'window', {
@@ -111,7 +112,7 @@ describe('template registry helpers', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const fn = (): boolean => true;
     const template: TemplateMeta = {
-      v: 5,
+      v: TEMPLATE_META_VERSION,
       h: '<p></p>',
       b: [{ h: '<span></span>' }],
       c: [[[fn, ['ready']], 0, [0, 0]]],
@@ -140,7 +141,7 @@ describe('template registry helpers', () => {
 
   test('registerTemplateData enumerates the template names once', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
-    const template: TemplateMeta = { v: 5, h: '<p>Hello</p>' };
+    const template: TemplateMeta = { v: TEMPLATE_META_VERSION, h: '<p>Hello</p>' };
     let enumerations = 0;
     const templates = new Proxy({ greeting: template }, {
       ownKeys(target) {
@@ -168,7 +169,7 @@ describe('template registry helpers', () => {
     const childCondition = (): boolean => false;
     const attributeCondition = (): boolean => true;
     const template: TemplateMeta = {
-      v: 5,
+      v: TEMPLATE_META_VERSION,
       h: '',
       c: [[[rootCondition, ['visible']], 0, [0, 0]]],
       b: [
@@ -206,10 +207,10 @@ describe('template registry helpers', () => {
       value: { __webui: { templates: registry } },
     });
     try {
-      const invalid = JSON.parse('{"v":4,"h":""}') as TemplateMeta;
+      const invalid = JSON.parse('{"v":5,"h":""}') as TemplateMeta;
       assert.throws(() => prepareAssetTemplateData({ invalid }), /Unsupported template metadata version/);
       assert.throws(
-        () => registerTemplateData({ valid: { v: 5, h: '' }, invalid }),
+        () => registerTemplateData({ valid: { v: TEMPLATE_META_VERSION, h: '' }, invalid }),
         /Unsupported template metadata version/,
       );
       assert.deepEqual(registry, {});
@@ -245,7 +246,7 @@ describe('template registry helpers', () => {
       });
 
       registerTemplateData(
-        { 'style-card': { v: 5, h: '<p>Styled</p>' } },
+        { 'style-card': { v: TEMPLATE_META_VERSION, h: '<p>Styled</p>' } },
         {
           version: 1,
           strategy: 'style',
@@ -274,7 +275,7 @@ describe('template registry helpers', () => {
   test('getTemplate loads inline condition plans from bootstrapped metadata', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const template = {
-      v: 5,
+      v: TEMPLATE_META_VERSION,
       h: '<p></p>',
       b: [{ h: '<span></span>' }],
       c: [[[[0], ['ready']], 0, [0, 0]]],
@@ -310,7 +311,7 @@ describe('template registry helpers', () => {
   test('independently registers early and late condition plans', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const template = (code: number): TemplateMeta => ({
-      v: 5,
+      v: TEMPLATE_META_VERSION,
       h: '<p></p>',
       b: [{ h: '<span></span>' }],
       c: [[[[code], ['ready']], 0, [0, 0]]],
@@ -363,7 +364,7 @@ describe('template registry helpers', () => {
           getElementById(id: string) {
             if (id !== 'webui-data') return null;
             return {
-              textContent: '{"inventory":"0c","state":{"title":"Hello"},"templates":{"greeting":{"v":5,"h":"<p></p>","b":[{"h":"<span></span>"}],"c":[[[[0],["ready"]],0,[0,0]]]}}}',
+              textContent: '{"inventory":"0c","state":{"title":"Hello"},"templates":{"greeting":{"v":6,"h":"<p></p>","b":[{"h":"<span></span>"}],"c":[[[[0],["ready"]],0,[0,0]]]}}}',
               remove() { removed = true; },
             };
           },
@@ -398,7 +399,7 @@ describe('template registry helpers', () => {
 
   test('releases one-shot SSR state without dropping template metadata', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
-    const template: TemplateMeta = { v: 5, h: '<p>Hello</p>' };
+    const template: TemplateMeta = { v: TEMPLATE_META_VERSION, h: '<p>Hello</p>' };
     try {
       Object.defineProperty(globalThis, 'window', {
         value: {

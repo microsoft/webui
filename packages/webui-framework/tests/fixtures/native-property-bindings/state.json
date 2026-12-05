@@ -1,0 +1,16 @@
+{
+  "text": "Initial text",
+  "note": "\nInitial note",
+  "locked": false,
+  "done": true,
+  "mixed": true,
+  "groups": ["Work", "Friends"],
+  "selectedGroup": "Work",
+  "choices": [
+    { "value": "alpha", "label": "Alpha" },
+    { "value": "beta", "label": "Beta" }
+  ],
+  "selected": "beta",
+  "payload": { "source": "ssr" },
+  "revision": 0
+}

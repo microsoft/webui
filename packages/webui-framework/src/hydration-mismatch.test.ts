@@ -8,6 +8,9 @@ import {
   ATTR_KIND_ATTRIBUTE,
   ATTR_KIND_BOOLEAN,
   ATTR_KIND_COMPLEX,
+  ATTR_KIND_PROP_BOOL,
+  ATTR_KIND_PROP_BOOL_PRIME,
+  ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
   type AttrBinding,
   type CondBinding,
@@ -122,6 +125,17 @@ describe('attrDiffersFromDom', () => {
     // #286: a child may hydrate before the parent assigns the complex prop.
     const b: AttrBinding = { element: fakeEl(), name: 'data', kind: ATTR_KIND_COMPLEX, path: 'obj' };
     assert.equal(attrDiffersFromDom(b, makeCtx({ obj: { a: 1 } })), false);
+  });
+
+  test('native live-property bindings never trigger hydration mismatch', () => {
+    const cases: AttrBinding[] = [
+      { element: fakeEl({}, '', 'input'), name: 'value', kind: ATTR_KIND_PROP_STRING, path: 'text' },
+      { element: fakeEl({}, '', 'input'), name: 'checked', kind: ATTR_KIND_PROP_BOOL, condition: cond(() => true) },
+      { element: fakeEl({}, '', 'input'), name: 'indeterminate', kind: ATTR_KIND_PROP_BOOL_PRIME, condition: cond(() => true) },
+    ];
+    for (const binding of cases) {
+      assert.equal(attrDiffersFromDom(binding, makeCtx({ text: 'x' })), false);
+    }
   });
 
   test('boolean attribute compares presence against the condition', () => {
