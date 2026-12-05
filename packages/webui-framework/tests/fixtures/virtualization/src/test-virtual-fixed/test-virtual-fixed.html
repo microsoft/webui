@@ -1,0 +1,20 @@
+<div class="vp" role="listbox" aria-label="Fixed Items">
+  <for each="item in fixedItems" virtual-row-size="40">
+    <div key="{{item.id}}" class="row" role="option" data-idx="{{item.idx}}" tabindex="-1">
+      <span class="label">{{item.label}}</span>
+      <input class="edit" value="{{item.label}}" />
+      <button class="pop-btn" popovertarget="pop-{{item.idx}}">Open</button>
+      <div id="pop-{{item.idx}}" popover>Popover {{item.idx}}</div>
+    </div>
+  </for>
+</div>
+<div class="pure-vp">
+  <for each="item in pureItems" virtual-row-size="32">
+    <div key="{{item.id}}" class="pure-row" data-idx="{{item.idx}}">{{item.label}}</div>
+  </for>
+</div>
+<div class="rem-vp">
+  <for each="item in pureItems" virtual-row-size="2.5rem">
+    <div key="{{item.id}}" class="rem-row" data-idx="{{item.idx}}">{{item.label}}</div>
+  </for>
+</div>

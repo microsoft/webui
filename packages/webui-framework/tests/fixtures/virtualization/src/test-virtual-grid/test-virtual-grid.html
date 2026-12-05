@@ -1,0 +1,5 @@
+<div class="vp" role="grid" aria-label="Matrix">
+  <for each="cell in gridCells" virtual-row-size="40" virtual-column-size="100" virtual-columns="20">
+    <div key="{{cell.id}}" class="gcell" role="gridcell" data-idx="{{cell.idx}}">{{cell.label}}</div>
+  </for>
+</div>

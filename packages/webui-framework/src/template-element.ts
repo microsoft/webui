@@ -510,6 +510,7 @@ export class TemplateElement extends HTMLElement {
   private $mountPhase = 0;
   private $deferredSSR = false;
   private $activatingDeferredSSR = false;
+  private $fallbackVirtualPending = false;
   /** True once a repeat produced an SSR item scope whose collection state is
    *  absent on the client. Only these instances need the per-binding
    *  scope-known walk in `$updateInstance`; authored components never set this,
@@ -848,7 +849,10 @@ export class TemplateElement extends HTMLElement {
 
       if (isSSR) {
         this.$root = this.$hydrate(root, meta);
-
+        if (this.$fallbackVirtualPending) {
+          this.$fallbackVirtualPending = false;
+          this.$updateInstance(this.$root);
+        }
       } else {
         clientRoot = createStagingRoot(this.ownerDocument, meta);
         this.$root = freshShadow && !meta.tx && !meta.a && !meta.c && !meta.r &&
@@ -870,6 +874,12 @@ export class TemplateElement extends HTMLElement {
         // template-only state the client never received.
         invalidateRawValues(this.$root);
         this.$updateInstance(this.$root, true);
+      }
+
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        if (hasVirtualPlans(meta) && !(this as { $virtualInstalled?: 1 }).$virtualInstalled) {
+          warnMissingVirtualRuntime(this.localName);
+        }
       }
 
       // SSR only: warn when a pre-ready write left an observable disagreeing
@@ -1854,7 +1864,7 @@ export class TemplateElement extends HTMLElement {
         root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkers,
       };
       if (meta.c) this.$hydrateConditions(instance, meta.c, context);
-      if (meta.r) this.$hydrateRepeats(instance, meta.r, context);
+      if (meta.r) this.$hydrateRepeats(instance, meta.r, context, meta.vp);
     }
 
     // Events + refs - this is the last phase that reads the resolved index.
@@ -1951,6 +1961,7 @@ export class TemplateElement extends HTMLElement {
     instance: TemplateInstance,
     repeats: NonNullable<TemplateBlockMeta['r']>,
     context: SSRHydrationContext,
+    virtualPlans?: TemplateBlockMeta['vp'],
   ): void {
     const { root: ssrRoot, index: ssrIndex, stale: staleMarkers } = context;
     const scope = instance.scope;
@@ -1968,18 +1979,30 @@ export class TemplateElement extends HTMLElement {
       const itemsArr = this.$resolveValue(collection, scope);
       const items = Array.isArray(itemsArr) ? itemsArr as unknown[] : [];
 
-      const itemMarkers = marker?.items ?? EMPTY_ARR;
+      let itemMarkers: readonly Comment[] = marker?.items ?? EMPTY_ARR;
       const endMarker = marker?.end ?? null;
+      let isVirtualFallback = false;
+      if (virtualPlans?.some(p => p.r === i)) {
+        isVirtualFallback = true;
+        for (let n = anchor.nextSibling; n && n !== endMarker; ) {
+          const next = n.nextSibling;
+          n.remove();
+          n = next;
+        }
+        itemMarkers = EMPTY_ARR;
+      }
 
       const container = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
       const count = blockMeta && anchor.parentNode ? itemMarkers.length : 0;
       const instances = new Array<TemplateInstance>(count);
+      const needsFullSync = isVirtualFallback && hasCollectionState && items.length > 0;
+      if (needsFullSync) this.$fallbackVirtualPending = true;
       const binding: RepeatBinding = {
         collection, itemVar, blockIndex,
         container,
         start: anchor,
         scope, owner: instance, instances,
-        synced: hasCollectionState,
+        synced: hasCollectionState && !needsFullSync,
         fixed: !hasRootStructuralSlot(blockMeta),
       };
       if (blockMeta && count > 0) {
@@ -2012,7 +2035,7 @@ export class TemplateElement extends HTMLElement {
 
       if (keyPath !== undefined) {
         binding.keyState = createRepeatKeyState(keyPath);
-        if (hasCollectionState) {
+        if (hasCollectionState && count > 0) {
           seedHydratedRepeatKeys(binding, items);
         }
       }
@@ -2563,6 +2586,26 @@ function patchRawText(binding: TextBinding, value: string, end: Comment): void {
 
 const defaultFinalizer = TemplateElement.prototype['$finalize'];
 const defaultUpdater = TemplateElement.prototype.$updateInstance;
+let warnedMissingVirtual = false;
+function hasVirtualPlans(meta: TemplateMeta): boolean {
+  if (meta.vp?.length) return true;
+  const blocks = meta.b;
+  if (blocks) {
+    for (let i = 0; i < blocks.length; i++) {
+      if (blocks[i].vp?.length) return true;
+    }
+  }
+  return false;
+}
+function warnMissingVirtualRuntime(tag: string): void {
+  if (warnedMissingVirtual) return;
+  warnedMissingVirtual = true;
+  console.warn(
+    `[WebUI] <${tag}> uses virtualized <for>, but ` +
+    "'@microsoft/webui-framework/virtual/fixed.js' was not imported before startRuntime(). " +
+    'Falling back to ordinary repeat rendering.',
+  );
+}
 
 function nearestHydrationBarrier(
   start: Element,

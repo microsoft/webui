@@ -58,6 +58,10 @@ const entries = {
   routedAssets: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; ${renderer} ${assetConsumer} new WebUIRouter().start();`,
   queryHelper: `export { parseQuery } from '@microsoft/webui-delivery/router.js';`,
   decoratorOnly: `export { observable } from '@microsoft/webui-framework';`,
+  virtualFixed: `import '@microsoft/webui-framework/virtual/fixed.js'; ${renderer}`,
+  virtualMeasured: `import '@microsoft/webui-framework/virtual/measured.js'; ${renderer}`,
+  virtualGrid: `import '@microsoft/webui-framework/virtual/grid.js'; ${renderer}`,
+  virtualRail: `import '@microsoft/webui-framework/virtual/rail.js'; ${renderer}`,
 };
 type Profile = keyof typeof entries;
 const bundles = new Map<Profile, Promise<Bundle>>();
@@ -193,9 +197,47 @@ test('production rendering excludes development diagnostics from every chunk', a
     'was compiled with',
     'so it hydrated eagerly instead',
     'but they are already installed in the opposite order',
+    'uses virtualized <for>',
   ]) {
     assert.equal(core.totalText.includes(diagnostic), false, `${diagnostic} is development-only`);
   }
+  excludes(core.inputs, [
+    'virtual/fixed.js', 'virtual/measured.js', 'virtual/grid.js', 'virtual/rail.js',
+  ]);
+});
+
+test('virtual subpaths are strictly opt-in and tree-shake unselected strategies', async () => {
+  const [core, vFixed, vMeasured, vGrid, vRail] = await Promise.all([
+    bundle('buffered'),
+    bundle('virtualFixed'),
+    bundle('virtualMeasured'),
+    bundle('virtualGrid'),
+    bundle('virtualRail'),
+  ]);
+  excludes(core.inputs, [
+    'virtual/fixed.js', 'virtual/measured.js', 'virtual/grid.js', 'virtual/rail.js',
+  ]);
+  assert.ok([...vFixed.inputs].some(input => input.endsWith('/virtual/fixed.js')));
+  excludes(vFixed.inputs, ['virtual/measured.js', 'virtual/grid.js', 'virtual/rail.js']);
+
+  assert.ok([...vMeasured.inputs].some(input => input.endsWith('/virtual/measured.js')));
+  excludes(vMeasured.inputs, ['virtual/grid.js', 'virtual/rail.js']);
+
+  assert.ok([...vGrid.inputs].some(input => input.endsWith('/virtual/grid.js')));
+  excludes(vGrid.inputs, ['virtual/measured.js', 'virtual/rail.js']);
+
+  assert.ok([...vRail.inputs].some(input => input.endsWith('/virtual/rail.js')));
+  excludes(vRail.inputs, ['virtual/measured.js', 'virtual/grid.js']);
+
+  // Keep each opt-in virtual subpath compact and bounded.
+  const fixedDelta = vFixed.initialBrotli - core.initialBrotli;
+  const measuredDelta = vMeasured.initialBrotli - vFixed.initialBrotli;
+  const gridDelta = vGrid.initialBrotli - vFixed.initialBrotli;
+  const railDelta = vRail.initialBrotli - vFixed.initialBrotli;
+  assert.ok(fixedDelta <= 9_400, `virtual/fixed.js adds ${fixedDelta} brotli bytes`);
+  assert.ok(measuredDelta <= 2_000, `virtual/measured.js adds ${measuredDelta} brotli bytes`);
+  assert.ok(gridDelta <= 3_000, `virtual/grid.js adds ${gridDelta} brotli bytes`);
+  assert.ok(railDelta <= 800, `virtual/rail.js adds ${railDelta} brotli bytes`);
 });
 
 test('component assets and routing reuse the normal bootstrap style engine', async () => {

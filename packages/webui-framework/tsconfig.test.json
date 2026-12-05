@@ -12,7 +12,11 @@
       "@microsoft/webui-framework/template-cache.js": ["./src/template-cache-entry.ts"],
       "@microsoft/webui-framework/lazy-hydration.js": ["./src/lazy-hydration-entry.ts"],
       "@microsoft/webui-framework/interaction-hydration.js": ["./src/interaction-hydration.ts"],
-      "@microsoft/webui-framework/streaming.js": ["./src/streaming-entry.ts"]
+      "@microsoft/webui-framework/streaming.js": ["./src/streaming-entry.ts"],
+      "@microsoft/webui-framework/virtual/fixed.js": ["./src/virtual/fixed.ts"],
+      "@microsoft/webui-framework/virtual/measured.js": ["./src/virtual/measured.ts"],
+      "@microsoft/webui-framework/virtual/grid.js": ["./src/virtual/grid.ts"],
+      "@microsoft/webui-framework/virtual/rail.js": ["./src/virtual/rail.ts"]
     },
     "lib": ["ESNext", "DOM"],
     "strict": true,

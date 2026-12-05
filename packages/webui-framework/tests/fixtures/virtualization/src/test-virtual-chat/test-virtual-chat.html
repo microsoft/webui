@@ -1,0 +1,5 @@
+<div class="vp" role="log" aria-live="off">
+  <for each="msg in chatMessages" virtual-estimate-size="44" virtual-anchor="end">
+    <div key="{{msg.id}}" class="msg" data-idx="{{msg.idx}}">{{msg.text}}</div>
+  </for>
+</div>

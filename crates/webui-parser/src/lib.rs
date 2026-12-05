@@ -24,6 +24,7 @@ pub mod plugin;
 mod route_parser;
 mod scoped_visits;
 mod suggest;
+pub(crate) mod virtual_repeat;
 
 pub use asset_filename::{
     AssetFileNameTemplate, AssetFileNameTemplateError, DEFAULT_ASSET_FILE_NAME_TEMPLATE,
@@ -35,6 +36,7 @@ pub use css_parser::CssParser;
 pub use diagnostic::{codes, Diagnostic, Severity};
 pub use error::{ParserError, Result};
 pub use handlebars_parser::HandlebarsParser;
+pub use virtual_repeat::VIRTUAL_BASE_CSS;
 pub use webui_tokens::CssFallbackChain;
 
 use crate::component_policy::{
@@ -81,6 +83,24 @@ fn structural_signal(value: impl AsRef<str>) -> WebUIFragment {
         format!("{STRUCTURAL_SIGNAL_PREFIX}{}", value.as_ref()),
         true,
     )
+}
+
+fn rfind_closing_template(html: &str) -> Option<usize> {
+    const NEEDLE: &[u8] = b"</template>";
+    let bytes = html.as_bytes();
+    if bytes.len() < NEEDLE.len() {
+        return None;
+    }
+    let mut i = bytes.len() - NEEDLE.len();
+    loop {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            return Some(i);
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
 }
 
 /// How an element affects the HTML insertion mode that decides whether an
@@ -755,6 +775,7 @@ enum ParseOp<'a> {
     /// has been parsed.
     RestoreBoundaryParentScope(Option<&'static str>),
     RestoreStyleSourceScope,
+    PopOpenElement,
     CompleteFor {
         parent: ParseContext,
         item: String,
@@ -762,6 +783,8 @@ enum ParseOp<'a> {
         fragment_id: String,
         named_definition: bool,
         previous_for_depth: usize,
+        previous_virtual_for_depth: usize,
+        virtual_config: Option<Box<webui_protocol::VirtualRepeatConfig>>,
     },
     CompleteIf {
         parent: ParseContext,
@@ -868,6 +891,23 @@ pub struct HtmlParser {
     /// Number of lexical `<for>` scopes in the current template. Boundaries in
     /// such scopes can occur repeatedly and therefore require an authored key.
     for_depth: usize,
+
+    /// Number of enclosing virtualized `<for>` scopes in the current template.
+    virtual_for_depth: usize,
+
+    /// Open native HTML elements in the current template parse for validating
+    /// virtualized `<for>` host containers and `#id` scroll roots.
+    open_elements: Vec<virtual_repeat::OpenElementInfo>,
+
+    /// True only while parsing a template whose source contains `virtual-`,
+    /// avoiding open-element allocations on ordinary templates.
+    track_open_elements: bool,
+
+    /// Fragment/component IDs that directly contain at least one virtualized `<for>`.
+    virtual_owners: HashSet<String>,
+
+    /// Shadow-DOM component IDs that emitted a `shadow_styles:` opening hook.
+    shadow_template_owners: Vec<String>,
 
     /// Number of runtime route-content scopes currently being parsed.
     route_depth: usize,
@@ -1594,6 +1634,11 @@ impl HtmlParser {
             boundary_ancestor_depth: 0,
             body_depth: 0,
             for_depth: 0,
+            virtual_for_depth: 0,
+            open_elements: Vec::new(),
+            track_open_elements: false,
+            virtual_owners: HashSet::new(),
+            shadow_template_owners: Vec::new(),
             route_depth: 0,
             foster_context_depth: 0,
             boundary_parent_scope: None,
@@ -1648,6 +1693,70 @@ impl HtmlParser {
     /// Check if a fragment ID has been parsed (exists in the fragment records).
     pub fn has_fragment(&self, fragment_id: &str) -> bool {
         self.fragment_records.contains_key(fragment_id)
+    }
+
+    /// Return true when any parsed template contains a virtualized `<for>`.
+    #[must_use]
+    pub fn has_virtual_repeat(&self) -> bool {
+        !self.virtual_owners.is_empty()
+    }
+
+    /// Fragment/component IDs that directly author a virtualized `<for>`.
+    #[must_use]
+    pub fn virtual_owners(&self) -> &HashSet<String> {
+        &self.virtual_owners
+    }
+
+    /// Pair every Shadow DOM template that emitted `shadow_styles:` with a
+    /// closing `shadow_virtual_styles` hook whenever the build contains any
+    /// virtualized `<for>`, so Light-DOM virtual lists rendered inside an
+    /// enclosing ShadowRoot always flush their spacer CSS before `</template>`.
+    #[cold]
+    #[inline(never)]
+    fn attach_shadow_virtual_style_hooks(&mut self) {
+        const SHADOW_VIRTUAL_SIGNAL: &str = "}}}webui:shadow_virtual_styles";
+        for owner in &self.shadow_template_owners {
+            let Some(list) = self.fragment_records.get_mut(owner) else {
+                continue;
+            };
+            let already_present = list.fragments.iter().any(|frag| {
+                matches!(
+                    frag.fragment.as_ref(),
+                    Some(Fragment::Signal(sig)) if sig.raw && sig.value == SHADOW_VIRTUAL_SIGNAL
+                )
+            });
+            if already_present {
+                continue;
+            }
+            let Some((frag_idx, split_pos)) =
+                list.fragments.iter().enumerate().rev().find_map(|(i, f)| {
+                    let Some(Fragment::Raw(raw)) = f.fragment.as_ref() else {
+                        return None;
+                    };
+                    rfind_closing_template(&raw.value).map(|pos| (i, pos))
+                })
+            else {
+                continue;
+            };
+            let tail_html = match list.fragments[frag_idx].fragment.as_mut() {
+                Some(Fragment::Raw(raw)) => raw.value.split_off(split_pos),
+                _ => continue,
+            };
+            let keep_prefix = matches!(
+                list.fragments[frag_idx].fragment.as_ref(),
+                Some(Fragment::Raw(raw)) if !raw.value.is_empty()
+            );
+            let insert_at = if keep_prefix {
+                frag_idx + 1
+            } else {
+                list.fragments.remove(frag_idx);
+                frag_idx
+            };
+            list.fragments
+                .insert(insert_at, structural_signal("shadow_virtual_styles"));
+            list.fragments
+                .insert(insert_at + 1, WebUIFragment::raw(tail_html));
+        }
     }
 
     /// Compute transitive boundary presence and conservative declaration
@@ -2509,6 +2618,12 @@ impl HtmlParser {
         }
         let previous_body_depth = std::mem::replace(&mut self.body_depth, 0);
         let previous_for_depth = std::mem::replace(&mut self.for_depth, 0);
+        let previous_virtual_for_depth = std::mem::replace(&mut self.virtual_for_depth, 0);
+        let previous_open_elements = std::mem::take(&mut self.open_elements);
+        let previous_track_open_elements = std::mem::replace(
+            &mut self.track_open_elements,
+            html_content.contains("virtual-"),
+        );
         let previous_route_depth = std::mem::replace(&mut self.route_depth, 0);
         let previous_foster_depth = std::mem::replace(&mut self.foster_context_depth, 0);
         let previous_parent_scope = self.boundary_parent_scope.take();
@@ -2526,6 +2641,9 @@ impl HtmlParser {
             result = self.finalize_boundary_metadata();
             if result.is_ok() {
                 self.finalize_outlet_warnings();
+                if !self.virtual_owners.is_empty() {
+                    self.attach_shadow_virtual_style_hooks();
+                }
             }
         }
 
@@ -2533,6 +2651,9 @@ impl HtmlParser {
         self.boundary_ancestor_depth = previous_boundary_ancestor_depth;
         self.body_depth = previous_body_depth;
         self.for_depth = previous_for_depth;
+        self.virtual_for_depth = previous_virtual_for_depth;
+        self.open_elements = previous_open_elements;
+        self.track_open_elements = previous_track_open_elements;
         self.route_depth = previous_route_depth;
         self.foster_context_depth = previous_foster_depth;
         self.boundary_parent_scope = previous_parent_scope;
@@ -2584,13 +2705,18 @@ impl HtmlParser {
     /// Add a for fragment, flushing raw buffer first
     fn add_for_fragment(
         &mut self,
-        item: String,
-        collection: String,
-        fragment_id: String,
+        loop_spec: (String, String, String),
+        virtual_config: Option<webui_protocol::VirtualRepeatConfig>,
         fragments: &mut Vec<WebUIFragment>,
     ) {
         self.flush_raw_buffer(fragments);
-        fragments.push(WebUIFragment::for_loop(item, collection, fragment_id));
+        let (item, collection, fragment_id) = loop_spec;
+        fragments.push(WebUIFragment::for_loop_with_virtual(
+            item,
+            collection,
+            fragment_id,
+            virtual_config,
+        ));
     }
 
     /// Add an if fragment, flushing raw buffer first
@@ -2874,6 +3000,9 @@ impl HtmlParser {
                     self.boundary_parent_scope = previous;
                 }
                 ParseOp::RestoreStyleSourceScope => self.opaque_style_source_scope = false,
+                ParseOp::PopOpenElement => {
+                    self.open_elements.pop();
+                }
                 ParseOp::CompleteFor {
                     parent,
                     item,
@@ -2881,8 +3010,11 @@ impl HtmlParser {
                     fragment_id,
                     named_definition,
                     previous_for_depth,
+                    previous_virtual_for_depth,
+                    virtual_config,
                 } => {
                     self.for_depth = previous_for_depth;
+                    self.virtual_for_depth = previous_virtual_for_depth;
                     self.flush_raw_buffer(fragments);
                     let for_fragment = std::mem::take(fragments);
                     *fragments = parent.fragments;
@@ -2900,7 +3032,11 @@ impl HtmlParser {
                         continue;
                     }
 
-                    self.add_for_fragment(item, collection, fragment_id, fragments);
+                    self.add_for_fragment(
+                        (item, collection, fragment_id),
+                        virtual_config.map(|cfg| *cfg),
+                        fragments,
+                    );
                 }
                 ParseOp::CompleteIf {
                     parent,
@@ -2985,6 +3121,35 @@ impl HtmlParser {
         if !element.is_void() {
             if element.close_end() > element.content_end() {
                 ops.push(ParseOp::EmitClose(element.name()));
+            }
+            if shadow_style_hook
+                && !self
+                    .shadow_template_owners
+                    .contains(&self.current_fragment_id)
+            {
+                self.shadow_template_owners
+                    .push(self.current_fragment_id.clone());
+            }
+            if self.track_open_elements {
+                let static_id = element
+                    .attr("id")
+                    .filter(|v| !v.is_empty() && !v.contains("{{"))
+                    .map(str::to_owned);
+                let static_role = element
+                    .attr("role")
+                    .filter(|v| !v.is_empty() && !v.contains("{{"))
+                    .map(str::to_owned);
+                let table_inner_range = element
+                    .name()
+                    .eq_ignore_ascii_case("table")
+                    .then(|| element.inner());
+                self.open_elements.push(virtual_repeat::OpenElementInfo {
+                    tag_name: element.name().to_string(),
+                    static_id,
+                    static_role,
+                    table_inner_range,
+                });
+                ops.push(ParseOp::PopOpenElement);
             }
             self.enter_foster_context(element.name(), ops);
             self.enter_boundary_parent_scope(element, ops);
@@ -3289,6 +3454,57 @@ impl HtmlParser {
 
         let named_id = validate_for_id(&self.current_fragment_id, &element.tag)
             .map_err(|error| locate_for_error(error, element))?;
+        let virtual_attrs =
+            virtual_repeat::parse_virtual_for_attrs(&self.current_fragment_id, &element.tag)
+                .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
+        let virtual_config = if let Some(attrs) = virtual_attrs {
+            let is_page_template = self.body_depth > 0
+                || self.route_depth > 0
+                || !self.current_fragment_id.contains('-')
+                || ((self.plugin.is_some() || !self.component_registry.is_empty())
+                    && !self.component_registry.contains(&self.current_fragment_id));
+            if is_page_template {
+                return Err(virtual_repeat::locate_virtual_error(
+                    virtual_repeat::page_level_virtual_error(&self.current_fragment_id).into(),
+                    element,
+                ));
+            }
+            if self.for_depth > 0 || named_id.is_some() || element.self_closing() {
+                return Err(virtual_repeat::locate_virtual_error(
+                    virtual_repeat::invalid_virtual_nesting_error(&self.current_fragment_id).into(),
+                    element,
+                ));
+            }
+            let body_html = &element.source()[element.inner()];
+            let row_table_cols = virtual_repeat::count_first_tr_cells(body_html);
+            let (container_kind, table_cols, is_aria_grid) =
+                virtual_repeat::classify_container_and_scroll_root(
+                    &self.current_fragment_id,
+                    &attrs,
+                    &self.open_elements,
+                    element.source(),
+                    row_table_cols,
+                )
+                .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
+            let analysis = virtual_repeat::analyze_virtual_body(
+                &self.current_fragment_id,
+                item,
+                body_html,
+                container_kind,
+                attrs.is_grid(),
+            )
+            .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
+            self.virtual_owners.insert(self.current_fragment_id.clone());
+            Some(Box::new(virtual_repeat::build_virtual_proto_config(
+                &attrs,
+                &analysis,
+                container_kind,
+                table_cols,
+                is_aria_grid,
+            )))
+        } else {
+            None
+        };
         let fragment_id = if let Some(id) = named_id {
             self.named_for_loops
                 .register(
@@ -3317,9 +3533,8 @@ impl HtmlParser {
         };
         if named_id.is_some() && element.self_closing() {
             self.add_for_fragment(
-                item.to_string(),
-                collection.to_string(),
-                fragment_id,
+                (item.to_string(), collection.to_string(), fragment_id),
+                None,
                 fragments,
             );
             return Ok(());
@@ -3330,7 +3545,11 @@ impl HtmlParser {
         };
 
         let previous_for_depth = self.for_depth;
+        let previous_virtual_for_depth = self.virtual_for_depth;
         self.for_depth += 1;
+        if virtual_config.is_some() {
+            self.virtual_for_depth += 1;
+        }
         ops.push(ParseOp::CompleteFor {
             parent,
             item: item.to_string(),
@@ -3338,6 +3557,8 @@ impl HtmlParser {
             fragment_id,
             named_definition: named_id.is_some(),
             previous_for_depth,
+            previous_virtual_for_depth,
+            virtual_config,
         });
         if named_id.is_some() {
             // A reference can render this body in a different HTML placement.
@@ -3584,6 +3805,12 @@ impl HtmlParser {
         }
         if self.in_boundary {
             return Err(self.nested_boundary_error(element));
+        }
+        if self.virtual_for_depth != 0 {
+            return Err(virtual_repeat::locate_virtual_error(
+                virtual_repeat::invalid_virtual_nesting_error(&self.current_fragment_id).into(),
+                element,
+            ));
         }
         if self.for_depth != 0 {
             return Err(self.boundary_in_repeat_error(element));
@@ -4161,6 +4388,16 @@ impl HtmlParser {
         for attr in attrs {
             let attr_name = attr.name;
             let attr_value = attr.value;
+            if attr_name == "virtual-sticky" {
+                if self.virtual_for_depth == 0 {
+                    return Err(virtual_repeat::invalid_virtual_sticky_error(
+                        &self.current_fragment_id,
+                    )
+                    .into());
+                }
+                self.add_raw_fragment(" data-wv-sticky");
+                continue;
+            }
             let is_property_binding = attr_name.starts_with(':')
                 && attr_value
                     .and_then(Self::extract_single_handlebars)

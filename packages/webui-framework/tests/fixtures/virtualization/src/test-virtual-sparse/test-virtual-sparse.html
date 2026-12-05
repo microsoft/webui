@@ -1,0 +1,9 @@
+<div class="vp">
+  <for each="row in sparseRows"
+    virtual-row-size="40"
+    virtual-count="{{sparseTotal}}"
+    virtual-start="{{sparseStart}}"
+    @virtual-range="{onRange(e)}">
+    <div key="{{row.id}}" class="srow" data-idx="{{row.idx}}" tabindex="-1">{{row.label}}</div>
+  </for>
+</div>

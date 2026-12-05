@@ -1,0 +1,9 @@
+.vp {
+  height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+.msg {
+  height: 44px;
+  box-sizing: border-box;
+}

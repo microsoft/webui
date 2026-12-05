@@ -189,6 +189,29 @@ impl<'a> Compiler<'a> {
                 self.node(symbol)?;
             }
         }
+        for plan in &section.virtual_plans {
+            if let Some(ct) = &plan.count_path {
+                self.read(index, ct, false, false)?;
+            }
+            if let Some(st) = &plan.start_path {
+                self.read(index, st, false, false)?;
+            }
+            if let Some(crate::virtual_repeat::VirtualColumns::Path(cp)) = &plan.columns {
+                self.read(index, cp, false, false)?;
+            }
+            if let Some((_, args)) = &plan.range_handler {
+                for arg in args {
+                    if let EventArg::Path(path) = arg {
+                        self.read(index, path, false, true)?;
+                    }
+                }
+            }
+            if let Some(sticky) = &plan.sticky_condition {
+                if let Some(repeat) = section.repeats.get(plan.repeat_index) {
+                    self.add_condition(repeat.block_index + 1, sticky)?;
+                }
+            }
+        }
         Some(())
     }
 
