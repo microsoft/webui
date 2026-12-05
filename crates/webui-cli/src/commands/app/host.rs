@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::config::{validate_relative, Project};
+use super::config::{host_path, validate_relative, Project};
 use super::process;
 use crate::commands::init::Server;
 use crate::commands::native::control::Stop;
@@ -30,12 +30,13 @@ pub(super) struct Record {
 
 fn command(project: &Project, program: &str) -> Result<Command> {
     let mut command = Command::new(program);
-    command.current_dir(&project.root);
+    let root = host_path(&project.root);
+    command.current_dir(root.as_ref());
     if matches!(project.config.server, Server::Go | Server::C | Server::Cpp) {
         sdk::configure(&mut command, &project.root)?;
     }
     if project.config.server == Server::Go {
-        command.env("WEBUI_APP_ROOT", &project.root);
+        command.env("WEBUI_APP_ROOT", root.as_ref());
     }
     Ok(command)
 }
@@ -47,9 +48,9 @@ pub(super) async fn check(project: &Project, stop: &mut Stop) -> Result<()> {
             let mut command = command(project, "cargo")?;
             command
                 .args(["check", "--all-targets", "--manifest-path"])
-                .arg(project.root.join(&project.config.manifest))
+                .arg(host_path(&project.root.join(&project.config.manifest)).as_ref())
                 .arg("--target-dir")
-                .arg(project.root.join("target"))
+                .arg(host_path(&project.root.join("target")).as_ref())
                 .args(["--color", "never"]);
             process::run(command, stop).await
         }
@@ -68,7 +69,7 @@ pub(super) async fn check(project: &Project, stop: &mut Stop) -> Result<()> {
             let mut command = command(project, "bun")?;
             command
                 .args(["build", "--target=bun", "--outdir"])
-                .arg(project.root.join(".webui/host/check"))
+                .arg(host_path(&project.root.join(".webui/host/check")).as_ref())
                 .arg(&project.config.host);
             process::run(command, stop).await
         }
@@ -90,11 +91,11 @@ pub(super) async fn build(project: &Project, stop: &mut Stop) -> Result<PathBuf>
             let mut command = command(project, "cargo")?;
             command
                 .args(["build", "--release", "--manifest-path"])
-                .arg(project.root.join(&project.config.manifest))
+                .arg(host_path(&project.root.join(&project.config.manifest)).as_ref())
                 .arg("--bin")
                 .arg(&project.config.target)
                 .arg("--target-dir")
-                .arg(project.root.join("target"))
+                .arg(host_path(&project.root.join("target")).as_ref())
                 .args([
                     "--message-format=json-render-diagnostics",
                     "--color",
@@ -106,10 +107,14 @@ pub(super) async fn build(project: &Project, stop: &mut Stop) -> Result<PathBuf>
             restore_go(project, stop).await?;
             let executable = executable_name(project, ".webui/host");
             let mut command = command(project, "go")?;
-            command.arg("build").arg("-o").arg(&executable).arg(format!(
-                "./{}",
-                project.config.host.to_string_lossy().replace('\\', "/")
-            ));
+            command
+                .arg("build")
+                .arg("-o")
+                .arg(host_path(&executable).as_ref())
+                .arg(format!(
+                    "./{}",
+                    project.config.host.to_string_lossy().replace('\\', "/")
+                ));
             process::run(command, stop).await?;
             executable
         }
@@ -120,7 +125,7 @@ pub(super) async fn build(project: &Project, stop: &mut Stop) -> Result<PathBuf>
                 .arg("build")
                 .arg(&project.config.manifest)
                 .args(["--configuration", "Release", "--output"])
-                .arg(&output);
+                .arg(host_path(&output).as_ref());
             process::run(command, stop).await?;
             output.join(format!("{}.dll", project.config.target))
         }
@@ -132,26 +137,28 @@ pub(super) async fn build(project: &Project, stop: &mut Stop) -> Result<PathBuf>
                 .manifest
                 .parent()
                 .unwrap_or_else(|| Path::new("."));
+            let build_host = host_path(&build);
+            let output_host = host_path(&output);
             let mut configure = command(project, "cmake")?;
             configure
                 .arg("-S")
-                .arg(project.root.join(source))
+                .arg(host_path(&project.root.join(source)).as_ref())
                 .arg("-B")
-                .arg(&build)
+                .arg(build_host.as_ref())
                 .arg("-DCMAKE_BUILD_TYPE=Release")
                 .arg(format!(
                     "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={}",
-                    output.display()
+                    output_host.display()
                 ))
                 .arg(format!(
                     "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE={}",
-                    output.display()
+                    output_host.display()
                 ));
             process::run(configure, stop).await?;
             let mut compile = command(project, "cmake")?;
             compile
                 .arg("--build")
-                .arg(&build)
+                .arg(build_host.as_ref())
                 .args(["--config", "Release", "--target"])
                 .arg(&project.config.target);
             process::run(compile, stop).await?;
@@ -222,20 +229,22 @@ pub(super) fn start(project: &Project) -> Result<process::Server> {
     {
         return Err(NativeError::Host("native executable or protocol changed since the last complete build; run webui app build".into()).into());
     }
+    let executable = host_path(&executable);
+    let root = host_path(&project.root);
     let mut command = match project.config.server {
         Server::Dotnet => {
             let mut command = command(project, "dotnet")?;
-            command.arg(executable);
+            command.arg(executable.as_ref());
             command
         }
         Server::Node | Server::Bun => {
             let mut command = command(project, project.config.server.name())?;
-            command.arg(executable);
+            command.arg(executable.as_ref());
             command
         }
         _ => {
-            let mut command = Command::new(executable);
-            command.current_dir(&project.root);
+            let mut command = Command::new(executable.as_ref());
+            command.current_dir(root.as_ref());
             if matches!(project.config.server, Server::Go | Server::C | Server::Cpp) {
                 sdk::configure(&mut command, &project.root)?;
             }
@@ -243,7 +252,7 @@ pub(super) fn start(project: &Project) -> Result<process::Server> {
         }
     };
     if project.config.server == Server::Go {
-        command.env("WEBUI_APP_ROOT", &project.root);
+        command.env("WEBUI_APP_ROOT", root.as_ref());
     }
     process::Server::start(command)
 }

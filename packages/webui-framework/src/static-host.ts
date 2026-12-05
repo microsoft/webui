@@ -92,6 +92,10 @@ function defineTemplateHost(tag: string, meta: TemplateMeta): void {
       return true;
     }
 
+    protected $didDeferSSRHydration(): void {
+      if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
+    }
+
     protected $shouldApplySSRBootstrapState(): boolean {
       return false;
     }
@@ -100,7 +104,7 @@ function defineTemplateHost(tag: string, meta: TemplateMeta): void {
     // a committed boundary alone must not wake a compiler-owned host — it
     // stays dormant until an explicit client state write, same as today.
     protected $shouldActivateOnBoundaryCommit(): boolean {
-      return false;
+      return this.$hasDeferredWrites();
     }
   }
 

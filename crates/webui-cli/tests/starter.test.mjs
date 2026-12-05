@@ -230,12 +230,20 @@ test('native development rebuilds atomic/nested edits, ignores outputs, and reco
   const next = path.join(root, 'web/home-page/atomic.html');
   await writeFile(next, original.replace('Make it yours:', 'Atomic native edit:'));
   await rename(next, home);
-  await waitFor(() => starts() === 2, host.output);
-  assert.match(await (await fetch(`http://127.0.0.1:${listener}`)).text(), /Atomic native edit:/);
+  await waitFor(async () => {
+    if (starts() < 2) return false;
+    try {
+      const response = await fetch(`http://127.0.0.1:${listener}`);
+      return response.ok && /Atomic native edit:/.test(await response.text());
+    } catch {
+      return false;
+    }
+  }, host.output);
+  const beforeNested = starts();
   const nested = path.join(root, 'web/home-page/nested/deep');
   await mkdir(nested, { recursive: true });
   await writeFile(path.join(nested, 'note.txt'), 'new nested directory');
-  await waitFor(() => starts() >= 3, host.output);
+  await waitFor(() => starts() > beforeNested, host.output);
   const count = starts();
   await writeFile(path.join(nested, 'note.txt'), 'nested edit');
   await waitFor(() => starts() > count, host.output);

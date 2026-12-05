@@ -22,8 +22,9 @@ interface Completion {
   renderRoot: Node;
   readonly jobs: Set<Work>;
   group?: Set<Completion>;
-  readonly resolve: () => void;
+  readonly resolve: (value?: unknown) => void;
   readonly reject: (error: unknown) => void;
+  callback: (() => unknown) | undefined;
   tasks: number;
   blockers?: Set<BlockedTarget>;
 }
@@ -85,6 +86,7 @@ export function forEachWeakElement<T extends Element, R extends WeakRef<T>>(
 
 export const UPDATE_WORK = 1;
 export const MOUNT_WORK = 2;
+export const STYLE_WORK = 4;
 export let observingRender = false;
 
 const gated = new Map<WorkElement, number>();
@@ -99,7 +101,13 @@ let retiring = false;
 
 function retireRenderObserver(): void {
   retiring = false;
-  if (!observingRender) renderState = undefined;
+  if (!observingRender && !renderState?.delivering) renderState = undefined;
+}
+
+function scheduleRetire(): void {
+  if (observingRender || retiring || renderState?.delivering) return;
+  retiring = true;
+  queueMicrotask(retireRenderObserver);
 }
 
 export function inScope(
@@ -225,6 +233,10 @@ function queueUnobservedWork(element: WorkElement, kind?: number): void {
   if (kind !== undefined) gated.set(element, (gated.get(element) ?? 0) | kind);
 }
 
+export function hasRenderWork(element: WorkElement, kind: number): boolean {
+  return gated.size !== 0 && ((gated.get(element) ?? 0) & kind) !== 0;
+}
+
 export function finishRenderWork(element: WorkElement, kind: number): void {
   const remaining = (gated.get(element) ?? 0) & ~kind;
   if (remaining) gated.set(element, remaining);
@@ -269,9 +281,29 @@ function destroyUnobservedWork(element: WorkElement): void {
   finishRender(element);
 }
 
-export function whenRendered(element: Element, unavailable?: string): Promise<void> {
+export function whenRendered(element: Element, unavailable?: string): Promise<void>;
+export function whenRendered<T>(
+  element: Element,
+  unavailable: string | undefined,
+  callback: () => T,
+): Promise<Awaited<T> | undefined>;
+export function whenRendered<T>(
+  element: Element,
+  unavailable?: string,
+  callback?: () => T,
+): Promise<Awaited<T> | undefined | void>;
+export function whenRendered<T>(
+  element: Element,
+  unavailable?: string,
+  callback?: () => T,
+): Promise<Awaited<T> | undefined | void> {
+  if (callback !== undefined && typeof callback !== 'function') {
+    return Promise.reject(new TypeError('Expected a function callback.'));
+  }
   // Each abandoned wait is independent so no shared promise retains callers.
-  if (!element.isConnected) return new Promise<void>(() => {});
+  if (!element.isConnected) {
+    return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
+  }
   if (unavailable) return Promise.reject(invalidState(element, unavailable));
   if (!renderState) {
     renderState = cachedState?.deref();
@@ -280,18 +312,32 @@ export function whenRendered(element: Element, unavailable?: string): Promise<vo
       cachedState = new WeakRef(renderState);
     }
   }
-  return renderState.complete(element);
+  return renderState.complete(element, callback) as Promise<Awaited<T> | undefined | void>;
 }
 
 function createRenderObserver() {
   let active: Set<Completion> | undefined;
   const completions = new Set<Completion>();
   const opening = new Set<Completion>();
+  let pendingCallbacks: Set<Completion> | undefined;
   const observersByWork = new WeakMap<Work, Set<Completion>>();
   // Execution is LIFO; destruction tombstones only the old generation's frames.
   const executing: Array<WorkElement | undefined> = [];
   let expectedRemovals: WeakMap<Work, Set<Completion>> | undefined;
   let removing: readonly Node[] | undefined;
+
+  function settleCallback(completion: Completion, run: boolean): void {
+    const callback = completion.callback;
+    completion.callback = undefined;
+    if (!pendingCallbacks?.delete(completion)) return;
+    try {
+      completion.resolve(run && callback && completion.root.isConnected ? callback() : undefined);
+    } catch (error) {
+      completion.reject(error);
+    } finally {
+      scheduleRetire();
+    }
+  }
 
   function release(completion: Completion, error?: { readonly value: unknown } | null): void {
     if (!completions.delete(completion)) return;
@@ -299,10 +345,6 @@ function createRenderObserver() {
     if (!observingRender) {
       observeRender(undefined);
       expectedRemovals = undefined;
-      if (!retiring) {
-        retiring = true;
-        queueMicrotask(retireRenderObserver);
-      }
     }
     opening.delete(completion);
     for (const work of completion.jobs) {
@@ -316,25 +358,41 @@ function createRenderObserver() {
     }
     completion.jobs.clear();
     completion.blockers?.clear();
-    // Teardown releases observation without resuming obsolete async effects.
-    if (error === null) return;
-    if (error) completion.reject(error.value);
-    else completion.resolve();
+    const callback = completion.callback;
+    // Teardown releases observation without resuming obsolete async effects;
+    // guarded callbacks skip invocation and settle to undefined so cleanup runs.
+    if (error !== undefined) {
+      completion.callback = undefined;
+      if (error) completion.reject(error.value);
+      else if (callback) completion.resolve(undefined);
+    } else if (callback) {
+      // Keep the completion cancellable until the microtask actually enters the
+      // callback so disconnects or same-turn reconnects in between still win.
+      (pendingCallbacks ??= new Set()).add(completion);
+      queueMicrotask(() => { settleCallback(completion, true); });
+      return;
+    } else {
+      completion.resolve();
+    }
+    scheduleRetire();
+  }
+
+  function rejectBlocked(completion: Completion): boolean {
+    if (!completion.blockers) return false;
+    for (const reference of completion.blockers) {
+      const element = reference.deref();
+      const state = element && blocked[1].get(element);
+      if (element && state === reference && within(element, completion)) {
+        release(completion, { value: invalidState(element, state.reason) });
+        return true;
+      }
+    }
+    return false;
   }
 
   function settle(completion: Completion): void {
     if (completion.jobs.size || opening.has(completion)) return;
-    if (completion.blockers) {
-      for (const reference of completion.blockers) {
-        const element = reference.deref();
-        const state = element && blocked[1].get(element);
-        if (element && state === reference && within(element, completion)) {
-          release(completion, { value: invalidState(element, state.reason) });
-          return;
-        }
-      }
-    }
-    release(completion);
+    if (!rejectBlocked(completion)) release(completion);
   }
 
   function include(element: WorkElement, completion: Completion, work: Work = element): void {
@@ -368,18 +426,6 @@ function createRenderObserver() {
 
   function cancelRenderScope(completion: Completion): void {
     release(completion, null);
-  }
-
-  function blockCompletion(
-    completion: Completion,
-    state: BlockedTarget,
-    element: Element,
-  ): void {
-    if (completion.tasks) {
-      (completion.blockers ??= new Set()).add(state);
-    } else {
-      release(completion, { value: invalidState(element, state.reason) });
-    }
   }
 
   function detach(element: WorkElement): void {
@@ -507,6 +553,11 @@ function createRenderObserver() {
         cancelRenderScope(completion);
       }
     }
+    if (pendingCallbacks) {
+      for (const completion of pendingCallbacks) {
+        if (completion.root === element) settleCallback(completion, false);
+      }
+    }
   }
 
   function destroyRenderWork(element: WorkElement): void {
@@ -549,15 +600,16 @@ function createRenderObserver() {
     removing = previous;
   }
 
-  function whenRendered(element: Element): Promise<void> {
+  function whenRendered(element: Element, callback?: () => unknown): Promise<unknown> {
     let completion!: Completion;
-    const promise = new Promise<void>((resolve, reject) => {
+    const promise = new Promise<unknown>((resolve, reject) => {
       completion = {
         root: element,
         renderRoot: element,
         jobs: new Set(),
         resolve,
         reject,
+        callback,
         tasks: 0,
       };
     });
@@ -580,14 +632,12 @@ function createRenderObserver() {
       }
       forEachWeakElement(blocked, (target, reference) => {
         if (within(target, completion)) {
-          blockCompletion(completion, reference, target);
-          if (!completions.has(completion)) return true;
+          (completion.blockers ??= new Set()).add(reference);
         }
-        return false;
       });
-      if (!completions.has(completion)) return promise;
       queueMicrotask(() => {
         opening.delete(completion);
+        if (!completion.tasks && rejectBlocked(completion)) return;
         settle(completion);
       });
     } catch (error) {
@@ -623,6 +673,7 @@ function createRenderObserver() {
     enroll, include, release, settle, cancel: cancelRenderScope, prune: pruneObservers, observers: observersByWork,
     get active() { return active; },
     set active(previous: Set<Completion> | undefined) { active = previous; },
+    get delivering() { return !!pendingCallbacks?.size; },
     enter: enterRenderWork, leave: leaveRenderWork, fail: failRenderWork,
     disconnect: disconnectRenderWork, destroy: destroyRenderWork, cancelRoot,
     remove: expectRenderRemoval, restoreRemoval: finishRenderRemoval, complete: whenRendered,
@@ -630,7 +681,7 @@ function createRenderObserver() {
   };
 
   function observeBlocked(element: Element, state: BlockedTarget): void {
-    // A write in a captured render can activate a dormant host synchronously.
+    // A write in a captured render or while enrollment is open can unblock synchronously.
     if (active) {
       for (const completion of active) {
         (completion.blockers ??= new Set()).add(state);
@@ -638,7 +689,7 @@ function createRenderObserver() {
     }
     for (const completion of opening) {
       if (!active?.has(completion) && within(element, completion)) {
-        blockCompletion(completion, state, element);
+        (completion.blockers ??= new Set()).add(state);
       }
     }
   }

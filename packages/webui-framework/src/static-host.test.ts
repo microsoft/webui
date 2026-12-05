@@ -370,4 +370,48 @@ describe('dormant template host runtime', () => {
     customElements.define(tag, authored);
     assert.equal(customElements.get(tag), authored);
   });
+
+  test('wakes a compiler-owned host when a live parent write was queued before upgrade, while staying dormant for SSR seeding', () => {
+    const seededTag = `static-seeded-before-upgrade-${Date.now()}`;
+    const liveTag = `static-live-before-upgrade-${Date.now()}`;
+    const meta: TemplateMeta = { v: 5, h: '<p></p>', th: 1, tr: ['message'], ta: ['message'] };
+    registerTemplate(seededTag, meta);
+    registerTemplate(liveTag, meta);
+
+    const seeded = new HTMLElement() as HTMLElement & { localName: string };
+    seeded.localName = seededTag;
+    writeComplexProperty(seeded, 'message', 'from SSR', false);
+
+    const live = new HTMLElement() as HTMLElement & { localName: string };
+    live.localName = liveTag;
+    writeComplexProperty(live, 'message', 'live update', true);
+
+    installTemplateElementRuntime();
+
+    const SeededCtor = registry.get(seededTag)!;
+    Object.setPrototypeOf(seeded, SeededCtor.prototype);
+    const seededHost = seeded as unknown as {
+      $didDeferSSRHydration(): void;
+      $shouldActivateOnBoundaryCommit(): boolean;
+      $activateDeferredSSR(): void;
+    };
+    let seededActivations = 0;
+    seededHost.$activateDeferredSSR = () => { seededActivations++; };
+    seededHost.$didDeferSSRHydration();
+    assert.equal(seededActivations, 0, 'SSR seeding must keep the static host dormant');
+    assert.equal(seededHost.$shouldActivateOnBoundaryCommit(), false);
+
+    const LiveCtor = registry.get(liveTag)!;
+    Object.setPrototypeOf(live, LiveCtor.prototype);
+    const liveHost = live as unknown as {
+      $didDeferSSRHydration(): void;
+      $shouldActivateOnBoundaryCommit(): boolean;
+      $activateDeferredSSR(): void;
+    };
+    let liveActivations = 0;
+    liveHost.$activateDeferredSSR = () => { liveActivations++; };
+    assert.equal(liveHost.$shouldActivateOnBoundaryCommit(), true);
+    liveHost.$didDeferSSRHydration();
+    assert.equal(liveActivations, 1, 'a pre-upgrade live write must wake the static host on upgrade');
+  });
 });

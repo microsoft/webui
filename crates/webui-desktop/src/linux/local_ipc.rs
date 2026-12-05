@@ -529,25 +529,25 @@ impl GtkLocalIpc {
         if let Some(source) = self.data_timer.borrow_mut().take() {
             source.remove();
         }
-        let Some(until) = self.data.borrow().next_deadline() else {
+        if self.epoch.get().closed {
+            return;
+        }
+        let Some(delay) = self.data.borrow().next_delay(Instant::now()) else {
             return;
         };
         let navigation = self.epoch.get().navigation;
         let weak = Rc::downgrade(self);
-        let source = glib::timeout_add_local_once(
-            until
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1)),
-            move || {
-                let Some(state) = weak.upgrade().filter(|state| state.is_current(navigation))
-                else {
-                    return;
-                };
-                state.data_timer.borrow_mut().take();
-                state.data.borrow_mut().expire(Instant::now());
+        let source = glib::timeout_add_local_once(delay, move || {
+            let Some(state) = weak.upgrade().filter(|state| state.is_current(navigation)) else {
+                return;
+            };
+            state.data_timer.borrow_mut().take();
+            let expired = state.data.borrow_mut().take_expired(Instant::now());
+            drop(expired);
+            if state.is_current(navigation) {
                 state.arm_data_deadline();
-            },
-        );
+            }
+        });
         *self.data_timer.borrow_mut() = Some(source);
     }
 

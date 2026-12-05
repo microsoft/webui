@@ -56,6 +56,8 @@ interface DeferredContentCallbacks {
   readonly hasAuthorHydrationLifecycle?: boolean;
   readonly run?: (append: () => void) => void;
   readonly failed?: (error: Error) => void;
+  readonly guarded?: () => void;
+  readonly settled?: () => void;
 }
 
 /**
@@ -147,8 +149,20 @@ const STYLESHEET_PREPARATION_TIMEOUT_MS = 3_000;
 const SPECULATIVE_PRELOAD_TTL_MS = 3_000;
 const GUARD_CSS =
   '@layer{:host{transition:none!important;visibility:hidden!important}}';
+type ComponentGuardCancel = () => void;
+/** `state`: 0 = started, 1 = ended (other guards remain), 2 = ended (last guard). */
+type LinkGuardHook = (host: HTMLElement, state: number, error?: Error) => void;
+
+let onLinkGuard: LinkGuardHook | undefined;
+
+/** Wire Link visibility-guard notifications into render completion. */
+export function setLinkGuardHook(hook?: LinkGuardHook): void {
+  onLinkGuard = hook;
+}
+
 const templateLinkStyles = new WeakMap<TemplateBlockMeta, TemplateLinkStyleState>();
 const activeStyleMounts = new WeakMap<ShadowRoot, (discardRoot?: boolean) => void>();
+const activeComponentGuards = new WeakMap<HTMLElement, ComponentGuardCancel[]>();
 const authorStyleTemplates = new WeakMap<TemplateMeta, boolean>();
 /**
  * Per-Document state for compiler-owned component links, keyed by resolved
@@ -381,31 +395,51 @@ export function installComponentLinkStyles(
   const listeners = new Array<EventListener>(links.length);
   let remaining = 0;
   let cancelled = false;
+  let tracked = false;
 
-  const cleanup = (): void => {
+  const reveal = (error?: Error, aborted?: boolean): void => {
+    if (cancelled) return;
+    cancelled = true;
     for (let i = 0; i < links.length; i++) {
       removeLinkListener(links[i], listeners[i]);
     }
     releasePreloads();
-  };
-  const reveal = (): void => {
-    if (cancelled) return;
-    cancelled = true;
-    cleanup();
+    let state = 1;
+    if (tracked && !aborted) {
+      const list = activeComponentGuards.get(host);
+      const index = list ? list.indexOf(cancel) : -1;
+      if (index >= 0) list!.splice(index, 1);
+      if (!list?.length) {
+        activeComponentGuards.delete(host);
+        state = 2;
+      }
+    }
     guard.release();
+    if (tracked && !aborted) onLinkGuard?.(host, state, error);
+  };
+  const cancel = (): void => { reveal(undefined, true); };
+  const fail = (index: number): void => {
+    reveal(reportStylesheetFailure(host, links[index].href));
+  };
+  const complete = (preloadErrored: boolean): void => {
+    if (cancelled) return;
+    if (!preloadErrored) {
+      authorizeLoadedLinks(links, records, timingStartedAt);
+      // Still hidden by the guard, so switching to the shared sheet is
+      // never visible. Author code may have adopted sheets meanwhile, so
+      // the list is read and preserved.
+      if (share) shareLoadedLinks(root, links, records, flags & ~COMPONENT_ROOT_FRESH);
+    }
+    reveal();
   };
   const finish = (): void => {
     if (cancelled || remaining !== 0) return;
+    if (pendingPreloads.length === 0) {
+      complete(false);
+      return;
+    }
     void Promise.all(pendingPreloads).then(results => {
-      if (cancelled) return;
-      if (!results.some(result => result !== undefined)) {
-        authorizeLoadedLinks(links, records, timingStartedAt);
-        // Still hidden by the guard, so switching to the shared sheet is
-        // never visible. Author code may have adopted sheets meanwhile, so
-        // the list is read and preserved.
-        if (share) shareLoadedLinks(root, links, records, flags & ~COMPONENT_ROOT_FRESH);
-      }
-      reveal();
+      complete(results.some(result => result !== undefined));
     });
   };
   const settle = (index: number): void => {
@@ -422,7 +456,19 @@ export function installComponentLinkStyles(
       continue;
     }
     remaining += 1;
-    listeners[i] = addLinkListener(links[i], i, settle, reveal);
+    listeners[i] = addLinkListener(links[i], i, settle, fail);
+  }
+  if (remaining === 0 && pendingPreloads.length === 0) {
+    complete(false);
+    return;
+  }
+  tracked = true;
+  const list = activeComponentGuards.get(host);
+  if (list) {
+    list.push(cancel);
+  } else {
+    activeComponentGuards.set(host, [cancel]);
+    onLinkGuard?.(host, 0);
   }
   if (remaining === 0) finish();
 }
@@ -521,17 +567,7 @@ export function installTemplateLinkStyles(
       state.descriptors.length === links.length
         ? state.results?.[index]
         : undefined;
-    const href = result?.href || links[index].href;
-    const message = `[WebUI] Stylesheet "${href}" failed to load for <${host.localName}>.`;
-    const reason = result?.reason ? ` Constructable preparation failed: ${result.reason}.` : '';
-    console.error(
-      `${message}${reason} ` +
-      'The component will continue with its native stylesheet links and may be unstyled.',
-    );
-    deferredCallbacks?.failed?.(new Error(
-      `${message} Check the stylesheet URL and its network or CSP failure.`,
-    ));
-    finishMount(false);
+    finishMount(false, reportStylesheetFailure(host, result?.href || links[index].href, result?.reason));
   };
 
   const tryAdoptNativeSheets = (): void => {
@@ -607,11 +643,15 @@ export function installTemplateLinkStyles(
     return true;
   }
 
-  function finishMount(reconcileLinks: boolean): void {
-    if (deferredCallbacks?.run) {
-      deferredCallbacks.run(() => commitMount(reconcileLinks));
-    } else {
+  function finishMount(reconcileLinks: boolean, failure?: Error): void {
+    const finish = (): void => {
+      if (failure) deferredCallbacks?.failed?.(failure);
       commitMount(reconcileLinks);
+    };
+    if (deferredCallbacks?.run) {
+      deferredCallbacks.run(finish);
+    } else {
+      finish();
     }
   }
 
@@ -647,6 +687,7 @@ export function installTemplateLinkStyles(
     ) {
       tryAdoptNativeSheets();
     }
+    deferredCallbacks?.settled?.();
   }
 
   const cancel = (discardRoot = false): void => {
@@ -658,6 +699,7 @@ export function installTemplateLinkStyles(
     removeStylesheetPreloads(state);
     if (discardRoot) root.replaceChildren();
     clearActiveMount();
+    if (!discardRoot) deferredCallbacks?.settled?.();
   };
   activeStyleMounts.set(root, cancel);
 
@@ -665,6 +707,7 @@ export function installTemplateLinkStyles(
   guardStyle = guard.style;
   releaseGuard = guard.release;
   deferContent = !guard.effective;
+  deferredCallbacks?.guarded?.();
   for (let i = 0; i < links.length; i++) {
     if (settled[i] !== 0) continue;
     armLink(i);
@@ -676,9 +719,17 @@ export function installTemplateLinkStyles(
   return deferContent;
 }
 
-/** Cancel a pending Link-mode mount before its template instance is destroyed. */
-export function cancelTemplateLinkStyleMount(root: ShadowRoot): boolean {
-  const cancel = activeStyleMounts.get(root);
+/** Cancel pending Link-mode guards and mounts before a host is destroyed. */
+export function cancelTemplateLinkStyleMount(
+  root: ShadowRoot | null,
+  host?: HTMLElement,
+): boolean {
+  const list = host ? activeComponentGuards.get(host) : undefined;
+  if (list) {
+    activeComponentGuards.delete(host!);
+    for (let i = 0; i < list.length; i++) list[i]();
+  }
+  const cancel = root ? activeStyleMounts.get(root) : undefined;
   if (!cancel) return false;
   cancel(true);
   return true;
@@ -1295,8 +1346,24 @@ function adoptPreparedSheets(
   const current = (flags & COMPONENT_ROOT_FRESH) !== 0 ? undefined : root.adoptedStyleSheets;
   let next = sheets;
   if (current?.length) {
-    const kept = current.filter(sheet => !sheets.includes(sheet));
-    next = (flags & COMPONENT_LINKS_APPEND) !== 0 ? [...kept, ...sheets] : [...sheets, ...kept];
+    const append = (flags & COMPONENT_LINKS_APPEND) !== 0;
+    const curLen = current.length;
+    next = append ? [] : sheets.slice();
+    for (let i = 0; i < curLen; i++) {
+      const sheet = current[i];
+      if (!sheets.includes(sheet)) next.push(sheet);
+    }
+    if (append) next.push(...sheets);
+    if (next.length === curLen) {
+      let same = true;
+      for (let i = 0; i < curLen; i++) {
+        if (next[i] !== current[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return true;
+    }
   }
   try {
     root.adoptedStyleSheets = next;
@@ -1534,6 +1601,19 @@ function isReferrerPolicy(value: string): value is ReferrerPolicy {
     value === 'strict-origin-when-cross-origin' ||
     value === 'unsafe-url'
   );
+}
+
+function reportStylesheetFailure(
+  host: HTMLElement,
+  href: string,
+  reason?: string,
+): Error {
+  const message = `[WebUI] Stylesheet "${href}" failed to load for <${host.localName}>.`;
+  console.error(
+    `${message}${reason ? ` Constructable preparation failed: ${reason}.` : ''} ` +
+    'The component will continue with its native stylesheet links and may be unstyled.',
+  );
+  return new Error(`${message} Check the stylesheet URL and its network or CSP failure.`);
 }
 
 function ignorePromiseResults(): void {}

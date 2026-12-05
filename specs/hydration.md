@@ -76,9 +76,11 @@ the captured value, including while the element remains detached.
 
 ### Affected-render completion
 
-`TemplateElement.$whenRendered(): Promise<void>` is the only public rendering
-control. Reactive update requests and synchronous host flushes use internal
-symbols, not public `$update` or `$flushUpdates` methods.
+`TemplateElement.$whenRendered(callback?)` is the only public rendering
+control (`Promise<void>` without a callback, or
+`Promise<Awaited<T> | undefined>` with a guarded post-render callback).
+Reactive update requests and synchronous host flushes use internal symbols,
+not public `$update` or `$flushUpdates` methods.
 
 A shared FIFO scheduler drains ready component updates and their synchronous
 consequences within one microtask. Later application microtasks do not
@@ -132,24 +134,36 @@ event with affected-descendant completion.
 Untouched dormant descendants do not participate. Seeding a child's property
 from an SSR parent is not pending render work: the server has already rendered
 that DOM. Live writes that remain blocked on hydration, streaming, definitions,
-or templates reject instead of succeeding partially. Check blockers raised
-during a captured render after that render can finish synchronous activation
-and insertion. Started stylesheet-gated DOM
-mounts participate even if they started before the request. Carry render
-membership through their reconciliation/append callbacks and report explicit
-load/error/cancellation outcomes. A link failure may preserve native-link
-fallback rendering while rejecting the boundary. This does not impose a
-resource deadline or wait for all CSS on the page.
+or templates reject instead of succeeding partially. Check blockers observed
+while enrollment is open or during a captured render after that turn or render
+can finish synchronous activation, barrier release, and insertion. Started stylesheet-gated DOM mounts and framework visibility-guarded component
+stylesheet installations participate even if they started before the request,
+so completion never resolves while a framework visibility guard hides an
+affected host. Carry render membership through their reconciliation/append
+callbacks and report explicit load/error/cancellation outcomes; already-adopted
+or synchronously settled stylesheets allocate no pending render work. A link
+failure may preserve native-link fallback rendering while releasing the guard
+and rejecting the boundary. This does not impose a resource deadline or wait
+for all CSS on the page.
 
-Structural disposal retires removed descendant jobs. Root disconnection or
-explicit root destruction abandons that root's pending boundaries without
-fulfillment or rejection, including on same-stack reconnect. Calls made while
-disconnected return independent pending promises without starting observation.
-Reconnection requires a new boundary; it never revives old continuations.
-Abandonment releases observer membership and callbacks just like settlement,
-without keeping an application continuation alive in framework-owned storage.
-Loss or independent cancellation of captured descendant work also abandons
-the affected boundary rather than creating a synthetic error. Same-stack
+Structural disposal retires removed descendant jobs. By default, root
+disconnection or explicit root destruction abandons that root's pending
+boundaries without fulfillment or rejection, including on same-stack reconnect.
+Calls made while disconnected return independent pending promises without
+starting observation. Reconnection requires a new boundary; it never revives
+old continuations. Abandonment releases observer membership and callbacks just
+like settlement, without keeping an application continuation alive in
+framework-owned storage. Loss or independent cancellation of captured
+descendant work also abandons the affected boundary rather than creating a
+synthetic error. When a `callback` is passed, completion stays cancellable until
+the delivery microtask enters `callback`: if the root stays connected in the
+same connection, `callback` runs synchronously with its result (or thrown
+error) settling the returned promise; across all cancellation paths (including
+calls made while disconnected, without starting observation, and disconnects or
+same-turn reconnects before delivery), `callback` is skipped and the promise
+resolves `undefined` so callers with `try/finally` cleanup or return values
+settle without sprinkling `isConnected` checks, allocating errors, or
+conflicting with plain overlapping waiters. Same-stack
 descendant moves that restore the scope remain valid.
 Destruction clears pending and weak blocked entries.
 Failures reject affected waiters with the original error without changing
@@ -568,7 +582,8 @@ After this step, `this.count === 42` matches the rendered DOM, and the subsequen
 Properties not present in state, or not on the observable list, are left at their class defaults.
 
 Compiler-owned dormant hosts follow a stricter first-write rule: activation
-wires the SSR DOM, then updates only roots explicitly supplied by that write.
+wires the SSR DOM, then updates only roots explicitly supplied by that write
+(including live parent writes queued before the host upgraded).
 Newer writes to a deferred host take precedence over queued SSR parent values.
 Omitted text, attribute, conditional, and repeat roots retain their trusted SSR
 output until state supplies those roots.
