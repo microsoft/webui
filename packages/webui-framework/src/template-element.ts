@@ -2053,11 +2053,7 @@ export class TemplateElement extends HTMLElement {
           && (kind === ATTR_KIND_COMPLEX || kind === ATTR_KIND_PROP_BOOL_PRIME)
           && bindingStateIsKnown(this, binding)
         ) {
-          if (kind === ATTR_KIND_COMPLEX) {
-            writeComplexProperty(element, name, this.$resolveValue(operand as string, scope), false);
-          } else {
-            this.$patchAttr(binding);
-          }
+          this.$patchAttr(binding, false);
         }
       }
     }
@@ -2172,25 +2168,22 @@ export class TemplateElement extends HTMLElement {
     updateBindings(this, bindings.repeats, updateRepeat, requireKnownState ? repeatStateIsKnown : undefined, gated);
   }
 
-  private $patchAttr(b: AttrBinding): void {
+  private $patchAttr(b: AttrBinding, replay = true): void {
     const { element: el, name, kind, path, parts, condition, scope } = b;
+    const value = condition ? evaluateCondition(condition, this.$conditionResolver(), scope)
+      : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
     if (kind === ATTR_KIND_COMPLEX) {
-      writeComplexProperty(el, name, this.$resolveValue(path!, scope), true);
+      writeComplexProperty(el, name, value, replay);
       return;
     }
     if (kind >= ATTR_KIND_PROP_STRING) {
+      const next = condition ? value : String(value ?? '');
       const target = el as unknown as Record<string, unknown>;
-      const next = kind >= ATTR_KIND_PROP_BOOL
-        ? evaluateCondition(condition!, this.$conditionResolver(), scope)
-        : String(this.$resolveValue(path!, scope) ?? '');
       if (target[name] !== next) target[name] = next;
       return;
     }
-    const boolean = kind === ATTR_KIND_BOOLEAN;
-    const value = boolean ? evaluateCondition(condition!, this.$conditionResolver(), scope)
-      : parts ? resolveParts(this, parts, scope) : this.$resolveValue(path!, scope);
-    const text = boolean ? value ? '' : null : value == null ? null : String(value);
-    if (boolean ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
+    const text = condition ? value ? '' : null : value == null ? null : String(value);
+    if (condition ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
     if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
       blockRenderWork(el, 'the component has not upgraded');
     }
