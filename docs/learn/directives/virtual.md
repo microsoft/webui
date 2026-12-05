@@ -43,24 +43,28 @@ back safely to ordinary repeat rendering without crashing.
 | Workload | Recommended pattern |
 | --- | --- |
 | Short lists | Plain `<for>` — preserves native `Ctrl+F`, printing, and full text selection with no extra JavaScript. |
-| Medium static or document lists | Plain `<for>` with CSS `content-visibility: auto; contain-intrinsic-size: auto <height>px` (and `hidden="until-found"` for collapsed sections). |
-| Large lists, heavy component rows, live chat/log feeds, or dense 2D grids | `<for virtual-*>` with `key="{{item.id}}"` and the matching `@microsoft/webui-framework/virtual/*` import. |
+| Medium static or document lists | Plain `<for>` with CSS `content-visibility: auto; contain-intrinsic-block-size: auto <height>` (and `hidden="until-found"` for collapsed sections). Use `contain-intrinsic-block-size` so inline width does not collapse in flex/grid layouts. |
+| Large lists, heavy component rows, live chat/log feeds, or dense 2D grids | `<for virtual-*>` with `key="{{item.id}}"` and the matching `@microsoft/webui-framework/virtual/*` import. (Virtualized rows intentionally omit `content-visibility: auto` so overscan stays pre-painted, `ResizeObserver` measures accurately, and focus rings/popovers/tables are never clipped.) |
 
 ## Authoring attributes
 
-Every virtualized `<for>` requires one sizing attribute (`virtual-row-size` or
-`virtual-estimate-size`) and a compiler-only `key` attribute on the row root
-element.
+Every virtualized `<for>` requires one sizing attribute (`virtual-row-size` for
+fixed heights, or `virtual-estimate-size` for **variable row heights**) and a
+compiler-only `key` attribute on the row root element. Sizing attributes accept
+bare pixel numbers (`"44"`) or CSS length units (`px`, `rem`, `em`, `lh`, `vh`,
+`vw`, `pt`, etc. — e.g. `"2.75rem"` or `"3em"`). Non-pixel units emit native CSS
+units in SSR spacers and resolve live on the client via an inert `ResizeObserver`
+probe with zero per-scroll style readbacks.
 
 | Attribute | Purpose |
 | --- | --- |
-| `virtual-row-size="<px>"` | Fixed row height in CSS pixels. Mutually exclusive with `virtual-estimate-size`. |
-| `virtual-estimate-size="<px>"` | Estimated row height in CSS pixels for variable-height rows (import `virtual/measured.js`). |
+| `virtual-row-size="<length>"` | Fixed row height (e.g. `"44"`, `"44px"`, `"2.75rem"`, `"3em"`). Mutually exclusive with `virtual-estimate-size`. |
+| `virtual-estimate-size="<length>"` | **Variable row heights:** initial height estimate (e.g. `"148"`, `"9rem"`) measured automatically via a single Document-shared `ResizeObserver` and Fenwick prefix tree (import `@microsoft/webui-framework/virtual/measured.js`). Mutually exclusive with `virtual-row-size`. |
 | `key="{{item.id}}"` | Required on the row root element to keep identity, focus, IME, and popovers attached to items. |
 | `virtual-scroll-root="#id" \| "window"` | Optional. Defaults to the immediate parent of `<for>`. Use `#id` for an ancestor scroll container in the same template (such as a wrapper around `<table><tbody>` or a shared header+list pane) or `"window"` for full-page scrolling. |
 | `virtual-anchor="start" \| "end"` | Optional. Defaults to `"start"`. Use `"end"` for chat transcripts and live log feeds that follow the bottom, detach on upward scroll, reattach at the bottom, and keep reading position stable when older items prepend. |
 | `virtual-count="{{total}}"` + `virtual-start="{{offset}}"` + `@virtual-range="{onRange(e)}"` | Optional sparse / server-windowed mode for very large datasets where the page keeps only a bounded slice in memory. State and fetching remain application-owned. |
-| `virtual-column-size="<px>"` + `virtual-columns="{{cols}}"` | Optional uniform 2D grid mode (requires `virtual-row-size`; import `virtual/grid.js`). |
+| `virtual-column-size="<length>"` + `virtual-columns="{{cols}}"` | Optional uniform 2D grid mode (requires `virtual-row-size`; accepts `px`, `rem`, `em`, `vw`, etc.; import `virtual/grid.js`). |
 | `virtual-overscan="<n>"` | Optional explicit integer row overscan override (`0..64`). Omit to use the velocity-aware default. |
 | `virtual-sticky` | Optional on a direct-child heading inside a conditional `<if>` branch of a 1D block or list `<for>` to pin the active section heading with native CSS `position: sticky`. |
 

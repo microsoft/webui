@@ -464,6 +464,12 @@ pub struct VirtualRepeatConfig {
     pub sticky_condition: ::core::option::Option<ConditionExpr>,
     #[prost(bool, tag = "12")]
     pub is_aria_grid: bool,
+    /// CSS length unit for row_size (empty string means "px", 0 wire bytes).
+    #[prost(string, tag = "13")]
+    pub row_unit: ::prost::alloc::string::String,
+    /// CSS length unit for column_size (empty string means "px", 0 wire bytes).
+    #[prost(string, tag = "14")]
+    pub column_unit: ::prost::alloc::string::String,
 }
 /// Loop directive iterating over a collection.
 #[derive(serde::Serialize, serde::Deserialize)]

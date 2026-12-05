@@ -470,4 +470,73 @@ test.describe('virtualization E2E', () => {
     expect(expandedState.recoveredDeletedKey).toBe('fav-work-1200');
     expect(expandedState.rowsAfterCollapse).toBe(10);
   });
+
+  test('supports non-pixel CSS length units (rem) in SSR and live root font-size scaling without scroll style readbacks', async ({ page }) => {
+    const resp = await page.request.get('/virtualization/fixture.html');
+    expect(resp.ok()).toBe(true);
+    const ssrHtml = await resp.text();
+    // 500 items, 40 SSR rows -> 460 remaining * 2.5rem = 1150rem native CSS spacer in SSR.
+    expect(ssrHtml).toContain('block-size:1150rem');
+
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-grid') as any)?.$ready === true);
+
+    const scaling = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-fixed')!;
+      const remVp = host.shadowRoot!.querySelector('.rem-vp') as HTMLElement;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const scrollHeightAt16 = remVp.scrollHeight;
+
+      // Scale root font-size from 16px -> 24px (2.5rem changes from 40px -> 60px).
+      document.documentElement.style.fontSize = '24px';
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const scrollHeightAt24 = remVp.scrollHeight;
+
+      remVp.scrollTop = 60 * 200; // row 200 at 60px pitch
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const firstIdx = Number(remVp.querySelector('.rem-row')?.getAttribute('data-idx') ?? -1);
+
+      // Reset root font-size and verify 0 getComputedStyle / 0 getBoundingClientRect during scrolling.
+      document.documentElement.style.fontSize = '';
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      let computedStyleCalls = 0;
+      let rectCalls = 0;
+      const origGcs = window.getComputedStyle;
+      const origRect = Element.prototype.getBoundingClientRect;
+      window.getComputedStyle = function (...args: Parameters<typeof origGcs>) {
+        computedStyleCalls++;
+        return origGcs.apply(this, args);
+      };
+      Element.prototype.getBoundingClientRect = function (...args: Parameters<typeof origRect>) {
+        rectCalls++;
+        return origRect.apply(this, args);
+      };
+
+      try {
+        const fixedVp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+        const gridVp = document.querySelector('test-virtual-grid')!.shadowRoot!.querySelector('.vp') as HTMLElement;
+        for (let i = 1; i <= 15; i++) {
+          fixedVp.scrollTop = i * 400;
+          gridVp.scrollTop = i * 200;
+          gridVp.scrollLeft = i * 60;
+          await new Promise(r => requestAnimationFrame(r));
+        }
+      } finally {
+        window.getComputedStyle = origGcs;
+        Element.prototype.getBoundingClientRect = origRect;
+      }
+
+      return { scrollHeightAt16, scrollHeightAt24, firstIdx, computedStyleCalls, rectCalls };
+    });
+
+    // 500 * 40px = 20,000px at 16px root; 500 * 60px = 30,000px at 24px root.
+    expect(Math.abs(scaling.scrollHeightAt16 - 20_000)).toBeLessThanOrEqual(8);
+    expect(Math.abs(scaling.scrollHeightAt24 - 30_000)).toBeLessThanOrEqual(8);
+    expect(scaling.firstIdx).toBeGreaterThanOrEqual(190);
+    expect(scaling.firstIdx).toBeLessThanOrEqual(205);
+    expect(scaling.computedStyleCalls).toBe(0);
+    expect(scaling.rectCalls).toBe(0);
+  });
 });

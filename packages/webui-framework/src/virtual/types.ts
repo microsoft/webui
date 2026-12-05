@@ -55,7 +55,9 @@ export const VIRTUAL_BASE_CSS =
   '[data-wv-spacer]{display:block;block-size:0;margin:0;padding:0;border:0;' +
   'list-style:none;pointer-events:none;user-select:none;contain:strict}' +
   'tr[data-wv-spacer]{display:table-row;contain:none}' +
-  'tr[data-wv-spacer]>td{padding:0;border:0;line-height:0}' +
+  'tr[data-wv-spacer]>td{padding:0;border:0}' +
+  'tr[data-wv-spacer]>td:empty{line-height:0}' +
+  '[data-wv-probe]{position:fixed;inset:0;visibility:hidden;pointer-events:none;border:0;padding:0;margin:0;contain:strict}' +
   '[data-wv-spacer^="grid-"]{grid-column:1 / -1}' +
   '[data-wv-sticky]{position:sticky;inset-block-start:0;z-index:1}' +
   ':has(>[data-wv-spacer]){overflow-anchor:none}' +
@@ -214,6 +216,8 @@ export interface GridViewportResult {
 export interface GridStrategy {
   computeWindow(
     plan: VirtualPlanV1,
+    rowPx: number,
+    colPx: number,
     totalItems: number,
     totalCols: number,
     scrollTop: number,
@@ -228,6 +232,8 @@ export interface GridStrategy {
     host: VirtualHostElement,
     binding: RepeatBinding,
     plan: VirtualPlanV1,
+    rowPx: number,
+    colPx: number,
     seed: VirtualSeedV1 | undefined,
     container: HTMLElement,
     anchor: Comment,
@@ -242,6 +248,8 @@ export interface GridStrategy {
     host: VirtualHostElement,
     binding: RepeatBinding,
     plan: VirtualPlanV1,
+    rowPx: number,
+    colPx: number,
     container: HTMLElement,
     startSpacer: Element,
     endSpacer: Element,

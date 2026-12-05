@@ -423,9 +423,10 @@ when needed).
   before `startRuntime()`: `virtual/fixed.js` (fixed 1D), `virtual/measured.js`
   (variable-height 1D), `virtual/grid.js` (uniform 2D grids), and
   `virtual/rail.js` (extreme scroll extents).
-- Always provide one sizing attribute (`virtual-row-size` or
-  `virtual-estimate-size`) and a compiler-only `key="{{item.id}}"` on the row
-  element.
+- Always provide one sizing attribute (`virtual-row-size` for fixed heights or
+  `virtual-estimate-size` for variable heights; accepts bare `px` numbers or
+  CSS length units like `rem`, `em`, `lh`, `vh`) and a compiler-only
+  `key="{{item.id}}"` on the row element.
 - Omit `virtual-scroll-root` when the immediate parent of `<for>` scrolls; set
   `virtual-scroll-root="#ancestor-id"` for outer scroll containers (such as
   wrapping `<table><tbody>`) or `virtual-scroll-root="window"` for full-page

@@ -43,9 +43,13 @@ pub(crate) enum VirtualColumns {
 pub(crate) struct ParsedVirtualAttrs {
     pub(crate) mode: VirtualMode,
     pub(crate) row_size: f64,
+    /// CSS length unit for `row_size` (`""` means `"px"`).
+    pub(crate) row_unit: String,
     pub(crate) scroll_root: VirtualScrollRoot,
     pub(crate) anchor: VirtualAnchor,
     pub(crate) column_size: Option<f64>,
+    /// CSS length unit for `column_size` (`None` or `""` means `"px"`).
+    pub(crate) column_unit: Option<String>,
     pub(crate) columns: Option<VirtualColumns>,
     pub(crate) count_path: Option<String>,
     pub(crate) start_path: Option<String>,
@@ -134,12 +138,13 @@ pub(crate) fn parse_virtual_for_attrs(
     if let Some(unknown) = raw.unknown {
         return Err(unknown_virtual_attr_error(owner, unknown).into());
     }
-    let (base_mode, row_size) = resolve_sizing(owner, raw.row_size, raw.estimate_size)?;
+    let (base_mode, row_size, row_unit) = resolve_sizing(owner, raw.row_size, raw.estimate_size)?;
     let scroll_root = resolve_scroll_root(owner, raw.scroll_root)?;
     let anchor = resolve_anchor(owner, raw.anchor)?;
     let (count_path, start_path, range_handler_raw) =
         resolve_sparse(owner, raw.count, raw.start, raw.range)?;
-    let (column_size, columns) = resolve_grid(owner, base_mode, raw.column_size, raw.columns)?;
+    let (column_size, column_unit, columns) =
+        resolve_grid(owner, base_mode, raw.column_size, raw.columns)?;
     let overscan = resolve_overscan(owner, raw.overscan)?;
 
     let mode = if column_size.is_some() {
@@ -159,9 +164,11 @@ pub(crate) fn parse_virtual_for_attrs(
     Ok(Some(ParsedVirtualAttrs {
         mode,
         row_size,
+        row_unit,
         scroll_root,
         anchor,
         column_size,
+        column_unit,
         columns,
         count_path,
         start_path,
@@ -230,31 +237,119 @@ fn resolve_sizing(
     owner: &str,
     row_size: Option<Option<&str>>,
     estimate_size: Option<Option<&str>>,
-) -> Result<(VirtualMode, f64)> {
+) -> Result<(VirtualMode, f64, String)> {
     match (row_size, estimate_size) {
         (Some(_), Some(_)) => Err(conflicting_sizing_error(owner).into()),
         (None, None) => Err(missing_sizing_error(owner).into()),
-        (Some(raw), None) => Ok((
-            VirtualMode::Fixed,
-            parse_positive_px(owner, "virtual-row-size", raw)?,
-        )),
-        (None, Some(raw)) => Ok((
-            VirtualMode::Measured,
-            parse_positive_px(owner, "virtual-estimate-size", raw)?,
-        )),
+        (Some(raw), None) => {
+            let (value, unit) = parse_positive_css_length(owner, "virtual-row-size", raw)?;
+            Ok((VirtualMode::Fixed, value, unit))
+        }
+        (None, Some(raw)) => {
+            let (value, unit) = parse_positive_css_length(owner, "virtual-estimate-size", raw)?;
+            Ok((VirtualMode::Measured, value, unit))
+        }
     }
 }
 
-fn parse_positive_px(owner: &str, attr: &str, raw: Option<&str>) -> Result<f64> {
+/// Parse a positive finite CSS length literal (bare number as `px`, or explicit
+/// CSS length unit such as `px`, `rem`, `em`, `lh`, `rlh`, `ch`, `vh`, `vw`, `pt`).
+///
+/// Normalizes `"px"` to `""` so pixel lengths emit zero extra wire bytes.
+fn parse_positive_css_length(owner: &str, attr: &str, raw: Option<&str>) -> Result<(f64, String)> {
     let text = raw.unwrap_or_default().trim();
     if text.is_empty() || text.contains("{{") {
         return Err(invalid_size_error(owner, attr, text).into());
     }
-    let parsed = text
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && bytes[i] == b'+' {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return Err(invalid_size_error(owner, attr, text).into());
+    }
+    // Consume optional scientific exponent ONLY when followed by an optional sign and digit,
+    // so units starting with `e` (`em`, `ex`) are never misread as exponents.
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut exp = i + 1;
+        if exp < bytes.len() && matches!(bytes[exp], b'+' | b'-') {
+            exp += 1;
+        }
+        if exp < bytes.len() && bytes[exp].is_ascii_digit() {
+            while exp < bytes.len() && bytes[exp].is_ascii_digit() {
+                exp += 1;
+            }
+            i = exp;
+        }
+    }
+    let num_str = &text[..i];
+    let unit_raw = &text[i..];
+    let value = num_str
         .parse::<f64>()
         .ok()
-        .filter(|value| value.is_finite() && *value > 0.0);
-    parsed.ok_or_else(|| invalid_size_error(owner, attr, text).into())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| invalid_size_error(owner, attr, text))?;
+
+    if unit_raw.is_empty() {
+        return Ok((value, String::new()));
+    }
+    if !unit_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(invalid_size_error(owner, attr, text).into());
+    }
+    let lower = unit_raw.to_ascii_lowercase();
+    if lower == "px" {
+        return Ok((value, String::new()));
+    }
+    if is_supported_css_length_unit(&lower) {
+        return Ok((value, lower));
+    }
+    Err(invalid_size_error(owner, attr, text).into())
+}
+
+#[inline]
+fn is_supported_css_length_unit(unit: &str) -> bool {
+    matches!(
+        unit,
+        "rem"
+            | "em"
+            | "lh"
+            | "rlh"
+            | "ch"
+            | "ex"
+            | "cap"
+            | "ic"
+            | "vw"
+            | "vh"
+            | "dvw"
+            | "dvh"
+            | "svw"
+            | "svh"
+            | "lvw"
+            | "lvh"
+            | "vi"
+            | "vb"
+            | "vmin"
+            | "vmax"
+            | "pt"
+            | "pc"
+            | "in"
+            | "cm"
+            | "mm"
+            | "q"
+    )
 }
 
 fn resolve_scroll_root(owner: &str, raw: Option<Option<&str>>) -> Result<VirtualScrollRoot> {
@@ -344,9 +439,9 @@ fn resolve_grid(
     base_mode: VirtualMode,
     column_size: Option<Option<&str>>,
     columns: Option<Option<&str>>,
-) -> Result<(Option<f64>, Option<VirtualColumns>)> {
+) -> Result<(Option<f64>, Option<String>, Option<VirtualColumns>)> {
     match (column_size, columns) {
-        (None, None) => Ok((None, None)),
+        (None, None) => Ok((None, None, None)),
         (Some(_), None) | (None, Some(_)) => Err(invalid_grid_error(
             owner,
             "2D uniform grids require both virtual-column-size and virtual-columns",
@@ -360,9 +455,14 @@ fn resolve_grid(
                 )
                 .into());
             }
-            let col_px = parse_positive_px(owner, "virtual-column-size", col_size_raw)?;
+            let (col_val, col_unit) =
+                parse_positive_css_length(owner, "virtual-column-size", col_size_raw)?;
             let cols = parse_virtual_columns(owner, cols_raw.unwrap_or_default())?;
-            Ok((Some(col_px), Some(cols)))
+            Ok((
+                Some(col_val),
+                (!col_unit.is_empty()).then_some(col_unit),
+                Some(cols),
+            ))
         }
     }
 }
@@ -899,6 +999,8 @@ pub(crate) fn build_virtual_proto_config(
         start_path: attrs.start_path.clone().unwrap_or_default(),
         sticky_condition: analysis.sticky_condition.clone(),
         is_aria_grid,
+        row_unit: attrs.row_unit.clone(),
+        column_unit: attrs.column_unit.clone().unwrap_or_default(),
     }
 }
 
@@ -954,7 +1056,7 @@ fn invalid_size_error(owner: &str, attr: &str, value: &str) -> Diagnostic {
         .element("for")
         .snippet(value)
         .help(format!(
-            "provide a positive finite CSS pixel number, e.g. {attr}=\"48\""
+            "provide a positive finite CSS length (bare px number or unit like px, rem, em, lh, vh), e.g. {attr}=\"48\" or {attr}=\"3rem\""
         ))
 }
 
@@ -1197,6 +1299,29 @@ mod tests {
             meta.contains(r#""vp":[{"v":1,"r":0,"m":0,"rs":44,"sr":0,"an":0,"ck":0,"fl":1}]"#),
             "{meta}"
         );
+
+        // Explicit `px` normalizes to zero extra unit bytes; non-px CSS units emit `ru`/`cu`.
+        let px_html = r#"<div class="list"><for each="item in items" virtual-row-size="44px"><div key="{{item.id}}">{{item.title}}</div></for></div>"#;
+        let px_meta = generate_compiled_template("px-list", px_html).expect("px ok");
+        assert!(
+            px_meta.contains(r#""vp":[{"v":1,"r":0,"m":0,"rs":44,"sr":0,"an":0,"ck":0,"fl":1}]"#),
+            "{px_meta}"
+        );
+
+        let rem_html = r#"<div class="list"><for each="item in items" virtual-row-size="2.75rem"><div key="{{item.id}}">{{item.title}}</div></for></div>"#;
+        let rem_meta = generate_compiled_template("rem-list", rem_html).expect("rem ok");
+        assert!(rem_meta.contains(r#""rs":2.75,"ru":"rem""#), "{rem_meta}");
+
+        let em_grid = r#"<div role="grid"><for each="cell in cells" virtual-row-size="3em" virtual-column-size="8.5rem" virtual-columns="10"><div key="{{cell.id}}" role="gridcell">{{cell.label}}</div></for></div>"#;
+        let em_grid_meta = generate_compiled_template("em-grid", em_grid).expect("em grid ok");
+        assert!(
+            em_grid_meta.contains(r#""rs":3,"ru":"em""#),
+            "{em_grid_meta}"
+        );
+        assert!(
+            em_grid_meta.contains(r#""cs":8.5,"cu":"rem""#),
+            "{em_grid_meta}"
+        );
     }
 
     #[test]
@@ -1274,9 +1399,21 @@ mod tests {
             r#"<div><for each="x in xs" virtual-anchor="end"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
             codes::MISSING_VIRTUAL_SIZING,
         );
-        // invalid-virtual-size
+        // invalid-virtual-size (zero, negative, percent, unknown unit)
         expect_diag_code(
             r#"<div><for each="x in xs" virtual-row-size="0"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
+            codes::INVALID_VIRTUAL_SIZE,
+        );
+        expect_diag_code(
+            r#"<div><for each="x in xs" virtual-row-size="0rem"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
+            codes::INVALID_VIRTUAL_SIZE,
+        );
+        expect_diag_code(
+            r#"<div><for each="x in xs" virtual-row-size="50%"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
+            codes::INVALID_VIRTUAL_SIZE,
+        );
+        expect_diag_code(
+            r#"<div><for each="x in xs" virtual-row-size="3foo"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
             codes::INVALID_VIRTUAL_SIZE,
         );
         // missing-virtual-key

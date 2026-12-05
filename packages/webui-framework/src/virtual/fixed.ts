@@ -152,6 +152,14 @@ interface VState extends EventListenerObject {
   th: number;
   tbc: boolean;
   kp: string | undefined;
+  rsPx: number;
+  csPx: number;
+  vh: number;
+  vw: number;
+  rtl: boolean;
+  vis: boolean;
+  pend: boolean;
+  pr: HTMLElement | null;
   ss: Element;
   es: Element;
   gs: Element[];
@@ -183,27 +191,41 @@ interface VState extends EventListenerObject {
   sus: boolean;
   dis: boolean;
   so: ResizeObserver | null;
+  io: IntersectionObserver | null;
   sw: ScrollWaiter | null;
   sv: number;
+}
+
+const UNIT_PX: Record<string, number> = {
+  rem: 16, em: 16, pc: 16, lh: 24, rlh: 24,
+  pt: 96 / 72, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6,
+};
+
+function estimateUnitPx(val: number, unit: string | undefined, vh: number, vw: number): number {
+  if (!unit) return val;
+  const fixed = UNIT_PX[unit];
+  if (fixed) return val * fixed;
+  if (unit === 'vmin') return (val * Math.min(vh, vw)) / 100;
+  if (unit === 'vmax') return (val * Math.max(vh, vw)) / 100;
+  if (unit.endsWith('vh') || unit === 'vb') return (val * vh) / 100;
+  if (unit.endsWith('vw') || unit === 'vi') return (val * vw) / 100;
+  return val * 10;
 }
 
 function isOnVerticalScrollbar(s: VState, e: PointerEvent): boolean {
   const r = s.sr;
   if (!r) return false;
-  const rtl = isElRtl(s);
-  if (isWin(r)) {
-    const cw = s.h.ownerDocument.documentElement.clientWidth;
-    return rtl ? e.clientX <= 0 : e.clientX >= cw;
-  }
+  if (isWin(r)) return s.rtl ? e.clientX <= 0 : e.clientX >= s.vw;
   const rect = r.getBoundingClientRect();
-  return rtl
+  return s.rtl
     ? e.clientX <= rect.left + r.clientLeft
     : e.clientX >= rect.left + r.clientLeft + r.clientWidth;
 }
 
 function handleVirtualEvent(this: VState, e: Event): void {
   const t = e.type;
-  if (t === 'scroll' || t === 'resize') scheduleScroll(this);
+  if (t === 'scroll') scheduleScroll(this);
+  else if (t === 'resize') { refreshViewport(this); scheduleScroll(this); }
   else if (t === 'wheel' || t === 'keydown') {
     if (this.rl) { this.rl.lastInputKind = 0; this.rl.setThumbDragging(false); }
   } else if (t === 'pointerdown') {
@@ -258,9 +280,11 @@ function createState(
   const doc = host.ownerDocument;
   const gr = plan.m === MODE_GRID;
   const sp = plan.ct !== undefined;
+  const rsPx = Math.max(1, estimateUnitPx(plan.rs, plan.ru, 600, 800));
+  const csPx = Math.max(1, estimateUnitPx(plan.cs ?? plan.rs, plan.cu ?? plan.ru, 600, 800));
   let me: MeasuredEngine | null = null;
   if (plan.m === MODE_MEASURED) {
-    if (measuredFactory) me = measuredFactory.create(plan.rs, sp);
+    if (measuredFactory) me = measuredFactory.create(rsPx, sp);
     else if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       warnOnce('m', `[WebUI] <${host.localName}> uses virtual-estimate-size without '@microsoft/webui-framework/virtual/measured.js'.`);
     }
@@ -278,6 +302,7 @@ function createState(
     am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment)),
     ac, tb: tMeta.tb, th: tMeta.th, tbc: tMeta.tbc,
     kp: binding.keyState?.path,
+    rsPx, csPx, vh: 600, vw: 800, rtl: false, vis: true, pend: false, pr: null,
     ss: createSpacerElement(doc, plan, gr ? 'grid-start' : 'start'),
     es: createSpacerElement(doc, plan, gr ? 'grid-end' : 'end'),
     gs: [], rows: new Map(), gw: new Map(), le: new Map(),
@@ -285,7 +310,7 @@ function createState(
     ws: 0, we: 0, lgw: null, tot: 0, ds: 0, items: EMPTY,
     ak: undefined, ai: -1, ao: 0, pin: plan.an === ANCHOR_END, prog: false,
     oy: 0, ox: 0, lst: 0, lts: 0, vel: 0, lrk: '', raf: 0,
-    sus: false, dis: false, so: null, sw: null, sv: 0,
+    sus: false, dis: false, so: null, io: null, sw: null, sv: 0,
     handleEvent: handleVirtualEvent,
   };
   let set = hostStates.get(host);
@@ -299,31 +324,45 @@ function isWin(r: HTMLElement | Window): r is Window {
   return typeof (r as Window).scrollY === 'number';
 }
 
-function isElRtl(s: VState): boolean {
-  const win = s.h.ownerDocument.defaultView;
-  return Boolean(win && typeof win.getComputedStyle === 'function' && win.getComputedStyle(s.el).direction === 'rtl');
+/** Refresh cached viewport dimensions and RTL direction (called on attach/resize, never on scroll). */
+function refreshViewport(s: VState): void {
+  const doc = s.h.ownerDocument;
+  const win = doc.defaultView;
+  s.rtl = Boolean(win && typeof win.getComputedStyle === 'function' && win.getComputedStyle(s.el).direction === 'rtl');
+  const winH = win?.innerHeight || doc.documentElement.clientHeight || 600;
+  const winW = win?.innerWidth || doc.documentElement.clientWidth || 800;
+  const r = s.sr;
+  if (!r || isWin(r)) {
+    s.vh = winH;
+    s.vw = winW;
+    return;
+  }
+  const ch = r.clientHeight;
+  const cw = r.clientWidth;
+  s.vh = !ch || (ch > winH && r.scrollHeight <= ch + 2) ? winH : ch;
+  s.vw = !cw || (cw > winW && r.scrollWidth <= cw + 2) ? winW : cw;
+}
+
+function updateOriginFromRects(s: VState, cr: DOMRectReadOnly, rr: DOMRectReadOnly | null): void {
+  const r = s.sr;
+  if (!r || r === s.el) { s.oy = s.ox = 0; return; }
+  if (isWin(r)) {
+    s.oy = Math.max(0, cr.top + r.scrollY);
+    s.ox = s.rtl
+      ? Math.max(0, ((rr ? rr.right : s.vw) - cr.right) - r.scrollX)
+      : Math.max(0, cr.left + r.scrollX);
+  } else if (rr) {
+    s.oy = Math.max(0, cr.top - rr.top + r.scrollTop);
+    s.ox = s.rtl
+      ? Math.max(0, (rr.right - cr.right) - r.scrollLeft)
+      : Math.max(0, cr.left - rr.left + r.scrollLeft);
+  }
 }
 
 function refreshOrigin(s: VState): void {
   const r = s.sr;
   if (!r || r === s.el) { s.oy = s.ox = 0; return; }
-  const cr = s.el.getBoundingClientRect();
-  const rtl = isElRtl(s);
-  if (isWin(r)) {
-    s.oy = Math.max(0, cr.top + r.scrollY);
-    if (rtl) {
-      const vw = r.innerWidth || s.h.ownerDocument.documentElement.clientWidth || 0;
-      s.ox = Math.max(0, (vw - cr.right) - r.scrollX);
-    } else {
-      s.ox = Math.max(0, cr.left + r.scrollX);
-    }
-  } else {
-    const rr = r.getBoundingClientRect();
-    s.oy = Math.max(0, cr.top - rr.top + r.scrollTop);
-    s.ox = rtl
-      ? Math.max(0, (rr.right - cr.right) - r.scrollLeft)
-      : Math.max(0, cr.left - rr.left + r.scrollLeft);
-  }
+  updateOriginFromRects(s, s.el.getBoundingClientRect(), isWin(r) ? null : r.getBoundingClientRect());
 }
 
 function relTop(s: VState): number {
@@ -331,11 +370,11 @@ function relTop(s: VState): number {
   return r ? Math.max(0, (isWin(r) ? r.scrollY : r.scrollTop) - s.oy) : 0;
 }
 
-function relLeft(s: VState, rtl: boolean): number {
+function relLeft(s: VState): number {
   const r = s.sr;
   if (!r) return 0;
   const raw = isWin(r) ? r.scrollX : r.scrollLeft;
-  return rtl ? Math.min(0, raw + s.ox) : Math.max(0, raw - s.ox);
+  return s.rtl ? Math.min(0, raw + s.ox) : Math.max(0, raw - s.ox);
 }
 
 function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'auto'): void {
@@ -350,33 +389,13 @@ function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'auto'): vo
   queueMicrotask(() => { s.prog = false; });
 }
 
-function writeLeft(s: VState, val: number, rtl: boolean): void {
+function writeLeft(s: VState, val: number): void {
   const r = s.sr;
   if (!r) return;
   const mag = Math.max(0, s.ox + val);
-  const target = rtl ? -mag : mag;
+  const target = s.rtl ? -mag : mag;
   if (isWin(r)) r.scrollTo({ left: target });
   else r.scrollLeft = target;
-}
-
-function vpH(s: VState): number {
-  const r = s.sr;
-  const doc = s.h.ownerDocument;
-  const winH = doc.defaultView?.innerHeight || doc.documentElement.clientHeight || 600;
-  if (!r || isWin(r)) return winH;
-  const ch = r.clientHeight;
-  if (!ch) return winH;
-  return ch > winH && r.scrollHeight <= ch + 2 ? winH : ch;
-}
-
-function vpW(s: VState): number {
-  const r = s.sr;
-  const doc = s.h.ownerDocument;
-  const winW = doc.defaultView?.innerWidth || doc.documentElement.clientWidth || 800;
-  if (!r || isWin(r)) return winW;
-  const cw = r.clientWidth;
-  if (!cw) return winW;
-  return cw > winW && r.scrollWidth <= cw + 2 ? winW : cw;
 }
 
 function totalCols(s: VState): number {
@@ -387,22 +406,22 @@ function totalCols(s: VState): number {
 }
 
 function offOf(s: VState, i: number): number {
-  return s.me ? s.me.offsetOf(i) : i * s.p.rs;
+  return s.me ? s.me.offsetOf(i) : i * s.rsPx;
 }
 
 function sizeOf(s: VState, i: number): number {
-  return s.me ? s.me.sizeOf(i) : s.p.rs;
+  return s.me ? s.me.sizeOf(i) : s.rsPx;
 }
 
 function totalPx(s: VState): number {
-  if (s.gr) return Math.ceil(s.tot / totalCols(s)) * s.p.rs;
-  return s.me ? s.me.totalSize() : s.tot * s.p.rs;
+  if (s.gr) return Math.ceil(s.tot / totalCols(s)) * s.rsPx;
+  return s.me ? s.me.totalSize() : s.tot * s.rsPx;
 }
 
 function idxAt(s: VState, y: number): number {
   if (s.tot <= 0) return 0;
   if (s.me) return s.me.indexAtOffset(y);
-  const i = Math.floor(Math.max(0, y) / s.p.rs);
+  const i = Math.floor(Math.max(0, y) / s.rsPx);
   return i >= s.tot ? s.tot - 1 : i;
 }
 
@@ -412,7 +431,7 @@ function logicalTop(s: VState): number {
 }
 
 function scrollToBottom(s: VState): void {
-  const vh = vpH(s);
+  const vh = s.vh;
   const tot = totalPx(s);
   const maxL = Math.max(0, tot - vh);
   if (s.rl && tot > SAFE_NATIVE_EXTENT_PX) {
@@ -421,6 +440,23 @@ function scrollToBottom(s: VState): void {
   } else {
     writeTop(s, Math.max(0, Math.min(tot, SAFE_NATIVE_EXTENT_PX) - vh));
   }
+}
+
+function ensureProbe(s: VState): HTMLElement | null {
+  if (!s.p.ru && !s.p.cu) return null;
+  if (!s.pr) {
+    const pr = s.h.ownerDocument.createElement('span');
+    pr.setAttribute('aria-hidden', 'true');
+    pr.setAttribute('role', 'presentation');
+    pr.setAttribute('data-wv-probe', '');
+    // Measure 10x the authored CSS length via ResizeObserver for sub-pixel precision.
+    pr.style.blockSize = s.p.ru ? `${s.p.rs * 10}${s.p.ru}` : '0px';
+    pr.style.inlineSize = s.p.cu ? `${(s.p.cs ?? s.p.rs) * 10}${s.p.cu}` : '0px';
+    s.pr = pr;
+  }
+  const host = s.p.ck === CONTAINER_TABLE_BODY ? s.ss.firstElementChild : s.ss;
+  if (host && s.pr.parentNode !== host) host.appendChild(s.pr);
+  return s.pr;
 }
 
 function attach(s: VState): void {
@@ -435,7 +471,11 @@ function attach(s: VState): void {
   const win = s.h.ownerDocument.defaultView ?? window;
   const r: HTMLElement | Window = s.p.sr === 1 ? win : (s.anc ?? s.el);
   s.sr = r;
+  refreshViewport(s);
+  if (s.p.ru) s.rsPx = Math.max(1, estimateUnitPx(s.p.rs, s.p.ru, s.vh, s.vw));
+  if (s.p.cu) s.csPx = Math.max(1, estimateUnitPx(s.p.cs ?? s.p.rs, s.p.cu, s.vh, s.vw));
   refreshOrigin(s);
+
   r.addEventListener('scroll', s, { passive: true });
   r.addEventListener('wheel', s, { passive: true });
   r.addEventListener('keydown', s, { passive: true });
@@ -444,12 +484,61 @@ function attach(s: VState): void {
     win.addEventListener('pointerup', s, { passive: true });
     win.addEventListener('pointercancel', s, { passive: true });
   }
-  if (isWin(r)) {
-    r.addEventListener('resize', s, { passive: true });
-  } else if (typeof ResizeObserver === 'function') {
-    s.so = new ResizeObserver(() => { refreshOrigin(s); scheduleScroll(s); });
-    s.so.observe(r);
+  if (isWin(r)) r.addEventListener('resize', s, { passive: true });
+
+  const probe = ensureProbe(s);
+  if (typeof ResizeObserver === 'function' && (!isWin(r) || probe)) {
+    s.so = new ResizeObserver((entries) => {
+      if (s.dis || s.sus) return;
+      let resized = false;
+      let pitchChanged = false;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (s.pr && entry.target === s.pr) {
+          const bbs = entry.borderBoxSize?.[0];
+          if (s.p.ru) {
+            const nextRs = (bbs ? bbs.blockSize : entry.contentRect.height) / 10;
+            if (nextRs > 0 && Math.abs(nextRs - s.rsPx) > 0.01) { s.rsPx = nextRs; pitchChanged = true; }
+          }
+          if (s.p.cu) {
+            const nextCs = (bbs ? bbs.inlineSize : entry.contentRect.width) / 10;
+            if (nextCs > 0 && Math.abs(nextCs - s.csPx) > 0.01) { s.csPx = nextCs; pitchChanged = true; }
+          }
+        } else {
+          resized = true;
+        }
+      }
+      if (resized) {
+        refreshViewport(s);
+        if (!s.io) refreshOrigin(s);
+      }
+      if (pitchChanged) {
+        if (s.me) s.me.reset(s.tot, s.sp, s.rsPx, s.items, s.items, s.kp);
+        reconcileViewport(s, true);
+      } else if (resized) {
+        scheduleScroll(s);
+      }
+    });
+    if (!isWin(r)) s.so.observe(r);
+    if (probe) s.so.observe(probe, { box: 'border-box' });
   }
+
+  // Outer scroll roots use IntersectionObserver to skip work while scrolled far
+  // away and refresh origin without synchronous getBoundingClientRect readbacks.
+  if (r !== s.el && typeof IntersectionObserver === 'function') {
+    s.io = new IntersectionObserver((entries) => {
+      if (s.dis || s.sus || entries.length === 0) return;
+      const entry = entries[entries.length - 1];
+      s.vis = entry.isIntersecting;
+      updateOriginFromRects(s, entry.boundingClientRect, entry.rootBounds);
+      if (s.vis && s.pend) {
+        s.pend = false;
+        reconcileViewport(s, true);
+      }
+    }, { root: isWin(r) ? null : r, rootMargin: '100% 0px' });
+    s.io.observe(s.el);
+  }
+
   s.el.addEventListener('focusin', s);
   s.el.addEventListener('focusout', s);
   s.el.addEventListener('compositionstart', s);
@@ -475,6 +564,8 @@ function detach(s: VState): void {
   }
   s.so?.disconnect();
   s.so = null;
+  s.io?.disconnect();
+  s.io = null;
   s.el.removeEventListener('focusin', s);
   s.el.removeEventListener('focusout', s);
   s.el.removeEventListener('compositionstart', s);
@@ -485,6 +576,7 @@ function detach(s: VState): void {
 function scheduleScroll(s: VState): void {
   if (s.dis || s.sus) return;
   if (s.prog) { s.prog = false; return; }
+  if (s.io && !s.vis) { s.pend = true; return; }
   if (s.raf) return;
   const sched = typeof requestAnimationFrame === 'function'
     ? requestAnimationFrame
@@ -499,7 +591,7 @@ function scheduleScroll(s: VState): void {
     s.lst = cur;
     s.lts = now;
     if (s.p.an === ANCHOR_END) {
-      const maxS = Math.max(0, Math.min(totalPx(s), SAFE_NATIVE_EXTENT_PX) - vpH(s));
+      const maxS = Math.max(0, Math.min(totalPx(s), SAFE_NATIVE_EXTENT_PX) - s.vh);
       s.pin = (maxS - cur) <= 2;
     }
     reconcileViewport(s, false);
@@ -711,7 +803,7 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false): void
   if (s.dis || s.sus) return;
   if (s.le.size > 0) refreshLeases(s);
   const tot = s.tot;
-  const vh = vpH(s);
+  const vh = s.vh;
   const totPx = totalPx(s);
   const phys = relTop(s);
   syncTableRowCount(s);
@@ -725,7 +817,7 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false): void
   if (s.p.ov !== undefined) {
     oLead = oTrail = Math.min(MAX_EXPLICIT_OVERSCAN, Math.max(0, s.p.ov));
   } else {
-    oLead = Math.min(MAX_VELOCITY_LEADING_OVERSCAN, Math.max(DEFAULT_REST_OVERSCAN, Math.ceil(DEFAULT_REST_OVERSCAN + (Math.abs(s.vel) / Math.max(1, s.p.rs)) * 3)));
+    oLead = Math.min(MAX_VELOCITY_LEADING_OVERSCAN, Math.max(DEFAULT_REST_OVERSCAN, Math.ceil(DEFAULT_REST_OVERSCAN + (Math.abs(s.vel) / Math.max(1, s.rsPx)) * 3)));
     oTrail = DEFAULT_REST_OVERSCAN;
   }
   const oBef = s.vel >= 0 ? oTrail : oLead;
@@ -740,15 +832,14 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false): void
 
   if (s.gr && gridStrategy) {
     const tc = totalCols(s);
-    const isRtl = isElRtl(s);
-    const gw = gridStrategy.computeWindow(s.p, tot, tc, logTop, vh, relLeft(s, isRtl), vpW(s), isRtl, oBef, oAft);
+    const gw = gridStrategy.computeWindow(s.p, s.rsPx, s.csPx, tot, tc, logTop, vh, relLeft(s), s.vw, s.rtl, oBef, oAft);
     if (!force && !dataChanged && !rf?.rebased && s.le.size === 0 && s.lgw && gw.rowStart === s.lgw.rowStart && gw.rowEnd === s.lgw.rowEnd && gw.colStart === s.lgw.colStart && gw.colEnd === s.lgw.colEnd) return;
     s.lgw = gw;
     s.ws = gw.rowStart * tc;
     s.we = Math.min(tot, gw.rowEnd * tc);
     if (s.sp) maybeDispatchRange(s, s.ws, s.we, s.ws, s.we);
     const [bStart, bEnd] = gridStrategy.reconcile(
-      s.h, s.b, s.p, s.el, s.ss, s.es, s.gs,
+      s.h, s.b, s.p, s.rsPx, s.csPx, s.el, s.ss, s.es, s.gs,
       s.items, s.ds, tot, tc, gw, s.rows, s.gw,
       new Set(s.le.keys()), dataChanged, s.am, s.ac,
     );
@@ -954,14 +1045,14 @@ function adoptSSR(
   const ds = resolveStart(s, seed?.start ?? 0, tot);
   s.tot = tot;
   s.ds = ds;
-  s.me?.reset(tot, s.sp, s.p.rs);
+  s.me?.reset(tot, s.sp, s.rsPx);
 
   const anchor = s.b.start;
   const endMarker = marker?.end ?? null;
   if (endMarker) stale.push(endMarker);
 
   if (s.gr && gridStrategy && anchor) {
-    [s.ss, s.es, s.rows, s.gw, s.lgw] = gridStrategy.adoptSSR(s.h, s.b, s.p, seed, s.el, anchor, endMarker, blockMeta, items, stale, s.am, s.ac);
+    [s.ss, s.es, s.rows, s.gw, s.lgw] = gridStrategy.adoptSSR(s.h, s.b, s.p, s.rsPx, s.csPx, seed, s.el, anchor, endMarker, blockMeta, items, stale, s.am, s.ac);
     syncInstances(s); attach(s); detectPreActivation(s); reconcileViewport(s, true, false);
     return;
   }
@@ -1058,9 +1149,9 @@ function syncData(s: VState): void {
 
   if (s.me) {
     if (!s.sp && (tot !== prevTot || items !== prevItems)) {
-      s.me.reset(tot, false, s.p.rs, prevItems, items, s.kp);
+      s.me.reset(tot, false, s.rsPx, prevItems, items, s.kp);
     } else if (s.sp && tot !== prevTot) {
-      s.me.reset(tot, true, s.p.rs);
+      s.me.reset(tot, true, s.rsPx);
     }
   }
 
@@ -1069,7 +1160,7 @@ function syncData(s: VState): void {
     const ni = findKey(s, prevAk, items);
     if (ni >= 0) {
       if (s.me) shiftPx = s.me.offsetOf(ni) - prevAo;
-      else if (ni !== prevAi) shiftPx = (ni - prevAi) * s.p.rs;
+      else if (ni !== prevAi) shiftPx = (ni - prevAi) * s.rsPx;
       s.ai = ni;
     }
   }
@@ -1121,15 +1212,17 @@ function syncData(s: VState): void {
 
 async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOptions = {}): Promise<boolean> {
   if (s.dis || s.tot <= 0) return false;
+  s.vis = true;
+  s.pend = false;
   const ci = Math.max(0, Math.min(s.tot - 1, Math.floor(index)));
   const align = opts.align ?? 'nearest';
   const behavior = opts.behavior ?? 'auto';
 
   if (s.p.an === ANCHOR_END) s.pin = ci === s.tot - 1;
 
-  const vh = vpH(s);
-  const tOff = s.gr ? Math.floor(ci / totalCols(s)) * s.p.rs : offOf(s, ci);
-  const rSz = s.gr ? s.p.rs : sizeOf(s, ci);
+  const vh = s.vh;
+  const tOff = s.gr ? Math.floor(ci / totalCols(s)) * s.rsPx : offOf(s, ci);
+  const rSz = s.gr ? s.rsPx : sizeOf(s, ci);
   const tot = totalPx(s);
   const maxS = Math.max(0, tot - vh);
   const curL = logicalTop(s);
@@ -1150,12 +1243,11 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
 
   if (s.gr && s.p.cs) {
     const tc = totalCols(s);
-    const colOff = (ci % tc) * s.p.cs;
-    const vw = vpW(s);
-    const rtl = isElRtl(s);
-    const cl = Math.abs(relLeft(s, rtl));
-    if (colOff < cl || colOff + s.p.cs > cl + vw) {
-      writeLeft(s, Math.max(0, colOff - Math.floor((vw - s.p.cs) / 2)), rtl);
+    const colOff = (ci % tc) * s.csPx;
+    const vw = s.vw;
+    const cl = Math.abs(relLeft(s));
+    if (colOff < cl || colOff + s.csPx > cl + vw) {
+      writeLeft(s, Math.max(0, colOff - Math.floor((vw - s.csPx) / 2)));
     }
   }
 
@@ -1203,7 +1295,8 @@ function disposeState(s: VState): void {
   s.rows.clear();
   s.le.clear();
   if (s.st) { s.h.$removeInstance(s.st.instance); s.st = null; }
-  s.sg?.remove(); s.sg = null;
+  if (s.sg) { s.sg.remove(); s.sg = null; }
+  s.pr?.remove(); s.pr = null;
   for (let i = 0; i < s.gs.length; i++) s.gs[i].remove();
   s.gs.length = 0;
   s.ss.remove();

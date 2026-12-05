@@ -41,6 +41,8 @@ function setAttr(el: Element, name: string, val: string): void {
 
 function computeGridWindow(
   plan: VirtualPlanV1,
+  rs: number,
+  cs: number,
   totalItems: number,
   totalCols: number,
   scrollTop: number,
@@ -53,8 +55,6 @@ function computeGridWindow(
 ): GridViewportResult {
   const safeCols = Math.max(1, totalCols);
   const totalRows = Math.ceil(totalItems / safeCols);
-  const rs = plan.rs;
-  const cs = plan.cs ?? rs;
   let rowStart = 0;
   let rowEnd = 0;
   if (totalRows > 0) {
@@ -76,13 +76,13 @@ function applyContainerGridStyles(
   container: HTMLElement,
   startSpacer: Element,
   plan: VirtualPlanV1,
+  cs: number,
   win: GridViewportResult,
   selfScroll: boolean,
   acMask: number,
   hasLead: boolean,
   hasTrail: boolean,
 ): void {
-  const cs = plan.cs ?? plan.rs;
   const cols = Math.max(1, win.colEnd - win.colStart);
   const sp = startSpacer as HTMLElement;
   if (selfScroll) {
@@ -162,7 +162,7 @@ function hydrateCell(
 const gridStrategyImpl: GridStrategy = {
   computeWindow: computeGridWindow,
 
-  adoptSSR(host, binding, plan, seed, container, anchor, endMarker, blockMeta, items, staleMarkers, amMask, acMask) {
+  adoptSSR(host, binding, plan, rs, cs, seed, container, anchor, endMarker, blockMeta, items, staleMarkers, amMask, acMask) {
     const doc = host.ownerDocument;
     const isAria = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
     const totalCols = Math.max(1, seed?.grid ? seed.grid[2] : (typeof plan.cp === 'number' ? plan.cp : 1));
@@ -203,7 +203,7 @@ const gridStrategyImpl: GridStrategy = {
             cells.set(g, hydrateCell(host, binding, blockMeta, el, rm[k], k + 1 < rm.length ? rm[k + 1] : null, g, g - r * totalCols, l >= 0 && l < items.length ? items[l] : undefined, keyPath, true, amMask));
             staleMarkers.push(rm[k]);
           }
-          styleAriaRow(el, r, colStart, colEnd, plan.cs ?? plan.rs, plan.rs, plan.sr === 0, seed?.grid ? seed.grid[3] : 0, []);
+          styleAriaRow(el, r, colStart, colEnd, cs, rs, plan.sr === 0, colStart * cs, []);
         }
       } else if (!isAria && cur.nodeType === 8 && (cur as Comment).data === 'wi') {
         flatMarkers.push(cur as Comment);
@@ -234,23 +234,22 @@ const gridStrategyImpl: GridStrategy = {
     const win: GridViewportResult = {
       rowStart, rowEnd: Math.min(totalRows, rowStart + rRows), colStart, colEnd: Math.min(totalCols, colEnd),
       totalRows, totalCols,
-      topPx: seed?.topPx ?? rowStart * plan.rs,
-      bottomPx: seed?.bottomPx ?? Math.max(0, (totalRows - rowStart - rRows) * plan.rs),
-      inlineStartPx: seed?.grid ? seed.grid[3] : colStart * (plan.cs ?? plan.rs),
-      inlineEndPx: seed?.grid ? seed.grid[4] : Math.max(0, (totalCols - colEnd) * (plan.cs ?? plan.rs)),
+      topPx: rowStart * rs,
+      bottomPx: Math.max(0, (totalRows - rowStart - rRows) * rs),
+      inlineStartPx: colStart * cs,
+      inlineEndPx: Math.max(0, (totalCols - colEnd) * cs),
     };
-    applyContainerGridStyles(container, ss, plan, win, plan.sr === 0, acMask, false, false);
+    applyContainerGridStyles(container, ss, plan, cs, win, plan.sr === 0, acMask, false, false);
     return [ss, es, cells, rowWrappers, win];
   },
 
   reconcile(
-    host, binding, plan, container, startSpacer, endSpacer, gapSpacers,
+    host, binding, plan, rs, cs, container, startSpacer, endSpacer, gapSpacers,
     items, dataStart, totalItems, totalCols, win, cells, rowWrappers,
     leasedKeys, dataChanged, amMask, acMask,
   ) {
     const isSparse = plan.ct !== undefined;
     const isAria = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
-    const cs = plan.cs ?? plan.rs;
     const keyPath = binding.keyState?.path;
     const selfScroll = plan.sr === 0;
 
@@ -352,7 +351,7 @@ const gridStrategyImpl: GridStrategy = {
     const firstRow = above.length > 0 ? above[0] : win.rowStart;
     const lastRowEnd = below.length > 0 ? below[below.length - 1] + 1 : win.rowEnd;
 
-    applyContainerGridStyles(container, startSpacer, plan, win, selfScroll, acMask, hasLead, hasTrail);
+    applyContainerGridStyles(container, startSpacer, plan, cs, win, selfScroll, acMask, hasLead, hasTrail);
 
     let cursor: Node | null = binding.start;
     moveNodeBefore(container, startSpacer, cursor ? cursor.nextSibling : container.firstChild);
@@ -408,7 +407,7 @@ const gridStrategyImpl: GridStrategy = {
       for (let bi = 0; bi < bands.length; bi++) {
         const b = bands[bi];
         if (b < 0) {
-          const g = allocGap(-b * plan.rs);
+          const g = allocGap(-b * rs);
           moveNodeBefore(container, g, cursor ? cursor.nextSibling : null);
           cursor = g;
           continue;
@@ -421,7 +420,7 @@ const gridStrategyImpl: GridStrategy = {
           w.setAttribute('data-wv-row', String(b));
           rowWrappers.set(b, w);
         }
-        const minCol = styleAriaRow(w, b, win.colStart, win.colEnd, cs, plan.rs, selfScroll, win.inlineStartPx, off);
+        const minCol = styleAriaRow(w, b, win.colStart, win.colEnd, cs, rs, selfScroll, win.inlineStartPx, off);
         moveNodeBefore(container, w, cursor ? cursor.nextSibling : null);
         cursor = w;
         let cc: Node | null = null;
@@ -436,7 +435,7 @@ const gridStrategyImpl: GridStrategy = {
     } else {
       const tracks = new Array<string>(bands.length + 2);
       tracks[0] = 'auto';
-      for (let bi = 0; bi < bands.length; bi++) tracks[bi + 1] = bands[bi] < 0 ? 'auto' : `${plan.rs}px`;
+      for (let bi = 0; bi < bands.length; bi++) tracks[bi + 1] = bands[bi] < 0 ? 'auto' : `${rs}px`;
       tracks[bands.length + 1] = 'auto';
       setStyle(container, 'gridTemplateRows', tracks.join(' '));
       setStyle(startSpacer as HTMLElement, 'gridRowStart', '1');
@@ -449,7 +448,7 @@ const gridStrategyImpl: GridStrategy = {
         const tn = String(bi + 2);
         const b = bands[bi];
         if (b < 0) {
-          const g = allocGap(-b * plan.rs);
+          const g = allocGap(-b * rs);
           setStyle(g, 'gridRowStart', tn);
           moveNodeBefore(container, g, cursor ? cursor.nextSibling : null);
           cursor = g;
@@ -480,7 +479,7 @@ const gridStrategyImpl: GridStrategy = {
     if (byKey) for (const row of byKey.values()) host.$removeInstance(row.instance);
     while (gapSpacers.length > gu) gapSpacers.pop()!.remove();
     moveNodeBefore(container, endSpacer, cursor ? cursor.nextSibling : null);
-    return [firstRow * plan.rs, lastRowEnd * plan.rs];
+    return [firstRow * rs, lastRowEnd * rs];
   },
 
   dispose(container, rowWrappers) {

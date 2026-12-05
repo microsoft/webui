@@ -113,15 +113,15 @@ parent:
 
 | Surface | Placement | Required? | Purpose |
 | --- | --- | --- | --- |
-| `virtual-row-size="<px>"` | `<for>` | One of `row-size` or `estimate-size` | Fixed row pitch in CSS px (uniform rows). Mutually exclusive with `virtual-estimate-size`. |
-| `virtual-estimate-size="<px>"` | `<for>` | One of `row-size` or `estimate-size` | Estimated row pitch in CSS px for measured variable-height rows. Mutually exclusive with `virtual-row-size`. |
+| `virtual-row-size="<length>"` | `<for>` | One of `row-size` or `estimate-size` | Fixed row pitch as a positive CSS length (bare number = `px`, or `px`, `rem`, `em`, `lh`, `vh`, etc.). Mutually exclusive with `virtual-estimate-size`. |
+| `virtual-estimate-size="<length>"` | `<for>` | One of `row-size` or `estimate-size` | Estimated row pitch (CSS length: `px`, `rem`, `em`, `lh`, etc.) for measured variable-height rows (`virtual/measured.js`). Mutually exclusive with `virtual-row-size`. |
 | `key="{{item.id}}"` | Row root element | **Required** on virtualized `<for>` | Compiler-only stable identity (string or finite number) for keyed retention, leases, SSR adoption, and `$scrollToKey`. |
 | `virtual-scroll-root="#id" \| "window"` | `<for>` | Optional (default: immediate parent) | Identifies the scrollport when it is an ancestor above the immediate parent, or the document window. |
 | `virtual-anchor="start" \| "end"` | `<for>` | Optional (default: `"start"`) | `"end"` pins timelines/logs to the bottom with auto-follow, scroll-up detach, bottom reattach, and prepend anchor preservation. |
 | `virtual-count="{{total}}"` | `<for>` | Optional (enables sparse mode) | Total logical item count when the client/SSR holds only a bounded slice (`O(K)` heap and SSR). |
 | `virtual-start="{{offset}}"` | `<for>` | Required with `virtual-count` | 0-based global index of `collection[0]` within `0..total`. |
 | `@virtual-range="{onRange(e)}"` | `<for>` | Required with `virtual-count` | Notifies the component when the active/prefetch index window shifts so app code can fetch or slice the requested range. |
-| `virtual-column-size="<px>"` | `<for>` | Optional (enables 2D grid) | Fixed column pitch in CSS px; selects `virtual/grid.js` at compile time. Requires `virtual-row-size` and `virtual-columns`. |
+| `virtual-column-size="<length>"` | `<for>` | Optional (enables 2D grid) | Fixed column pitch as a positive CSS length (`px`, `rem`, `em`, `vw`, etc.); selects `virtual/grid.js` at compile time. Requires `virtual-row-size` and `virtual-columns`. |
 | `virtual-columns="{{colCount}}"` | `<for>` | Required with `virtual-column-size` | Dynamic or static column count per row for a row-major 2D uniform grid. |
 | `virtual-overscan="<n>"` | `<for>` | Optional (default: velocity-aware) | Explicit non-negative integer row overscan override (`0..=64`). Rarely needed. |
 | `virtual-sticky` | Direct-child heading row inside 1D `<for>` | Optional | Keeps the active preceding section heading pinned via native CSS `position: sticky` in exact logical DOM order (no cloned overlay). |
@@ -345,7 +345,7 @@ scrolling. Choose the lightest mechanism that fits the workload:
 | Workload | Recommended WebUI pattern | Why |
 | --- | --- | --- |
 | Short lists (< ~100 lightweight rows) | Plain `<for>` | 0 B JS, instant SSR, native `Ctrl+F`, full selection and print. |
-| Medium static/document lists (~100–2,000 lightweight HTML rows, docs, FAQs) | Plain `<for>` + CSS `content-visibility: auto; contain-intrinsic-size: auto <h>px` (+ `hidden="until-found"` for collapsed sections) | 0 B JS; browser skips offscreen layout/paint while preserving native `Ctrl+F`, accessibility browse mode, and printing. |
+| Medium static/document lists (~100–2,000 lightweight HTML rows, docs, FAQs) | Plain `<for>` + CSS `content-visibility: auto; contain-intrinsic-block-size: auto <h>` (+ `hidden="until-found"` for collapsed sections) | 0 B JS; browser skips offscreen layout/paint while preserving native `Ctrl+F`, accessibility browse mode, and printing. Use `contain-intrinsic-block-size` (not the 2-axis `contain-intrinsic-size` shorthand) so flex/grid inline widths do not collapse. |
 | Large lists (hundreds to millions of rows), heavy Shadow DOM component rows (e.g., `@edge/mai-ui`), live chat/log streams, or dense 2D grids | `<for virtual-*>` | Bounds Blink C++ (`Node`, `LayoutObject`, `AXObject`, ShadowRoots, adopted stylesheets) and V8 heap to `O(K + L)` and sustains 120 Hz scrolling. |
 
 Do not virtualize static prose documents, print-primary pages, or tiny dropdowns.
@@ -365,7 +365,7 @@ at build time with source-located diagnostics and actionable `help:` lines
 | --- | --- |
 | `conflicting-virtual-sizing` | Both `virtual-row-size` and `virtual-estimate-size` are authored on the same `<for>`. |
 | `missing-virtual-sizing` | Any `virtual-*` attribute or `@virtual-range` is present without `virtual-row-size` or `virtual-estimate-size`. |
-| `invalid-virtual-size` | `virtual-row-size`, `virtual-estimate-size`, or `virtual-column-size` is not a positive finite CSS pixel literal (e.g. `<= 0`, non-numeric, or dynamic `{{...}}`). |
+| `invalid-virtual-size` | `virtual-row-size`, `virtual-estimate-size`, or `virtual-column-size` is not a positive finite CSS length literal (bare `px` number or supported unit like `px`, `rem`, `em`, `lh`, `vh`; rejects `<= 0`, `%`, unknown units, or dynamic `{{...}}`). |
 | `missing-virtual-key` | A virtualized `<for>` lacks compiler-only `key="..."` on its first concrete child (or consistent `key="..."` expressions across mutually exclusive top-level `<if>` branches). |
 | `invalid-virtual-scroll-root` | `virtual-scroll-root` is dynamic, empty, neither `"window"` nor `#<id>`, or `#<id>` does not match a static ancestor element in the same template section. |
 | `invalid-virtual-anchor` | `virtual-anchor` is not `"start"` or `"end"`, or `"end"` is combined with a 2D grid. |
@@ -453,8 +453,10 @@ export interface VirtualPlanV1 {
   readonly r: number;
   /** 0 = fixed 1D, 1 = measured 1D, 2 = fixed 2D uniform grid. */
   readonly m: 0 | 1 | 2;
-  /** Row pitch in CSS px (exact for modes 0/2; initial estimate for mode 1). */
+  /** Row pitch value (CSS px by default, or in `ru` units when `ru` is set). */
   readonly rs: number;
+  /** Optional CSS length unit for `rs` (omitted for `px`). */
+  readonly ru?: string;
   /** 0 = immediate parent, 1 = window, [ancestorIndex] (same section), or static ancestor ID string (enclosing section). */
   readonly sr: 0 | 1 | readonly [ancestorIndex: TemplateNodeIndex] | string;
   /** 0 = start, 1 = end. */
@@ -465,8 +467,10 @@ export interface VirtualPlanV1 {
   readonly fl: number;
   /** Optional static column span for `table-body` inert spacers. */
   readonly tc?: number;
-  /** Optional 2D column pitch in CSS px (mode 2 only). */
+  /** Optional 2D column pitch value (mode 2 only; CSS px or in `cu` units). */
   readonly cs?: number;
+  /** Optional CSS length unit for `cs` (omitted for `px`). */
+  readonly cu?: string;
   /** Optional 2D columns path or literal (mode 2 only). */
   readonly cp?: string | number;
   /** Optional sparse total count state path (`virtual-count`). */
@@ -629,6 +633,7 @@ The following techniques are **permanently prohibited** in WebUI virtualization:
 | --- | --- |
 | **Wrapped physical DOM modulo rings** (reusing fixed slots with `transform: translateY` out of logical order) | Breaks Tab/Shift+Tab order, breaks screen-reader/Narrator browse order, corrupts native text selection and CSS structural selectors, and causes compositor paint/layer churn. |
 | **Blanket `contain: strict`** on rows or list containers | Collapses auto-sized measured rows, clips focus rings, tooltips, popovers, and dropdown menus, and breaks `<table>` layout. |
+| **`content-visibility: auto` on virtualized rows** | Defeats overscan pre-layout/pre-paint, delays `ResizeObserver` height measurements in measured mode, and implies `contain: layout style paint` (clipping focus rings/popovers and breaking `<tr>` layout). `content-visibility: auto` belongs on non-virtualized static lists; virtualized containers only isolate empty inert `[data-wv-spacer]` elements with `contain: strict` (`tr[data-wv-spacer]{contain:none}`). |
 | **Per-row `transform: translateY(...)` positioning** | Creates per-row stacking contexts (trapping `position: fixed` and popovers), increases Blink C++ `PaintLayer` / property-tree memory, and requires JS style writes on every row during scroll. |
 | **Offscreen DOM mirrors or parallel ARIA trees** | Multiplies Blink C++ `Node`, `LayoutObject`, and `AXObject` memory and drifts out of sync with live interactive state. |
 | **Unbounded visited-key maps** (e.g. `Map<Key, Height>` retained across scroll history) | Leaks V8 heap proportional to total rows ever scrolled past instead of bounding memory. |
@@ -857,17 +862,31 @@ CSS px:
     rebase `logicalOriginPx` to that target region, and materialize the target
     window cleanly.
 
-### Scroll scheduling, overscan, and memory discipline
+### Scroll scheduling, CSS length probes, overscan, and memory discipline
 
 - One `{ passive: true }` `scroll` listener per active scroll root + one
-  `ResizeObserver` entry on the scrollport, coalesced onto at most one
+  `ResizeObserver` on the scrollport, coalesced onto at most one
   `requestAnimationFrame` update per display refresh.
-- **Ancestor / window scroll-root offset:** When `virtual-scroll-root` is
-  `"#id"` or `"window"`, the virtualizer caches the list container's logical
-  block/inline origin relative to the scroll root (refreshed on mount,
-  scrollport/container resize, and layout-affecting structural changes—never
-  via per-row `getBoundingClientRect()` during scroll) so content above `<for>`
-  (such as hero banners or `<thead>`) aligns accurately within `<= 1 CSS px`.
+- **Zero per-scroll style/layout readbacks:** Viewport dimensions (`vh`/`vw`)
+  and writing direction (`rtl`) are cached on mount and updated only inside
+  `ResizeObserver` / `window.resize` callbacks—never via `getComputedStyle`,
+  `getBoundingClientRect`, or `clientHeight`/`scrollHeight` on scroll frames.
+  Scroll frames read only the compositor-committed `scrollTop`/`scrollLeft`
+  once at the top of the `rAF` callback before any DOM or CSSOM writes.
+- **CSS length units (`rem`, `em`, `lh`, `vh`, `vw`, `pt`, etc.):** When a
+  sizing attribute uses a non-pixel CSS unit, SSR emits native CSS units
+  directly in nonce-scoped spacer/grid rules (e.g. `block-size:1265rem`) and
+  the client mounts a single inert `[data-wv-probe]` element observed by the
+  existing `ResizeObserver` (`box: 'border-box'`) to resolve live CSS pixel
+  pitch across root/host font-size or viewport changes with zero polling and
+  zero `getComputedStyle` calls.
+- **Outer scroll-root `IntersectionObserver` gating:** When
+  `virtual-scroll-root` is `"#id"` or `"window"`, an `IntersectionObserver`
+  (`rootMargin: '100% 0px'`) suspends scroll reconciliation while the list is
+  far outside the scrollport and refreshes the list's logical origin directly
+  from `entry.boundingClientRect` / `entry.rootBounds` without synchronous
+  layout readbacks. Programmatic `$scrollToIndex`/`$scrollToKey` jumps bypass
+  offscreen suspension so direct navigation always materializes immediately.
 - **Velocity-aware overscan (default):** 2 leading / 2 trailing rows at rest;
   scales leading overscan smoothly with measured px/frame velocity up to a hard
   cap of **16 leading / 2 trailing** rows (or explicit `virtual-overscan`,

@@ -52,12 +52,14 @@ pub(super) struct CompiledVirtualPlan {
     pub(super) repeat_index: usize,
     pub(super) mode: VirtualMode,
     pub(super) row_size: f64,
+    pub(super) row_unit: String,
     pub(super) scroll_root: ResolvedScrollRoot,
     pub(super) anchor: VirtualAnchor,
     pub(super) container_kind: VirtualContainerKind,
     pub(super) table_cols: u32,
     pub(super) row_table_cols: u32,
     pub(super) column_size: Option<f64>,
+    pub(super) column_unit: Option<String>,
     pub(super) columns: Option<VirtualColumns>,
     pub(super) count_path: Option<String>,
     pub(super) start_path: Option<String>,
@@ -99,12 +101,14 @@ impl CompiledVirtualPlan {
             repeat_index,
             mode: attrs.mode,
             row_size: attrs.row_size,
+            row_unit: attrs.row_unit.clone(),
             scroll_root,
             anchor: attrs.anchor,
             container_kind,
             table_cols: 0,
             row_table_cols: analysis.row_table_cols,
             column_size: attrs.column_size,
+            column_unit: attrs.column_unit.clone(),
             columns: attrs.columns.clone(),
             count_path: attrs.count_path.clone(),
             start_path: attrs.start_path.clone(),
@@ -400,6 +404,10 @@ fn emit_single_plan(plan: &CompiledVirtualPlan, out: &mut String) {
         plan.repeat_index, plan.mode as i32
     );
     emit_json_f64(plan.row_size, out);
+    if !plan.row_unit.is_empty() {
+        out.push_str(",\"ru\":");
+        emit_js_string(&plan.row_unit, out);
+    }
     out.push_str(",\"sr\":");
     match &plan.scroll_root {
         ResolvedScrollRoot::Parent => out.push('0'),
@@ -427,6 +435,10 @@ fn emit_single_plan(plan: &CompiledVirtualPlan, out: &mut String) {
     if let Some(col_size) = plan.column_size {
         out.push_str(",\"cs\":");
         emit_json_f64(col_size, out);
+    }
+    if let Some(col_unit) = plan.column_unit.as_deref().filter(|u| !u.is_empty()) {
+        out.push_str(",\"cu\":");
+        emit_js_string(col_unit, out);
     }
     if let Some(cols) = &plan.columns {
         out.push_str(",\"cp\":");

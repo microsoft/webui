@@ -148,19 +148,22 @@ impl VirtualSsrState {
         &mut self,
         kind: VirtualContainerKind,
         spacer_id: u32,
-        px: f64,
+        amount: f64,
+        unit: &str,
     ) {
-        if px <= 0.0 {
+        if amount <= 0.0 {
             return;
         }
+        let css_unit = css_length_unit(unit);
         let buf = self.active_style_buffer();
         if kind == VirtualContainerKind::VirtualContainerTableBody {
             let _ = write!(buf, "[data-wv-s=\"{spacer_id}\"]>td{{block-size:");
         } else {
             let _ = write!(buf, "[data-wv-s=\"{spacer_id}\"]{{block-size:");
         }
-        write_css_px(buf, px);
-        buf.push_str("px}");
+        write_css_num(buf, amount);
+        buf.push_str(css_unit);
+        buf.push('}');
     }
 
     fn append_grid_ssr_styles(
@@ -170,23 +173,24 @@ impl VirtualSsrState {
         config: &VirtualRepeatConfig,
         window: &ComputedVirtualWindow,
     ) {
-        let Some((col_start, col_count, total_cols, inline_start_px, inline_end_px)) = window.grid
-        else {
+        let Some((col_start, col_count, total_cols, inline_start, inline_end)) = window.grid else {
             return;
         };
         let row_size = positive_px(config.row_size);
         let col_size = positive_px(config.column_size);
+        let row_unit = css_length_unit(&config.row_unit);
+        let col_unit = css_length_unit(&config.column_unit);
         let full_inline = (total_cols as f64) * col_size;
         let visible_inline = (col_count.max(1) as f64) * col_size;
 
         let buf = self.active_style_buffer();
         let _ = write!(buf, "[data-wv-s=\"{start_spacer_id}\"]{{inline-size:");
-        write_css_px(buf, full_inline);
-        buf.push_str("px");
+        write_css_num(buf, full_inline);
+        buf.push_str(col_unit);
         if window.top_px > 0.0 {
             buf.push_str(";block-size:");
-            write_css_px(buf, window.top_px);
-            buf.push_str("px");
+            write_css_num(buf, window.top_px);
+            buf.push_str(row_unit);
         }
         buf.push('}');
 
@@ -196,16 +200,18 @@ impl VirtualSsrState {
                 buf,
                 "[data-wv-gr=\"{seed_id}\"]{{display:grid;grid-template-columns:repeat({cols},"
             );
-            write_css_px(buf, col_size);
-            buf.push_str("px);inline-size:");
-            write_css_px(buf, visible_inline);
-            buf.push_str("px;block-size:");
-            write_css_px(buf, row_size);
-            buf.push_str("px");
-            if inline_start_px > 0.0 {
+            write_css_num(buf, col_size);
+            buf.push_str(col_unit);
+            buf.push_str(");inline-size:");
+            write_css_num(buf, visible_inline);
+            buf.push_str(col_unit);
+            buf.push_str(";block-size:");
+            write_css_num(buf, row_size);
+            buf.push_str(row_unit);
+            if inline_start > 0.0 {
                 buf.push_str(";margin-inline-start:");
-                write_css_px(buf, inline_start_px);
-                buf.push_str("px");
+                write_css_num(buf, inline_start);
+                buf.push_str(col_unit);
             }
             buf.push('}');
         } else {
@@ -214,25 +220,28 @@ impl VirtualSsrState {
                 buf,
                 ":has(>[data-wv-s=\"{start_spacer_id}\"]){{display:grid;grid-template-columns:"
             );
-            if inline_start_px > 0.0 {
-                write_css_px(buf, inline_start_px);
-                buf.push_str("px ");
+            if inline_start > 0.0 {
+                write_css_num(buf, inline_start);
+                buf.push_str(col_unit);
+                buf.push(' ');
             }
             let _ = write!(buf, "repeat({cols},");
-            write_css_px(buf, col_size);
-            buf.push_str("px)");
-            if inline_start_px > 0.0 && inline_end_px > 0.0 {
+            write_css_num(buf, col_size);
+            buf.push_str(col_unit);
+            buf.push(')');
+            if inline_start > 0.0 && inline_end > 0.0 {
                 buf.push(' ');
-                write_css_px(buf, inline_end_px);
-                buf.push_str("px");
+                write_css_num(buf, inline_end);
+                buf.push_str(col_unit);
             }
             buf.push_str(";grid-auto-rows:");
-            write_css_px(buf, row_size);
-            buf.push_str("px}");
+            write_css_num(buf, row_size);
+            buf.push_str(row_unit);
+            buf.push('}');
 
             let first_row_col = window.global_start % total_cols.max(1);
             let lead_cols = first_row_col.saturating_sub(col_start);
-            let base_track = if inline_start_px > 0.0 { 2 } else { 1 };
+            let base_track = if inline_start > 0.0 { 2 } else { 1 };
             if lead_cols > 0 || base_track > 1 {
                 let start_track = base_track + lead_cols;
                 let _ = write!(
@@ -616,8 +625,8 @@ impl WebUIHandler {
         }
 
         if let Some(s_idx) = sticky_index {
-            let before_px = (s_idx as f64) * spec.config.row_size;
-            let gap_px =
+            let before_amt = (s_idx as f64) * spec.config.row_size;
+            let gap_amt =
                 (window.global_start.saturating_sub(s_idx + 1) as f64) * spec.config.row_size;
             self.emit_virtual_spacer(
                 VirtualSpacerSpec {
@@ -627,7 +636,7 @@ impl WebUIHandler {
                     seed_id: Some(seed_id),
                     forced_spacer_id: None,
                 },
-                before_px,
+                (before_amt, &spec.config.row_unit),
                 context,
             )?;
             context.writer.write("<!--wvs-->")?;
@@ -641,7 +650,7 @@ impl WebUIHandler {
                     seed_id: None,
                     forced_spacer_id: None,
                 },
-                gap_px,
+                (gap_amt, &spec.config.row_unit),
                 context,
             )?;
         } else if is_grid {
@@ -668,7 +677,7 @@ impl WebUIHandler {
                     seed_id: Some(seed_id),
                     forced_spacer_id: None,
                 },
-                window.top_px,
+                (window.top_px, &spec.config.row_unit),
                 context,
             )?;
         }
@@ -699,7 +708,7 @@ impl WebUIHandler {
                 seed_id: None,
                 forced_spacer_id: None,
             },
-            window.bottom_px,
+            (window.bottom_px, &spec.config.row_unit),
             context,
         )?;
 
@@ -854,14 +863,15 @@ impl WebUIHandler {
     fn emit_virtual_spacer(
         &self,
         mut spec: VirtualSpacerSpec<'_>,
-        px: f64,
+        extent: (f64, &str),
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
-        if spec.forced_spacer_id.is_none() && px > 0.0 {
+        let (amount, unit) = extent;
+        if spec.forced_spacer_id.is_none() && amount > 0.0 {
             let id = context.virtual_ssr.alloc_spacer_id();
             context
                 .virtual_ssr
-                .append_spacer_height_rule(spec.kind, id, px);
+                .append_spacer_height_rule(spec.kind, id, amount, unit);
             spec.forced_spacer_id = Some(id);
         }
         write_virtual_spacer(context.writer, spec)
@@ -997,13 +1007,30 @@ fn format_u32(mut value: u32, buf: &mut [u8; 24]) -> &str {
     std::str::from_utf8(&buf[pos..]).unwrap_or("0")
 }
 
-fn write_css_px(out: &mut String, value: f64) {
+#[inline]
+fn css_length_unit(unit: &str) -> &str {
+    if unit.is_empty() {
+        "px"
+    } else {
+        unit
+    }
+}
+
+fn write_css_num(out: &mut String, value: f64) {
     if value.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&value) {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let int_val = value as u64;
         let _ = write!(out, "{int_val}");
     } else {
+        // Trim trailing fractional zeros (e.g. 2.750 -> 2.75) for compact deterministic CSS.
+        let start = out.len();
         let _ = write!(out, "{value:.3}");
+        while out.len() > start && out.ends_with('0') {
+            out.pop();
+        }
+        if out.len() > start && out.ends_with('.') {
+            out.pop();
+        }
     }
 }
 
@@ -1430,6 +1457,76 @@ mod tests {
             style_pos < end_marker_pos,
             "spacer CSS must be flushed inside the boundary before <!--/wb:0-->: {}",
             sink.0
+        );
+    }
+
+    #[test]
+    fn non_pixel_css_units_emit_native_unit_spacer_and_grid_ssr_css() {
+        let rem_cfg = VirtualRepeatConfig {
+            mode: VirtualMode::Fixed as i32,
+            row_size: 2.75,
+            row_unit: "rem".to_string(),
+            anchor: VirtualAnchor::Start as i32,
+            container_kind: VirtualContainerKind::VirtualContainerBlock as i32,
+            ..Default::default()
+        };
+        let protocol = make_entry_with_for(
+            "<div class=\"list\">",
+            "</div>",
+            WebUIFragment::for_loop_with_virtual("item", "items", "for-0", Some(rem_cfg)),
+            vec![
+                WebUIFragment::raw("<div class=\"row\">"),
+                WebUIFragment::signal("item.id", false),
+                WebUIFragment::raw("</div>"),
+            ],
+        );
+        let items: Vec<Value> = (0..500).map(|i| serde_json::json!({ "id": i })).collect();
+        let html = render_html(
+            &protocol,
+            &serde_json::json!({ "items": items }),
+            &RenderOptions::new("index.html", "/"),
+        );
+        // 460 remaining rows * 2.75rem = 1265rem
+        assert!(
+            html.contains("[data-wv-s=\"0\"]{block-size:1265rem}"),
+            "expected native rem spacer rule: {html}"
+        );
+
+        let grid_cfg = VirtualRepeatConfig {
+            mode: VirtualMode::Grid as i32,
+            row_size: 2.5,
+            row_unit: "em".to_string(),
+            column_size: 8.5,
+            column_unit: "rem".to_string(),
+            columns_literal: 20,
+            container_kind: VirtualContainerKind::VirtualContainerGrid2d as i32,
+            is_aria_grid: true,
+            ..Default::default()
+        };
+        let grid_proto = make_entry_with_for(
+            "<div role=\"grid\">",
+            "</div>",
+            WebUIFragment::for_loop_with_virtual("cell", "cells", "for-0", Some(grid_cfg)),
+            vec![
+                WebUIFragment::raw("<div role=\"gridcell\">"),
+                WebUIFragment::signal("cell.id", false),
+                WebUIFragment::raw("</div>"),
+            ],
+        );
+        let grid_html = render_html(
+            &grid_proto,
+            &serde_json::json!({ "items": [], "cells": items }),
+            &RenderOptions::new("index.html", "/"),
+        );
+        assert!(
+            grid_html.contains("[data-wv-s=\"0\"]{inline-size:170rem}"),
+            "expected rem inline-size on grid start spacer: {grid_html}"
+        );
+        assert!(
+            grid_html.contains(
+                "grid-template-columns:repeat(12,8.5rem);inline-size:102rem;block-size:2.5em"
+            ),
+            "expected rem/em tracks on ARIA grid rows: {grid_html}"
         );
     }
 

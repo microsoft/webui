@@ -125,8 +125,10 @@ export interface VirtualPlanV1 {
   readonly r: number;
   /** 0 = fixed 1D, 1 = measured 1D, 2 = fixed 2D uniform grid. */
   readonly m: 0 | 1 | 2;
-  /** Row pitch in CSS px (exact for modes 0/2; initial estimate for mode 1). */
+  /** Row pitch value (CSS px by default, or in `ru` units when `ru` is set). */
   readonly rs: number;
+  /** Optional CSS length unit for `rs` (omitted for `px`). */
+  readonly ru?: string;
   /** 0 = immediate parent, 1 = window, compiled `[TemplateNodeIndex]`, or enclosing ancestor static ID. */
   readonly sr: 0 | 1 | readonly [ancestorIndex: TemplateNodeIndex] | string;
   /** 0 = start, 1 = end. */
@@ -137,8 +139,10 @@ export interface VirtualPlanV1 {
   readonly fl: number;
   /** Optional static column span for `table-body` inert spacers. */
   readonly tc?: number;
-  /** Optional 2D column pitch in CSS px (mode 2 only). */
+  /** Optional 2D column pitch value (mode 2 only; CSS px or in `cu` units). */
   readonly cs?: number;
+  /** Optional CSS length unit for `cs` (omitted for `px`). */
+  readonly cu?: string;
   /** Optional 2D columns path or literal (mode 2 only). */
   readonly cp?: string | number;
   /** Optional sparse total count state path (`virtual-count`). */

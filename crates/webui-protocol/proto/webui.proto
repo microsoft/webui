@@ -389,6 +389,10 @@ message VirtualRepeatConfig {
   string start_path = 10;
   ConditionExpr sticky_condition = 11;
   bool is_aria_grid = 12;
+  // CSS length unit for row_size (empty string means "px", 0 wire bytes).
+  string row_unit = 13;
+  // CSS length unit for column_size (empty string means "px", 0 wire bytes).
+  string column_unit = 14;
 }
 
 // Loop directive iterating over a collection.

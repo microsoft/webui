@@ -1,4 +1,4 @@
-.vp, .pure-vp {
+.vp, .pure-vp, .rem-vp {
   height: 240px;
   overflow-y: auto;
   border: 1px solid #ccc;
@@ -12,5 +12,9 @@
 }
 .pure-row {
   height: 32px;
+  box-sizing: border-box;
+}
+.rem-row {
+  height: 2.5rem;
   box-sizing: border-box;
 }
