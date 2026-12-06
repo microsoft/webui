@@ -66,7 +66,7 @@ const harnessCode = await bundleInline(`
   };
 
   const cardMeta = {
-    v: 6,
+    v: 7,
     h: '<div class="card"><strong></strong><span></span><button type="button">Open</button></div>',
     l: [2, 6, 0, 0, 0],
     tx: [
@@ -96,46 +96,46 @@ const harnessCode = await bundleInline(`
   registerTemplateData({
     'bench-card': cardMeta,
     'bench-plain': {
-      v: 6, h: '<div class="vp"></div>', l: [2, 1],
+      v: 7, h: '<div class="vp"></div>', l: [2, 1],
       r: [['items', 'item', 0, [1, 0], 'id']],
       b: [flatRowBlock], tr: ['items'], sd: 1,
     },
     'bench-vfixed': {
-      v: 6, h: '<div class="vp"></div>', l: [2, 1],
+      v: 7, h: '<div class="vp"></div>', l: [2, 1],
       r: [['items', 'item', 0, [1, 0], 'id']],
       vp: [{ v: 1, r: 0, m: 0, rs: 36, sr: 0, an: 0, ck: 0, fl: 1 }],
       b: [flatRowBlock], tr: ['items'], sd: 1,
     },
     'bench-vmeasured': {
-      v: 6, h: '<div class="vp"></div>', l: [2, 1],
+      v: 7, h: '<div class="vp"></div>', l: [2, 1],
       r: [['items', 'item', 0, [1, 0], 'id']],
       vp: [{ v: 1, r: 0, m: 1, rs: 44, sr: 0, an: 0, ck: 0, fl: 1 }],
       b: [flatRowBlock], tr: ['items'], sd: 1,
     },
     'bench-vsparse': {
-      v: 6, h: '<div class="vp"></div>', l: [2, 1],
+      v: 7, h: '<div class="vp"></div>', l: [2, 1],
       r: [['items', 'item', 0, [1, 0], 'id']],
       vp: [{ v: 1, r: 0, m: 0, rs: 36, sr: 0, an: 0, ck: 0, fl: 3, ct: 'total', st: 'offset', rh: ['onRange', [['e']]] }],
       b: [flatRowBlock], tr: ['items', 'total', 'offset'], sd: 1,
     },
     'bench-plain-shadow': {
-      v: 6, h: '<div class="vp"></div>', l: [2, 1],
+      v: 7, h: '<div class="vp"></div>', l: [2, 1],
       r: [['items', 'item', 0, [1, 0], 'id']],
       b: [cardRowBlock], tr: ['items'], sd: 1,
     },
     'bench-vfixed-shadow': {
-      v: 6, h: '<div class="vp"></div>', l: [2, 1],
+      v: 7, h: '<div class="vp"></div>', l: [2, 1],
       r: [['items', 'item', 0, [1, 0], 'id']],
       vp: [{ v: 1, r: 0, m: 0, rs: 48, sr: 0, an: 0, ck: 0, fl: 0 }],
       b: [cardRowBlock], tr: ['items'], sd: 1,
     },
     'bench-plain-grid': {
-      v: 6, h: '<div class="vp grid-plain"></div>', l: [2, 1],
+      v: 7, h: '<div class="vp grid-plain"></div>', l: [2, 1],
       r: [['items', 'item', 0, [1, 0], 'id']],
       b: [gridCellBlock], tr: ['items'], sd: 1,
     },
     'bench-vgrid': {
-      v: 6, h: '<div class="vp" role="grid"></div>', l: [2, 1],
+      v: 7, h: '<div class="vp" role="grid"></div>', l: [2, 1],
       r: [['items', 'item', 0, [1, 0], 'id']],
       vp: [{ v: 1, r: 0, m: 2, rs: 40, sr: 0, an: 0, ck: 3, fl: 9, cs: 100, cp: 20 }],
       b: [gridCellBlock], tr: ['items'], sd: 1,

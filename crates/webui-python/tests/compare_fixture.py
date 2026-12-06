@@ -28,8 +28,8 @@ def validate_metadata(protocol: dict[str, Any]) -> None:
     for group in ("components", "client_fragments"):
         for name, record in protocol.get(group, {}).items():
             template = record.get("template_json")
-            if template and json.loads(template).get("v") != 6:
-                raise ValueError(f"protocol fixture metadata for {name} must use v6")
+            if template and json.loads(template).get("v") != 7:
+                raise ValueError(f"protocol fixture metadata for {name} must use v7")
 
 
 def compare_protocols(expected: dict[str, Any], actual: dict[str, Any]) -> None:

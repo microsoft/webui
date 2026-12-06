@@ -501,7 +501,7 @@ fn append_render_policy(template_json: &mut String, policy: &ComponentRenderPoli
 
 // ── Compiled template generation ───────────────────────────────────
 
-const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":6";
+const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":7";
 const TEXT_MARKER_PREFIX: &str = "<!--t:";
 const TEXT_MARKER_SUFFIX: &str = "-->";
 const MIN_TEXT_MARKER_DIGITS: usize = 1;
@@ -812,6 +812,32 @@ struct TemplatePayloadOptions<'a> {
     projected_events: bool,
 }
 
+struct ShadowRootEmitOptions<'a> {
+    shadow_dom: bool,
+    delegates_focus: bool,
+    clonable: bool,
+    serializable: bool,
+    reference_target: Option<Cow<'a, str>>,
+}
+
+impl ShadowRootEmitOptions<'_> {
+    #[inline]
+    fn has_extra_options(&self) -> bool {
+        self.delegates_focus
+            || self.clonable
+            || self.serializable
+            || self.reference_target.is_some()
+    }
+}
+
+struct ShadowTemplateWrapper<'a> {
+    body: Range<usize>,
+    delegates_focus: bool,
+    clonable: bool,
+    serializable: bool,
+    reference_target: Option<Cow<'a, str>>,
+}
+
 struct RootScope<'a> {
     name: &'a str,
     block_index: usize,
@@ -877,8 +903,8 @@ fn generate_compiled_template_with_root_source(
     let tag_name = options.owner;
     let source = TemplateSource::from(html_content);
     let trimmed = html_content.trim();
-    let shadow_body = shadow_template_body_range(trimmed);
-    let authored_shadow_root = shadow_body.is_some();
+    let shadow_wrapper = parse_shadow_template_wrapper(trimmed);
+    let authored_shadow_root = shadow_wrapper.is_some();
     let mut root_events = if authored_shadow_root {
         extract_root_events(tag_name, trimmed)?
     } else {
@@ -887,19 +913,36 @@ fn generate_compiled_template_with_root_source(
     let raw_root = root_event_source.trim();
     if root_events.is_empty()
         && raw_root != trimmed
-        && shadow_template_body_range(raw_root).is_some()
+        && parse_shadow_template_wrapper(raw_root).is_some()
     {
         root_events = extract_root_events(tag_name, raw_root)?;
     }
-    let is_shadow_root = options.shadow_dom || shadow_body.is_some();
-    let body = shadow_body.map_or_else(
-        || source.clone().trim_boundary_formatting(),
-        |range| {
+    let (body, shadow_emit) = match shadow_wrapper {
+        Some(wrapper) => {
             let leading = html_content.len() - html_content.trim_start().len();
-            source.slice(leading + range.start..leading + range.end)
-        },
-    );
-    let meta = compile_to_metadata_with_dom(tag_name, body, root_events, is_shadow_root)?;
+            (
+                source.slice(leading + wrapper.body.start..leading + wrapper.body.end),
+                ShadowRootEmitOptions {
+                    shadow_dom: true,
+                    delegates_focus: wrapper.delegates_focus,
+                    clonable: wrapper.clonable,
+                    serializable: wrapper.serializable,
+                    reference_target: wrapper.reference_target,
+                },
+            )
+        }
+        None => (
+            source.clone().trim_boundary_formatting(),
+            ShadowRootEmitOptions {
+                shadow_dom: options.shadow_dom,
+                delegates_focus: false,
+                clonable: false,
+                serializable: false,
+                reference_target: None,
+            },
+        ),
+    };
+    let meta = compile_to_metadata_with_dom(tag_name, body, root_events, shadow_emit.shadow_dom)?;
     let mut build_meta = collect_template_build_metadata(&meta);
     if options.emit_static_host
         && (build_meta.has_virtual_plans
@@ -923,8 +966,13 @@ fn generate_compiled_template_with_root_source(
     } else {
         None
     };
-    let (template_json, lazy_templates) =
-        emit_compiled_template_payload(html_content, &meta, &build_meta.roots, options);
+    let (template_json, lazy_templates) = emit_compiled_template_payload(
+        html_content,
+        &meta,
+        &build_meta.roots,
+        options,
+        &shadow_emit,
+    );
     Ok(CompiledTemplatePayload {
         template_json,
         navigation_roots: build_meta.into_navigation_roots(),
@@ -938,6 +986,7 @@ fn emit_compiled_template_payload(
     meta: &TemplateMeta,
     browser_roots: &[String],
     options: TemplatePayloadOptions,
+    shadow: &ShadowRootEmitOptions<'_>,
 ) -> (String, Vec<super::LazyTemplateArtifact>) {
     let lazy_plan = lazy_templates::Plan::new(options.owner, meta);
     let mut out = String::with_capacity(512 + html_content.len());
@@ -949,9 +998,29 @@ fn emit_compiled_template_payload(
         emit_js_string(root, &mut out);
     }
 
-    // sd: shadow DOM flag — tells the client runtime to use shadow root
-    if options.shadow_dom {
-        out.push_str(",\"sd\":1");
+    // sd: `1` for a plain open shadow root (zero-alloc shared constant on the
+    // client), or a pre-compiled `ShadowRootInit` object ready to pass directly
+    // to `attachShadow()` with zero runtime allocation or option decoding.
+    if shadow.shadow_dom {
+        if !shadow.has_extra_options() {
+            out.push_str(",\"sd\":1");
+        } else {
+            out.push_str(",\"sd\":{\"mode\":\"open\"");
+            if shadow.delegates_focus {
+                out.push_str(",\"delegatesFocus\":true");
+            }
+            if shadow.clonable {
+                out.push_str(",\"clonable\":true");
+            }
+            if shadow.serializable {
+                out.push_str(",\"serializable\":true");
+            }
+            if let Some(reference_target) = shadow.reference_target.as_deref() {
+                out.push_str(",\"referenceTarget\":");
+                emit_js_string(reference_target, &mut out);
+            }
+            out.push('}');
+        }
     }
 
     if options.emit_static_host {
@@ -2942,25 +3011,59 @@ fn is_inside_tag(input: &str, pos: usize) -> bool {
     false
 }
 
-/// Return the body of a complete open declarative Shadow DOM template.
-fn shadow_template_body_range(html: &str) -> Option<Range<usize>> {
+/// Return the body and ShadowRoot options of a complete open declarative Shadow DOM template.
+fn parse_shadow_template_wrapper(html: &str) -> Option<ShadowTemplateWrapper<'_>> {
     let (html, offset) = leading_content(html);
     let tag = parse_tag(html)?;
     if tag.closing || !tag.name.eq_ignore_ascii_case("template") {
         return None;
     }
-    let is_open = tag.attrs().any(|attr| {
-        attr.name.eq_ignore_ascii_case("shadowrootmode")
-            && attr
-                .value
-                .is_some_and(|value| value.eq_ignore_ascii_case("open"))
-    });
+    let mut is_open = false;
+    let mut delegates_focus = false;
+    let mut clonable = false;
+    let mut serializable = false;
+    let mut reference_target = None;
+    for attr in tag.attrs() {
+        match attr.name.len() {
+            14 if attr.name.eq_ignore_ascii_case("shadowrootmode")
+                && attr
+                    .value
+                    .is_some_and(|value| value.eq_ignore_ascii_case("open")) =>
+            {
+                is_open = true;
+            }
+            18 if attr.name.eq_ignore_ascii_case("shadowrootclonable") => {
+                clonable = true;
+            }
+            22 if attr.name.eq_ignore_ascii_case("shadowrootserializable") => {
+                serializable = true;
+            }
+            24 if attr.name.eq_ignore_ascii_case("shadowrootdelegatesfocus") => {
+                delegates_focus = true;
+            }
+            25 if attr.name.eq_ignore_ascii_case("shadowrootreferencetarget") => {
+                if let Some(value) = attr.value {
+                    let decoded = html_escape::decode_html_entities(value);
+                    if !decoded.is_empty() && !decoded.bytes().any(|b| b.is_ascii_whitespace()) {
+                        reference_target = Some(decoded);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if !is_open {
         return None;
     }
     let inner_start = tag.close + 1;
     let (inner_end, close_end) = find_matching_end(html, tag.name, inner_start)?;
-    (close_end == html.len()).then_some(offset + inner_start..offset + inner_end)
+    (close_end == html.len()).then_some(ShadowTemplateWrapper {
+        body: offset + inner_start..offset + inner_end,
+        delegates_focus,
+        clonable,
+        serializable,
+        reference_target,
+    })
 }
 
 /// Parse `<if condition="EXPR">BODY</if>` → `(condition, body, bytes_consumed)`.
@@ -4043,7 +4146,7 @@ mod tests {
             regular.contains(r#""tr":["displayValue","title","dataURL"]"#),
             "{regular}"
         );
-        assert!(regular.contains(r#""v":6"#), "{regular}");
+        assert!(regular.contains(r#""v":7"#), "{regular}");
         assert!(!regular.contains(r#""ta":"#), "{regular}");
         let irregular = super::generate_compiled_template(
             "irregular-roots",
@@ -4053,7 +4156,7 @@ mod tests {
             irregular.contains(r#""ta":["display-value","readonly"]"#),
             "{irregular}"
         );
-        assert!(irregular.contains(r#""v":6"#), "{irregular}");
+        assert!(irregular.contains(r#""v":7"#), "{irregular}");
         Ok(())
     }
 
@@ -4280,10 +4383,10 @@ mod tests {
                 .template_json
                 .as_str()
         };
-        assert!(metadata("x-parent").contains(r#""v":6"#));
+        assert!(metadata("x-parent").contains(r#""v":7"#));
         assert!(metadata("x-parent").contains(r#""d":["x-child","x-leaf"]"#));
         assert!(metadata("x-child").contains(r#""d":["x-grandchild"]"#));
-        assert!(metadata("x-leaf").contains(r#""v":6"#));
+        assert!(metadata("x-leaf").contains(r#""v":7"#));
         assert!(!metadata("x-leaf").contains(r#""d":"#));
     }
 
@@ -4928,7 +5031,42 @@ mod tests {
         );
         assert!(!result.contains("shadowrootmode"));
         assert_no_client_markers(&result);
+        assert!(result.contains(r#","sd":1"#));
         assert!(result.contains(r#","tx":[[[1,0],[["title"]]]]"#));
+    }
+
+    #[test]
+    fn test_emits_precompiled_shadow_root_options() {
+        let delegates_only = generate_compiled_template(
+            "my-field",
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus><input></template>"#,
+        );
+        assert!(delegates_only.contains(r#","sd":{"mode":"open","delegatesFocus":true}"#));
+        assert!(!delegates_only.contains("shadowrootdelegatesfocus"));
+
+        let clonable_and_serializable = generate_compiled_template(
+            "my-field",
+            r#"<template shadowrootmode="open" shadowrootclonable shadowrootserializable><input></template>"#,
+        );
+        assert!(clonable_and_serializable
+            .contains(r#","sd":{"mode":"open","clonable":true,"serializable":true}"#));
+        assert!(!clonable_and_serializable.contains("shadowrootclonable"));
+        assert!(!clonable_and_serializable.contains("shadowrootserializable"));
+
+        let ref_only = generate_compiled_template(
+            "my-field",
+            r#"<template shadowrootmode="open" shadowrootreferencetarget="inner-input"><input id="inner-input"></template>"#,
+        );
+        assert!(ref_only.contains(r#","sd":{"mode":"open","referenceTarget":"inner-input"}"#));
+        assert!(!ref_only.contains("shadowrootreferencetarget"));
+
+        let all = generate_compiled_template(
+            "my-field",
+            r#"<TEMPLATE SHADOWROOTMODE="OPEN" SHADOWROOTDELEGATESFOCUS SHADOWROOTCLONABLE SHADOWROOTSERIALIZABLE SHADOWROOTREFERENCETARGET="a&amp;b"><input id="a&amp;b"></TEMPLATE>"#,
+        );
+        assert!(all.contains(
+            r#","sd":{"mode":"open","delegatesFocus":true,"clonable":true,"serializable":true,"referenceTarget":"a&b"}"#
+        ));
     }
 
     #[test]

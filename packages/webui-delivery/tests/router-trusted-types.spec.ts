@@ -164,7 +164,7 @@ test('ensureLoaded rejects an incompatible template version before accepting tem
     const payload = await response.json() as PartialResponse;
     expect(conditionPlan(payload)).toEqual([1, 0, 0]);
     const template = payload.templates!['page-keepalive'] as { v: number };
-    template.v = 5;
+    template.v = 6;
     await route.fulfill({ response, json: payload });
   });
 

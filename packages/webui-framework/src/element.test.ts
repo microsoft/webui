@@ -95,7 +95,7 @@ function shouldDefer(el: object, wp?: 1 | 2 | 3 | 4): boolean {
     el as unknown as {
       $shouldDeferSSRHydration(meta: TemplateMeta): boolean;
     }
-  ).$shouldDeferSSRHydration({ v: 6, h: '', wp });
+  ).$shouldDeferSSRHydration({ v: 7, h: '', wp });
 }
 
 function withConsoleWarn<T>(run: (calls: unknown[][]) => T): T {

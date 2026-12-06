@@ -162,13 +162,10 @@ fn prepare(
     url: &NSURL,
     path: String,
 ) -> Result<OwnedIpcHttpRequest, IpcError> {
-    if state.session.borrow().is_none() {
-        return Err(error(IpcErrorCode::NotReady));
+    if let Some(code) = state.request_error() {
+        return Err(error(code));
     }
-    if !super::ipc::trusted_url(url)
-        || url.query().is_some()
-        || !state.is_current(state.navigation())
-    {
+    if !super::ipc::trusted_url(url) || url.query().is_some() {
         return Err(error(IpcErrorCode::PermissionDenied));
     }
     let method = request
@@ -379,5 +376,12 @@ mod tests {
             IpcErrorCode::PayloadTooLarge
         );
         state.close();
+        assert_eq!(
+            prepare(&state, &request, &url, "/_webui/ipc".into())
+                .err()
+                .unwrap()
+                .code,
+            IpcErrorCode::Closed
+        );
     }
 }

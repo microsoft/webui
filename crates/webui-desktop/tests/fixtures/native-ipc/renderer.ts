@@ -347,7 +347,8 @@ async function runHistory(
     } else {
       // Native shutdown can revoke the document before event acceptance arrives.
       void connection.host.done(undefined).catch(error => {
-        assert(error instanceof IpcError && error.code === 'closed', 'unexpected final event error');
+        assert(error instanceof IpcError && error.code === 'closed',
+          `unexpected final event error code=${error?.code} name=${error?.name} message=${error?.message}`);
       });
     }
   }

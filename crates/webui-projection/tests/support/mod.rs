@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use webui_projection::{analyze, analyze_with_report, Import, Module, ModuleGraph};
 
 pub const FRAMEWORK: &str = "@microsoft/webui-framework";
+pub const FRAMEWORK_FORM: &str = "@microsoft/webui-framework/form.js";
 
 pub fn edge(specifier: &str, resolved: &str) -> Import {
     Import {
@@ -22,6 +23,14 @@ pub fn framework() -> Import {
         external: true,
         package_name: Some(FRAMEWORK.into()),
         ..edge(FRAMEWORK, FRAMEWORK)
+    }
+}
+
+pub fn framework_form() -> Import {
+    Import {
+        external: true,
+        package_name: Some(FRAMEWORK.into()),
+        ..edge(FRAMEWORK_FORM, FRAMEWORK_FORM)
     }
 }
 

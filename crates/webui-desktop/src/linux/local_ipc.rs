@@ -280,7 +280,7 @@ impl GtkLocalIpc {
         previous.retire(IpcErrorCode::Navigated);
     }
 
-    fn navigation_started(&self) {
+    fn publish_retirement(&self, code: IpcErrorCode) {
         let outgoing = self.proof.borrow().clone().zip(
             self.session
                 .borrow()
@@ -290,16 +290,17 @@ impl GtkLocalIpc {
         if let Some((proof, generation)) =
             outgoing.filter(|(proof, _)| self.is_current(proof.navigation))
         {
-            let control = NativeControl::Closed {
-                generation,
-                code: IpcErrorCode::Navigated,
-            };
+            let control = NativeControl::Closed { generation, code };
             if let Ok(script) = crate::native_ipc::control_script(&proof, control) {
                 if let Some(view) = self.webview.upgrade() {
                     evaluate(&view, &script);
                 }
             }
         }
+    }
+
+    fn navigation_started(&self) {
+        self.publish_retirement(IpcErrorCode::Navigated);
         self.navigate();
     }
 
@@ -560,6 +561,9 @@ impl GtkLocalIpc {
         {
             return;
         }
+        let mut epoch = self.epoch.get();
+        epoch.retire(code);
+        self.epoch.set(epoch);
         self.session.borrow_mut().take();
         self.clear_data();
         self.pending_controls.borrow_mut().clear();
@@ -632,7 +636,8 @@ impl GtkLocalIpc {
         if epoch.closed {
             return;
         }
-        epoch.closed = true;
+        self.publish_retirement(IpcErrorCode::Closed);
+        epoch.close();
         self.epoch.set(epoch);
         self.wake.close();
         self.bridge.close();

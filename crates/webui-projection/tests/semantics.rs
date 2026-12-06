@@ -7,6 +7,8 @@ mod support;
 mod conformance;
 #[path = "cases/factories.rs"]
 mod factories;
+#[path = "cases/form.rs"]
+mod form;
 #[path = "cases/identity.rs"]
 mod identity;
 #[path = "cases/lifecycle.rs"]

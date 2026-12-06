@@ -235,7 +235,7 @@ impl EventFilter {
         paths: &mut Vec<PathBuf>,
     ) {
         let is_directory = event.path.is_dir();
-        if is_directory || !event.path.exists() {
+        if !self.explicit_files.is_empty() && (is_directory || !event.path.exists()) {
             if let Some(directory) = normalize_explicit_file(&event.path) {
                 // Recursive backends can attach after a new directory is populated,
                 // leaving its creation event as the only signal for included files.
@@ -399,12 +399,47 @@ fn normalize_explicit_file(path: &Path) -> Option<PathBuf> {
 }
 
 fn is_explicit_file(event_path: &Path, explicit_files: &[PathBuf]) -> bool {
+    if explicit_files.is_empty() {
+        return false;
+    }
+    if explicit_files.iter().any(|path| path == event_path) {
+        return true;
+    }
     let normalized = std::fs::canonicalize(event_path).unwrap_or_else(|_| event_path.to_path_buf());
     explicit_files.iter().any(|path| path == &normalized)
 }
 
 fn should_ignore_event(event_path: &Path, ignore: &[PathBuf], explicit_files: &[PathBuf]) -> bool {
     is_ignored(event_path, ignore) && !is_explicit_file(event_path, explicit_files)
+}
+
+fn path_matches_ignore(path: &Path, ignore: &[PathBuf]) -> bool {
+    for root in ignore {
+        if root.is_absolute() {
+            if path.starts_with(root) {
+                return true;
+            }
+            continue;
+        }
+        // Relative root: treat as a name to match against any path
+        // component. Skips the absolute-prefix mismatch trap that
+        // would otherwise let `target` / `node_modules` through.
+        let mut components = root.components();
+        let first = components.next();
+        let only_one_component = components.next().is_none();
+        if let (Some(first), true) = (first, only_one_component) {
+            if path
+                .components()
+                .any(|c| c.as_os_str() == first.as_os_str())
+            {
+                return true;
+            }
+        } else if path.starts_with(root) {
+            // Multi-component relative root — fall back to prefix.
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns true when `event_path` lives under any ignored root.
@@ -423,40 +458,17 @@ fn is_ignored(event_path: &Path, ignore: &[PathBuf]) -> bool {
     if ignore.is_empty() {
         return false;
     }
-    let canon = std::fs::canonicalize(event_path)
-        .ok()
-        .or_else(|| normalize_explicit_file(event_path));
-    let candidate: &Path = canon.as_deref().unwrap_or(event_path);
-
-    for root in ignore {
-        if root.is_absolute() {
-            if candidate.starts_with(root) {
-                return true;
-            }
-            continue;
-        }
-        // Relative root: treat as a name to match against any path
-        // component. Skips the absolute-prefix mismatch trap that
-        // would otherwise let `target` / `node_modules` through.
-        let mut components = root.components();
-        let first = components.next();
-        let only_one_component = components.next().is_none();
-        if let (Some(first), true) = (first, only_one_component) {
-            let name = first.as_os_str();
-            // Check the lexical event path before its canonical form. pnpm
-            // dependencies are symlinks, so canonicalization removes the
-            // `node_modules` component that identifies the ignored subtree.
-            if event_path.components().any(|c| c.as_os_str() == name)
-                || candidate.components().any(|c| c.as_os_str() == name)
-            {
-                return true;
-            }
-        } else if candidate.starts_with(root) {
-            // Multi-component relative root — fall back to prefix.
-            return true;
-        }
+    // Check the lexical event path before its canonical form: pnpm
+    // dependencies are symlinks whose canonical form drops `node_modules`, and
+    // skipping `canonicalize` on already-matched build outputs avoids opening
+    // transient Windows handles inside directories being renamed by a build.
+    if path_matches_ignore(event_path, ignore) {
+        return true;
     }
-    false
+    std::fs::canonicalize(event_path)
+        .ok()
+        .or_else(|| normalize_explicit_file(event_path))
+        .is_some_and(|candidate| path_matches_ignore(&candidate, ignore))
 }
 
 /// Default ignore subtrees common to dev servers. Includes the universal

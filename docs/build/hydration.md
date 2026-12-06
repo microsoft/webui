@@ -465,7 +465,8 @@ state than the source declares.
 For automatic projection, put the class in the template's same-named `.ts` or
 `.js` file, not both. Register it once with a top-level `Class.define('tag')`
 or `customElements.define('tag', Class)` call. Import `WebUIElement`,
-`observable`, and `attr` from `@microsoft/webui-framework`; named aliases and
+`observable`, and `attr` from `@microsoft/webui-framework` (or `WebUIFormElement`
+from `@microsoft/webui-framework/form.js`); named aliases and
 namespace imports work. Inherited fields can be inferred through explicit
 relative `.ts` or `.js` imports in the app source tree (or the script's
 directory for external components). A `.js` specifier can refer to its `.ts`

@@ -13,7 +13,9 @@ components retained in the protocol. A same-named `.ts` and `.js` pair is
 ambiguous. An explicit `component_modules` override is not proof of a match.
 There must be one literal, top-level registration for the tag in the selected
 module, resolving to a class defined there. Analyzable bases must reach
-`WebUIElement`. Field decorators must resolve to the canonical framework
+`WebUIElement` (from `@microsoft/webui-framework`) or `WebUIFormElement` (from
+`@microsoft/webui-framework/form.js`, which contributes its inherited `disabled`
+key). Field decorators must resolve to the canonical framework
 symbols or to a proven state-neutral function. The same check applies
 through inherited and factory-produced classes, including their method
 decorators. Unsupported class, static, parameter, or accessor decorators,
@@ -32,7 +34,8 @@ bodies stay unproven. Neutral decorators never add state keys.
 Follow only explicit relative `.ts` and `.js` paths during dependency lookup.
 An explicit `.js` may identify `.ts` when it is the only candidate. Analysis
 does not follow symlinked import paths, package imports other than the framework
-entry, wildcard export resolution, aliases, or bundler configuration. Relative
+entries (`@microsoft/webui-framework` and `@microsoft/webui-framework/form.js`),
+wildcard export resolution, aliases, or bundler configuration. Relative
 dependencies stay within app source, or the defining script's directory when
 it was discovered outside app source. This assumes the external bundle uses the
 same source and preserves registrations and import identities; it does not

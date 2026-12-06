@@ -129,6 +129,11 @@ pub mod codes {
     pub const LIGHT_DOM_SLOT: &str = "light-dom-slot";
     /// A declarative Shadow DOM wrapper has an unsupported mode or placement.
     pub const INVALID_SHADOW_ROOT_MODE: &str = "invalid-shadow-root-mode";
+    /// A declarative Shadow DOM option (`shadowrootdelegatesfocus`,
+    /// `shadowrootclonable`, `shadowrootserializable`, or
+    /// `shadowrootreferencetarget`) has an invalid value, dynamic binding,
+    /// duplicate declaration, or placement.
+    pub const INVALID_SHADOW_ROOT_OPTION: &str = "invalid-shadow-root-option";
     /// Legacy code for the removed compiler-owned Light DOM marker diagnostic.
     #[deprecated(note = "Light DOM no longer generates compiler-owned markers")]
     pub const RESERVED_LIGHT_DOM_MARKER: &str = "reserved-light-dom-marker";

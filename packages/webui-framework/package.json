@@ -122,6 +122,12 @@
         "types": "./dist/virtual/rail.d.ts",
         "default": "./dist/virtual/rail.js"
       }
+    },
+    "./form.js": {
+      "import": {
+        "types": "./dist/form.d.ts",
+        "default": "./dist/form.js"
+      }
     }
   },
   "files": [

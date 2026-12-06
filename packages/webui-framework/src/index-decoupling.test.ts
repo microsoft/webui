@@ -137,6 +137,7 @@ describe('default entry decoupling', () => {
       './template-cache-entry.js',
       './streaming-coordinator.js',
       './lazy-hydration-coordinator.js',
+      './form.js',
     ]) {
       assert.equal(visited.has(forbidden), false, `${forbidden} must not reach normal bootstrap`);
     }
@@ -312,5 +313,24 @@ describe('default entry decoupling', () => {
     assert.equal(railGraph.has('./virtual/fixed.js'), true);
     assert.equal(railGraph.has('./virtual/measured.js'), false);
     assert.equal(railGraph.has('./virtual/grid.js'), false);
+  });
+
+  test('dist/index.js has no static or dynamic path to the opt-in form.js subpath', () => {
+    const distDir = dirname(fileURLToPath(import.meta.url));
+    assert.ok(existsSync(resolve(distDir, 'form.js')), 'the opt-in form module must be emitted');
+
+    const indexVisited = walkIndexImportGraph(distDir, './index.js');
+    assert.equal(
+      indexVisited.has('./form.js'),
+      false,
+      'the default index entry must not reach ./form.js',
+    );
+
+    const runtimeVisited = walkIndexImportGraph(distDir, './runtime.js');
+    assert.equal(
+      runtimeVisited.has('./form.js'),
+      false,
+      'the normal runtime entry must not reach ./form.js',
+    );
   });
 });
