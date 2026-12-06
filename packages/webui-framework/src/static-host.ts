@@ -20,6 +20,8 @@ import {
   activateTemplateDefinitions,
   getTemplateRegistry,
   installTemplateDefinitionPreparation,
+  setStaticBootstrapHold,
+  staticBootstrapState,
 } from './template-registry.js';
 import { templateNeedsStaticHost } from './template-roots.js';
 import {
@@ -93,7 +95,22 @@ function defineTemplateHost(tag: string, meta: TemplateMeta): void {
     }
 
     protected $didDeferSSRHydration(): void {
+      if (!isStreamingHydrationMode() || !this.hasAttribute(STREAMED_HOST_ATTR)) {
+        this.$pb(staticBootstrapState());
+      }
       if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
+    }
+
+    protected override $primeSSRStateForDeferral(): void {
+      this.$pb(staticBootstrapState());
+      super.$primeSSRStateForDeferral();
+    }
+
+    protected override $didDeferStreamedSSRHydration(
+      state: Record<string, unknown> | undefined,
+    ): void {
+      this.$pb(state, true);
+      if (this.$hasDeferredWrites()) this.$activateDeferredSSRFromBoundary(state);
     }
 
     protected $shouldApplySSRBootstrapState(): boolean {
@@ -159,31 +176,35 @@ function defineTemplateHosts(templates?: Record<string, TemplateMeta>): void {
  * root. Authored custom elements always win.
  */
 export function installTemplateElementRuntime(): void {
-  if (runtimeInstalled) {
-    defineTemplateHosts();
-    return;
-  }
-  if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  runHydrationBatch(activateTemplateDefinitions);
-  runtimeInstalled = true;
-  installTemplateDefinitionPreparation(null);
-
-  window.addEventListener(TEMPLATES_REGISTERED_EVENT, (event: Event) => {
-    const detail = templateRegistrationDetail(event);
-    if (!detail) return;
-    try {
-      defineTemplateHosts(detail.templates);
-    } catch (error) {
-      if (!detail.waitUntil) throw error;
-      detail.waitUntil(Promise.reject(error));
+  try {
+    if (runtimeInstalled) {
+      defineTemplateHosts();
+      return;
     }
-  });
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    runHydrationBatch(activateTemplateDefinitions);
+    runtimeInstalled = true;
+    installTemplateDefinitionPreparation(null);
 
-  // Claim whatever templates are already registered immediately — streamed
-  // boundaries register templates (and may need dormant hosts defined) long
-  // before `DOMContentLoaded`. The listener above claims templates that
-  // arrive later; this call claims anything already present right now.
-  defineTemplateHosts();
+    window.addEventListener(TEMPLATES_REGISTERED_EVENT, (event: Event) => {
+      const detail = templateRegistrationDetail(event);
+      if (!detail) return;
+      try {
+        defineTemplateHosts(detail.templates);
+      } catch (error) {
+        if (!detail.waitUntil) throw error;
+        detail.waitUntil(Promise.reject(error));
+      }
+    });
+
+    // Claim whatever templates are already registered immediately — streamed
+    // boundaries register templates (and may need dormant hosts defined) long
+    // before `DOMContentLoaded`. The listener above claims templates that
+    // arrive later; this call claims anything already present right now.
+    defineTemplateHosts();
+  } finally {
+    setStaticBootstrapHold(false);
+  }
 
   if (document.readyState === 'loading') {
     document.addEventListener(

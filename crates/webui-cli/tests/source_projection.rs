@@ -4,12 +4,19 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 use webui::{Protocol, RenderOptions, WebUIHandler, WebUIProtocol};
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_protocol::{InitialStateStrategy, StateProjectionMode};
+
+fn serve_test_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 webui_handler::define_string_response_writer!(Html, output);
 
@@ -662,6 +669,7 @@ async fn watch_rebuild_prints_new_projection_warnings_as_json() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpStream;
 
+    let _guard = serve_test_lock().lock().await;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fs::write(root.join("index.html"), "<my-card></my-card>")?;
@@ -700,6 +708,10 @@ async fn watch_rebuild_prints_new_projection_warnings_as_json() -> Result<()> {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        anyhow::ensure!(
+            child.try_wait()?.is_none(),
+            "webui serve exited after port probe"
+        );
         fs::write(&source, "registerCard();")?;
         let mut lines = BufReader::new(stdout).lines();
         let line = lines.next_line().await?.context("expected watch warning")?;
@@ -708,7 +720,10 @@ async fn watch_rebuild_prints_new_projection_warnings_as_json() -> Result<()> {
     .await
     .context("waiting for projection warning on watch stdout")??;
     child.kill().await?;
-    assert_eq!(warning["code"], "PROJ-B003");
+    assert_eq!(
+        warning["code"], "PROJ-B003",
+        "unexpected watch output: {warning}"
+    );
     assert_eq!(warning["file"], "my-card");
     assert_eq!(warning["chain"], json!([]));
     Ok(())
@@ -792,6 +807,124 @@ fn supplied_bundle_proof_still_supplies_static_preloads() -> Result<()> {
         .strip_prefix("/assets/")
         .context("served asset path")?;
     assert!(root.join("dist").join(file).is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_projects_inactive_conditional_template_only_strings_narrowly() -> Result<()> {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let _guard = serve_test_lock().lock().await;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("index.html"),
+        "<!doctype html><html><head></head><body><fixture-card></fixture-card></body></html>",
+    )?;
+    fs::write(
+        root.join("fixture-card.html"),
+        concat!(
+            r#"<template shadowrootmode="open">"#,
+            r#"<h1>{{strings.pageTitle}}</h1>"#,
+            r#"<p>{{staticTitle}}</p>"#,
+            r#"<if condition="visible"><button aria-label="{{strings.close}}">Close</button></if>"#,
+            r#"</template>"#,
+        ),
+    )?;
+    fs::write(
+        root.join("fixture-card.ts"),
+        concat!(
+            "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+            "export class FixtureCard extends WebUIElement {\n",
+            "  @observable visible!: boolean;\n",
+            "}\n",
+            "FixtureCard.define('fixture-card');\n",
+        ),
+    )?;
+    let state_path = root.join("state.json");
+    fs::write(
+        &state_path,
+        serde_json::to_string(&json!({
+            "visible": false,
+            "staticTitle": "Rendered only on server",
+            "strings": {
+                "pageTitle": "Static SSR Heading",
+                "close": "Localized Close",
+                "unused": "Unused sibling must not ship",
+            },
+            "unrelated": "Unrelated key must not ship",
+        }))?,
+    )?;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_webui"))
+        .current_dir(root)
+        .args(["serve", "--plugin", "webui", "--state"])
+        .arg(&state_path)
+        .args(["--port", &addr.port().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut stream = loop {
+            match TcpStream::connect(addr).await {
+                Ok(stream) => {
+                    anyhow::ensure!(
+                        child.try_wait()?.is_none(),
+                        "webui serve exited after port probe"
+                    );
+                    break stream;
+                }
+                Err(_) => {
+                    anyhow::ensure!(
+                        child.try_wait()?.is_none(),
+                        "webui serve stopped before listen"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        };
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await?;
+        Ok::<String, anyhow::Error>(raw)
+    })
+    .await
+    .context("waiting for webui serve HTTP response")??;
+    child.kill().await?;
+
+    let marker = r#"id="webui-data""#;
+    let start = response
+        .find(marker)
+        .with_context(|| format!("missing webui-data bootstrap script in response: {response}"))?;
+    let open = response[start..]
+        .find('>')
+        .context("unterminated webui-data script tag")?
+        + start
+        + 1;
+    let end = response[open..]
+        .find("</script>")
+        .context("unterminated webui-data bootstrap script")?;
+    let bootstrap: Value = serde_json::from_str(&response[open..open + end])?;
+    assert_eq!(
+        bootstrap["state"],
+        json!({
+            "visible": false,
+            "strings": { "close": "Localized Close" },
+        })
+    );
     Ok(())
 }
 

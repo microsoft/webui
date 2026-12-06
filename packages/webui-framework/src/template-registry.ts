@@ -69,6 +69,8 @@ const WEBUI_DATA_ID = 'webui-data';
 const HYDRATION_COMPLETE_EVENT = 'webui:hydration-complete';
 const normalizedTemplates = new WeakSet<TemplateMeta>();
 let webuiDataLoaded = false;
+let holdStaticBootstrap = false;
+let heldStaticBootstrap: Record<string, unknown> | undefined;
 
 interface PendingTemplateDefinition {
   readonly ctor: Function;
@@ -361,9 +363,21 @@ function loadWebUIDataBlock(): void {
  *
  * @internal
  */
+/** Return live SSR bootstrap state, or the one-shot copy held for deferred static hosts. */
+export function staticBootstrapState(): Record<string, unknown> | undefined {
+  return window.__webui?.state ?? heldStaticBootstrap;
+}
+
+/** Hold or clear the one-shot bootstrap state across startup for deferred static hosts. */
+export function setStaticBootstrapHold(hold: boolean): void {
+  holdStaticBootstrap = hold;
+  if (!hold) heldStaticBootstrap = undefined;
+}
+
 export function releaseSSRBootstrapState(): void {
   const runtime = window.__webui;
   if (!runtime) return;
+  if (holdStaticBootstrap) heldStaticBootstrap = runtime.state;
   delete runtime.state;
   // The installed style bridge owns validated, detached definitions for later
   // mounts and navigation. The one-shot wire catalog is not a second registry.

@@ -81,6 +81,8 @@ export interface ScopeFrame {
   parent?: ScopeFrame;
   /** False while an SSR repeat item is preserved without its collection state. */
   known?: boolean;
+  /** True when hydrated from projected template-only state that may omit unread fields. */
+  partial?: boolean;
 }
 
 export interface TemplateInstance {
@@ -154,6 +156,8 @@ export interface RepeatBinding {
   fixed?: boolean;
   /** Set to true once the collection has been explicitly set by client code. */
   synced?: boolean;
+  /** True while reconciling a partial SSR bootstrap collection. */
+  partial?: boolean;
 }
 
 /**
@@ -173,7 +177,7 @@ export interface RepeatHost {
     parent: TemplateInstance,
     container: ParentNode & Node,
   ): TemplateInstance | null;
-  $updateInstance(instance: TemplateInstance): void;
+  $updateInstance(instance: TemplateInstance, requireKnownState?: boolean): void;
   $removeInstance(instance: TemplateInstance): void;
   $changeStructure(removedFrom?: TemplateInstance): void;
   $insertInstanceAfter(cursor: Node | null, container: ParentNode & Node, instance: TemplateInstance): Node | null;

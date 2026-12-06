@@ -2494,7 +2494,7 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         options.projection_manifests = vec![manifest.into()];
         let build = build(options).unwrap();
-        assert!(build.protocol.hydration_reads.contains_key("read-card"));
+        assert!(!build.protocol.hydration_reads.contains_key("read-card"));
         assert!(!build.protocol.hydration_reads.contains_key("other-card"));
         let protocol = Protocol::from_protobuf(&build.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
@@ -2520,12 +2520,14 @@ mod tests {
             writer.buf
         };
         let closed = render(false);
+        assert!(closed.contains("<b>Visible</b>"));
         assert!(closed.contains(
-            r#""state":{"options":{"authored":{"whole":true}},"shell":{"action":{"id":"a"},"shared":{"title":"Visible"}}}"#
+            r#""state":{"options":{"authored":{"whole":true}},"shell":{"action":{"id":"a"}}}"#
         ));
         let open = render(true);
+        assert!(open.contains("Preview"));
         assert!(open.contains(
-            r#""state":{"options":{"authored":{"whole":true}},"preview":{"id":"p"},"shell":{"action":{"id":"a"},"preview":{"label":"Preview"},"shared":{"title":"Visible"}}}"#
+            r#""state":{"options":{"authored":{"whole":true}},"preview":{"id":"p"},"shell":{"action":{"id":"a"}}}"#
         ));
         for show in [false, true] {
             let text = "note".repeat(1024);
@@ -2656,6 +2658,1113 @@ mod tests {
         assert!(small.contains(r#"[1,2,0,{"shell":{"nav":{"target":{"id":"updated"}}}}]"#));
         assert_eq!(small.matches(r#""stateRef":0"#).count(), 1);
         assert!(small.contains(r#""state":{"shell":{"nav":{"other":{"id":"third"}}}}"#));
+    }
+
+    #[test]
+    fn reactive_conditional_and_repeat_branches_project_template_only_paths_narrowly() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    "<header-bar></header-bar>",
+                    "<scripted-banner></scripted-banner>",
+                    "<fixture-card></fixture-card>",
+                    "</body></html>",
+                ),
+            ),
+            (
+                "header-bar.html",
+                "<header>{{strings.headerTitle}}</header>",
+            ),
+            (
+                "scripted-banner.html",
+                "<section><h2>{{strings.bannerTitle}}</h2><span>{{badge}}</span></section>",
+            ),
+            (
+                "scripted-banner.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ScriptedBanner extends WebUIElement {\n",
+                    "  @observable badge = '';\n",
+                    "}\n",
+                    "ScriptedBanner.define('scripted-banner');\n",
+                ),
+            ),
+            (
+                "fixture-card.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<h1>{{strings.pageTitle}}</h1>"#,
+                    r#"<p>{{strings.footer}}</p>"#,
+                    r#"<p>{{pageTitle}}</p>"#,
+                    r#"<if condition="serverOnly"><span>{{strings.serverOnly}} {{serverOnlyLabel}}</span></if>"#,
+                    r#"<for each="row in strings.staticList"><span>{{row.name}}</span></for>"#,
+                    r#"<for each="row in serverRows"><span>{{row.summary}}</span></for>"#,
+                    r#"<if condition="visible"><button aria-label="{{strings.close}}">Close</button></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "fixture-card.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class FixtureCard extends WebUIElement {\n",
+                    "  @observable visible!: boolean;\n",
+                    "}\n",
+                    "FixtureCard.define('fixture-card');\n",
+                ),
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let automatic = build(options.clone()).unwrap();
+
+        let manifest_json = projection::test_support::build_valid_manifest_json(
+            app.path(),
+            &[
+                ("fixture-card.ts", "source"),
+                ("scripted-banner.ts", "banner-source"),
+            ],
+            &[
+                ("fixture-card.js", "output"),
+                ("scripted-banner.js", "banner-output"),
+            ],
+            &[
+                (
+                    "fixture-card",
+                    "fixture-card.ts",
+                    &["fixture-card.js"],
+                    &["visible"],
+                    &["visible"],
+                ),
+                (
+                    "scripted-banner",
+                    "scripted-banner.ts",
+                    &["scripted-banner.js"],
+                    &["badge"],
+                    &["badge"],
+                ),
+            ],
+        );
+        let manifest =
+            projection::test_support::write_manifest(app.path(), "projection.json", &manifest_json);
+        options.projection_manifests = vec![manifest.into()];
+        let managed = build(options).unwrap();
+        assert_eq!(
+            automatic.protocol.hydration_reads,
+            managed.protocol.hydration_reads
+        );
+        assert!(!automatic
+            .protocol
+            .hydration_reads
+            .contains_key("header-bar"));
+        assert!(!automatic
+            .protocol
+            .hydration_reads
+            .contains_key("scripted-banner"));
+
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let extract_state = |html: &str| -> serde_json::Value {
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = html.find(marker).unwrap() + marker.len();
+            let end = html[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&html[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        for visible in [false, true] {
+            let state = serde_json::json!({
+                "badge": "New",
+                "visible": visible,
+                "pageTitle": "Static SSR Title",
+                "serverOnly": false,
+                "serverOnlyLabel": "Never toggles on client",
+                "serverRows": [{"summary": "SSR only row"}],
+                "strings": {
+                    "headerTitle": "Static Header",
+                    "bannerTitle": "Static Banner",
+                    "pageTitle": "Static Card Heading",
+                    "footer": "Static Card Footer",
+                    "serverOnly": "Static Conditional Text",
+                    "staticList": [{"name": "Static Row"}],
+                    "close": "Localized Close",
+                    "unused": "Must stay excluded from bootstrap",
+                },
+                "unrelated": "Also excluded",
+            });
+
+            for built in [&automatic, &managed] {
+                let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+                let mut writer = StringWriter { buf: String::new() };
+                handler
+                    .render(
+                        &protocol,
+                        &state,
+                        &RenderOptions::new("index.html", "/"),
+                        &mut writer,
+                    )
+                    .unwrap();
+                assert!(writer.buf.contains("Static Header"));
+                assert!(writer.buf.contains("Static Banner"));
+                assert!(writer.buf.contains("Static Card Heading"));
+                assert!(writer.buf.contains("Static Row"));
+                assert_eq!(
+                    extract_state(&writer.buf),
+                    serde_json::json!({
+                        "badge": "New",
+                        "visible": visible,
+                        "strings": { "close": "Localized Close" }
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_leaf_pruning_keeps_only_mixed_sibling_and_guards_string_length_conflicts() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><mixed-card></mixed-card><reader-card></reader-card></body></html>",
+            ),
+            (
+                "mixed-card.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<h1>{{strings.title}}</h1>"#,
+                    r#"<p>{{strings.prefix}}: {{count}}</p>"#,
+                    r#"<button @click="{open(sameComp.length, crossComp.length)}">Click</button>"#,
+                    r#"<b>{{sameComp}}</b>"#,
+                    r#"<if condition="visible"><span>{{strings.longLabel.length}}</span></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "mixed-card.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class MixedCard extends WebUIElement {\n",
+                    "  @observable count = 0;\n",
+                    "  @observable visible = false;\n",
+                    "  open() {}\n",
+                    "}\n",
+                    "MixedCard.define('mixed-card');\n",
+                ),
+            ),
+            ("reader-card.html", "<p>{{crossComp}}</p>"),
+            (
+                "reader-card.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class ReaderCard extends WebUIElement {}\n",
+                    "ReaderCard.define('reader-card');\n",
+                ),
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let long_text = "x".repeat(2048);
+        let state = serde_json::json!({
+            "count": 3,
+            "visible": false,
+            "sameComp": long_text,
+            "crossComp": long_text,
+            "strings": {
+                "title": "Static title must be pruned",
+                "prefix": "Items",
+                "longLabel": long_text,
+                "unused": "Drop",
+            },
+        });
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &protocol,
+                &state,
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .unwrap();
+        let marker = r#"<script type="application/json" id="webui-data">"#;
+        let start = writer.buf.find(marker).unwrap() + marker.len();
+        let end = writer.buf[start..].find("</script>").unwrap();
+        let bootstrap: serde_json::Value =
+            serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+        assert_eq!(
+            bootstrap["state"],
+            serde_json::json!({
+                "count": 3,
+                "visible": false,
+                "sameComp": long_text,
+                "crossComp": long_text,
+                "strings": {
+                    "prefix": "Items",
+                    "longLabel": { "length": 2048 },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn reactive_projection_handles_compound_conditions_repeats_mixed_bindings_lazy_and_parents() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    "<reactive-shell></reactive-shell>",
+                    "</body></html>",
+                ),
+            ),
+            (
+                "reactive-shell.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<h1>{{staticHeading}}</h1>"#,
+                    r#"<p>{{mixed.prefix}}: {{count}}</p>"#,
+                    r#"<if condition="visible && flags.canClose">"#,
+                    r#"<for each="entry in nestedRows"><span>{{entry.label}} {{strings.nested}}</span></for>"#,
+                    r#"<if condition="showInnerLazy" lazy><p>{{lazyOnly.text}}</p></if>"#,
+                    r#"</if>"#,
+                    r#"<for each="item in items">"#,
+                    r#"<button aria-label="{{strings.remove}}">{{item.name}}</button>"#,
+                    r#"</for>"#,
+                    r#"<for each="row in staticRows">"#,
+                    r#"<if condition="showDetails"><span aria-label="{{strings.details}}">{{row.detail}}</span></if>"#,
+                    r#"</for>"#,
+                    r#"<if condition="showLazy" lazy><button aria-label="{{lazyStrings.open}}">Open</button></if>"#,
+                    r#"<child-panel :cart-items="{{items}}"></child-panel>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "reactive-shell.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ReactiveShell extends WebUIElement {\n",
+                    "  @observable count = 0;\n",
+                    "  @observable visible = false;\n",
+                    "  @observable items: Array<{ name: string }> = [];\n",
+                    "  @observable showDetails = false;\n",
+                    "  @observable showLazy = false;\n",
+                    "}\n",
+                    "ReactiveShell.define('reactive-shell');\n",
+                ),
+            ),
+            (
+                "child-panel.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="cartItems.length"><button aria-label="{{childStrings.checkout}}">Go</button></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "child-panel.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class ChildPanel extends WebUIElement {}\n",
+                    "ChildPanel.define('child-panel');\n",
+                ),
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+
+        let extract_state = |show_lazy: bool, show_inner_lazy: bool| -> serde_json::Value {
+            let state = serde_json::json!({
+                "staticHeading": "Omit me",
+                "count": 1,
+                "visible": false,
+                "items": [{"name": "Ada"}],
+                "showDetails": false,
+                "showLazy": show_lazy,
+                "showInnerLazy": show_inner_lazy,
+                "mixed": { "prefix": "Total", "unused": "drop" },
+                "flags": { "canClose": true, "unused": "drop" },
+                "nestedRows": [{"label": "Row 1", "unused": "drop"}],
+                "staticRows": [{"detail": "Secret detail", "unused": "drop"}],
+                "strings": {
+                    "nested": "Nested",
+                    "remove": "Remove",
+                    "details": "Details",
+                    "unused": "drop",
+                },
+                "lazyOnly": { "text": "Inner lazy text", "unused": "drop" },
+                "lazyStrings": { "open": "Lazy open", "unused": "drop" },
+                "childStrings": { "checkout": "Checkout", "unused": "drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", "/"),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        // Inactive lazy regions must not pull lazyStrings or lazyOnly into initial bootstrap.
+        let closed = extract_state(false, false);
+        assert_eq!(
+            closed,
+            serde_json::json!({
+                "childStrings": { "checkout": "Checkout" },
+                "count": 1,
+                "flags": { "canClose": true },
+                "items": [{"name": "Ada"}],
+                "mixed": { "prefix": "Total" },
+                "nestedRows": [{"label": "Row 1"}],
+                "showDetails": false,
+                "showInnerLazy": false,
+                "showLazy": false,
+                "staticRows": [{"detail": "Secret detail"}],
+                "strings": {
+                    "details": "Details",
+                    "nested": "Nested",
+                    "remove": "Remove",
+                },
+                "visible": false,
+            })
+        );
+
+        // When the top-level lazy region is active on SSR, its narrow read is included.
+        let open = extract_state(true, false);
+        assert_eq!(
+            open["lazyStrings"],
+            serde_json::json!({ "open": "Lazy open" })
+        );
+        assert!(open.get("lazyOnly").is_none());
+        assert!(open.get("staticHeading").is_none());
+    }
+
+    #[test]
+    fn reactive_streaming_checkpoint_projects_inactive_conditional_strings_narrowly() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<html><head></head><body><boundary name="panel"><fixture-card></fixture-card></boundary></body></html>"#,
+            ),
+            (
+                "fixture-card.html",
+                r#"<template shadowrootmode="open"><if condition="visible"><button aria-label="{{strings.close}}">Close</button></if></template>"#,
+            ),
+            (
+                "fixture-card.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class FixtureCard extends WebUIElement {\n",
+                    "  @observable visible!: boolean;\n",
+                    "}\n",
+                    "FixtureCard.define('fixture-card');\n",
+                ),
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut writer = StringWriter { buf: String::new() };
+        let opts = RenderOptions::new("index.html", "/");
+        {
+            let mut stream = handler
+                .stream_response(&protocol, &opts, &mut writer)
+                .unwrap();
+            let boundary = stream
+                .start(serde_json::json!({
+                    "visible": false,
+                    "strings": { "close": "Localized Close", "unused": "Drop" },
+                    "unrelated": "Drop",
+                }))
+                .unwrap()
+                .boundary
+                .unwrap();
+            stream
+                .resume_current(boundary.instance_id, webui_handler::BoundaryMode::Final)
+                .unwrap();
+            assert!(stream.advance().unwrap().done);
+        }
+        assert!(writer
+            .buf
+            .contains(r#""state":{"strings":{"close":"Localized Close"},"visible":false}"#));
+        assert!(!writer.buf.contains("Drop"));
+    }
+
+    #[test]
+    fn mountable_descendants_project_free_reads_and_respect_bound_props_and_lazy_gates() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/" component="modal-host"></route>"#,
+                    r#"<route path="/static" component="confirm-dialog"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            (
+                "modal-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="visible"><wrapper-box></wrapper-box></if>"#,
+                    r#"<if condition="showLazy" lazy><lazy-dialog></lazy-dialog></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "modal-host.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ModalHost extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "  @observable showLazy = false;\n",
+                    "}\n",
+                    "ModalHost.define('modal-host');\n",
+                ),
+            ),
+            (
+                "wrapper-box.html",
+                r#"<template shadowrootmode="open"><confirm-dialog label="Custom"></confirm-dialog></template>"#,
+            ),
+            (
+                "confirm-dialog.html",
+                r#"<template shadowrootmode="open"><button aria-label="{{strings.confirm}}">{{label}}</button></template>"#,
+            ),
+            (
+                "lazy-dialog.html",
+                r#"<template shadowrootmode="open"><p>{{lazyStrings.open}}</p></template>"#,
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+
+        let modal_meta = &built.protocol.components["modal-host"].template_json;
+        let wrapper_meta = &built.protocol.components["wrapper-box"].template_json;
+        assert!(
+            modal_meta.contains(r#""ds":["lazyStrings","strings"]"#)
+                || modal_meta.contains(r#""ds":["strings","lazyStrings"]"#),
+            "modal-host template_json should capture descendant roots: {modal_meta}"
+        );
+        assert!(
+            wrapper_meta.contains(r#""ds":["strings"]"#),
+            "wrapper-box template_json should capture free child roots (excluding bound label): {wrapper_meta}"
+        );
+
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let extract = |route: &str, show_lazy: bool| -> serde_json::Value {
+            let state = serde_json::json!({
+                "visible": false,
+                "showLazy": show_lazy,
+                "label": "Global Label Must Stay Excluded",
+                "strings": { "confirm": "Are you sure?", "unused": "Drop" },
+                "lazyStrings": { "open": "Lazy Opened", "unused": "Drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", route),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        // Dynamic route with closed lazy: includes strings.confirm only, drops bound label & lazyStrings.
+        assert_eq!(
+            extract("/", false),
+            serde_json::json!({
+                "visible": false,
+                "showLazy": false,
+                "strings": { "confirm": "Are you sure?" },
+            })
+        );
+        // Dynamic route with open lazy: also projects lazyStrings.open narrowly.
+        assert_eq!(
+            extract("/", true),
+            serde_json::json!({
+                "visible": false,
+                "showLazy": true,
+                "strings": { "confirm": "Are you sure?" },
+                "lazyStrings": { "open": "Lazy Opened" },
+            })
+        );
+        // Static-only route rendering <confirm-dialog> directly: zero bootstrap state!
+        assert_eq!(extract("/static", false), serde_json::json!({}));
+    }
+
+    #[test]
+    fn shared_named_repeat_and_multi_callsite_children_never_drop_needed_reads() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/" component="home-page"></route>"#,
+                    r#"<route path="/page-b" component="badge-chip"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            (
+                "home-page.html",
+                "<repeat-host></repeat-host><parent-a></parent-a>",
+            ),
+            (
+                "repeat-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<for id="row-tpl" each="row in liveRows"><if condition="visible"><span>{{row.title}}</span></if></for>"#,
+                    r#"<for id="row-tpl" each="row in archivedRows" />"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "repeat-host.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class RepeatHost extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "  @observable liveRows: Array<{ title: string }> = [];\n",
+                    "}\n",
+                    "RepeatHost.define('repeat-host');\n",
+                ),
+            ),
+            (
+                "parent-a.html",
+                r#"<template shadowrootmode="open"><badge-chip open="{{isOpen}}"></badge-chip></template>"#,
+            ),
+            (
+                "parent-a.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ParentA extends WebUIElement {\n",
+                    "  @observable isOpen = false;\n",
+                    "}\n",
+                    "ParentA.define('parent-a');\n",
+                ),
+            ),
+            (
+                "badge-chip.html",
+                r#"<template shadowrootmode="open"><if condition="open"><span>{{strings.tip}}</span></if></template>"#,
+            ),
+            (
+                "badge-chip.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class BadgeChip extends WebUIElement {}\n",
+                    "BadgeChip.define('badge-chip');\n",
+                ),
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+
+        let extract = |route: &str| -> serde_json::Value {
+            let state = serde_json::json!({
+                "visible": false,
+                "isOpen": false,
+                "open": true,
+                "liveRows": [{ "title": "Live", "extra": "keep-whole" }],
+                "archivedRows": [{ "title": "Archived", "unused": "drop" }],
+                "strings": { "tip": "Helpful tip", "unused": "drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", route),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        let index_state = extract("/");
+        assert_eq!(
+            index_state["archivedRows"],
+            serde_json::json!([{ "title": "Archived" }])
+        );
+        assert_eq!(
+            index_state["liveRows"],
+            serde_json::json!([{ "title": "Live", "extra": "keep-whole" }])
+        );
+
+        // Callsite 2 (/page-b) has no parent-a, so badge-chip must receive BOTH `open` and `strings.tip`.
+        let page_b_state = extract("/page-b");
+        assert_eq!(
+            page_b_state,
+            serde_json::json!({
+                "open": true,
+                "strings": { "tip": "Helpful tip" },
+            })
+        );
+    }
+
+    #[test]
+    fn cross_component_nested_length_and_complex_prop_guards_never_bloat_unrelated_routes() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/both" component="both-page"></route>"#,
+                    r#"<route path="/len-only" component="len-reader"></route>"#,
+                    r#"<route path="/static-only" component="static-viewer"></route>"#,
+                    r#"<route path="/prop-unselected" component="static-prop-host"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            (
+                "both-page.html",
+                "<len-reader></len-reader><static-viewer></static-viewer><prop-host></prop-host>",
+            ),
+            (
+                "len-reader.html",
+                r#"<template shadowrootmode="open"><if condition="visible"><span>{{copy.body.length}}</span></if></template>"#,
+            ),
+            (
+                "len-reader.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class LenReader extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "}\n",
+                    "LenReader.define('len-reader');\n",
+                ),
+            ),
+            ("static-viewer.html", "<p>{{copy.body}}</p>"),
+            (
+                "prop-host.html",
+                r#"<template shadowrootmode="open"><user-card :user="{{profile}}"></user-card><button @click="{pick(profile.id)}">Pick</button></template>"#,
+            ),
+            (
+                "prop-host.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class PropHost extends WebUIElement { pick() {} }\n",
+                    "PropHost.define('prop-host');\n",
+                ),
+            ),
+            (
+                "static-prop-host.html",
+                r#"<template shadowrootmode="open"><user-card :user="{{otherProfile}}"></user-card></template>"#,
+            ),
+            (
+                "static-prop-host.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class StaticPropHost extends WebUIElement {}\n",
+                    "StaticPropHost.define('static-prop-host');\n",
+                ),
+            ),
+            ("user-card.html", "<p>{{user.name}}</p>"),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let long_body = "x".repeat(2048);
+
+        let extract = |route: &str| -> serde_json::Value {
+            let state = serde_json::json!({
+                "visible": false,
+                "copy": { "body": long_body, "unused": "drop" },
+                "profile": { "id": 7, "name": "Ada" },
+                "otherProfile": { "id": 9, "name": "Grace" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", route),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        // Co-resident route keeps full copy.body string AND full profile object (no partial leak).
+        assert_eq!(
+            extract("/both"),
+            serde_json::json!({
+                "visible": false,
+                "copy": { "body": long_body },
+                "profile": { "id": 7, "name": "Ada" },
+            })
+        );
+        // Length-only route compacts copy.body to { length: 2048 }.
+        assert_eq!(
+            extract("/len-only"),
+            serde_json::json!({
+                "visible": false,
+                "copy": { "body": { "length": 2048 } },
+            })
+        );
+        // Static-viewer-only route does NOT select copy (0 bytes!).
+        assert_eq!(extract("/static-only"), serde_json::json!({}));
+        // Unselected :user prop route does NOT select otherProfile (0 bytes!).
+        assert_eq!(extract("/prop-unselected"), serde_json::json!({}));
+    }
+
+    #[test]
+    fn shared_lazy_repeat_preserves_all_alternative_lazy_gates_for_descendants() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><dual-lazy></dual-lazy></body></html>",
+            ),
+            (
+                "dual-lazy.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="showA" lazy><for id="shared-row" each="row in rows"><confirm-dialog /></for></if>"#,
+                    r#"<if condition="showB" lazy><for id="shared-row" each="row in rows" /></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "dual-lazy.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class DualLazy extends WebUIElement {\n",
+                    "  @observable showA = false;\n",
+                    "  @observable showB = false;\n",
+                    "}\n",
+                    "DualLazy.define('dual-lazy');\n",
+                ),
+            ),
+            (
+                "confirm-dialog.html",
+                r#"<template shadowrootmode="open"><button aria-label="{{strings.confirm}}">OK</button></template>"#,
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+
+        let extract = |show_a: bool, show_b: bool| -> serde_json::Value {
+            let state = serde_json::json!({
+                "showA": show_a,
+                "showB": show_b,
+                "rows": [{ "id": 1 }],
+                "strings": { "confirm": "Localized Confirm", "unused": "Drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", "/"),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        assert!(extract(false, false).get("strings").is_none());
+        assert_eq!(
+            extract(true, false)["strings"],
+            serde_json::json!({ "confirm": "Localized Confirm" })
+        );
+        assert_eq!(
+            extract(false, true)["strings"],
+            serde_json::json!({ "confirm": "Localized Confirm" })
+        );
+    }
+
+    #[test]
+    fn nested_lazy_descendants_preserve_ancestor_ds_without_selecting_closed_lazy_reads() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><outer-host></outer-host></body></html>",
+            ),
+            (
+                "outer-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="visible"><span>{{shared.eager}}</span><middle-box></middle-box></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "outer-host.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class OuterHost extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "}\n",
+                    "OuterHost.define('outer-host');\n",
+                ),
+            ),
+            (
+                "middle-box.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="showInner" lazy><inner-lazy></inner-lazy></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "inner-lazy.html",
+                r#"<template shadowrootmode="open"><button aria-label="{{shared.lazy}}">{{lazyOnly.text}}</button></template>"#,
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+
+        let outer_meta = &built.protocol.components["outer-host"].template_json;
+        let middle_meta = &built.protocol.components["middle-box"].template_json;
+        assert!(
+            outer_meta.contains(r#""ds":["lazyOnly","shared","showInner"]"#),
+            "outer-host must forward nested lazy descendant roots: {outer_meta}"
+        );
+        assert!(
+            middle_meta.contains(r#""ds":["lazyOnly","shared"]"#),
+            "middle-box must forward lazy child roots: {middle_meta}"
+        );
+
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let extract = |visible: bool, show_inner: bool| -> serde_json::Value {
+            let state = serde_json::json!({
+                "visible": visible,
+                "showInner": show_inner,
+                "shared": { "eager": "Eager", "lazy": "Lazy", "unused": "Drop" },
+                "lazyOnly": { "text": "Only when open", "unused": "Drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", "/"),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        // Closed lazy gate: outer-host keeps only eager `shared.eager` + `showInner`, never `shared.lazy` or `lazyOnly`.
+        assert_eq!(
+            extract(false, false),
+            serde_json::json!({
+                "visible": false,
+                "showInner": false,
+                "shared": { "eager": "Eager" },
+            })
+        );
+        // Outer <if> closed even with showInner=true: middle-box lazy region is not active on SSR.
+        assert_eq!(
+            extract(false, true),
+            serde_json::json!({
+                "visible": false,
+                "showInner": true,
+                "shared": { "eager": "Eager" },
+            })
+        );
+        // Both outer <if> and nested <if lazy> open on SSR: nested lazy leaves are projected narrowly.
+        assert_eq!(
+            extract(true, true),
+            serde_json::json!({
+                "visible": true,
+                "showInner": true,
+                "shared": { "eager": "Eager", "lazy": "Lazy" },
+                "lazyOnly": { "text": "Only when open" },
+            })
+        );
+    }
+
+    #[test]
+    fn scriptless_child_triggered_by_parent_projects_template_reads_and_forwarding_stays_consistent(
+    ) {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><host-shell></host-shell></body></html>",
+            ),
+            (
+                "host-shell.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<scriptless-tip :open="{{visible}}"></scriptless-tip>"#,
+                    r#"<if condition="visible"><wrapper-a></wrapper-a><panel-x :strings="{{localStrings}}"></panel-x></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "host-shell.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class HostShell extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "  @observable localStrings = { heading: 'Local' };\n",
+                    "}\n",
+                    "HostShell.define('host-shell');\n",
+                ),
+            ),
+            (
+                "scriptless-tip.html",
+                r#"<template shadowrootmode="open"><if condition="open"><button aria-label="{{tipStrings.tip}}">Tip</button></if></template>"#,
+            ),
+            (
+                "wrapper-a.html",
+                r#"<template shadowrootmode="open"><wrapper-b></wrapper-b></template>"#,
+            ),
+            (
+                "wrapper-b.html",
+                r#"<template shadowrootmode="open"><scripted-leaf></scripted-leaf></template>"#,
+            ),
+            (
+                "scripted-leaf.html",
+                r#"<template shadowrootmode="open"><span>{{leafStrings.label}}</span></template>"#,
+            ),
+            (
+                "scripted-leaf.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ScriptedLeaf extends WebUIElement {\n",
+                    "  @observable jsOnlySecret = '';\n",
+                    "}\n",
+                    "ScriptedLeaf.define('scripted-leaf');\n",
+                ),
+            ),
+            (
+                "panel-x.html",
+                r#"<template shadowrootmode="open"><h3>{{strings.heading}}</h3><grand-leaf></grand-leaf></template>"#,
+            ),
+            (
+                "grand-leaf.html",
+                r#"<template shadowrootmode="open"><button aria-label="{{strings.ok}}">OK</button></template>"#,
+            ),
+            (
+                "asset-shell.html",
+                r#"<template shadowrootmode="open"><if condition="visible"><wrapper-a></wrapper-a></if></template>"#,
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        options.component_asset_roots = vec!["asset-shell".to_string()];
+        let prepared = prepare_build(options).unwrap();
+        let asset_text: String = prepared
+            .component_asset_files()
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        let built = prepared.finish(Vec::new()).unwrap();
+
+        // Projection-independent ds:1 propagates through every wrapper to scripted-leaf
+        // and matches between prepared component assets and finalized protocol.
+        for tag in ["host-shell", "wrapper-a", "wrapper-b"] {
+            assert!(
+                built.protocol.components[tag]
+                    .template_json
+                    .contains(r#""ds":1"#),
+                "expected ds:1 on {tag}: {}",
+                built.protocol.components[tag].template_json
+            );
+        }
+        assert!(
+            asset_text.contains(r#""ds":1"#),
+            "prepared component asset modules must carry identical ds metadata: {asset_text}"
+        );
+        // Binding :strings on panel-x must NOT suppress grand-leaf's free global `strings` root.
+        assert!(
+            built.protocol.components["panel-x"]
+                .template_json
+                .contains(r#""ds":["strings"]"#),
+            "panel-x must forward global strings to grand-leaf: {}",
+            built.protocol.components["panel-x"].template_json
+        );
+
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let state = serde_json::json!({
+            "visible": false,
+            "localStrings": { "heading": "Local" },
+            "jsOnlySecret": "from-server",
+            "tipStrings": { "tip": "Helpful tip", "unused": "Drop" },
+            "leafStrings": { "label": "Leaf Label", "unused": "Drop" },
+            "strings": { "heading": "Global Heading", "ok": "Global OK", "unused": "Drop" },
+        });
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &protocol,
+                &state,
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .unwrap();
+        let marker = r#"<script type="application/json" id="webui-data">"#;
+        let start = writer.buf.find(marker).unwrap() + marker.len();
+        let end = writer.buf[start..].find("</script>").unwrap();
+        let bootstrap: serde_json::Value =
+            serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+        assert_eq!(
+            bootstrap["state"],
+            serde_json::json!({
+                "visible": false,
+                "localStrings": { "heading": "Local" },
+                "jsOnlySecret": "from-server",
+                "tipStrings": { "tip": "Helpful tip" },
+                "leafStrings": { "label": "Leaf Label" },
+                "strings": { "ok": "Global OK" },
+            })
+        );
     }
 
     #[test]

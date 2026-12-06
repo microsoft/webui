@@ -1,0 +1,20 @@
+<template shadowrootmode="open">
+  <h2 class="static-title">{{strings.pageTitle}}</h2>
+  <ul class="static-list">
+    <for each="entry in strings.staticList">
+      <li class="static-row">{{entry.name}}</li>
+    </for>
+  </ul>
+  <ul class="partial-rows">
+    <for each="row in partialRows">
+      <li class="partial-row"><span class="row-title">{{row.title}}</span><if condition="row.id"><em class="cond-row-title">{{row.title}}</em></if><button class="pick-row" type="button" @click="{pick(row.id)}">Pick</button></li>
+    </for>
+  </ul>
+  <output class="picked">{{picked}}</output>
+  <button class="toggle-dialog" type="button" @click="{toggle()}">Toggle</button>
+  <test-scriptless-tip :open="{{visible}}"></test-scriptless-tip>
+  <if condition="visible">
+    <button class="close-btn" type="button" aria-label="{{strings.close}}">Close</button>
+    <test-localized-dialog label="Custom"></test-localized-dialog>
+  </if>
+</template>
