@@ -110,6 +110,12 @@ impl GtkIpc {
         self.epoch.get().navigation
     }
 
+    pub(super) fn request_error(&self) -> Option<IpcErrorCode> {
+        self.epoch
+            .get()
+            .request_error(self.session.borrow().is_some())
+    }
+
     pub(super) fn accepts_proof(&self, proof: &DocumentActivation) -> bool {
         self.epoch
             .get()
@@ -137,7 +143,7 @@ impl GtkIpc {
         previous.retire(IpcErrorCode::Navigated);
     }
 
-    fn navigation_started(&self) {
+    fn publish_retirement(&self, code: IpcErrorCode) {
         let outgoing = self.proof.borrow().clone().zip(
             self.session
                 .borrow()
@@ -147,10 +153,7 @@ impl GtkIpc {
         if let Some((proof, generation)) =
             outgoing.filter(|(proof, _)| self.is_current(proof.navigation))
         {
-            let control = NativeControl::Closed {
-                generation,
-                code: IpcErrorCode::Navigated,
-            };
+            let control = NativeControl::Closed { generation, code };
             match crate::native_ipc::control_script(&proof, control) {
                 Ok(script) => {
                     if let Some(webview) = self.webview.upgrade() {
@@ -168,6 +171,10 @@ impl GtkIpc {
                 }
             }
         }
+    }
+
+    fn navigation_started(&self) {
+        self.publish_retirement(IpcErrorCode::Navigated);
         self.navigate();
     }
 
@@ -272,6 +279,9 @@ impl GtkIpc {
         {
             return;
         }
+        let mut epoch = self.epoch.get();
+        epoch.retire(code);
+        self.epoch.set(epoch);
         self.session.borrow_mut().take();
         self.pending_controls.borrow_mut().clear();
         let previous = self
@@ -314,7 +324,8 @@ impl GtkIpc {
         if epoch.closed {
             return;
         }
-        epoch.closed = true;
+        self.publish_retirement(IpcErrorCode::Closed);
+        epoch.close();
         self.epoch.set(epoch);
         self.wake.close();
         self.bridge.close();

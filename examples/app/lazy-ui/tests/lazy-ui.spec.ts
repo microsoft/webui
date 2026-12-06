@@ -646,16 +646,22 @@ test('resource and state requests respect the demo catalog base path', async ({ 
       await route.fulfill({ response });
     }
   });
-  await ready(page, prefix);
-  for (const [button, selector] of [
-    ['Recent activity', '.activity-body'],
-    ['View settings', '.settings-body'],
-  ]) {
-    await page.getByRole('button', { name: button, exact: true }).click();
-    await expect(page.locator(selector)).toBeVisible();
-    await page.keyboard.press('Escape');
+  try {
+    await ready(page, prefix);
+    for (const [button, selector] of [
+      ['Recent activity', '.activity-body'],
+      ['View settings', '.settings-body'],
+    ]) {
+      await page.getByRole('button', { name: button, exact: true }).click();
+      await expect(page.locator(selector)).toBeVisible();
+      await page.keyboard.press('Escape');
+    }
+    expect(outsideBase).toEqual([]);
+  } finally {
+    // Wait for any in-flight idle prefetch / asset route.fetch() handlers to
+    // fulfill before fixture teardown disposes the context's API responses.
+    await page.unrouteAll({ behavior: 'wait' });
   }
-  expect(outsideBase).toEqual([]);
 });
 
 test('before the load event a prefetch fetches only the pack, at low priority', async ({ page }) => {
@@ -753,46 +759,50 @@ test.describe('a per-request asset base on another origin', () => {
       const url = new URL(route.request().url());
       await route.fulfill({ response: await route.fetch({ url: `${API_ORIGIN}${url.pathname}${url.search}` }) });
     });
-    const response = await page.goto(`${origin}/`);
-    expect(await response!.text()).toContain(`"assetBase":"${cdn.origin}/"`);
-    await hydrated(page);
-    // The head publishes the base for code that runs before the runtime starts.
-    await expect(page.locator('head > meta[name="webui-asset-base"]')).toHaveAttribute('content', `${cdn.origin}/`);
-    const stylesheet = await page.locator('lazy-dialog').evaluate(host =>
-      host.shadowRoot?.querySelector<HTMLLinkElement>('link[rel="stylesheet"]')?.href);
-    expect(stylesheet).toBe(`${cdn.origin}/lazy-dialog.css`);
-    // Module preload hints name the entry's own imports, so they stay with `./index.js`.
-    const hints = await page.locator('link[rel="modulepreload"]').evaluateAll(links =>
-      links.map(link => (link as HTMLLinkElement).href));
-    const manifestFile = join(exampleRoot, 'dist/webui-projection.json');
-    const proof = JSON.parse(await readFile(manifestFile, 'utf8')) as ProjectionManifest;
-    const project = resolve(dirname(manifestFile), proof.root);
-    const entry = relative(project, join(exampleRoot, 'dist/index.js')).split(sep).join('/');
-    const closure = proof.entryClosures?.[entry];
-    expect(closure).toBeDefined();
-    expect(hints).toEqual(closure!.map(output =>
-      new URL(relative(dirname(entry), output).split(sep).join('/'), `${origin}/`).href));
-    expect(hints.some(isPreviewScript)).toBe(false);
-    expect(hints.filter(href => !href.startsWith(`${origin}/`))).toEqual([]);
+    try {
+      const response = await page.goto(`${origin}/`);
+      expect(await response!.text()).toContain(`"assetBase":"${cdn.origin}/"`);
+      await hydrated(page);
+      // The head publishes the base for code that runs before the runtime starts.
+      await expect(page.locator('head > meta[name="webui-asset-base"]')).toHaveAttribute('content', `${cdn.origin}/`);
+      const stylesheet = await page.locator('lazy-dialog').evaluate(host =>
+        host.shadowRoot?.querySelector<HTMLLinkElement>('link[rel="stylesheet"]')?.href);
+      expect(stylesheet).toBe(`${cdn.origin}/lazy-dialog.css`);
+      // Module preload hints name the entry's own imports, so they stay with `./index.js`.
+      const hints = await page.locator('link[rel="modulepreload"]').evaluateAll(links =>
+        links.map(link => (link as HTMLLinkElement).href));
+      const manifestFile = join(exampleRoot, 'dist/webui-projection.json');
+      const proof = JSON.parse(await readFile(manifestFile, 'utf8')) as ProjectionManifest;
+      const project = resolve(dirname(manifestFile), proof.root);
+      const entry = relative(project, join(exampleRoot, 'dist/index.js')).split(sep).join('/');
+      const closure = proof.entryClosures?.[entry];
+      expect(closure).toBeDefined();
+      expect(hints).toEqual(closure!.map(output =>
+        new URL(relative(dirname(entry), output).split(sep).join('/'), `${origin}/`).href));
+      expect(hints.some(isPreviewScript)).toBe(false);
+      expect(hints.filter(href => !href.startsWith(`${origin}/`))).toEqual([]);
 
-    await page.getByRole('button', { name: 'View settings', exact: true }).click();
-    await expect(page.getByRole('dialog', { name: 'View settings' })).toBeVisible();
-    // Styles from the startup stylesheet and from the stylesheet the region lists.
-    await expect(page.locator('.settings-body')).toHaveCSS('padding-top', '24px');
-    await expect(page.locator('layout-preview .viewport')).toHaveCSS('height', '132px');
-    await expect(page.locator('layout-preview figcaption')).toHaveText(PREVIEW_CAPTION);
-    await expect.poll(() => cdn.requests.filter(path => path.startsWith('/_webui/packs/')).sort()).toEqual([
-      expect.stringMatching(/^\/_webui\/packs\/lazy-dialog\.[0-9a-f]{16}\.json$/),
-      expect.stringMatching(/^\/_webui\/packs\/lazy-popover\.[0-9a-f]{16}\.json$/),
-    ]);
-    expect(cdn.requests).toEqual(expect.arrayContaining([
-      '/lazy-workspace.css', '/lazy-popover.css', '/lazy-dialog.css', '/layout-preview.css',
-    ]));
-    expect(fromPage.filter(path => path.endsWith('.css') || path.startsWith('/_webui/'))).toEqual([]);
-    // Every script, including the preview's chunk, downloaded once, from the page's origin.
-    expect(scripts.filter(isPreviewScript)).toHaveLength(1);
-    expect(scripts.filter(href => !href.startsWith(`${origin}/`))).toEqual([]);
-    expect(scripts.filter((href, index) => scripts.indexOf(href) !== index)).toEqual([]);
-    expect(cdn.requests.filter(path => path.endsWith('.js'))).toEqual([]);
+      await page.getByRole('button', { name: 'View settings', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: 'View settings' })).toBeVisible();
+      // Styles from the startup stylesheet and from the stylesheet the region lists.
+      await expect(page.locator('.settings-body')).toHaveCSS('padding-top', '24px');
+      await expect(page.locator('layout-preview .viewport')).toHaveCSS('height', '132px');
+      await expect(page.locator('layout-preview figcaption')).toHaveText(PREVIEW_CAPTION);
+      await expect.poll(() => cdn.requests.filter(path => path.startsWith('/_webui/packs/')).sort()).toEqual([
+        expect.stringMatching(/^\/_webui\/packs\/lazy-dialog\.[0-9a-f]{16}\.json$/),
+        expect.stringMatching(/^\/_webui\/packs\/lazy-popover\.[0-9a-f]{16}\.json$/),
+      ]);
+      expect(cdn.requests).toEqual(expect.arrayContaining([
+        '/lazy-workspace.css', '/lazy-popover.css', '/lazy-dialog.css', '/layout-preview.css',
+      ]));
+      expect(fromPage.filter(path => path.endsWith('.css') || path.startsWith('/_webui/'))).toEqual([]);
+      // Every script, including the preview's chunk, downloaded once, from the page's origin.
+      expect(scripts.filter(isPreviewScript)).toHaveLength(1);
+      expect(scripts.filter(href => !href.startsWith(`${origin}/`))).toEqual([]);
+      expect(scripts.filter((href, index) => scripts.indexOf(href) !== index)).toEqual([]);
+      expect(cdn.requests.filter(path => path.endsWith('.js'))).toEqual([]);
+    } finally {
+      await page.unrouteAll({ behavior: 'wait' });
+    }
   });
 });
