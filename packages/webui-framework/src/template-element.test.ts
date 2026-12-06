@@ -5,6 +5,7 @@ import { FLUSH_UPDATES, REQUEST_UPDATE } from './render-scheduler.js';
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import type { TemplateMeta } from './template.js';
+import { TEMPLATE_META_VERSION } from './template-types.js';
 import type { TemplateInstance } from './element/types.js';
 import { registerStreamingRootResume, resumeStreamingRoot } from './streaming-mode.js';
 
@@ -178,7 +179,7 @@ test('an unavailable inner scope shadows both an outer scope and component state
 test('$hasStateRoot checks dotted path ownership on projected template state and partial scopes', () => {
   const tag = 'test-partial-root-check';
   registerTemplateData({
-    [tag]: { v: 6, h: '<p></p>', tr: ['strings'] },
+    [tag]: { v: TEMPLATE_META_VERSION, h: '<p></p>', tr: ['strings'] },
   });
   const host = new TemplateElement();
   (host as unknown as { localName: string }).localName = tag;
@@ -219,7 +220,7 @@ test('$hasStateRoot checks dotted path ownership on projected template state and
 test('$shouldApplyTemplateStateFromSSR honors existing host attributes including kebab-case names', () => {
   const tag = 'test-attr-precedence-check';
   registerTemplateData({
-    [tag]: { v: 6, h: '<p></p>', tr: ['label', 'itemLabel', 'strings'] },
+    [tag]: { v: TEMPLATE_META_VERSION, h: '<p></p>', tr: ['label', 'itemLabel', 'strings'] },
   });
   const host = new TemplateElement();
   (host as unknown as { localName: string }).localName = tag;
@@ -238,7 +239,7 @@ test('$shouldApplyTemplateStateFromSSR honors existing host attributes including
 test('targeted reactive flush updates when a partial root exists even if an optional leaf is absent', () => {
   const tag = 'test-optional-leaf-flush';
   registerTemplateData({
-    [tag]: { v: 6, h: '<p></p>', tr: ['strings'] },
+    [tag]: { v: TEMPLATE_META_VERSION, h: '<p></p>', tr: ['strings'] },
   });
   const host = new TemplateElement();
   (host as unknown as { localName: string }).localName = tag;
@@ -276,7 +277,7 @@ test('targeted reactive flush updates when a partial root exists even if an opti
 test('boundary activation preserves explicit setState $ds updates and attribute-owned template roots', () => {
   const tag = 'test-boundary-ds-attr';
   registerTemplateData({
-    [tag]: { v: 6, h: '<p></p>', tr: ['label', 'serverOnly'], ds: ['strings'] },
+    [tag]: { v: TEMPLATE_META_VERSION, h: '<p></p>', tr: ['label', 'serverOnly'], ds: ['strings'] },
   });
   const host = new TemplateElement();
   (host as unknown as { localName: string; $deferredSSR: boolean }).localName = tag;
@@ -310,7 +311,7 @@ test('boundary activation preserves explicit setState $ds updates and attribute-
 test('$destroy retains $pr and $ds alongside retained component state', () => {
   const tag = 'test-destroy-retains-pr-ds';
   registerTemplateData({
-    [tag]: { v: 6, h: '<p></p>', tr: ['strings'], ds: 1 },
+    [tag]: { v: TEMPLATE_META_VERSION, h: '<p></p>', tr: ['strings'], ds: 1 },
   });
   const host = new TemplateElement();
   (host as unknown as { localName: string }).localName = tag;
