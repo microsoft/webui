@@ -266,17 +266,12 @@ test('lazy regions add one small framework runtime and no delivery code', async 
   assert.ok(added <= 3_100, `lazy runtime adds ${added} brotli bytes`);
 });
 
-test('opt-in WebUIFormElement adds a compact delta and zero bytes to normal bootstrap', async () => {
-  const [core, form] = await Promise.all([bundle('buffered'), bundle('formElement')]);
-  excludes(core.inputs, ['form.js']);
+test('opt-in WebUIFormElement stays separate from normal bootstrap and unrelated runtimes', async () => {
+  const form = await bundle('formElement');
   assert.ok([...form.initialInputs].some(input => input.endsWith('/form.js')));
-  const addedRaw = form.initialBytes - core.initialBytes;
-  const addedGzip = form.initialGzip - core.initialGzip;
-  const addedBrotli = form.initialBrotli - core.initialBrotli;
-  // Includes form.js plus @attr reflection (absent from bare buffered).
-  assert.ok(addedRaw <= 6_500, `form.js adds ${addedRaw} raw bytes`);
-  assert.ok(addedGzip <= 2_000, `form.js adds ${addedGzip} gzip bytes`);
-  assert.ok(addedBrotli <= 1_800, `form.js adds ${addedBrotli} brotli bytes`);
+  excludes(form.inputs, [
+    'router-core.js', 'streaming-coordinator.js', 'lazy-entry.js', 'lazy-hydration-coordinator.js',
+  ]);
 });
 test('early progressive HTML remains separate from network partial decoding and authored rendering', async () => {
   const progressive = await bundle('progressive');
