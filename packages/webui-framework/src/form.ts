@@ -18,6 +18,11 @@ export type NativeValidationControl =
   | HTMLTextAreaElement
   | HTMLSelectElement;
 
+/** Either a concrete inner form control or a resolver for templates that remount or toggle it. */
+export type NativeValidationTarget =
+  | NativeValidationControl
+  | (() => NativeValidationControl | null | undefined);
+
 const VALIDITY_KEYS: readonly (keyof ValidityStateFlags)[] = [
   'valueMissing',
   'typeMismatch',
@@ -30,6 +35,13 @@ const VALIDITY_KEYS: readonly (keyof ValidityStateFlags)[] = [
   'badInput',
   'customError',
 ];
+
+const FLAG_FORM_DISABLED = 1;
+const FLAG_SYNCED_DISABLED = 2;
+const FLAG_FORM_HYDRATED = 4;
+const FLAG_SUPPRESS_INVALID = 8;
+
+const SYNC_DISABLED = Symbol('webui.syncDisabled');
 
 /**
  * Snapshot truthy flags from a `ValidityStateFlags` dictionary or a live
@@ -50,6 +62,34 @@ function extractValidityFlags(
 }
 
 /**
+ * Iterative shadow-including descendant check (no recursion).
+ * Follows nested `ShadowRoot.host` chains so controls and anchors inside child
+ * shadow trees are recognized just as `ElementInternals.setValidity()` requires.
+ */
+function isShadowIncludingDescendant(host: HTMLElement, candidate: Node): boolean {
+  if (candidate === host) return false;
+  if (host.shadowRoot?.contains(candidate) || host.contains(candidate)) return true;
+  let root: Node | null = typeof candidate.getRootNode === 'function'
+    ? candidate.getRootNode()
+    : null;
+  while (root && root !== host && 'host' in root) {
+    const shadowHost = (root as ShadowRoot).host;
+    if (!shadowHost || (shadowHost as Node) === root) return false;
+    if (
+      shadowHost === host ||
+      host.shadowRoot?.contains(shadowHost) ||
+      host.contains(shadowHost)
+    ) {
+      return true;
+    }
+    root = typeof shadowHost.getRootNode === 'function'
+      ? shadowHost.getRootNode()
+      : null;
+  }
+  return false;
+}
+
+/**
  * Opt-in base class for Form-Associated Custom Elements (FACE).
  *
  * Provides `ElementInternals` attachment, spec-compliant form/validity getters
@@ -65,18 +105,16 @@ export class WebUIFormElement extends WebUIElement {
   /** Authored boolean `disabled` attribute/property. */
   disabled = false;
 
-  #formDisabled = false;
-  #syncedDisabled = false;
-  #formHydrated = false;
+  #flags = 0;
   #customValidity = '';
   #validityFlags: ValidityStateFlags | undefined;
   #validityMessage: string | undefined;
   #validityAnchor: HTMLElement | undefined;
   #validationControl: NativeValidationControl | undefined;
+  #validationSource: string | (() => NativeValidationControl | null | undefined) | undefined;
   #invalidListener: ((event: Event) => void) | undefined;
   #clearNativeValidity: (() => void) | undefined;
   #reportTimer: ReturnType<typeof setTimeout> | undefined;
-  #reportingNative = false;
 
   /**
    * Effective disabled state: `true` when either the authored `disabled`
@@ -84,7 +122,7 @@ export class WebUIFormElement extends WebUIElement {
    * this control via `formDisabledCallback`.
    */
   get isDisabled(): boolean {
-    return this.disabled || this.#formDisabled;
+    return this.disabled || (this.#flags & FLAG_FORM_DISABLED) !== 0;
   }
 
   /** Owning `<form>` element, or `null` if unassociated. */
@@ -114,15 +152,22 @@ export class WebUIFormElement extends WebUIElement {
 
   /** Check validity without reporting UI; fires `invalid` when invalid. */
   checkValidity(): boolean {
-    return this.internals.checkValidity();
+    const prev = this.#flags & FLAG_SUPPRESS_INVALID;
+    this.#flags |= FLAG_SUPPRESS_INVALID;
+    try {
+      return this.internals.checkValidity();
+    } finally {
+      if (!prev) this.#flags &= ~FLAG_SUPPRESS_INVALID;
+    }
   }
 
   /**
    * Check and report validity. When `$delegateNativeValidation()` is active,
-   * delegates interactive popup display to the inner native control.
+   * delegates interactive popup display to the inner native control unless an
+   * `invalid` listener cancels the event.
    */
   reportValidity(): boolean {
-    const control = this.#validationControl;
+    const control = this.#currentValidationControl();
     return control ? this.$reportNativeValidity(control) : this.internals.reportValidity();
   }
 
@@ -149,16 +194,17 @@ export class WebUIFormElement extends WebUIElement {
    * `$syncFormDisabled()` until hydrated and connected so `w-ref` targets exist.
    */
   formDisabledCallback(disabled: boolean): void {
-    this.#formDisabled = disabled;
+    if (disabled) this.#flags |= FLAG_FORM_DISABLED;
+    else this.#flags &= ~FLAG_FORM_DISABLED;
     this.#applyValidity();
-    if (this.#formHydrated && this.$canRunAuthoredEffects()) {
+    if ((this.#flags & FLAG_FORM_HYDRATED) !== 0 && this.$canRunAuthoredEffects()) {
       this.#applyFormDisabled();
     }
   }
 
   override connectedCallback(): void {
     super.connectedCallback();
-    if (this.#validationControl && this.isConnected && !this.#invalidListener) {
+    if (this.#currentValidationControl() && this.isConnected && !this.#invalidListener) {
       this.#attachInvalidListener();
     }
   }
@@ -170,16 +216,21 @@ export class WebUIFormElement extends WebUIElement {
 
   override $destroy(): void {
     this.#teardownValidation(true);
-    this.#formHydrated = false;
-    this.#syncedDisabled = false;
+    this.#flags &= ~FLAG_FORM_HYDRATED;
     this.#validityAnchor = undefined;
     super.$destroy();
   }
 
   protected override $reconcileAuthoredState(): boolean {
     if (!super.$reconcileAuthoredState()) return false;
-    this.#formHydrated = true;
+    this.#flags |= FLAG_FORM_HYDRATED;
     this.#applyFormDisabled();
+    if (this.#currentValidationControl() && this.isConnected && !this.#invalidListener) {
+      this.#attachInvalidListener();
+    }
+    if (this.#customValidity !== '' || this.#validityFlags) {
+      this.#applyValidity();
+    }
     return true;
   }
 
@@ -197,7 +248,9 @@ export class WebUIFormElement extends WebUIElement {
    * Subclasses may override this to return a `w-ref` shadow control.
    */
   protected $validationAnchor(): HTMLElement | undefined {
-    return this.#validityAnchor ?? this.#validationControl;
+    const anchor = this.#validityAnchor;
+    if (anchor && isShadowIncludingDescendant(this, anchor)) return anchor;
+    return this.#currentValidationControl();
   }
 
   /**
@@ -245,59 +298,146 @@ export class WebUIFormElement extends WebUIElement {
   /**
    * Opt in to delegating interactive validation popups to an inner shadow
    * `<input>`, `<textarea>`, or `<select>`, working around Chromium's silent
-   * FACE validation-popup bug. Pass `null` to detach. Listeners and pending
-   * timers are cleaned up automatically on disconnect and teardown.
+   * FACE validation-popup bug. Accepts either a control node (automatically
+   * rebound across structural remounts when backed by a `w-ref` property) or a
+   * resolver function. Pass `null` to detach. Listeners and pending timers are
+   * cleaned up automatically on disconnect and teardown.
    */
   protected $delegateNativeValidation(
-    control: NativeValidationControl | null | undefined,
+    target: NativeValidationTarget | null | undefined,
   ): void {
-    const next = control ?? undefined;
-    if (this.#validationControl === next) {
-      if (next && this.isConnected && !this.#invalidListener) {
+    if (target == null) {
+      this.#teardownValidation(false);
+      this.#validationControl = undefined;
+      this.#validationSource = undefined;
+      return;
+    }
+    let nextControl: NativeValidationControl | undefined;
+    let nextSource: string | (() => NativeValidationControl | null | undefined) | undefined;
+    if (typeof target === 'function') {
+      nextSource = target;
+      nextControl = target() ?? undefined;
+    } else {
+      nextControl = target;
+      const keys = Object.keys(this);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const first = key.charCodeAt(0);
+        if (
+          first !== 36 /* $ */ &&
+          first !== 95 /* _ */ &&
+          (this as Record<string, unknown>)[key] === target
+        ) {
+          nextSource = key;
+          break;
+        }
+      }
+    }
+    if (this.#validationControl === nextControl && this.#validationSource === nextSource) {
+      if ((nextControl || nextSource) && this.isConnected && !this.#invalidListener) {
         this.#attachInvalidListener();
       }
       return;
     }
     this.#teardownValidation(false);
-    this.#validationControl = next;
-    if (next && this.isConnected) {
+    this.#validationControl = nextControl;
+    this.#validationSource = nextSource;
+    if ((nextControl || nextSource) && this.isConnected) {
       this.#attachInvalidListener();
     }
   }
 
   /**
-   * Report validity via `this.internals.reportValidity()` and, when invalid,
-   * delegate interactive popup presentation to the inner native control.
+   * Report validity via `this.internals.reportValidity()` and, when invalid
+   * and the dispatched `invalid` event was not canceled, delegate interactive
+   * popup presentation to the inner native control.
    */
   protected $reportNativeValidity(
-    control: NativeValidationControl | null | undefined = this.#validationControl,
+    control: NativeValidationControl | null | undefined = this.#currentValidationControl(),
   ): boolean {
-    const prev = this.#reportingNative;
-    this.#reportingNative = true;
+    const prev = this.#flags & FLAG_SUPPRESS_INVALID;
+    this.#flags |= FLAG_SUPPRESS_INVALID;
+    let invalidEvent: Event | undefined;
+    const capture = (event: Event): void => {
+      invalidEvent = event;
+    };
+    this.addEventListener('invalid', capture, true);
     let valid: boolean;
     try {
       valid = this.internals.reportValidity();
     } finally {
-      this.#reportingNative = prev;
+      this.removeEventListener('invalid', capture, true);
+      if (!prev) this.#flags &= ~FLAG_SUPPRESS_INVALID;
     }
-    if (!valid && control) this.#showNativePopup(control);
+    if (!valid && control && !invalidEvent?.defaultPrevented) {
+      this.#showNativePopup(control);
+    }
     return valid;
+  }
+
+  /** @internal */
+  [SYNC_DISABLED](next: boolean): void {
+    if (
+      this.isConnected &&
+      !this.$canRunAuthoredEffects() &&
+      this.matches(':defined') &&
+      this.hasAttribute('disabled') !== next
+    ) {
+      if (next) this.setAttribute('disabled', '');
+      else this.removeAttribute('disabled');
+    }
+    this.#applyValidity();
+    if (this.isDisabled) {
+      this.internals.setFormValue(null);
+    }
+    if ((this.#flags & FLAG_FORM_HYDRATED) !== 0 && this.$canRunAuthoredEffects()) {
+      this.#applyFormDisabled();
+    }
+  }
+
+  #currentValidationControl(): NativeValidationControl | undefined {
+    const source = this.#validationSource;
+    if (typeof source === 'function') {
+      this.#validationControl = source() ?? undefined;
+    } else if (typeof source === 'string') {
+      const candidate = (this as Record<string, unknown>)[source];
+      this.#validationControl =
+        candidate && typeof (candidate as NativeValidationControl).reportValidity === 'function'
+          ? (candidate as NativeValidationControl)
+          : undefined;
+    }
+    return this.#validationControl;
+  }
+
+  #isControlFocused(control: NativeValidationControl): boolean {
+    const hostRoot = this.getRootNode();
+    if (hostRoot && 'activeElement' in hostRoot && (hostRoot as Document | ShadowRoot).activeElement === this) {
+      return true;
+    }
+    const controlRoot = typeof control.getRootNode === 'function'
+      ? control.getRootNode()
+      : this.shadowRoot;
+    return Boolean(
+      controlRoot &&
+      'activeElement' in controlRoot &&
+      (controlRoot as Document | ShadowRoot).activeElement === control,
+    );
   }
 
   #applyFormDisabled(): void {
     const disabled = this.isDisabled;
-    if (disabled === this.#syncedDisabled) return;
-    this.#syncedDisabled = disabled;
+    const synced = (this.#flags & FLAG_SYNCED_DISABLED) !== 0;
+    if (disabled === synced) return;
+    if (disabled) this.#flags |= FLAG_SYNCED_DISABLED;
+    else this.#flags &= ~FLAG_SYNCED_DISABLED;
     this.$syncFormDisabled(disabled);
     this[REQUEST_UPDATE]('isDisabled');
   }
 
   #resolveAnchor(): HTMLElement | undefined {
     const anchor = this.$validationAnchor();
-    if (!anchor || anchor === this) return undefined;
-    return this.shadowRoot?.contains(anchor) || this.contains(anchor)
-      ? anchor
-      : undefined;
+    if (!anchor) return undefined;
+    return isShadowIncludingDescendant(this, anchor) ? anchor : undefined;
   }
 
   #applyValidity(): void {
@@ -330,15 +470,21 @@ export class WebUIFormElement extends WebUIElement {
   #attachInvalidListener(): void {
     if (this.#invalidListener) return;
     const listener = (event: Event): void => {
-      if (event.defaultPrevented || this.#reportingNative || this.#reportTimer !== undefined) {
+      if (
+        event.defaultPrevented ||
+        (this.#flags & FLAG_SUPPRESS_INVALID) !== 0 ||
+        this.#reportTimer !== undefined
+      ) {
         return;
       }
+      const initialControl = this.#currentValidationControl();
+      if (initialControl && this.#isControlFocused(initialControl)) return;
       this.#reportTimer = setTimeout(() => {
         this.#reportTimer = undefined;
-        const control = this.#validationControl;
+        if (event.defaultPrevented) return;
+        const control = this.#currentValidationControl();
         if (!control || !this.isConnected || this.internals.validity.valid) return;
-        const root = this.getRootNode() as Document | ShadowRoot;
-        if (root.activeElement === this || this.shadowRoot?.activeElement === control) {
+        if (this.#isControlFocused(control)) {
           this.#showNativePopup(control);
         }
       }, 0);
@@ -349,23 +495,35 @@ export class WebUIFormElement extends WebUIElement {
 
   #showNativePopup(control: NativeValidationControl): void {
     if (!this.isConnected || !control.isConnected) return;
-    if (!this.shadowRoot?.contains(control) && !this.contains(control)) return;
+    if (!isShadowIncludingDescendant(this, control)) return;
     const message = this.internals.validationMessage;
     if (message && control.validationMessage !== message) {
       this.#clearNativeValidity?.();
+      const priorCustom = control.validity.customError ? control.validationMessage : '';
       control.setCustomValidity(message);
+      const root = typeof control.getRootNode === 'function' ? control.getRootNode() : null;
+      const captureTarget: EventTarget =
+        root && root !== control && typeof root.addEventListener === 'function'
+          ? (root === this.ownerDocument ? (this.contains(control) ? this : control) : root)
+          : control;
+      const onInput = (event: Event): void => {
+        if (captureTarget !== control && event.target !== control) return;
+        clear();
+      };
       const clear = (): void => {
-        control.removeEventListener('input', clear);
-        control.setCustomValidity('');
+        captureTarget.removeEventListener('input', onInput, true);
+        if (control.validity.customError && control.validationMessage === message) {
+          control.setCustomValidity(priorCustom);
+        }
         if (this.#clearNativeValidity === clear) this.#clearNativeValidity = undefined;
       };
       this.#clearNativeValidity = clear;
-      control.addEventListener('input', clear, { once: true });
+      captureTarget.addEventListener('input', onInput, true);
     }
     control.reportValidity();
   }
 
-  #teardownValidation(clearControl: boolean): void {
+  #teardownValidation(releaseNode: boolean): void {
     if (this.#reportTimer !== undefined) {
       clearTimeout(this.#reportTimer);
       this.#reportTimer = undefined;
@@ -375,8 +533,28 @@ export class WebUIFormElement extends WebUIElement {
       this.#invalidListener = undefined;
     }
     this.#clearNativeValidity?.();
-    if (clearControl) this.#validationControl = undefined;
+    if (releaseNode && this.#validationSource !== undefined) {
+      this.#validationControl = undefined;
+    }
   }
 }
 
 attr({ mode: 'boolean' })(WebUIFormElement.prototype, 'disabled');
+const disabledDescriptor = Object.getOwnPropertyDescriptor(
+  WebUIFormElement.prototype,
+  'disabled',
+);
+if (disabledDescriptor?.set) {
+  const baseDisabledSet = disabledDescriptor.set;
+  Object.defineProperty(WebUIFormElement.prototype, 'disabled', {
+    ...disabledDescriptor,
+    set(this: WebUIFormElement, value: boolean) {
+      const prevDisabled = Boolean(this.disabled);
+      const prevEffective = this.isDisabled;
+      baseDisabledSet.call(this, value);
+      if (Boolean(this.disabled) !== prevDisabled || this.isDisabled !== prevEffective) {
+        this[SYNC_DISABLED](Boolean(this.disabled));
+      }
+    },
+  });
+}

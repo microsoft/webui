@@ -74,6 +74,48 @@ class FakeValidityState {
   }
 }
 
+interface FakeEvent {
+  type: string;
+  target?: unknown;
+  defaultPrevented: boolean;
+  preventDefault(): void;
+}
+
+function createFakeEvent(type: string, target?: unknown): FakeEvent {
+  const event: FakeEvent = {
+    type,
+    target,
+    defaultPrevented: false,
+    preventDefault() {
+      event.defaultPrevented = true;
+    },
+  };
+  return event;
+}
+
+function isFakeShadowIncludingDescendant(host: FakeHTMLElement, candidate: unknown): boolean {
+  if (candidate === host) return false;
+  if (host.shadowRoot?.contains(candidate) || host.contains(candidate)) return true;
+  let root = typeof (candidate as { getRootNode?(): unknown }).getRootNode === 'function'
+    ? (candidate as { getRootNode(): unknown }).getRootNode()
+    : null;
+  while (root && root !== host && typeof root === 'object' && 'host' in root) {
+    const shadowHost = (root as { host: unknown }).host;
+    if (!shadowHost || shadowHost === root) return false;
+    if (
+      shadowHost === host ||
+      host.shadowRoot?.contains(shadowHost) ||
+      host.contains(shadowHost)
+    ) {
+      return true;
+    }
+    root = typeof (shadowHost as { getRootNode?(): unknown }).getRootNode === 'function'
+      ? (shadowHost as { getRootNode(): unknown }).getRootNode()
+      : null;
+  }
+  return false;
+}
+
 class FakeElementInternals {
   form: HTMLFormElement | null = null;
   labels: NodeList = ([] as unknown) as NodeList;
@@ -103,13 +145,8 @@ class FakeElementInternals {
     message?: string,
     anchor?: HTMLElement,
   ): void {
-    if (anchor !== undefined) {
-      const contained =
-        anchor !== (this.host as unknown as HTMLElement) &&
-        (this.host.shadowRoot?.contains(anchor) || this.host.contains(anchor));
-      if (!contained) {
-        throw new Error('NotFoundError: anchor is not a shadow-including descendant');
-      }
+    if (anchor !== undefined && !isFakeShadowIncludingDescendant(this.host, anchor)) {
+      throw new Error('NotFoundError: anchor is not a shadow-including descendant');
     }
     this.validity.update(flags);
     if (!this.validity.valid && (!message || message.length === 0)) {
@@ -122,32 +159,61 @@ class FakeElementInternals {
   checkValidity(): boolean {
     this.checkValidityCalls++;
     if (!this.willValidate || this.validity.valid) return true;
-    this.host.dispatchEvent({ type: 'invalid', defaultPrevented: false });
+    this.host.dispatchEvent(createFakeEvent('invalid', this.host));
     return false;
   }
 
   reportValidity(): boolean {
     this.reportValidityCalls++;
     if (!this.willValidate || this.validity.valid) return true;
-    this.host.dispatchEvent({ type: 'invalid', defaultPrevented: false });
+    this.host.dispatchEvent(createFakeEvent('invalid', this.host));
     return false;
   }
 }
 
 class FakeShadowRoot {
   activeElement: unknown = null;
+  host: unknown;
   private readonly nodes = new Set<unknown>();
+  readonly captureListeners = new Map<string, Set<EventListener>>();
+
+  constructor(host?: unknown) {
+    this.host = host;
+  }
 
   append(node: unknown): void {
     this.nodes.add(node);
+    if (node && typeof node === 'object') {
+      (node as { _root?: unknown })._root = this;
+    }
   }
 
   remove(node: unknown): void {
     this.nodes.delete(node);
+    if (node && typeof node === 'object' && (node as { _root?: unknown })._root === this) {
+      (node as { _root?: unknown })._root = undefined;
+    }
   }
 
   contains(node: unknown): boolean {
     return this.nodes.has(node);
+  }
+
+  addEventListener(type: string, listener: EventListener, options?: boolean | AddEventListenerOptions): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    if (!capture) return;
+    let set = this.captureListeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.captureListeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: EventListener, options?: boolean | AddEventListenerOptions): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    if (!capture) return;
+    this.captureListeners.get(type)?.delete(listener);
   }
 }
 
@@ -158,6 +224,11 @@ class FakeNativeControl {
   customValidityHistory: string[] = [];
   reportValidityCalls = 0;
   readonly listeners = new Map<string, Set<EventListener>>();
+  _root?: FakeShadowRoot;
+
+  getRootNode(): unknown {
+    return this._root ?? this;
+  }
 
   setCustomValidity(message: string): void {
     this.customValidityHistory.push(message);
@@ -184,8 +255,12 @@ class FakeNativeControl {
   }
 
   fire(type: string): void {
+    const event = createFakeEvent(type, this) as unknown as Event;
+    for (const listener of [...(this._root?.captureListeners.get(type) ?? [])]) {
+      listener(event);
+    }
     for (const listener of [...(this.listeners.get(type) ?? [])]) {
-      listener({ type } as Event);
+      listener(event);
     }
   }
 }
@@ -196,11 +271,13 @@ class FakeHTMLElement {
   tagName = 'TEST-FORM-EL';
   localName = 'test-form-el';
   isConnected = false;
+  _defined = true;
   childNodes: unknown[] = [];
   shadowRoot: FakeShadowRoot | null = null;
   _attrs: Record<string, string> = {};
   _lightChildren = new Set<unknown>();
-  readonly listeners = new Map<string, Set<(event: { type: string; defaultPrevented: boolean }) => void>>();
+  readonly captureListeners = new Map<string, Set<(event: FakeEvent) => void>>();
+  readonly listeners = new Map<string, Set<(event: FakeEvent) => void>>();
   _internals?: FakeElementInternals;
 
   attachInternals(): FakeElementInternals {
@@ -209,7 +286,8 @@ class FakeHTMLElement {
     return this._internals;
   }
 
-  matches(): boolean {
+  matches(selector: string): boolean {
+    if (selector === ':defined') return this._defined;
     return true;
   }
 
@@ -246,20 +324,35 @@ class FakeHTMLElement {
     }).attributeChangedCallback?.(name, oldVal, null);
   }
 
-  addEventListener(type: string, listener: (event: { type: string; defaultPrevented: boolean }) => void): void {
-    let set = this.listeners.get(type);
+  addEventListener(
+    type: string,
+    listener: (event: FakeEvent) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    const map = capture ? this.captureListeners : this.listeners;
+    let set = map.get(type);
     if (!set) {
       set = new Set();
-      this.listeners.set(type, set);
+      map.set(type, set);
     }
     set.add(listener);
   }
 
-  removeEventListener(type: string, listener: (event: { type: string; defaultPrevented: boolean }) => void): void {
-    this.listeners.get(type)?.delete(listener);
+  removeEventListener(
+    type: string,
+    listener: (event: FakeEvent) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    const map = capture ? this.captureListeners : this.listeners;
+    map.get(type)?.delete(listener);
   }
 
-  dispatchEvent(event: { type: string; defaultPrevented: boolean }): boolean {
+  dispatchEvent(event: FakeEvent): boolean {
+    for (const listener of [...(this.captureListeners.get(event.type) ?? [])]) {
+      listener(event);
+    }
     for (const listener of [...(this.listeners.get(event.type) ?? [])]) {
       listener(event);
     }
@@ -452,6 +545,63 @@ describe('WebUIFormElement — formDisabledCallback & pre-hydration deferral', (
     (el as unknown as { $reconcileAuthoredState(): boolean }).$reconcileAuthoredState();
     assert.deepEqual(syncCalls, [true]);
   });
+
+  test('preserves last synced disabled state across $destroy() so moving from disabled fieldset to enabled form syncs false', () => {
+    const syncCalls: boolean[] = [];
+
+    class DestroyReconnectControl extends WebUIFormElement {
+      protected override $syncFormDisabled(disabled: boolean): void {
+        syncCalls.push(disabled);
+      }
+    }
+
+    const el = new DestroyReconnectControl();
+    el.formDisabledCallback(true);
+    markHydrated(el);
+    assert.deepEqual(syncCalls, [true]);
+
+    // Remove from disabled fieldset -> browser notifies false while disconnected -> $destroy runs.
+    (el as unknown as FakeHTMLElement).isConnected = false;
+    el.disconnectedCallback();
+    el.formDisabledCallback(false);
+    el.$destroy();
+    assert.deepEqual(syncCalls, [true]);
+
+    // Reinsert into an enabled form -> reconnect must deliver $syncFormDisabled(false).
+    markHydrated(el);
+    assert.deepEqual(syncCalls, [true, false]);
+  });
+
+  test('synchronizes disabled writes on connected unhydrated lazy fields without mutating constructor attributes', () => {
+    class LazyDisabledControl extends WebUIFormElement {}
+
+    // Constructor / upgrade: zero attribute mutations even before connection.
+    const el = new LazyDisabledControl();
+    const host = el as unknown as FakeHTMLElement;
+    const internals = getFakeInternals(el);
+    assert.deepEqual(Object.keys(host._attrs), []);
+
+    // Connected, upgraded, unhydrated lazy control with a custom error.
+    host.isConnected = true;
+    el.setCustomValidity('Must fix');
+    assert.equal(el.validity.valid, false);
+    assert.equal(el.checkValidity(), false);
+
+    // Setting disabled = true before hydration reflects attribute, clears validity, and submits null.
+    el.disabled = true;
+    assert.equal(host.hasAttribute('disabled'), true);
+    assert.equal(el.isDisabled, true);
+    assert.equal(el.validity.valid, true);
+    assert.equal(el.checkValidity(), true);
+    assert.equal(internals.formValueCalls.at(-1)?.value, null);
+
+    // Setting disabled = false before hydration removes attribute and restores validity.
+    el.disabled = false;
+    assert.equal(host.hasAttribute('disabled'), false);
+    assert.equal(el.isDisabled, false);
+    assert.equal(el.validity.valid, false);
+    assert.equal(el.validationMessage, 'Must fix');
+  });
 });
 
 describe('WebUIFormElement — $setFormValue, $setValidity, setCustomValidity, $setState', () => {
@@ -612,8 +762,9 @@ describe('WebUIFormElement — $setFormValue, $setValidity, setCustomValidity, $
 });
 
 describe('WebUIFormElement — delegated native validation popup reporting', () => {
-  test('delegates reportValidity to inner control and cleans up listeners and timers on disconnect', async () => {
+  test('delegates reportValidity to inner control, suppresses silent checks, and cleans up on disconnect', async () => {
     class DelegatedControl extends WebUIFormElement {
+      inputEl!: HTMLInputElement;
       delegate(control: HTMLInputElement | null): void {
         this.$delegateNativeValidation(control);
       }
@@ -624,13 +775,14 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
 
     const el = new DelegatedControl();
     const host = el as unknown as FakeHTMLElement;
-    const shadow = new FakeShadowRoot();
+    const shadow = new FakeShadowRoot(host);
     const inner = new FakeNativeControl();
     host.shadowRoot = shadow;
     shadow.append(inner);
+    el.inputEl = inner as unknown as HTMLInputElement;
     markHydrated(el);
 
-    el.delegate(inner as unknown as HTMLInputElement);
+    el.delegate(el.inputEl);
     el.invalidate();
 
     // Direct reportValidity() delegates to inner.reportValidity() and syncs message.
@@ -642,34 +794,176 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     inner.fire('input');
     assert.equal(inner.validationMessage, '');
 
-    // Form-triggered invalid event schedules popup delegation when host is active,
-    // and disconnecting before the timer fires cancels it cleanly without leaking.
+    // Silent field.checkValidity() and form.checkValidity() while already focused MUST NOT show popup.
     fakeRoot.activeElement = host;
-    host.dispatchEvent({ type: 'invalid', defaultPrevented: false });
+    assert.equal(el.checkValidity(), false);
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 1, 'silent checkValidity must never display native popup');
+
+    // Interactive form validation: unfocused at `invalid`, then browser focuses host.
+    // Disconnecting before the timer fires cancels it cleanly without leaking.
+    fakeRoot.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    fakeRoot.activeElement = host;
     host.isConnected = false;
     el.disconnectedCallback();
 
     assert.equal(host.listeners.get('invalid')?.size ?? 0, 0, 'invalid listener must be removed on disconnect');
 
     // Synchronous DOM move (reconnected before microtask teardown): timer stays cancelled,
-    // invalid listener re-attaches, and subsequent form validation delegates cleanly.
+    // invalid listener re-attaches, and subsequent interactive form validation delegates cleanly.
     host.isConnected = true;
     el.connectedCallback();
     assert.equal(host.listeners.get('invalid')?.size, 1);
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(inner.reportValidityCalls, 1, 'cancelled timer from before move must not fire');
 
+    fakeRoot.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
     fakeRoot.activeElement = host;
-    host.dispatchEvent({ type: 'invalid', defaultPrevented: false });
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(inner.reportValidityCalls, 2);
 
-    // Full teardown removes all listeners and drops control references.
+    // Full teardown removes all listeners and clears native validity,
+    // AND reconnecting after $destroy() rebinds a recreated w-ref input cleanly.
     host.isConnected = false;
     el.disconnectedCallback();
     await new Promise(resolve => queueMicrotask(() => resolve(undefined)));
     assert.equal(host.listeners.get('invalid')?.size ?? 0, 0);
-    assert.equal(inner.listeners.get('input')?.size ?? 0, 0);
+    assert.equal(shadow.captureListeners.get('input')?.size ?? 0, 0);
     assert.equal(inner.validationMessage, '');
+
+    // Simulate structural remount replacing inputEl with a new control node.
+    shadow.remove(inner);
+    const remounted = new FakeNativeControl();
+    shadow.append(remounted);
+    el.inputEl = remounted as unknown as HTMLInputElement;
+    markHydrated(el);
+
+    assert.equal(host.listeners.get('invalid')?.size, 1, 'invalid listener must be restored after remount');
+    assert.equal(el.reportValidity(), false);
+    assert.equal(remounted.reportValidityCalls, 1, 'remounted w-ref control must receive delegated popup');
+    assert.equal(inner.reportValidityCalls, 2, 'destroyed old control must not be reused');
+  });
+
+  test('honors canceled invalid events in both reportValidity() and queued form validation timers', async () => {
+    class CanceledControl extends WebUIFormElement {
+      delegate(control: HTMLInputElement | null): void {
+        this.$delegateNativeValidation(control);
+      }
+      invalidate(): void {
+        this.$setValidity({ valueMissing: true }, 'Required');
+      }
+    }
+
+    const el = new CanceledControl();
+    const host = el as unknown as FakeHTMLElement;
+    const shadow = new FakeShadowRoot(host);
+    const inner = new FakeNativeControl();
+    host.shadowRoot = shadow;
+    shadow.append(inner);
+    markHydrated(el);
+
+    // Register delegation FIRST, then add an application invalid listener AFTER it.
+    el.delegate(inner as unknown as HTMLInputElement);
+    el.invalidate();
+    host.addEventListener('invalid', (event) => {
+      event.preventDefault();
+    });
+
+    // Direct reportValidity() returns false but must NOT show popup when invalid was canceled.
+    assert.equal(el.reportValidity(), false);
+    assert.equal(inner.reportValidityCalls, 0);
+
+    // Queued form-level invalid event must also recheck defaultPrevented when timer fires.
+    fakeRoot.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    fakeRoot.activeElement = host;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 0);
+  });
+
+  test('follows nested shadow hosts for anchors and popup delegation targets', () => {
+    class NestedShadowControl extends WebUIFormElement {
+      setupNested(control: HTMLInputElement): void {
+        this.$delegateNativeValidation(control);
+        this.$setValidity({ valueMissing: true }, 'Nested required', control);
+      }
+    }
+
+    const el = new NestedShadowControl();
+    const host = el as unknown as FakeHTMLElement;
+    const outerShadow = new FakeShadowRoot(host);
+    host.shadowRoot = outerShadow;
+
+    const childComponent = new FakeHTMLElement();
+    const innerShadow = new FakeShadowRoot(childComponent);
+    childComponent.shadowRoot = innerShadow;
+    outerShadow.append(childComponent);
+
+    const nestedInput = new FakeNativeControl();
+    innerShadow.append(nestedInput);
+    markHydrated(el);
+
+    el.setupNested(nestedInput as unknown as HTMLInputElement);
+    const internals = getFakeInternals(el);
+    assert.equal(internals.validityCalls.at(-1)?.anchor, nestedInput as unknown as HTMLElement);
+    assert.equal(el.reportValidity(), false);
+    assert.equal(nestedInput.reportValidityCalls, 1);
+  });
+
+  test('popup cleanup restores prior native custom error in capture phase before authored input handlers run', () => {
+    class PreserveCustomControl extends WebUIFormElement {
+      delegate(control: HTMLInputElement): void {
+        this.$delegateNativeValidation(control);
+      }
+      invalidate(message: string): void {
+        this.$setValidity({ valueMissing: true }, message);
+      }
+    }
+
+    const el = new PreserveCustomControl();
+    const host = el as unknown as FakeHTMLElement;
+    const shadow = new FakeShadowRoot(host);
+    const inner = new FakeNativeControl();
+    host.shadowRoot = shadow;
+    shadow.append(inner);
+    markHydrated(el);
+
+    // Authored @input handler is registered BEFORE popup delegation runs.
+    const observedInInputHandler: Array<{ customError: boolean; message: string }> = [];
+    inner.addEventListener('input', () => {
+      observedInInputHandler.push({
+        customError: inner.validity.customError,
+        message: inner.validationMessage,
+      });
+    });
+
+    el.delegate(inner as unknown as HTMLInputElement);
+
+    // Case 1: Inner control has its own custom validity rule before host reports a different message.
+    inner.setCustomValidity('Native custom rule');
+    el.invalidate('Host override message');
+    assert.equal(el.reportValidity(), false);
+    assert.equal(inner.validationMessage, 'Host override message');
+
+    // Firing input runs capture cleanup first, restoring 'Native custom rule' BEFORE the authored handler runs.
+    inner.fire('input');
+    assert.deepEqual(observedInInputHandler, [
+      { customError: true, message: 'Native custom rule' },
+    ]);
+
+    // Case 2: Inner control has no prior custom error -> authored handler sees clean customError: false.
+    inner.setCustomValidity('');
+    el.invalidate('Temporary host error');
+    assert.equal(el.reportValidity(), false);
+    assert.equal(inner.validationMessage, 'Temporary host error');
+
+    inner.fire('input');
+    assert.deepEqual(observedInInputHandler[1], {
+      customError: false,
+      message: '',
+    });
   });
 });

@@ -53,7 +53,7 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | `streaming.js` | Progressive HTML streaming hydration |
 | `lazy-hydration.js` | Visibility-based hydration coordination |
 | `interaction-hydration.js` | Interaction-based activation |
-| `form.js` | Opt-in tree-shakeable `WebUIFormElement` base class for Form-Associated Custom Elements (0 B when unused) |
+| `form.js` | Opt-in `WebUIFormElement` base class for Form-Associated Custom Elements |
 
 ### Releasing unused templates
 
@@ -792,7 +792,19 @@ export class EmailField extends WebUIFormElement {
   onInput(e: Event): void {
     this.value = (e.target as HTMLInputElement).value;
     this.$setState('dirty', true);
+  }
+
+  valueChanged(): void {
+    if (!this.hydrated) return;
+    if (this.inputEl.value !== this.value) {
+      this.inputEl.value = this.value;
+    }
     this.$setFormValue(this.value);
+    this.syncValidity();
+  }
+
+  requiredChanged(): void {
+    if (!this.hydrated) return;
     this.syncValidity();
   }
 
@@ -843,10 +855,10 @@ EmailField.define('email-field');
 }
 ```
 
-`@microsoft/webui-framework/form.js` is side-effect-free and completely
-separate from the default entry point — applications that do not import it pay
-**0 bytes**. Build-time state projection recognizes `WebUIFormElement` (including
-its inherited `disabled` attribute) and `static formAssociated = true` directly.
+`@microsoft/webui-framework/form.js` is side-effect-free and separate from the
+default entry point, so applications that do not import it leave it out of
+their bundle. See [Hydration](/build/hydration) for how build-time state
+projection handles `WebUIFormElement` and `static formAssociated = true`.
 
 ### What `WebUIFormElement` provides
 
@@ -863,14 +875,14 @@ its inherited `disabled` attribute) and `static formAssociated = true` directly.
   valid), `willValidate`, `checkValidity()`, `reportValidity()`, and
   `setCustomValidity(message)`.
 - Protected helpers:
-  - `$setFormValue(value, state?)` — automatically submits `null` when `this.isDisabled`.
-  - `$setValidity(flags?, message?, anchor?)` — automatically clears validity
+  - `$setFormValue(value, state?)` - automatically submits `null` when `this.isDisabled`.
+  - `$setValidity(flags?, message?, anchor?)` - automatically clears validity
     when `this.isDisabled`, snapshots live `ValidityState` flags, preserves any
     active `setCustomValidity()` message across constraint updates, and omits
     detached/pre-hydration anchors so `NotFoundError` cannot be thrown.
-  - `$setState(name, active)` — toggles `CustomStateSet` entries on
+  - `$setState(name, active)` - toggles `CustomStateSet` entries on
     `this.internals.states` for CSS `:state(...)` matching without DOM attribute mutations.
-  - `$delegateNativeValidation(control)` and `$reportNativeValidity(control?)` —
+  - `$delegateNativeValidation(control)` and `$reportNativeValidity(control?)` -
     opt-in workaround for Chromium's silent validation-popup bug on shadow-wrapped
     `<input>`/`<textarea>`/`<select>` controls, with automatic listener and timer
     cleanup on disconnect and teardown.
@@ -887,7 +899,7 @@ Follow these rules whether extending `WebUIFormElement` or calling
   where an inner semantic element cannot carry the role.
 - **Attach `internals` and set static `internals.role` in `constructor()`.**
   Call `this.attachInternals()` once in field initialization or the constructor
-  and configure static `internals.role` there — never mutate host DOM attributes
+  and configure static `internals.role` there - never mutate host DOM attributes
   in the constructor.
 - **Preserve pre-hydration FACE callbacks until `hydratedCallback()`.**
   `formDisabledCallback(disabled)`, `formResetCallback()`, and

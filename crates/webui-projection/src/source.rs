@@ -14,7 +14,8 @@ use crate::{
 
 /// Analyze each compiler-selected component module independently.
 ///
-/// The source contract recognizes the canonical WebUI framework import and
+/// The source contract recognizes the canonical WebUI framework imports
+/// (`@microsoft/webui-framework` and `@microsoft/webui-framework/form.js`) and
 /// unambiguous, explicitly extended relative imports. No application code is
 /// executed or transformed. A failed proof yields a diagnostic for that tag,
 /// without invalidating the exact surfaces of other tags.

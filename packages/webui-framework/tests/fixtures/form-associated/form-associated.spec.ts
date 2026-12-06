@@ -414,4 +414,115 @@ test.describe('form-associated fixture', () => {
       tooShort: true,
     });
   });
+
+  test('handles disabled writes on unhydrated lazy field, reconnect from disabled fieldset, and canceled invalid events in Chromium', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      // 1. Pre-hydration disabled = true on a connected lazy field clears custom validity immediately.
+      const lazyFieldset = document.getElementById('lazy-fieldset') as HTMLFieldSetElement;
+      const lazyForm = document.getElementById('lazy-form') as HTMLFormElement;
+      const lazy = document.getElementById('lazy-input') as FieldHandle;
+      lazyFieldset.disabled = false;
+      lazy.setCustomValidity('Lazy error');
+      const lazyInvalidBeforeDisable = {
+        hydrated: lazy.hasAttribute('data-hydrated'),
+        formValid: lazyForm.checkValidity(),
+        fieldValid: lazy.validity.valid,
+      };
+      lazy.disabled = true;
+      const lazyDisabledBeforeHydration = {
+        hasDisabledAttr: lazy.hasAttribute('disabled'),
+        isDisabled: lazy.isDisabled,
+        formValid: lazyForm.checkValidity(),
+        fieldValid: lazy.validity.valid,
+      };
+      lazy.disabled = false;
+      const lazyReenabledBeforeHydration = {
+        hasDisabledAttr: lazy.hasAttribute('disabled'),
+        fieldValid: lazy.validity.valid,
+        message: lazy.validationMessage,
+      };
+      lazy.setCustomValidity('');
+
+      // 2. Removing a control from a disabled fieldset (reaching $destroy) and reinserting into an enabled form
+      // delivers $syncFormDisabled(false) and restores FormData participation.
+      const mainForm = document.getElementById('main-form') as HTMLFormElement;
+      const locked = document.getElementById('locked') as FieldHandle;
+      const lockedSyncBefore = locked.syncLog.length;
+      locked.remove();
+      await new Promise<void>(resolve => queueMicrotask(resolve));
+      mainForm.appendChild(locked);
+      const afterMoveToEnabled = {
+        isDisabled: locked.isDisabled,
+        innerDisabled: locked.inputEl?.disabled,
+        inFormData: new FormData(mainForm).get('locked'),
+        newSyncs: locked.syncLog.slice(lockedSyncBefore),
+      };
+
+      // 3. Canceled invalid event suppresses delegated inner reportValidity().
+      const username = document.getElementById('username') as FieldHandle;
+      username.setCustomValidity('Blocked by app');
+      let innerReportCalls = 0;
+      const origReport = username.inputEl!.reportValidity;
+      username.inputEl!.reportValidity = () => {
+        innerReportCalls++;
+        return origReport.call(username.inputEl!);
+      };
+      const cancel = (e: Event) => e.preventDefault();
+      username.addEventListener('invalid', cancel);
+      const reportCanceled = username.reportValidity();
+      username.removeEventListener('invalid', cancel);
+
+      // 4. Silent checkValidity() while focused does not delegate popup.
+      username.inputEl!.focus();
+      const checkFocused = username.checkValidity();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const reportCallsAfterSilentChecks = innerReportCalls;
+
+      // 5. Uncanceled reportValidity() delegates popup cleanly.
+      const reportUncanceled = username.reportValidity();
+      const reportCallsAfterUncanceled = innerReportCalls;
+      username.inputEl!.reportValidity = origReport;
+      username.setCustomValidity('');
+
+      return {
+        lazyInvalidBeforeDisable,
+        lazyDisabledBeforeHydration,
+        lazyReenabledBeforeHydration,
+        afterMoveToEnabled,
+        reportCanceled,
+        checkFocused,
+        reportCallsAfterSilentChecks,
+        reportUncanceled,
+        reportCallsAfterUncanceled,
+      };
+    });
+
+    expect(result.lazyInvalidBeforeDisable).toEqual({
+      hydrated: false,
+      formValid: false,
+      fieldValid: false,
+    });
+    expect(result.lazyDisabledBeforeHydration).toEqual({
+      hasDisabledAttr: true,
+      isDisabled: true,
+      formValid: true,
+      fieldValid: true,
+    });
+    expect(result.lazyReenabledBeforeHydration).toEqual({
+      hasDisabledAttr: false,
+      fieldValid: false,
+      message: 'Lazy error',
+    });
+    expect(result.afterMoveToEnabled).toEqual({
+      isDisabled: false,
+      innerDisabled: false,
+      inFormData: 'secret',
+      newSyncs: [{ disabled: false, refReady: true }],
+    });
+    expect(result.reportCanceled).toBe(false);
+    expect(result.checkFocused).toBe(false);
+    expect(result.reportCallsAfterSilentChecks).toBe(0);
+    expect(result.reportUncanceled).toBe(false);
+    expect(result.reportCallsAfterUncanceled).toBe(1);
+  });
 });

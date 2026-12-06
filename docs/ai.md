@@ -1072,10 +1072,9 @@ removal, or reordering shifts compiled element indices.
 ### Form-associated components and `ElementInternals`
 
 For custom controls that participate in native `<form>` submission, reset,
-`<fieldset disabled>`, or constraint validation, import the opt-in,
-tree-shakeable `WebUIFormElement` base class from
-`@microsoft/webui-framework/form.js` (**0 B** when unused; recognized cleanly by
-build-time state projection alongside `static formAssociated = true`):
+`<fieldset disabled>`, or constraint validation, import the opt-in
+`WebUIFormElement` base class from `@microsoft/webui-framework/form.js` (omitted
+from bundles that do not import it):
 
 ```typescript
 import { attr } from '@microsoft/webui-framework';
@@ -1086,8 +1085,10 @@ export class CustomInput extends WebUIFormElement {
   @attr value = '';
   @attr({ mode: 'boolean' }) required = false;
   inputEl!: HTMLInputElement;
+  private hydrated = false;
 
   protected override hydratedCallback(): void {
+    this.hydrated = true;
     this.$delegateNativeValidation(this.inputEl);
     this.$setFormValue(this.value);
     this.syncValidity();
@@ -1096,6 +1097,24 @@ export class CustomInput extends WebUIFormElement {
   protected override $syncFormDisabled(disabled: boolean): void {
     this.inputEl.disabled = disabled;
     this.$setFormValue(this.value);
+  }
+
+  onInput(e: Event): void {
+    this.value = (e.target as HTMLInputElement).value;
+  }
+
+  valueChanged(): void {
+    if (!this.hydrated) return;
+    if (this.inputEl.value !== this.value) {
+      this.inputEl.value = this.value;
+    }
+    this.$setFormValue(this.value);
+    this.syncValidity();
+  }
+
+  requiredChanged(): void {
+    if (!this.hydrated) return;
+    this.syncValidity();
   }
 
   private syncValidity(): void {
