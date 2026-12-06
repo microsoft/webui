@@ -273,6 +273,60 @@ test('targeted reactive flush updates when a partial root exists even if an opti
   assert.equal(seenMissingRoot, false);
 });
 
+test('boundary activation preserves explicit setState $ds updates and attribute-owned template roots', () => {
+  const tag = 'test-boundary-ds-attr';
+  registerTemplateData({
+    [tag]: { v: 6, h: '<p></p>', tr: ['label', 'serverOnly'], ds: ['strings'] },
+  });
+  const host = new TemplateElement();
+  (host as unknown as { localName: string; $deferredSSR: boolean }).localName = tag;
+  host.setAttribute('label', 'Local');
+  // Pre-deferral attribute initialization (not recorded in $deferredWrites)
+  host.attributeChangedCallback('label', null, 'Local');
+  // Simulate deferred streamed host primed with older global bootstrap state
+  (host as unknown as { $deferredSSR: boolean }).$deferredSSR = true;
+  host['$applyInitialState']({
+    serverOnly: 'Stale global',
+    strings: { close: 'Stale global close' },
+  });
+  // Live setState before boundary activation updates descendant state
+  host.setState({ strings: { close: 'Fresh live close' } });
+
+  // Boundary commit resets primed global state and applies boundary state
+  host['$pb']({
+    label: 'Boundary global label',
+    strings: { close: 'Older boundary close' },
+  }, true);
+
+  assert.equal(host.$resolveValue('label'), 'Local', 'attribute-owned root must survive boundary cleanup');
+  assert.equal(host.$resolveValue('serverOnly'), undefined, 'stale global root must be cleared');
+  assert.deepEqual(
+    (host as unknown as { $ds?: Record<string, unknown> }).$ds,
+    { strings: { close: 'Fresh live close' } },
+    'explicit setState descendant state must win over older boundary state',
+  );
+});
+
+test('$destroy retains $pr and $ds alongside retained component state', () => {
+  const tag = 'test-destroy-retains-pr-ds';
+  registerTemplateData({
+    [tag]: { v: 6, h: '<p></p>', tr: ['strings'], ds: 1 },
+  });
+  const host = new TemplateElement();
+  (host as unknown as { localName: string }).localName = tag;
+  host['$applyInitialState']({ strings: { close: 'Close' }, extra: 42 });
+  assert.equal(host.$hasStateRoot('strings.title'), false);
+
+  host.$destroy();
+
+  assert.equal(host.$hasStateRoot('strings.title'), false, '$pr must survive teardown while $templateState survives');
+  assert.deepEqual(
+    (host as unknown as { $ds?: Record<string, unknown> }).$ds,
+    { strings: { close: 'Close' }, extra: 42 },
+    '$ds must survive teardown for delayed reconnects',
+  );
+});
+
 for (const wildcard of [false, true]) {
   test(`an unindexed reactive write preserves batching with wildcard=${wildcard}`, async () => {
     const element = new TemplateElement();

@@ -497,8 +497,8 @@ For components with proven state surfaces, the initial page includes whole
 leaf fields needed by template event arguments, client-primed native properties,
 and template-only bindings driven by reactive state (such as inactive `<if>`
 branches, `<for>` bodies, mixed bindings, and child components mounted inside
-them). Template values used only for server rendering—including static sibling
-fields in the same object—stay out of browser state. Closed lazy regions do not
+them). Template values used only for server rendering - including static sibling
+fields in the same object - stay out of browser state. Closed lazy regions do not
 add initial state. Projected `@attr` and template fields use JavaScript property
 names; an existing SSR host attribute still wins during hydration.
 

@@ -25,6 +25,7 @@
     ],
     "close": "Localized Close",
     "confirm": "Localized Confirm",
+    "tip": "Localized Tip",
     "unused": "Unused localized string"
   }
 }

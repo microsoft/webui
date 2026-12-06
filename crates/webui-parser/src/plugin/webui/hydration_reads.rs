@@ -25,7 +25,7 @@ type Symbol<'a> = (usize, &'a str);
 pub struct ReactiveReadTriggers {
     pub(super) section_count: usize,
     pub(super) node_sections: Vec<u32>,
-    pub(super) section_lazy: Vec<Option<String>>,
+    pub(super) section_lazy: Vec<Vec<String>>,
     pub(super) value_is_event: Vec<Vec<bool>>,
     pub(super) conditionals: Vec<ReactiveConditionalEdge>,
     pub(super) repeats: Vec<ReactiveRepeatEdge>,
@@ -490,11 +490,12 @@ impl<'a> Compiler<'a> {
     }
 }
 
-/// For each section, determine whether it is only reachable behind a lazy
-/// conditional edge, returning the enclosing lazy fragment id when so.
-/// Sections reachable via any eager path (including shared named repeats used
-/// both eagerly and lazily) return `None`.
-fn compute_section_lazy(incoming: &[Vec<Incoming<'_>>]) -> Vec<Option<String>> {
+/// For each section, determine whether it is only reachable behind lazy
+/// conditional edges, returning all alternative enclosing lazy fragment IDs
+/// (sorted and deduplicated) when so. Sections reachable via any eager path
+/// (including shared named repeats used both eagerly and lazily) return an
+/// empty vector.
+fn compute_section_lazy(incoming: &[Vec<Incoming<'_>>]) -> Vec<Vec<String>> {
     let count = incoming.len();
     let mut children = vec![Vec::new(); count];
     for (child, edges) in incoming.iter().enumerate() {
@@ -515,29 +516,47 @@ fn compute_section_lazy(incoming: &[Vec<Incoming<'_>>]) -> Vec<Option<String>> {
             }
         }
     }
-    let mut section_lazy: Vec<Option<String>> = vec![None; count];
+    let mut section_lazy: Vec<Vec<String>> = vec![Vec::new(); count];
     for (section, edges) in incoming.iter().enumerate() {
         if eager[section] {
             continue;
         }
+        let mut added = false;
         for edge in edges {
             if let Some(id) = edge.lazy {
-                section_lazy[section] = Some(id.to_owned());
-                queue.push(section);
-                break;
+                if !section_lazy[section].iter().any(|existing| existing == id) {
+                    section_lazy[section].push(id.to_owned());
+                    added = true;
+                }
             }
+        }
+        if added {
+            queue.push(section);
         }
     }
     while let Some(section) = queue.pop() {
-        let Some(owner_lazy) = section_lazy[section].clone() else {
+        let owner_lazies = section_lazy[section].clone();
+        if owner_lazies.is_empty() {
             continue;
-        };
+        }
         for &(child, lazy) in &children[section] {
-            if !eager[child] && lazy.is_none() && section_lazy[child].is_none() {
-                section_lazy[child] = Some(owner_lazy.clone());
+            if eager[child] || lazy.is_some() {
+                continue;
+            }
+            let mut changed = false;
+            for id in &owner_lazies {
+                if !section_lazy[child].iter().any(|existing| existing == id) {
+                    section_lazy[child].push(id.clone());
+                    changed = true;
+                }
+            }
+            if changed {
                 queue.push(child);
             }
         }
+    }
+    for gates in &mut section_lazy {
+        gates.sort_unstable();
     }
     section_lazy
 }

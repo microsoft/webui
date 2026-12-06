@@ -118,16 +118,23 @@ test.describe('optional template state fixture', () => {
       visible: false,
       picked: '',
       partialRows: [{ id: 'r1' }, { id: 'r2' }],
-      strings: { close: 'Localized Close', confirm: 'Localized Confirm' },
+      strings: {
+        close: 'Localized Close',
+        confirm: 'Localized Confirm',
+        tip: 'Localized Tip',
+      },
     });
 
     const host = page.locator('test-conditional-localized');
     await expect(host.locator('.static-title')).toHaveText('Static SSR Heading');
     await expect(host.locator('.static-row')).toHaveText(['Static One', 'Static Two']);
     await expect(host.locator('.row-title')).toHaveText(['SSR Row One', 'SSR Row Two']);
+    await expect(host.locator('.cond-row-title')).toHaveText(['SSR Row One', 'SSR Row Two']);
     await expect(host.locator('.close-btn')).toHaveCount(0);
+    await expect(host.locator('test-scriptless-tip .tip-btn')).toHaveCount(0);
 
-    // Event args inside partial repeat work while repeat reconciliation preserves SSR-only row.title.
+    // Event args inside partial repeat work while repeat reconciliation preserves
+    // SSR-only row.title both directly and inside an already-active <if>.
     await host.locator('.pick-row').nth(1).click();
     await expect(host.locator('.picked')).toHaveText('r2');
     await host.evaluate((el) => {
@@ -138,6 +145,7 @@ test.describe('optional template state fixture', () => {
       target[flush]();
     });
     await expect(host.locator('.row-title')).toHaveText(['SSR Row One', 'SSR Row Two']);
+    await expect(host.locator('.cond-row-title')).toHaveText(['SSR Row One', 'SSR Row Two']);
 
     // Verify window.__webui.state is already cleared before mounting inactive <if> descendants.
     const bootstrapStillPresent = await page.evaluate(
@@ -150,16 +158,19 @@ test.describe('optional template state fixture', () => {
     await expect(host.locator('.close-btn')).toHaveAttribute('aria-label', 'Localized Close');
     await expect(host.locator('test-localized-dialog .confirm-btn')).toHaveAttribute('aria-label', 'Localized Confirm');
     await expect(host.locator('test-localized-dialog .confirm-btn')).toHaveText('Custom');
+    await expect(host.locator('test-scriptless-tip .tip-btn')).toHaveAttribute('aria-label', 'Localized Tip');
     await expect(host.locator('.static-title')).toHaveText('Static SSR Heading');
     await expect(host.locator('.static-row')).toHaveText(['Static One', 'Static Two']);
 
     // Verify toggling off and back on still preserves localized labels, child state, and static SSR DOM.
     await host.locator('.toggle-dialog').click();
     await expect(host.locator('.close-btn')).toHaveCount(0);
+    await expect(host.locator('test-scriptless-tip .tip-btn')).toHaveCount(0);
     await host.locator('.toggle-dialog').click();
     await expect(host.locator('.close-btn')).toHaveAttribute('aria-label', 'Localized Close');
     await expect(host.locator('test-localized-dialog .confirm-btn')).toHaveAttribute('aria-label', 'Localized Confirm');
     await expect(host.locator('test-localized-dialog .confirm-btn')).toHaveText('Custom');
+    await expect(host.locator('test-scriptless-tip .tip-btn')).toHaveAttribute('aria-label', 'Localized Tip');
 
     // Authoritative setState clears deleted keys on partial roots and updates partial repeats.
     await host.evaluate((el) => {
@@ -171,6 +182,7 @@ test.describe('optional template state fixture', () => {
     });
     await expect(host.locator('.close-btn')).not.toHaveAttribute('aria-label');
     await expect(host.locator('.row-title')).toHaveText(['Updated Row One']);
+    await expect(host.locator('.cond-row-title')).toHaveText(['Updated Row One']);
     expect(warnings).toEqual([]);
   });
 

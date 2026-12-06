@@ -102,10 +102,11 @@ only its needed paths: event arguments, primed client-only native properties
 `<if>`/`<for>` blocks, sibling paths in mixed bindings that share a reactive
 root, enclosing `<for>` scopes and keys needed by event or reactive descendants,
 and free non-lazy reads of descendant components reachable inside mountable
-blocks (merged into the mounting parent's plan, gated behind any enclosing
-`<if lazy>` edge, and forwarded at mount time via compiler-emitted `ds`
-metadata so static-only routes emit zero state and explicit callsite attributes
-or `:prop` bindings take precedence). Non-selecting conflict guards (marked with
+blocks (merged into the mounting parent's plan, gated behind every enclosing
+`<if lazy>` edge, and forwarded at mount time via projection-independent `ds`
+metadata - a sorted root list for scriptless descendants or `1` when scripted
+descendants are reachable - so static-only routes emit zero state and explicit
+callsite attributes or `:prop` bindings take precedence). Non-selecting conflict guards (marked with
 `reaches_event = false`) preserve full values across components at any depth
 when another consumer reads `.length` on the same path or passes a prefix of a
 selected path via `:prop`, without selecting that root on routes where no

@@ -14,20 +14,18 @@ use webui_protocol::{
 const MAX_NORMALIZED_PATHS: usize = 2_048;
 
 struct ChildMeta {
-    tag: String,
-    section_lazy: Vec<Option<String>>,
+    section_lazy: Vec<Vec<String>>,
     child_uses: Vec<ChildUseTrigger>,
 }
 
 struct ChildMount<'a> {
     child_idx: usize,
     bound_props: &'a [String],
-    lazy_gate: Option<&'a str>,
+    lazy_gates: &'a [String],
 }
 
 struct StagedComponent {
     tag: String,
-    is_scripted: bool,
     hydration_mode: i32,
     hydration_keys: Vec<String>,
     plan: Option<HydrationReadPlan>,
@@ -102,9 +100,9 @@ pub fn finalize_hydration_reads(
 
     let may_trigger_nodes = propagate_may_trigger(&staged, &by_tag);
     for (idx, comp) in staged.iter_mut().enumerate() {
-        if comp.is_scripted && comp.hydration_mode != StateProjectionMode::All as i32 {
+        if comp.hydration_mode != StateProjectionMode::All as i32 {
             compute_component_selects(comp, &may_trigger_nodes[idx]);
-        } else if comp.hydration_mode == StateProjectionMode::All as i32 {
+        } else {
             // Every non-root section of an All-mode component can mount client-side.
             for section in 1..comp.section_mountable.len() {
                 comp.section_mountable[section] = true;
@@ -118,15 +116,12 @@ pub fn finalize_hydration_reads(
         .iter()
         .map(|comp| {
             comp.triggers.as_ref().map(|tr| ChildMeta {
-                tag: comp.tag.clone(),
                 section_lazy: tr.section_lazy.clone(),
                 child_uses: tr.child_uses.clone(),
             })
         })
         .collect();
-    let js_only_ds =
-        merge_mountable_descendants(&mut staged, &by_tag, &original_plans, &child_metadata);
-    backfill_js_only_descendant_state(protocol, &js_only_ds);
+    merge_mountable_descendants(&mut staged, &by_tag, &original_plans, &child_metadata);
 
     let (length_conflicts, selected_paths) = collect_global_conflict_tables(&staged);
     for comp in &mut staged {
@@ -178,7 +173,6 @@ fn stage_components(
         let section_count = triggers.as_ref().map_or(0, |tr| tr.section_count);
         staged.push(StagedComponent {
             tag: artifact.tag_name.clone(),
-            is_scripted: artifact.is_scripted,
             hydration_mode: component.hydration_mode,
             hydration_keys: component.hydration_keys.clone(),
             plan,
@@ -484,39 +478,37 @@ type DescendantContext<'a> = (
 );
 
 /// Merge free non-lazy reads of client-mountable descendant components into
-/// their mounting parent's `HydrationReadPlan` (gating behind the parent's
-/// `lazy_fragment` when the child sits inside an `<if lazy>`). Returns any
-/// JS-only `@observable` keys that must be added to a parent's `"ds"` metadata.
+/// their mounting parent's `HydrationReadPlan` (gating behind every applicable
+/// `lazy_fragment` when the child sits inside `<if lazy>`).
 fn merge_mountable_descendants(
     staged: &mut [StagedComponent],
     by_tag: &HashMap<String, usize>,
     original_plans: &[Option<HydrationReadPlan>],
     child_metadata: &[Option<ChildMeta>],
-) -> HashMap<String, Vec<String>> {
+) {
     let hydration_keys_by_comp: Vec<Vec<String>> = staged
         .iter()
         .map(|comp| comp.hydration_keys.clone())
         .collect();
-    let mut js_only_ds: HashMap<String, Vec<String>> = HashMap::new();
 
     for parent_idx in 0..staged.len() {
-        if !staged[parent_idx].is_scripted {
+        if staged[parent_idx].hydration_mode == StateProjectionMode::All as i32 {
             continue;
         }
         let Some(meta) = &child_metadata[parent_idx] else {
             continue;
         };
-        let mountable_children: Vec<(&ChildUseTrigger, Option<&str>)> = meta
+        let mountable_children: Vec<(&ChildUseTrigger, &[String])> = meta
             .child_uses
             .iter()
             .filter(|child| staged[parent_idx].section_mountable[child.section as usize])
-            .map(|child| (child, meta.section_lazy[child.section as usize].as_deref()))
+            .map(|child| (child, meta.section_lazy[child.section as usize].as_slice()))
             .collect();
         if mountable_children.is_empty() {
             continue;
         }
 
-        for (child, lazy_gate) in mountable_children {
+        for (child, lazy_gates) in mountable_children {
             let Some(&child_idx) = by_tag.get(&child.child_tag) else {
                 continue;
             };
@@ -525,7 +517,7 @@ fn merge_mountable_descendants(
                 ChildMount {
                     child_idx,
                     bound_props: &child.bound_props,
-                    lazy_gate,
+                    lazy_gates,
                 },
                 (
                     by_tag,
@@ -533,20 +525,16 @@ fn merge_mountable_descendants(
                     child_metadata,
                     &hydration_keys_by_comp,
                 ),
-                &mut js_only_ds,
             );
         }
     }
-    js_only_ds
 }
 
 fn merge_descendant_tree(
     parent: &mut StagedComponent,
     mount: ChildMount<'_>,
     (by_tag, original_plans, child_metadata, hydration_keys): DescendantContext<'_>,
-    js_only_ds: &mut HashMap<String, Vec<String>>,
 ) {
-    let merge_reads = parent.hydration_mode != StateProjectionMode::All as i32;
     let mut pending: Vec<(usize, Vec<String>)> =
         vec![(mount.child_idx, mount.bound_props.to_vec())];
     let mut seen: HashSet<(usize, Vec<String>)> = HashSet::new();
@@ -557,34 +545,20 @@ fn merge_descendant_tree(
         if !seen.insert((cur_idx, bound_props.clone())) {
             continue;
         }
-        record_unbound_hydration_keys(
-            &parent.tag,
-            &hydration_keys[cur_idx],
-            &bound_props,
-            js_only_ds,
-        );
-        if merge_reads {
-            if let Some(child_plan) = &original_plans[cur_idx] {
-                for root in &child_plan.roots {
-                    if root.key != "$webui"
-                        && bound_props.binary_search(&root.key).is_err()
-                        && hydration_keys[cur_idx].binary_search(&root.key).is_err()
-                    {
-                        merge_eager_root_subgraph(parent, child_plan, root, mount.lazy_gate);
-                    }
+        if let Some(child_plan) = &original_plans[cur_idx] {
+            for root in &child_plan.roots {
+                if root.key != "$webui"
+                    && bound_props.binary_search(&root.key).is_err()
+                    && hydration_keys[cur_idx].binary_search(&root.key).is_err()
+                {
+                    merge_eager_root_subgraph(parent, child_plan, root, mount.lazy_gates);
                 }
             }
         }
         if let Some(cur_meta) = &child_metadata[cur_idx] {
             for grandchild in &cur_meta.child_uses {
-                if cur_meta.section_lazy[grandchild.section as usize].is_none() {
+                if cur_meta.section_lazy[grandchild.section as usize].is_empty() {
                     if let Some(&gc_idx) = by_tag.get(&grandchild.child_tag) {
-                        record_unbound_hydration_keys(
-                            &cur_meta.tag,
-                            &hydration_keys[gc_idx],
-                            &grandchild.bound_props,
-                            js_only_ds,
-                        );
                         pending.push((gc_idx, grandchild.bound_props.clone()));
                     }
                 }
@@ -593,30 +567,14 @@ fn merge_descendant_tree(
     }
 }
 
-fn record_unbound_hydration_keys(
-    parent_tag: &str,
-    child_keys: &[String],
-    bound_props: &[String],
-    js_only_ds: &mut HashMap<String, Vec<String>>,
-) {
-    for key in child_keys {
-        if !bound_props.iter().any(|bound| bound == key) {
-            let entry = js_only_ds.entry(parent_tag.to_owned()).or_default();
-            if !entry.contains(key) {
-                entry.push(key.clone());
-            }
-        }
-    }
-}
-
 /// Clone the non-lazy subgraph reachable from `child_root` in `child_plan` into
-/// `parent`'s plan (optionally gated behind `lazy_gate`), marking every cloned
-/// read and repeat item as selected.
+/// `parent`'s plan (optionally gated behind each entry in `lazy_gates`),
+/// marking every cloned read and repeat item as selected.
 fn merge_eager_root_subgraph(
     parent: &mut StagedComponent,
     child_plan: &HydrationReadPlan,
     child_root: &HydrationReadRoot,
-    lazy_gate: Option<&str>,
+    lazy_gates: &[String],
 ) {
     let (order, reachable, repeat_targets) = collect_eager_subgraph(child_plan, child_root.node);
     let has_any_read = order.iter().any(|&id| {
@@ -653,15 +611,21 @@ fn merge_eager_root_subgraph(
     let Some(plan) = parent.plan.as_mut() else {
         return;
     };
-    if lazy_gate.is_some() {
-        plan.has_lazy_edges = true;
-    }
-    plan.nodes[parent_root_node as usize]
-        .scopes
-        .push(HydrationReadScope {
+    let scopes = &mut plan.nodes[parent_root_node as usize].scopes;
+    if lazy_gates.is_empty() {
+        scopes.push(HydrationReadScope {
             node: base_u32,
-            lazy_fragment: lazy_gate.unwrap_or_default().to_owned(),
+            lazy_fragment: String::new(),
         });
+    } else {
+        plan.has_lazy_edges = true;
+        for gate in lazy_gates {
+            scopes.push(HydrationReadScope {
+                node: base_u32,
+                lazy_fragment: gate.clone(),
+            });
+        }
+    }
 }
 
 fn collect_eager_subgraph(
@@ -747,71 +711,6 @@ fn ensure_parent_root(parent: &mut StagedComponent, key: &str) -> Option<u32> {
             );
             Some(root_node_id)
         }
-    }
-}
-
-fn backfill_js_only_descendant_state(
-    protocol: &mut WebUIProtocol,
-    js_only_ds: &HashMap<String, Vec<String>>,
-) {
-    for (tag, keys) in js_only_ds {
-        if keys.is_empty() {
-            continue;
-        }
-        let Some(component) = protocol.components.get_mut(tag) else {
-            continue;
-        };
-        if component.template_json.is_empty() {
-            continue;
-        }
-        append_missing_ds_keys(&mut component.template_json, keys);
-    }
-}
-
-fn append_missing_ds_keys(json: &mut String, keys: &[String]) {
-    if !json.ends_with('}') {
-        return;
-    }
-    let marker = r#","ds":["#;
-    if let Some(pos) = json.find(marker) {
-        let array_start = pos + marker.len();
-        let Some(rel_end) = json[array_start..].find(']') else {
-            return;
-        };
-        let array_end = array_start + rel_end;
-        let existing_slice = &json[array_start..array_end];
-        let mut to_add = Vec::new();
-        for key in keys {
-            let mut needle = String::with_capacity(key.len() + 2);
-            super::emit_js_string(key, &mut needle);
-            if !existing_slice.contains(&needle) {
-                to_add.push(needle);
-            }
-        }
-        if to_add.is_empty() {
-            return;
-        }
-        let mut insertion = String::new();
-        for encoded in to_add {
-            if !existing_slice.is_empty() || !insertion.is_empty() {
-                insertion.push(',');
-            }
-            insertion.push_str(&encoded);
-        }
-        json.insert_str(array_end, &insertion);
-    } else {
-        let mut sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        json.truncate(json.len() - 1);
-        json.push_str(marker);
-        for (i, key) in sorted.iter().enumerate() {
-            if i != 0 {
-                json.push(',');
-            }
-            super::emit_js_string(key, json);
-        }
-        json.push_str("]}");
     }
 }
 
@@ -903,19 +802,16 @@ fn apply_conflict_guards(
     let Some(plan) = &comp.plan else {
         return;
     };
-    let complex_set: HashSet<(usize, usize)> = if comp.is_scripted {
-        comp.triggers
-            .as_ref()
-            .map(|tr| {
-                tr.complex_prop_reads
-                    .iter()
-                    .map(|&(n, v)| (n as usize, v as usize))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        HashSet::new()
-    };
+    let complex_set: HashSet<(usize, usize)> = comp
+        .triggers
+        .as_ref()
+        .map(|tr| {
+            tr.complex_prop_reads
+                .iter()
+                .map(|&(n, v)| (n as usize, v as usize))
+                .collect()
+        })
+        .unwrap_or_default();
 
     for root in &plan.roots {
         if root.key == "$webui" || comp.hydration_keys.binary_search(&root.key).is_ok() {
@@ -986,7 +882,7 @@ fn walk_root_paths(
     while let Some((node_id, prefix)) = stack.pop() {
         steps += 1;
         if steps > MAX_NORMALIZED_PATHS {
-            visit_capped_remainder(plan, node_id, &mut visit);
+            visit_capped_remainder(plan, root.node as usize, &mut visit);
             return;
         }
         if !seen.insert((node_id, prefix.clone())) {

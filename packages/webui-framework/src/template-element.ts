@@ -523,6 +523,7 @@ export class TemplateElement extends HTMLElement {
   private $templateState: Record<string, unknown> | null = null;
   declare private $pr: Set<string> | undefined;
   declare private $ds: Record<string, unknown> | undefined;
+  declare private $dw: Set<string> | undefined;
   private $dirtyPaths: string | Set<string> | null = null;
   [RENDER_PENDING] = 0;
   /** Observable paths written while connected but before hydration finished
@@ -598,8 +599,9 @@ export class TemplateElement extends HTMLElement {
     this.$meta = meta;
     if (!this.$shouldActivateOnBoundaryCommit()) {
       // A static host never activates, so this is the only chance to install
-      // its styles.
+      // its styles and retain boundary-local bootstrap state for later wakes.
       this.$installStyles(meta);
+      this.$pb(state, true);
       return ACTIVATION_STATIC_HOST_OPT_OUT;
     }
     const ancestor = nearestHydrationBarrier(this, bypassAncestor);
@@ -627,7 +629,7 @@ export class TemplateElement extends HTMLElement {
     this.$activatingDeferredSSR = false;
     this.$ready = false;
     this.$preReadyWrites = null;
-    if (this.$deferredWrites) this.$deferredWrites = undefined;
+    this.$dw = this.$deferredWrites = undefined;
   }
 
   /**
@@ -837,27 +839,19 @@ export class TemplateElement extends HTMLElement {
     hydrationStart();
     try {
       if (!reconnecting) {
-        if (hasBoundaryState) {
-          this.$ds = this.$pr = undefined;
-          const state = this.$templateState;
-          if (state) {
-            for (const k of Object.keys(state)) {
-              if (!this.$deferredWrites?.has(k)) delete state[k];
-            }
-          }
-        }
         // Seed explicit authored state. A streamed activation (forceSSR)
         // supplies its boundary-local state directly; ordinary hydration
         // defaults to the global `window.__webui.state` handoff. Passing a
         // boundary's state as-is (even when undefined) keeps a stateless
         // streamed boundary from falling back to a later boundary's global
         // state.
-        const initial = isSSR
-          ? (this.$shouldApplySSRBootstrapState()
-            ? (hasBoundaryState ? ssrState : window.__webui?.state)
-            : undefined)
-          : activeBootstrapState;
-        if (initial) this.$applyInitialState(initial);
+        if (isSSR ? this.$shouldApplySSRBootstrapState() : activeBootstrapState) {
+          this.$pb(
+            isSSR ? (hasBoundaryState ? ssrState : window.__webui?.state) : activeBootstrapState,
+            isSSR && hasBoundaryState,
+          );
+        }
+        this.$dw = undefined;
         this.$applyPendingParentState(isSSR);
       }
 
@@ -947,13 +941,16 @@ export class TemplateElement extends HTMLElement {
         settled: () => { finishRenderWork(this, MOUNT_WORK); },
         run: (append) => {
           const previous = renderWork?.enter(this);
+          const previousBootstrap = activeBootstrapState;
+          activeBootstrapState = this.$ds;
           try {
-            withBootstrap(this, append);
+            append();
           } catch (error) {
             renderWork?.fail(this, error);
             finishRenderWork(this, MOUNT_WORK);
             throw error;
           } finally {
+            activeBootstrapState = previousBootstrap;
             renderWork?.leave(this, previous);
           }
         },
@@ -1032,7 +1029,6 @@ export class TemplateElement extends HTMLElement {
     ) {
       this.$resetClientShadow = true;
     }
-    this.$pr = this.$ds = undefined;
     if (!this.$root) {
       clearAncestorDeferral(this);
       abandonDeferredDescendants(this);
@@ -1081,7 +1077,7 @@ export class TemplateElement extends HTMLElement {
   setState(state: Record<string, unknown>): void {
     const wasDeferred = this.$deferredSSR;
     this.$beforeExternalStateWrite();
-    captureDescendantState(this, state);
+    captureDescendantState(this, state, true);
     const keys = Object.keys(state);
     let owned = false;
     for (let i = 0; i < keys.length; i++) {
@@ -1180,6 +1176,27 @@ export class TemplateElement extends HTMLElement {
       this.$applyInitialState(window.__webui?.state);
     }
     this.$applyPendingParentState(true);
+  }
+
+  /** Retain projected bootstrap state on a dormant host before `window.__webui.state` is cleared. */
+  protected $pb(
+    state: Record<string, unknown> | undefined,
+    fromBoundary?: boolean,
+  ): void {
+    if (fromBoundary) {
+      const ds = this.$ds;
+      if (ds) for (const k of Object.keys(ds)) if (!this.$dw?.has(k)) delete ds[k];
+      const ts = this.$templateState;
+      if (ts) {
+        for (const k of Object.keys(ts)) {
+          if (!this.$deferredWrites?.has(k) && this.$shouldApplyTemplateStateFromSSR(k)) {
+            delete ts[k];
+            this.$pr?.delete(k);
+          }
+        }
+      }
+    }
+    this.$applyInitialState(state);
   }
 
   /**
@@ -2191,7 +2208,7 @@ export class TemplateElement extends HTMLElement {
     const known = requireKnownState ? bindingStateIsKnown : undefined;
     updateBindings(this, bindings.texts, patchText, known, gated);
     updateBindings(this, bindings.attrs, this.$patchAttr, known, gated);
-    updateBindings(this, bindings.conds, this.$toggleCond, requireKnownState ? condStateIsKnown : undefined, gated);
+    updateBindings(this, bindings.conds, requireKnownState ? updateKnownCond : this.$toggleCond, requireKnownState ? condStateIsKnown : undefined, gated);
     updateBindings(this, bindings.repeats, updateRepeat, requireKnownState ? repeatStateIsKnown : undefined, gated);
   }
 
@@ -2219,11 +2236,11 @@ export class TemplateElement extends HTMLElement {
   }
 
 
-  private $toggleCond(c: CondBinding): void {
+  private $toggleCond(c: CondBinding, requireKnown = false): void {
     const show = evaluateCondition(c.condition, this.$conditionResolver(), c.scope);
     if (show) {
       if (c.instance) {
-        this.$updateInstance(c.instance);
+        this.$updateInstance(c.instance, requireKnown || undefined);
         return;
       }
 
@@ -2383,28 +2400,31 @@ export class TemplateElement extends HTMLElement {
     if (nodes.length === 0) return cursor;
     const ref = cursor ? cursor.nextSibling : container.firstChild;
     if (nodes[0] === ref) return nodes[nodes.length - 1];
-    withBootstrap(this, () => {
+    const previous = activeBootstrapState;
+    activeBootstrapState = this.$ds;
+    try {
       for (let i = 0; i < nodes.length; i++) container.insertBefore(nodes[i], ref);
-    });
+    } finally {
+      activeBootstrapState = previous;
+    }
     return nodes[nodes.length - 1];
   }
 }
 
-function withBootstrap(host: TemplateElement, fn: () => void): void {
-  const previous = activeBootstrapState;
-  activeBootstrapState = host['$ds'];
-  try {
-    fn();
-  } finally {
-    activeBootstrapState = previous;
-  }
-}
-
-function captureDescendantState(host: TemplateElement, state: Record<string, unknown>): void {
+function captureDescendantState(
+  host: TemplateElement,
+  state: Record<string, unknown>,
+  explicit?: boolean,
+): void {
   const ds = host['$templateMeta']()?.ds;
   if (!ds) return;
-  for (const key of ds) {
-    if (Object.hasOwn(state, key)) (host['$ds'] ??= {})[key] = state[key];
+  const keep = !explicit ? host['$dw'] : undefined;
+  const record = explicit && host['$deferredSSR'];
+  for (const key of ds === 1 ? Object.keys(state) : ds) {
+    if (!keep?.has(key) && Object.hasOwn(state, key)) {
+      (host['$ds'] ??= {})[key] = state[key];
+      if (record) (host['$dw'] ??= new Set()).add(key);
+    }
   }
 }
 
@@ -2441,7 +2461,13 @@ function appendStagedChildren(root: Node, stagingRoot: Node, host: TemplateEleme
       while (stagingRoot.firstChild) node.appendChild(stagingRoot.firstChild);
     }
   }
-  withBootstrap(host, () => { root.appendChild(node); });
+  const previous = activeBootstrapState;
+  activeBootstrapState = host['$ds'];
+  try {
+    root.appendChild(node);
+  } finally {
+    activeBootstrapState = previous;
+  }
 }
 
 function removeInstanceNodes(nodes: readonly Node[]): void {
@@ -2542,6 +2568,10 @@ function updateBindings<T extends { scope?: ScopeFrame }>(
       update.call(host, binding);
     }
   }
+}
+
+function updateKnownCond(this: TemplateElement, binding: CondBinding): void {
+  this['$toggleCond'](binding, true);
 }
 
 function updateRepeat(this: TemplateElement, binding: RepeatBinding): void {

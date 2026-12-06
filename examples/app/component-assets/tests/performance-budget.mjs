@@ -31,11 +31,11 @@ const BUDGETS = {
   // Include the one-time condition-plan validator and partial-bootstrap guards
   // in the startup graph.
   startupRaw: 94_500,
-  startupGzip: 30_250,
-  startupBrotli: 26_750,
+  startupGzip: 30_350,
+  startupBrotli: 26_850,
   totalRaw: 96_650,
-  totalGzip: 31_350,
-  totalBrotli: 27_650,
+  totalGzip: 31_450,
+  totalBrotli: 27_750,
   coldRaw: Math.ceil(BASELINE.coldRaw * 1.1),
   coldGzip: Math.ceil(BASELINE.coldGzip * 1.1),
   coldBrotli: Math.ceil(BASELINE.coldBrotli * 1.1),

@@ -3447,6 +3447,218 @@ mod tests {
     }
 
     #[test]
+    fn shared_lazy_repeat_preserves_all_alternative_lazy_gates_for_descendants() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><dual-lazy></dual-lazy></body></html>",
+            ),
+            (
+                "dual-lazy.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="showA" lazy><for id="shared-row" each="row in rows"><confirm-dialog /></for></if>"#,
+                    r#"<if condition="showB" lazy><for id="shared-row" each="row in rows" /></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "dual-lazy.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class DualLazy extends WebUIElement {\n",
+                    "  @observable showA = false;\n",
+                    "  @observable showB = false;\n",
+                    "}\n",
+                    "DualLazy.define('dual-lazy');\n",
+                ),
+            ),
+            (
+                "confirm-dialog.html",
+                r#"<template shadowrootmode="open"><button aria-label="{{strings.confirm}}">OK</button></template>"#,
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+
+        let extract = |show_a: bool, show_b: bool| -> serde_json::Value {
+            let state = serde_json::json!({
+                "showA": show_a,
+                "showB": show_b,
+                "rows": [{ "id": 1 }],
+                "strings": { "confirm": "Localized Confirm", "unused": "Drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", "/"),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        assert!(extract(false, false).get("strings").is_none());
+        assert_eq!(
+            extract(true, false)["strings"],
+            serde_json::json!({ "confirm": "Localized Confirm" })
+        );
+        assert_eq!(
+            extract(false, true)["strings"],
+            serde_json::json!({ "confirm": "Localized Confirm" })
+        );
+    }
+
+    #[test]
+    fn scriptless_child_triggered_by_parent_projects_template_reads_and_forwarding_stays_consistent(
+    ) {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><host-shell></host-shell></body></html>",
+            ),
+            (
+                "host-shell.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<scriptless-tip :open="{{visible}}"></scriptless-tip>"#,
+                    r#"<if condition="visible"><wrapper-a></wrapper-a><panel-x :strings="{{localStrings}}"></panel-x></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "host-shell.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class HostShell extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "  @observable localStrings = { heading: 'Local' };\n",
+                    "}\n",
+                    "HostShell.define('host-shell');\n",
+                ),
+            ),
+            (
+                "scriptless-tip.html",
+                r#"<template shadowrootmode="open"><if condition="open"><button aria-label="{{tipStrings.tip}}">Tip</button></if></template>"#,
+            ),
+            (
+                "wrapper-a.html",
+                r#"<template shadowrootmode="open"><wrapper-b></wrapper-b></template>"#,
+            ),
+            (
+                "wrapper-b.html",
+                r#"<template shadowrootmode="open"><scripted-leaf></scripted-leaf></template>"#,
+            ),
+            (
+                "scripted-leaf.html",
+                r#"<template shadowrootmode="open"><span>{{leafStrings.label}}</span></template>"#,
+            ),
+            (
+                "scripted-leaf.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ScriptedLeaf extends WebUIElement {\n",
+                    "  @observable jsOnlySecret = '';\n",
+                    "}\n",
+                    "ScriptedLeaf.define('scripted-leaf');\n",
+                ),
+            ),
+            (
+                "panel-x.html",
+                r#"<template shadowrootmode="open"><h3>{{strings.heading}}</h3><grand-leaf></grand-leaf></template>"#,
+            ),
+            (
+                "grand-leaf.html",
+                r#"<template shadowrootmode="open"><button aria-label="{{strings.ok}}">OK</button></template>"#,
+            ),
+            (
+                "asset-shell.html",
+                r#"<template shadowrootmode="open"><if condition="visible"><wrapper-a></wrapper-a></if></template>"#,
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        options.component_asset_roots = vec!["asset-shell".to_string()];
+        let prepared = prepare_build(options).unwrap();
+        let asset_text: String = prepared
+            .component_asset_files()
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        let built = prepared.finish(Vec::new()).unwrap();
+
+        // Projection-independent ds:1 propagates through every wrapper to scripted-leaf
+        // and matches between prepared component assets and finalized protocol.
+        for tag in ["host-shell", "wrapper-a", "wrapper-b"] {
+            assert!(
+                built.protocol.components[tag]
+                    .template_json
+                    .contains(r#""ds":1"#),
+                "expected ds:1 on {tag}: {}",
+                built.protocol.components[tag].template_json
+            );
+        }
+        assert!(
+            asset_text.contains(r#""ds":1"#),
+            "prepared component asset modules must carry identical ds metadata: {asset_text}"
+        );
+        // Binding :strings on panel-x must NOT suppress grand-leaf's free global `strings` root.
+        assert!(
+            built.protocol.components["panel-x"]
+                .template_json
+                .contains(r#""ds":["strings"]"#),
+            "panel-x must forward global strings to grand-leaf: {}",
+            built.protocol.components["panel-x"].template_json
+        );
+
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let state = serde_json::json!({
+            "visible": false,
+            "localStrings": { "heading": "Local" },
+            "jsOnlySecret": "from-server",
+            "tipStrings": { "tip": "Helpful tip", "unused": "Drop" },
+            "leafStrings": { "label": "Leaf Label", "unused": "Drop" },
+            "strings": { "heading": "Global Heading", "ok": "Global OK", "unused": "Drop" },
+        });
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &protocol,
+                &state,
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .unwrap();
+        let marker = r#"<script type="application/json" id="webui-data">"#;
+        let start = writer.buf.find(marker).unwrap() + marker.len();
+        let end = writer.buf[start..].find("</script>").unwrap();
+        let bootstrap: serde_json::Value =
+            serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+        assert_eq!(
+            bootstrap["state"],
+            serde_json::json!({
+                "visible": false,
+                "localStrings": { "heading": "Local" },
+                "jsOnlySecret": "from-server",
+                "tipStrings": { "tip": "Helpful tip" },
+                "leafStrings": { "label": "Leaf Label" },
+                "strings": { "ok": "Global OK" },
+            })
+        );
+    }
+
+    #[test]
     fn test_build_unresolved_component_base_falls_back_to_full_state() {
         let app = create_app_dir(&[
             (
