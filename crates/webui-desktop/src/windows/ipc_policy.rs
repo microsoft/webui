@@ -126,7 +126,6 @@ pub(super) struct Document {
     pub max_frame_bytes: Option<usize>,
     pub limits: Option<crate::ipc::IpcLimits>,
     pub proof: Option<DocumentActivation>,
-    pub unavailable_code: Option<IpcErrorCode>,
 }
 
 impl Document {
@@ -139,7 +138,6 @@ impl Document {
         *self = Self {
             epoch: self.epoch,
             native_id: Some(native_id),
-            unavailable_code: self.native_id.map(|_| IpcErrorCode::Navigated),
             ..Self::default()
         };
         Some(next)
@@ -150,13 +148,7 @@ impl Document {
     }
 
     pub fn request_error(&self) -> Option<IpcErrorCode> {
-        if self.epoch.closed {
-            Some(IpcErrorCode::Closed)
-        } else if self.current(self.epoch.navigation) {
-            None
-        } else {
-            Some(self.unavailable_code.unwrap_or(IpcErrorCode::NotReady))
-        }
+        self.epoch.request_error(true)
     }
 
     pub fn accepts(&self, proof: &DocumentActivation) -> bool {
@@ -364,11 +356,10 @@ assert.equal(current.calls[0].challenge, '02'.repeat(16));
         assert_eq!(document.request_error(), None);
 
         for code in [IpcErrorCode::Closed, IpcErrorCode::Transport] {
-            document.epoch.committed = false;
-            document.unavailable_code = Some(code);
+            document.epoch.retire(code);
             assert_eq!(document.request_error(), Some(code));
         }
-        document.epoch.closed = true;
+        document.epoch.close();
         assert_eq!(document.request_error(), Some(IpcErrorCode::Closed));
     }
 

@@ -371,8 +371,7 @@ impl WindowsIpc {
         self.clear_data();
         let credentials = {
             let mut document = self.document.borrow_mut();
-            document.epoch.committed = false;
-            document.unavailable_code = Some(code);
+            document.epoch.retire(code);
             document.proof = None;
             document.max_frame_bytes = None;
             document.limits = None;
@@ -395,7 +394,7 @@ impl WindowsIpc {
         self.wake.close();
         {
             let mut document = self.document.borrow_mut();
-            document.epoch.closed = true;
+            document.epoch.close();
             document.token = None;
             document.proof = None;
             document.max_frame_bytes = None;

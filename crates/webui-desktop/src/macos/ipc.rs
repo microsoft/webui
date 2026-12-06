@@ -101,6 +101,12 @@ impl MacIpc {
         self.epoch.get().navigation
     }
 
+    pub(super) fn request_error(&self) -> Option<IpcErrorCode> {
+        self.epoch
+            .get()
+            .request_error(self.session.borrow().is_some())
+    }
+
     pub(super) fn accepts_proof(&self, proof: &DocumentActivation) -> bool {
         self.epoch
             .get()
@@ -315,7 +321,7 @@ impl MacIpc {
         self.navigate();
     }
 
-    pub(super) fn disconnected(&self, generation: u64) {
+    pub(super) fn disconnected(&self, generation: u64, code: IpcErrorCode) {
         if !self
             .session
             .borrow()
@@ -324,6 +330,9 @@ impl MacIpc {
         {
             return;
         }
+        let mut epoch = self.epoch.get();
+        epoch.retire(code);
+        self.epoch.set(epoch);
         self.session.borrow_mut().take();
         self.pending_controls.borrow_mut().clear();
         #[cfg(feature = "local-server")]
@@ -356,12 +365,34 @@ impl MacIpc {
         }
     }
 
-    fn push_control(&self, control: NativeControl) {
-        let closed = matches!(control, NativeControl::Closed { .. });
-        let generation = match &control {
-            NativeControl::Ready { generation } | NativeControl::Closed { generation, .. } => {
-                *generation
+    fn publish_retirement(&self, code: IpcErrorCode) {
+        let outgoing = self.proof.borrow().clone().zip(
+            self.session
+                .borrow()
+                .as_ref()
+                .map(|session| session.generation),
+        );
+        if let Some((proof, generation)) =
+            outgoing.filter(|(proof, _)| self.is_current(proof.navigation))
+        {
+            let control = NativeControl::Closed { generation, code };
+            match crate::native_ipc::control_script(&proof, control) {
+                Ok(script) => {
+                    if let Some(webview) = self.webview.borrow().load() {
+                        evaluate(&webview, &script, None);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("WebUI: could not encode document retirement control: {error}")
+                }
             }
+        }
+    }
+
+    fn push_control(&self, control: NativeControl) {
+        let (generation, closed) = match &control {
+            NativeControl::Ready { generation } => (*generation, None),
+            NativeControl::Closed { generation, code } => (*generation, Some(*code)),
         };
         if !self
             .session
@@ -382,8 +413,8 @@ impl MacIpc {
             return;
         };
         evaluate(&webview, &script, None);
-        if closed {
-            self.disconnected(generation);
+        if let Some(code) = closed {
+            self.disconnected(generation, code);
         }
     }
 
@@ -392,7 +423,8 @@ impl MacIpc {
         if epoch.closed {
             return;
         }
-        epoch.closed = true;
+        self.publish_retirement(IpcErrorCode::Closed);
+        epoch.close();
         self.epoch.set(epoch);
         self.wake.close();
         self.bridge.close();

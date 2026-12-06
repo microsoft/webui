@@ -72,7 +72,7 @@ fn handle(state: &Rc<MacIpc>, message: &WKScriptMessage, reply: &Reply) {
                 .disconnect_authenticated(generation, &token)
                 .is_ok()
             {
-                state.disconnected(generation);
+                state.disconnected(generation, IpcErrorCode::Closed);
             }
             reply.call((std::ptr::null_mut(), std::ptr::null_mut()));
         }

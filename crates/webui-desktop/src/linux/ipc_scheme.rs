@@ -106,8 +106,14 @@ fn prepare(
     request: &URISchemeRequest,
     path: &str,
 ) -> Result<(OwnedIpcHttpRequest, ReadLimits), IpcError> {
-    if path.len() > 128 || !state.is_current(state.navigation()) {
-        return Err(error(IpcErrorCode::NotReady));
+    // Scheme callbacks can arrive after native close, navigation, or disconnect
+    // before asynchronous JS retirement delivery. Preserve that retirement code
+    // instead of turning a closed or navigated session back into NotReady.
+    if let Some(code) = state.request_error() {
+        return Err(error(code));
+    }
+    if path.len() > 128 {
+        return Err(error(IpcErrorCode::InvalidFrame));
     }
     // SAFETY: WebKit's borrowed NUL-terminated URI remains live with request.
     let uri = unsafe {
@@ -144,7 +150,7 @@ fn prepare(
         .borrow()
         .as_ref()
         .map(|session| session.limits.max_error_text_bytes_total + 128)
-        .ok_or_else(|| error(IpcErrorCode::NotReady))?;
+        .ok_or_else(|| error(state.request_error().unwrap_or(IpcErrorCode::NotReady)))?;
     let maximum = state.bridge.max_request_body_bytes(path)?;
     if declared.is_some_and(|length| length > maximum) {
         return Err(error(IpcErrorCode::PayloadTooLarge));

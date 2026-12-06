@@ -27,12 +27,32 @@ test('Windows queues nonce-bound retirement before resetting navigation and canc
   assert(helper.includes('crate::native_ipc::control_script(&proof, control)'));
   assert(helper.includes('.ExecuteScript('));
   for (const [begin, end, mutation] of [
-    ['pub fn transport_failed(', 'pub(super) fn disconnect_document(', 'document.epoch.committed = false'],
-    ['pub fn close(', 'pub(super) fn cancel_hello_deadline(', 'document.epoch.closed = true'],
+    ['pub fn transport_failed(', 'pub(super) fn disconnect_document(', 'document.epoch.retire(code)'],
+    ['pub fn close(', 'pub(super) fn cancel_hello_deadline(', 'document.epoch.close()'],
   ]) {
     const retiring = sourceText.slice(sourceText.indexOf(begin!), sourceText.indexOf(end!));
     assert(retiring.indexOf(mutation!) >= 0, `missing retirement mutation: ${mutation}`);
     assert(retiring.indexOf('self.publish_retirement(') >= 0);
     assert(retiring.indexOf('self.publish_retirement(') < retiring.indexOf(mutation!));
+  }
+});
+
+test('Linux and macOS publish close retirement before closing epoch and check request_error in scheme handlers', () => {
+  for (const [ipcPath, schemePath] of [
+    ['linux/ipc.rs', 'linux/ipc_scheme.rs'],
+    ['macos/ipc.rs', 'macos/ipc_scheme.rs'],
+  ]) {
+    const ipc = source(ipcPath!);
+    const closeStart = ipc.indexOf('pub(super) fn close(&self)');
+    assert(closeStart >= 0, `missing close() in ${ipcPath}`);
+    const closeBody = ipc.slice(closeStart);
+    const publish = closeBody.indexOf('self.publish_retirement(IpcErrorCode::Closed)');
+    const epochClose = closeBody.indexOf('epoch.close()');
+    assert(publish >= 0 && epochClose >= 0 && publish < epochClose,
+      `${ipcPath}: close() must publish Closed retirement before epoch.close()`);
+    const scheme = source(schemePath!);
+    const prepare = scheme.slice(scheme.indexOf('fn prepare('));
+    assert(prepare.includes('state.request_error()'),
+      `${schemePath}: prepare() must preserve native retirement codes via state.request_error()`);
   }
 });
