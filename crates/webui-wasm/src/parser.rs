@@ -250,13 +250,16 @@ fn compile(
         ParserPluginArtifacts::None => Vec::new(),
         ParserPluginArtifacts::ComponentTemplates(templates) => templates,
     };
-    let component_render_css = parser.component_registry().render_policy_css(
+    let mut component_render_css = parser.component_registry().render_policy_css(
         parser
             .component_registry()
             .get_all()
             .filter(|component| parser.has_fragment(&component.tag_name))
             .map(|component| component.tag_name.as_str()),
     );
+    if parser.has_virtual_repeat() {
+        component_render_css.push_str(webui_parser::VIRTUAL_BASE_CSS);
+    }
     let warnings = parser.take_warnings();
 
     let mut protocol = WebUIProtocol::new(parser.into_fragment_records());

@@ -1,0 +1,7 @@
+.vp {
+  height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+table { width: 100%; border-collapse: collapse; }
+.trow td { height: 36px; box-sizing: border-box; }

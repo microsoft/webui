@@ -44,6 +44,7 @@ Do not substitute the latest website for a missing guide.
 |---|---|
 | On-demand UI and lazy conditional bodies | [Lazy UI](/learn/lazy) |
 | Deferred rendering or hydration | [Policy selection](/learn/directives/lazy) and [hydration setup](/build/hydration) |
+| Large virtualized lists or 2D grids | [Virtualized lists and grids](/learn/directives/virtual) |
 | Progressive streaming | [Boundary rules](/learn/directives/boundary) and [streaming integration](/build/hydration#progressive-streaming-hydration) |
 | Routing or separately loaded component assets | [Routing](/build/routing) or [static component assets](/learn/interactivity#loading-static-component-assets) |
 | Desktop apps, native capabilities, or IPC | [Desktop guide](/build/desktop) |
@@ -403,6 +404,42 @@ setup, module mapping, prefetch behavior, and error handling.
     <contact-card name="{{contact.name}}" email="{{contact.email}}"></contact-card>
   </for>
   ```
+
+### Virtualized lists and grids
+
+Virtualization is **strictly opt-in** on `<for>`. Use it for large lists,
+heavy component rows, live chat/log timelines, or dense 2D grids; for small or
+medium static lists, prefer plain `<for>` (with CSS `content-visibility: auto`
+when needed).
+
+```html
+<div class="inbox-viewport" role="listbox">
+  <for each="msg in messages" virtual-row-size="52">
+    <mail-row key="{{msg.id}}" role="option" subject="{{msg.subject}}"></mail-row>
+  </for>
+</div>
+```
+
+- Import only the needed `@microsoft/webui-framework/virtual/*` subpath(s) once
+  before `startRuntime()`: `virtual/fixed.js` (fixed 1D), `virtual/measured.js`
+  (variable-height 1D), `virtual/grid.js` (uniform 2D grids), and
+  `virtual/rail.js` (extreme scroll extents).
+- Always provide one sizing attribute (`virtual-row-size` for fixed heights or
+  `virtual-estimate-size` for variable heights; accepts bare `px` numbers or
+  CSS length units like `rem`, `em`, `lh`, `vh`) and a compiler-only
+  `key="{{item.id}}"` on the row element.
+- Omit `virtual-scroll-root` when the immediate parent of `<for>` scrolls; set
+  `virtual-scroll-root="#ancestor-id"` for outer scroll containers (such as
+  wrapping `<table><tbody>`) or `virtual-scroll-root="window"` for full-page
+  scroll.
+- Use `virtual-anchor="end"` for chat transcripts and live logs; use
+  `virtual-count` + `virtual-start` + `@virtual-range` for application-owned
+  sparse windowing; use `virtual-column-size` + `virtual-columns` for uniform
+  2D grids; use `virtual-sticky` for sticky section headings; use
+  `$scrollToKey()` / `$scrollToIndex()` for programmatic jumps and
+  source-backed Find.
+- See [Virtualized lists and grids](/learn/directives/virtual) for all
+  attributes, scenarios, and accessibility fallback requirements.
 
 ### Attributes
 
@@ -1699,6 +1736,7 @@ hand-built browser record format.
 | Directives (`if`, `for`, attributes, `route`) | [/learn/directives/](/learn/directives/) |
 | Component authoring and interactivity | [/learn/interactivity](/learn/interactivity) |
 | Lazy/interaction policy syntax and combinations | [/learn/directives/lazy](/learn/directives/lazy) |
+| Virtualized lists, grids, and opt-in subpaths | [/learn/directives/virtual](/learn/directives/virtual) |
 | Hydration lifecycle, projection, and streaming | [/build/hydration](/build/hydration) |
 | Best practices and React-habit pitfalls | [/reference/best-practices](/reference/best-practices) |
 | Performance strategy, bundle budgets, and measurement | [/build/performance](/build/performance) |

@@ -1113,6 +1113,13 @@ impl ContinuationVm {
                 "the active boundary occurrence changed before its body completed",
             ));
         }
+        let light_virtual_css = context.virtual_ssr.take_light_style_rules();
+        crate::virtual_ssr::write_virtual_ssr_style_tag(
+            context.writer,
+            context.nonce,
+            false,
+            &light_virtual_css,
+        )?;
         super::write_range_marker(context.writer, "<!--/wb:", active.instance_id.raw())?;
         let enclosing_span_instance_id = streaming_state(context)?.current_span;
         handler.emit_streaming_range_record(
@@ -1211,6 +1218,13 @@ impl ContinuationVm {
                 "component host closed before its boundary body committed",
             ));
         }
+        let light_virtual_css = context.virtual_ssr.take_light_style_rules();
+        crate::virtual_ssr::write_virtual_ssr_style_tag(
+            context.writer,
+            context.nonce,
+            false,
+            &light_virtual_css,
+        )?;
         super::write_range_marker(context.writer, "<!--/ws:", span.id.raw())?;
         streaming_state(context)?.swap_capture(&mut span.capture);
         let result = handler.emit_streaming_range_record(
@@ -1507,6 +1521,17 @@ impl ContinuationVm {
             }
             Some(Fragment::ForLoop(for_loop)) => {
                 insert_top_level_key(keys, &for_loop.collection);
+                if let Some(vcfg) = for_loop.virtual_config.as_ref() {
+                    if !vcfg.count_path.is_empty() {
+                        insert_top_level_key(keys, &vcfg.count_path);
+                    }
+                    if !vcfg.start_path.is_empty() {
+                        insert_top_level_key(keys, &vcfg.start_path);
+                    }
+                    if !vcfg.columns_path.is_empty() {
+                        insert_top_level_key(keys, &vcfg.columns_path);
+                    }
+                }
                 pending.push(&for_loop.fragment_id);
             }
             Some(Fragment::IfCond(if_cond)) => {
@@ -1818,6 +1843,7 @@ mod tests {
                                 item: "item".to_string(),
                                 collection: "items".to_string(),
                                 fragment_id: "for-1".to_string(),
+                                virtual_config: None,
                             })),
                         },
                         WebUIFragment::signal("$structural:body_end", true),

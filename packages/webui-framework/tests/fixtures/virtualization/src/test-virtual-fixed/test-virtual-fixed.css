@@ -1,0 +1,24 @@
+.vp, .pure-vp, .rem-vp, .aria-nested-vp, .aria-root-vp {
+  height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+.an-row, .ar-row {
+  height: 32px;
+  box-sizing: border-box;
+}
+.row {
+  height: 40px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pure-row {
+  height: 32px;
+  box-sizing: border-box;
+}
+.rem-row {
+  height: 2.5rem;
+  box-sizing: border-box;
+}

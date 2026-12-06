@@ -317,6 +317,7 @@ interface SSRHydrationContext {
   readonly start: Node | undefined;
   readonly end: Node | null;
   readonly stale: Node[];
+  readonly vp: TemplateBlockMeta['vp'];
 }
 
 const pendingParentStateByElement = new WeakMap<Element, PendingParentState>();
@@ -866,6 +867,12 @@ export class TemplateElement extends HTMLElement {
         // template-only state the client never received.
         invalidateRawValues(this.$root);
         this.$updateInstance(this.$root, true);
+      }
+
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        if (hasVirtualPlans(meta) && !(this as { $virtualInstalled?: 1 }).$virtualInstalled) {
+          warnMissingVirtualRuntime(this.localName);
+        }
       }
 
       // SSR only: warn when a pre-ready write left an observable disagreeing
@@ -1847,7 +1854,7 @@ export class TemplateElement extends HTMLElement {
 
     if (meta.c || meta.r) {
       const context: SSRHydrationContext = {
-        root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkers,
+        root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkers, vp: meta.vp,
       };
       if (meta.c) this.$hydrateConditions(instance, meta.c, context);
       if (meta.r) this.$hydrateRepeats(instance, meta.r, context);
@@ -1962,10 +1969,11 @@ export class TemplateElement extends HTMLElement {
       const anchor = marker?.start ?? hydrateAnchor(this.ownerDocument, context, slotMeta);
       const hasCollectionState = this.$hasStateRoot(collection, scope);
       const itemsArr = this.$resolveValue(collection, scope);
-      const items = Array.isArray(itemsArr) ? itemsArr as unknown[] : [];
+      const items = Array.isArray(itemsArr) ? itemsArr as unknown[] : EMPTY_ARR;
 
-      const itemMarkers = marker?.items ?? EMPTY_ARR;
       const endMarker = marker?.end ?? null;
+      const vp = context.vp && hasCollectionState;
+      const itemMarkers = vp ? EMPTY_ARR : marker?.items ?? EMPTY_ARR;
 
       const container = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
       const count = blockMeta && anchor.parentNode ? itemMarkers.length : 0;
@@ -1978,7 +1986,7 @@ export class TemplateElement extends HTMLElement {
         synced: hasCollectionState,
         fixed: !hasRootStructuralSlot(blockMeta),
       };
-      if (blockMeta && count > 0) {
+      if (count > 0) {
         if (!this.$activatingDeferredSSR && hasCollectionState && count !== items.length) {
           console.warn(
             `[webui] hydration: repeat marker count (${count}) ≠ data length (${items.length}) for "${collection}"`,
@@ -1991,15 +1999,12 @@ export class TemplateElement extends HTMLElement {
             name: itemVar, value: items[j], parent: scope, known,
           };
           const itemEnd = j + 1 < count ? itemMarkers[j + 1] : endMarker;
-          const item = this.$hydrate(container, blockMeta, itemScope, itemMarkers[j], itemEnd);
+          const item = this.$hydrate(container, blockMeta!, itemScope, itemMarkers[j], itemEnd);
           item.parent = instance;
           instances[j] = item;
-        }
-
-        // Defer <!--wi--> item marker removal (anchor <!--wr--> stays
-        // as the runtime repeat anchor; <!--/wr--> collected below).
-        for (let m = 0; m < itemMarkers.length; m++) {
-          staleMarkers.push(itemMarkers[m]);
+          // Defer <!--wi--> item marker removal (anchor <!--wr--> stays
+          // as the runtime repeat anchor; <!--/wr--> collected below).
+          staleMarkers.push(itemMarkers[j]);
         }
       }
 
@@ -2011,6 +2016,10 @@ export class TemplateElement extends HTMLElement {
         if (hasCollectionState) {
           seedHydratedRepeatKeys(binding, items);
         }
+      }
+      if (vp) {
+        staleMarkers.push(...rangeNodesArray(anchor, endMarker));
+        syncRepeat(this, binding);
       }
       instance.repeats[i] = binding;
     }
@@ -2571,6 +2580,26 @@ function patchRawText(binding: TextBinding, value: string, end: Comment): void {
 
 const defaultFinalizer = TemplateElement.prototype['$finalize'];
 const defaultUpdater = TemplateElement.prototype.$updateInstance;
+let warnedMissingVirtual = false;
+function hasVirtualPlans(meta: TemplateMeta): boolean {
+  if (meta.vp?.length) return true;
+  const blocks = meta.b;
+  if (blocks) {
+    for (let i = 0; i < blocks.length; i++) {
+      if (blocks[i].vp?.length) return true;
+    }
+  }
+  return false;
+}
+function warnMissingVirtualRuntime(tag: string): void {
+  if (warnedMissingVirtual) return;
+  warnedMissingVirtual = true;
+  console.warn(
+    `[WebUI] <${tag}> uses virtualized <for>, but ` +
+    "'@microsoft/webui-framework/virtual/fixed.js' was not imported before startRuntime(). " +
+    'Falling back to ordinary repeat rendering.',
+  );
+}
 
 function nearestHydrationBarrier(
   start: Element,

@@ -1,0 +1,19 @@
+<div class="vp" role="tree" aria-label="Favorites">
+  <for each="row in favoriteRows" virtual-row-size="32">
+    <div key="{{row.id}}"
+      class="tree-row"
+      role="treeitem"
+      tabindex="-1"
+      aria-level="{{row.level}}"
+      aria-setsize="{{row.siblingCount}}"
+      aria-posinset="{{row.siblingPos}}"
+      aria-expanded="{{row.expandedAttr}}"
+      data-id="{{row.id}}"
+      data-depth="{{row.level}}"
+      ?data-folder="{{row.isFolder}}"
+      @click="{onRowClick(row.id)}">
+      <span class="twist">{{row.twist}}</span>
+      <span class="title">{{row.title}}</span>
+    </div>
+  </for>
+</div>

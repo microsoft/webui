@@ -370,6 +370,7 @@ pub(crate) struct SessionCore {
     streaming: Option<StreamingProgress>,
     json_scratch: Vec<u8>,
     scope_pool: Vec<crate::ScopeMap>,
+    virtual_ssr: crate::virtual_ssr::VirtualSsrState,
 }
 
 pub(crate) struct SessionCall<'call, 'data> {
@@ -417,6 +418,7 @@ impl SessionCore {
             )),
             json_scratch: Vec::new(),
             scope_pool: Vec::new(),
+            virtual_ssr: crate::virtual_ssr::VirtualSsrState::default(),
         })
     }
 
@@ -743,8 +745,10 @@ impl SessionCore {
             document_style_resources: std::mem::take(&mut self.document_style_resources),
             shadow_style_roots: std::mem::take(&mut self.shadow_style_roots),
             borrowed_scope_pool: Vec::new(),
+            virtual_ssr: std::mem::take(&mut self.virtual_ssr),
         };
         let result = operation(&mut self.vm, &mut context);
+        self.virtual_ssr = std::mem::take(&mut context.virtual_ssr);
         self.local_vars = std::mem::take(&mut context.local_vars);
         self.component_attrs = std::mem::take(&mut context.component_attrs);
         self.route_base = match std::mem::replace(&mut context.route_base, Cow::Borrowed("/")) {

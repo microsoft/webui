@@ -708,13 +708,16 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     let synthetic_asset_fragments =
         parse_component_asset_roots(&mut parser, &options.component_asset_roots)?;
 
-    let component_render_css = parser.component_registry().render_policy_css(
+    let mut component_render_css = parser.component_registry().render_policy_css(
         parser
             .component_registry()
             .get_all()
             .filter(|component| parser.has_fragment(&component.tag_name))
             .map(|component| component.tag_name.as_str()),
     );
+    if parser.has_virtual_repeat() {
+        component_render_css.push_str(webui_parser::VIRTUAL_BASE_CSS);
+    }
     let css_snapshot: Vec<(String, String)> = parser
         .component_registry()
         .get_all()

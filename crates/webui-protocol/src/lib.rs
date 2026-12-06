@@ -43,6 +43,21 @@ pub use plugin::FastElementData;
 pub use plugin::WebUIElementData;
 pub use proto::*;
 
+/// Canonical static base stylesheet shared across compiler, SSR, and browser
+/// runtime for virtualized `<for>` loops.
+pub const VIRTUAL_BASE_CSS: &str = concat!(
+    "[data-wv-spacer]{display:block;block-size:0;margin:0;padding:0;border:0;",
+    "list-style:none;pointer-events:none;user-select:none;contain:strict}",
+    "tr[data-wv-spacer]{display:table-row;contain:none}",
+    "tr[data-wv-spacer]>td{padding:0;border:0}",
+    "tr[data-wv-spacer]>td:empty{line-height:0}",
+    "[data-wv-probe]{position:fixed;inset:0;visibility:hidden;pointer-events:none;border:0;padding:0;margin:0;contain:strict}",
+    "[data-wv-spacer^=\"grid-\"]{grid-column:1 / -1}",
+    "[data-wv-sticky]{position:sticky;inset-block-start:0;z-index:1}",
+    ":has(>[data-wv-spacer]){overflow-anchor:none}",
+    "table:has(>tbody>tr[data-wv-spacer]){table-layout:fixed}",
+);
+
 // Type aliases preserving the `WebUI` naming convention.
 // prost generates `WebUi*` from the proto `WebUI*` messages.
 pub type WebUIProtocol = WebUiProtocol;
@@ -230,11 +245,22 @@ impl WebUiFragment {
         collection: impl Into<String>,
         fragment_id: impl Into<String>,
     ) -> Self {
+        Self::for_loop_with_virtual(item, collection, fragment_id, None)
+    }
+
+    /// Create a for-loop fragment with optional compile-time virtualization metadata.
+    pub fn for_loop_with_virtual(
+        item: impl Into<String>,
+        collection: impl Into<String>,
+        fragment_id: impl Into<String>,
+        virtual_config: Option<VirtualRepeatConfig>,
+    ) -> Self {
         Self {
             fragment: Some(web_ui_fragment::Fragment::ForLoop(WebUiFragmentFor {
                 item: item.into(),
                 collection: collection.into(),
                 fragment_id: fragment_id.into(),
+                virtual_config,
             })),
         }
     }
