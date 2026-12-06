@@ -362,6 +362,65 @@ test.describe('virtualization E2E', () => {
     expect(res.firstColIndex).toBeGreaterThanOrEqual(5);
   });
 
+  test('non-ARIA 2D CSS Grid SSR places cells at exact logical offsets with zero JS (start=0 and nonzero offset)', async ({ browser }) => {
+    const context = await browser.newContext({ javaScriptEnabled: false });
+    try {
+      const page = await context.newPage();
+      await page.goto('/virtualization/fixture.html');
+
+      const geom = await page.evaluate(() => {
+        const host = document.querySelector('test-virtual-grid')!;
+        const root = host.shadowRoot!;
+
+        // 1. Resident non-ARIA grid (global_start = 0, 200 rows x 20 cols, 40px x 100px)
+        const flatVp = root.querySelector('.flat-vp') as HTMLElement;
+        const flatRect = flatVp.getBoundingClientRect();
+        const flatCell0 = flatVp.querySelector('.fcell[data-idx="0"]')!;
+        const flatCell20 = flatVp.querySelector('.fcell[data-idx="20"]')!;
+
+        // 2. Sparse non-ARIA grid (global_start = 200 -> row 10, top_px = 400px, 200 rows total)
+        const sparseVp = root.querySelector('.flat-sparse-vp') as HTMLElement;
+        const sparseRect = sparseVp.getBoundingClientRect();
+        const sparseCell200 = sparseVp.querySelector('.fscell[data-idx="200"]')!;
+        const sparseCell220 = sparseVp.querySelector('.fscell[data-idx="220"]')!;
+
+        return {
+          flatCell0Top: Math.round(flatCell0.getBoundingClientRect().top - flatRect.top - flatVp.clientTop),
+          flatCell0Left: Math.round(flatCell0.getBoundingClientRect().left - flatRect.left - flatVp.clientLeft),
+          flatCell20Top: Math.round(flatCell20.getBoundingClientRect().top - flatRect.top - flatVp.clientTop),
+          flatCell20Left: Math.round(flatCell20.getBoundingClientRect().left - flatRect.left - flatVp.clientLeft),
+          flatScrollHeight: flatVp.scrollHeight,
+          flatScrollWidth: flatVp.scrollWidth,
+          sparseCell200Top: Math.round(sparseCell200.getBoundingClientRect().top - sparseRect.top - sparseVp.clientTop),
+          sparseCell200Left: Math.round(sparseCell200.getBoundingClientRect().left - sparseRect.left - sparseVp.clientLeft),
+          sparseCell220Top: Math.round(sparseCell220.getBoundingClientRect().top - sparseRect.top - sparseVp.clientTop),
+          sparseCell220Left: Math.round(sparseCell220.getBoundingClientRect().left - sparseRect.left - sparseVp.clientLeft),
+          sparseScrollHeight: sparseVp.scrollHeight,
+          sparseScrollWidth: sparseVp.scrollWidth,
+        };
+      });
+
+      // global_start = 0: first cell must start at y = 0, x = 0 (NOT shifted down by one row pitch),
+      // and row 1 col 0 must wrap to x = 0 instead of spilling into the trailing inline_end track.
+      expect(geom.flatCell0Top).toBe(0);
+      expect(geom.flatCell0Left).toBe(0);
+      expect(geom.flatCell20Top).toBe(40);
+      expect(geom.flatCell20Left).toBe(0);
+      expect(geom.flatScrollHeight).toBe(8000);
+      expect(geom.flatScrollWidth).toBe(2000);
+
+      // global_start = 200 (row 10): first cell must start at y = 400px (top_px), row 11 at 440px, x = 0.
+      expect(geom.sparseCell200Top).toBe(400);
+      expect(geom.sparseCell200Left).toBe(0);
+      expect(geom.sparseCell220Top).toBe(440);
+      expect(geom.sparseCell220Left).toBe(0);
+      expect(geom.sparseScrollHeight).toBe(8000);
+      expect(geom.sparseScrollWidth).toBe(2000);
+    } finally {
+      await context.close();
+    }
+  });
+
   test('sticky section headers stay pinned in exact logical order with zero duplicate headings', async ({ page }) => {
     await page.goto('/virtualization/fixture.html');
     await page.waitForFunction(() => (document.querySelector('test-virtual-sticky') as any)?.$ready === true);

@@ -88,6 +88,20 @@ TestVirtualSparse.define('test-virtual-sparse');
 
 export class TestVirtualGrid extends WebUIElement {
   @observable gridCells: Array<{ id: string; idx: number; label: string }> = [];
+  @observable flatSparseTotal = 4000;
+  @observable flatSparseStart = 200;
+  @observable flatSparseCells: Array<{ id: string; idx: number; label: string }> = [];
+
+  onFlatSparseRange(e: CustomEvent<VirtualRangeDetail>): void {
+    const start = Math.max(0, e.detail.overscanStart);
+    const end = Math.min(this.flatSparseTotal, Math.max(e.detail.overscanEnd, start + 40));
+    const slice = new Array<{ id: string; idx: number; label: string }>(end - start);
+    for (let i = start; i < end; i++) {
+      slice[i - start] = { id: `fs-${i}`, idx: i, label: `FS ${i}` };
+    }
+    this.flatSparseStart = start;
+    this.flatSparseCells = slice;
+  }
 }
 TestVirtualGrid.define('test-virtual-grid');
 

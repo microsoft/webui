@@ -1,10 +1,10 @@
-.vp {
+.vp, .flat-vp, .flat-sparse-vp {
   height: 200px;
   width: 350px;
   overflow: auto;
   border: 1px solid #ccc;
 }
-.gcell {
+.gcell, .fcell, .fscell {
   height: 40px;
   width: 100px;
   box-sizing: border-box;

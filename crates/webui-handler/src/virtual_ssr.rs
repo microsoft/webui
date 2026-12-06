@@ -43,6 +43,12 @@ struct VirtualSpacerSpec<'a> {
     forced_spacer_id: Option<u32>,
 }
 
+struct GridSsrStyleIds {
+    start_spacer_id: u32,
+    end_spacer_id: Option<u32>,
+    seed_id: u32,
+}
+
 struct VirtualRenderPlan<'a> {
     window: &'a ComputedVirtualWindow,
     container_kind: VirtualContainerKind,
@@ -168,8 +174,7 @@ impl VirtualSsrState {
 
     fn append_grid_ssr_styles(
         &mut self,
-        start_spacer_id: u32,
-        seed_id: u32,
+        ids: GridSsrStyleIds,
         config: &VirtualRepeatConfig,
         window: &ComputedVirtualWindow,
     ) {
@@ -181,12 +186,14 @@ impl VirtualSsrState {
         let row_unit = css_length_unit(&config.row_unit);
         let col_unit = css_length_unit(&config.column_unit);
         let full_inline = (total_cols as f64) * col_size;
-        let visible_inline = (col_count.max(1) as f64) * col_size;
 
         let buf = self.active_style_buffer();
-        let _ = write!(buf, "[data-wv-s=\"{start_spacer_id}\"]{{inline-size:");
+        let _ = write!(buf, "[data-wv-s=\"{}\"]{{inline-size:", ids.start_spacer_id);
         write_css_num(buf, full_inline);
         buf.push_str(col_unit);
+        if !config.is_aria_grid {
+            buf.push_str(";grid-row-start:1");
+        }
         if window.top_px > 0.0 {
             buf.push_str(";block-size:");
             write_css_num(buf, window.top_px);
@@ -195,60 +202,20 @@ impl VirtualSsrState {
         buf.push('}');
 
         if config.is_aria_grid {
-            let cols = col_count.max(1);
-            let _ = write!(
+            append_aria_grid_ssr_styles(
                 buf,
-                "[data-wv-gr=\"{seed_id}\"]{{display:grid;grid-template-columns:repeat({cols},"
+                ids.seed_id,
+                (col_count, row_size, col_size, inline_start),
+                (row_unit, col_unit),
             );
-            write_css_num(buf, col_size);
-            buf.push_str(col_unit);
-            buf.push_str(");inline-size:");
-            write_css_num(buf, visible_inline);
-            buf.push_str(col_unit);
-            buf.push_str(";block-size:");
-            write_css_num(buf, row_size);
-            buf.push_str(row_unit);
-            if inline_start > 0.0 {
-                buf.push_str(";margin-inline-start:");
-                write_css_num(buf, inline_start);
-                buf.push_str(col_unit);
-            }
-            buf.push('}');
         } else {
-            let cols = col_count.max(1);
-            let _ = write!(
+            append_flat_grid_ssr_styles(
                 buf,
-                ":has(>[data-wv-s=\"{start_spacer_id}\"]){{display:grid;grid-template-columns:"
+                ids,
+                window,
+                (col_start, col_count, total_cols, inline_start, inline_end),
+                (row_size, col_size, row_unit, col_unit),
             );
-            if inline_start > 0.0 {
-                write_css_num(buf, inline_start);
-                buf.push_str(col_unit);
-                buf.push(' ');
-            }
-            let _ = write!(buf, "repeat({cols},");
-            write_css_num(buf, col_size);
-            buf.push_str(col_unit);
-            buf.push(')');
-            if inline_start > 0.0 && inline_end > 0.0 {
-                buf.push(' ');
-                write_css_num(buf, inline_end);
-                buf.push_str(col_unit);
-            }
-            buf.push_str(";grid-auto-rows:");
-            write_css_num(buf, row_size);
-            buf.push_str(row_unit);
-            buf.push('}');
-
-            let first_row_col = window.global_start % total_cols.max(1);
-            let lead_cols = first_row_col.saturating_sub(col_start);
-            let base_track = if inline_start > 0.0 { 2 } else { 1 };
-            if lead_cols > 0 || base_track > 1 {
-                let start_track = base_track + lead_cols;
-                let _ = write!(
-                    buf,
-                    "[data-wv-s=\"{start_spacer_id}\"]+*{{grid-column-start:{start_track}}}"
-                );
-            }
         }
     }
 
@@ -292,8 +259,119 @@ pub(crate) struct ComputedVirtualWindow {
     pub(crate) available: usize,
     pub(crate) top_px: f64,
     pub(crate) bottom_px: f64,
+    /// Number of rendered grid row tracks (`0` for 1D lists or empty grids).
+    pub(crate) rendered_rows: usize,
     /// `(col_start, col_count, total_cols, inline_start_px, inline_end_px)` for 2D grids.
     pub(crate) grid: Option<(usize, usize, usize, f64, f64)>,
+}
+
+fn append_aria_grid_ssr_styles(
+    buf: &mut String,
+    seed_id: u32,
+    dims: (usize, f64, f64, f64),
+    units: (&str, &str),
+) {
+    let (col_count, row_size, col_size, inline_start) = dims;
+    let (row_unit, col_unit) = units;
+    let cols = col_count.max(1);
+    let visible_inline = (cols as f64) * col_size;
+    let _ = write!(
+        buf,
+        "[data-wv-gr=\"{seed_id}\"]{{display:grid;grid-template-columns:repeat({cols},"
+    );
+    write_css_num(buf, col_size);
+    buf.push_str(col_unit);
+    buf.push_str(");inline-size:");
+    write_css_num(buf, visible_inline);
+    buf.push_str(col_unit);
+    buf.push_str(";block-size:");
+    write_css_num(buf, row_size);
+    buf.push_str(row_unit);
+    if inline_start > 0.0 {
+        buf.push_str(";margin-inline-start:");
+        write_css_num(buf, inline_start);
+        buf.push_str(col_unit);
+    }
+    buf.push('}');
+}
+
+fn append_flat_grid_ssr_styles(
+    buf: &mut String,
+    ids: GridSsrStyleIds,
+    window: &ComputedVirtualWindow,
+    cols_meta: (usize, usize, usize, f64, f64),
+    sizes: (f64, f64, &str, &str),
+) {
+    let (col_start, col_count, total_cols, inline_start, inline_end) = cols_meta;
+    let (row_size, col_size, row_unit, col_unit) = sizes;
+    let cols = col_count.max(1);
+    let rendered_rows = window.rendered_rows;
+    let start_id = ids.start_spacer_id;
+
+    let _ = write!(
+        buf,
+        ":has(>[data-wv-s=\"{start_id}\"]){{display:grid;grid-template-columns:"
+    );
+    if inline_start > 0.0 {
+        write_css_num(buf, inline_start);
+        buf.push_str(col_unit);
+        buf.push(' ');
+    }
+    let _ = write!(buf, "repeat({cols},");
+    write_css_num(buf, col_size);
+    buf.push_str(col_unit);
+    buf.push(')');
+    if inline_end > 0.0 {
+        buf.push(' ');
+        write_css_num(buf, inline_end);
+        buf.push_str(col_unit);
+    }
+    buf.push_str(";grid-template-rows:auto ");
+    if rendered_rows > 0 {
+        let _ = write!(buf, "repeat({rendered_rows},");
+        write_css_num(buf, row_size);
+        buf.push_str(row_unit);
+        buf.push_str(") ");
+    }
+    buf.push_str("auto}");
+
+    if let Some(end_id) = ids.end_spacer_id {
+        let end_track = rendered_rows + 2;
+        let _ = write!(buf, "[data-wv-s=\"{end_id}\"]{{grid-row-start:{end_track}");
+        if window.bottom_px > 0.0 {
+            buf.push_str(";block-size:");
+            write_css_num(buf, window.bottom_px);
+            buf.push_str(row_unit);
+        }
+        buf.push('}');
+    }
+
+    if window.count == 0 {
+        return;
+    }
+    let first_row_col = window.global_start % total_cols.max(1);
+    let lead_cols = first_row_col.saturating_sub(col_start);
+    let base_track = if inline_start > 0.0 { 2 } else { 1 };
+    if lead_cols > 0 || base_track > 1 {
+        let start_track = base_track + lead_cols;
+        let _ = write!(
+            buf,
+            "[data-wv-s=\"{start_id}\"]+*{{grid-row-start:2;grid-column-start:{start_track}}}"
+        );
+    }
+    if rendered_rows > 1 && (inline_start > 0.0 || inline_end > 0.0) {
+        if let Some(end_id) = ids.end_spacer_id {
+            let next_row_start = if lead_cols == 0 {
+                1
+            } else {
+                cols.saturating_sub(lead_cols) + 1
+            };
+            let _ = write!(
+                buf,
+                ":nth-child({cols}n+{next_row_start} of [data-wv-s=\"{start_id}\"]~:not([data-wv-spacer])):has(~[data-wv-s=\"{end_id}\"]){{grid-column-start:{base_track}}}"
+            );
+        }
+    }
 }
 
 #[inline]
@@ -342,6 +420,7 @@ pub(crate) fn compute_virtual_window(
             available: count,
             top_px,
             bottom_px,
+            rendered_rows: 0,
             grid: None,
         };
     }
@@ -363,6 +442,7 @@ pub(crate) fn compute_virtual_window(
         available: total.saturating_sub(global_start),
         top_px,
         bottom_px,
+        rendered_rows: 0,
         grid: None,
     }
 }
@@ -442,6 +522,7 @@ fn compute_grid_window(
         available,
         top_px,
         bottom_px,
+        rendered_rows: row_end.saturating_sub(row_start),
         grid: Some((
             col_start,
             col_count,
@@ -624,6 +705,7 @@ impl WebUIHandler {
             plugin.on_for_start(&spec.for_loop.fragment_id, context.writer)?;
         }
 
+        let mut flat_grid_end_id = None;
         if let Some(s_idx) = sticky_index {
             let before_amt = (s_idx as f64) * spec.config.row_size;
             let gap_amt =
@@ -655,9 +737,18 @@ impl WebUIHandler {
             )?;
         } else if is_grid {
             let start_id = context.virtual_ssr.alloc_spacer_id();
-            context
-                .virtual_ssr
-                .append_grid_ssr_styles(start_id, seed_id, spec.config, window);
+            if !spec.config.is_aria_grid {
+                flat_grid_end_id = Some(context.virtual_ssr.alloc_spacer_id());
+            }
+            context.virtual_ssr.append_grid_ssr_styles(
+                GridSsrStyleIds {
+                    start_spacer_id: start_id,
+                    end_spacer_id: flat_grid_end_id,
+                    seed_id,
+                },
+                spec.config,
+                window,
+            );
             write_virtual_spacer(
                 context.writer,
                 VirtualSpacerSpec {
@@ -700,17 +791,30 @@ impl WebUIHandler {
             }
         }
 
-        self.emit_virtual_spacer(
-            VirtualSpacerSpec {
-                kind: container_kind,
-                role_token: end_token,
-                table_cols: spec.config.table_cols,
-                seed_id: None,
-                forced_spacer_id: None,
-            },
-            (window.bottom_px, &spec.config.row_unit),
-            context,
-        )?;
+        if let Some(end_id) = flat_grid_end_id {
+            write_virtual_spacer(
+                context.writer,
+                VirtualSpacerSpec {
+                    kind: container_kind,
+                    role_token: end_token,
+                    table_cols: spec.config.table_cols,
+                    seed_id: None,
+                    forced_spacer_id: Some(end_id),
+                },
+            )?;
+        } else {
+            self.emit_virtual_spacer(
+                VirtualSpacerSpec {
+                    kind: container_kind,
+                    role_token: end_token,
+                    table_cols: spec.config.table_cols,
+                    seed_id: None,
+                    forced_spacer_id: None,
+                },
+                (window.bottom_px, &spec.config.row_unit),
+                context,
+            )?;
+        }
 
         if let Some(plugin) = &mut context.plugin {
             plugin.on_for_end(&spec.for_loop.fragment_id, context.writer)?;
@@ -1527,6 +1631,135 @@ mod tests {
                 "grid-template-columns:repeat(12,8.5rem);inline-size:102rem;block-size:2.5em"
             ),
             "expected rem/em tracks on ARIA grid rows: {grid_html}"
+        );
+    }
+
+    #[test]
+    fn non_aria_grid_ssr_uses_auto_spacer_tracks_and_explicit_row_starts() {
+        // 1. Resident non-ARIA 2D grid at global_start = 0 (20 cols, 1000 cells -> 50 rows).
+        let flat_cfg = VirtualRepeatConfig {
+            mode: VirtualMode::Grid as i32,
+            row_size: 80.0,
+            column_size: 100.0,
+            columns_literal: 20,
+            container_kind: VirtualContainerKind::VirtualContainerGrid2d as i32,
+            is_aria_grid: false,
+            ..Default::default()
+        };
+        let protocol = make_entry_with_for(
+            "<div class=\"flat-grid\">",
+            "</div>",
+            WebUIFragment::for_loop_with_virtual("cell", "cells", "for-0", Some(flat_cfg)),
+            vec![
+                WebUIFragment::raw("<div class=\"cell\">"),
+                WebUIFragment::signal("cell.id", false),
+                WebUIFragment::raw("</div>"),
+            ],
+        );
+        let cells: Vec<Value> = (0..1000).map(|i| serde_json::json!({ "id": i })).collect();
+        let html = render_html(
+            &protocol,
+            &serde_json::json!({ "cells": cells }),
+            &RenderOptions::new("index.html", "/"),
+        );
+        assert!(
+            !html.contains("grid-auto-rows"),
+            "must not lock spacer track with grid-auto-rows: {html}"
+        );
+        assert!(
+            html.contains("[data-wv-s=\"0\"]{inline-size:2000px;grid-row-start:1}"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                ":has(>[data-wv-s=\"0\"]){display:grid;grid-template-columns:repeat(12,100px) 800px;grid-template-rows:auto repeat(12,80px) auto}"
+            ),
+            "{html}"
+        );
+        // 50 total rows - 12 rendered rows = 38 remaining * 80px = 3040px on row track 14.
+        assert!(
+            html.contains("[data-wv-s=\"1\"]{grid-row-start:14;block-size:3040px}"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                ":nth-child(12n+1 of [data-wv-s=\"0\"]~:not([data-wv-spacer])):has(~[data-wv-s=\"1\"]){grid-column-start:1}"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains("data-wv-spacer=\"grid-end\" data-wv-s=\"1\""),
+            "{html}"
+        );
+
+        // 2. Sparse non-ARIA 2D grid at nonzero window (totalCols=20, global_start=200 -> row 10, top_px=800px).
+        let sparse_cfg = VirtualRepeatConfig {
+            mode: VirtualMode::Grid as i32,
+            row_size: 80.0,
+            column_size: 100.0,
+            columns_literal: 20,
+            count_path: "total".to_string(),
+            start_path: "offset".to_string(),
+            container_kind: VirtualContainerKind::VirtualContainerGrid2d as i32,
+            is_aria_grid: false,
+            ..Default::default()
+        };
+        let sparse_proto = make_entry_with_for(
+            "<div class=\"flat-grid\">",
+            "</div>",
+            WebUIFragment::for_loop_with_virtual("cell", "cells", "for-0", Some(sparse_cfg)),
+            vec![
+                WebUIFragment::raw("<div class=\"cell\">"),
+                WebUIFragment::signal("cell.id", false),
+                WebUIFragment::raw("</div>"),
+            ],
+        );
+        let slice: Vec<Value> = (200..260).map(|i| serde_json::json!({ "id": i })).collect();
+        let sparse_html = render_html(
+            &sparse_proto,
+            &serde_json::json!({ "total": 1000, "offset": 200, "cells": slice }),
+            &RenderOptions::new("index.html", "/"),
+        );
+        // 3 rendered rows (200..260), row_start = 10 -> top_px = 800px, bottom = (50-13)*80 = 2960px.
+        assert!(
+            sparse_html.contains(
+                "[data-wv-s=\"0\"]{inline-size:2000px;grid-row-start:1;block-size:800px}"
+            ),
+            "{sparse_html}"
+        );
+        assert!(
+            sparse_html.contains(
+                "grid-template-columns:repeat(12,100px) 800px;grid-template-rows:auto repeat(3,80px) auto"
+            ),
+            "{sparse_html}"
+        );
+        assert!(
+            sparse_html.contains("[data-wv-s=\"1\"]{grid-row-start:5;block-size:2960px}"),
+            "{sparse_html}"
+        );
+
+        // 3. Sparse non-ARIA 2D grid starting mid-row with inline_start > 0 (offset=215 -> row 10, col 15; col_start=8).
+        let mid_slice: Vec<Value> = (215..260).map(|i| serde_json::json!({ "id": i })).collect();
+        let mid_html = render_html(
+            &sparse_proto,
+            &serde_json::json!({ "total": 1000, "offset": 215, "cells": mid_slice }),
+            &RenderOptions::new("index.html", "/"),
+        );
+        assert!(
+            mid_html.contains(
+                "grid-template-columns:800px repeat(12,100px);grid-template-rows:auto repeat(3,80px) auto"
+            ),
+            "{mid_html}"
+        );
+        assert!(
+            mid_html.contains("[data-wv-s=\"0\"]+*{grid-row-start:2;grid-column-start:9}"),
+            "{mid_html}"
+        );
+        assert!(
+            mid_html.contains(
+                ":nth-child(12n+6 of [data-wv-s=\"0\"]~:not([data-wv-spacer])):has(~[data-wv-s=\"1\"]){grid-column-start:2}"
+            ),
+            "{mid_html}"
         );
     }
 
