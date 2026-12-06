@@ -597,6 +597,7 @@ struct RootScanAcc {
     key_ranges: Vec<Range<usize>>,
     sticky_ranges: Vec<Range<usize>>,
     sticky_condition: Option<ConditionExpr>,
+    branch_conditions: Vec<Option<ConditionExpr>>,
 }
 
 /// Iteratively analyze a virtualized `<for>` body for required `key`, optional
@@ -610,6 +611,12 @@ pub(crate) fn analyze_virtual_body(
 ) -> Result<VirtualBodyAnalysis> {
     let mut acc = RootScanAcc::default();
     scan_top_level_row_roots(owner, item_var, body, &mut acc)?;
+
+    if acc.branch_conditions.len() >= 2
+        && !crate::virtual_branch::branches_are_mutually_exclusive(&acc.branch_conditions)
+    {
+        return Err(non_exclusive_virtual_branches_error(owner).into());
+    }
 
     let Some(key_path) = acc.key_path else {
         return Err(missing_virtual_key_error(owner, item_var).into());
@@ -670,8 +677,13 @@ fn scan_top_level_row_roots(
                         return Err(invalid_virtual_body_error(owner).into());
                     }
                     saw_if_branch = true;
-                    let cond_raw = el.attr("condition").unwrap_or_default();
-                    scan_single_branch_root(owner, item_var, &el, cond_raw, acc)?;
+                    let parsed_cond = el.attr("condition").and_then(|raw| {
+                        ConditionParser::new()
+                            .parse(crate::strip_condition_braces(raw))
+                            .ok()
+                    });
+                    acc.branch_conditions.push(parsed_cond.clone());
+                    scan_single_branch_root(owner, item_var, &el, parsed_cond.as_ref(), acc)?;
                 } else if matches!(name, "for" | "outlet") {
                     return Err(invalid_virtual_nesting_error(owner).into());
                 } else {
@@ -691,7 +703,7 @@ fn scan_single_branch_root(
     owner: &str,
     item_var: &str,
     if_el: &html::Element<'_>,
-    cond_raw: &str,
+    branch_condition: Option<&ConditionExpr>,
     acc: &mut RootScanAcc,
 ) -> Result<()> {
     let mut saw_branch_el = false;
@@ -719,7 +731,7 @@ fn scan_single_branch_root(
                     (owner, item_var),
                     &child.tag,
                     child.start,
-                    Some(cond_raw),
+                    Some(branch_condition),
                     acc,
                 )?;
             }
@@ -732,7 +744,7 @@ fn inspect_root_element_tag(
     (owner, item_var): (&str, &str),
     tag: &Tag<'_>,
     tag_offset: usize,
-    branch_condition: Option<&str>,
+    branch_condition: Option<Option<&ConditionExpr>>,
     acc: &mut RootScanAcc,
 ) -> Result<()> {
     let mut found_key = None;
@@ -751,10 +763,8 @@ fn inspect_root_element_tag(
         } else if attr.name == "virtual-sticky" {
             acc.sticky_ranges
                 .push((tag_offset + attr.raw_range.start)..(tag_offset + attr.raw_range.end));
-            if let Some(cond_str) = branch_condition {
-                if let Ok(expr) = ConditionParser::new().parse(cond_str) {
-                    acc.sticky_condition = Some(expr);
-                }
+            if let Some(Some(expr)) = branch_condition {
+                acc.sticky_condition = Some(expr.clone());
             }
         }
     }
@@ -1238,6 +1248,16 @@ pub(crate) fn invalid_virtual_body_error(owner: &str) -> Diagnostic {
 
 #[cold]
 #[inline(never)]
+fn non_exclusive_virtual_branches_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("top-level <if> branches in a virtualized <for> must be provably mutually exclusive")
+        .code(codes::INVALID_VIRTUAL_NESTING)
+        .component(owner)
+        .element("for")
+        .help("use pairwise-disjoint branch conditions (for example condition=\"row.isHeader\" with condition=\"!row.isHeader\", distinct string/numeric equality values on the same path, or non-overlapping numeric bounds), or wrap them inside one single root element with key=\"{{item.id}}\"")
+}
+
+#[cold]
+#[inline(never)]
 pub(crate) fn page_level_virtual_error(owner: &str) -> Diagnostic {
     Diagnostic::error("virtualized <for> cannot be authored directly in a page template")
         .code(codes::INVALID_VIRTUAL_HOST_CONTAINER)
@@ -1606,6 +1626,83 @@ mod tests {
         let list_cond = r#"<ul><if condition="ready"><for each="item in items" virtual-row-size="32"><li key="{{item.id}}">{{item.name}}</li></for></if></ul>"#;
         let list_meta = generate_compiled_template("cond-list", list_cond).expect("list ok");
         assert!(list_meta.contains(r#""ck":1"#), "{list_meta}");
+    }
+
+    #[test]
+    fn validates_top_level_if_branch_exclusivity_in_virtual_for() {
+        let valid_cases = [
+            // Boolean complement (including braced condition syntax + sticky).
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="{{row.isHeader}}"><h2 key="{{row.id}}" virtual-sticky>{{row.title}}</h2></if><if condition="{{!row.isHeader}}"><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
+            // 3-way discriminated union + negated conjunction fallback.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.kind == 'header'"><h2 key="{{row.id}}" virtual-sticky>{{row.title}}</h2></if><if condition="row.kind == 'divider'"><hr key="{{row.id}}" /></if><if condition="row.kind != 'header' && row.kind != 'divider'"><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
+            // 3-way chained boolean conjunctions.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.isHeader"><h2 key="{{row.id}}">{{row.title}}</h2></if><if condition="!row.isHeader && row.isCompact"><div key="{{row.id}}" class="c">{{row.title}}</div></if><if condition="!row.isHeader && !row.isCompact"><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
+            // Non-overlapping numeric bounds.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.score < 50"><div key="{{row.id}}" class="low">{{row.title}}</div></if><if condition="row.score >= 50 && row.score < 80"><div key="{{row.id}}" class="mid">{{row.title}}</div></if><if condition="row.score >= 80"><div key="{{row.id}}" class="high">{{row.title}}</div></if></for></div>"#,
+            // De Morgan disjunction vs negated conjunction.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.isHeader || row.isPinned"><h2 key="{{row.id}}">{{row.title}}</h2></if><if condition="!row.isHeader && !row.isPinned"><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
+            // Quote normalization on == / !=.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.kind == 'header'"><h2 key="{{row.id}}">{{row.title}}</h2></if><if condition='row.kind != "header"'><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
+            // Swapped path-to-path ordered comparisons.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.a < row.b"><div key="{{row.id}}">lt</div></if><if condition="row.b <= row.a"><div key="{{row.id}}">ge</div></if></for></div>"#,
+        ];
+        for (idx, html) in valid_cases.iter().enumerate() {
+            let tag = format!("valid-branches-{idx}");
+            generate_compiled_template(&tag, html)
+                .unwrap_or_else(|e| panic!("valid branch case {idx} failed client compile: {e}"));
+            let mut parser =
+                HtmlParser::with_plugin(Box::new(crate::plugin::webui::WebUIParserPlugin::new()));
+            parser
+                .component_registry
+                .register_component(ComponentRegistration::new(&tag, *html, None, true))
+                .expect("register ok");
+            parser
+                .parse("index.html", &format!("<{tag}></{tag}>"))
+                .unwrap_or_else(|e| panic!("valid branch case {idx} failed SSR parse: {e}"));
+        }
+
+        let invalid_cases = [
+            // Unrelated boolean guards (can both be true).
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.isHeader"><h2 key="{{row.id}}">{{row.title}}</h2></if><if condition="row.isPinned"><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
+            // Duplicate condition.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.kind == 'header'"><h2 key="{{row.id}}">{{row.title}}</h2></if><if condition="row.kind == 'header'"><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
+            // Overlapping inclusive numeric bounds (overlap at 50).
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.score <= 50"><div key="{{row.id}}">a</div></if><if condition="row.score >= 50"><div key="{{row.id}}">b</div></if></for></div>"#,
+            // JS loose-equality overlapping string literals ('1' vs '01' both == 1; '' vs '0' both == 0; '0x10' vs '16' both == 16).
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.code == '1'"><div key="{{row.id}}">a</div></if><if condition="row.code == '01'"><div key="{{row.id}}">b</div></if></for></div>"#,
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.code == ''"><div key="{{row.id}}">a</div></if><if condition="row.code == '0'"><div key="{{row.id}}">b</div></if></for></div>"#,
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.code == '0x10'"><div key="{{row.id}}">a</div></if><if condition="row.code == '16'"><div key="{{row.id}}">b</div></if></for></div>"#,
+            // Truthy vs loose `== false` (in JS `"0"` satisfies both).
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.flag"><div key="{{row.id}}">a</div></if><if condition="row.flag == false"><div key="{{row.id}}">b</div></if></for></div>"#,
+            // Partially overlapping OR (`!row.a && row.b` matches both).
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.a || row.b"><div key="{{row.id}}">a</div></if><if condition="!row.a"><div key="{{row.id}}">b</div></if></for></div>"#,
+            // Exclusive pair + third overlapping branch.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.isHeader"><h2 key="{{row.id}}">h</h2></if><if condition="!row.isHeader"><div key="{{row.id}}">i</div></if><if condition="row.isSpecial"><div key="{{row.id}}">s</div></if></for></div>"#,
+            // Unparseable/missing condition alongside another branch.
+            r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.isHeader"><h2 key="{{row.id}}">h</h2></if><if condition=""><div key="{{row.id}}">i</div></if></for></div>"#,
+        ];
+        for (idx, html) in invalid_cases.iter().enumerate() {
+            expect_diag_code(html, codes::INVALID_VIRTUAL_NESTING);
+            // Also verify SSR parse path rejects identically.
+            let tag = format!("invalid-branches-{idx}");
+            let mut parser =
+                HtmlParser::with_plugin(Box::new(crate::plugin::webui::WebUIParserPlugin::new()));
+            parser
+                .component_registry
+                .register_component(ComponentRegistration::new(&tag, *html, None, true))
+                .expect("register ok");
+            let err = parser
+                .parse("index.html", &format!("<{tag}></{tag}>"))
+                .expect_err("expected SSR parse to reject non-exclusive virtual branches");
+            let ParserError::Template(diag) = err else {
+                panic!("case {idx}: expected template diagnostic, got {err:?}");
+            };
+            assert_eq!(
+                diag.error_code(),
+                Some(codes::INVALID_VIRTUAL_NESTING),
+                "case {idx}: unexpected SSR diagnostic code"
+            );
+        }
     }
 
     #[test]

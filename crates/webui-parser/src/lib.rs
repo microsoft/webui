@@ -25,6 +25,7 @@ pub mod plugin;
 mod route_parser;
 mod scoped_visits;
 mod suggest;
+pub(crate) mod virtual_branch;
 pub(crate) mod virtual_repeat;
 
 pub use asset_filename::{

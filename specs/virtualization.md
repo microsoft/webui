@@ -373,7 +373,7 @@ at build time with source-located diagnostics and actionable `help:` lines
 | `invalid-virtual-sparse` | Partial or malformed sparse configuration: `virtual-start` or `@virtual-range` without `virtual-count`; `virtual-count` without both `virtual-start` and `@virtual-range`; non-path binding in `virtual-count` or `virtual-start`; or `@virtual-range` in a scriptless component without a sibling `.ts`/`.js`. |
 | `invalid-virtual-grid` | `virtual-column-size` without `virtual-columns` (or vice versa), `virtual-column-size` combined with `virtual-estimate-size`, or `virtual-columns` is not a positive integer literal or state path. |
 | `invalid-virtual-overscan` | `virtual-overscan` is not an integer in `0..=64`. |
-| `invalid-virtual-nesting` | Virtualized `<for>` nested inside another `<for>`, combined with recursive `<for id="...">`, or containing a `<boundary>`. |
+| `invalid-virtual-nesting` | Virtualized `<for>` nested inside another `<for>`, combined with recursive `<for id="...">`, containing a `<boundary>`, rendering multiple sibling root elements, or using sibling top-level `<if>` branches whose pairwise mutual exclusivity cannot be proved at build time. |
 | `invalid-virtual-host-container` | Parent container cannot hold host-valid inert spacers (`<select>`, `<optgroup>`, `<colgroup>`, `<svg>`, `<math>`), or `<tbody>` mixes non-`<tr>` siblings / lacks statically determinable column count for spacer `colspan`. |
 | `invalid-virtual-sticky` | `virtual-sticky` used outside a 1D `block`/`list` virtualized `<for>`, on a non-direct-child element inside the repeat body, or in a `table-body` or 2D grid. |
 
