@@ -3,6 +3,11 @@
     <div key="{{item.id}}" class="frow">{{item.label}}</div>
   </for>
 </div>
+<div class="ordinary">
+  <for each="item in ordinaryItems">
+    <div key="{{item.id}}" class="orow">{{item.label}}</div>
+  </for>
+</div>
 <div class="vp-end">
   <for each="msg in tailItems" virtual-row-size="40" virtual-anchor="end">
     <div key="{{msg.id}}" class="trow">{{msg.label}}</div>

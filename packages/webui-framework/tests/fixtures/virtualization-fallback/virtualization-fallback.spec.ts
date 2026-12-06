@@ -11,6 +11,22 @@ test('omitting virtual/fixed.js strips virtual spacers, adopts offset windows, r
   });
   page.on('pageerror', (err) => errors.push(err.message));
 
+  // Capture SSR ordinary-repeat DOM nodes strictly BEFORE deferred hydration runs.
+  await page.addInitScript(() => {
+    const capture = () => {
+      if (document.readyState !== 'interactive') return;
+      const host = document.querySelector('test-virtual-fallback') as (Element & { $ready?: boolean }) | null;
+      const orows = host?.shadowRoot ? Array.from(host.shadowRoot.querySelectorAll('.orow')) : [];
+      const win = window as unknown as {
+        __ssrOrdinaryRows?: Element[];
+        __capturedBeforeHydration?: boolean;
+      };
+      win.__ssrOrdinaryRows = orows;
+      win.__capturedBeforeHydration = host?.$ready !== true;
+    };
+    document.addEventListener('readystatechange', capture);
+  });
+
   await page.goto('/virtualization-fallback/fixture.html');
   await page.waitForFunction(() => (document.querySelector('test-virtual-fallback') as any)?.$ready === true);
 
@@ -19,12 +35,32 @@ test('omitting virtual/fixed.js strips virtual spacers, adopts offset windows, r
     const root = host.shadowRoot!;
     const frows = Array.from(root.querySelectorAll('.frow')).map(el => el.textContent?.trim());
     const trows = Array.from(root.querySelectorAll('.trow')).map(el => el.textContent?.trim());
+    const orowEls = Array.from(root.querySelectorAll('.orow'));
+    const orows = orowEls.map(el => el.textContent?.trim());
+    const win = window as unknown as {
+      __ssrOrdinaryRows?: Element[];
+      __capturedBeforeHydration?: boolean;
+    };
+    const ordinaryAdoptedInPlace =
+      Array.isArray(win.__ssrOrdinaryRows) &&
+      win.__ssrOrdinaryRows.length === orowEls.length &&
+      orowEls.every((el, idx) => el === win.__ssrOrdinaryRows![idx]);
     const spacers = root.querySelectorAll('[data-wv-spacer]').length;
-    return { frows, trows, spacers };
+    return {
+      frows,
+      trows,
+      orows,
+      capturedBeforeHydration: win.__capturedBeforeHydration === true,
+      ordinaryAdoptedInPlace,
+      spacers,
+    };
   });
 
   expect(errors).toEqual([]);
   expect(state.spacers).toBe(0);
+  expect(state.capturedBeforeHydration).toBe(true);
+  expect(state.ordinaryAdoptedInPlace).toBe(true);
+  expect(state.orows).toEqual(['Ordinary 0', 'Ordinary 1', 'Ordinary 2']);
   expect(state.frows.length).toBe(55);
   expect(state.frows[0]).toBe('Fallback 0');
   expect(state.frows[40]).toBe('Fallback 40');

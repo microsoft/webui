@@ -317,7 +317,6 @@ interface SSRHydrationContext {
   readonly start: Node | undefined;
   readonly end: Node | null;
   readonly stale: Node[];
-  readonly vp: TemplateBlockMeta['vp'];
 }
 
 const pendingParentStateByElement = new WeakMap<Element, PendingParentState>();
@@ -1854,7 +1853,7 @@ export class TemplateElement extends HTMLElement {
 
     if (meta.c || meta.r) {
       const context: SSRHydrationContext = {
-        root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkers, vp: meta.vp,
+        root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkers,
       };
       if (meta.c) this.$hydrateConditions(instance, meta.c, context);
       if (meta.r) this.$hydrateRepeats(instance, meta.r, context);
@@ -1972,7 +1971,11 @@ export class TemplateElement extends HTMLElement {
       const items = Array.isArray(itemsArr) ? itemsArr as unknown[] : EMPTY_ARR;
 
       const endMarker = marker?.end ?? null;
-      const vp = context.vp && hasCollectionState;
+      // Virtualized SSR repeats begin with a leading spacer element directly after
+      // <!--wr-->, whereas ordinary repeats always begin with <!--wi--> or <!--/wr-->.
+      // When the opt-in virtual runtime is absent, only virtual repeats fall back to
+      // full sync so sibling ordinary repeats still adopt their SSR nodes in place.
+      const vp = hasCollectionState && endMarker && anchor.nextSibling?.nodeType === 1;
       const itemMarkers = vp ? EMPTY_ARR : marker?.items ?? EMPTY_ARR;
 
       const container = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
@@ -2008,15 +2011,14 @@ export class TemplateElement extends HTMLElement {
         }
       }
 
-      // Defer <!--/wr--> end marker removal (including empty repeats).
-      if (endMarker) staleMarkers.push(endMarker);
-
       if (keyPath !== undefined) {
         binding.keyState = createRepeatKeyState(keyPath);
         if (hasCollectionState) {
           seedHydratedRepeatKeys(binding, items);
         }
       }
+      // Defer <!--/wr--> end marker removal (including empty repeats).
+      if (endMarker) staleMarkers.push(endMarker);
       if (vp) {
         staleMarkers.push(...rangeNodesArray(anchor, endMarker));
         syncRepeat(this, binding);

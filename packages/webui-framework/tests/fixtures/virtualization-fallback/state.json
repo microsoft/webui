@@ -442,5 +442,19 @@
       "id": "t-54",
       "label": "Tail 54"
     }
+  ],
+  "ordinaryItems": [
+    {
+      "id": "o-0",
+      "label": "Ordinary 0"
+    },
+    {
+      "id": "o-1",
+      "label": "Ordinary 1"
+    },
+    {
+      "id": "o-2",
+      "label": "Ordinary 2"
+    }
   ]
 }

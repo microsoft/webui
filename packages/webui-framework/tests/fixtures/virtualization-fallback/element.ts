@@ -10,6 +10,7 @@ startRuntime();
 
 export class TestVirtualFallback extends WebUIElement {
   @observable fallbackItems: Array<{ id: string; label: string }> = [];
+  @observable ordinaryItems: Array<{ id: string; label: string }> = [];
   @observable tailItems: Array<{ id: string; label: string }> = [];
 }
 TestVirtualFallback.define('test-virtual-fallback');
