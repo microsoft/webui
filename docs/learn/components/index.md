@@ -88,6 +88,25 @@ The wrapper must contain the complete component. Closed roots, invalid values
 or placement, and additional top-level content fail the build. Native `<slot>`
 is supported in effective Shadow components and rejected in Light components.
 
+You can also declare standard static Shadow DOM options on the same top-level
+`<template shadowrootmode="open">` tag — `shadowrootdelegatesfocus`,
+`shadowrootclonable`, `shadowrootserializable`, and
+`shadowrootreferencetarget="<id>"` — and WebUI preserves them in SSR HTML and
+forwards them to `attachShadow()` for client-created instances:
+
+```html
+<!-- text-field.html -->
+<template shadowrootmode="open" shadowrootdelegatesfocus shadowrootreferencetarget="field">
+  <input id="field" type="text" :value="{{value}}" />
+</template>
+```
+
+These shadow-root options must be static attributes on the sole top-level
+`<template shadowrootmode="open">` wrapper (no `:`/`?`/`{{...}}` bindings, no
+duplicates, and no placement on nested or non-`<template>` elements). The
+boolean options accept only a bare attribute (or an empty/matching value), and
+`shadowrootreferencetarget` requires a non-empty element ID without whitespace.
+
 Component templates must use browser-valid HTML nesting. WebUI recognizes native
 void tags case-insensitively and accounts for the `<colgroup>` and `<tbody>` that
 browsers imply around direct `<col>` and `<tr>` runs. If an `<if>` or `<for>`

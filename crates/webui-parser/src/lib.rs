@@ -980,6 +980,29 @@ struct ShadowRootModeOccurrence<'a> {
     value: Option<&'a str>,
 }
 
+struct ShadowRootOptionOccurrence<'a> {
+    attr_name: &'static str,
+    element_start: usize,
+    element_end: usize,
+    dynamically_bound: bool,
+    attr_offset: usize,
+    value: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct ShadowRootOptions<'a> {
+    delegates_focus: Option<ShadowRootOptionOccurrence<'a>>,
+    clonable: Option<ShadowRootOptionOccurrence<'a>>,
+    serializable: Option<ShadowRootOptionOccurrence<'a>>,
+    reference_target: Option<ShadowRootOptionOccurrence<'a>>,
+}
+
+struct ShadowRootOptionError<'a> {
+    attr_name: &'static str,
+    title: &'a str,
+    help: &'a str,
+}
+
 #[cfg(test)]
 fn analyze_component_dom(
     tag_name: &str,
@@ -1002,6 +1025,7 @@ fn analyze_component_dom_with_diagnostic_source(
     let mut has_top_level_content = false;
     let mut bare_template_root = None;
     let mut shadow_mode = None;
+    let mut shadow_options = ShadowRootOptions::default();
     let mut slot_offset = None;
 
     while let Some((range, top_level)) = ranges.pop() {
@@ -1025,29 +1049,69 @@ fn analyze_component_dom_with_diagnostic_source(
 
                     for attr in element.attrs() {
                         let attr_name = attr.name.trim_prefix([':', '?']);
-                        if attr_name.eq_ignore_ascii_case("shadowrootmode") {
-                            if shadow_mode.is_some() {
-                                return Err(invalid_shadow_root_mode_error(
-                                    tag_name,
-                                    DiagnosticSite::new(
-                                        source,
-                                        diagnostic_source,
-                                        element.start + attr.raw_range.start,
-                                    ),
-                                    "a component may declare only one `shadowrootmode`",
-                                    "keep one `shadowrootmode=\"open\"` attribute on the sole top-level `<template>`",
-                                ));
+                        let option_slot = match attr_name.len() {
+                            14 if attr_name.eq_ignore_ascii_case("shadowrootmode") => {
+                                if shadow_mode.is_some() {
+                                    return Err(invalid_shadow_root_mode_error(
+                                        tag_name,
+                                        DiagnosticSite::new(
+                                            source,
+                                            diagnostic_source,
+                                            element.start + attr.raw_range.start,
+                                        ),
+                                        "a component may declare only one `shadowrootmode`",
+                                        "keep one `shadowrootmode=\"open\"` attribute on the sole top-level `<template>`",
+                                    ));
+                                }
+                                shadow_mode = Some(ShadowRootModeOccurrence {
+                                    element_start: element.start,
+                                    element_end: element.close_end(),
+                                    element_name: element.name(),
+                                    has_closing_tag: !element.self_closing()
+                                        && element.close_end() > element.content_end(),
+                                    dynamically_bound: attr.name != attr_name
+                                        || attr.value.is_some_and(HtmlParser::contains_handlebars),
+                                    attr_offset: element.start + attr.raw_range.start,
+                                    value: attr.value,
+                                });
+                                None
                             }
-                            shadow_mode = Some(ShadowRootModeOccurrence {
-                                element_start: element.start,
-                                element_end: element.close_end(),
-                                element_name: element.name(),
-                                has_closing_tag: !element.self_closing()
-                                    && element.close_end() > element.content_end(),
-                                dynamically_bound: attr.name != attr_name,
-                                attr_offset: element.start + attr.raw_range.start,
-                                value: attr.value,
-                            });
+                            18 if attr_name.eq_ignore_ascii_case("shadowrootclonable") => {
+                                Some((&mut shadow_options.clonable, "shadowrootclonable"))
+                            }
+                            22 if attr_name.eq_ignore_ascii_case("shadowrootserializable") => {
+                                Some((&mut shadow_options.serializable, "shadowrootserializable"))
+                            }
+                            24 if attr_name.eq_ignore_ascii_case("shadowrootdelegatesfocus") => {
+                                Some((
+                                    &mut shadow_options.delegates_focus,
+                                    "shadowrootdelegatesfocus",
+                                ))
+                            }
+                            25 if attr_name.eq_ignore_ascii_case("shadowrootreferencetarget") => {
+                                Some((
+                                    &mut shadow_options.reference_target,
+                                    "shadowrootreferencetarget",
+                                ))
+                            }
+                            _ => None,
+                        };
+                        if let Some((slot, canonical)) = option_slot {
+                            let attr_offset = element.start + attr.raw_range.start;
+                            record_shadow_root_option(
+                                slot,
+                                tag_name,
+                                DiagnosticSite::new(source, diagnostic_source, attr_offset),
+                                ShadowRootOptionOccurrence {
+                                    attr_name: canonical,
+                                    element_start: element.start,
+                                    element_end: element.close_end(),
+                                    dynamically_bound: attr.name != attr_name
+                                        || attr.value.is_some_and(HtmlParser::contains_handlebars),
+                                    attr_offset,
+                                    value: attr.value,
+                                },
+                            )?;
                         }
                     }
 
@@ -1117,6 +1181,14 @@ fn analyze_component_dom_with_diagnostic_source(
         None => None,
     };
 
+    validate_shadow_root_options(
+        tag_name,
+        source,
+        diagnostic_source,
+        shadow_options,
+        authored_shadow_root,
+    )?;
+
     let authored_light_root =
         if authored_shadow_root.is_none() && top_level_element_count == 1 && !has_top_level_content
         {
@@ -1142,6 +1214,223 @@ fn analyze_component_dom_with_diagnostic_source(
     })
 }
 
+fn validate_shadow_root_options(
+    tag_name: &str,
+    source: &str,
+    diagnostic_source: Option<&str>,
+    options: ShadowRootOptions<'_>,
+    authored_shadow_root: Option<(usize, usize)>,
+) -> Result<()> {
+    for occurrence in [
+        options.delegates_focus,
+        options.clonable,
+        options.serializable,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_shadow_root_boolean_option(
+            tag_name,
+            DiagnosticSite::new(source, diagnostic_source, occurrence.attr_offset),
+            occurrence,
+            authored_shadow_root,
+        )?;
+    }
+    if let Some(occurrence) = options.reference_target {
+        validate_shadow_root_reference_target(
+            tag_name,
+            DiagnosticSite::new(source, diagnostic_source, occurrence.attr_offset),
+            occurrence,
+            authored_shadow_root,
+        )?;
+    }
+    Ok(())
+}
+
+fn record_shadow_root_option<'a>(
+    slot: &mut Option<ShadowRootOptionOccurrence<'a>>,
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    occurrence: ShadowRootOptionOccurrence<'a>,
+) -> Result<()> {
+    if slot.is_some() {
+        return Err(duplicate_shadow_root_option_error(
+            tag_name,
+            site,
+            occurrence.attr_name,
+        ));
+    }
+    *slot = Some(occurrence);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn duplicate_shadow_root_option_error(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    attr_name: &'static str,
+) -> ParserError {
+    let title = format!("a component may declare only one `{attr_name}`");
+    let help = format!(
+        "keep one `{attr_name}` attribute on the sole top-level `<template shadowrootmode=\"open\">`"
+    );
+    invalid_shadow_root_option_error(
+        tag_name,
+        site,
+        ShadowRootOptionError {
+            attr_name,
+            title: &title,
+            help: &help,
+        },
+    )
+}
+
+fn validate_shadow_root_boolean_option(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    occurrence: ShadowRootOptionOccurrence<'_>,
+    authored_shadow_root: Option<(usize, usize)>,
+) -> Result<()> {
+    let attr_name = occurrence.attr_name;
+    if occurrence.dynamically_bound {
+        return Err(invalid_shadow_root_boolean_dynamic_error(
+            tag_name, site, attr_name,
+        ));
+    }
+    if let Some(value) = occurrence.value {
+        if !value.is_empty() && !value.eq_ignore_ascii_case(attr_name) {
+            return Err(invalid_shadow_root_boolean_value_error(
+                tag_name, site, attr_name,
+            ));
+        }
+    }
+    if authored_shadow_root != Some((occurrence.element_start, occurrence.element_end)) {
+        return Err(invalid_shadow_root_misplaced_error(
+            tag_name, site, attr_name,
+        ));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_shadow_root_boolean_dynamic_error(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    attr_name: &'static str,
+) -> ParserError {
+    let title = format!("`{attr_name}` must be a static attribute");
+    let help = format!(
+        "replace the binding with static `{attr_name}` on the sole top-level `<template shadowrootmode=\"open\">`"
+    );
+    invalid_shadow_root_option_error(
+        tag_name,
+        site,
+        ShadowRootOptionError {
+            attr_name,
+            title: &title,
+            help: &help,
+        },
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_shadow_root_boolean_value_error(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    attr_name: &'static str,
+) -> ParserError {
+    let title = format!("`{attr_name}` is a boolean attribute and cannot take a value");
+    let help = format!("write bare `{attr_name}` to enable it, or omit it to disable it");
+    invalid_shadow_root_option_error(
+        tag_name,
+        site,
+        ShadowRootOptionError {
+            attr_name,
+            title: &title,
+            help: &help,
+        },
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_shadow_root_misplaced_error(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    attr_name: &'static str,
+) -> ParserError {
+    let title = format!(
+        "`{attr_name}` must be declared on the top-level `<template shadowrootmode=\"open\">`"
+    );
+    let help =
+        format!("move `{attr_name}` onto the sole top-level `<template shadowrootmode=\"open\">`");
+    invalid_shadow_root_option_error(
+        tag_name,
+        site,
+        ShadowRootOptionError {
+            attr_name,
+            title: &title,
+            help: &help,
+        },
+    )
+}
+
+fn validate_shadow_root_reference_target(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    occurrence: ShadowRootOptionOccurrence<'_>,
+    authored_shadow_root: Option<(usize, usize)>,
+) -> Result<()> {
+    if occurrence.dynamically_bound {
+        return Err(invalid_shadow_root_option_error(
+            tag_name,
+            site,
+            ShadowRootOptionError {
+                attr_name: "shadowrootreferencetarget",
+                title: "`shadowrootreferencetarget` must be a static attribute",
+                help: "replace the binding with a static `shadowrootreferencetarget=\"<id>\"` on the sole top-level `<template shadowrootmode=\"open\">`",
+            },
+        ));
+    }
+    let decoded = occurrence.value.map(html_escape::decode_html_entities);
+    if decoded.as_deref().is_none_or(str::is_empty) {
+        return Err(invalid_shadow_root_option_error(
+            tag_name,
+            site,
+            ShadowRootOptionError {
+                attr_name: "shadowrootreferencetarget",
+                title: "`shadowrootreferencetarget` must specify a non-empty target ID",
+                help: "set `shadowrootreferencetarget=\"<id>\"` to the static `id` of an element inside the Shadow root",
+            },
+        ));
+    }
+    if decoded
+        .as_deref()
+        .is_some_and(|value| value.bytes().any(|b| b.is_ascii_whitespace()))
+    {
+        return Err(invalid_shadow_root_option_error(
+            tag_name,
+            site,
+            ShadowRootOptionError {
+                attr_name: "shadowrootreferencetarget",
+                title: "`shadowrootreferencetarget` must be a valid element ID without whitespace",
+                help: "set `shadowrootreferencetarget=\"<id>\"` to a single non-empty element ID with no spaces",
+            },
+        ));
+    }
+    if authored_shadow_root != Some((occurrence.element_start, occurrence.element_end)) {
+        return Err(invalid_shadow_root_misplaced_error(
+            tag_name,
+            site,
+            "shadowrootreferencetarget",
+        ));
+    }
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 fn invalid_shadow_root_mode_error(
@@ -1157,6 +1446,23 @@ fn invalid_shadow_root_mode_error(
         .at_offset(source, offset)
         .snippet(source_line_snippet(source, offset))
         .help(help)
+        .into()
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_shadow_root_option_error(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    error: ShadowRootOptionError<'_>,
+) -> ParserError {
+    let (source, offset) = site.resolve(DiagnosticTarget::Attribute(error.attr_name));
+    Diagnostic::error(error.title)
+        .code(codes::INVALID_SHADOW_ROOT_OPTION)
+        .component(tag_name)
+        .at_offset(source, offset)
+        .snippet(source_line_snippet(source, offset))
+        .help(error.help)
         .into()
 }
 
@@ -5971,6 +6277,7 @@ mod tests {
             "<template shadowrootmode=\"invalid\"><p>content</p></template>",
             "<template shadowrootmode=\" open \"><p>content</p></template>",
             "<template :shadowrootmode=\"{{mode}}\"><p>content</p></template>",
+            "<template shadowrootmode=\"{{mode}}\"><p>content</p></template>",
             "<template shadowrootmode=\"open\" />",
             "<div><template shadowrootmode=\"open\"><p>content</p></template></div>",
             "<div shadowrootmode=\"open\">content</div>",
@@ -5985,6 +6292,167 @@ mod tests {
                         && diagnostic.help_text().is_some()
                         && diagnostic.snippet_text().is_some()
             ));
+        }
+    }
+
+    #[test]
+    fn shadowroot_options_preserve_static_ssr_and_emit_metadata() {
+        let component_html = concat!(
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus "#,
+            r#"shadowrootclonable shadowrootserializable "#,
+            r#"shadowrootreferencetarget="inner-input" @click="{onHostClick()}">"#,
+            r#"<input id="inner-input" type="text"></template>"#,
+        );
+        let mut parser = HtmlParser::with_plugin_options(
+            Box::new(crate::plugin::webui::WebUIParserPlugin::new()),
+            ParserOptions {
+                dom_strategy: DomStrategy::Light,
+                css_strategy: CssStrategy::Style,
+                ..ParserOptions::default()
+            },
+        );
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "x-field",
+                component_html,
+                Some(":host { display: block; }"),
+                true,
+            ))
+            .expect("register component");
+        parser
+            .parse("index.html", "<x-field></x-field>")
+            .expect("parse component");
+
+        let ParserPluginArtifacts::ComponentTemplates(templates) =
+            parser.take_plugin_artifacts().expect("consume artifacts")
+        else {
+            panic!("expected component templates");
+        };
+        let records = parser.into_fragment_records();
+
+        let ssr_raw: String = records
+            .get("x-field")
+            .expect("x-field SSR record")
+            .fragments
+            .iter()
+            .filter_map(|frag| match &frag.fragment {
+                Some(web_ui_fragment::Fragment::Raw(raw)) => Some(raw.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ssr_raw.contains(
+                r#"<template shadowrootmode="open" shadowrootdelegatesfocus shadowrootclonable shadowrootserializable shadowrootreferencetarget="inner-input">"#
+            ),
+            "SSR must preserve shadowroot options verbatim, got: {ssr_raw}"
+        );
+        assert!(
+            !ssr_raw.contains("@click"),
+            "SSR must still strip runtime event attrs: {ssr_raw}"
+        );
+
+        assert_eq!(templates.len(), 1);
+        assert!(templates[0].uses_shadow_dom);
+        assert!(
+            templates[0].template_json.contains(
+                r#","sd":{"mode":"open","delegatesFocus":true,"clonable":true,"serializable":true,"referenceTarget":"inner-input"}"#
+            ),
+            "shadow options must emit pre-compiled ShadowRootInit: {}",
+            templates[0].template_json
+        );
+        assert!(
+            templates[0]
+                .template_json
+                .contains(r#","re":[["click","onHostClick",[]]]"#),
+            "root events must still emit alongside shadow options: {}",
+            templates[0].template_json
+        );
+    }
+
+    #[test]
+    fn shadowroot_options_accept_valid_static_forms() {
+        for html in [
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus=""><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus="shadowrootdelegatesfocus"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootclonable><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootclonable=""><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootclonable="shadowrootclonable"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootserializable><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootserializable=""><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootserializable="shadowrootserializable"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootreferencetarget="inner-input"><input id="inner-input"></template>"#,
+            r#"<template shadowrootmode="open" shadowrootreferencetarget="a&amp;b"><input id="a&amp;b"></template>"#,
+            r#"<TEMPLATE SHADOWROOTMODE="OPEN" SHADOWROOTDELEGATESFOCUS SHADOWROOTCLONABLE SHADOWROOTSERIALIZABLE SHADOWROOTREFERENCETARGET="ctrl"><input id="ctrl"></TEMPLATE>"#,
+        ] {
+            let analysis = analyze_component_dom("x-field", html, DomStrategy::Shadow)
+                .unwrap_or_else(|err| panic!("expected valid template `{html}`, got: {err}"));
+            assert!(analysis.uses_shadow_dom);
+            assert!(analysis.authored_shadow_root.is_some());
+        }
+    }
+
+    #[test]
+    fn shadowroot_options_reject_dynamic_invalid_duplicate_and_misplaced() {
+        for html in [
+            // Dynamic bindings on boolean shadow options
+            r#"<template shadowrootmode="open" :shadowrootdelegatesfocus="{{flag}}"><input></template>"#,
+            r#"<template shadowrootmode="open" ?shadowrootdelegatesfocus="{{flag}}"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus="{{flag}}"><input></template>"#,
+            r#"<template shadowrootmode="open" :shadowrootclonable="{{flag}}"><input></template>"#,
+            r#"<template shadowrootmode="open" ?shadowrootclonable="{{flag}}"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootclonable="{{flag}}"><input></template>"#,
+            r#"<template shadowrootmode="open" :shadowrootserializable="{{flag}}"><input></template>"#,
+            r#"<template shadowrootmode="open" ?shadowrootserializable="{{flag}}"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootserializable="{{flag}}"><input></template>"#,
+            // Dynamic bindings on shadowrootreferencetarget
+            r#"<template shadowrootmode="open" :shadowrootreferencetarget="{{id}}"><input></template>"#,
+            r#"<template shadowrootmode="open" ?shadowrootreferencetarget="{{id}}"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootreferencetarget="{{id}}"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootreferencetarget="prefix-{{id}}"><input></template>"#,
+            // Invalid boolean values
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus="false"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus="true"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootclonable="false"><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootserializable="true"><input></template>"#,
+            // Empty or whitespace shadowrootreferencetarget
+            r#"<template shadowrootmode="open" shadowrootreferencetarget><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootreferencetarget=""><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootreferencetarget="   "><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootreferencetarget="a b"><input></template>"#,
+            // Duplicate options
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus shadowrootdelegatesfocus><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootclonable shadowrootclonable><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootserializable shadowrootserializable><input></template>"#,
+            r#"<template shadowrootmode="open" shadowrootreferencetarget="a" shadowrootreferencetarget="b"><input></template>"#,
+            // Misplaced options (missing shadowrootmode, non-template, nested template)
+            r#"<template shadowrootdelegatesfocus><input></template>"#,
+            r#"<template shadowrootclonable><input></template>"#,
+            r#"<template shadowrootserializable><input></template>"#,
+            r#"<template shadowrootreferencetarget="inner"><input></template>"#,
+            r#"<div shadowrootdelegatesfocus><input></div>"#,
+            r#"<div shadowrootclonable><input></div>"#,
+            r#"<div shadowrootserializable><input></div>"#,
+            r#"<div shadowrootreferencetarget="inner"><input></div>"#,
+            r#"<template shadowrootmode="open"><template shadowrootdelegatesfocus></template></template>"#,
+            r#"<template shadowrootmode="open"><template shadowrootclonable></template></template>"#,
+            r#"<template shadowrootmode="open"><template shadowrootserializable></template></template>"#,
+            r#"<template shadowrootmode="open"><template shadowrootreferencetarget="inner"></template></template>"#,
+        ] {
+            let error = analyze_component_dom("x-field", html, DomStrategy::Shadow)
+                .expect_err(&format!("invalid shadow option must fail: {html}"));
+            assert!(
+                matches!(
+                    error,
+                    ParserError::Template(ref diagnostic)
+                        if diagnostic.error_code() == Some(codes::INVALID_SHADOW_ROOT_OPTION)
+                            && diagnostic.component_name() == Some("x-field")
+                            && diagnostic.help_text().is_some()
+                            && diagnostic.snippet_text().is_some()
+                ),
+                "unexpected diagnostic for `{html}`: {error}"
+            );
         }
     }
 
