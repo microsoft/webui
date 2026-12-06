@@ -51,14 +51,16 @@ Compile metadata        Inject SSR markers         existing DOM,
 7. **Stale markers are removed.** Item markers (`<!--wi-->`) and closing markers (`<!--/wc-->`, `<!--/wr-->`) are deleted; start markers (`<!--wc-->`, `<!--wr-->`) stay as anchors for runtime updates.
 8. **Path index is built lazily on the first reactive change.** Subsequent updates are O(affected bindings).
 
-Compiled client templates strip `<noscript>` bodies to empty
+Compiled client templates strip HTML-namespace `<noscript>` bodies to empty
 `<noscript></noscript>` placeholders (preserving opening-tag attributes).
 Fallback markup stays intact in SSR HTML for scripting-disabled documents,
 while compiled client HTML ships zero fallback bytes and contributes no
 descendant elements, bindings, blocks, refs, or event targets to the client
 topology. Because scripting-enabled SSR parsing also produces zero child
-elements inside `<noscript>`, SSR and client element numbering and sibling
-slot indices stay aligned.
+elements inside HTML `<noscript>`, SSR and client element numbering and sibling
+slot indices stay aligned. Foreign-namespace `<noscript>` elements inside
+`<svg>` or `<math>` (outside HTML/MathML integration points) remain ordinary
+elements and retain their descendants and bindings.
 
 Authored decorated setters store construction and pre-connection values
 without invoking user callbacks or reflecting host attributes. On connected
