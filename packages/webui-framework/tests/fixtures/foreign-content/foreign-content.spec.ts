@@ -128,3 +128,69 @@ test('foreign integration points retain HTML and MathML children through nested 
     expect(namespace).toBe(expected);
   }
 });
+
+test('SVG noscript retains descendants, refs, events, and bindings while foreignObject noscript stays stripped', async ({ page }) => {
+  await openFixture(page);
+  const compiledHtml = await page.evaluate(() => {
+    const webui = Reflect.get(window, '__webui') as
+      | { templates?: Record<string, { h?: string }> }
+      | undefined;
+    return webui?.templates?.['test-foreign-content']?.h ?? '';
+  });
+  expect(compiledHtml).toContain('<noscript class="svg-noscript">');
+  expect(compiledHtml).toContain('<g class="svg-noscript-group">');
+  expect(compiledHtml).toContain('<text class="svg-noscript-label"></text>');
+  expect(compiledHtml).toContain('<noscript data-foreign-noscript></noscript>');
+  expect(compiledHtml).not.toContain('docked');
+
+  const verifyHost = (selector: string) => page.evaluate(async (sel) => {
+    const host = document.querySelector(sel) as (HTMLElement & {
+      label: string;
+      svgNoscriptGroup?: Element;
+      svgNoscriptClicks: number;
+      $whenRendered(): Promise<void>;
+    }) | null;
+    const root = host?.shadowRoot;
+    if (!host || !root) throw new Error(`Missing host ${sel}`);
+    const svgNs = root.querySelector('svg .svg-noscript');
+    const group = root.querySelector('svg .svg-noscript-group');
+    const text = root.querySelector('svg .svg-noscript-label');
+    const foNs = root.querySelector('foreignObject noscript[data-foreign-noscript]');
+    group?.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+    host.label = 'Updated SVG';
+    await host.$whenRendered();
+    return {
+      svgNamespace: svgNs?.namespaceURI,
+      groupNamespace: group?.namespaceURI,
+      refMatches: host.svgNoscriptGroup === group,
+      clicks: host.svgNoscriptClicks,
+      updatedText: text?.textContent,
+      foreignObjectInputCount: foNs?.querySelectorAll('input').length ?? -1,
+    };
+  }, selector);
+
+  expect(await verifyHost('#html-encoding')).toEqual({
+    svgNamespace: SVG,
+    groupNamespace: SVG,
+    refMatches: true,
+    clicks: 1,
+    updatedText: 'Updated SVG',
+    foreignObjectInputCount: 0,
+  });
+
+  await page.evaluate(() => {
+    const created = document.createElement('test-foreign-content');
+    created.id = 'client-foreign-content';
+    document.body.append(created);
+  });
+  await expect(page.locator('#client-foreign-content')).toHaveJSProperty('$ready', true);
+
+  expect(await verifyHost('#client-foreign-content')).toEqual({
+    svgNamespace: SVG,
+    groupNamespace: SVG,
+    refMatches: true,
+    clicks: 1,
+    updatedText: 'Updated SVG',
+    foreignObjectInputCount: 0,
+  });
+});

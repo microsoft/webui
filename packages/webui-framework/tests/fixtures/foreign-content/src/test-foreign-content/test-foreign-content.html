@@ -14,7 +14,13 @@
       <circle key="{{point.id}}" class="point" data-id="{{point.id}}" cx="{{point.x}}" cy="38" r="6"></circle>
     </for>
     <for id="shared-link" each="link in links" />
+    <noscript class="svg-noscript">
+      <g class="svg-noscript-group" w-ref="{svgNoscriptGroup}" @click="{clickSvgNoscript()}">
+        <text class="svg-noscript-label">{{label}}</text>
+      </g>
+    </noscript>
     <foreignObject x="4" y="52" width="190" height="35">
+      <noscript data-foreign-noscript><input name="density" value="docked"></noscript>
       <if condition="show"><if condition="show">
         <div class="foreign-html">{{label}}</div>
         <test-foreign-child label="{{label}}"></test-foreign-child>

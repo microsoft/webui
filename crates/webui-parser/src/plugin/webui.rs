@@ -505,6 +505,142 @@ const MIN_TEXT_MARKER_LEN: usize =
     TEXT_MARKER_PREFIX.len() + MIN_TEXT_MARKER_DIGITS + TEXT_MARKER_SUFFIX.len();
 const TEXT_MARKER_INDEX_RADIX: usize = 10;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MarkupNamespace {
+    #[default]
+    Html,
+    Svg,
+    MathMl,
+    MathMlTextIntegration,
+}
+
+impl MarkupNamespace {
+    #[inline]
+    fn is_html_context(self) -> bool {
+        matches!(self, Self::Html | Self::MathMlTextIntegration)
+    }
+}
+
+#[inline]
+fn is_html_annotation_encoding(value: Option<&str>) -> bool {
+    value.is_some_and(|encoding| {
+        encoding.eq_ignore_ascii_case("text/html")
+            || encoding.eq_ignore_ascii_case("application/xhtml+xml")
+    })
+}
+
+fn child_namespace_for_tag<'a>(
+    parent: MarkupNamespace,
+    tag_name: &str,
+    encoding_attr: impl FnOnce() -> Option<&'a str>,
+) -> MarkupNamespace {
+    match parent {
+        MarkupNamespace::Html => {
+            if tag_name.eq_ignore_ascii_case("svg") {
+                MarkupNamespace::Svg
+            } else if tag_name.eq_ignore_ascii_case("math") {
+                MarkupNamespace::MathMl
+            } else {
+                MarkupNamespace::Html
+            }
+        }
+        MarkupNamespace::MathMlTextIntegration => {
+            if tag_name.eq_ignore_ascii_case("mglyph")
+                || tag_name.eq_ignore_ascii_case("malignmark")
+            {
+                MarkupNamespace::MathMl
+            } else if tag_name.eq_ignore_ascii_case("svg") {
+                MarkupNamespace::Svg
+            } else if tag_name.eq_ignore_ascii_case("math") {
+                MarkupNamespace::MathMl
+            } else {
+                MarkupNamespace::Html
+            }
+        }
+        MarkupNamespace::Svg => {
+            if tag_name.eq_ignore_ascii_case("foreignobject")
+                || tag_name.eq_ignore_ascii_case("desc")
+                || tag_name.eq_ignore_ascii_case("title")
+            {
+                MarkupNamespace::Html
+            } else {
+                MarkupNamespace::Svg
+            }
+        }
+        MarkupNamespace::MathMl => {
+            if tag_name.eq_ignore_ascii_case("mi")
+                || tag_name.eq_ignore_ascii_case("mo")
+                || tag_name.eq_ignore_ascii_case("mn")
+                || tag_name.eq_ignore_ascii_case("ms")
+                || tag_name.eq_ignore_ascii_case("mtext")
+            {
+                MarkupNamespace::MathMlTextIntegration
+            } else if tag_name.eq_ignore_ascii_case("annotation-xml")
+                && is_html_annotation_encoding(encoding_attr())
+            {
+                MarkupNamespace::Html
+            } else {
+                MarkupNamespace::MathMl
+            }
+        }
+    }
+}
+
+struct ForeignNamespaceStack<'a> {
+    initial: MarkupNamespace,
+    frames: Vec<(&'a str, MarkupNamespace)>,
+}
+
+impl<'a> ForeignNamespaceStack<'a> {
+    fn new(initial: MarkupNamespace) -> Self {
+        Self {
+            initial,
+            frames: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn current(&self) -> MarkupNamespace {
+        self.frames
+            .last()
+            .map_or(self.initial, |&(_, namespace)| namespace)
+    }
+
+    #[inline]
+    fn is_html_context(&self) -> bool {
+        self.current().is_html_context()
+    }
+
+    fn enter_tag(&mut self, tag: &crate::html_parser::Tag<'a>) {
+        let current = self.current();
+        if tag.self_closing || (current.is_html_context() && is_void_element(tag.name)) {
+            return;
+        }
+        let next = child_namespace_for_tag(current, tag.name, || {
+            tag.attrs()
+                .find(|attr| attr.name.eq_ignore_ascii_case("encoding"))
+                .and_then(|attr| attr.value)
+        });
+        if self.frames.is_empty()
+            && self.initial == MarkupNamespace::Html
+            && next == MarkupNamespace::Html
+        {
+            return;
+        }
+        self.frames.push((tag.name, next));
+    }
+
+    fn exit_tag(&mut self, tag_name: &str) {
+        if let Some(pos) = self
+            .frames
+            .iter()
+            .rposition(|&(open, _)| open.eq_ignore_ascii_case(tag_name))
+        {
+            self.frames.truncate(pos);
+        }
+    }
+}
+
 /// A compiled template section.
 ///
 /// Used for the root template and for nested block-table entries.
@@ -516,6 +652,8 @@ const TEXT_MARKER_INDEX_RADIX: usize = 10;
 struct TemplateSectionMeta {
     /// Marker-free static HTML for client-created DOM.
     html: String,
+    /// Authoring markup namespace inherited from the enclosing section.
+    initial_namespace: MarkupNamespace,
     /// Intermediate text binding paths collected during compilation.
     /// These are resolved into `text_runs` during finalization.
     /// Each entry is `(path, raw)` where raw indicates triple-brace `{{{...}}}`.
@@ -1691,7 +1829,7 @@ fn compile_to_metadata(
 ) -> Result<TemplateMeta> {
     let mut blocks = CompileBlocks::default();
     let source = input.source;
-    let mut root = compile_section(component, input, &mut blocks)?;
+    let mut root = compile_section(component, input, &mut blocks, MarkupNamespace::Html)?;
     blocks.resolve(component, source, &mut root)?;
     finalize_template_section(&mut root);
     for block in &mut blocks.blocks {
@@ -1710,10 +1848,12 @@ fn compile_section(
     component: &str,
     source: TemplateSource<'_>,
     blocks: &mut CompileBlocks,
+    initial_namespace: MarkupNamespace,
 ) -> Result<TemplateSectionMeta> {
     let input = source.html();
     let mut meta = TemplateSectionMeta {
         html: String::with_capacity(input.len()),
+        initial_namespace,
         text_bindings: Vec::new(),
         text_marker_offsets: Vec::new(),
         text_runs: Vec::new(),
@@ -1734,6 +1874,7 @@ fn compile_section(
     let len = bytes.len();
     let mut i = 0;
     let mut last_markup_end = 0;
+    let mut namespaces = ForeignNamespaceStack::new(initial_namespace);
 
     while i < len {
         if !input.is_char_boundary(i) {
@@ -1779,7 +1920,7 @@ fn compile_section(
                             id: crate::lazy::fragment_id(component, blocks.lazy.len()),
                         });
                     }
-                    let block = compile_section(component, body, blocks)?;
+                    let block = compile_section(component, body, blocks, namespaces.current())?;
                     blocks.blocks[block_index] = block;
                     let idx = meta.conditionals.len();
                     if let Some(trigger) = trigger {
@@ -1801,7 +1942,8 @@ fn compile_section(
                 {
                     let block_index = blocks.repeat_index(component, &repeat)?;
                     if repeat.definition {
-                        let block = compile_section(component, repeat.body, blocks)?;
+                        let block =
+                            compile_section(component, repeat.body, blocks, namespaces.current())?;
                         blocks.blocks[block_index] = block;
                     }
                     let idx = meta.repeats.len();
@@ -1846,6 +1988,7 @@ fn compile_section(
                     .get(2)
                     .is_some_and(u8::is_ascii_alphabetic)
                 {
+                    namespaces.exit_tag(end_tag.name);
                     meta.html.push_str(&remaining[..=end_tag.close]);
                     i += end_tag.close + 1;
                     last_markup_end = i;
@@ -1860,7 +2003,14 @@ fn compile_section(
                 parse_regular_tag(component, remaining, &mut meta, repeat_key)?
             {
                 meta.html.push_str(&tag_html);
-                i += consumed;
+                let end = advance_compiled_tag(
+                    remaining,
+                    consumed,
+                    opening_tag,
+                    &mut namespaces,
+                    &mut meta.html,
+                );
+                i += end;
                 last_markup_end = i;
                 continue;
             }
@@ -1894,6 +2044,30 @@ fn compile_section(
         meta.html.truncate(meta.html.len() - trailing);
     }
     Ok(meta)
+}
+
+fn advance_compiled_tag<'a>(
+    remaining: &'a str,
+    consumed: usize,
+    opening_tag: Option<&crate::html_parser::Tag<'a>>,
+    namespaces: &mut ForeignNamespaceStack<'a>,
+    html: &mut String,
+) -> usize {
+    let Some(tag) = opening_tag else {
+        return consumed;
+    };
+    if namespaces.is_html_context()
+        && !tag.self_closing
+        && tag.name.eq_ignore_ascii_case("noscript")
+    {
+        let end = raw_text_element_end(remaining, tag.name, consumed);
+        html.push_str("</");
+        html.push_str(tag.name);
+        html.push('>');
+        return end;
+    }
+    namespaces.enter_tag(tag);
+    consumed
 }
 
 fn compile_text_binding_at(
@@ -2027,7 +2201,8 @@ struct FragmentAttr {
 fn finalize_template_section(meta: &mut TemplateSectionMeta) {
     let raw_html = std::mem::take(&mut meta.html);
     let text_marker_offsets = std::mem::take(&mut meta.text_marker_offsets);
-    let mut nodes = parse_fragment_nodes(&raw_html, &text_marker_offsets);
+    let mut nodes =
+        parse_fragment_nodes_in_namespace(&raw_html, &text_marker_offsets, meta.initial_namespace);
     insert_implied_table_containers(&mut nodes);
     if raw_html.contains("w-ref") {
         let mut pending: Vec<&FragmentNode> = nodes.iter().rev().collect();
@@ -2582,9 +2757,19 @@ fn is_table_run_trivia(node: &FragmentNode, include_structural_markers: bool) ->
         ))
 }
 
+#[cfg(test)]
 fn parse_fragment_nodes(input: &str, text_marker_offsets: &[usize]) -> Vec<FragmentNode> {
+    parse_fragment_nodes_in_namespace(input, text_marker_offsets, MarkupNamespace::Html)
+}
+
+fn parse_fragment_nodes_in_namespace(
+    input: &str,
+    text_marker_offsets: &[usize],
+    initial_namespace: MarkupNamespace,
+) -> Vec<FragmentNode> {
     let mut roots = Vec::new();
     let mut stack: Vec<FragmentElement> = Vec::new();
+    let mut namespaces: Vec<MarkupNamespace> = Vec::new();
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut index = 0usize;
@@ -2618,6 +2803,7 @@ fn parse_fragment_nodes(input: &str, text_marker_offsets: &[usize]) -> Vec<Fragm
         if remaining.starts_with("</") {
             if let Some(close) = find_tag_close(remaining) {
                 if let Some(element) = stack.pop() {
+                    namespaces.pop();
                     push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
                 }
                 index += close + 1;
@@ -2627,8 +2813,21 @@ fn parse_fragment_nodes(input: &str, text_marker_offsets: &[usize]) -> Vec<Fragm
 
         if remaining.starts_with('<') {
             if let Some((mut element, consumed)) = parse_fragment_start_tag(remaining) {
+                let current_namespace = namespaces.last().copied().unwrap_or(initial_namespace);
                 if element.self_closing {
                     push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
+                } else if current_namespace.is_html_context()
+                    && element.tag_name.eq_ignore_ascii_case("noscript")
+                {
+                    // Compiled client templates omit HTML-namespace `<noscript>` bodies and
+                    // keep an empty element placeholder: SSR retains fallback markup for no-JS
+                    // documents, while client templates avoid parsing fallback HTML or shipping
+                    // dead bytes. Foreign-namespace `<noscript>` (e.g. SVG/MathML) keeps its
+                    // ordinary descendants.
+                    let close_end = raw_text_element_end(remaining, &element.tag_name, consumed);
+                    push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
+                    index += close_end;
+                    continue;
                 } else if element.tag_name.eq_ignore_ascii_case("style") {
                     if let Some((content_offset, close_offset, close_end)) =
                         style_element_bounds(remaining)
@@ -2657,7 +2856,16 @@ fn parse_fragment_nodes(input: &str, text_marker_offsets: &[usize]) -> Vec<Fragm
                     index = len;
                     continue;
                 } else {
+                    let child_namespace =
+                        child_namespace_for_tag(current_namespace, &element.tag_name, || {
+                            element
+                                .attrs
+                                .iter()
+                                .find(|attr| attr.name.eq_ignore_ascii_case("encoding"))
+                                .and_then(|attr| attr.value.as_deref())
+                        });
                     stack.push(element);
+                    namespaces.push(child_namespace);
                 }
                 index += consumed;
                 continue;
@@ -2673,6 +2881,7 @@ fn parse_fragment_nodes(input: &str, text_marker_offsets: &[usize]) -> Vec<Fragm
     }
 
     while let Some(element) = stack.pop() {
+        namespaces.pop();
         push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
     }
 
@@ -3930,6 +4139,214 @@ mod tests {
             .map(|root| root.key.as_str())
             .collect();
         assert_eq!(roots, ["actions", "host", "selection", "shell"]);
+    }
+
+    #[test]
+    fn noscript_client_metadata_emits_empty_placeholder_without_fallback_bytes() {
+        let source = concat!(
+            "{{before}}",
+            r#"<NOSCRIPT class="fb" data-role="fallback">"#,
+            r#"<input name="density" value="docked">"#,
+            r#"<style>.dead{color:red}</style><link rel="stylesheet" href="/dead.css">"#,
+            r#"<if condition="fallback"><for each="x in hidden"><button w-ref="{bad}" @click="{fake(secret)}">{{hiddenLabel}} &amp;</button></for></if>"#,
+            "</NOSCRIPT>",
+            "{{after}}",
+            r#"<if condition="showAfter"><em>Shown</em></if>"#,
+            r#"<button w-ref="{action}" @click="{open()}">{{label}}</button>"#,
+        );
+        let meta = compile_to_metadata("noscript-fallback", source.into(), Vec::new()).unwrap();
+        assert_eq!(
+            meta.root.html,
+            r#"<NOSCRIPT class="fb" data-role="fallback"></NOSCRIPT><button></button>"#
+        );
+        assert_eq!(meta.root.events.len(), 1);
+        assert_eq!(meta.root.event_targets, [2]);
+        assert_eq!(meta.root.refs, [("action".to_string(), 2)]);
+        assert_eq!(meta.root.conditionals.len(), 1);
+        assert_eq!(
+            meta.root
+                .condition_slots
+                .iter()
+                .map(|slot| (slot.parent_index, slot.before_index, slot.order))
+                .collect::<Vec<_>>(),
+            [(0, 1, 1)]
+        );
+        assert!(meta.root.repeats.is_empty());
+        assert_eq!(meta.blocks.len(), 1);
+        assert_eq!(
+            meta.root
+                .text_runs
+                .iter()
+                .map(|(slot, _, _)| (slot.parent_index, slot.before_index, slot.order))
+                .collect::<Vec<_>>(),
+            [(0, 0, 0), (0, 1, 0), (2, 0, 0)]
+        );
+        assert_eq!(meta.root.ssr_layout.text_successor(0), 1);
+        assert_eq!(meta.root.ssr_layout.text_successor(1), 5);
+        assert_eq!(meta.root.ssr_layout.text_successor(2), 0);
+        let plan = hydration_reads::compile("noscript-fallback", &meta).unwrap();
+        let keys: Vec<_> = plan.roots.iter().map(|root| root.key.as_str()).collect();
+        assert_eq!(keys, ["after", "before", "label", "showAfter"]);
+
+        let compiled = super::generate_compiled_template("noscript-fallback", source).unwrap();
+        assert!(compiled.contains(r#""l":[5,1,1]"#), "{compiled}");
+        assert!(!compiled.contains("docked"), "{compiled}");
+        assert!(!compiled.contains("&lt;input"), "{compiled}");
+        assert!(!compiled.contains("/dead.css"), "{compiled}");
+    }
+
+    #[test]
+    fn noscript_unclosed_and_fragment_nodes_strip_fallback_body() {
+        let meta = compile_to_metadata(
+            "noscript-unclosed",
+            r#"<p>{{before}}</p><noscript data-unclosed="1"><input name="density" value="docked"><span>trailing"#
+                .into(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta.root.html,
+            r#"<p></p><noscript data-unclosed="1"></noscript>"#
+        );
+        assert!(meta.root.events.is_empty());
+        assert!(meta.blocks.is_empty());
+        assert_eq!(meta.root.text_runs.len(), 1);
+
+        let closed_nodes = parse_fragment_nodes(
+            r#"<noscript class="fb"><input name="x"></noscript><span>ok</span>"#,
+            &[],
+        );
+        assert_eq!(closed_nodes.len(), 2);
+        match &closed_nodes[0] {
+            FragmentNode::Element(el) => {
+                assert_eq!(el.tag_name, "noscript");
+                assert!(el.children.is_empty());
+                assert_eq!(el.attrs.len(), 1);
+                assert_eq!(el.attrs[0].name, "class");
+                assert_eq!(el.attrs[0].value.as_deref(), Some("fb"));
+            }
+            _ => panic!("expected noscript element"),
+        }
+
+        let unclosed_nodes = parse_fragment_nodes(r#"<noscript class="fb"><input name="x">"#, &[]);
+        assert_eq!(unclosed_nodes.len(), 1);
+        match &unclosed_nodes[0] {
+            FragmentNode::Element(el) => {
+                assert_eq!(el.tag_name, "noscript");
+                assert!(el.children.is_empty());
+            }
+            _ => panic!("expected unclosed noscript element"),
+        }
+    }
+
+    #[test]
+    fn svg_noscript_preserves_descendants_while_html_integration_points_strip() {
+        let source = concat!(
+            r#"<svg viewBox="0 0 100 100">"#,
+            r#"<noscript class="svg-ns">"#,
+            r#"<g w-ref="{group}" @click="{select()}">"#,
+            "<text>{{label}}</text>",
+            r#"<if condition="show"><rect width="10" height="10" /></if>"#,
+            "</g>",
+            "</noscript>",
+            r#"<if condition="condInSvg">"#,
+            r#"<noscript><circle w-ref="{dot}" @click="{ping()}" cx="5" cy="5" r="4" /></noscript>"#,
+            "</if>",
+            "<foreignObject>",
+            r#"<noscript data-fo="1"><input name="density" value="docked"><button @click="{fake()}">{{hidden}}</button></noscript>"#,
+            r#"<span class="after">{{after}}</span>"#,
+            "</foreignObject>",
+            "</svg>",
+            r#"<noscript><input name="outside" value="html-fallback"></noscript>"#,
+        );
+        let meta = compile_to_metadata("svg-noscript", source.into(), Vec::new()).unwrap();
+        assert_eq!(
+            meta.root.html,
+            concat!(
+                r#"<svg viewBox="0 0 100 100">"#,
+                r#"<noscript class="svg-ns"><g><text></text></g></noscript>"#,
+                r#"<foreignObject><noscript data-fo="1"></noscript><span class="after"></span></foreignObject>"#,
+                "</svg>",
+                "<noscript></noscript>",
+            )
+        );
+        assert_eq!(meta.root.events.len(), 1);
+        assert_eq!(meta.root.events[0].1, "select");
+        assert_eq!(meta.root.event_targets, [3]);
+        assert_eq!(meta.root.refs, [("group".to_string(), 3)]);
+        assert_eq!(meta.root.text_runs.len(), 2);
+        assert_eq!(meta.root.text_runs[0].0.parent_index, 4);
+        assert_eq!(meta.root.text_runs[1].0.parent_index, 7);
+
+        assert_eq!(meta.blocks.len(), 2);
+        assert_eq!(meta.blocks[0].html, r#"<rect width="10" height="10" />"#);
+        assert_eq!(
+            meta.blocks[1].html,
+            r#"<noscript><circle cx="5" cy="5" r="4" /></noscript>"#
+        );
+        assert_eq!(meta.blocks[1].events.len(), 1);
+        assert_eq!(meta.blocks[1].events[0].1, "ping");
+        assert_eq!(meta.blocks[1].event_targets, [2]);
+        assert_eq!(meta.blocks[1].refs, [("dot".to_string(), 2)]);
+
+        let plan = hydration_reads::compile("svg-noscript", &meta).unwrap();
+        let keys: Vec<_> = plan.roots.iter().map(|root| root.key.as_str()).collect();
+        assert_eq!(keys, ["after", "condInSvg", "label", "show"]);
+
+        let svg_nodes =
+            parse_fragment_nodes("<svg><noscript><g><circle /></g></noscript></svg>", &[]);
+        assert_eq!(svg_nodes.len(), 1);
+        match &svg_nodes[0] {
+            FragmentNode::Element(svg) => {
+                assert_eq!(svg.tag_name, "svg");
+                assert_eq!(svg.children.len(), 1);
+                match &svg.children[0] {
+                    FragmentNode::Element(ns) => {
+                        assert_eq!(ns.tag_name, "noscript");
+                        assert_eq!(ns.children.len(), 1);
+                    }
+                    _ => panic!("expected svg noscript element"),
+                }
+            }
+            _ => panic!("expected svg element"),
+        }
+    }
+
+    #[test]
+    fn mathml_and_nested_foreign_integration_points_scope_noscript_stripping() {
+        let source = concat!(
+            "<math>",
+            "<mrow><noscript><mi>{{sym}}</mi></noscript></mrow>",
+            r#"<mtext><noscript><input name="mtext-fb"></noscript></mtext>"#,
+            r#"<annotation-xml encoding="text/html"><noscript><input name="html-ann"></noscript></annotation-xml>"#,
+            r#"<annotation-xml encoding="application/mathml+xml"><noscript><mn>{{num}}</mn></noscript></annotation-xml>"#,
+            "</math>",
+            "<svg>",
+            r#"<desc><noscript><input name="desc-fb"></noscript></desc>"#,
+            r#"<title><noscript><input name="title-fb"></noscript></title>"#,
+            r#"<foreignObject><svg><noscript><rect @click="{nested()}" /></noscript></svg></foreignObject>"#,
+            "</svg>",
+        );
+        let meta = compile_to_metadata("foreign-noscript", source.into(), Vec::new()).unwrap();
+        assert_eq!(
+            meta.root.html,
+            concat!(
+                "<math>",
+                "<mrow><noscript><mi></mi></noscript></mrow>",
+                "<mtext><noscript></noscript></mtext>",
+                r#"<annotation-xml encoding="text/html"><noscript></noscript></annotation-xml>"#,
+                r#"<annotation-xml encoding="application/mathml+xml"><noscript><mn></mn></noscript></annotation-xml>"#,
+                "</math>",
+                "<svg>",
+                "<desc><noscript></noscript></desc>",
+                "<title><noscript></noscript></title>",
+                "<foreignObject><svg><noscript><rect /></noscript></svg></foreignObject>",
+                "</svg>",
+            )
+        );
+        assert_eq!(meta.root.text_runs.len(), 2);
+        assert_eq!(meta.root.events.len(), 1);
+        assert_eq!(meta.root.events[0].1, "nested");
     }
 
     #[test]

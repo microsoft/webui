@@ -14,9 +14,15 @@ export class TestForeignContent extends WebUIElement {
   @observable label = 'Native content';
   @observable points: { id: number; x: number }[] = [];
   @observable links: { id: string; href: string; label: string }[] = [];
+  svgNoscriptGroup?: SVGGElement;
+  svgNoscriptClicks = 0;
 
   protected hydratedCallback(): void {
     this.ready = true;
+  }
+
+  clickSvgNoscript(): void {
+    this.svgNoscriptClicks += 1;
   }
 
   toggle(): void {
