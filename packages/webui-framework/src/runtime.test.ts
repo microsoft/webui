@@ -105,6 +105,13 @@ test('startup installs styles before early declarations and waits for missing me
       { bootstrap: 'server' },
       'scheduled static-host installer retains bootstrap state until the deferred tick',
     );
+    // Repeated startRuntime() before the deferred timer fires must not clear the pending hold.
+    startRuntime();
+    assert.deepEqual(
+      staticBootstrapState(),
+      { bootstrap: 'server' },
+      'repeated startup before deferred static-host installation preserves held bootstrap state',
+    );
     t.mock.timers.tick(0);
     assert.equal(staticBootstrapState(), undefined, 'static-host installer releases held bootstrap state');
     assert.equal(customElements.get('early-widget'), EarlyWidget, 'authored definitions win over static hosts');

@@ -6,6 +6,7 @@ import {
   activateTemplateDefinitions,
   installTemplateRegistry,
   setStaticBootstrapHold,
+  templateRuntimeReady,
 } from './template-registry.js';
 import { installHydrationLifecycle } from './lifecycle.js';
 import { runHydrationBatch } from './hydration-batch.js';
@@ -16,6 +17,7 @@ export function startRuntime(): void {
   installTemplateRegistry();
   installStylesRuntime();
   installHydrationLifecycle();
+  if (templateRuntimeReady) return;
   setStaticBootstrapHold(true);
   let ready = false;
   try {
