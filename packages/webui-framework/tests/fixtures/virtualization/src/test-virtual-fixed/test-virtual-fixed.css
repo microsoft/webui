@@ -1,7 +1,11 @@
-.vp, .pure-vp, .rem-vp {
+.vp, .pure-vp, .rem-vp, .aria-nested-vp, .aria-root-vp {
   height: 240px;
   overflow-y: auto;
   border: 1px solid #ccc;
+}
+.an-row, .ar-row {
+  height: 32px;
+  box-sizing: border-box;
 }
 .row {
   height: 40px;

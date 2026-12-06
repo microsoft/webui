@@ -13,3 +13,8 @@
     <div key="{{cell.id}}" class="fscell" data-idx="{{cell.idx}}">{{cell.label}}</div>
   </for>
 </div>
+<div class="aria-nested-grid" role="grid" aria-label="Nested ARIA Grid">
+  <for each="cell in gridCells" virtual-row-size="40" virtual-column-size="100" virtual-columns="20">
+    <div key="{{cell.id}}" class="angcell" role="gridcell" data-idx="{{cell.idx}}">aria-colindex <span aria-colindex="99">{{cell.label}}</span><span aria-colindex="{{cell.idx}}"></span></div>
+  </for>
+</div>

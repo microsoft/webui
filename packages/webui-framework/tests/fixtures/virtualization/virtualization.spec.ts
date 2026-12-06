@@ -598,4 +598,58 @@ test.describe('virtualization E2E', () => {
     expect(scaling.computedStyleCalls).toBe(0);
     expect(scaling.rectCalls).toBe(0);
   });
+
+  test('text and nested descendant ARIA attributes do not suppress generated root ARIA positions on lists or grids', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-grid') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const fixedRoot = document.querySelector('test-virtual-fixed')!.shadowRoot!;
+      const nestedVp = fixedRoot.querySelector('.aria-nested-vp') as HTMLElement;
+      const rootVp = fixedRoot.querySelector('.aria-root-vp') as HTMLElement;
+      const gridVp = document.querySelector('test-virtual-grid')!.shadowRoot!.querySelector('.aria-nested-grid') as HTMLElement;
+
+      const an0 = nestedVp.querySelector('.an-row[data-idx="0"]')!;
+      const ar0 = rootVp.querySelector('.ar-row[data-idx="0"]')!;
+      const ag0 = gridVp.querySelector('.angcell[data-idx="0"]')!;
+
+      const an0Pos = an0.getAttribute('aria-posinset');
+      const an0Set = an0.getAttribute('aria-setsize');
+      const ar0Pos = ar0.getAttribute('aria-posinset');
+      const ar0Set = ar0.getAttribute('aria-setsize');
+      const ag0Col = ag0.getAttribute('aria-colindex');
+
+      nestedVp.scrollTop = 3200; // row 100
+      gridVp.scrollLeft = 600;   // col 6
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const an100 = nestedVp.querySelector('.an-row[data-idx="100"]');
+      const scrolledGridCell = gridVp.querySelector('.angcell[data-idx="6"]');
+      return {
+        an0Pos,
+        an0Set,
+        an100Pos: an100?.getAttribute('aria-posinset') ?? null,
+        an100Set: an100?.getAttribute('aria-setsize') ?? null,
+        ar0Pos,
+        ar0Set,
+        ag0Col,
+        ag6Col: scrolledGridCell?.getAttribute('aria-colindex') ?? null,
+      };
+    });
+
+    // Nested static/dynamic aria-posinset/aria-setsize + text must NOT suppress root generation.
+    expect(res.an0Pos).toBe('1');
+    expect(res.an0Set).toBe('500');
+    expect(res.an100Pos).toBe('101');
+    expect(res.an100Set).toBe('500');
+
+    // Authored root aria-setsize="999" is preserved while root aria-posinset is still generated.
+    expect(res.ar0Set).toBe('999');
+    expect(res.ar0Pos).toBe('1');
+
+    // Nested static/dynamic aria-colindex + text must NOT suppress generated root gridcell aria-colindex.
+    expect(res.ag0Col).toBe('1');
+    expect(res.ag6Col).toBe('7');
+  });
 });

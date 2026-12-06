@@ -1,10 +1,10 @@
-.vp, .flat-vp, .flat-sparse-vp {
+.vp, .flat-vp, .flat-sparse-vp, .aria-nested-grid {
   height: 200px;
   width: 350px;
   overflow: auto;
   border: 1px solid #ccc;
 }
-.gcell, .fcell, .fscell {
+.gcell, .fcell, .fscell, .angcell {
   height: 40px;
   width: 100px;
   box-sizing: border-box;

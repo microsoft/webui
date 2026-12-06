@@ -8,11 +8,13 @@
 
 import { dotWalk } from '../element/diff.js';
 import type { RepeatKey, TemplateInstance } from '../element/types.js';
-import type { TemplateBlockMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
+import { getTemplateFragment } from '../template-content.js';
+import type { TemplateBlockMeta, TemplateMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
 import {
   CONTAINER_LIST,
   CONTAINER_TABLE_BODY,
   VIRTUAL_BASE_CSS,
+  type VirtualHostElement,
 } from './types.js';
 
 const styledRoots = new WeakSet<Node>();
@@ -180,28 +182,81 @@ export function extractItemKey(
   return fallbackIndex;
 }
 
+const ARIA_BITS: Record<string, number> = {
+  setsize: 1, posinset: 2, colindex: 4, rowindex: 8,
+};
+
+function ariaBit(n: string, p?: boolean): number {
+  const l = n.toLowerCase();
+  return l.startsWith('aria') ? ARIA_BITS[l[4] === '-' ? l.slice(5) : p ? l.slice(4) : ''] || 0 : 0;
+}
+
 /**
- * Detect whether a row/cell template explicitly authors positional ARIA
- * attributes (`1=aria-setsize`, `2=aria-posinset`, `4=aria-colindex`, `8=aria-rowindex`).
+ * Detect whether a row/cell block's root element (pre-order index `1`)
+ * explicitly authors static or dynamic positional ARIA attributes
+ * (`1=aria-setsize`, `2=aria-posinset`, `4=aria-colindex`, `8=aria-rowindex`).
+ * When `allowBranch` is true, returns `-1` for top-level `<if>` branching
+ * blocks so each rendered instance resolves its active branch's root attributes.
  */
-export function detectAuthoredAriaPosMask(meta: TemplateBlockMeta | undefined): number {
+export function detectAuthoredAriaPosMask(
+  meta: TemplateBlockMeta | undefined,
+  allowBranch?: boolean,
+): number {
   if (!meta) return 0;
-  let mask = 0;
-  if (meta.h.includes('aria-setsize')) mask |= 1;
-  if (meta.h.includes('aria-posinset')) mask |= 2;
-  if (meta.h.includes('aria-colindex')) mask |= 4;
-  if (meta.h.includes('aria-rowindex')) mask |= 8;
-  const attrs = meta.a;
-  if (attrs) {
-    for (let i = 0; i < attrs.length; i++) {
-      const name = attrs[i][0];
-      if (name === 'aria-setsize') mask |= 1;
-      else if (name === 'aria-posinset') mask |= 2;
-      else if (name === 'aria-colindex') mask |= 4;
-      else if (name === 'aria-rowindex') mask |= 8;
+  const h = meta.h;
+  const hasDoc = typeof document !== 'undefined';
+  if (allowBranch && meta.c?.length && (!h || (hasDoc && !getTemplateFragment(meta).firstElementChild))) {
+    return -1;
+  }
+  let m = 0;
+  if (hasDoc && h) {
+    const l = h.toLowerCase();
+    if (l.includes('aria-setsize') || l.includes('aria-posinset') || l.includes('aria-colindex') || l.includes('aria-rowindex')) {
+      const root = getTemplateFragment(meta).firstElementChild;
+      if (root) {
+        if (root.hasAttribute('aria-setsize')) m |= 1;
+        if (root.hasAttribute('aria-posinset')) m |= 2;
+        if (root.hasAttribute('aria-colindex')) m |= 4;
+        if (root.hasAttribute('aria-rowindex')) m |= 8;
+      }
     }
   }
-  return mask;
+  const { a, ag } = meta;
+  if (a && ag) {
+    for (let i = 0; i < ag.length; i++) {
+      const [t, s, c] = ag[i];
+      if (t !== 1) continue;
+      for (let j = 0; j < c; j++) {
+        const e = a[s + j];
+        if (e) m |= ariaBit(e[0], e[1] === 1 || e[1] >= 4);
+      }
+    }
+  }
+  return m;
+}
+
+/** Resolve the authored positional ARIA mask for a materialized row/cell instance. */
+export function resolveInstanceAriaPosMask(
+  host: VirtualHostElement,
+  instance: TemplateInstance,
+  blockMask: number,
+  fallbackFragment?: TemplateMeta,
+): number {
+  if (blockMask >= 0) return blockMask;
+  const conds = instance.conds;
+  for (let i = 0; i < conds.length; i++) {
+    const b = conds[i];
+    if (b.instance) {
+      return detectAuthoredAriaPosMask(
+        host.$block(b.blockIndex, b.instance.fragment ?? instance.fragment ?? fallbackFragment),
+      );
+    }
+  }
+  return 0;
+}
+
+function setAttrIfDiff(el: Element, k: string, v: string): void {
+  if (el.getAttribute(k) !== v) el.setAttribute(k, v);
 }
 
 export function setRowAriaPosition(
@@ -218,21 +273,14 @@ export function setRowAriaPosition(
   if (role === 'treeitem') return;
   if (tableHeaderRows >= 0 || el.localName === 'tr' || role === 'row') {
     if ((authoredMask & 8) === 0) {
-      const rowIdx = String((tableHeaderRows >= 0 ? tableHeaderRows : 0) + globalIndex + 1);
-      if (el.getAttribute('aria-rowindex') !== rowIdx) el.setAttribute('aria-rowindex', rowIdx);
+      setAttrIfDiff(el, 'aria-rowindex', String((tableHeaderRows >= 0 ? tableHeaderRows : 0) + globalIndex + 1));
     }
     return;
   }
-  if (authoredMask === 3) return;
+  if ((authoredMask & 3) === 3) return;
   if (!isListContainer && (!role || !SEMANTIC_POS_ROLES.has(role))) return;
-  if ((authoredMask & 1) === 0) {
-    const setSize = String(total);
-    if (el.getAttribute('aria-setsize') !== setSize) el.setAttribute('aria-setsize', setSize);
-  }
-  if ((authoredMask & 2) === 0) {
-    const posInSet = String(globalIndex + 1);
-    if (el.getAttribute('aria-posinset') !== posInSet) el.setAttribute('aria-posinset', posInSet);
-  }
+  if ((authoredMask & 1) === 0) setAttrIfDiff(el, 'aria-setsize', String(total));
+  if ((authoredMask & 2) === 0) setAttrIfDiff(el, 'aria-posinset', String(globalIndex + 1));
 }
 
 export function resolveNonNegativeInt(value: unknown, fallback: number): number {

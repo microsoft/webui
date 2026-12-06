@@ -20,6 +20,7 @@ import {
   moveInstanceAfter,
   moveNodeBefore,
   registerGridStrategy,
+  resolveInstanceAriaPosMask,
   setSpacerHeight,
 } from './fixed.js';
 import {
@@ -155,7 +156,9 @@ function hydrateCell(
   }, marker, boundary);
   inst.parent = binding.owner;
   const el = firstRowElement(inst);
-  if (isAriaGrid && el && (amMask & 4) === 0) setAttr(el, 'aria-colindex', String(colIdx + 1));
+  if (isAriaGrid && el && (resolveInstanceAriaPosMask(host, inst, amMask, binding.owner.fragment) & 4) === 0) {
+    setAttr(el, 'aria-colindex', String(colIdx + 1));
+  }
   return { index: globalIdx, key: extractItemKey(itemVal, keyPath, globalIdx), instance: inst, element: el };
 }
 
@@ -288,15 +291,20 @@ const gridStrategyImpl: GridStrategy = {
           row.index = g;
           if (row.instance.scope) { row.instance.scope.value = val; row.instance.scope.known = true; }
           host.$updateInstance(row.instance);
+          if (amMask < 0) row.element = firstRowElement(row.instance);
           cells.set(g, row);
         }
-        if (isAria && row.element && (amMask & 4) === 0) setAttr(row.element, 'aria-colindex', String(c + 1));
+        if (isAria && row.element && (resolveInstanceAriaPosMask(host, row.instance, amMask, binding.owner.fragment) & 4) === 0) {
+          setAttr(row.element, 'aria-colindex', String(c + 1));
+        }
         return row;
       }
       const inst = host.$createBlockInstance(binding.blockIndex, { name: binding.itemVar, value: val, parent: binding.scope, known: true }, binding.owner, parent);
       if (!inst) return null;
       const el = firstRowElement(inst);
-      if (isAria && el && (amMask & 4) === 0) setAttr(el, 'aria-colindex', String(c + 1));
+      if (isAria && el && (resolveInstanceAriaPosMask(host, inst, amMask, binding.owner.fragment) & 4) === 0) {
+        setAttr(el, 'aria-colindex', String(c + 1));
+      }
       row = { index: g, key, instance: inst, element: el };
       cells.set(g, row);
       return row;
@@ -426,7 +434,9 @@ const gridStrategyImpl: GridStrategy = {
         let cc: Node | null = null;
         visitRowCells(b, off, w, (c, cell) => {
           if (cell.element) {
-            if ((amMask & 4) === 0) setAttr(cell.element, 'aria-colindex', String(c + 1));
+            if ((resolveInstanceAriaPosMask(host, cell.instance, amMask, binding.owner.fragment) & 4) === 0) {
+              setAttr(cell.element, 'aria-colindex', String(c + 1));
+            }
             setStyle(cell.element as HTMLElement, 'gridColumnStart', String(c - minCol + 1));
           }
           cc = moveInstanceAfter(cc, w!, cell.instance);
