@@ -380,7 +380,7 @@ resources deliver the same metadata as JSON.
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
 | `sd` | Shadow DOM configuration when client-created instances attach a shadow root: `1` for a plain open shadow root (using a shared `{ mode: 'open' }` constant), or a pre-compiled `ShadowRootInit` object (`{ mode: 'open', delegatesFocus?, clonable?, serializable?, referenceTarget? }`) passed directly to `attachShadow`. Omitted for Light DOM. |
 | `re` | Root-level host events (attached to the host element; observe events targeted at the host itself plus anything bubbling to it - `composed` is required only to cross a shadow boundary). |
-| `v` | Required format `6`, shared by ordinary components and hostless sections (adds native live-property attribute kinds `4..6`). Missing or different versions are rejected. |
+| `v` | Required format `7`, shared by ordinary components and hostless sections (adds pre-compiled `ShadowRootInit` objects on `sd`; builds on v6 native live-property attribute kinds `4..6`). Missing or different versions are rejected. |
 | `tr`, `ta` | Component-level state roots and corresponding observed attributes. When `tr` is present and `ta` is absent, each uppercase ASCII letter after the first character in a root becomes a hyphen and its lowercase form. Registration validates these roots. The renderer derives names at element definition or when resolving an attribute against refreshed metadata. Irregular and non-ASCII mappings use explicit `ta`. |
 | `d` | Sorted direct ordinary resource dependencies. Absence is empty. Route activation and nested lazy edges are excluded. |
 | `f`, `o` | External section resource identity and owning template. These sections have no component host or DOM mode of their own. |
@@ -472,7 +472,7 @@ capability boundaries, and partial-stream ownership.
 
 ### Condition references
 
-Template metadata version `6` stores conditions as `[plan, paths]`. The compiler interns operand paths
+Template metadata version `7` stores conditions as `[plan, paths]`. The compiler interns operand paths
 into `paths`, which also drives the reactive path index. Boolean literals
 (`true` and `false`) do not contribute hydration roots. `[0]` tests the
 truthiness of the first path and `[1]` negates it. A single non-negated comparison

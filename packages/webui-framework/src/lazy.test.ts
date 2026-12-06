@@ -77,7 +77,7 @@ function pack(owner: string, extra: Record<string, unknown> = {}): Record<string
     styleInventory: '',
     required: [id],
     bits: { [id]: 1 },
-    templates: { [id]: { v: 6, f: id, o: owner, e: 1, h: '<p></p>', c: [[[[0], ['open']], -1, [0, 0]]], b: [{ h: '<i></i>' }] } },
+    templates: { [id]: { v: 7, f: id, o: owner, e: 1, h: '<p></p>', c: [[[[0], ['open']], -1, [0, 0]]], b: [{ h: '<i></i>' }] } },
     ...extra,
   };
 }
@@ -135,7 +135,7 @@ test('the core needs lazy.js and the runtime owns hostless fragments and their b
   await import('./lazy-entry.js');
   runtime = await import('./lazy-runtime.js');
   const id = region('app-shell');
-  const meta: TemplateMeta = { v: 6, f: id, o: 'app-shell', e: 1, h: '<p></p>', b: [{ h: '<span></span>' }] };
+  const meta: TemplateMeta = { v: 7, f: id, o: 'app-shell', e: 1, h: '<p></p>', b: [{ h: '<span></span>' }] };
   (browser.__webui.templates ??= {})[id] = meta;
   assert.equal(contract.requireLazyFragment(id, 'app-shell'), meta);
   assert.equal(contract.lazyBlockOwner(meta), meta);
@@ -178,13 +178,13 @@ test('invalid or failed packs reject with guidance and the next load retries', a
 test('templates the page already owns are neither replaced nor re-executed', async () => {
   const id = region('shared-owner');
   const url = '_webui/packs/shared-owner.0003.json';
-  const owned: TemplateMeta = { v: 6, h: '<b>page</b>' };
+  const owned: TemplateMeta = { v: 7, h: '<b>page</b>' };
   registry()['shared-card'] = owned;
   const scriptCount = scripts.length;
   const base = pack('shared-owner');
   serve(url, {
     ...base,
-    templates: { ...base.templates as object, 'shared-card': { v: 6, h: '<b>pack</b>' } },
+    templates: { ...base.templates as object, 'shared-card': { v: 7, h: '<b>pack</b>' } },
   });
   await runtime.load(id, url);
   assert.equal(registry()['shared-card'], owned);
@@ -195,7 +195,7 @@ test('templates the page already owns are neither replaced nor re-executed', asy
 test('templates only the template cache holds are registered again before their bits merge', async () => {
   const id = region('cached-owner');
   const url = '_webui/packs/cached-owner.0014.json';
-  const cached: TemplateMeta = { v: 6, h: '<b>cached</b>' };
+  const cached: TemplateMeta = { v: 7, h: '<b>cached</b>' };
   const retained: string[] = [];
   (browser as unknown as Window).__webuiRetainTemplate = (tag: string): TemplateMeta | undefined => {
     if (tag !== 'cached-card') return undefined;
@@ -206,7 +206,7 @@ test('templates only the template cache holds are registered again before their 
   const base = pack('cached-owner');
   serve(url, {
     ...base,
-    templates: { ...base.templates as object, 'cached-card': { v: 6, h: '<b>pack</b>' } },
+    templates: { ...base.templates as object, 'cached-card': { v: 7, h: '<b>pack</b>' } },
   });
   await runtime.load(id, url);
   assert.deepEqual(retained, ['cached-card']);
@@ -262,7 +262,7 @@ test('never-opened packs stay warm; closing releases only the root, not ordinary
   const base = pack('policy-owner');
   const templates = { ...base.templates as Record<string, TemplateMeta> };
   templates[id] = { ...templates[id], d: [child] };
-  templates[child] = { v: 6, h: '<p>shared</p>' };
+  templates[child] = { v: 7, h: '<p>shared</p>' };
   serve(url, { ...base, templates, required: [id, child], inventory: '06', bits: { [id]: 1, [child]: 2 } });
   const saved = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
   Object.defineProperty(globalThis, 'customElements', { configurable: true, value: { get: () => true } });
@@ -297,7 +297,7 @@ test('intent prefetches the waiting regions of every owner on the event path onc
   serve(url, pack('intent-owner'));
   requests.length = 0;
   const template: TemplateMeta = {
-    v: 6,
+    v: 7,
     h: '',
     c: [lazyCondition(id, 1), lazyCondition(demand, 4)],
     b: [{ h: '', c: [lazyCondition(nested, 1)] }],
@@ -325,7 +325,7 @@ test('idle and eager triggers prefetch at low priority after startup unless the 
   serve(eagerUrl, pack('eager-owner'));
   requests.length = 0;
   runtime.blockOwner({
-    v: 6,
+    v: 7,
     h: '',
     c: [lazyCondition(idleId, 2), lazyCondition(eagerId, 3)],
     lp: { [idleId]: idleUrl, [eagerId]: eagerUrl },
@@ -347,7 +347,7 @@ test('idle and eager triggers prefetch at low priority after startup unless the 
   assert.equal(registry()[eagerId], undefined);
   requests.length = 0;
   runtime.blockOwner({
-    v: 6,
+    v: 7,
     h: '',
     c: [lazyCondition(eagerId, 3)],
     lp: { [eagerId]: eagerUrl },
@@ -363,7 +363,7 @@ test('idle and eager triggers prefetch at low priority after startup unless the 
     const saver = region('saver-owner');
     const saverMore = region('saver-owner', 1);
     runtime.blockOwner({
-      v: 6,
+      v: 7,
       h: '',
       c: [lazyCondition(saver, 2), lazyCondition(saverMore, 3)],
       lp: { [saver]: '_webui/packs/saver-owner.0009.json', [saverMore]: '_webui/packs/saver-owner.0010.json' },
@@ -738,7 +738,7 @@ test('the element waits for a closed region condition and never mounts into a di
   const host = Object.assign(Object.create(TemplateElement.prototype) as object, {
     localName: 'glue-owner',
     isConnected: true,
-    $meta: { v: 6, h: '', lp: { [id]: url } } as TemplateMeta,
+    $meta: { v: 7, h: '', lp: { [id]: url } } as TemplateMeta,
   }) as import('./lazy-runtime.js').LazyHost & {
     $meta?: TemplateMeta;
     $whenRendered(): Promise<void>;
@@ -768,7 +768,7 @@ test('the element joins an installing pack instead of mounting before its resour
     const host = Object.assign(Object.create(TemplateElement.prototype) as object, {
       localName: 'join-owner',
       isConnected: true,
-      $meta: { v: 6, h: '', lp: { [id]: url } } as TemplateMeta,
+      $meta: { v: 7, h: '', lp: { [id]: url } } as TemplateMeta,
     }) as unknown as import('./lazy-runtime.js').LazyHost;
     // Detached bindings never mount, so the core needs no DOM here.
     const first = bindingFor(id, true);

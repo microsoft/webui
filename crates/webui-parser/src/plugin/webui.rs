@@ -497,7 +497,7 @@ fn append_render_policy(template_json: &mut String, policy: &ComponentRenderPoli
 
 // ── Compiled template generation ───────────────────────────────────
 
-const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":6";
+const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":7";
 const TEXT_MARKER_PREFIX: &str = "<!--t:";
 const TEXT_MARKER_SUFFIX: &str = "-->";
 const MIN_TEXT_MARKER_DIGITS: usize = 1;
@@ -3951,7 +3951,7 @@ mod tests {
             regular.contains(r#""tr":["displayValue","title","dataURL"]"#),
             "{regular}"
         );
-        assert!(regular.contains(r#""v":6"#), "{regular}");
+        assert!(regular.contains(r#""v":7"#), "{regular}");
         assert!(!regular.contains(r#""ta":"#), "{regular}");
         let irregular = super::generate_compiled_template(
             "irregular-roots",
@@ -3961,7 +3961,7 @@ mod tests {
             irregular.contains(r#""ta":["display-value","readonly"]"#),
             "{irregular}"
         );
-        assert!(irregular.contains(r#""v":6"#), "{irregular}");
+        assert!(irregular.contains(r#""v":7"#), "{irregular}");
         Ok(())
     }
 
@@ -4188,10 +4188,10 @@ mod tests {
                 .template_json
                 .as_str()
         };
-        assert!(metadata("x-parent").contains(r#""v":6"#));
+        assert!(metadata("x-parent").contains(r#""v":7"#));
         assert!(metadata("x-parent").contains(r#""d":["x-child","x-leaf"]"#));
         assert!(metadata("x-child").contains(r#""d":["x-grandchild"]"#));
-        assert!(metadata("x-leaf").contains(r#""v":6"#));
+        assert!(metadata("x-leaf").contains(r#""v":7"#));
         assert!(!metadata("x-leaf").contains(r#""d":"#));
     }
 

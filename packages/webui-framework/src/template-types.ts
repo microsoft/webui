@@ -137,7 +137,7 @@ export interface TemplateBlockMeta {
   eg?: CompiledEventGroupMeta[];
 }
 
-export const TEMPLATE_META_VERSION = 6;
+export const TEMPLATE_META_VERSION = 7;
 
 /**
  * Pre-compiled `ShadowRootInit` dictionary emitted by the compiler whenever a
