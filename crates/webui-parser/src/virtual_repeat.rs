@@ -221,7 +221,7 @@ fn collect_raw_virtual_attrs<'a>(tag: &Tag<'a>) -> RawVirtualAttrs<'a> {
                 raw.saw_any = true;
                 raw.overscan = Some(attr.value);
             }
-            name if name.starts_with("virtual-") => {
+            name if name.starts_with("virtual-") || name.starts_with("@virtual-") => {
                 raw.saw_any = true;
                 if raw.unknown.is_none() {
                     raw.unknown = Some(name);
@@ -899,10 +899,34 @@ fn is_pure_flat_tag(tag: &Tag<'_>) -> bool {
     true
 }
 
-/// Count direct `<td>`/`<th>` cells inside the first `<tr>` in `body` (or `<thead>`).
-pub(crate) fn count_first_tr_cells(html: &str) -> u32 {
+#[inline]
+fn update_table_scan_skip_depth(tag: &Tag<'_>, skip_for: bool, skip_depth: &mut u32) -> bool {
+    let is_skip = tag.name.eq_ignore_ascii_case("table")
+        || tag.name.eq_ignore_ascii_case("template")
+        || (skip_for && tag.name.eq_ignore_ascii_case("for"));
+    if is_skip {
+        if tag.closing {
+            *skip_depth = skip_depth.saturating_sub(1);
+        } else if !tag.self_closing {
+            *skip_depth = skip_depth.saturating_add(1);
+        }
+        return true;
+    }
+    *skip_depth > 0
+}
+
+#[inline]
+fn parse_positive_u32_attr(tag: &Tag<'_>, name: &str) -> u32 {
+    tag.attr(name)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1)
+}
+
+fn count_first_tr_cells_impl(html: &str, skip_for: bool) -> u32 {
     let bytes = html.as_bytes();
     let mut i = 0usize;
+    let mut skip_depth = 0u32;
     let mut in_tr = false;
     let mut cols = 0u32;
     while i < bytes.len() {
@@ -921,54 +945,68 @@ pub(crate) fn count_first_tr_cells(html: &str) -> u32 {
             i += 1;
             continue;
         };
+        i += tag.close + 1;
+        if update_table_scan_skip_depth(&tag, skip_for, &mut skip_depth) {
+            continue;
+        }
         if !in_tr {
-            if !tag.closing && tag.name.eq_ignore_ascii_case("tr") {
+            if !tag.closing && !tag.self_closing && tag.name.eq_ignore_ascii_case("tr") {
                 in_tr = true;
             }
-        } else if tag.closing && tag.name.eq_ignore_ascii_case("tr") {
-            break;
+        } else if tag.name.eq_ignore_ascii_case("tr") {
+            if cols > 0 {
+                break;
+            }
+            in_tr = !tag.closing && !tag.self_closing;
         } else if !tag.closing
             && (tag.name.eq_ignore_ascii_case("td") || tag.name.eq_ignore_ascii_case("th"))
         {
-            let span = tag
-                .attr("colspan")
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(1);
-            cols = cols.saturating_add(span);
+            cols = cols.saturating_add(parse_positive_u32_attr(&tag, "colspan"));
         }
-        i += tag.close + 1;
     }
     cols
 }
 
-/// Count columns from `<colgroup>` or `<thead>` inside a `<table>` body slice.
+/// Count direct `<td>`/`<th>` cells inside the first non-empty outer `<tr>` in
+/// `html`, skipping nested `<table>` and `<template>` subtrees.
+pub(crate) fn count_first_tr_cells(html: &str) -> u32 {
+    count_first_tr_cells_impl(html, false)
+}
+
+/// Count columns from static `<thead>`/row cells or `<colgroup>` inside a
+/// `<table>` body slice, skipping nested `<table>`, `<template>`, and `<for>`.
 pub(crate) fn count_table_header_cols(table_inner: &str) -> u32 {
-    let from_tr = count_first_tr_cells(table_inner);
+    let from_tr = count_first_tr_cells_impl(table_inner, true);
     if from_tr > 0 {
         return from_tr;
     }
     let bytes = table_inner.as_bytes();
     let mut i = 0usize;
+    let mut skip_depth = 0u32;
     let mut cols = 0u32;
     while i < bytes.len() {
         if bytes[i] != b'<' {
             i += 1;
             continue;
         }
+        if table_inner[i..].starts_with("<!--") {
+            let Some(end) = table_inner[i..].find("-->") else {
+                break;
+            };
+            i += end + 3;
+            continue;
+        }
         let Some(tag) = parse_tag(&table_inner[i..]) else {
             i += 1;
             continue;
         };
-        if !tag.closing && tag.name.eq_ignore_ascii_case("col") {
-            let span = tag
-                .attr("span")
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(1);
-            cols = cols.saturating_add(span);
-        }
         i += tag.close + 1;
+        if update_table_scan_skip_depth(&tag, true, &mut skip_depth) {
+            continue;
+        }
+        if !tag.closing && tag.name.eq_ignore_ascii_case("col") {
+            cols = cols.saturating_add(parse_positive_u32_attr(&tag, "span"));
+        }
     }
     cols
 }
@@ -1040,7 +1078,7 @@ fn missing_sizing_error(owner: &str) -> Diagnostic {
 #[inline(never)]
 fn unknown_virtual_attr_error(owner: &str, name: &str) -> Diagnostic {
     Diagnostic::error(format!("unknown virtualization attribute '{name}' on <for>"))
-        .code(codes::MISSING_VIRTUAL_SIZING)
+        .code(codes::UNKNOWN_VIRTUAL_ATTRIBUTE)
         .component(owner)
         .element("for")
         .snippet(name)
@@ -1399,6 +1437,15 @@ mod tests {
             r#"<div><for each="x in xs" virtual-anchor="end"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
             codes::MISSING_VIRTUAL_SIZING,
         );
+        // unknown-virtual-attribute (even when a valid sizing attr is present)
+        expect_diag_code(
+            r#"<div><for each="x in xs" virtual-row-size="40" virtual-overscann="4"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
+            codes::UNKNOWN_VIRTUAL_ATTRIBUTE,
+        );
+        expect_diag_code(
+            r#"<div><for each="x in xs" virtual-row-size="40" @virtual-ranges="{onRange(e)}"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
+            codes::UNKNOWN_VIRTUAL_ATTRIBUTE,
+        );
         // invalid-virtual-size (zero, negative, percent, unknown unit)
         expect_diag_code(
             r#"<div><for each="x in xs" virtual-row-size="0"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
@@ -1559,6 +1606,70 @@ mod tests {
         let list_cond = r#"<ul><if condition="ready"><for each="item in items" virtual-row-size="32"><li key="{{item.id}}">{{item.name}}</li></for></if></ul>"#;
         let list_meta = generate_compiled_template("cond-list", list_cond).expect("list ok");
         assert!(list_meta.contains(r#""ck":1"#), "{list_meta}");
+    }
+
+    #[test]
+    fn nested_table_cells_do_not_inflate_outer_spacer_colspan() {
+        let cases = [
+            // Single outer <th> containing a nested <table><tr><td>...</td></tr></table> -> colspan 1.
+            (
+                "nested-one-col",
+                r##"<div id="sc"><table><thead><tr><th><table><tr><td>inner</td></tr></table></th></tr></thead><tbody><for each="r in rows" virtual-row-size="36" virtual-scroll-root="#sc"><tr key="{{r.id}}"><td>{{r.a}}</td></tr></for></tbody></table></div>"##,
+                1u32,
+            ),
+            // Nested table inside first <th> must not terminate outer <tr> before second <th> -> colspan 2.
+            (
+                "nested-two-col",
+                r##"<div id="sc"><table><thead><tr><th><table><tr><td>a</td><td>b</td></tr></table></th><th>Second</th></tr></thead><tbody><for each="r in rows" virtual-row-size="36" virtual-scroll-root="#sc"><tr key="{{r.id}}"><td>{{r.a}}</td><td>{{r.b}}</td></tr></for></tbody></table></div>"##,
+                2u32,
+            ),
+            // Nested table inside <caption> must be ignored so outer <colgroup> wins -> colspan 3.
+            (
+                "nested-caption-colgroup",
+                r##"<div id="sc"><table><caption><table><colgroup><col span="5"></colgroup><tr><td>cap</td></tr></table></caption><colgroup><col span="3"></colgroup><tbody><for each="r in rows" virtual-row-size="36" virtual-scroll-root="#sc"><tr key="{{r.id}}"><td>{{r.a}}</td><td>{{r.b}}</td><td>{{r.c}}</td></tr></for></tbody></table></div>"##,
+                3u32,
+            ),
+            // No <thead>/<colgroup>: row fallback must ignore nested table inside <td> -> colspan 2.
+            (
+                "nested-row-fallback",
+                r##"<div id="sc"><table><tbody><for each="r in rows" virtual-row-size="36" virtual-scroll-root="#sc"><tr key="{{r.id}}"><td><table><tr><td>sub1</td><td>sub2</td></tr></table></td><td>{{r.b}}</td></tr></for></tbody></table></div>"##,
+                2u32,
+            ),
+        ];
+
+        for (name, template, expected_cols) in cases {
+            let meta = generate_compiled_template(name, template).expect("client meta ok");
+            let expected_tc = format!(r#""tc":{expected_cols}"#);
+            assert!(
+                meta.contains(&expected_tc),
+                "{name}: expected {expected_tc} in client meta: {meta}"
+            );
+
+            let mut parser =
+                HtmlParser::with_plugin(Box::new(crate::plugin::webui::WebUIParserPlugin::new()));
+            parser
+                .component_registry
+                .register_component(ComponentRegistration::new(name, template, None, true))
+                .expect("register ok");
+            parser
+                .parse("index.html", &format!("<{name}></{name}>"))
+                .expect("ssr parse ok");
+            let records = parser.into_fragment_records();
+            let ssr_cols = records[name]
+                .fragments
+                .iter()
+                .find_map(|frag| match frag.fragment.as_ref() {
+                    Some(Fragment::ForLoop(for_frag)) => {
+                        for_frag.virtual_config.as_ref().map(|v| v.table_cols)
+                    }
+                    _ => None,
+                })
+                .expect("expected virtual for fragment");
+            assert_eq!(
+                ssr_cols, expected_cols,
+                "{name}: SSR table_cols diverged from expected {expected_cols}"
+            );
+        }
     }
 
     #[test]

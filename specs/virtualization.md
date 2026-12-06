@@ -364,7 +364,8 @@ at build time with source-located diagnostics and actionable `help:` lines
 | Diagnostic code | Condition |
 | --- | --- |
 | `conflicting-virtual-sizing` | Both `virtual-row-size` and `virtual-estimate-size` are authored on the same `<for>`. |
-| `missing-virtual-sizing` | Any `virtual-*` attribute or `@virtual-range` is present without `virtual-row-size` or `virtual-estimate-size`. |
+| `missing-virtual-sizing` | Any supported `virtual-*` attribute or `@virtual-range` is present without `virtual-row-size` or `virtual-estimate-size`. |
+| `unknown-virtual-attribute` | An unrecognized `virtual-*` or `@virtual-*` attribute is authored on `<for>`. |
 | `invalid-virtual-size` | `virtual-row-size`, `virtual-estimate-size`, or `virtual-column-size` is not a positive finite CSS length literal (bare `px` number or supported unit like `px`, `rem`, `em`, `lh`, `vh`; rejects `<= 0`, `%`, unknown units, or dynamic `{{...}}`). |
 | `missing-virtual-key` | A virtualized `<for>` lacks compiler-only `key="..."` on its first concrete child (or consistent `key="..."` expressions across mutually exclusive top-level `<if>` branches). |
 | `invalid-virtual-scroll-root` | `virtual-scroll-root` is dynamic, empty, neither `"window"` nor `#<id>`, or `#<id>` does not match a static ancestor element in the same template section. |

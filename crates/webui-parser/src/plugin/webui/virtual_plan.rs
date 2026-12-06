@@ -268,7 +268,9 @@ fn count_fragment_table_cols(children: &[FragmentNode]) -> u32 {
             }
         } else if el.tag_name.eq_ignore_ascii_case("col") {
             col_span_sum = col_span_sum.saturating_add(attr_positive_u32(el, "span").unwrap_or(1));
-        } else {
+        } else if !el.tag_name.eq_ignore_ascii_case("table")
+            && !el.tag_name.eq_ignore_ascii_case("template")
+        {
             pending.extend(el.children.iter().rev());
         }
     }

@@ -81,7 +81,9 @@ pub mod codes {
     pub const CONFLICTING_VIRTUAL_SIZING: &str = "conflicting-virtual-sizing";
     /// `<for>` has `virtual-*` or `@virtual-range` without `virtual-row-size` or `virtual-estimate-size`.
     pub const MISSING_VIRTUAL_SIZING: &str = "missing-virtual-sizing";
-    /// A `virtual-*-size` attribute is not a positive finite CSS pixel literal.
+    /// `<for>` has an unrecognized `virtual-*` or `@virtual-*` attribute.
+    pub const UNKNOWN_VIRTUAL_ATTRIBUTE: &str = "unknown-virtual-attribute";
+    /// A `virtual-*-size` attribute is not a positive finite CSS length literal.
     pub const INVALID_VIRTUAL_SIZE: &str = "invalid-virtual-size";
     /// A virtualized `<for>` lacks a compiler-only `key` attribute on its row element.
     pub const MISSING_VIRTUAL_KEY: &str = "missing-virtual-key";
