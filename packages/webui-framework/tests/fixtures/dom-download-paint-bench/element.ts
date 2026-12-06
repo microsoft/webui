@@ -4,11 +4,12 @@
 /**
  * DOM Download + Paint time benchmark fixture.
  *
- * Renders repeated Shadow DOM custom elements (`test-paint-card`), each with
- * an external stylesheet link and an in-DOM lightweight marker element
- * (`perf-paint-mark`). Each marker stays connected (`display: none`, never
- * removed so SSR hydration element ordinals remain intact), waits for any
- * pending shadow-root stylesheet links, and stamps a `performance.mark` inside
+ * Renders repeated custom elements (`test-paint-card`) across both SSR and
+ * pure-CSR modes, and across DOM (`shadow` / `light`) and CSS (`link` / `style`)
+ * modes. Each card includes an in-DOM lightweight marker element
+ * (`perf-paint-mark`) that stays connected (`display: none`, never removed so
+ * SSR hydration element ordinals remain intact), waits for any pending
+ * stylesheet links, and stamps a `performance.mark` inside
  * `requestAnimationFrame(() => setTimeout(..., 0))`.
  *
  * Once all expected component marks fire, overall "DOM Download + Paint time"
@@ -21,7 +22,7 @@ import '../../../src/styles-entry.js';
 import { WebUIElement, attr, observable } from '../../../src/index.js';
 
 const MARK_PREFIX = 'dom-download-paint:';
-const INITIAL_CARD_COUNT = 40;
+const CARD_COUNT = 40;
 
 interface CardItem {
   cid: string;
@@ -30,6 +31,8 @@ interface CardItem {
 }
 
 interface DomDownloadPaintSummary {
+  mode: 'ssr' | 'csr';
+  ssrInitialElementCount: number;
   expectedCount: number;
   markedCount: number;
   responseEndMs: number;
@@ -41,26 +44,30 @@ interface DomDownloadPaintSummary {
   marks: Record<string, number>;
 }
 
-interface CsrBatchSummary {
-  count: number;
-  startMs: number;
-  lastMarkMs: number;
-  paintMs: number;
-}
-
 interface BenchWindow extends Window {
   __domDownloadPaintMarks?: Record<string, number>;
   __domDownloadPaintSummary?: DomDownloadPaintSummary;
-  __domDownloadPaintCsrBatch?: CsrBatchSummary;
-  __runCsrPaintBatch?: (count: number) => void;
 }
 
 const benchWindow = window as BenchWindow;
 const marks: Record<string, number> = (benchWindow.__domDownloadPaintMarks = {});
 
-let csrPendingIds: Set<string> | null = null;
-let csrStartMs = 0;
+const ssrInitialElementCount = document.querySelectorAll('test-paint-feed, test-paint-card').length;
+const renderMode: 'ssr' | 'csr' = ssrInitialElementCount > 0 ? 'ssr' : 'csr';
 let observedFcpMs = 0;
+
+function buildCards(count: number): CardItem[] {
+  const items: CardItem[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const n = i + 1;
+    items[i] = {
+      cid: `card-${String(n).padStart(2, '0')}`,
+      heading: `Card ${n}`,
+      summary: `Client-rendered item ${n}`,
+    };
+  }
+  return items;
+}
 
 function readNavigationResponseEnd(): number {
   const nav = performance.getEntriesByType('navigation')[0] as
@@ -110,23 +117,25 @@ function recordComponentMark(markId: string): void {
   marks[markId] = markTime;
 
   if (!benchWindow.__domDownloadPaintSummary) {
-    let initialMarked = 0;
+    let marked = 0;
     let firstMark = Number.POSITIVE_INFINITY;
     let lastMark = 0;
     for (const [id, ts] of Object.entries(marks)) {
       if (!id.startsWith('card-')) continue;
-      initialMarked += 1;
+      marked += 1;
       if (ts < firstMark) firstMark = ts;
       if (ts > lastMark) lastMark = ts;
     }
-    if (initialMarked >= INITIAL_CARD_COUNT) {
+    if (marked >= CARD_COUNT) {
       const responseEndMs = readNavigationResponseEnd();
       const firstContentfulPaintMs = readFirstContentfulPaint();
       const domDownloadPaintMs = Math.max(lastMark, firstContentfulPaintMs);
       performance.mark('dom-download-paint:complete');
       benchWindow.__domDownloadPaintSummary = {
-        expectedCount: INITIAL_CARD_COUNT,
-        markedCount: initialMarked,
+        mode: renderMode,
+        ssrInitialElementCount,
+        expectedCount: CARD_COUNT,
+        markedCount: marked,
         responseEndMs,
         firstContentfulPaintMs,
         firstComponentMarkMs: firstMark,
@@ -137,31 +146,15 @@ function recordComponentMark(markId: string): void {
       };
     }
   }
-
-  if (csrPendingIds && csrPendingIds.delete(markId) && csrPendingIds.size === 0) {
-    let lastCsrMark = 0;
-    let csrCount = 0;
-    for (const [id, ts] of Object.entries(marks)) {
-      if (!id.startsWith('csr-')) continue;
-      csrCount += 1;
-      if (ts > lastCsrMark) lastCsrMark = ts;
-    }
-    benchWindow.__domDownloadPaintCsrBatch = {
-      count: csrCount,
-      startMs: csrStartMs,
-      lastMarkMs: lastCsrMark,
-      paintMs: Math.max(0, lastCsrMark - csrStartMs),
-    };
-    csrPendingIds = null;
-  }
 }
 
-function waitForShadowStylesheets(root: Node, done: () => void): void {
-  if (!(root instanceof ShadowRoot)) {
+function waitForRootStylesheets(root: Node, done: () => void): void {
+  // Support both ShadowRoot (11) and Document (9) across Shadow DOM and Light DOM modes.
+  if (root.nodeType !== 11 && root.nodeType !== 9) {
     done();
     return;
   }
-  const links = root.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]');
+  const links = (root as ParentNode).querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]');
   const pending: HTMLLinkElement[] = [];
   for (let i = 0; i < links.length; i++) {
     const link = links[i];
@@ -187,8 +180,8 @@ function waitForShadowStylesheets(root: Node, done: () => void): void {
 
 /**
  * Lightweight paint-completion marker element placed inside each repeated
- * custom element's shadow root. Stays in the DOM with `display: none` so SSR
- * hydration element ordinals are never shifted.
+ * custom element. Stays in the DOM with `display: none` so SSR hydration
+ * element ordinals are never shifted.
  */
 class PerfPaintMark extends HTMLElement {
   static observedAttributes = ['mark-id'];
@@ -211,7 +204,7 @@ class PerfPaintMark extends HTMLElement {
     const markId = this.getAttribute('mark-id');
     if (!markId) return;
     this.scheduled = true;
-    waitForShadowStylesheets(this.getRootNode(), () => {
+    waitForRootStylesheets(this.getRootNode(), () => {
       requestAnimationFrame(() => {
         setTimeout(() => {
           recordComponentMark(markId);
@@ -237,30 +230,12 @@ TestPaintCard.define('test-paint-card');
 
 export class TestPaintFeed extends WebUIElement {
   @observable cards: CardItem[] = [];
-
-  appendBatch(count: number): void {
-    const added: CardItem[] = [];
-    const nextIds = new Set<string>();
-    for (let i = 1; i <= count; i++) {
-      const cid = `csr-${String(i).padStart(2, '0')}`;
-      nextIds.add(cid);
-      added.push({
-        cid,
-        heading: `Client Card ${i}`,
-        summary: `Dynamically appended item ${i}`,
-      });
-    }
-    benchWindow.__domDownloadPaintCsrBatch = undefined;
-    csrPendingIds = nextIds;
-    csrStartMs = performance.now();
-    this.cards = [...this.cards, ...added];
-  }
 }
 
 TestPaintFeed.define('test-paint-feed');
 
-benchWindow.__runCsrPaintBatch = (count: number): void => {
-  const feed = document.querySelector('test-paint-feed') as TestPaintFeed | null;
-  if (!feed) throw new Error('test-paint-feed not found');
-  feed.appendBatch(count);
-};
+if (renderMode === 'csr') {
+  const feed = document.createElement('test-paint-feed') as TestPaintFeed;
+  feed.cards = buildCards(CARD_COUNT);
+  document.body.appendChild(feed);
+}

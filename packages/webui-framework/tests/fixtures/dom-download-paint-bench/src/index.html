@@ -5,6 +5,8 @@
   <title>DOM Download + Paint Time Bench Fixture</title>
 </head>
 <body>
-  <test-paint-feed></test-paint-feed>
+  <if condition="ssr">
+    <test-paint-feed></test-paint-feed>
+  </if>
 </body>
 </html>

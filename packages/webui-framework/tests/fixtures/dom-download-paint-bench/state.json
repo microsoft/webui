@@ -1,4 +1,5 @@
 {
+  "ssr": true,
   "cards": [
     { "cid": "card-01", "heading": "Card 1", "summary": "Initial server-rendered item 1" },
     { "cid": "card-02", "heading": "Card 2", "summary": "Initial server-rendered item 2" },
