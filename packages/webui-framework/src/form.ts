@@ -173,18 +173,13 @@ export class WebUIFormElement extends WebUIElement {
 
   /**
    * Set or clear a custom validation error message. Stored separately from
-   * constraint flags so subsequent `$setValidity()` updates never wipe out an
-   * active custom message, and updated messages immediately supersede stale
-   * `validationMessage` values.
+   * subclass `$setValidity()` flags so subsequent `$setValidity()` updates
+   * never wipe out an active custom message, clearing via `setCustomValidity('')`
+   * preserves active `$setValidity()` flags (including subclass `customError`),
+   * and updated messages immediately supersede stale `validationMessage` values.
    */
   setCustomValidity(message: string): void {
-    const next = String(message);
-    if (next === '' && this.#validityFlags?.customError) {
-      delete this.#validityFlags.customError;
-      this.#validityFlags = extractValidityFlags(this.#validityFlags);
-      if (!this.#validityFlags) this.#validityMessage = undefined;
-    }
-    this.#customValidity = next;
+    this.#customValidity = String(message);
     this.#applyValidity();
   }
 
@@ -271,9 +266,12 @@ export class WebUIFormElement extends WebUIElement {
 
   /**
    * Update constraint validity flags, message, and optional anchor.
-   * Automatically clears validity when `this.isDisabled` is `true`, preserves
-   * any active `setCustomValidity()` message, and validates anchor containment
-   * so detached or pre-hydration anchors never throw `NotFoundError`.
+   * Requires a non-empty `message` whenever any flag in `flags` is `true`
+   * (matching `ElementInternals.setValidity()`), throwing `TypeError` before
+   * mutating internal state if omitted or empty. Automatically clears validity
+   * when `this.isDisabled` is `true`, preserves any active `setCustomValidity()`
+   * message, and validates anchor containment so detached or pre-hydration
+   * anchors never throw `NotFoundError`.
    */
   protected $setValidity(
     flags?: ValidityStateFlags,
@@ -281,8 +279,16 @@ export class WebUIFormElement extends WebUIElement {
     anchor?: HTMLElement,
   ): void {
     const copied = extractValidityFlags(flags);
+    const text = copied
+      ? (message === undefined ? '' : String(message))
+      : undefined;
+    if (copied && text === '') {
+      throw new TypeError(
+        'WebUIFormElement.$setValidity() requires a non-empty message when any validity flag is true.',
+      );
+    }
     this.#validityFlags = copied;
-    this.#validityMessage = copied ? (message ?? '') : undefined;
+    this.#validityMessage = text;
     if (anchor !== undefined) this.#validityAnchor = anchor;
     this.#applyValidity();
   }

@@ -674,6 +674,76 @@ describe('WebUIFormElement — $setFormValue, $setValidity, setCustomValidity, $
     assert.equal(el.validationMessage, '');
   });
 
+  test('setCustomValidity("") preserves subclass $setValidity({ customError: true }) errors', () => {
+    class ServerValidatedControl extends WebUIFormElement {
+      updateValidity(flags?: ValidityStateFlags, message?: string): void {
+        this.$setValidity(flags, message);
+      }
+    }
+
+    const el = new ServerValidatedControl();
+    el.updateValidity({ customError: true }, 'Server says no');
+    assert.equal(el.validity.customError, true);
+    assert.equal(el.validity.valid, false);
+    assert.equal(el.validationMessage, 'Server says no');
+
+    // Clearing external custom validity must NOT clear subclass $setValidity flags.
+    el.setCustomValidity('');
+    assert.equal(el.validity.customError, true);
+    assert.equal(el.validity.valid, false);
+    assert.equal(el.validationMessage, 'Server says no');
+
+    // External setCustomValidity overrides while active, then restores subclass message when cleared.
+    el.setCustomValidity('External override');
+    assert.equal(el.validationMessage, 'External override');
+    el.setCustomValidity('');
+    assert.equal(el.validity.customError, true);
+    assert.equal(el.validity.valid, false);
+    assert.equal(el.validationMessage, 'Server says no');
+
+    // Only the subclass clearing via $setValidity({}) clears its condition.
+    el.updateValidity({});
+    assert.equal(el.validity.valid, true);
+    assert.equal(el.validationMessage, '');
+  });
+
+  test('$setValidity rejects non-empty flags without a message before mutating state', () => {
+    class StrictValidityControl extends WebUIFormElement {
+      updateValidity(flags?: ValidityStateFlags, message?: string, anchor?: HTMLElement): void {
+        this.$setValidity(flags, message, anchor);
+      }
+    }
+
+    const el = new StrictValidityControl();
+    el.updateValidity({ tooShort: true }, 'Too short');
+
+    // Missing or empty message throws TypeError and preserves prior state cleanly.
+    assert.throws(() => el.updateValidity({ valueMissing: true }), TypeError);
+    assert.throws(() => el.updateValidity({ valueMissing: true }, ''), TypeError);
+    assert.equal(el.validity.tooShort, true);
+    assert.equal(el.validity.valueMissing, false);
+    assert.equal(el.validationMessage, 'Too short');
+
+    // Also throws before mutating when disabled or when setCustomValidity is active,
+    // so re-enabling or clearing custom validity later cannot re-throw.
+    el.formDisabledCallback(true);
+    assert.throws(() => el.updateValidity({ valueMissing: true }), TypeError);
+    el.formDisabledCallback(false);
+    assert.equal(el.validity.tooShort, true);
+    assert.equal(el.validationMessage, 'Too short');
+
+    el.setCustomValidity('External error');
+    assert.throws(() => el.updateValidity({ valueMissing: true }, ''), TypeError);
+    el.setCustomValidity('');
+    assert.equal(el.validity.tooShort, true);
+    assert.equal(el.validationMessage, 'Too short');
+
+    // Valid flags (empty or all false) still allow omitted or empty message.
+    el.updateValidity({});
+    assert.equal(el.validity.valid, true);
+    assert.equal(el.validationMessage, '');
+  });
+
   test('$setValidity snapshots live ValidityState prototype getters and clears/restores across disabled toggles', () => {
     class NativeMirrorControl extends WebUIFormElement {
       mirror(state: ValidityStateFlags, message: string): void {
