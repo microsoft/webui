@@ -1051,7 +1051,10 @@ impl WebUiProtocol {
                             && (edge.lazy_fragment.is_empty()
                                 || (plan.has_lazy_edges
                                     && self.client_fragments.get(&edge.lazy_fragment).is_some_and(
-                                        |fragment| fragment.entry && fragment.owner == *owner,
+                                        |fragment| {
+                                            fragment.entry
+                                                && self.components.contains_key(&fragment.owner)
+                                        },
                                     )))
                     })
             });
@@ -2343,6 +2346,57 @@ mod tests {
         protocol.hydration_reads.insert("my-card".into(), reserved);
         protocol.retain_projected_read_plans();
         assert!(protocol.hydration_reads.is_empty());
+
+        // A parent plan may gate a descendant's reads behind a valid entry lazy
+        // fragment owned by that descendant, but must still reject non-entry or
+        // unknown lazy fragments.
+        protocol
+            .components
+            .insert("child-box".to_string(), ComponentData::default());
+        protocol.client_fragments.insert(
+            "child-box::lazy:@0".to_string(),
+            ClientFragmentData {
+                owner: "child-box".to_string(),
+                entry: true,
+                ..Default::default()
+            },
+        );
+        protocol.client_fragments.insert(
+            "child-box::block:0".to_string(),
+            ClientFragmentData {
+                owner: "child-box".to_string(),
+                entry: false,
+                ..Default::default()
+            },
+        );
+        let mut valid_descendant_lazy = plan.clone();
+        valid_descendant_lazy.has_lazy_edges = true;
+        valid_descendant_lazy.nodes[0]
+            .scopes
+            .push(HydrationReadScope {
+                node: 0,
+                lazy_fragment: "child-box::lazy:@0".to_string(),
+            });
+        protocol
+            .hydration_reads
+            .insert("my-card".into(), valid_descendant_lazy);
+        let bytes = protocol.to_protobuf().unwrap();
+        assert!(WebUIProtocol::from_protobuf(&bytes).is_ok());
+
+        let mut invalid_non_entry = plan.clone();
+        invalid_non_entry.has_lazy_edges = true;
+        invalid_non_entry.nodes[0].scopes.push(HydrationReadScope {
+            node: 0,
+            lazy_fragment: "child-box::block:0".to_string(),
+        });
+        protocol
+            .hydration_reads
+            .insert("my-card".into(), invalid_non_entry);
+        let bytes = protocol.to_protobuf().unwrap();
+        assert!(matches!(
+            WebUIProtocol::from_protobuf(&bytes),
+            Err(ProtocolError::Validation(message)) if message.contains("invalid compiled hydration read plan")
+        ));
 
         plan.nodes[0].scopes.push(HydrationReadScope {
             node: 1,

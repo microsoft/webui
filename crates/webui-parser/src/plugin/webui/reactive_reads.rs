@@ -477,9 +477,9 @@ type DescendantContext<'a> = (
     &'a [Vec<String>],
 );
 
-/// Merge free non-lazy reads of client-mountable descendant components into
+/// Merge free reads of client-mountable descendant components into
 /// their mounting parent's `HydrationReadPlan` (gating behind every applicable
-/// `lazy_fragment` when the child sits inside `<if lazy>`).
+/// `lazy_fragment` chain when the descendant sits inside `<if lazy>`).
 fn merge_mountable_descendants(
     staged: &mut [StagedComponent],
     by_tag: &HashMap<String, usize>,
@@ -535,14 +535,19 @@ fn merge_descendant_tree(
     mount: ChildMount<'_>,
     (by_tag, original_plans, child_metadata, hydration_keys): DescendantContext<'_>,
 ) {
-    let mut pending: Vec<(usize, Vec<String>)> =
-        vec![(mount.child_idx, mount.bound_props.to_vec())];
-    let mut seen: HashSet<(usize, Vec<String>)> = HashSet::new();
+    let initial_chain: Vec<Vec<String>> = if mount.lazy_gates.is_empty() {
+        Vec::new()
+    } else {
+        vec![mount.lazy_gates.to_vec()]
+    };
+    let mut pending: Vec<(usize, Vec<String>, Vec<Vec<String>>)> =
+        vec![(mount.child_idx, mount.bound_props.to_vec(), initial_chain)];
+    let mut seen: HashSet<(usize, Vec<String>, Vec<Vec<String>>)> = HashSet::new();
 
-    while let Some((cur_idx, mut bound_props)) = pending.pop() {
+    while let Some((cur_idx, mut bound_props, lazy_chain)) = pending.pop() {
         bound_props.sort_unstable();
         bound_props.dedup();
-        if !seen.insert((cur_idx, bound_props.clone())) {
+        if !seen.insert((cur_idx, bound_props.clone(), lazy_chain.clone())) {
             continue;
         }
         if let Some(child_plan) = &original_plans[cur_idx] {
@@ -551,32 +556,37 @@ fn merge_descendant_tree(
                     && bound_props.binary_search(&root.key).is_err()
                     && hydration_keys[cur_idx].binary_search(&root.key).is_err()
                 {
-                    merge_eager_root_subgraph(parent, child_plan, root, mount.lazy_gates);
+                    merge_descendant_root_subgraph(parent, child_plan, root, &lazy_chain);
                 }
             }
         }
         if let Some(cur_meta) = &child_metadata[cur_idx] {
             for grandchild in &cur_meta.child_uses {
-                if cur_meta.section_lazy[grandchild.section as usize].is_empty() {
-                    if let Some(&gc_idx) = by_tag.get(&grandchild.child_tag) {
-                        pending.push((gc_idx, grandchild.bound_props.clone()));
-                    }
+                let Some(&gc_idx) = by_tag.get(&grandchild.child_tag) else {
+                    continue;
+                };
+                let gc_lazy = &cur_meta.section_lazy[grandchild.section as usize];
+                let mut next_chain = lazy_chain.clone();
+                if !gc_lazy.is_empty() && !next_chain.contains(gc_lazy) {
+                    next_chain.push(gc_lazy.clone());
                 }
+                pending.push((gc_idx, grandchild.bound_props.clone(), next_chain));
             }
         }
     }
 }
 
-/// Clone the non-lazy subgraph reachable from `child_root` in `child_plan` into
-/// `parent`'s plan (optionally gated behind each entry in `lazy_gates`),
-/// marking every cloned read and repeat item as selected.
-fn merge_eager_root_subgraph(
+/// Clone the subgraph reachable from `child_root` in `child_plan` (preserving
+/// any internal lazy scope edges) into `parent`'s plan gated behind every step
+/// in `lazy_chain`, marking every cloned read and repeat item as selected.
+fn merge_descendant_root_subgraph(
     parent: &mut StagedComponent,
     child_plan: &HydrationReadPlan,
     child_root: &HydrationReadRoot,
-    lazy_gates: &[String],
+    lazy_chain: &[Vec<String>],
 ) {
-    let (order, reachable, repeat_targets) = collect_eager_subgraph(child_plan, child_root.node);
+    let (order, reachable, repeat_targets) =
+        collect_descendant_subgraph(child_plan, child_root.node);
     let has_any_read = order.iter().any(|&id| {
         let node = &child_plan.nodes[id as usize];
         !node.values.is_empty() || !node.repeats.is_empty()
@@ -595,7 +605,7 @@ fn merge_eager_root_subgraph(
     }
     for &old_id in &order {
         let src = &child_plan.nodes[old_id as usize];
-        let cloned = clone_eager_node(src, &reachable, base_u32);
+        let cloned = clone_descendant_node(src, &reachable, base_u32);
         let val_count = cloned.values.len();
         plan.nodes.push(cloned);
         parent.select_values.push(vec![true; val_count]);
@@ -608,27 +618,59 @@ fn merge_eager_root_subgraph(
     let Some(parent_root_node) = ensure_parent_root(parent, &child_root.key) else {
         return;
     };
-    let Some(plan) = parent.plan.as_mut() else {
+    attach_lazy_chain(parent, parent_root_node, base_u32, lazy_chain);
+}
+
+fn attach_lazy_chain(
+    parent: &mut StagedComponent,
+    parent_root_node: u32,
+    entry_node: u32,
+    lazy_chain: &[Vec<String>],
+) {
+    if lazy_chain.is_empty() {
+        if let Some(plan) = parent.plan.as_mut() {
+            plan.nodes[parent_root_node as usize]
+                .scopes
+                .push(HydrationReadScope {
+                    node: entry_node,
+                    lazy_fragment: String::new(),
+                });
+        }
         return;
-    };
-    let scopes = &mut plan.nodes[parent_root_node as usize].scopes;
-    if lazy_gates.is_empty() {
-        scopes.push(HydrationReadScope {
-            node: base_u32,
-            lazy_fragment: String::new(),
-        });
-    } else {
+    }
+    let mut current = parent_root_node;
+    for (idx, gates) in lazy_chain.iter().enumerate() {
+        let target = if idx + 1 == lazy_chain.len() {
+            entry_node
+        } else {
+            let Some(plan) = parent.plan.as_mut() else {
+                return;
+            };
+            let Ok(mid_id) = u32::try_from(plan.nodes.len()) else {
+                return;
+            };
+            plan.nodes.push(HydrationReadNode::default());
+            parent.select_values.push(Vec::new());
+            parent.constrain_values.push(Vec::new());
+            parent.select_repeat_items.push(false);
+            mid_id
+        };
+        let Some(plan) = parent.plan.as_mut() else {
+            return;
+        };
         plan.has_lazy_edges = true;
-        for gate in lazy_gates {
+        let scopes = &mut plan.nodes[current as usize].scopes;
+        for gate in gates {
             scopes.push(HydrationReadScope {
-                node: base_u32,
+                node: target,
                 lazy_fragment: gate.clone(),
             });
         }
+        current = target;
     }
 }
 
-fn collect_eager_subgraph(
+fn collect_descendant_subgraph(
     child_plan: &HydrationReadPlan,
     start: u32,
 ) -> (Vec<u32>, HashMap<u32, u32>, HashSet<u32>) {
@@ -647,9 +689,7 @@ fn collect_eager_subgraph(
         order.push(old_id);
         let node = &child_plan.nodes[old_id as usize];
         for edge in &node.scopes {
-            if edge.lazy_fragment.is_empty() {
-                stack.push(edge.node);
-            }
+            stack.push(edge.node);
         }
         for edge in &node.repeats {
             repeat_targets.insert(edge.item);
@@ -659,7 +699,7 @@ fn collect_eager_subgraph(
     (order, reachable, repeat_targets)
 }
 
-fn clone_eager_node(
+fn clone_descendant_node(
     src: &HydrationReadNode,
     reachable: &HashMap<u32, u32>,
     base: u32,
@@ -679,13 +719,11 @@ fn clone_eager_node(
         }
     }
     for edge in &src.scopes {
-        if edge.lazy_fragment.is_empty() {
-            if let Some(&mapped) = reachable.get(&edge.node) {
-                cloned.scopes.push(HydrationReadScope {
-                    node: base.saturating_add(mapped),
-                    lazy_fragment: String::new(),
-                });
-            }
+        if let Some(&mapped) = reachable.get(&edge.node) {
+            cloned.scopes.push(HydrationReadScope {
+                node: base.saturating_add(mapped),
+                lazy_fragment: edge.lazy_fragment.clone(),
+            });
         }
     }
     cloned

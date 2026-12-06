@@ -3520,6 +3520,115 @@ mod tests {
     }
 
     #[test]
+    fn nested_lazy_descendants_preserve_ancestor_ds_without_selecting_closed_lazy_reads() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><outer-host></outer-host></body></html>",
+            ),
+            (
+                "outer-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="visible"><span>{{shared.eager}}</span><middle-box></middle-box></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "outer-host.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class OuterHost extends WebUIElement {\n",
+                    "  @observable visible = false;\n",
+                    "}\n",
+                    "OuterHost.define('outer-host');\n",
+                ),
+            ),
+            (
+                "middle-box.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<if condition="showInner" lazy><inner-lazy></inner-lazy></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "inner-lazy.html",
+                r#"<template shadowrootmode="open"><button aria-label="{{shared.lazy}}">{{lazyOnly.text}}</button></template>"#,
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+
+        let outer_meta = &built.protocol.components["outer-host"].template_json;
+        let middle_meta = &built.protocol.components["middle-box"].template_json;
+        assert!(
+            outer_meta.contains(r#""ds":["lazyOnly","shared","showInner"]"#),
+            "outer-host must forward nested lazy descendant roots: {outer_meta}"
+        );
+        assert!(
+            middle_meta.contains(r#""ds":["lazyOnly","shared"]"#),
+            "middle-box must forward lazy child roots: {middle_meta}"
+        );
+
+        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let extract = |visible: bool, show_inner: bool| -> serde_json::Value {
+            let state = serde_json::json!({
+                "visible": visible,
+                "showInner": show_inner,
+                "shared": { "eager": "Eager", "lazy": "Lazy", "unused": "Drop" },
+                "lazyOnly": { "text": "Only when open", "unused": "Drop" },
+            });
+            let mut writer = StringWriter { buf: String::new() };
+            handler
+                .render(
+                    &protocol,
+                    &state,
+                    &RenderOptions::new("index.html", "/"),
+                    &mut writer,
+                )
+                .unwrap();
+            let marker = r#"<script type="application/json" id="webui-data">"#;
+            let start = writer.buf.find(marker).unwrap() + marker.len();
+            let end = writer.buf[start..].find("</script>").unwrap();
+            let bootstrap: serde_json::Value =
+                serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+            bootstrap["state"].clone()
+        };
+
+        // Closed lazy gate: outer-host keeps only eager `shared.eager` + `showInner`, never `shared.lazy` or `lazyOnly`.
+        assert_eq!(
+            extract(false, false),
+            serde_json::json!({
+                "visible": false,
+                "showInner": false,
+                "shared": { "eager": "Eager" },
+            })
+        );
+        // Outer <if> closed even with showInner=true: middle-box lazy region is not active on SSR.
+        assert_eq!(
+            extract(false, true),
+            serde_json::json!({
+                "visible": false,
+                "showInner": true,
+                "shared": { "eager": "Eager" },
+            })
+        );
+        // Both outer <if> and nested <if lazy> open on SSR: nested lazy leaves are projected narrowly.
+        assert_eq!(
+            extract(true, true),
+            serde_json::json!({
+                "visible": true,
+                "showInner": true,
+                "shared": { "eager": "Eager", "lazy": "Lazy" },
+                "lazyOnly": { "text": "Only when open" },
+            })
+        );
+    }
+
+    #[test]
     fn scriptless_child_triggered_by_parent_projects_template_reads_and_forwarding_stays_consistent(
     ) {
         let app = create_app_dir(&[

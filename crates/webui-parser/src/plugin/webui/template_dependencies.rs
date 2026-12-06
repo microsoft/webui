@@ -61,16 +61,21 @@ pub(super) fn attach(
 
 /// Compute the projection-independent descendant forwarding metadata for each
 /// component that can mount child components client-side (inside dynamic blocks
-/// or transitively through non-lazy children).
+/// or transitively through mountable descendants, including across `<if lazy>`
+/// edges).
 ///
 /// - When every reachable mountable descendant is scriptless, emits the exact
-///   sorted list of free non-lazy template roots (keeping direct-child and
+///   sorted list of free template roots (keeping direct-child and
 ///   deeper-descendant roots separate so a callsite binding on an intermediate
 ///   child never suppresses a grandchild's free global root).
 /// - When any reachable mountable descendant is scripted, emits `"ds":1` so
 ///   JS-only `@observable` fields and `All`-mode fallback descendants receive
 ///   their bootstrap state consistently across `protocol.bin`, component asset
 ///   modules, and lazy packs without coupling template metadata to projection.
+///
+/// `ds` only controls runtime forwarding of keys already present in bootstrap
+/// state; it never selects lazy reads on the server while their lazy gates are
+/// closed.
 fn compute_descendant_state_roots(
     templates: &[ComponentTemplateArtifact],
 ) -> HashMap<String, DescendantState> {
@@ -97,7 +102,7 @@ fn compute_descendant_state_roots(
         .enumerate()
         .map(|(idx, t)| {
             if client_mountable[idx] {
-                eager_template_roots(t)
+                all_template_roots(t)
             } else {
                 BTreeSet::new()
             }
@@ -114,10 +119,7 @@ fn compute_descendant_state_roots(
         let mut needs_full = false;
         let mut ds = BTreeSet::new();
         for child in &triggers.child_uses {
-            if child.section == 0
-                && (!client_mountable[idx]
-                    || !triggers.section_lazy[child.section as usize].is_empty())
-            {
+            if child.section == 0 && !client_mountable[idx] {
                 continue;
             }
             let Some(&child_idx) = by_tag.get(child.child_tag.as_str()) else {
@@ -173,11 +175,9 @@ fn find_client_mountable(
             continue;
         };
         for child in &triggers.child_uses {
-            if triggers.section_lazy[child.section as usize].is_empty() {
-                if let Some(&child_idx) = by_tag.get(child.child_tag.as_str()) {
-                    if !std::mem::replace(&mut client_mountable[child_idx], true) {
-                        queue.push(child_idx);
-                    }
+            if let Some(&child_idx) = by_tag.get(child.child_tag.as_str()) {
+                if !std::mem::replace(&mut client_mountable[child_idx], true) {
+                    queue.push(child_idx);
                 }
             }
         }
@@ -203,9 +203,6 @@ fn propagate_descendant_requirements(
                 continue;
             };
             for child in &triggers.child_uses {
-                if !triggers.section_lazy[child.section as usize].is_empty() {
-                    continue;
-                }
                 let Some(&child_idx) = by_tag.get(child.child_tag.as_str()) else {
                     continue;
                 };
@@ -237,15 +234,13 @@ fn propagate_descendant_requirements(
     (descendant_roots, descendant_full)
 }
 
-/// Non-lazy template roots of `template` (excludes roots read exclusively
-/// behind `<if lazy>` edges and reserved `$webui`).
-fn eager_template_roots(template: &ComponentTemplateArtifact) -> BTreeSet<String> {
+/// All free template roots of `template` (both eager and lazy, excluding
+/// reserved `$webui`).
+fn all_template_roots(template: &ComponentTemplateArtifact) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    if let (Some(plan), Some(triggers)) =
-        (&template.hydration_reads, &template.reactive_read_triggers)
-    {
+    if let Some(plan) = &template.hydration_reads {
         for root in &plan.roots {
-            if root.key != "$webui" && root_has_eager_read(plan, triggers, root.node) {
+            if root.key != "$webui" {
                 out.insert(root.key.clone());
             }
         }
@@ -257,33 +252,6 @@ fn eager_template_roots(template: &ComponentTemplateArtifact) -> BTreeSet<String
         }
     }
     out
-}
-
-fn root_has_eager_read(
-    plan: &webui_protocol::HydrationReadPlan,
-    triggers: &super::ReactiveReadTriggers,
-    start: u32,
-) -> bool {
-    let mut seen = HashSet::new();
-    let mut stack = vec![start as usize];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        if !triggers.section_lazy[triggers.node_sections[id] as usize].is_empty() {
-            continue;
-        }
-        let node = &plan.nodes[id];
-        if !node.values.is_empty() || !node.repeats.is_empty() {
-            return true;
-        }
-        for edge in &node.scopes {
-            if edge.lazy_fragment.is_empty() {
-                stack.push(edge.node as usize);
-            }
-        }
-    }
-    false
 }
 
 #[derive(Default)]
