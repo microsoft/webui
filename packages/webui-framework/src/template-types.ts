@@ -139,6 +139,20 @@ export interface TemplateBlockMeta {
 
 export const TEMPLATE_META_VERSION = 6;
 
+/**
+ * Pre-compiled `ShadowRootInit` dictionary emitted by the compiler whenever a
+ * component authors Declarative Shadow DOM options beyond `shadowrootmode="open"`.
+ * Passed directly to `Element.prototype.attachShadow` with zero runtime decoding
+ * or per-instance allocation.
+ */
+export interface CompiledShadowRootInit extends ShadowRootInit {
+  readonly mode: 'open';
+  readonly delegatesFocus?: true;
+  readonly clonable?: true;
+  readonly serializable?: true;
+  readonly referenceTarget?: string;
+}
+
 export interface TemplateMeta extends TemplateBlockMeta {
   /** Current compiled-template format; compiler and runtime must match. */
   v: typeof TEMPLATE_META_VERSION;
@@ -161,13 +175,10 @@ export interface TemplateMeta extends TemplateBlockMeta {
   /** Observed host attributes index-aligned with `tr`; omitted for derived names. */
   ta?: string[];
   /**
-   * Compact Shadow DOM bitmask — when present, client-created components attach
-   * an open shadow root. Bit 0 (`1`) enables Shadow DOM; bit 1 (`2`) enables
-   * `delegatesFocus` (`3` = open shadow root with `delegatesFocus: true`).
+   * Shadow DOM configuration: `1` for a plain open shadow root, or a
+   * pre-compiled `ShadowRootInit` object passed directly to `attachShadow`.
    */
-  sd?: 1 | 3;
-  /** Optional `ShadowRootInit.referenceTarget` ID forwarded to `attachShadow`. */
-  rt?: string;
+  sd?: 1 | CompiledShadowRootInit;
   /** Internal compiler-owned dormant TemplateElement host flag. */
   th?: boolean | 1;
   /**

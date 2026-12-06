@@ -105,7 +105,8 @@ pub mod codes {
     pub const LIGHT_DOM_SLOT: &str = "light-dom-slot";
     /// A declarative Shadow DOM wrapper has an unsupported mode or placement.
     pub const INVALID_SHADOW_ROOT_MODE: &str = "invalid-shadow-root-mode";
-    /// A declarative Shadow DOM option (`shadowrootdelegatesfocus` or
+    /// A declarative Shadow DOM option (`shadowrootdelegatesfocus`,
+    /// `shadowrootclonable`, `shadowrootserializable`, or
     /// `shadowrootreferencetarget`) has an invalid value, dynamic binding,
     /// duplicate declaration, or placement.
     pub const INVALID_SHADOW_ROOT_OPTION: &str = "invalid-shadow-root-option";

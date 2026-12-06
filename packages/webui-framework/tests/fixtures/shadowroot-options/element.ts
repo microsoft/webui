@@ -31,6 +31,8 @@ export class TestRefTargetField extends WebUIElement {
   }
 }
 
+export class TestClonableSerializable extends WebUIElement {}
+
 export class TestPlainShadow extends WebUIElement {}
 
 export class TestOptionsHost extends WebUIElement {
@@ -39,6 +41,7 @@ export class TestOptionsHost extends WebUIElement {
 
 TestDelegatesField.define('test-delegates-field');
 TestRefTargetField.define('test-reftarget-field');
+TestClonableSerializable.define('test-clonable-serializable');
 TestPlainShadow.define('test-plain-shadow');
 TestOptionsHost.define('test-options-host');
 startRuntime();

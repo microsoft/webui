@@ -801,12 +801,26 @@ struct TemplatePayloadOptions<'a> {
 struct ShadowRootEmitOptions<'a> {
     shadow_dom: bool,
     delegates_focus: bool,
+    clonable: bool,
+    serializable: bool,
     reference_target: Option<Cow<'a, str>>,
+}
+
+impl ShadowRootEmitOptions<'_> {
+    #[inline]
+    fn has_extra_options(&self) -> bool {
+        self.delegates_focus
+            || self.clonable
+            || self.serializable
+            || self.reference_target.is_some()
+    }
 }
 
 struct ShadowTemplateWrapper<'a> {
     body: Range<usize>,
     delegates_focus: bool,
+    clonable: bool,
+    serializable: bool,
     reference_target: Option<Cow<'a, str>>,
 }
 
@@ -897,6 +911,8 @@ fn generate_compiled_template_with_root_source(
                 ShadowRootEmitOptions {
                     shadow_dom: true,
                     delegates_focus: wrapper.delegates_focus,
+                    clonable: wrapper.clonable,
+                    serializable: wrapper.serializable,
                     reference_target: wrapper.reference_target,
                 },
             )
@@ -906,6 +922,8 @@ fn generate_compiled_template_with_root_source(
             ShadowRootEmitOptions {
                 shadow_dom: options.shadow_dom,
                 delegates_focus: false,
+                clonable: false,
+                serializable: false,
                 reference_target: None,
             },
         ),
@@ -959,16 +977,28 @@ fn emit_compiled_template_payload(
         emit_js_string(root, &mut out);
     }
 
-    // sd: shadow DOM bitmask — bit 0 (1) = open shadow root, bit 1 (2) = delegatesFocus
+    // sd: `1` for a plain open shadow root (zero-alloc shared constant on the
+    // client), or a pre-compiled `ShadowRootInit` object ready to pass directly
+    // to `attachShadow()` with zero runtime allocation or option decoding.
     if shadow.shadow_dom {
-        out.push_str(if shadow.delegates_focus {
-            ",\"sd\":3"
+        if !shadow.has_extra_options() {
+            out.push_str(",\"sd\":1");
         } else {
-            ",\"sd\":1"
-        });
-        if let Some(reference_target) = shadow.reference_target.as_deref() {
-            out.push_str(",\"rt\":");
-            emit_js_string(reference_target, &mut out);
+            out.push_str(",\"sd\":{\"mode\":\"open\"");
+            if shadow.delegates_focus {
+                out.push_str(",\"delegatesFocus\":true");
+            }
+            if shadow.clonable {
+                out.push_str(",\"clonable\":true");
+            }
+            if shadow.serializable {
+                out.push_str(",\"serializable\":true");
+            }
+            if let Some(reference_target) = shadow.reference_target.as_deref() {
+                out.push_str(",\"referenceTarget\":");
+                emit_js_string(reference_target, &mut out);
+            }
+            out.push('}');
         }
     }
 
@@ -2866,6 +2896,8 @@ fn parse_shadow_template_wrapper(html: &str) -> Option<ShadowTemplateWrapper<'_>
     }
     let mut is_open = false;
     let mut delegates_focus = false;
+    let mut clonable = false;
+    let mut serializable = false;
     let mut reference_target = None;
     for attr in tag.attrs() {
         match attr.name.len() {
@@ -2875,6 +2907,12 @@ fn parse_shadow_template_wrapper(html: &str) -> Option<ShadowTemplateWrapper<'_>
                     .is_some_and(|value| value.eq_ignore_ascii_case("open")) =>
             {
                 is_open = true;
+            }
+            18 if attr.name.eq_ignore_ascii_case("shadowrootclonable") => {
+                clonable = true;
+            }
+            22 if attr.name.eq_ignore_ascii_case("shadowrootserializable") => {
+                serializable = true;
             }
             24 if attr.name.eq_ignore_ascii_case("shadowrootdelegatesfocus") => {
                 delegates_focus = true;
@@ -2898,6 +2936,8 @@ fn parse_shadow_template_wrapper(html: &str) -> Option<ShadowTemplateWrapper<'_>
     (close_end == html.len()).then_some(ShadowTemplateWrapper {
         body: offset + inner_start..offset + inner_end,
         delegates_focus,
+        clonable,
+        serializable,
         reference_target,
     })
 }
@@ -4797,34 +4837,41 @@ mod tests {
         assert!(!result.contains("shadowrootmode"));
         assert_no_client_markers(&result);
         assert!(result.contains(r#","sd":1"#));
-        assert!(!result.contains(r#","rt":"#));
         assert!(result.contains(r#","tx":[[[1,0],[["title"]]]]"#));
     }
 
     #[test]
-    fn test_emits_shadow_root_delegates_focus_and_reference_target() {
+    fn test_emits_precompiled_shadow_root_options() {
         let delegates_only = generate_compiled_template(
             "my-field",
             r#"<template shadowrootmode="open" shadowrootdelegatesfocus><input></template>"#,
         );
-        assert!(delegates_only.contains(r#","sd":3"#));
-        assert!(!delegates_only.contains(r#","rt":"#));
+        assert!(delegates_only.contains(r#","sd":{"mode":"open","delegatesFocus":true}"#));
         assert!(!delegates_only.contains("shadowrootdelegatesfocus"));
+
+        let clonable_and_serializable = generate_compiled_template(
+            "my-field",
+            r#"<template shadowrootmode="open" shadowrootclonable shadowrootserializable><input></template>"#,
+        );
+        assert!(clonable_and_serializable
+            .contains(r#","sd":{"mode":"open","clonable":true,"serializable":true}"#));
+        assert!(!clonable_and_serializable.contains("shadowrootclonable"));
+        assert!(!clonable_and_serializable.contains("shadowrootserializable"));
 
         let ref_only = generate_compiled_template(
             "my-field",
             r#"<template shadowrootmode="open" shadowrootreferencetarget="inner-input"><input id="inner-input"></template>"#,
         );
-        assert!(ref_only.contains(r#","sd":1"#));
-        assert!(ref_only.contains(r#","rt":"inner-input""#));
+        assert!(ref_only.contains(r#","sd":{"mode":"open","referenceTarget":"inner-input"}"#));
         assert!(!ref_only.contains("shadowrootreferencetarget"));
 
-        let both = generate_compiled_template(
+        let all = generate_compiled_template(
             "my-field",
-            r#"<TEMPLATE SHADOWROOTMODE="OPEN" SHADOWROOTDELEGATESFOCUS SHADOWROOTREFERENCETARGET="a&amp;b"><input id="a&amp;b"></TEMPLATE>"#,
+            r#"<TEMPLATE SHADOWROOTMODE="OPEN" SHADOWROOTDELEGATESFOCUS SHADOWROOTCLONABLE SHADOWROOTSERIALIZABLE SHADOWROOTREFERENCETARGET="a&amp;b"><input id="a&amp;b"></TEMPLATE>"#,
         );
-        assert!(both.contains(r#","sd":3"#));
-        assert!(both.contains(r#","rt":"a&b""#));
+        assert!(all.contains(
+            r#","sd":{"mode":"open","delegatesFocus":true,"clonable":true,"serializable":true,"referenceTarget":"a&b"}"#
+        ));
     }
 
     #[test]

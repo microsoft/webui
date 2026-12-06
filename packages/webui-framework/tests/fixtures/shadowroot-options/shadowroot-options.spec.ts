@@ -2,10 +2,11 @@
 // Licensed under the MIT license.
 
 /**
- * Regression test: ShadowRoot options (`shadowrootdelegatesfocus` and
+ * Regression test: ShadowRoot options (`shadowrootdelegatesfocus`,
+ * `shadowrootclonable`, `shadowrootserializable`, and
  * `shadowrootreferencetarget`) maintain parity between SSR Declarative Shadow
  * DOM and client-created component instances (`document.createElement`, `<if>`,
- * and structural reconnect remounts).
+ * and structural reconnect remounts) with zero per-instance option allocation.
  */
 
 import { chromium, expect, test } from '@playwright/test';
@@ -13,12 +14,14 @@ import { chromium, expect, test } from '@playwright/test';
 interface ShadowSnapshot {
   hasShadow: boolean;
   delegatesFocus: boolean | undefined;
+  clonable: boolean | undefined;
+  serializable: boolean | undefined;
   referenceTarget: string | null | undefined;
   supportsReferenceTarget: boolean;
 }
 
 test.describe('shadowroot-options: SSR and client parity', () => {
-  test('SSR HTML preserves shadowroot options and emits compact metadata', async ({ request, page }) => {
+  test('SSR HTML preserves shadowroot options and emits pre-compiled metadata', async ({ request, page }) => {
     const response = await request.get('/shadowroot-options/fixture.html');
     expect(response.ok()).toBe(true);
     const html = await response.text();
@@ -26,6 +29,9 @@ test.describe('shadowroot-options: SSR and client parity', () => {
     expect(html).toContain('<template shadowrootmode="open" shadowrootdelegatesfocus>');
     expect(html).toContain(
       '<template shadowrootmode="open" shadowrootdelegatesfocus shadowrootreferencetarget="inner-input">',
+    );
+    expect(html).toContain(
+      '<template shadowrootmode="open" shadowrootclonable shadowrootserializable>',
     );
 
     await page.goto('/shadowroot-options/fixture.html');
@@ -36,24 +42,31 @@ test.describe('shadowroot-options: SSR and client parity', () => {
 
     const meta = await page.evaluate(() => {
       const templates = (window as unknown as {
-        __webui?: { templates?: Record<string, { sd?: number; rt?: string }> };
+        __webui?: { templates?: Record<string, { sd?: 1 | ShadowRootInit }> };
       }).__webui?.templates;
       return {
-        delegates: templates?.['test-delegates-field'],
-        reftarget: templates?.['test-reftarget-field'],
-        plain: templates?.['test-plain-shadow'],
+        delegates: templates?.['test-delegates-field']?.sd,
+        reftarget: templates?.['test-reftarget-field']?.sd,
+        clonable: templates?.['test-clonable-serializable']?.sd,
+        plain: templates?.['test-plain-shadow']?.sd,
       };
     });
 
-    expect(meta.delegates?.sd).toBe(3);
-    expect(meta.delegates?.rt).toBeUndefined();
-    expect(meta.reftarget?.sd).toBe(3);
-    expect(meta.reftarget?.rt).toBe('inner-input');
-    expect(meta.plain?.sd).toBe(1);
-    expect(meta.plain?.rt).toBeUndefined();
+    expect(meta.delegates).toEqual({ mode: 'open', delegatesFocus: true });
+    expect(meta.reftarget).toEqual({
+      mode: 'open',
+      delegatesFocus: true,
+      referenceTarget: 'inner-input',
+    });
+    expect(meta.clonable).toEqual({
+      mode: 'open',
+      clonable: true,
+      serializable: true,
+    });
+    expect(meta.plain).toBe(1);
   });
 
-  test('SSR-hydrated components delegate focus via host.focus() and <label for> with zero JS override', async ({ page }) => {
+  test('SSR-hydrated components preserve delegatesFocus, clonable, serializable, and referenceTarget', async ({ page }) => {
     await page.goto('/shadowroot-options/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('#ssr-field') as { $ready?: boolean } | null;
@@ -63,6 +76,7 @@ test.describe('shadowroot-options: SSR and client parity', () => {
     const ssrState = await page.evaluate((): {
       delegates: ShadowSnapshot;
       reftarget: ShadowSnapshot;
+      clonable: ShadowSnapshot;
       plain: ShadowSnapshot;
     } => {
       const supportsReferenceTarget = 'referenceTarget' in ShadowRoot.prototype;
@@ -72,6 +86,8 @@ test.describe('shadowroot-options: SSR and client parity', () => {
         return {
           hasShadow: !!root,
           delegatesFocus: root?.delegatesFocus,
+          clonable: root?.clonable,
+          serializable: root?.serializable,
           referenceTarget: root?.referenceTarget,
           supportsReferenceTarget,
         };
@@ -79,16 +95,25 @@ test.describe('shadowroot-options: SSR and client parity', () => {
       return {
         delegates: read('#ssr-field'),
         reftarget: read('#ssr-reftarget'),
+        clonable: read('#ssr-clonable'),
         plain: read('#ssr-plain'),
       };
     });
 
     expect(ssrState.delegates.hasShadow).toBe(true);
     expect(ssrState.delegates.delegatesFocus).toBe(true);
+    expect(ssrState.delegates.clonable).toBe(false);
+    expect(ssrState.delegates.serializable).toBe(false);
     expect(ssrState.reftarget.hasShadow).toBe(true);
     expect(ssrState.reftarget.delegatesFocus).toBe(true);
+    expect(ssrState.clonable.hasShadow).toBe(true);
+    expect(ssrState.clonable.delegatesFocus).toBe(false);
+    expect(ssrState.clonable.clonable).toBe(true);
+    expect(ssrState.clonable.serializable).toBe(true);
     expect(ssrState.plain.hasShadow).toBe(true);
     expect(ssrState.plain.delegatesFocus).toBe(false);
+    expect(ssrState.plain.clonable).toBe(false);
+    expect(ssrState.plain.serializable).toBe(false);
     if (ssrState.reftarget.supportsReferenceTarget) {
       expect(ssrState.reftarget.referenceTarget).toBe('inner-input');
       expect(ssrState.delegates.referenceTarget ?? null).toBeNull();
@@ -117,17 +142,18 @@ test.describe('shadowroot-options: SSR and client parity', () => {
     expect(focusedByLabel).toBe(true);
   });
 
-  test('client-created components (createElement and <if>) forward delegatesFocus and referenceTarget', async ({ page }) => {
+  test('client-created components reuse pre-compiled init objects and forward all DSD options', async ({ page }) => {
     await page.goto('/shadowroot-options/fixture.html');
     await page.waitForFunction(() => {
       const host = document.querySelector('#host') as { $ready?: boolean } | null;
       return host?.$ready === true;
     });
 
-    // Spy on attachShadow to verify the exact ShadowRootInit dictionary forwarded
-    // on every client-created component, regardless of runtime feature flags.
+    // Spy on attachShadow to verify exact pre-compiled ShadowRootInit objects
+    // and zero per-instance allocation (identical object identity across instances).
     const clientCreated = await page.evaluate(() => {
       const calls: Array<{ tag: string; init: ShadowRootInit & { referenceTarget?: string } }> = [];
+      const refsByTag = new Map<string, ShadowRootInit[]>();
       const originalAttachShadow = Element.prototype.attachShadow;
       Element.prototype.attachShadow = function (
         this: Element,
@@ -137,6 +163,9 @@ test.describe('shadowroot-options: SSR and client parity', () => {
           tag: this.localName,
           init: { ...(init as ShadowRootInit & { referenceTarget?: string }) },
         });
+        const list = refsByTag.get(this.localName) ?? [];
+        list.push(init);
+        refsByTag.set(this.localName, list);
         return originalAttachShadow.call(this, init);
       };
 
@@ -146,19 +175,35 @@ test.describe('shadowroot-options: SSR and client parity', () => {
         delegates.id = 'client-field';
         mount.appendChild(delegates);
 
+        const delegates2 = document.createElement('test-delegates-field');
+        mount.appendChild(delegates2);
+
         const reftarget = document.createElement('test-reftarget-field');
         reftarget.id = 'client-reftarget';
         mount.appendChild(reftarget);
+
+        const clonable = document.createElement('test-clonable-serializable');
+        clonable.id = 'client-clonable';
+        mount.appendChild(clonable);
 
         const plain = document.createElement('test-plain-shadow');
         plain.id = 'client-plain';
         mount.appendChild(plain);
 
+        const plain2 = document.createElement('test-plain-shadow');
+        mount.appendChild(plain2);
+
         // Also trigger conditional <if> client instantiation inside <test-options-host>
         const host = document.querySelector('#host') as HTMLElement & { showDynamic: boolean };
         host.showDynamic = true;
 
-        return { calls };
+        const delegatesRefs = refsByTag.get('test-delegates-field') ?? [];
+        const plainRefs = refsByTag.get('test-plain-shadow') ?? [];
+        return {
+          calls,
+          reusedOptionInit: delegatesRefs.length === 2 && delegatesRefs[0] === delegatesRefs[1],
+          reusedPlainInit: plainRefs.length === 2 && plainRefs[0] === plainRefs[1],
+        };
       } finally {
         Element.prototype.attachShadow = originalAttachShadow;
       }
@@ -174,23 +219,39 @@ test.describe('shadowroot-options: SSR and client parity', () => {
       return ifField?.$ready === true && ifRef?.$ready === true;
     });
 
-    // Verify attachShadow received the exact expected options for createElement instances
+    // Zero per-instance object allocation on both plain and optioned shadow roots
+    expect(clientCreated.reusedOptionInit).toBe(true);
+    expect(clientCreated.reusedPlainInit).toBe(true);
+
+    // Exact pre-compiled ShadowRootInit dictionaries with no spurious keys
     expect(clientCreated.calls).toEqual([
       {
         tag: 'test-delegates-field',
-        init: { mode: 'open', delegatesFocus: true, referenceTarget: undefined },
+        init: { mode: 'open', delegatesFocus: true },
+      },
+      {
+        tag: 'test-delegates-field',
+        init: { mode: 'open', delegatesFocus: true },
       },
       {
         tag: 'test-reftarget-field',
         init: { mode: 'open', delegatesFocus: true, referenceTarget: 'inner-input' },
       },
       {
+        tag: 'test-clonable-serializable',
+        init: { mode: 'open', clonable: true, serializable: true },
+      },
+      {
         tag: 'test-plain-shadow',
-        init: { mode: 'open', delegatesFocus: false, referenceTarget: undefined },
+        init: { mode: 'open' },
+      },
+      {
+        tag: 'test-plain-shadow',
+        init: { mode: 'open' },
       },
     ]);
 
-    // Verify live ShadowRoot properties on both createElement and <if> instances
+    // Verify live ShadowRoot properties and native clonable/serializable behavior
     const snapshots = await page.evaluate(() => {
       const supportsReferenceTarget = 'referenceTarget' in ShadowRoot.prototype;
       const read = (el: Element | null): ShadowSnapshot => {
@@ -199,14 +260,23 @@ test.describe('shadowroot-options: SSR and client parity', () => {
         return {
           hasShadow: !!root,
           delegatesFocus: root?.delegatesFocus,
+          clonable: root?.clonable,
+          serializable: root?.serializable,
           referenceTarget: root?.referenceTarget,
           supportsReferenceTarget,
         };
       };
       const hostRoot = document.querySelector('#host')!.shadowRoot!;
+      const clientClonable = document.querySelector('#client-clonable') as HTMLElement;
+      const cloned = clientClonable.cloneNode(true) as HTMLElement;
+      const serialized = clientClonable.getHTML({ serializableShadowRoots: true });
       return {
         clientField: read(document.querySelector('#client-field')),
         clientRef: read(document.querySelector('#client-reftarget')),
+        clientClonable: read(clientClonable),
+        clonedHasShadow: !!cloned.shadowRoot,
+        clonedText: cloned.shadowRoot?.querySelector('.label')?.textContent,
+        serialized,
         clientPlain: read(document.querySelector('#client-plain')),
         ifField: read(hostRoot.querySelector('#if-field')),
         ifRef: read(hostRoot.querySelector('#if-reftarget')),
@@ -215,7 +285,16 @@ test.describe('shadowroot-options: SSR and client parity', () => {
 
     expect(snapshots.clientField.delegatesFocus).toBe(true);
     expect(snapshots.clientRef.delegatesFocus).toBe(true);
+    expect(snapshots.clientClonable.clonable).toBe(true);
+    expect(snapshots.clientClonable.serializable).toBe(true);
+    expect(snapshots.clonedHasShadow).toBe(true);
+    expect(snapshots.clonedText).toBe('Clonable');
+    expect(snapshots.serialized).toContain('shadowrootmode="open"');
+    expect(snapshots.serialized).toContain('shadowrootclonable');
+    expect(snapshots.serialized).toContain('shadowrootserializable');
     expect(snapshots.clientPlain.delegatesFocus).toBe(false);
+    expect(snapshots.clientPlain.clonable).toBe(false);
+    expect(snapshots.clientPlain.serializable).toBe(false);
     expect(snapshots.ifField.delegatesFocus).toBe(true);
     expect(snapshots.ifRef.delegatesFocus).toBe(true);
 
@@ -353,7 +432,7 @@ test.describe('shadowroot-options: Blink ShadowRootReferenceTarget parity', () =
       expect(result.supported).toBe(true);
       expect(result.ssrRef).toBe('inner-input');
       expect(result.clientRef).toBe('inner-input');
-      // Unset `meta.rt` (undefined) must not coerce to `"undefined"`
+      // Plain and non-referenceTarget roots must not receive a referenceTarget
       expect(result.ssrPlain ?? null).toBeNull();
       expect(result.clientPlain ?? null).toBeNull();
       expect(result.clientDelegates ?? null).toBeNull();

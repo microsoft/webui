@@ -332,6 +332,7 @@ const FLAT_BINDINGS: PathBindings = {
 const STATIC_CLIENT_VIEW: TemplateInstance = Object.freeze({
   ...FLAT_BINDINGS, container: null, nodes: EMPTY_ARR,
 });
+const OPEN_SHADOW: ShadowRootInit = { mode: 'open' };
 
 let observedStyleRuntime: ComponentStyleRuntime | undefined;
 
@@ -756,12 +757,9 @@ export class TemplateElement extends HTMLElement {
   ): void {
     // Auto-detect shadow vs light DOM
     const shadow = this.shadowRoot;
-    const renderShadow = shadow ?? (meta.sd
-      ? this.attachShadow({
-          mode: 'open',
-          delegatesFocus: !!(meta.sd & 2),
-          referenceTarget: meta.rt,
-        } as ShadowRootInit)
+    const shadowInit = meta.sd;
+    const renderShadow = shadow ?? (shadowInit
+      ? this.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit)
       : null);
     const resetClientShadow = this.$resetClientShadow;
     this.$resetClientShadow = false;
@@ -786,7 +784,7 @@ export class TemplateElement extends HTMLElement {
       // Shadow DOM SSR — declarative shadow root already has content
       root = shadow;
       isSSR = true;
-    } else if (!meta.sd && this.firstChild) {
+    } else if (!shadowInit && this.firstChild) {
       // SSR light-DOM — element already has server-rendered children.
       // Only treat as SSR when the template does NOT explicitly declare
       // shadow DOM (meta.sd).  When meta.sd is set, existing children
