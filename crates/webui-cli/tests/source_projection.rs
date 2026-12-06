@@ -4,12 +4,19 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 use webui::{Protocol, RenderOptions, WebUIHandler, WebUIProtocol};
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_protocol::{InitialStateStrategy, StateProjectionMode};
+
+fn serve_test_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 webui_handler::define_string_response_writer!(Html, output);
 
@@ -662,6 +669,7 @@ async fn watch_rebuild_prints_new_projection_warnings_as_json() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpStream;
 
+    let _guard = serve_test_lock().lock().await;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fs::write(root.join("index.html"), "<my-card></my-card>")?;
@@ -700,6 +708,10 @@ async fn watch_rebuild_prints_new_projection_warnings_as_json() -> Result<()> {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        anyhow::ensure!(
+            child.try_wait()?.is_none(),
+            "webui serve exited after port probe"
+        );
         fs::write(&source, "registerCard();")?;
         let mut lines = BufReader::new(stdout).lines();
         let line = lines.next_line().await?.context("expected watch warning")?;
@@ -708,7 +720,10 @@ async fn watch_rebuild_prints_new_projection_warnings_as_json() -> Result<()> {
     .await
     .context("waiting for projection warning on watch stdout")??;
     child.kill().await?;
-    assert_eq!(warning["code"], "PROJ-B003");
+    assert_eq!(
+        warning["code"], "PROJ-B003",
+        "unexpected watch output: {warning}"
+    );
     assert_eq!(warning["file"], "my-card");
     assert_eq!(warning["chain"], json!([]));
     Ok(())
@@ -802,6 +817,7 @@ async fn serve_projects_inactive_conditional_template_only_strings_narrowly() ->
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    let _guard = serve_test_lock().lock().await;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fs::write(
@@ -860,7 +876,13 @@ async fn serve_projects_inactive_conditional_template_only_strings_narrowly() ->
     let response = tokio::time::timeout(Duration::from_secs(10), async {
         let mut stream = loop {
             match TcpStream::connect(addr).await {
-                Ok(stream) => break stream,
+                Ok(stream) => {
+                    anyhow::ensure!(
+                        child.try_wait()?.is_none(),
+                        "webui serve exited after port probe"
+                    );
+                    break stream;
+                }
                 Err(_) => {
                     anyhow::ensure!(
                         child.try_wait()?.is_none(),
