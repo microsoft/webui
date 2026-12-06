@@ -17,7 +17,11 @@ export function startRuntime(): void {
   installStylesRuntime();
   installHydrationLifecycle();
   setStaticBootstrapHold(true);
-  if (runHydrationBatch(activateTemplateDefinitions)) {
-    setTimeout(installTemplateElementRuntime, 0);
+  let ready = false;
+  try {
+    ready = runHydrationBatch(activateTemplateDefinitions);
+  } finally {
+    if (ready) setTimeout(installTemplateElementRuntime, 0);
+    else setStaticBootstrapHold(false);
   }
 }

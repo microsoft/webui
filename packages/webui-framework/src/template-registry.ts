@@ -370,8 +370,8 @@ export function staticBootstrapState(): Record<string, unknown> | undefined {
 
 /** Hold or clear the one-shot bootstrap state across startup for deferred static hosts. */
 export function setStaticBootstrapHold(hold: boolean): void {
-  holdStaticBootstrap = hold;
-  if (!hold) heldStaticBootstrap = undefined;
+  holdStaticBootstrap = hold && !templateRuntimeReady;
+  if (!holdStaticBootstrap) heldStaticBootstrap = undefined;
 }
 
 export function releaseSSRBootstrapState(): void {

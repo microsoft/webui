@@ -60,7 +60,11 @@ test('startup installs styles before early declarations and waits for missing me
   try {
     const { WebUIElement } = await import('./index.js');
     const { startRuntime } = await import('./runtime.js');
-    const { registerTemplateData } = await import('./template-registry.js');
+    const {
+      registerTemplateData,
+      releaseSSRBootstrapState,
+      staticBootstrapState,
+    } = await import('./template-registry.js');
     class EarlyWidget extends WebUIElement {}
     class ArrivingWidget extends WebUIElement {}
     class MissingWidget extends WebUIElement {}
@@ -95,11 +99,25 @@ test('startup installs styles before early declarations and waits for missing me
     assert.deepEqual(Reflect.get(EarlyWidget, 'observedAttributes'), ['title']);
     assert.deepEqual(Reflect.get(ArrivingWidget, 'observedAttributes'), ['count']);
 
+    assert.equal(window.__webui?.state, undefined, 'hydration completion releases global bootstrap state');
+    assert.deepEqual(
+      staticBootstrapState(),
+      { bootstrap: 'server' },
+      'scheduled static-host installer retains bootstrap state until the deferred tick',
+    );
     t.mock.timers.tick(0);
+    assert.equal(staticBootstrapState(), undefined, 'static-host installer releases held bootstrap state');
     assert.equal(customElements.get('early-widget'), EarlyWidget, 'authored definitions win over static hosts');
     startRuntime();
     assert.equal(componentStyleRuntime, installedStyles, 'repeated startup shares one style runtime');
     assert.equal(window.__webuiRegisterComponentStyles, registerStyles, 'repeated startup does not allocate another bridge');
+    window.__webui!.state = { leaked: true };
+    releaseSSRBootstrapState();
+    assert.equal(
+      staticBootstrapState(),
+      undefined,
+      'startup after activation must not leave a bootstrap hold that retains released state',
+    );
     t.mock.timers.tick(0);
     assert.equal(constructors.size, 2, 'repeated startup does not repeat definitions');
 
