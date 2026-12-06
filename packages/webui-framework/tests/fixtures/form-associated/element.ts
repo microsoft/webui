@@ -24,14 +24,20 @@ export class FormTextField extends WebUIFormElement {
   syncLog: DisabledSyncEntry[] = [];
   private defaultValue = '';
   private hydrated = false;
+  private pendingReset = false;
 
   protected override hydratedCallback(): void {
     this.hydrated = true;
     this.defaultValue = this.value;
     this.$delegateNativeValidation(this.inputEl);
-    this.$setFormValue(this.value);
-    this.$setState('empty', this.value === '');
-    this.syncValidity();
+    if (this.pendingReset) {
+      this.pendingReset = false;
+      this.applyReset();
+    } else {
+      this.$setFormValue(this.value);
+      this.$setState('empty', this.value === '');
+      this.syncValidity();
+    }
     this.setAttribute('data-hydrated', '');
   }
 
@@ -71,10 +77,16 @@ export class FormTextField extends WebUIFormElement {
   }
 
   formResetCallback(): void {
-    this.value = this.defaultValue;
-    if (this.inputEl) {
-      this.inputEl.value = this.defaultValue;
+    if (!this.hydrated) {
+      this.pendingReset = true;
+      return;
     }
+    this.applyReset();
+  }
+
+  private applyReset(): void {
+    this.value = this.defaultValue;
+    this.inputEl.value = this.defaultValue;
     this.$setState('dirty', false);
     this.$setState('empty', this.value === '');
     this.$setFormValue(this.value);
@@ -111,9 +123,20 @@ export class FormLazyField extends WebUIFormElement {
 
   inputEl!: HTMLInputElement;
   syncLog: DisabledSyncEntry[] = [];
+  resetAppliedCount = 0;
+  private defaultValue = '';
+  private hydrated = false;
+  private pendingReset = false;
 
   protected override hydratedCallback(): void {
-    this.$setFormValue(this.value);
+    this.hydrated = true;
+    this.defaultValue = this.value;
+    if (this.pendingReset) {
+      this.pendingReset = false;
+      this.applyReset();
+    } else {
+      this.$setFormValue(this.value);
+    }
     this.setAttribute('data-hydrated', '');
   }
 
@@ -123,6 +146,22 @@ export class FormLazyField extends WebUIFormElement {
     if (refReady) {
       this.inputEl.disabled = disabled;
     }
+    this.$setFormValue(this.value);
+  }
+
+  formResetCallback(): void {
+    if (!this.hydrated) {
+      this.pendingReset = true;
+      return;
+    }
+    this.applyReset();
+  }
+
+  private applyReset(): void {
+    this.resetAppliedCount++;
+    this.value = this.defaultValue;
+    this.inputEl.value = this.defaultValue;
+    this.$setState('dirty', false);
     this.$setFormValue(this.value);
   }
 

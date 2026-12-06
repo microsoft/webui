@@ -768,10 +768,18 @@ export class EmailField extends WebUIFormElement {
 
   inputEl!: HTMLInputElement;
   private defaultValue = '';
+  private hydrated = false;
+  private pendingReset = false;
 
   protected override hydratedCallback(): void {
+    this.hydrated = true;
     this.defaultValue = this.value;
     this.$delegateNativeValidation(this.inputEl);
+    if (this.pendingReset) {
+      this.pendingReset = false;
+      this.applyReset();
+      return;
+    }
     this.$setFormValue(this.value);
     this.syncValidity();
   }
@@ -789,6 +797,14 @@ export class EmailField extends WebUIFormElement {
   }
 
   formResetCallback(): void {
+    if (!this.hydrated) {
+      this.pendingReset = true;
+      return;
+    }
+    this.applyReset();
+  }
+
+  private applyReset(): void {
     this.value = this.defaultValue;
     this.inputEl.value = this.defaultValue;
     this.$setState('dirty', false);
@@ -874,12 +890,13 @@ Follow these rules whether extending `WebUIFormElement` or calling
   and configure static `internals.role` there — never mutate host DOM attributes
   in the constructor.
 - **Preserve pre-hydration FACE callbacks until `hydratedCallback()`.**
-  `formDisabledCallback(disabled)` and `formStateRestoreCallback(state, mode)`
-  can fire during element upgrade or while `w-hydrate="lazy"` is deferred,
-  before `w-ref` targets are wired. Record the incoming value on the instance
-  without mutating the authored `disabled` attribute or touching `w-ref`s, then
-  apply it once hydrated (`$syncFormDisabled()` handles this automatically for
-  disabled state).
+  `formDisabledCallback(disabled)`, `formResetCallback()`, and
+  `formStateRestoreCallback(state, mode)` can fire during element upgrade or
+  while `w-hydrate="lazy"` is deferred, before `w-ref` targets are wired or
+  authored defaults are captured. Record or queue the callback without mutating
+  the authored `disabled` attribute, overwriting defaults, or touching `w-ref`s,
+  then apply it once hydrated (`$syncFormDisabled()` handles this automatically
+  for disabled state).
 - **Split CSS state by SSR visibility: HTML attributes for SSR, `:state(...)` for runtime-only.**
   Use HTML attributes (`?data-*`) and native `:disabled` for states that must
   render styled on the server's first paint. Use `internals.states`

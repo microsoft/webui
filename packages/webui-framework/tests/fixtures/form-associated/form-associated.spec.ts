@@ -193,16 +193,22 @@ test.describe('form-associated fixture', () => {
     ]);
   });
 
-  test('defers pre-hydration <fieldset disabled> safely for w-hydrate="lazy" until scrolled into view', async ({ page }) => {
+  test('defers pre-hydration <fieldset disabled> and form.reset() safely for w-hydrate="lazy" until scrolled into view', async ({ page }) => {
     // Before scrolling into view, lazy-input is unhydrated, has no mutated disabled attr,
     // has recorded isDisabled === true, and has NOT called $syncFormDisabled with missing refs.
+    // Calling form.reset() while still unhydrated must queue the reset without throwing or
+    // clobbering the authored default value.
     const beforeHydration = await page.evaluate(() => {
-      const lazy = document.getElementById('lazy-input') as FieldHandle;
+      const form = document.getElementById('lazy-form') as HTMLFormElement;
+      const lazy = document.getElementById('lazy-input') as FieldHandle & { resetAppliedCount: number };
+      form.reset();
       return {
         hydrated: lazy.hasAttribute('data-hydrated'),
         hasDisabledAttr: lazy.hasAttribute('disabled'),
         disabledProp: lazy.disabled,
         isDisabled: lazy.isDisabled,
+        value: lazy.value,
+        resetAppliedCount: lazy.resetAppliedCount,
         syncLog: lazy.syncLog,
       };
     });
@@ -212,20 +218,25 @@ test.describe('form-associated fixture', () => {
       hasDisabledAttr: false,
       disabledProp: false,
       isDisabled: true,
+      value: 'deferred',
+      resetAppliedCount: 0,
       syncLog: [],
     });
 
-    // Scroll into view so lazy hydration activates.
+    // Scroll into view so lazy hydration activates and applies the queued reset and disabled sync.
     await page.locator('#lazy-input').scrollIntoViewIfNeeded();
     await page.waitForSelector('#lazy-input[data-hydrated]');
 
     const afterHydration = await page.evaluate(() => {
-      const lazy = document.getElementById('lazy-input') as FieldHandle;
+      const lazy = document.getElementById('lazy-input') as FieldHandle & { resetAppliedCount: number };
       return {
         hydrated: lazy.hasAttribute('data-hydrated'),
         hasDisabledAttr: lazy.hasAttribute('disabled'),
         isDisabled: lazy.isDisabled,
+        value: lazy.value,
+        innerValue: lazy.inputEl?.value,
         innerDisabled: lazy.inputEl?.disabled,
+        resetAppliedCount: lazy.resetAppliedCount,
         syncLog: lazy.syncLog,
       };
     });
@@ -234,7 +245,10 @@ test.describe('form-associated fixture', () => {
       hydrated: true,
       hasDisabledAttr: false,
       isDisabled: true,
+      value: 'deferred',
+      innerValue: 'deferred',
       innerDisabled: true,
+      resetAppliedCount: 1,
       syncLog: [{ disabled: true, refReady: true }],
     });
   });

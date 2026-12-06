@@ -1119,11 +1119,13 @@ Follow these `ElementInternals` rules in WebUI components:
   accessibility works on the first SSR paint before JavaScript loads; reserve
   `internals.role` / `internals.aria*` for host-level custom widgets.
 - **Preserve pre-hydration FACE callbacks until `hydratedCallback()`.**
-  `formDisabledCallback` and `formStateRestoreCallback` can run during upgrade
-  or while `w-hydrate="lazy"` is deferred, before `w-ref` targets exist. Never
-  mutate the authored `disabled` attribute or access `w-ref`s before hydration
+  `formDisabledCallback`, `formResetCallback`, and `formStateRestoreCallback`
+  can run during upgrade or while `w-hydrate="lazy"` is deferred, before
+  `w-ref` targets exist or defaults are captured. Never mutate the authored
+  `disabled` attribute, overwrite defaults, or access `w-ref`s before hydration
   (`WebUIFormElement` stores `<fieldset disabled>` in `isDisabled` and invokes
-  `$syncFormDisabled(disabled)` only once hydrated and connected).
+  `$syncFormDisabled(disabled)` only once hydrated and connected; queue resets
+  until `hydratedCallback()`).
 - **Use `internals.states` (`:state(...)`) only for runtime-only internal states.**
   Toggle client-only states like `:state(dirty)` with `this.$setState(name, active)`
   without mutating host attributes; use HTML attributes (`?data-*`) and native
