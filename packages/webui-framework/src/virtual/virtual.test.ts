@@ -83,14 +83,45 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
     const prevWindow = (globalThis as { window?: unknown }).window;
     let templateParses = 0;
     const parseRootAttrs = (html: string): Set<string> | null => {
-      const stripped = html.replace(/<!--[\s\S]*?-->/g, '').trimStart();
-      const tagMatch = /^<[a-zA-Z][\w:-]*([\s\S]*?)>/.exec(stripped);
-      if (!tagMatch) return null;
-      const open = tagMatch[1];
-      const names = new Set<string>();
-      const attrRe = /([^\s=/>]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g;
-      for (const m of open.matchAll(attrRe)) names.add(m[1].toLowerCase());
-      return names;
+      let i = 0;
+      while ((i = html.indexOf('<', i)) >= 0) {
+        if (html.startsWith('<!--', i)) {
+          const end = html.indexOf('-->', i + 4);
+          if (end < 0) return null;
+          i = end + 3;
+          continue;
+        }
+        const c = html[i + 1];
+        if (!c || c === '!' || c === '/' || c === '?') {
+          const gt = html.indexOf('>', i + 1);
+          if (gt < 0) return null;
+          i = gt + 1;
+          continue;
+        }
+        for (i += 2; i < html.length && html[i] > ' ' && html[i] !== '>' && html[i] !== '/'; i++);
+        const names = new Set<string>();
+        while (i < html.length) {
+          while (i < html.length && (html[i] <= ' ' || html[i] === '/')) i++;
+          if (i >= html.length || html[i] === '>') return names;
+          const start = i;
+          while (i < html.length && html[i] > ' ' && html[i] !== '=' && html[i] !== '/' && html[i] !== '>') i++;
+          if (i > start) names.add(html.slice(start, i).toLowerCase());
+          while (i < html.length && html[i] <= ' ') i++;
+          if (html[i] === '=') {
+            for (i++; i < html.length && html[i] <= ' '; i++);
+            const q = html[i];
+            if (q === '"' || q === "'") {
+              const close = html.indexOf(q, i + 1);
+              if (close < 0) return names;
+              i = close + 1;
+            } else {
+              while (i < html.length && html[i] > ' ' && html[i] !== '>') i++;
+            }
+          }
+        }
+        return names;
+      }
+      return null;
     };
     (globalThis as { window?: unknown }).window = {};
     (globalThis as { document?: unknown }).document = {
