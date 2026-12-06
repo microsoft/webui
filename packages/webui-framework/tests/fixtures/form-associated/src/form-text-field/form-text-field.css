@@ -1,0 +1,16 @@
+:host {
+  display: inline-block;
+}
+
+.control {
+  border: 2px solid rgb(128, 128, 128);
+  opacity: 1;
+}
+
+:host(:state(dirty)) .control {
+  border-color: rgb(0, 120, 212);
+}
+
+:host(:state(empty)) .control {
+  opacity: 0.5;
+}

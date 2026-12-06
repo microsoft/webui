@@ -53,6 +53,7 @@ const entries = {
   resources: `export { fetchComponentTemplates, readJsonPartial } from '@microsoft/webui-delivery/resources.js';`,
   records: `export { ndjson } from '@microsoft/webui-delivery/resources.js';`,
   lazyRegions: `import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js'; registerGeneratedLazyScripts({}, {}); ${renderer}`,
+  formElement: `import { WebUIFormElement } from '@microsoft/webui-framework/form.js'; ${renderer} window.FormWidget = class extends WebUIFormElement {};`,
   combined: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import '@microsoft/webui-framework/lazy.js'; ${renderer} new WebUIRouter().start();`,
   componentAssets: assetConsumer,
   routedAssets: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; ${renderer} ${assetConsumer} new WebUIRouter().start();`,
@@ -168,6 +169,7 @@ test('normal bootstrap includes styling once and keeps optional coordinators sep
   excludes(core.inputs, [
     'styles-entry.js',
     'template-cache.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
+    'form.js',
   ]);
   assert.ok(core.initialBytes <= 89_350, `default startup: ${core.initialBytes} bytes`);
   assert.ok(core.initialGzip <= 29_619, `default startup gzip: ${core.initialGzip} bytes`);
@@ -262,6 +264,14 @@ test('lazy regions add one small framework runtime and no delivery code', async 
   // feature, including script loading through `registerGeneratedLazyScripts()`.
   const added = lazy.initialBrotli - core.initialBrotli;
   assert.ok(added <= 3_100, `lazy runtime adds ${added} brotli bytes`);
+});
+
+test('opt-in WebUIFormElement stays separate from normal bootstrap and unrelated runtimes', async () => {
+  const form = await bundle('formElement');
+  assert.ok([...form.initialInputs].some(input => input.endsWith('/form.js')));
+  excludes(form.inputs, [
+    'router-core.js', 'streaming-coordinator.js', 'lazy-entry.js', 'lazy-hydration-coordinator.js',
+  ]);
 });
 test('early progressive HTML remains separate from network partial decoding and authored rendering', async () => {
   const progressive = await bundle('progressive');

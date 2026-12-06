@@ -252,6 +252,10 @@ impl<'a> Compiler<'a> {
                     ..target.clone()
                 })) {
                     Identity::Element => is_webui = true,
+                    Identity::FormElement => {
+                        is_webui = true;
+                        keys.insert("disabled".to_owned());
+                    }
                     Identity::Class(next) => current = Some(next),
                     Identity::Invalid(code) => errors.push(diagnostic(
                         &target.module,
@@ -301,7 +305,10 @@ impl<'a> Compiler<'a> {
                 // A named namespace access is checked as its own value. A
                 // decorator receiver, unlike the namespace, can invoke code.
                 if matches!(identity, Identity::Observable | Identity::Attr)
-                    || (identity == Identity::Framework && !reference.static_receiver)
+                    || (matches!(
+                        identity,
+                        Identity::Framework | Identity::FrameworkForm | Identity::FrameworkPackage
+                    ) && !reference.static_receiver)
                 {
                     return Some(diagnostic(module, "PROJ-C007",
                         "Declare reactive fields with @observable or @attr syntax in the original component source, not runtime decorator calls."));

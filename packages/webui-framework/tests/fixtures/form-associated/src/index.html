@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Form-Associated Fixture</title>
+  <style>
+    .spacer { height: 2400px; }
+  </style>
+</head>
+<body>
+  <form id="main-form">
+    <label for="username">Username</label>
+    <form-text-field id="username" name="username" value="ada" required></form-text-field>
+
+    <fieldset id="toggle-fieldset">
+      <form-text-field id="bio" name="bio" value="pioneer" min-length="3"></form-text-field>
+    </fieldset>
+
+    <fieldset id="pre-disabled-fieldset" disabled>
+      <form-text-field id="locked" name="locked" value="secret"></form-text-field>
+    </fieldset>
+
+    <button id="submit-btn" type="submit">Submit</button>
+    <button id="reset-btn" type="reset">Reset</button>
+  </form>
+
+  <div class="spacer"></div>
+
+  <form id="lazy-form">
+    <fieldset id="lazy-fieldset" disabled>
+      <form-lazy-field id="lazy-input" name="lazyField" value="deferred"></form-lazy-field>
+    </fieldset>
+  </form>
+</body>
+</html>

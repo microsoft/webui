@@ -158,6 +158,7 @@ Prefer a built-in HTML element or modern CSS feature over a hand-built one.
 | Derived boolean | `<if condition="items.length">` | `@observable hasItems` |
 | Text that never changes on the client | server state JSON | `@observable` |
 | Focus / scroll / measure | `w-ref="{el}"` + a `.ts` file | `querySelector` |
+| Custom form control (FACE) | `WebUIFormElement` from `@microsoft/webui-framework/form.js` | Manual `attachInternals()` + hand-rolled disabled/validity plumbing |
 
 ## Mental model
 
@@ -1067,6 +1068,92 @@ Load buffered definitions through a parser-inserted, non-async ES module script
 or a classic `defer` script. Descendants must not structurally mutate a
 containing WebUI component's SSR subtree before it hydrates - insertion,
 removal, or reordering shifts compiled element indices.
+
+### Form-associated components and `ElementInternals`
+
+For custom controls that participate in native `<form>` submission, reset,
+`<fieldset disabled>`, or constraint validation, import the opt-in
+`WebUIFormElement` base class from `@microsoft/webui-framework/form.js` (omitted
+from bundles that do not import it):
+
+```typescript
+import { attr } from '@microsoft/webui-framework';
+import { WebUIFormElement } from '@microsoft/webui-framework/form.js';
+
+export class CustomInput extends WebUIFormElement {
+  @attr name = '';
+  @attr value = '';
+  @attr({ mode: 'boolean' }) required = false;
+  inputEl!: HTMLInputElement;
+  private hydrated = false;
+
+  protected override hydratedCallback(): void {
+    this.hydrated = true;
+    this.$delegateNativeValidation(this.inputEl);
+    this.$setFormValue(this.value);
+    this.syncValidity();
+  }
+
+  protected override $syncFormDisabled(disabled: boolean): void {
+    this.inputEl.disabled = disabled;
+    this.$setFormValue(this.value);
+  }
+
+  onInput(e: Event): void {
+    this.value = (e.target as HTMLInputElement).value;
+  }
+
+  valueChanged(): void {
+    if (!this.hydrated) return;
+    if (this.inputEl.value !== this.value) {
+      this.inputEl.value = this.value;
+    }
+    this.$setFormValue(this.value);
+    this.syncValidity();
+  }
+
+  requiredChanged(): void {
+    if (!this.hydrated) return;
+    this.syncValidity();
+  }
+
+  private syncValidity(): void {
+    if (this.required && !this.value) {
+      this.$setValidity({ valueMissing: true }, 'Required', this.inputEl);
+    } else {
+      this.$setValidity({});
+    }
+  }
+}
+
+CustomInput.define('custom-input');
+```
+
+Follow these `ElementInternals` rules in WebUI components:
+
+- **Attach `internals` and set static `internals.role` in `constructor()`.**
+  Never mutate host DOM attributes in the constructor.
+- **Prefer semantic shadow elements for zero-JS SSR landmarks and controls.**
+  Use native `<button>`, `<input>`, `<nav>`, and `<label>` inside templates so
+  accessibility works on the first SSR paint before JavaScript loads; reserve
+  `internals.role` / `internals.aria*` for host-level custom widgets.
+- **Preserve pre-hydration FACE callbacks until `hydratedCallback()`.**
+  `formDisabledCallback`, `formResetCallback`, and `formStateRestoreCallback`
+  can run during upgrade or while `w-hydrate="lazy"` is deferred, before
+  `w-ref` targets exist or defaults are captured. Never mutate the authored
+  `disabled` attribute, overwrite defaults, or access `w-ref`s before hydration
+  (`WebUIFormElement` stores `<fieldset disabled>` in `isDisabled` and invokes
+  `$syncFormDisabled(disabled)` only once hydrated and connected; queue resets
+  until `hydratedCallback()`).
+- **Use `internals.states` (`:state(...)`) only for runtime-only internal states.**
+  Toggle client-only states like `:state(dirty)` with `this.$setState(name, active)`
+  without mutating host attributes; use HTML attributes (`?data-*`) and native
+  `:disabled` for states that must be styled during SSR.
+- **Use `$setFormValue`, `$setValidity`, and `setCustomValidity` together.**
+  `WebUIFormElement` submits `null` and clears validity automatically when
+  `this.isDisabled`, preserves `setCustomValidity()` across constraint updates,
+  validates anchor containment safely, and exposes `$delegateNativeValidation()`
+  to work around Chromium's silent shadow validation-popup bug without timer leaks.
 
 ### Progressive streaming hydration
 
