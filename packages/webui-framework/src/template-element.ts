@@ -335,7 +335,7 @@ const STATIC_CLIENT_VIEW: TemplateInstance = Object.freeze({
 
 let observedStyleRuntime: ComponentStyleRuntime | undefined;
 let activeBootstrapState: Record<string, unknown> | undefined;
-let strictPartial = true;
+let relaxedPartialHost: TemplateElement | null = null;
 
 function handleStyleGuard(host: HTMLElement, state: number, error?: Error): void {
   if (!state) { queueRenderWork(host, STYLE_WORK); return; }
@@ -1569,8 +1569,8 @@ export class TemplateElement extends HTMLElement {
       finishRender(this);
       return;
     }
-    const previousStrict = strictPartial;
-    strictPartial = false;
+    const previousRelaxed = relaxedPartialHost;
+    relaxedPartialHost = this;
     try {
       while (this.$dirtyPaths) {
         // Detach the current batch so re-entrant writes are not consumed by it.
@@ -1601,7 +1601,7 @@ export class TemplateElement extends HTMLElement {
       renderWork?.fail(this, error);
       throw error;
     } finally {
-      strictPartial = previousStrict;
+      relaxedPartialHost = previousRelaxed;
       // A rejected sink still propagates its error. Release scheduling and keep
       // unprocessed and re-entrant writes, without retrying the failed path.
       finishRender(this);
@@ -2310,7 +2310,7 @@ export class TemplateElement extends HTMLElement {
         && !(this.$templateState && Object.hasOwn(this.$templateState, root))) {
       return false;
     }
-    return !strictPartial
+    return relaxedPartialHost === this
       || path.length === root.length
       || !(frame ? frame.partial : this.$pr?.has(root))
       || !!dotWalk(frame ? frame.value : this.$templateState![root], path, root.length + 1, true);
@@ -2575,13 +2575,13 @@ function updateKnownCond(this: TemplateElement, binding: CondBinding): void {
 }
 
 function updateRepeat(this: TemplateElement, binding: RepeatBinding): void {
-  const prev = strictPartial;
-  strictPartial = true;
+  const prev = relaxedPartialHost;
+  relaxedPartialHost = null;
   binding.partial = isPartialScope(this, binding.collection, binding.scope);
   try {
     syncRepeat(this, binding);
   } finally {
-    strictPartial = prev;
+    relaxedPartialHost = prev;
   }
 }
 

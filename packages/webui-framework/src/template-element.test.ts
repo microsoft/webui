@@ -328,6 +328,89 @@ test('$destroy retains $pr and $ds alongside retained component state', () => {
   );
 });
 
+test('parent render flush keeps partial-path checks strict for synchronously activated deferred children', () => {
+  const parentTag = 'test-flush-owner-parent';
+  const childTag = 'test-flush-deferred-child';
+  registerTemplateData({
+    [parentTag]: { v: TEMPLATE_META_VERSION, h: '<p></p>', tr: ['strings'] },
+    [childTag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<nested-leaf></nested-leaf>',
+      l: [3, 0],
+      tr: ['label', 'strings'],
+      a: [
+        ['model', 1, 'strings.suffix'],
+        ['closeLabel', 1, 'strings.close'],
+      ],
+      ag: [[1, 0, 2]],
+    },
+  });
+
+  class DeferredStaticChild extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $shouldApplySSRBootstrapState(): boolean { return false; }
+    protected override $afterExternalStateWrite(applied: boolean): void {
+      if (applied) this.$activateDeferredSSR();
+    }
+    override setAttribute(name: string, value: string): void {
+      const oldValue = this.getAttribute(name);
+      super.setAttribute(name, value);
+      this.attributeChangedCallback(name, oldValue, value);
+    }
+  }
+
+  const nestedLeaf = {
+    nodeType: 1,
+    localName: 'nested-leaf',
+    firstChild: null,
+    lastChild: null,
+    childNodes: [],
+    nextSibling: null,
+    hasAttribute: () => false,
+    model: 'SSR value' as unknown,
+    closeLabel: 'Initial' as unknown,
+  };
+  const child = new DeferredStaticChild();
+  Object.assign(child, {
+    localName: childTag,
+    nodeType: 1,
+    isConnected: true,
+    childNodes: [nestedLeaf],
+  });
+  child.connectedCallback();
+  assert.equal((child as unknown as { $deferredSSR: boolean }).$deferredSSR, true);
+  child['$pb']({ strings: { close: 'Localized Close' } });
+
+  const parent = new TemplateElement();
+  const parentRoot = {
+    texts: [],
+    attrs: [{ element: child as unknown as Element, name: 'label', kind: 0, path: 'count' }],
+    conds: [],
+    repeats: [],
+  };
+  Object.assign(parent, {
+    localName: parentTag,
+    count: '1',
+    $ready: true,
+    $hydrated: true,
+    $root: parentRoot,
+    $pathIndex: new Map([['count', parentRoot]]),
+  });
+  parent['$applyInitialState']({ strings: { close: 'Parent Close' } });
+
+  parent[REQUEST_UPDATE]('count');
+  parent[FLUSH_UPDATES]();
+
+  assert.equal((child as unknown as { $hydrated: boolean }).$hydrated, true);
+  assert.equal(child.$resolveValue('label'), '1');
+  assert.equal(nestedLeaf.closeLabel, 'Localized Close', 'present partial leaf should still be primed');
+  assert.equal(
+    nestedLeaf.model,
+    'SSR value',
+    'missing partial leaf must not pass parent render relaxation and overwrite nested SSR state with undefined',
+  );
+});
+
 for (const wildcard of [false, true]) {
   test(`an unindexed reactive write preserves batching with wildcard=${wildcard}`, async () => {
     const element = new TemplateElement();
