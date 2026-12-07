@@ -607,7 +607,7 @@ pub(crate) fn analyze_virtual_body(
     item_var: &str,
     body: &str,
     container_kind: VirtualContainerKind,
-    is_grid: bool,
+    attrs: &ParsedVirtualAttrs,
 ) -> Result<VirtualBodyAnalysis> {
     let mut acc = RootScanAcc::default();
     scan_top_level_row_roots(owner, item_var, body, &mut acc)?;
@@ -625,7 +625,8 @@ pub(crate) fn analyze_virtual_body(
     let has_nested_sticky = has_nested_virtual_sticky(body, &acc.sticky_ranges);
     if has_nested_sticky
         || (!acc.sticky_ranges.is_empty()
-            && (is_grid
+            && (attrs.is_grid()
+                || attrs.is_sparse()
                 || !matches!(
                     container_kind,
                     VirtualContainerKind::VirtualContainerBlock
@@ -1283,7 +1284,7 @@ pub(crate) fn invalid_virtual_sticky_error(owner: &str) -> Diagnostic {
         .code(codes::INVALID_VIRTUAL_STICKY)
         .component(owner)
         .snippet("virtual-sticky")
-        .help("place virtual-sticky only on a direct-child heading element inside a conditional <if> branch of a 1D block or list virtualized <for>")
+        .help("place virtual-sticky only on a direct-child heading element inside a conditional <if> branch of a resident (non-sparse) 1D block or list virtualized <for>")
 }
 
 #[cfg(test)]
@@ -1559,6 +1560,11 @@ mod tests {
         // invalid-virtual-sticky outside virtual <for>
         expect_diag_code(
             r#"<h2 virtual-sticky>Header</h2>"#,
+            codes::INVALID_VIRTUAL_STICKY,
+        );
+        // invalid-virtual-sticky in sparse mode (off-slice headings are not resident)
+        expect_diag_code(
+            r#"<div><for each="row in rows" virtual-row-size="40" virtual-count="{{total}}" virtual-start="{{offset}}" @virtual-range="{onRange(e)}"><if condition="row.isHeader"><h2 key="{{row.id}}" virtual-sticky>{{row.title}}</h2></if><if condition="!row.isHeader"><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
             codes::INVALID_VIRTUAL_STICKY,
         );
     }

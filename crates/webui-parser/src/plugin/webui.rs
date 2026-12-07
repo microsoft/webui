@@ -3208,7 +3208,7 @@ fn parse_for_block<'a>(
             item_var,
             body.html(),
             initial_container,
-            attrs.is_grid(),
+            &attrs,
         )?;
         body.repeat_keys = analysis
             .key_attr_ranges

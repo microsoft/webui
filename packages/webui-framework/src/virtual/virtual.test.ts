@@ -304,6 +304,49 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
     }
   });
 
+  test('snapshotSeeds preserves deferred SSR seeds (including nested shadow roots) across global virtualSeeds deletion and releases on consume', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const seed = { v: 1 as const, id: 7, start: 80, count: 40, total: 120, topPx: 3200, bottomPx: 0 };
+    const nestedSeed = { v: 1 as const, id: 8, start: 60, count: 40, total: 100, topPx: 2400, bottomPx: 0 };
+    (globalThis as { window?: unknown }).window = { __webui: { virtualSeeds: [seed, nestedSeed] } };
+    try {
+      const spacerEl = {
+        nodeType: 1,
+        nextSibling: null,
+        hasAttribute: (name: string) => name === 'data-wv-seed',
+        getAttribute: (name: string) => (name === 'data-wv-seed' ? '7' : null),
+      } as unknown as Element;
+      const nestedSpacerEl = {
+        nodeType: 1,
+        nextSibling: null,
+        hasAttribute: (name: string) => name === 'data-wv-seed',
+        getAttribute: (name: string) => (name === 'data-wv-seed' ? '8' : null),
+      } as unknown as Element;
+      const nestedShadow = {
+        querySelectorAll: () => [nestedSpacerEl],
+      } as unknown as ShadowRoot;
+      const childHost = { getAttribute: () => null, shadowRoot: nestedShadow } as unknown as Element;
+      const root = {
+        querySelectorAll: () => [spacerEl, childHost],
+      } as unknown as ParentNode;
+      const anchor = { nextSibling: spacerEl } as unknown as Comment;
+      const nestedAnchor = { nextSibling: nestedSpacerEl } as unknown as Comment;
+
+      // Snapshot during $primeSSRStateForDeferral / $hydrate; idempotent on repeated calls.
+      dom.snapshotSeeds(root);
+      dom.snapshotSeeds(root);
+      assert.equal(((globalThis as { window: { __webui: { virtualSeeds?: unknown } } }).window.__webui).virtualSeeds, undefined);
+
+      // Even after router clears global virtualSeeds, deferred activation recovers exact seeds once.
+      assert.deepEqual(dom.consumeRepeatSeed(anchor, null), seed);
+      assert.equal(dom.consumeRepeatSeed(anchor, null), undefined);
+      assert.deepEqual(dom.consumeRepeatSeed(nestedAnchor, null), nestedSeed);
+      assert.equal(dom.consumeRepeatSeed(nestedAnchor, null), undefined);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
   test('hasOpenPopoverOrDialog inspects open descendant shadow roots iteratively', () => {
     const innerPop = {
       localName: 'div',

@@ -1,0 +1,7 @@
+<template w-render="lazy" w-reserve-block-size="240px">
+  <div class="vp" role="log" aria-label="Deferred Chat">
+    <for each="msg in chatMessages" virtual-row-size="40" virtual-anchor="end">
+      <div key="{{msg.id}}" class="dmsg" data-idx="{{msg.idx}}">{{msg.text}}</div>
+    </for>
+  </div>
+</template>

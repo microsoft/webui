@@ -5,10 +5,21 @@ import '../../../src/virtual/fixed.js';
 import '../../../src/virtual/measured.js';
 import '../../../src/virtual/grid.js';
 import '../../../src/virtual/rail.js';
+import '../../../src/lazy-hydration-entry.js';
+import { registerGridStrategy, registerRailEngine } from '../../../src/virtual/fixed.js';
 import { startRuntime } from '../../../src/runtime.js';
 import '../../../src/styles-entry.js';
 import { WebUIElement, observable } from '../../../src/index.js';
 import type { VirtualFocusRecoveredDetail, VirtualRangeDetail } from '../../../src/template-types.js';
+
+(window as unknown as {
+  __clearGridStrategy?: () => void;
+  __clearRailEngine?: () => void;
+}).__clearGridStrategy = () => registerGridStrategy(undefined);
+(window as unknown as {
+  __clearGridStrategy?: () => void;
+  __clearRailEngine?: () => void;
+}).__clearRailEngine = () => registerRailEngine(undefined);
 
 startRuntime();
 
@@ -237,3 +248,8 @@ export class TestVirtualTree extends WebUIElement {
   }
 }
 TestVirtualTree.define('test-virtual-tree');
+
+export class TestVirtualDeferredChat extends WebUIElement {
+  @observable chatMessages: Array<{ id: string; idx: number; text: string }> = [];
+}
+TestVirtualDeferredChat.define('test-virtual-deferred-chat');

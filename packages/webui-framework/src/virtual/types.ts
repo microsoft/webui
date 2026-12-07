@@ -107,6 +107,7 @@ export interface VirtualHostElement extends HTMLElement {
   ): void;
   $buildPathIndex(): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
+  $primeSSRStateForDeferral(): void;
   $conditionResolver(): (path: string, scope?: unknown) => unknown;
   $observableNames(): Set<string>;
   $usesTemplateState(root: string): boolean;
@@ -215,58 +216,51 @@ export interface GridViewportResult {
   readonly inlineEndPx: number;
 }
 
+export interface GridHostState {
+  readonly h: VirtualHostElement;
+  readonly b: RepeatBinding;
+  readonly p: VirtualPlanV1;
+  readonly el: HTMLElement;
+  readonly rs: number;
+  readonly cs: number;
+  readonly vh: number;
+  readonly vw: number;
+  readonly rt: boolean;
+  readonly am: number;
+  readonly ac: number;
+  readonly ss: Element;
+  readonly es: Element;
+  readonly gs: Element[];
+  readonly rm: Map<number, RenderedRow>;
+  readonly gw: Map<number, HTMLElement>;
+  readonly le: ReadonlyMap<RepeatKey, unknown>;
+  readonly it: readonly unknown[];
+  readonly ds: number;
+  readonly tt: number;
+}
+
 export interface GridStrategy {
   computeWindow(
-    plan: VirtualPlanV1,
-    rowPx: number,
-    colPx: number,
-    totalItems: number,
+    s: GridHostState,
     totalCols: number,
     scrollTop: number,
-    viewportHeight: number,
     scrollLeft: number,
-    viewportWidth: number,
-    isRtl: boolean,
     rowOverscanLead: number,
     rowOverscanTrail: number,
   ): GridViewportResult;
   adoptSSR(
-    host: VirtualHostElement,
-    binding: RepeatBinding,
-    plan: VirtualPlanV1,
-    rowPx: number,
-    colPx: number,
+    s: GridHostState,
     seed: VirtualSeedV1 | undefined,
-    container: HTMLElement,
     anchor: Comment,
     endMarker: Comment | null,
     blockMeta: TemplateBlockMeta,
-    items: readonly unknown[],
     staleMarkers: Node[],
-    authoredCellMask: number,
-    authoredContainerMask: number,
   ): [Element, Element, Map<number, RenderedRow>, Map<number, HTMLElement>, GridViewportResult];
   reconcile(
-    host: VirtualHostElement,
-    binding: RepeatBinding,
-    plan: VirtualPlanV1,
-    rowPx: number,
-    colPx: number,
-    container: HTMLElement,
-    startSpacer: Element,
-    endSpacer: Element,
-    gapSpacers: Element[],
-    items: readonly unknown[],
-    dataStart: number,
-    totalItems: number,
+    s: GridHostState,
     totalCols: number,
     window: GridViewportResult,
-    cells: Map<number, RenderedRow>,
-    rowWrappers: Map<number, HTMLElement>,
-    leasedKeys: ReadonlySet<RepeatKey>,
     dataChanged: boolean,
-    authoredCellMask: number,
-    authoredContainerMask: number,
   ): [number, number];
   dispose(container: HTMLElement, rowWrappers: Map<number, HTMLElement>): void;
 }

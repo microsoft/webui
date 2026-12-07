@@ -27,7 +27,7 @@ import type {
 } from '../template-types.js';
 import {
   announcePolite,
-  consumeSeedById,
+  consumeRepeatSeed,
   containsAcrossShadow,
   createSpacerElement,
   deepActiveElement,
@@ -41,18 +41,18 @@ import {
   moveInstanceAfter,
   moveNodeBefore,
   parentAcrossShadow,
-  readSeedId,
   resolveInstanceAriaPosMask,
   resolveNonNegativeInt,
+  setAttrIfDiff,
   setRowAriaPosition,
   setSpacerHeight,
+  snapshotSeeds,
 } from './dom.js';
 import {
   ANCHOR_END,
   CONTAINER_LIST,
   CONTAINER_TABLE_BODY,
   DEFAULT_REST_OVERSCAN,
-  FLAG_HAS_STICKY,
   FLAG_PURE_FLAT_ROW,
   MAX_EXPLICIT_OVERSCAN,
   MAX_INTERACTION_LEASES,
@@ -106,25 +106,25 @@ let pureFlatReuseEnabled = true;
 export function __setPureFlatReuseEnabled(enabled: boolean): void {
   pureFlatReuseEnabled = enabled;
 }
-export function registerMeasuredEngine(factory: MeasuredEngineFactory): void {
+export function registerMeasuredEngine(factory?: MeasuredEngineFactory): void {
   measuredFactory = factory;
 }
-export function registerGridStrategy(strategy: GridStrategy): void {
+export function registerGridStrategy(strategy?: GridStrategy): void {
   gridStrategy = strategy;
 }
-export function registerRailEngine(factory: RailEngineFactory): void {
+export function registerRailEngine(factory?: RailEngineFactory): void {
   railFactory = factory;
 }
 
 const EMPTY: readonly unknown[] = [];
 const { abs, ceil, floor, max, min } = Math;
-const warned = new Set<string>();
+let warned: Set<string> | undefined;
 const hostStates = new WeakMap<VirtualHostElement, Set<VState>>();
 const bindingStates = new WeakMap<RepeatBinding, VState>();
 
 function warnOnce(id: string, msg: string): void {
   if (typeof __WEBUI_DEV__ !== 'undefined' && !__WEBUI_DEV__) return;
-  if (warned.has(id)) return;
+  if ((warned ??= new Set()).has(id)) return;
   warned.add(id);
   console.warn(msg);
 }
@@ -280,9 +280,7 @@ function resolveTableMeta(s: VState): void {
 }
 
 function syncTableRowCount(s: VState): void {
-  if (!s.tb || s.tt <= 0) return;
-  const val = String(s.th + s.tt);
-  if (s.tb.getAttribute('aria-rowcount') !== val) s.tb.setAttribute('aria-rowcount', val);
+  if (s.tb && s.tt > 0) setAttrIfDiff(s.tb, 'aria-rowcount', String(s.th + s.tt));
 }
 
 function rowAria(s: VState, r: RenderedRow, g: number): void {
@@ -311,11 +309,10 @@ function createState(
   el: HTMLElement,
   an: HTMLElement | null,
 ): VState {
-  ensureVirtualBaseCss(el);
   const doc = host.ownerDocument;
-  const gr = plan.m === MODE_GRID;
+  const gr = plan.m === MODE_GRID && !!gridStrategy;
   const sp = plan.ct !== undefined;
-  const ac = (el.hasAttribute('aria-rowcount') ? 1 : 0) | (el.hasAttribute('aria-colcount') ? 2 : 0);
+  const ac = +el.hasAttribute('aria-rowcount') | (+el.hasAttribute('aria-colcount') << 1);
   const s: VState = {
     h: host, d: doc, b: binding, p: plan, el, an, sp, gr,
     am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment), true),
@@ -337,10 +334,9 @@ function createState(
       warnOnce('m', `[WebUI] <${host.localName}> uses virtual-estimate-size without '@microsoft/webui-framework/virtual/measured.js'.`);
     }
   }
-  if (gr && !gridStrategy && (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__)) {
+  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && plan.m === MODE_GRID && !gridStrategy) {
     warnOnce('g', `[WebUI] <${host.localName}> uses virtual-column-size without '@microsoft/webui-framework/virtual/grid.js'.`);
   }
-  resolveTableMeta(s);
   let set = hostStates.get(host);
   if (!set) hostStates.set(host, set = new Set());
   set.add(s);
@@ -665,7 +661,9 @@ function detach(s: VState): void {
     s.rl?.setThumbDragging(false);
     s.sr = null;
   }
-  for (const o of [s.so, s.io, s.mo]) o?.disconnect();
+  s.so?.disconnect();
+  s.io?.disconnect();
+  s.mo?.disconnect();
   s.so = s.io = s.mo = null;
 }
 
@@ -683,15 +681,12 @@ function scheduleScroll(s: VState): void {
     s.pv = cur === 0 && s.lt > 0 ? s.lt : 0;
     s.lt = cur;
     s.ts = now;
-    if (s.p.an === ANCHOR_END) {
-      const maxS = max(0, min(totalPx(s), SAFE_NATIVE_EXTENT_PX) - s.vh);
-      s.pi = (maxS - cur) <= 2;
-    }
+    if (s.p.an === ANCHOR_END) s.pi = (max(0, min(totalPx(s), SAFE_NATIVE_EXTENT_PX) - s.vh) - cur) <= 2;
     reconcileViewport(s, false);
   });
 }
 
-function loadData(s: VState, seed?: VirtualSeedV1): readonly unknown[] {
+function loadData(s: VState, seed?: VirtualSeedV1): void {
   const v = resolveVal(s, s.b.collection);
   const items = Array.isArray(v) ? v : EMPTY;
   const tv = s.p.ct ? resolveVal(s, s.p.ct) : undefined;
@@ -701,7 +696,6 @@ function loadData(s: VState, seed?: VirtualSeedV1): readonly unknown[] {
   s.it = items;
   s.tt = tot;
   s.ds = s.p.st ? min(resolveNonNegativeInt(resolveVal(s, s.p.st), seed?.start ?? 0), tot) : 0;
-  return items;
 }
 
 function hasItem(s: VState, g: number): boolean {
@@ -716,7 +710,8 @@ function itemAt(s: VState, g: number): unknown {
 
 function findKey(s: VState, key: RepeatKey): number {
   for (let i = 0; i < s.it.length; i++) {
-    if (extractItemKey(s.it[i], s.kp, i) === key) return i;
+    const g = s.sp ? s.ds + i : i;
+    if (extractItemKey(s.it[i], s.kp, g) === key) return g;
   }
   return -1;
 }
@@ -744,7 +739,7 @@ function detectPreActivation(s: VState): void {
   for (const r of s.rm.values()) {
     const el = r.element;
     if (!el) continue;
-    const f = act !== null && containsAcrossShadow(el, act);
+    const f = containsAcrossShadow(el, act);
     const p = hasOpenPopoverOrDialog(el);
     if (f || p) acquireLease(s, r.key, r.index, f, false, p);
   }
@@ -765,7 +760,7 @@ function refreshLeases(s: VState): void {
     const row = s.rm.get(info.i);
     const el = row?.key === k ? row.element : null;
     if (!el?.isConnected) { s.le.delete(k); continue; }
-    info.f = act !== null && containsAcrossShadow(el, act);
+    info.f = containsAcrossShadow(el, act);
     info.p = hasOpenPopoverOrDialog(el);
     if (!info.f && !info.c && !info.p) s.le.delete(k);
   }
@@ -774,8 +769,8 @@ function refreshLeases(s: VState): void {
 function reconcileLeasesOnData(s: VState): { key: RepeatKey; idx: number } | null {
   let del: { key: RepeatKey; idx: number } | null = null;
   for (const [k, info] of s.le) {
-    const loc = findKey(s, k);
-    if (loc >= 0) { info.i = s.sp ? s.ds + loc : loc; continue; }
+    const g = findKey(s, k);
+    if (g >= 0) { info.i = g; continue; }
     if (!s.sp || info.i >= s.tt || (info.i >= s.ds && info.i < s.ds + s.it.length)) {
       if (info.f && !del) del = { key: k, idx: info.i };
       s.le.delete(k);
@@ -846,7 +841,7 @@ function maybeDispatchRange(s: VState, vs: number, ve: number, os: number, oe: n
 
 function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, rf: RailFrameResult | null): void {
   const rl = activeRail(s, totPx);
-  const lim = rl ? SAFE_NATIVE_EXTENT_PX : min(totPx, SAFE_NATIVE_EXTENT_PX);
+  const lim = min(totPx, SAFE_NATIVE_EXTENT_PX);
   const top = rl ? rl.toPhysicalOffset(startPx) : min(startPx, lim);
   setSpacerHeight(s.ss, s.p, top);
   setSpacerHeight(s.es, s.p, max(0, lim - max(top, rl ? rl.toPhysicalOffset(endPx) : endPx)));
@@ -862,7 +857,7 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false): void
   const phys = relTop(s);
   syncTableRowCount(s);
 
-  if (totPx > SAFE_NATIVE_EXTENT_PX && !s.rl && (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__)) {
+  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && totPx > SAFE_NATIVE_EXTENT_PX && !s.rl) {
     warnOnce('r', `[WebUI] <${s.h.localName}> extent exceeds ${SAFE_NATIVE_EXTENT_PX}px without '@microsoft/webui-framework/virtual/rail.js'. Clamping physical spacer height.`);
   }
 
@@ -879,20 +874,16 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false): void
   const rf = rl ? rl.beginFrame(phys, vh, totPx) : null;
   if (rf) logTop = rf.logicalScrollTop;
 
-  if (s.gr && gridStrategy) {
+  if (s.gr) {
     const tc = totalCols(s);
-    const gw = gridStrategy.computeWindow(s.p, s.rs, s.cs, tot, tc, logTop, vh, relLeft(s), s.vw, s.rt, oBef, oAft);
+    const gw = gridStrategy!.computeWindow(s, tc, logTop, relLeft(s), oBef, oAft);
     const prev = s.lw;
     if (!force && !dataChanged && !rf?.rebased && s.le.size === 0 && prev && gw.rowStart === prev.rowStart && gw.rowEnd === prev.rowEnd && gw.colStart === prev.colStart && gw.colEnd === prev.colEnd) return;
     s.lw = gw;
     s.ws = gw.rowStart * tc;
     s.we = min(tot, gw.rowEnd * tc);
     if (s.sp) maybeDispatchRange(s, s.ws, s.we, s.ws, s.we);
-    const [bStart, bEnd] = gridStrategy.reconcile(
-      s.h, s.b, s.p, s.rs, s.cs, s.el, s.ss, s.es, s.gs,
-      s.it, s.ds, tot, tc, gw, s.rm, s.gw,
-      new Set(s.le.keys()), dataChanged, s.am, s.ac,
-    );
+    const [bStart, bEnd] = gridStrategy!.reconcile(s, tc, gw, dataChanged);
     applySpacers(s, bStart, bEnd, totPx, rf);
     syncInstances(s);
     return;
@@ -916,7 +907,7 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false): void
 }
 
 function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: number, rf: RailFrameResult | null): void {
-  const hasSt = (s.p.fl & FLAG_HAS_STICKY) !== 0 && s.p.sk !== undefined;
+  const hasSt = !!s.p.sk && !s.sp;
   const abv: number[] = [];
   const blw: number[] = [];
   const lSet = new Set<number>();
@@ -924,8 +915,8 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   for (const [k, info] of s.le) {
     let idx = info.i;
     if (!(hasItem(s, idx) && extractItemKey(itemAt(s, idx), s.kp, idx) === k)) {
-      const loc = findKey(s, k);
-      idx = loc >= 0 ? (s.sp ? s.ds + loc : loc) : (s.sp ? idx : -1);
+      const g = findKey(s, k);
+      idx = g >= 0 ? g : (s.sp ? idx : -1);
     }
     if (idx < 0 || idx >= tot) continue;
     info.i = idx;
@@ -934,7 +925,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
     else if (idx >= re) blw.push(idx);
   }
   const asc = (a: number, b: number): number => a - b;
-  if (blw.length > 1) blw.sort(asc);
+  blw.sort(asc);
 
   let sIdx = hasSt && !s.sp && rs > 0 ? findSticky(s, rs) : -1;
   if (sIdx >= 0 && lSet.has(sIdx)) sIdx = -1;
@@ -996,14 +987,14 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
     const sp = s.gs[gu] ?? (s.gs[gu] = createSpacerElement(s.d, s.p, 'gap'));
     gu++;
     setSpacerHeight(sp, s.p, px);
-    moveNodeBefore(s.el, sp, cur ? cur.nextSibling : null);
+    moveNodeBefore(s.el, sp, cur!.nextSibling);
     cur = sp;
   };
 
   for (const g of s.gs) g.remove();
 
   if (s.st && s.st.index < rs) abv.push(s.st.index);
-  if (abv.length > 1) abv.sort(asc);
+  abv.sort(asc);
 
   let firstIdx = rs;
   let pe = -1;
@@ -1019,7 +1010,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   for (const idx of blw) place(idx, next.get(idx));
 
   s.gs.length = gu;
-  moveNodeBefore(s.el, s.es, cur ? cur.nextSibling : null);
+  moveNodeBefore(s.el, s.es, cur!.nextSibling);
 
   applySpacers(s, offOf(s, firstIdx), offOf(s, pe < 0 ? firstIdx : pe), totPx, rf);
   s.rm = next;
@@ -1044,15 +1035,15 @@ function adoptSSR(
   seed: VirtualSeedV1 | undefined,
   stale: Node[],
 ): void {
-  const items = loadData(s, seed);
+  loadData(s, seed);
   s.me?.reset(s.tt, s.sp, s.rs);
 
   const anchor = s.b.start;
   const endMarker = marker?.end ?? null;
   if (endMarker) stale.push(endMarker);
 
-  if (s.gr && gridStrategy && anchor) {
-    [s.ss, s.es, s.rm, s.gw, s.lw] = gridStrategy.adoptSSR(s.h, s.b, s.p, s.rs, s.cs, seed, s.el, anchor, endMarker, blockMeta, items, stale, s.am, s.ac);
+  if (s.gr && anchor) {
+    [s.ss, s.es, s.rm, s.gw, s.lw] = gridStrategy!.adoptSSR(s, seed, anchor, endMarker, blockMeta, stale);
   } else {
     let fEnd: Element | null = null;
     let sStart: Comment | null = null;
@@ -1071,16 +1062,17 @@ function adoptSSR(
       }
     }
 
-    const hydrateRow = (g: number, val: unknown, known: boolean, start: Comment, end: Node | null): RenderedRow => {
-      const inst = s.h.$hydrate(s.el, blockMeta, mkScope(s, val, known), start, end);
+    const hydrateRow = (g: number, start: Comment, end: Node | null): RenderedRow => {
+      const has = hasItem(s, g);
+      if (!has) s.h.$hasUnknownScopes = true;
+      const val = has ? itemAt(s, g) : undefined;
+      const inst = s.h.$hydrate(s.el, blockMeta, mkScope(s, val, has), start, end);
       inst.parent = s.b.owner;
       return makeRow(s, g, val, inst);
     };
 
     if (sStart && sEnd && seed?.stickyIndex !== undefined) {
-      const si = seed.stickyIndex;
-      const has = hasItem(s, si);
-      s.st = hydrateRow(si, has ? itemAt(s, si) : undefined, has, sStart, sEnd);
+      s.st = hydrateRow(seed.stickyIndex, sStart, sEnd);
       stale.push(sStart, sEnd);
     }
 
@@ -1088,9 +1080,7 @@ function adoptSSR(
     const ssrStart = seed?.start ?? s.ds;
     for (let j = 0; j < im.length; j++) {
       const g = ssrStart + j;
-      const has = hasItem(s, g);
-      if (!has) s.h.$hasUnknownScopes = true;
-      s.rm.set(g, hydrateRow(g, has ? itemAt(s, g) : undefined, has, im[j], im[j + 1] ?? fEnd ?? endMarker));
+      s.rm.set(g, hydrateRow(g, im[j], im[j + 1] ?? fEnd ?? endMarker));
       stale.push(im[j]);
     }
     s.ws = ssrStart;
@@ -1114,9 +1104,10 @@ function syncData(s: VState): void {
   const prevTot = s.tt;
   const prevAk = s.ak;
   const prevAi = s.ai;
-  const prevAo = s.me && prevAi >= 0 ? s.me.offsetOf(prevAi) : s.ao;
+  const prevAo = prevAi >= 0 ? offOf(s, prevAi) : s.ao;
 
-  const items = loadData(s);
+  loadData(s);
+  const items = s.it;
   const tot = s.tt;
   const ds = s.ds;
 
@@ -1130,7 +1121,7 @@ function syncData(s: VState): void {
   if (!s.sp && !s.gr && prevAk !== undefined && prevAi >= 0 && items !== prevItems) {
     const ni = findKey(s, prevAk);
     if (ni >= 0) {
-      shiftPx = s.me ? s.me.offsetOf(ni) - prevAo : (ni - prevAi) * s.rs;
+      shiftPx = offOf(s, ni) - prevAo;
       s.ai = ni;
     }
   }
@@ -1196,7 +1187,14 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
   const tOff = s.gr ? floor(ci / tc) * s.rs : offOf(s, ci);
   const rSz = s.gr ? s.rs : sizeOf(s, ci);
   const tot = totalPx(s);
-  const nxt = alignTop(tOff, rSz, vh, align, logicalTop(s), max(0, tot - vh));
+  const maxS = (t: number): number => max(0, (s.rl ? t : min(t, SAFE_NATIVE_EXTENT_PX)) - vh);
+  if (!s.rl && tOff >= SAFE_NATIVE_EXTENT_PX) {
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+      warnOnce('r', `[WebUI] <${s.h.localName}> extent exceeds ${SAFE_NATIVE_EXTENT_PX}px without '@microsoft/webui-framework/virtual/rail.js'. Clamping physical spacer height.`);
+    }
+    return false;
+  }
+  const nxt = alignTop(tOff, rSz, vh, align, logicalTop(s), maxS(tot));
 
   const railRes = activeRail(s, tot)?.scrollToLogical(nxt, vh, tot, tOff, tOff + rSz) ?? null;
   const physTop = railRes ? railRes.physicalScrollTop : nxt;
@@ -1234,7 +1232,8 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
   if (s.me) {
     const ref = offOf(s, ci);
     if (abs(ref - tOff) > 1 || !s.rm.has(ci)) {
-      writeTop(s, alignTop(ref, sizeOf(s, ci), vh, align, logicalTop(s), max(0, totalPx(s) - vh)));
+      if (!s.rl && ref >= SAFE_NATIVE_EXTENT_PX) return false;
+      writeTop(s, alignTop(ref, sizeOf(s, ci), vh, align, logicalTop(s), maxS(totalPx(s))));
       reconcileViewport(s, true);
       await s.h.$whenRendered();
       if (dead()) return false;
@@ -1252,12 +1251,13 @@ function disposeState(s: VState): void {
   detach(s);
   s.me?.dispose();
   s.me = null;
-  if (s.gr && gridStrategy) gridStrategy.dispose(s.el, s.gw);
+  if (s.gr) gridStrategy!.dispose(s.el, s.gw);
   s.rm.clear();
   s.le.clear();
   if (s.st) { rmInst(s, s.st.instance); s.st = null; }
   s.pr?.remove(); s.pr = null;
-  while (s.gs.length) s.gs.pop()!.remove();
+  for (const g of s.gs) g.remove();
+  s.gs.length = 0;
   s.ss.remove();
   s.es.remove();
   hostStates.get(s.h)?.delete(s);
@@ -1276,21 +1276,26 @@ function installVirtualRuntime(): void {
     $updateInstance: origUpdateInstance,
     $buildPathIndex: origBuildPathIndex,
     $disposeInstance: origDisposeInstance,
+    $primeSSRStateForDeferral: origPrimeDeferral,
     connectedCallback: origConnected,
     disconnectedCallback: origDisconnected,
   } = proto;
 
   const metaStack: TemplateBlockMeta[] = [];
+  const snap = (h: VirtualHostElement): void => snapshotSeeds(h.shadowRoot ?? h, h.ownerDocument);
 
-  const resolveAnc = (plan: VirtualPlanV1, el: HTMLElement, elements: readonly (Node | undefined)[]): HTMLElement | null =>
-    Array.isArray(plan.sr)
-      ? ((elements[plan.sr[0]] as HTMLElement | undefined) ?? null)
-      : (typeof plan.sr === 'string' ? findEnclosingById(el, plan.sr) : null);
+  proto.$primeSSRStateForDeferral = function (this: VirtualHostElement) {
+    origPrimeDeferral.call(this);
+    snap(this);
+  };
+
+  const resolveAnc = (plan: VirtualPlanV1, elements: readonly (Node | undefined)[]): HTMLElement | null =>
+    Array.isArray(plan.sr) ? ((elements[plan.sr[0]] as HTMLElement | undefined) ?? null) : null;
 
   proto.$hydrate = function (this: VirtualHostElement, ssrRoot, meta, scope, rs, re) {
     metaStack.push(meta);
     try { return origHydrate.call(this, ssrRoot, meta, scope, rs, re); }
-    finally { metaStack.pop(); }
+    finally { metaStack.pop(); snap(this); }
   };
 
   proto.$hydrateRepeats = function (this: VirtualHostElement, instance, repeats, context) {
@@ -1307,7 +1312,7 @@ function installVirtualRuntime(): void {
     for (let i = 0; i < repeats.length; i++) {
       const plan = plans.find((p) => p.r === i);
       if (!plan) {
-        const tmp: TemplateInstance = { ...instance, repeats: new Array<RepeatBinding>(1) };
+        const tmp: TemplateInstance = { ...instance, repeats: [] };
         origHydrateRepeats.call(this, tmp, [repeats[i]], { ...ctx, index: { ...ctx.index, repeats: markers ? [markers[i]] : [] } });
         instance.repeats[i] = tmp.repeats[0];
         continue;
@@ -1326,7 +1331,7 @@ function installVirtualRuntime(): void {
       instance.repeats[i] = binding;
 
       if (bm && el.nodeType === 1) {
-        adoptSSR(createState(this, binding, plan, el, resolveAnc(plan, el, ctx.index.elements)), bm, marker, consumeSeedById(readSeedId(anchor, marker?.end ?? null)), ctx.stale);
+        adoptSSR(createState(this, binding, plan, el, resolveAnc(plan, ctx.index.elements)), bm, marker, consumeRepeatSeed(anchor, marker?.end ?? null), ctx.stale);
       }
     }
   };
@@ -1339,7 +1344,7 @@ function installVirtualRuntime(): void {
       const binding = instance.repeats[plan.r];
       if (!binding?.container || binding.container.nodeType !== 1) continue;
       const el = binding.container as HTMLElement;
-      const st = createState(this, binding, plan, el, resolveAnc(plan, el, elements));
+      const st = createState(this, binding, plan, el, resolveAnc(plan, elements));
       queueMicrotask(() => { if (!st.di && this.isConnected) syncData(st); });
     }
     return res;
@@ -1389,7 +1394,7 @@ function installVirtualRuntime(): void {
       for (const rep of inst.repeats) {
         const st = bindingStates.get(rep);
         if (st) disposeState(st);
-        else for (const child of rep.instances) stack.push(child);
+        else stack.push(...rep.instances);
       }
       for (const c of inst.conds) if (c.instance) stack.push(c.instance);
     }
@@ -1425,8 +1430,8 @@ function installVirtualRuntime(): void {
           if (!byKey) return scrollToIdx(s, val as number, opts);
           if (s.di) break;
           for (const r of s.rm.values()) if (r.key === val) return scrollToIdx(s, r.index, opts);
-          const loc = findKey(s, val);
-          return loc >= 0 ? scrollToIdx(s, s.sp ? s.ds + loc : loc, opts) : Promise.resolve(false);
+          const g = findKey(s, val);
+          return g >= 0 ? scrollToIdx(s, g, opts) : Promise.resolve(false);
         }
         i++;
       }

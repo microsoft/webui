@@ -20,9 +20,10 @@ import {
 const styledRoots = new WeakSet<Node>();
 const sharedSheets = new WeakMap<Document, CSSStyleSheet>();
 const politeRegions = new WeakMap<Document, HTMLElement>();
+const savedSeeds = new WeakMap<Element, VirtualSeedV1>();
 const SEMANTIC_POS_ROLES = new Set(['option', 'listitem', 'article']);
 
-export function rootNodeFor(node: Node): Node {
+function rootNodeFor(node: Node): Node {
   let cur: Node = node;
   while (cur.parentNode) cur = cur.parentNode;
   return cur;
@@ -107,8 +108,7 @@ export function createSpacerElement(
   plan: VirtualPlanV1,
   token: 'start' | 'end' | 'gap' | 'grid-start' | 'grid-end' | 'grid-gap',
 ): HTMLElement {
-  const tag = plan.ck === CONTAINER_LIST ? 'li' : plan.ck === CONTAINER_TABLE_BODY ? 'tr' : 'div';
-  const el = doc.createElement(tag);
+  const el = doc.createElement(plan.ck === CONTAINER_LIST ? 'li' : plan.ck === CONTAINER_TABLE_BODY ? 'tr' : 'div');
   el.setAttribute('aria-hidden', 'true');
   el.setAttribute('role', 'presentation');
   el.setAttribute('data-wv-spacer', token);
@@ -122,12 +122,11 @@ export function createSpacerElement(
 
 /** Write spacer block-size via CSSOM (strict CSP safe, skips no-op writes). */
 export function setSpacerHeight(spacer: Element, plan: VirtualPlanV1, px: number): void {
-  const clamped = px > 0 ? Math.round(px * 100) / 100 : 0;
   const target = (plan.ck === CONTAINER_TABLE_BODY
     ? spacer.firstElementChild
     : spacer) as HTMLElement | null;
   if (!target) return;
-  const value = clamped > 0 ? `${clamped}px` : '0px';
+  const value = `${px > 0 ? Math.round(px * 100) / 100 : 0}px`;
   if (target.style.blockSize !== value) target.style.blockSize = value;
   if (spacer.hasAttribute('data-wv-s')) spacer.removeAttribute('data-wv-s');
 }
@@ -154,19 +153,16 @@ export function moveInstanceAfter(
   instance: TemplateInstance,
 ): Node | null {
   const nodes = instance.nodes;
-  if (nodes.length === 0) return cursor;
+  if (!nodes.length) return cursor;
   const ref = cursor ? cursor.nextSibling : container.firstChild;
-  if (nodes[0] === ref && nodes[0].parentNode === container) {
-    return nodes[nodes.length - 1];
+  if (nodes[0] !== ref || nodes[0].parentNode !== container) {
+    for (const n of nodes) moveNodeBefore(container, n, ref);
   }
-  for (let i = 0; i < nodes.length; i++) moveNodeBefore(container, nodes[i], ref);
   return nodes[nodes.length - 1];
 }
 
 export function firstRowElement(instance: TemplateInstance): Element | null {
-  for (let i = 0; i < instance.nodes.length; i++) {
-    if (instance.nodes[i].nodeType === 1) return instance.nodes[i] as Element;
-  }
+  for (const n of instance.nodes) if (n.nodeType === 1) return n as Element;
   return null;
 }
 
@@ -213,15 +209,17 @@ export function detectAuthoredAriaPosMask(
   let m = 0;
   if (hasDoc && h) {
     const l = h.toLowerCase();
-    if (ARIA_ATTRS.some((n) => l.includes(n))) {
-      const root = getTemplateFragment(meta).firstElementChild;
-      if (root) for (let i = 0; i < 4; i++) if (root.hasAttribute(ARIA_ATTRS[i])) m |= 1 << i;
+    for (let i = 0; i < 4; i++) {
+      if (l.includes(ARIA_ATTRS[i])) {
+        const root = getTemplateFragment(meta).firstElementChild;
+        if (root) for (let j = i; j < 4; j++) if (root.hasAttribute(ARIA_ATTRS[j])) m |= 1 << j;
+        break;
+      }
     }
   }
   const { a, ag } = meta;
   if (a && ag) {
-    for (let i = 0; i < ag.length; i++) {
-      const [t, s, c] = ag[i];
+    for (const [t, s, c] of ag) {
       if (t !== 1) continue;
       for (let j = 0; j < c; j++) {
         const e = a[s + j];
@@ -240,9 +238,7 @@ export function resolveInstanceAriaPosMask(
   fallbackFragment?: TemplateMeta,
 ): number {
   if (blockMask >= 0) return blockMask;
-  const conds = instance.conds;
-  for (let i = 0; i < conds.length; i++) {
-    const b = conds[i];
+  for (const b of instance.conds) {
     if (b.instance) {
       return detectAuthoredAriaPosMask(
         host.$block(b.blockIndex, b.instance.fragment ?? instance.fragment ?? fallbackFragment),
@@ -252,7 +248,7 @@ export function resolveInstanceAriaPosMask(
   return 0;
 }
 
-function setAttrIfDiff(el: Element, k: string, v: string): void {
+export function setAttrIfDiff(el: Element, k: string, v: string): void {
   if (el.getAttribute(k) !== v) el.setAttribute(k, v);
 }
 
@@ -270,31 +266,51 @@ export function setRowAriaPosition(
   if (role === 'treeitem') return;
   if (tableHeaderRows >= 0 || el.localName === 'tr' || role === 'row') {
     if ((authoredMask & 8) === 0) {
-      setAttrIfDiff(el, 'aria-rowindex', String((tableHeaderRows >= 0 ? tableHeaderRows : 0) + globalIndex + 1));
+      setAttrIfDiff(el, ARIA_ATTRS[3], String(Math.max(0, tableHeaderRows) + globalIndex + 1));
     }
     return;
   }
   if ((authoredMask & 3) === 3) return;
   if (!isListContainer && (!role || !SEMANTIC_POS_ROLES.has(role))) return;
-  if ((authoredMask & 1) === 0) setAttrIfDiff(el, 'aria-setsize', String(total));
-  if ((authoredMask & 2) === 0) setAttrIfDiff(el, 'aria-posinset', String(globalIndex + 1));
+  if ((authoredMask & 1) === 0) setAttrIfDiff(el, ARIA_ATTRS[0], String(total));
+  if ((authoredMask & 2) === 0) setAttrIfDiff(el, ARIA_ATTRS[1], String(globalIndex + 1));
 }
 
 export function resolveNonNegativeInt(value: unknown, fallback: number): number {
-  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : -1;
+  const n = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : -1;
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
-export function readSeedId(anchor: Comment | null, endMarker: Comment | null): number | null {
-  for (let c = anchor?.nextSibling ?? null; c && c !== endMarker; c = c.nextSibling) {
-    if (c.nodeType !== 1) continue;
-    const raw = (c as Element).getAttribute('data-wv-seed');
-    if (raw !== null) {
-      const n = Number(raw);
-      return Number.isInteger(n) && n >= 0 ? n : null;
+function parseSeed(el: Element): VirtualSeedV1 | undefined {
+  const raw = el.getAttribute('data-wv-seed');
+  return raw ? consumeSeedById(Number(raw)) : undefined;
+}
+
+export function snapshotSeeds(root: ParentNode | null | undefined, doc?: Document | null): void {
+  const seeds = typeof window !== 'undefined'
+    ? (window.__webui as { virtualSeeds?: VirtualSeedV1[] } | undefined)?.virtualSeeds
+    : undefined;
+  if (!seeds?.length) return;
+  const stack: ParentNode[] = doc && doc !== root ? [doc] : [];
+  if (root) stack.push(root);
+  while (stack.length && seeds.length) {
+    for (const el of stack.pop()!.querySelectorAll('*')) {
+      const seed = !savedSeeds.has(el) ? parseSeed(el) : undefined;
+      if (seed) savedSeeds.set(el, seed);
+      if (el.shadowRoot) stack.push(el.shadowRoot);
+      if (!seeds.length) break;
     }
   }
-  return null;
+}
+
+export function consumeRepeatSeed(anchor: Comment | null, endMarker: Comment | null): VirtualSeedV1 | undefined {
+  for (let c = anchor?.nextSibling ?? null; c && c !== endMarker; c = c.nextSibling) {
+    if (c.nodeType !== 1) continue;
+    const el = c as Element;
+    const seed = savedSeeds.get(el) ?? parseSeed(el);
+    if (seed) { savedSeeds.delete(el); return seed; }
+  }
+  return undefined;
 }
 
 export function consumeSeedById(seedId: number | null): VirtualSeedV1 | undefined {
@@ -353,9 +369,8 @@ export function hasOpenPopoverOrDialog(el: Element): boolean {
       const pop = typeof root.getElementById === 'function' ? root.getElementById(targetId) : null;
       if (pop && isPopOpen(pop)) return true;
     }
-    for (let c of [cur.shadowRoot?.firstElementChild, cur.firstElementChild]) {
-      for (; c; c = c.nextElementSibling) stack.push(c);
-    }
+    for (let c = cur.shadowRoot?.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
+    for (let c = cur.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
   }
   return false;
 }

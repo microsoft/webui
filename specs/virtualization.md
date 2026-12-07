@@ -125,7 +125,7 @@ parent:
 | `virtual-column-size="<length>"` | `<for>` | Optional (enables 2D grid) | Fixed column pitch as a positive CSS length (`px`, `rem`, `em`, `vw`, etc.); selects `virtual/grid.js` at compile time. Requires `virtual-row-size` and `virtual-columns`. |
 | `virtual-columns="{{colCount}}"` | `<for>` | Required with `virtual-column-size` | Dynamic or static column count per row for a row-major 2D uniform grid. |
 | `virtual-overscan="<n>"` | `<for>` | Optional (default: velocity-aware) | Explicit non-negative integer row overscan override (`0..=64`). Rarely needed. |
-| `virtual-sticky` | Direct-child heading row inside 1D `<for>` | Optional | Keeps the active preceding section heading pinned via native CSS `position: sticky` in exact logical DOM order (no cloned overlay). |
+| `virtual-sticky` | Direct-child heading row inside resident 1D `<for>` | Optional | Keeps the active preceding section heading pinned via native CSS `position: sticky` in exact logical DOM order (no cloned overlay). Resident mode only (rejected in sparse mode, `table-body`, and 2D grids). |
 | `$scrollToKey(key, opts?)` / `$scrollToIndex(index, opts?)` | `TemplateElement` method (added by `virtual/fixed.js`) | Imperative helper | Scrolls to, materializes, and optionally focuses a logical item for source-backed Find, deep links, jump-to-unread, and keyboard jumps. |
 
 ### Scenario guide: when and why to use each attribute
@@ -376,7 +376,7 @@ at build time with source-located diagnostics and actionable `help:` lines
 | `invalid-virtual-overscan` | `virtual-overscan` is not an integer in `0..=64`. |
 | `invalid-virtual-nesting` | Virtualized `<for>` nested inside another `<for>`, combined with recursive `<for id="...">`, containing a `<boundary>`, rendering multiple sibling root elements, or using sibling top-level `<if>` branches whose pairwise mutual exclusivity cannot be proved at build time. |
 | `invalid-virtual-host-container` | Parent container cannot hold host-valid inert spacers (`<select>`, `<optgroup>`, `<colgroup>`, `<svg>`, `<math>`), or `<tbody>` mixes non-`<tr>` siblings / lacks statically determinable column count for spacer `colspan`. |
-| `invalid-virtual-sticky` | `virtual-sticky` used outside a 1D `block`/`list` virtualized `<for>`, on a non-direct-child element inside the repeat body, or in a `table-body` or 2D grid. |
+| `invalid-virtual-sticky` | `virtual-sticky` used outside a resident (non-sparse) 1D `block`/`list` virtualized `<for>`, on a non-direct-child element inside the repeat body, or combined with sparse mode (`virtual-count`/`virtual-start`/`@virtual-range`), `table-body`, or 2D grid. |
 
 ### Compile-time proofs emitted into `VirtualPlanV1`
 
@@ -621,7 +621,7 @@ leaves an inert empty container**:
 | `virtual/fixed.js` not imported | Ordinary `<for>` hydration adopts the SSR-rendered items in place, strips inert SSR `[data-wv-spacer]` nodes immediately during hydration (including when collection state is deferred), and falls back to ordinary repeat behavior (all resident items, or the supplied slice + persistent navigable fallback links in sparse mode). | One-time console warning (stripped to 0 B in production) naming the exact `@microsoft/webui-framework/virtual/*` import(s) required. |
 | `virtual/measured.js` not imported (with `fixed.js` loaded) | Runs fixed-pitch windowing using `virtual-estimate-size` (`rs`) without `ResizeObserver` or Fenwick measurement. | One-time console warning naming `@microsoft/webui-framework/virtual/measured.js`. |
 | `virtual/grid.js` not imported (with `fixed.js` loaded) | Falls back to 1D fixed row windowing over the collection without crashing. | One-time console warning naming `@microsoft/webui-framework/virtual/grid.js`. |
-| `virtual/rail.js` not imported (when extent exceeds `8,000,000` px) | Clamps physical spacer extent to `SAFE_NATIVE_EXTENT_PX` (`8,000,000` px) to prevent Blink `LayoutUnit` overflow while keeping `$scrollToIndex`/`$scrollToKey` functional. | One-time console warning naming `@microsoft/webui-framework/virtual/rail.js`. |
+| `virtual/rail.js` not imported (when extent exceeds `8,000,000` px) | Clamps physical spacer extent to `SAFE_NATIVE_EXTENT_PX` (`8,000,000` px) to prevent Blink `LayoutUnit` overflow; scrolling and `$scrollToIndex`/`$scrollToKey` remain functional within the clamped extent, and programmatic jumps targeting offsets at or beyond `SAFE_NATIVE_EXTENT_PX` return `false` without mutating `scrollTop`. | One-time console warning naming `@microsoft/webui-framework/virtual/rail.js`. |
 
 ---
 
@@ -935,11 +935,17 @@ CSS px:
   `keep-alive` virtualized view detaches its scroll listener, cancels active
   smooth jumps, and unobserves its `ResizeObserver` row targets while retaining
   its logical scroll offset and measured deviations, restoring the viewport and
-  re-observing active rows on reconnection. Incoming streaming `virtualSeeds`
-  deduplicate by `id` (replacing any unconsumed prior entry), aborted streaming
-  halts clear pending `virtualSeeds`, and initial hydration clears unconsumed
-  `virtualSeeds` once complete so stale seeds never collide across soft
-  navigations.
+  re-observing active rows on reconnection.   Deferred SSR hosts and regions (such as below-the-fold `w-render="lazy"`
+  components, lazy regions inside eager hosts, and unupgraded Declarative
+  Shadow DOM children) snapshot their `VirtualSeedV1` entries onto their SSR
+  start spacer in `$primeSSRStateForDeferral()` / `$hydrate()` via a
+  `WeakMap<Element, VirtualSeedV1>` before initial router hydration releases
+  `window.__webui.virtualSeeds` (ensuring both accurate zero-remount tail
+  adoption upon later activation and automatic GC on host teardown). Incoming
+  streaming `virtualSeeds` deduplicate by `id` (replacing any unconsumed prior
+  entry), aborted streaming halts clear pending `virtualSeeds`, and initial
+  router hydration clears remaining unconsumed `virtualSeeds` so stale seeds
+  never collide across soft navigations.
 
 ---
 

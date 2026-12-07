@@ -82,7 +82,7 @@ probe with zero per-scroll style readbacks.
 | `virtual-count="{{total}}"` + `virtual-start="{{offset}}"` + `@virtual-range="{onRange(e)}"` | Optional sparse / server-windowed mode for very large datasets where the page keeps only a bounded slice in memory. State and fetching remain application-owned. |
 | `virtual-column-size="<length>"` + `virtual-columns="{{cols}}"` | Optional uniform 2D grid mode (requires `virtual-row-size`; accepts `px`, `rem`, `em`, `vw`, etc.; import `virtual/grid.js`). |
 | `virtual-overscan="<n>"` | Optional explicit integer row overscan override (`0..64`). Omit to use the velocity-aware default. |
-| `virtual-sticky` | Optional on a direct-child heading inside a conditional `<if>` branch of a 1D block or list `<for>` to pin the active section heading with native CSS `position: sticky`. |
+| `virtual-sticky` | Optional on a direct-child heading inside a conditional `<if>` branch of a resident (non-sparse) 1D block or list `<for>` to pin the active section heading with native CSS `position: sticky`. Rejected at build time when combined with sparse mode (`virtual-count`), `<tbody>`, or 2D grids because off-slice preceding headings are not resident in memory. |
 
 ## Common scenarios
 
@@ -171,6 +171,11 @@ self-scrolling container (omitting `virtual-scroll-root`) for animated panes.
 ```
 
 ### Grouped list with sticky section headers
+
+> `virtual-sticky` is supported on resident (non-sparse) 1D block and list
+> `<for>` loops. Combining `virtual-sticky` with sparse mode
+> (`virtual-count`/`virtual-start`/`@virtual-range`), `<tbody>`, or 2D grids is
+> rejected at build time with `invalid-virtual-sticky`.
 
 ```html
 <div class="history-viewport">

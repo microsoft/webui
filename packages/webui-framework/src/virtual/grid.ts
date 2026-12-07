@@ -26,6 +26,7 @@ import {
 import {
   DEFAULT_REST_OVERSCAN,
   FLAG_IS_ARIA_GRID,
+  type GridHostState,
   type GridStrategy,
   type GridViewportResult,
   type RenderedRow,
@@ -41,19 +42,14 @@ function setAttr(el: Element, name: string, val: string): void {
 }
 
 function computeGridWindow(
-  plan: VirtualPlanV1,
-  rs: number,
-  cs: number,
-  totalItems: number,
+  s: GridHostState,
   totalCols: number,
   scrollTop: number,
-  viewportHeight: number,
   scrollLeft: number,
-  viewportWidth: number,
-  isRtl: boolean,
   rowOverscanBefore: number,
   rowOverscanAfter: number,
 ): GridViewportResult {
+  const { p: plan, rs, cs, tt: totalItems, vh: viewportHeight, vw: viewportWidth, rt: isRtl } = s;
   const safeCols = Math.max(1, totalCols);
   const totalRows = Math.ceil(totalItems / safeCols);
   let rowStart = 0;
@@ -165,7 +161,8 @@ function hydrateCell(
 const gridStrategyImpl: GridStrategy = {
   computeWindow: computeGridWindow,
 
-  adoptSSR(host, binding, plan, rs, cs, seed, container, anchor, endMarker, blockMeta, items, staleMarkers, amMask, acMask) {
+  adoptSSR(s, seed, anchor, endMarker, blockMeta, staleMarkers) {
+    const { h: host, b: binding, p: plan, rs, cs, el: container, it: items, am: amMask, ac: acMask } = s;
     const doc = host.ownerDocument;
     const isAria = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
     const totalCols = Math.max(1, seed?.grid ? seed.grid[2] : (typeof plan.cp === 'number' ? plan.cp : 1));
@@ -246,11 +243,11 @@ const gridStrategyImpl: GridStrategy = {
     return [ss, es, cells, rowWrappers, win];
   },
 
-  reconcile(
-    host, binding, plan, rs, cs, container, startSpacer, endSpacer, gapSpacers,
-    items, dataStart, totalItems, totalCols, win, cells, rowWrappers,
-    leasedKeys, dataChanged, amMask, acMask,
-  ) {
+  reconcile(s, totalCols, win, dataChanged) {
+    const {
+      h: host, b: binding, p: plan, rs, cs, el: container, ss: startSpacer, es: endSpacer, gs: gapSpacers,
+      it: items, ds: dataStart, tt: totalItems, rm: cells, gw: rowWrappers, le: leasedKeys, am: amMask, ac: acMask,
+    } = s;
     const isSparse = plan.ct !== undefined;
     const isAria = (plan.fl & FLAG_IS_ARIA_GRID) !== 0;
     const keyPath = binding.keyState?.path;

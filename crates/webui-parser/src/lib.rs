@@ -3819,7 +3819,7 @@ impl HtmlParser {
                 item,
                 body_html,
                 container_kind,
-                attrs.is_grid(),
+                &attrs,
             )
             .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
             self.virtual_owners.insert(self.current_fragment_id.clone());

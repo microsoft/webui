@@ -1220,4 +1220,158 @@ test.describe('virtualization E2E', () => {
     expect(Math.abs(res.actualDelta1 - res.expectedDelta1)).toBeLessThanOrEqual(2);
     expect(Math.abs(res.actualDelta2 - res.expectedDelta2)).toBeLessThanOrEqual(2);
   });
+
+  test('omitting grid.js falls back cleanly to 1D item extent and navigation, and omitting rail.js clamps extent without slamming scrollTop on unreachable targets', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-grid') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const w = window as unknown as { __clearGridStrategy: () => void; __clearRailEngine: () => void };
+      const waitFrames = async () => {
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      };
+
+      // 1. Mount a fresh 2D grid component without grid.js registered: must fall back to 1D extent (300 * 40 = 12,000px).
+      w.__clearGridStrategy();
+      const gridHost = document.createElement('test-virtual-grid') as any;
+      gridHost.gridCells = Array.from({ length: 300 }, (_, i) => ({ id: `g-${i}`, idx: i, label: `Cell ${i}` }));
+      document.body.appendChild(gridHost);
+      await gridHost.$whenRendered();
+      await waitFrames();
+
+      const gridVp = gridHost.shadowRoot!.querySelector('.flat-vp') as HTMLElement;
+      const gridFallbackHeight = gridVp.scrollHeight;
+      const jump295Ok = await gridHost.$scrollToIndex(295, { align: 'end', focus: true, target: 1 });
+      await waitFrames();
+      const cell295 = gridVp.querySelector('.fcell[data-idx="295"]') as HTMLElement | null;
+      const cell295Focused = gridHost.shadowRoot!.activeElement === cell295;
+      gridHost.remove();
+
+      // 2. Mount a fresh >8M px sparse list without rail.js registered: reachable targets succeed; targets >= 8M px return false without mutating scrollTop.
+      w.__clearRailEngine();
+      const sparseHost = document.createElement('test-virtual-sparse') as any;
+      sparseHost.sparseTotal = 10_000_000;
+      sparseHost.loadSlice(0, 30);
+      document.body.appendChild(sparseHost);
+      await sparseHost.$whenRendered();
+      await waitFrames();
+
+      const sparseVp = sparseHost.shadowRoot!.querySelector('.vp') as HTMLElement;
+      const clampedHeight = sparseVp.scrollHeight;
+      const reachableOk = await sparseHost.$scrollToIndex(500, { align: 'start', focus: true });
+      await waitFrames();
+      const scrollTopAt500 = sparseVp.scrollTop;
+      const row500 = sparseVp.querySelector('.srow[data-idx="500"]') as HTMLElement | null;
+      const row500Focused = sparseHost.shadowRoot!.activeElement === row500;
+
+      const unreachableOk = await sparseHost.$scrollToIndex(5_000_000, { align: 'start', focus: true });
+      await waitFrames();
+      const scrollTopAfterUnreachable = sparseVp.scrollTop;
+      sparseHost.remove();
+
+      return {
+        gridFallbackHeight,
+        jump295Ok,
+        hasCell295: cell295 !== null,
+        cell295Focused,
+        clampedHeight,
+        reachableOk,
+        scrollTopAt500,
+        hasRow500: row500 !== null,
+        row500Focused,
+        unreachableOk,
+        scrollTopAfterUnreachable,
+      };
+    });
+
+    // 300 items * 40px = 12,000px (NOT 15 grid rows * 40px = 600px).
+    expect(res.gridFallbackHeight).toBe(12_000);
+    expect(res.jump295Ok).toBe(true);
+    expect(res.hasCell295).toBe(true);
+    expect(res.cell295Focused).toBe(true);
+
+    expect(res.clampedHeight).toBe(8_000_000);
+    expect(res.reachableOk).toBe(true);
+    expect(res.scrollTopAt500).toBe(20_000);
+    expect(res.hasRow500).toBe(true);
+    expect(res.row500Focused).toBe(true);
+    expect(res.unreachableOk).toBe(false);
+    expect(res.scrollTopAfterUnreachable).toBe(20_000);
+  });
+
+  test('below-the-fold deferred end-anchored list snapshots its virtualSeed before router cleanup and adopts tail SSR rows in place on activation', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-deferred-chat') as any;
+      const root = host.shadowRoot as ShadowRoot;
+      const vp = root.querySelector('.vp') as HTMLElement;
+      const waitFrames = async () => {
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      };
+
+      const deferredBeforeScroll = host.$deferredSSR === true;
+      const ssrNodes = Array.from(root.querySelectorAll('.dmsg')) as HTMLElement[];
+      const ssrFirstIdx = Number(ssrNodes[0]?.getAttribute('data-idx') ?? '-1');
+      const ssrLastIdx = Number(ssrNodes[ssrNodes.length - 1]?.getAttribute('data-idx') ?? '-1');
+
+      // Mirror WebUIRouter.start() clearing global SSR handoff state & virtualSeeds BEFORE activation.
+      const w = window as unknown as { __webui?: Record<string, unknown> };
+      const hadGlobalSeedsBeforeRouterDelete = Array.isArray(w.__webui?.virtualSeeds);
+      if (w.__webui) {
+        delete w.__webui.state;
+        delete w.__webui.virtualSeeds;
+      }
+
+      // Scroll the below-the-fold deferred host into view so lazy hydration activates it.
+      host.scrollIntoView({ block: 'center' });
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          if (host.$deferredSSR === false && host.$hydrated === true) resolve();
+          else requestAnimationFrame(check);
+        };
+        check();
+      });
+      await waitFrames();
+
+      const liveNodes = Array.from(root.querySelectorAll('.dmsg')) as HTMLElement[];
+      const ssrNodeSet = new Set(ssrNodes);
+      const adoptedInPlace = liveNodes.length > 0 && liveNodes.every((el) => ssrNodeSet.has(el));
+      const liveIndices = liveNodes.map((el) => Number(el.getAttribute('data-idx') ?? '-1'));
+      const liveTexts = liveNodes.map((el) => el.textContent?.trim() ?? '');
+      const pinnedToBottom = Math.abs((vp.scrollHeight - vp.clientHeight) - vp.scrollTop) <= 4;
+
+      // Scrolling up to the top must materialize row 0 cleanly (proving tail adoption didn't corrupt indices).
+      vp.scrollTop = 0;
+      await waitFrames();
+      const row0 = root.querySelector('.dmsg[data-idx="0"]')?.textContent?.trim() ?? null;
+
+      return {
+        deferredBeforeScroll,
+        hadGlobalSeedsBeforeRouterDelete,
+        ssrCount: ssrNodes.length,
+        ssrFirstIdx,
+        ssrLastIdx,
+        adoptedInPlace,
+        firstLiveIdx: liveIndices[0],
+        lastLiveIdx: liveIndices[liveIndices.length - 1],
+        lastLiveText: liveTexts[liveTexts.length - 1],
+        pinnedToBottom,
+        row0,
+      };
+    });
+
+    expect(res.deferredBeforeScroll).toBe(true);
+    expect(res.hadGlobalSeedsBeforeRouterDelete).toBe(false);
+    expect(res.ssrCount).toBe(40);
+    expect(res.ssrFirstIdx).toBe(80);
+    expect(res.ssrLastIdx).toBe(119);
+    expect(res.adoptedInPlace).toBe(true);
+    expect(res.firstLiveIdx).toBeGreaterThanOrEqual(80);
+    expect(res.lastLiveIdx).toBe(119);
+    expect(res.lastLiveText).toBe('Message 119');
+    expect(res.pinnedToBottom).toBe(true);
+    expect(res.row0).toBe('Message 0');
+  });
 });
