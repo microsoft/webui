@@ -1,0 +1,396 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+use super::{minify_css, minify_css_into, CssMinifyOptions};
+use crate::LegalComments;
+
+fn minify(css: &str) -> String {
+    minify_css(css, CssMinifyOptions::default())
+}
+
+fn assert_minifies_and_idempotent(input: &str, expected: &str) {
+    let once = minify(input);
+    assert_eq!(once, expected, "first pass mismatch for:\n{input}");
+    let twice = minify(&once);
+    assert_eq!(twice, once, "minifier is not idempotent for:\n{input}");
+}
+
+#[test]
+fn preserves_quoted_strings_and_unquoted_urls() {
+    assert_minifies_and_idempotent(
+        r#".a::before { content: "hello   /* not a comment */ \"quoted\" \
+world"; }"#,
+        r#".a::before{content:"hello   /* not a comment */ \"quoted\" \
+world"}"#,
+    );
+    assert_minifies_and_idempotent(
+        ".a { content: 'a  :  b  ;  // not a comment'; }",
+        ".a{content:'a  :  b  ;  // not a comment'}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { background: url(  https://example.com/a/*b.png  ) no-repeat; }",
+        ".a{background:url(https://example.com/a/*b.png) no-repeat}",
+    );
+    assert_minifies_and_idempotent(
+        r#".a { background: url(  "https://example.com/a b.png"  ); }"#,
+        r#".a{background:url("https://example.com/a b.png")}"#,
+    );
+    assert_minifies_and_idempotent(
+        r".a { background: url(foo\ ); }",
+        r".a{background:url(foo\ )}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { mask-image: url(data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2012%2012%22%3E%3C%2Fsvg%3E); }",
+        ".a{mask-image:url(data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2012%2012%22%3E%3C%2Fsvg%3E)}",
+    );
+}
+
+#[test]
+fn preserves_css_escapes_and_hex_trailing_space() {
+    // Hex escape consumes ONE trailing space; second space is descendant combinator.
+    assert_minifies_and_idempotent(r".\26 x { color: red; }", r".\26 x{color:red}");
+    assert_minifies_and_idempotent(r".\26  span { color: red; }", r".\26  span{color:red}");
+    assert_minifies_and_idempotent(r".\26   span { color: red; }", r".\26  span{color:red}");
+    assert_minifies_and_idempotent(".\x5c26\r\nx { color: red; }", r".\26 x{color:red}");
+    assert_minifies_and_idempotent(r".foo\:bar { color: red; }", r".foo\:bar{color:red}");
+    assert_minifies_and_idempotent(r".\31 23 { color: red; }", r".\31 23{color:red}");
+}
+
+#[test]
+fn preserves_custom_property_semantics_and_var_fallbacks() {
+    assert_minifies_and_idempotent(
+        ":host { --empty: ; --space:   ; color: red; }",
+        ":host{--empty: ;--space: ;color:red}",
+    );
+    assert_minifies_and_idempotent(":host { --empty: ; }", ":host{--empty: }");
+    assert_minifies_and_idempotent(
+        ":host { --custom: 0px; --angle: 0deg; --dec: 0.5; --hex: #aabbcc; }",
+        ":host{--custom:0px;--angle:0deg;--dec:0.5;--hex:#aabbcc}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: var(--x, ); background: var(--y,   ); border: var(--z,); }",
+        ".a{color:var(--x, );background:var(--y, );border:var(--z,)}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: var( --a , var( --b , red ) ); }",
+        ".a{color:var(--a,var(--b,red))}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { padding: calc(var(--pad, 0px) + 4px); }",
+        ".a{padding:calc(var(--pad,0px) + 4px)}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { --url: https://example.com/a; --label: foo: bar; }",
+        ".a{--url:https://example.com/a;--label:foo: bar}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { --mixin: { color: red; }; color: blue; }",
+        ".a{--mixin:{color: red;};color:blue}",
+    );
+}
+
+#[test]
+fn preserves_math_function_operators_and_zero_units() {
+    assert_minifies_and_idempotent(
+        ".a { width: calc( 100% - 20px ); height: calc( 0px + var(--h) ); }",
+        ".a{width:calc(100% - 20px);height:calc(0px + var(--h))}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { width: calc( 100% - ( 20px + 10px ) ); }",
+        ".a{width:calc(100% - (20px + 10px))}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { width: calc( ( 100% - 20px ) / 2 ); }",
+        ".a{width:calc((100% - 20px)/2)}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { width: calc( var(--a) * -1 ); height: calc( var(--b) / -2 ); }",
+        ".a{width:calc(var(--a)*-1);height:calc(var(--b)/-2)}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { width: min( 0px , var(--w) ); max-width: max( 0rem , 50% ); font-size: clamp( 0px , 1rem + 2vw , 3rem ); }",
+        ".a{width:min(0px,var(--w));max-width:max(0rem,50%);font-size:clamp(0px,1rem + 2vw,3rem)}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { width: calc( 10px + -5px ); }",
+        ".a{width:calc(10px + -5px)}",
+    );
+}
+
+#[test]
+fn preserves_descendant_combinators_and_handles_explicit_combinators() {
+    assert_minifies_and_idempotent("div :hover { color: red; }", "div :hover{color:red}");
+    assert_minifies_and_idempotent("div:hover { color: red; }", "div:hover{color:red}");
+    assert_minifies_and_idempotent(
+        "a :is( .b , .c ) { color: red; }",
+        "a :is(.b,.c){color:red}",
+    );
+    assert_minifies_and_idempotent(
+        ":host ::slotted( * ) { color: red; }",
+        ":host ::slotted(*){color:red}",
+    );
+    assert_minifies_and_idempotent(
+        "div [attr = \"x\" i] { color: red; }",
+        "div [attr=x i]{color:red}",
+    );
+    assert_minifies_and_idempotent(
+        "div [attr=\"x\"i] [n=\"123\"] [neg=\"-1\"] [sp=\"a b\"] [empty=\"\"] { color: red; }",
+        "div [attr=\"x\"i] [n=\"123\"] [neg=\"-1\"] [sp=\"a b\"] [empty=\"\"]{color:red}",
+    );
+    assert_minifies_and_idempotent(
+        "a .b , div * , .a #b , ::part(x) span { color: red; }",
+        "a .b,div *,.a #b,::part(x) span{color:red}",
+    );
+    assert_minifies_and_idempotent(
+        "div > p + span ~ a { color: red; }",
+        "div>p+span~a{color:red}",
+    );
+    assert_minifies_and_idempotent(
+        ":host([size=\"small\"]) .content { padding: 0; }",
+        ":host([size=small]) .content{padding:0}",
+    );
+    assert_minifies_and_idempotent(
+        ":has( > .child ) { display: block; }",
+        ":has(>.child){display:block}",
+    );
+    assert_minifies_and_idempotent(
+        "div[a ~= \"b\"] [c |= \"d\"] { color: red; }",
+        "div[a~=b] [c|=d]{color:red}",
+    );
+}
+
+#[test]
+fn handles_css_nesting_without_misclassifying_selectors_as_declarations() {
+    assert_minifies_and_idempotent(
+        r".card {
+            color: red;
+            & .child {
+                margin: 0px;
+            }
+            &:hover {
+                color: blue;
+            }
+            .b:hover {
+                background: #aabbcc;
+            }
+            a:hover {
+                text-decoration: underline;
+            }
+            div :hover {
+                opacity: 0.5;
+            }
+            div::before {
+                content: '';
+            }
+            @media (min-width: 600px) {
+                display: grid;
+                .nested > span {
+                    gap: 0.5rem;
+                }
+            }
+        }",
+        ".card{color:red;& .child{margin:0}&:hover{color:blue}.b:hover{background:#abc}a:hover{text-decoration:underline}div :hover{opacity:.5}div::before{content:''}@media(min-width:600px){display:grid;.nested>span{gap:.5rem}}}",
+    );
+}
+
+#[test]
+fn preserves_at_rule_keywords_ranges_and_selector_queries() {
+    assert_minifies_and_idempotent(
+        "@media not all and ( min-width: 600px ) { .a { display: block; } }",
+        "@media not all and (min-width:600px){.a{display:block}}",
+    );
+    assert_minifies_and_idempotent(
+        "@supports ( selector( :is( * ) ) ) and ( display: grid ) { .a { display: grid; } }",
+        "@supports(selector(:is(*))) and (display:grid){.a{display:grid}}",
+    );
+    assert_minifies_and_idempotent(
+        "@supports selector( div :hover ) { div :hover { color: red; } }",
+        "@supports selector(div :hover){div :hover{color:red}}",
+    );
+    assert_minifies_and_idempotent(
+        "@supports (--foo: ) { .a { color: red; } }",
+        "@supports(--foo: ){.a{color:red}}",
+    );
+    assert_minifies_and_idempotent(
+        "@container bento ( width >= 569px ) and ( width < 905px ) { .a { gap: 1rem; } }",
+        "@container bento (width>=569px) and (width<905px){.a{gap:1rem}}",
+    );
+    assert_minifies_and_idempotent(
+        "@scope ( :host ) to ( .limit ) { :scope > .a { color: red; } }",
+        "@scope(:host) to (.limit){:scope>.a{color:red}}",
+    );
+    assert_minifies_and_idempotent("@layer base , components ;", "@layer base,components;");
+    assert_minifies_and_idempotent(r#"@charset "UTF-8";"#, r#"@charset "UTF-8";"#);
+    assert_minifies_and_idempotent(
+        "@keyframes spin { 0% { transform: rotate(0deg); left: 0px; } to { transform: rotate(360deg); } }",
+        "@keyframes spin{0%{transform:rotate(0deg);left:0px}to{transform:rotate(360deg)}}",
+    );
+    assert_minifies_and_idempotent(
+        "@property --len { syntax: \"<length>\"; inherits: false; initial-value: 0px; }",
+        "@property --len{syntax:\"<length>\";inherits:false;initial-value:0px}",
+    );
+}
+
+#[test]
+fn preserves_nth_child_an_plus_b_and_of_clause() {
+    assert_minifies_and_idempotent(
+        "li:nth-child( 2n + 1 ) { color: red; }",
+        "li:nth-child(2n + 1){color:red}",
+    );
+    assert_minifies_and_idempotent(
+        "li:nth-child( -n + 3 ) { color: red; }",
+        "li:nth-child(-n + 3){color:red}",
+    );
+    assert_minifies_and_idempotent(
+        "li:nth-child( 2n + 1 of .item > span ) { color: red; }",
+        "li:nth-child(2n + 1 of .item>span){color:red}",
+    );
+    assert_minifies_and_idempotent(
+        "li:nth-child( 2 of [slot = \"preview\"] ) { color: red; }",
+        "li:nth-child(2 of [slot=preview]){color:red}",
+    );
+}
+
+#[test]
+fn handles_comments_legal_comments_and_signal_comments() {
+    let input = r"
+        /* strip me */
+        /*! keep legal */
+        // strip line comment
+        /* @license MIT */
+        /*{{tokens}}*/
+        .a {
+            color: red; /* strip */
+            /*{{{ raw.css }}}*/
+            border: 1px/*sep*/solid red;
+            background: /*{{bg}}*/;
+            margin: 1px /*{{m}}*/;
+        }
+    ";
+
+    let inline = minify_css(
+        input,
+        CssMinifyOptions {
+            legal_comments: LegalComments::Inline,
+            ..CssMinifyOptions::default()
+        },
+    );
+    assert_eq!(
+        inline,
+        "/*! keep legal *//* @license MIT *//*{{tokens}}*/.a{color:red;/*{{{ raw.css }}}*/border:1px solid red;background:/*{{bg}}*/;margin:1px /*{{m}}*/}"
+    );
+    assert_eq!(
+        minify_css(
+            &inline,
+            CssMinifyOptions {
+                legal_comments: LegalComments::Inline,
+                ..CssMinifyOptions::default()
+            }
+        ),
+        inline
+    );
+
+    let none = minify_css(
+        input,
+        CssMinifyOptions {
+            legal_comments: LegalComments::None,
+            ..CssMinifyOptions::default()
+        },
+    );
+    assert_eq!(
+        none,
+        "/*{{tokens}}*/.a{color:red;/*{{{ raw.css }}}*/border:1px solid red;background:/*{{bg}}*/;margin:1px /*{{m}}*/}"
+    );
+
+    // Signal comment right before closing brace must NOT lose the preceding semicolon.
+    assert_minifies_and_idempotent(
+        ".a { color: red; /*{{extra}}*/ }",
+        ".a{color:red;/*{{extra}}*/}",
+    );
+    // Signal comment followed by semicolon and declaration keeps the semicolon.
+    assert_minifies_and_idempotent(
+        ".a { /*{{extra}}*/; color: red; }",
+        ".a{/*{{extra}}*/;color:red}",
+    );
+    // Comment between tokens in custom property uses `/**/` so no whitespace token is injected.
+    assert_minifies_and_idempotent(".a { --x: foo/*c*/bar; }", ".a{--x:foo/**/bar}");
+    // Comment between selector parts without whitespace must NOT become a descendant combinator.
+    assert_minifies_and_idempotent(".a/**/.b { color: red; }", ".a.b{color:red}");
+    // Preserved legal line comment keeps a trailing newline so following CSS is not commented out.
+    let legal_line = minify_css(
+        "//! Copyright\n.a { color: red; }",
+        CssMinifyOptions {
+            legal_comments: LegalComments::Inline,
+            ..CssMinifyOptions::default()
+        },
+    );
+    assert_eq!(legal_line, "//! Copyright\n.a{color:red}");
+}
+
+#[test]
+fn applies_safe_micro_reductions_and_protects_hazards() {
+    assert_minifies_and_idempotent(
+        ".a { margin: 0px 0.5rem 1.0em 0.00px; color: #AABBCC; background: #11223344; border-color: #aabbccff; fill: #123456ff; }",
+        ".a{margin:0 .5rem 1em 0;color:#abc;background:#1234;border-color:#abc;fill:#123456}",
+    );
+    // Never strip non-length zero units or `flex: 0px` or `anchor(..., 0px)`.
+    assert_minifies_and_idempotent(
+        ".a { flex: 0px; transition: all 0s; transform: rotate(0deg); width: 0%; grid-template-columns: 0fr; left: anchor(left, 0px); }",
+        ".a{flex:0px;transition:all 0s;transform:rotate(0deg);width:0%;grid-template-columns:0fr;left:anchor(left,0px)}",
+    );
+    // Never merge `0` and `.5rem` into `0.5rem`.
+    assert_minifies_and_idempotent(".a { padding: 0 0.5rem; }", ".a{padding:0 .5rem}");
+    // Never shorten ID selectors `#aabbcc`!
+    assert_minifies_and_idempotent("#aabbcc { color: #aabbcc; }", "#aabbcc{color:#abc}");
+    // Never create `/*` when `/` is followed by `*`!
+    assert_minifies_and_idempotent(".a { content: a / * ; }", ".a{content:a/ *}");
+    // Important flag spacing & redundant semicolons.
+    assert_minifies_and_idempotent(
+        ".a { ; color: red ! important ;; display: block ; }",
+        ".a{color:red!important;display:block}",
+    );
+    // Structural-only mode (micro-reductions disabled).
+    let structural = CssMinifyOptions {
+        legal_comments: LegalComments::Inline,
+        shorten_numbers: false,
+        shorten_hex_colors: false,
+        strip_zero_length_units: false,
+        unquote_attr_selectors: false,
+    };
+    assert_eq!(
+        minify_css(
+            ".a[size=\"small\"] { margin: 0px 0.5rem; color: #aabbcc; }",
+            structural
+        ),
+        ".a[size=\"small\"]{margin:0px 0.5rem;color:#aabbcc}"
+    );
+}
+
+#[test]
+fn minify_css_into_reuses_buffer_and_never_panics_on_malformed_input() {
+    let mut buf = String::with_capacity(64);
+    minify_css_into(".a { color: red; }", CssMinifyOptions::default(), &mut buf);
+    assert_eq!(buf, ".a{color:red}");
+    buf.clear();
+    minify_css_into(".b { margin: 0px; }", CssMinifyOptions::default(), &mut buf);
+    assert_eq!(buf, ".b{margin:0}");
+
+    for malformed in [
+        "",
+        "   \n\t  ",
+        "/* unterminated comment",
+        ".a { content: \"unterminated string",
+        ".a { background: url(unterminated",
+        ".a { color: red",
+        "}}}",
+        "(((",
+        "[[[",
+        "\\",
+        "@",
+        "#",
+        ".a { --x: ",
+        ".a { color: var(--x, ",
+    ] {
+        let _ = minify(malformed);
+    }
+}

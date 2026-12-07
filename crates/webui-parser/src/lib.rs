@@ -12,6 +12,7 @@ mod component_registry;
 mod condition_parser;
 mod css_light;
 mod css_link;
+mod css_minify;
 mod css_parser;
 mod css_scan;
 mod diagnostic;
@@ -32,6 +33,7 @@ pub use asset_filename::{
 pub use component_registry::{Component, ComponentRegistration, ComponentRegistry};
 pub use condition_parser::ConditionParser;
 pub use css_link::{CssLinkHref, CssLinkOptions, DEFAULT_CSS_FILE_NAME_TEMPLATE};
+pub use css_minify::{minify_css, minify_css_into, CssMinifyOptions};
 pub use css_parser::CssParser;
 pub use diagnostic::{codes, Diagnostic, Severity};
 pub use error::{ParserError, Result};
