@@ -294,7 +294,7 @@ pub(super) fn is_preserve_units_fn(name: &str) -> bool {
 }
 
 /// CSS functions whose direct numeric arguments unambiguously accept `<length>`
-/// (so stripping `0px` -> `0` never turns an invalid token into a valid number).
+/// (so stripping `0px` -> `0` never turns an invalid token into a valid number or angle).
 pub(super) fn is_length_fn(name: &str) -> bool {
     const FNS: &[&str] = &[
         "translate",
@@ -311,12 +311,6 @@ pub(super) fn is_length_fn(name: &str) -> bool {
         "circle",
         "ellipse",
         "polygon",
-        "linear-gradient",
-        "repeating-linear-gradient",
-        "radial-gradient",
-        "repeating-radial-gradient",
-        "-webkit-linear-gradient",
-        "-webkit-radial-gradient",
         "minmax",
         "fit-content",
     ];

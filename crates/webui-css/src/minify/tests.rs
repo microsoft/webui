@@ -710,6 +710,21 @@ fn zero_length_stripping_respects_property_and_function_grammars() {
         ".a { transform: translateX(10px); transform: 0px; } .b { transform: scale(0px); } .c { border: 1px solid rgb(0px, 0, 0); }",
         ".a{transform:translateX(10px);transform:0px}.b{transform:scale(0px)}.c{border:1px solid rgb(0px,0,0)}",
     );
+    // Gradient directions accept `<angle>` or `to <side>` (not `<length>`): never strip `0px`
+    // into unitless `0` (a valid zero angle) and break CSS error-recovery fallbacks.
+    assert_minifies_and_idempotent(
+        ".a { background-image: url(fallback.png); background-image: linear-gradient(0px, red, blue); }",
+        ".a{background-image:url(fallback.png);background-image:linear-gradient(0px,red,blue)}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { background: url(fallback.png); background: repeating-linear-gradient(0px, red, blue); }",
+        ".a{background:url(fallback.png);background:repeating-linear-gradient(0px,red,blue)}",
+    );
+    // `offset` shorthand can accept `<angle>` (`offset-rotate`) and `clip` only accepts `rect(...)`.
+    assert_minifies_and_idempotent(
+        ".a { offset: path('M0 0') 10px 0px; clip: 0px; } .b { clip: rect(0px, 10px, 20px, 0px); }",
+        ".a{clip:0px;offset:path(\"M0 0\") 10px 0px}.b{clip:rect(0,10px,20px,0)}",
+    );
     // Length-accepting properties and length-accepting CSS functions still shorten `0<unit>` to `0`.
     assert_minifies_and_idempotent(
         ".a { margin: 0px; padding-inline: 0rem; flex-basis: 0px; transform: translate3d(0px, 0px, 0px); filter: blur(0px); grid-template-columns: minmax(0px, 1fr); }",
