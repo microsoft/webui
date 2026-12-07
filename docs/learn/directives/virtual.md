@@ -125,6 +125,14 @@ probe with zero per-scroll style readbacks.
 </div>
 ```
 
+For outer `#id` and `"window"` scroll roots, normal-flow resizes and
+insertions/removals of preceding content refresh the list origin automatically
+without scroll-time layout reads. Position-only moves that do not change box
+sizes or ancestor `childList` (such as CSS `transform` or `top`/`inset`
+animations on the list or an ancestor) are not tracked automatically while the
+list stays near the viewport; prefer normal-flow layout changes or a
+self-scrolling container (omitting `virtual-scroll-root`) for animated panes.
+
 ### Bottom-anchored chat transcript
 
 ```html

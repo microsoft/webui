@@ -895,8 +895,15 @@ CSS px:
   preceding sibling flow elements along the ancestor chain), direct-ancestor
   `childList` `MutationObserver`, `window.resize`, `IntersectionObserver`, and
   programmatic `$scrollToIndex`/`$scrollToKey` jumps refresh the list's origin
-  offset (`oy`/`ox`) automatically when preceding content resizes or toggles
-  without scroll-time layout reads.
+  offset (`oy`/`ox`) automatically when preceding flow content resizes or
+  toggles without scroll-time layout reads. **Position-only limitation:** To
+  keep passive scrolling strictly read-free, position-only moves that change
+  neither preceding-sibling border-box sizes nor direct-ancestor `childList`
+  (such as CSS `transform` or `top`/`inset` position animations on the list or
+  an ancestor while the list stays within the `100%` `IntersectionObserver`
+  margin) are not tracked automatically; keep animated panes inside their own
+  scrollport (default, omitting `virtual-scroll-root`), use normal-flow sizing,
+  or call `$scrollToIndex`/`$scrollToKey` after a position-only move.
 - **CSS length units (`rem`, `em`, `lh`, `vh`, `vw`, `pt`, etc.):** When a
   sizing attribute uses a non-pixel CSS unit, SSR emits native CSS units
   directly in nonce-scoped spacer/grid rules (e.g. `block-size:1265rem`) and
