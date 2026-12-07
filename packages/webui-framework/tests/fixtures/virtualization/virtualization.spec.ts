@@ -174,6 +174,49 @@ test.describe('virtualization E2E', () => {
         const scriptAbortOk = await p4;
         const focusedAfterScriptAbort = root.activeElement === vp;
 
+        // 5. CSS `scroll-behavior: smooth` on an element scroll root with default `behavior: 'auto'`.
+        // Also verifies that passing an already-focused leased row (row 260) mid-flight does not
+        // interrupt or retarget the smooth scroll animation.
+        vp.scrollTo({ top: 0, behavior: 'instant' });
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        vp.style.scrollBehavior = 'smooth';
+        const cssElemJump = host.$scrollToKey('item-450', { align: 'center', focus: true });
+        const cssElemTopImmediately = vp.scrollTop;
+        const cssElemOk = await cssElemJump;
+        const row450 = vp.querySelector('.row[data-idx="450"]');
+        const cssElemFocused = root.activeElement === row450;
+        const cssElemTopAfter = vp.scrollTop;
+
+        // Explicit `behavior: 'instant'` bypasses CSS `scroll-behavior: smooth`.
+        const instantJump = host.$scrollToIndex(10, { align: 'start', behavior: 'instant', focus: true });
+        const instantTopImmediately = vp.scrollTop;
+        const instantOk = await instantJump;
+        vp.style.scrollBehavior = '';
+
+        // 6. CSS `scroll-behavior: smooth` on `:root` for a `virtual-scroll-root="window"` list with default `behavior: 'auto'`.
+        const tableHost = document.querySelector('test-virtual-table') as any;
+        const tableRoot = tableHost.shadowRoot as ShadowRoot;
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        document.documentElement.style.scrollBehavior = 'smooth';
+
+        // 6a. Jumping from above the list (scrollY = 0 < s.oy) to index 0 must wait for viewport arrival at s.oy.
+        const cssWinStartJump = tableHost.$scrollToIndex(0, { align: 'start', focus: true, target: 1 });
+        const cssWinStartYImmediately = window.scrollY;
+        const cssWinStartOk = await cssWinStartJump;
+        const cssWinStartYAfter = window.scrollY;
+        const wrow0 = tableRoot.querySelector('.wrow[data-idx="0"]');
+        const cssWinStartFocused = tableRoot.activeElement === wrow0;
+
+        // 6b. Distant jump on window root with default `behavior: 'auto'` waits for smooth settlement before focusing.
+        const cssWinJump = tableHost.$scrollToIndex(160, { align: 'start', focus: true, target: 1 });
+        const cssWinYImmediately = window.scrollY;
+        const cssWinOk = await cssWinJump;
+        const wrow160 = tableRoot.querySelector('.wrow[data-idx="160"]');
+        const cssWinFocused = tableRoot.activeElement === wrow160;
+        const cssWinYAfter = window.scrollY;
+        document.documentElement.style.scrollBehavior = '';
+
         return {
           topImmediately,
           ok,
@@ -188,6 +231,22 @@ test.describe('virtualization E2E', () => {
           focusedAfterAbort,
           scriptAbortOk,
           focusedAfterScriptAbort,
+          cssElemTopImmediately,
+          cssElemOk,
+          has450: row450 !== null,
+          cssElemFocused,
+          cssElemTopAfter,
+          instantTopImmediately,
+          instantOk,
+          cssWinStartYImmediately,
+          cssWinStartOk,
+          cssWinStartYAfter,
+          cssWinStartFocused,
+          cssWinYImmediately,
+          cssWinOk,
+          hasWrow160: wrow160 !== null,
+          cssWinFocused,
+          cssWinYAfter,
         };
       });
 
@@ -207,6 +266,26 @@ test.describe('virtualization E2E', () => {
 
       expect(res.scriptAbortOk).toBe(false);
       expect(res.focusedAfterScriptAbort).toBe(false);
+
+      expect(res.cssElemTopImmediately).toBe(0);
+      expect(res.cssElemOk).toBe(true);
+      expect(res.has450).toBe(true);
+      expect(res.cssElemFocused).toBe(true);
+      expect(res.cssElemTopAfter).toBeGreaterThan(16_000);
+
+      expect(res.instantOk).toBe(true);
+      expect(res.instantTopImmediately).toBeLessThan(1000);
+
+      expect(res.cssWinStartYImmediately).toBe(0);
+      expect(res.cssWinStartOk).toBe(true);
+      expect(res.cssWinStartYAfter).toBeGreaterThan(100);
+      expect(res.cssWinStartFocused).toBe(true);
+
+      expect(res.cssWinYImmediately).toBe(res.cssWinStartYAfter);
+      expect(res.cssWinOk).toBe(true);
+      expect(res.hasWrow160).toBe(true);
+      expect(res.cssWinFocused).toBe(true);
+      expect(res.cssWinYAfter).toBeGreaterThan(res.cssWinStartYAfter + 5_000);
     } finally {
       await smoothBrowser.close();
     }
