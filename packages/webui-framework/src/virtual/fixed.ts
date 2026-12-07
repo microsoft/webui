@@ -203,6 +203,8 @@ interface VState extends EventListenerObject {
   sj: number;
   sv: number;
   pv: number;
+  sb: number;
+  si: number;
 }
 
 const UNIT_PX: Record<string, number> = {
@@ -254,7 +256,9 @@ function handleVirtualEvent(this: VState, e: Event): void {
   } else if (t === 'focusout' || t === 'toggle') {
     refreshLeases(this);
   } else {
-    const r = findRowByNode(this, e.target as Node | null);
+    let r: RenderedRow | undefined;
+    const tNode = e.target as Node | null;
+    if (tNode) for (const row of this.rm.values()) if (row.element && containsAcrossShadow(row.element, tNode)) { r = row; break; }
     if (r?.element) {
       if (t === 'compositionend') {
         const c = this.le.get(r.key);
@@ -277,10 +281,6 @@ function resolveTableMeta(s: VState): void {
   }
   s.th = th;
   if (!tb.hasAttribute('aria-rowcount')) s.tb = tb;
-}
-
-function syncTableRowCount(s: VState): void {
-  if (s.tb && s.tt > 0) setAttrIfDiff(s.tb, 'aria-rowcount', String(s.th + s.tt));
 }
 
 function rowAria(s: VState, r: RenderedRow, g: number): void {
@@ -324,7 +324,7 @@ function createState(
     rl: railFactory?.create() ?? null,
     ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY,
     ai: -1, ao: 0, pi: plan.an === ANCHOR_END,
-    oy: 0, ox: 0, lt: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0,
+    oy: 0, ox: 0, lt: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0, sb: 0, si: -1,
     handleEvent: handleVirtualEvent,
   };
   initPitch(s);
@@ -687,10 +687,7 @@ function scheduleScroll(s: VState): void {
 function loadData(s: VState, seed?: VirtualSeedV1): void {
   const v = resolveVal(s, s.b.collection);
   const items = Array.isArray(v) ? v : EMPTY;
-  const tv = s.p.ct ? resolveVal(s, s.p.ct) : undefined;
-  const tot = s.p.ct
-    ? (tv !== undefined ? resolveNonNegativeInt(tv, items.length) : (seed?.total ?? items.length))
-    : items.length;
+  const tot = s.p.ct ? resolveNonNegativeInt(resolveVal(s, s.p.ct), seed?.total ?? items.length) : items.length;
   s.it = items;
   s.tt = tot;
   s.ds = s.p.st ? min(resolveNonNegativeInt(resolveVal(s, s.p.st), seed?.start ?? 0), tot) : 0;
@@ -732,25 +729,6 @@ function acquireLease(s: VState, key: RepeatKey, i: number, f: boolean, c: boole
   if (s.le.size < MAX_INTERACTION_LEASES || f || c) s.le.set(key, { i, f, c, p });
 }
 
-function detectPreActivation(s: VState): void {
-  const act = deepActiveElement(s.d);
-  for (const r of s.rm.values()) {
-    const el = r.element;
-    if (!el) continue;
-    const f = containsAcrossShadow(el, act);
-    const p = hasOpenPopoverOrDialog(el);
-    if (f || p) acquireLease(s, r.key, r.index, f, false, p);
-  }
-}
-
-function findRowByNode(s: VState, t: Node | null): RenderedRow | undefined {
-  if (!t) return undefined;
-  for (const r of s.rm.values()) {
-    if (r.element && containsAcrossShadow(r.element, t)) return r;
-  }
-  return undefined;
-}
-
 function refreshLeases(s: VState): void {
   if (s.le.size === 0) return;
   const act = deepActiveElement(s.d);
@@ -762,19 +740,6 @@ function refreshLeases(s: VState): void {
     info.p = hasOpenPopoverOrDialog(el);
     if (!info.f && !info.c && !info.p) s.le.delete(k);
   }
-}
-
-function reconcileLeasesOnData(s: VState): { key: RepeatKey; idx: number } | null {
-  let del: { key: RepeatKey; idx: number } | null = null;
-  for (const [k, info] of s.le) {
-    const g = findKey(s, k);
-    if (g >= 0) { info.i = g; continue; }
-    if (!s.sp || info.i >= s.tt || (info.i >= s.ds && info.i < s.ds + s.it.length)) {
-      if (info.f && !del) del = { key: k, idx: info.i };
-      s.le.delete(k);
-    }
-  }
-  return del;
 }
 
 function recoverFocus(s: VState, deletedKey: RepeatKey, deletedIdx: number): void {
@@ -802,16 +767,17 @@ function mkScope(s: VState, value: unknown, known = true): ScopeFrame {
 }
 
 function findSticky(s: VState, before: number): number {
-  const cond = s.p.sk;
-  if (!cond) return -1;
-  const resolver = s.h.$conditionResolver();
   const lim = min(before, s.it.length);
+  if (lim <= s.sb && s.si < lim) return (s.sb = lim, s.si);
+  const resolver = s.h.$conditionResolver();
   const probe = mkScope(s, undefined);
-  for (let i = lim - 1; i >= 0; i--) {
+  const stop = lim > s.sb ? s.sb : 0;
+  let hit = stop ? s.si : -1;
+  for (let i = lim - 1; i >= stop; i--) {
     probe.value = s.it[i];
-    if (evaluateCondition(cond, resolver, probe)) return i;
+    if (evaluateCondition(s.p.sk!, resolver, probe)) { hit = i; break; }
   }
-  return -1;
+  return (s.sb = lim, s.si = hit);
 }
 
 function dispatchRange(s: VState, start: number, end: number, os: number, oe: number): void {
@@ -848,12 +814,12 @@ function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, 
 
 function reconcileViewport(s: VState, force: boolean, dataChanged = false): void {
   if (s.di || s.su) return;
-  if (s.le.size > 0) refreshLeases(s);
+  if (s.le.size) refreshLeases(s);
   const tot = s.tt;
   const vh = s.vh;
   const totPx = totalPx(s);
   const phys = relTop(s);
-  syncTableRowCount(s);
+  if (s.tb && tot > 0) setAttrIfDiff(s.tb, 'aria-rowcount', String(s.th + tot));
 
   if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && totPx > SAFE_NATIVE_EXTENT_PX && !s.rl) {
     warnOnce('r', `[WebUI] <${s.h.localName}> extent exceeds ${SAFE_NATIVE_EXTENT_PX}px without '@microsoft/webui-framework/virtual/rail.js'. Clamping physical spacer height.`);
@@ -925,7 +891,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   const asc = (a: number, b: number): number => a - b;
   blw.sort(asc);
 
-  let sIdx = hasSt && !s.sp && rs > 0 ? findSticky(s, rs) : -1;
+  let sIdx = hasSt && rs > 0 ? findSticky(s, rs) : -1;
   if (sIdx >= 0 && lSet.has(sIdx)) sIdx = -1;
 
   const canReuse = pureFlatReuseEnabled && (s.p.fl & FLAG_PURE_FLAT_ROW) !== 0 && !hasSt && lSet.size === 0 && !s.sp && s.we > s.ws && re > rs;
@@ -943,22 +909,19 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
     return inst ? makeRow(s, g, val, inst) : null;
   };
 
-  let pc = 0;
   const ensure = (g: number): void => {
     if (next.has(g) || !hasItem(s, g)) return;
     const val = itemAt(s, g);
-    let row: RenderedRow | null;
-    if (pc < pool.length) {
-      row = pool[pc++];
-      updateRow(s, row, g, val, extractItemKey(val, s.kp, g));
-    } else row = mount(g, val);
-    if (row) next.set(g, row);
+    const row = pool.pop();
+    if (row) updateRow(s, row, g, val, extractItemKey(val, s.kp, g));
+    const r = row ?? mount(g, val);
+    if (r) next.set(g, r);
   };
 
   for (const idx of abv) ensure(idx);
   for (let i = rs; i < re; i++) ensure(i);
   for (const idx of blw) ensure(idx);
-  while (pc < pool.length) rmInst(s, pool[pc++].instance);
+  for (const r of pool) rmInst(s, r.instance);
 
   if (s.st && s.st.index !== sIdx) { rmInst(s, s.st.instance); s.st = null; }
   if (sIdx >= 0 && !s.st) s.st = mount(sIdx, itemAt(s, sIdx));
@@ -973,23 +936,13 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
     }
   }
 
-  let cur: Node | null = s.b.start;
-  moveNodeBefore(s.el, s.ss, cur ? cur.nextSibling : s.el.firstChild);
-  cur = s.ss;
-
+  moveNodeBefore(s.el, s.ss, s.b.start ? s.b.start.nextSibling : s.el.firstChild);
+  let cur: Node | null = s.ss;
   let gu = 0;
-  const placeGap = (px: number): void => {
-    if (px <= 0) return;
-    const sp = s.gs[gu] ?? (s.gs[gu] = createSpacerElement(s.d, s.p, 'gap'));
-    gu++;
-    setSpacerHeight(sp, s.p, px);
-    moveNodeBefore(s.el, sp, cur!.nextSibling);
-    cur = sp;
-  };
 
   for (const g of s.gs) g.remove();
 
-  if (s.st && s.st.index < rs) abv.push(s.st.index);
+  if (s.st) abv.push(s.st.index);
   abv.sort(asc);
 
   let firstIdx = rs;
@@ -997,7 +950,16 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   const place = (idx: number, r: RenderedRow | undefined): void => {
     if (!r) return;
     if (pe < 0) firstIdx = idx;
-    else placeGap(offOf(s, idx) - offOf(s, pe));
+    else {
+      const px = offOf(s, idx) - offOf(s, pe);
+      if (px > 0) {
+        const sp = s.gs[gu] ?? (s.gs[gu] = createSpacerElement(s.d, s.p, 'gap'));
+        gu++;
+        setSpacerHeight(sp, s.p, px);
+        moveNodeBefore(s.el, sp, cur!.nextSibling);
+        cur = sp;
+      }
+    }
     cur = moveInstanceAfter(cur, s.el, r.instance);
     pe = idx + 1;
   };
@@ -1085,7 +1047,14 @@ function adoptSSR(
 
   syncInstances(s);
   attach(s);
-  detectPreActivation(s);
+  const act = deepActiveElement(s.d);
+  for (const r of s.rm.values()) {
+    const el = r.element;
+    if (!el) continue;
+    const f = containsAcrossShadow(el, act);
+    const p = hasOpenPopoverOrDialog(el);
+    if (f || p) acquireLease(s, r.key, r.index, f, false, p);
+  }
 
   if (s.pi && relTop(s) > 2) s.pi = false;
   reconcileViewport(s, true);
@@ -1103,11 +1072,22 @@ function syncData(s: VState): void {
   const prevAo = prevAi >= 0 ? offOf(s, prevAi) : s.ao;
 
   loadData(s);
+  s.sb = 0; s.si = -1;
   const items = s.it;
   const tot = s.tt;
   const ds = s.ds;
 
-  const del = reconcileLeasesOnData(s);
+  let del: { key: RepeatKey; idx: number } | null = null;
+  for (const [k, info] of s.le) {
+    const g = findKey(s, k);
+    if (g >= 0) { info.i = g; continue; }
+    if (!s.sp || info.i >= tot || (info.i >= ds && info.i < ds + items.length)) {
+      if (info.f && !del) del = { key: k, idx: info.i };
+      s.le.delete(k);
+    }
+  }
+
+  if (s.st) { rmInst(s, s.st.instance); s.st = null; }
 
   if (s.me && (tot !== prevTot || (!s.sp && items !== prevItems))) {
     s.me.reset(tot, s.sp, s.rs, s.sp ? undefined : prevItems, s.sp ? undefined : items, s.kp);
@@ -1374,10 +1354,10 @@ function installVirtualRuntime(): void {
     const obs = this.$observableNames();
     const empty = () => ({ texts: [] as unknown[], attrs: [] as unknown[], conds: [] as unknown[], repeats: [] as RepeatBinding[] });
     for (const s of states) {
-      for (const path of [s.p.ct, s.p.st, s.p.cp]) {
+      for (const path of [s.p.ct, s.p.st, s.p.cp, ...(s.p.sk ? s.p.sk[1] : EMPTY)]) {
         if (typeof path !== 'string') continue;
-        const dot = path.indexOf('.');
-        const root = dot < 0 ? path : path.slice(0, dot);
+        const root = path.split('.', 1)[0];
+        if (root === s.b.itemVar) continue;
         let b = obs.has(root) || this.$usesTemplateState(root)
           ? idx.get(root)
           : (this.$wildcardBindings ??= empty());

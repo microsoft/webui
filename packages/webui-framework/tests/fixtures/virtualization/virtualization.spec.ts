@@ -722,6 +722,129 @@ test.describe('virtualization E2E', () => {
     expect(res.ascending).toBe(true);
   });
 
+  test('sticky prefix lookup reuses cached heading across range shifts (O(delta) scans) and invalidates on data or predicate dependency updates', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sticky') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitFrames = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      const host = document.querySelector('test-virtual-sticky') as HTMLElement & {
+        groupedRows: Array<{ id: string; idx: number; isHeader: boolean; label: string }>;
+        activeStickyKind: string;
+        depRows: Array<{ id: string; idx: number; kind: string; label: string }>;
+      };
+      const root = host.shadowRoot!;
+      const vp = root.querySelector('.vp') as HTMLElement;
+      const vpDep = root.querySelector('.vp-dep') as HTMLElement;
+
+      // 4,000 rows with only TWO headers (at index 0 and index 2,000), tracking
+      // how many times isHeader is evaluated on rows in the prefix [0..1999].
+      let prefixHeaderReads = 0;
+      const rows = Array.from({ length: 4000 }, (_, i) => {
+        const header = i === 0 || i === 2000;
+        const row = { id: `big-${i}`, idx: i, label: header ? `Big Header ${i}` : `Row ${i}` } as {
+          id: string; idx: number; isHeader: boolean; label: string;
+        };
+        Object.defineProperty(row, 'isHeader', {
+          enumerable: true,
+          get() {
+            if (i < 2000) prefixHeaderReads++;
+            return header;
+          },
+        });
+        return row;
+      });
+      host.groupedRows = rows;
+      await waitFrames();
+
+      // Step downward across 20 distinct range shifts inside [100..1900].
+      // Without caching, each step would rescan back to 0 (~20,000+ prefix reads).
+      // With O(delta) caching, each crossed row is scanned at most once.
+      vp.scrollTop = 100 * 40;
+      await waitFrames();
+      prefixHeaderReads = 0;
+
+      for (let step = 1; step <= 20; step++) {
+        vp.scrollTop = (100 + step * 80) * 40;
+        await waitFrames();
+      }
+      const readsDuringDownwardScroll = prefixHeaderReads;
+      const headerAt1700 = vp.querySelector('h2[data-wv-sticky]')?.textContent?.trim() ?? null;
+
+      // Scroll slightly back up (still below header 0): O(1), zero prefix re-scans.
+      prefixHeaderReads = 0;
+      vp.scrollTop = 1200 * 40;
+      await waitFrames();
+      const readsDuringUpwardSameSection = prefixHeaderReads;
+      const headerAt1200 = vp.querySelector('h2[data-wv-sticky]')?.textContent?.trim() ?? null;
+
+      // Cross past header 2000 downward, then cross back up past 2000 -> restores header 0.
+      vp.scrollTop = 2100 * 40;
+      await waitFrames();
+      const headerAt2100 = vp.querySelector('h2[data-wv-sticky]')?.textContent?.trim() ?? null;
+      vp.scrollTop = 1900 * 40;
+      await waitFrames();
+      const headerBackAt1900 = vp.querySelector('h2[data-wv-sticky]')?.textContent?.trim() ?? null;
+
+      // Collection replacement invalidates cache and updates pinned heading immediately.
+      host.groupedRows = Array.from({ length: 4000 }, (_, i) => ({
+        id: `v2-${i}`,
+        idx: i,
+        isHeader: i === 1800,
+        label: i === 1800 ? 'Updated Header 1800' : `Row2 ${i}`,
+      }));
+      await waitFrames();
+      const headerAfterDataUpdate = vp.querySelector('h2[data-wv-sticky]')?.textContent?.trim() ?? null;
+
+      // External reactive predicate dependency (`activeStickyKind`) invalidates cache without mutating array.
+      host.depRows = Array.from({ length: 200 }, (_, i) => ({
+        id: `dep-${i}`,
+        idx: i,
+        kind: i === 5 ? 'primary' : i === 15 ? 'secondary' : 'item',
+        label: `Dep ${i}`,
+      }));
+      host.activeStickyKind = 'primary';
+      await waitFrames();
+      vpDep.scrollTop = 40 * 40;
+      await waitFrames();
+      const depHeaderPrimary = vpDep.querySelector('h2[data-wv-sticky]')?.textContent?.trim() ?? null;
+
+      host.activeStickyKind = 'secondary';
+      await waitFrames();
+      const depHeaderSecondary = vpDep.querySelector('h2[data-wv-sticky]')?.textContent?.trim() ?? null;
+
+      host.activeStickyKind = 'none';
+      await waitFrames();
+      const depHeaderNone = vpDep.querySelector('h2[data-wv-sticky]')?.textContent?.trim() ?? null;
+
+      return {
+        readsDuringDownwardScroll,
+        readsDuringUpwardSameSection,
+        headerAt1700,
+        headerAt1200,
+        headerAt2100,
+        headerBackAt1900,
+        headerAfterDataUpdate,
+        depHeaderPrimary,
+        depHeaderSecondary,
+        depHeaderNone,
+      };
+    });
+
+    // 20 steps covering rows 100..1700 (= 1,600 rows) + small visible-row reads, strictly << O(steps * rs) (~18,000+).
+    expect(res.readsDuringDownwardScroll).toBeLessThan(3500);
+    // Upward scroll within the same section does not rescan the prefix (only newly mounted visible rows read isHeader).
+    expect(res.readsDuringUpwardSameSection).toBeLessThan(100);
+    expect(res.headerAt1700).toBe('Big Header 0');
+    expect(res.headerAt1200).toBe('Big Header 0');
+    expect(res.headerAt2100).toBe('Big Header 2000');
+    expect(res.headerBackAt1900).toBe('Big Header 0');
+    expect(res.headerAfterDataUpdate).toBe('Updated Header 1800');
+    expect(res.depHeaderPrimary).toBe('Dep 5');
+    expect(res.depHeaderSecondary).toBe('Dep 15');
+    expect(res.depHeaderNone).toBeNull();
+  });
+
   test('virtualized Favorites tree preserves sibling ARIA attributes, bounds DOM on large folder expand, supports $scrollToKey, and recovers focus on collapse', async ({ page }) => {
     await page.goto('/virtualization/fixture.html');
     await page.waitForFunction(() => (document.querySelector('test-virtual-tree') as any)?.$ready === true);

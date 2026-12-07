@@ -127,6 +127,8 @@ TestVirtualGrid.define('test-virtual-grid');
 
 export class TestVirtualSticky extends WebUIElement {
   @observable groupedRows: Array<{ id: string; idx: number; isHeader: boolean; label: string }> = [];
+  @observable activeStickyKind = 'primary';
+  @observable depRows: Array<{ id: string; idx: number; kind: string; label: string }> = [];
 }
 TestVirtualSticky.define('test-virtual-sticky');
 

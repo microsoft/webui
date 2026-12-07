@@ -1,4 +1,4 @@
-.vp {
+.vp, .vp-dep {
   height: 240px;
   overflow-y: auto;
   border: 1px solid #ccc;
