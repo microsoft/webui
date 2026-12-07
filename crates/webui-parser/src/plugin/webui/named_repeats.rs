@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use super::{CompiledRepeat, LazyDefinition, ParsedForBlock, RootScope, TemplateSectionMeta};
+use super::{
+    contains_noscript_tag, CompiledRepeat, LazyDefinition, MarkupNamespace, ParsedForBlock,
+    RootScope, TemplateSectionMeta, TemplateSource, MARKUP_NAMESPACE_COUNT,
+};
 use crate::scoped_visits::ScopedVisits;
 use crate::{NamedForLoops, Result};
 
@@ -25,20 +28,31 @@ pub(super) fn visit_scope<'a>(
 }
 
 #[derive(Default)]
-pub(super) struct CompileBlocks {
+pub(super) struct CompileBlocks<'a> {
     pub(super) blocks: Vec<TemplateSectionMeta>,
     pub(super) lazy: Vec<LazyDefinition>,
-    named: Vec<NamedBlock>,
+    named: Vec<NamedBlock<'a>>,
     validation: NamedForLoops,
+    specializing: bool,
 }
 
-struct NamedBlock {
+pub(super) struct RepeatSite {
+    pub(super) block_index: usize,
+    pub(super) named_id: Option<usize>,
+    pub(super) compile_body: bool,
+}
+
+struct NamedBlock<'a> {
     id: String,
-    block_index: usize,
+    primary_block_index: usize,
     key_path: Option<String>,
+    body: Option<TemplateSource<'a>>,
+    def_namespace: MarkupNamespace,
+    variants: [Option<usize>; MARKUP_NAMESPACE_COUNT],
+    used_namespaces: u8,
 }
 
-impl CompileBlocks {
+impl<'a> CompileBlocks<'a> {
     pub(super) fn has_named_repeats(&self) -> bool {
         !self.named.is_empty()
     }
@@ -51,23 +65,59 @@ impl CompileBlocks {
     }
 
     #[inline]
-    pub(super) fn repeat_index(
+    pub(super) fn repeat_site(
         &mut self,
         component: &str,
-        repeat: &ParsedForBlock<'_>,
-    ) -> Result<usize> {
+        repeat: &ParsedForBlock<'a>,
+        namespace: MarkupNamespace,
+    ) -> Result<RepeatSite> {
         let Some(id) = &repeat.id else {
-            return Ok(self.reserve());
+            return Ok(RepeatSite {
+                block_index: self.reserve(),
+                named_id: None,
+                compile_body: repeat.definition,
+            });
         };
-        self.named_repeat_index(component, repeat, id)
+        if self.specializing {
+            return Ok(self.specialized_repeat_site(repeat, id, namespace));
+        }
+        self.named_repeat_site(component, repeat, id, namespace)
     }
 
-    fn named_repeat_index(
+    fn specialized_repeat_site(
+        &mut self,
+        repeat: &ParsedForBlock<'a>,
+        id: &str,
+        namespace: MarkupNamespace,
+    ) -> RepeatSite {
+        if let Some((named_id, named)) = self
+            .named
+            .iter()
+            .enumerate()
+            .find(|(_, named)| named.id == id)
+        {
+            let block_index =
+                named.variants[namespace.index()].unwrap_or(named.primary_block_index);
+            return RepeatSite {
+                block_index,
+                named_id: Some(named_id),
+                compile_body: false,
+            };
+        }
+        RepeatSite {
+            block_index: self.reserve(),
+            named_id: None,
+            compile_body: repeat.definition,
+        }
+    }
+
+    fn named_repeat_site(
         &mut self,
         component: &str,
-        repeat: &ParsedForBlock<'_>,
+        repeat: &ParsedForBlock<'a>,
         id: &str,
-    ) -> Result<usize> {
+        namespace: MarkupNamespace,
+    ) -> Result<RepeatSite> {
         self.validation
             .register(
                 component,
@@ -84,19 +134,49 @@ impl CompileBlocks {
                 };
                 source.locate_error(error)
             })?;
-        if let Some(named) = self.named.iter_mut().find(|named| named.id == id) {
+        let ns_bit = namespace.bit();
+        if let Some((named_id, named)) = self
+            .named
+            .iter_mut()
+            .enumerate()
+            .find(|(_, named)| named.id == id)
+        {
+            named.used_namespaces |= ns_bit;
             if repeat.definition {
                 named.key_path.clone_from(&repeat.key_path);
+                named.body = Some(repeat.body.clone());
+                named.def_namespace = namespace;
+                named.variants[namespace.index()] = Some(named.primary_block_index);
             }
-            return Ok(named.block_index);
+            return Ok(RepeatSite {
+                block_index: named.primary_block_index,
+                named_id: Some(named_id),
+                compile_body: repeat.definition,
+            });
         }
         let block_index = self.reserve();
+        let named_id = self.named.len();
+        let mut variants = [None; MARKUP_NAMESPACE_COUNT];
+        let body = if repeat.definition {
+            variants[namespace.index()] = Some(block_index);
+            Some(repeat.body.clone())
+        } else {
+            None
+        };
         self.named.push(NamedBlock {
             id: id.to_owned(),
-            block_index,
+            primary_block_index: block_index,
             key_path: repeat.key_path.clone(),
+            body,
+            def_namespace: namespace,
+            variants,
+            used_namespaces: ns_bit,
         });
-        Ok(block_index)
+        Ok(RepeatSite {
+            block_index,
+            named_id: Some(named_id),
+            compile_body: repeat.definition,
+        })
     }
 
     pub(super) fn resolve(
@@ -109,21 +189,152 @@ impl CompileBlocks {
             return Ok(());
         }
         self.validation.validate(component, source)?;
+        self.specialize_namespaces(component, root)?;
         inherit_keys(&mut root.repeats, &self.named);
         for block in &mut self.blocks {
             inherit_keys(&mut block.repeats, &self.named);
         }
         Ok(())
     }
+
+    fn specialize_namespaces(
+        &mut self,
+        component: &str,
+        root: &mut TemplateSectionMeta,
+    ) -> Result<()> {
+        let has_cross_namespace = self
+            .named
+            .iter()
+            .any(|named| named.used_namespaces != named.def_namespace.bit());
+        if !has_cross_namespace {
+            return Ok(());
+        }
+
+        let sensitive = self.compute_namespace_sensitivity();
+        if !sensitive.iter().any(|&flag| flag) {
+            return Ok(());
+        }
+
+        self.specializing = true;
+        let result = self.rewrite_specialized_repeats(component, root, &sensitive);
+        self.specializing = false;
+        result
+    }
+
+    fn compute_namespace_sensitivity(&self) -> Vec<bool> {
+        let count = self.named.len();
+        let mut sensitive: Vec<bool> = self
+            .named
+            .iter()
+            .map(|named| {
+                named
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| contains_noscript_tag(body.html()))
+            })
+            .collect();
+        let mut calls: Vec<Vec<usize>> = Vec::with_capacity(count);
+        for (idx, named) in self.named.iter().enumerate() {
+            let mut callees = Vec::new();
+            if !sensitive[idx] {
+                collect_named_callees(named.primary_block_index, &self.blocks, &mut callees);
+            }
+            calls.push(callees);
+        }
+        loop {
+            let mut changed = false;
+            for i in 0..count {
+                if !sensitive[i] && calls[i].iter().any(|&callee| sensitive[callee]) {
+                    sensitive[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        sensitive
+    }
+
+    fn rewrite_specialized_repeats(
+        &mut self,
+        component: &str,
+        root: &mut TemplateSectionMeta,
+        sensitive: &[bool],
+    ) -> Result<()> {
+        for repeat in &mut root.repeats {
+            if let Some(named_id) = repeat.named_id.filter(|&id| sensitive[id]) {
+                repeat.block_index =
+                    self.ensure_variant(component, named_id, repeat.callsite_namespace)?;
+            }
+        }
+        let mut block_idx = 0;
+        while block_idx < self.blocks.len() {
+            let repeat_count = self.blocks[block_idx].repeats.len();
+            for repeat_pos in 0..repeat_count {
+                let (named_id, namespace) = {
+                    let repeat = &self.blocks[block_idx].repeats[repeat_pos];
+                    (repeat.named_id, repeat.callsite_namespace)
+                };
+                if let Some(named_id) = named_id.filter(|&id| sensitive[id]) {
+                    let variant = self.ensure_variant(component, named_id, namespace)?;
+                    self.blocks[block_idx].repeats[repeat_pos].block_index = variant;
+                }
+            }
+            block_idx += 1;
+        }
+        Ok(())
+    }
+
+    fn ensure_variant(
+        &mut self,
+        component: &str,
+        named_id: usize,
+        namespace: MarkupNamespace,
+    ) -> Result<usize> {
+        if let Some(existing) = self.named[named_id].variants[namespace.index()] {
+            return Ok(existing);
+        }
+        let Some(body) = self.named[named_id].body.clone() else {
+            return Ok(self.named[named_id].primary_block_index);
+        };
+        let block_index = self.reserve();
+        self.named[named_id].variants[namespace.index()] = Some(block_index);
+        let block = super::compile_section(component, body, self, namespace)?;
+        self.blocks[block_index] = block;
+        Ok(block_index)
+    }
 }
 
-fn inherit_keys(repeats: &mut [CompiledRepeat], named: &[NamedBlock]) {
+fn collect_named_callees(
+    root_block_index: usize,
+    blocks: &[TemplateSectionMeta],
+    out: &mut Vec<usize>,
+) {
+    let mut stack = vec![root_block_index];
+    while let Some(index) = stack.pop() {
+        let Some(section) = blocks.get(index) else {
+            continue;
+        };
+        for &(_, child_block) in &section.conditionals {
+            stack.push(child_block);
+        }
+        for repeat in &section.repeats {
+            if let Some(named_id) = repeat.named_id {
+                if !out.contains(&named_id) {
+                    out.push(named_id);
+                }
+            } else {
+                stack.push(repeat.block_index);
+            }
+        }
+    }
+}
+
+fn inherit_keys(repeats: &mut [CompiledRepeat], named: &[NamedBlock<'_>]) {
     for repeat in repeats {
-        if let Some(named) = named
-            .iter()
-            .find(|named| named.block_index == repeat.block_index)
-        {
-            repeat.key_path.clone_from(&named.key_path);
+        if let Some(named_id) = repeat.named_id {
+            repeat.key_path.clone_from(&named[named_id].key_path);
         }
     }
 }
@@ -476,5 +687,115 @@ mod tests {
             "\u{00e9}</p><for id=\"node\" each=\"child in item.children\" /></for>"
         );
         assert_diagnostic_site(source, codes::INCOMPATIBLE_FOR_ITEM, (2, 63));
+    }
+
+    #[test]
+    fn named_repeat_without_noscript_shares_one_block_across_html_and_svg() {
+        let source = concat!(
+            r#"<svg><for id="shared-link" each="link in svgLinks" /></svg>"#,
+            r#"<div><for id="shared-link" each="link in htmlLinks"><a key="{{link.id}}" href="{{link.href}}">{{link.label}}</a></for></div>"#,
+        );
+        let meta = compile_to_metadata("shared-plain", source.into(), Vec::new()).unwrap();
+        assert_eq!(meta.blocks.len(), 1);
+        assert_eq!(meta.root.repeats.len(), 2);
+        assert_eq!(meta.root.repeats[0].block_index, 0);
+        assert_eq!(meta.root.repeats[1].block_index, 0);
+        assert_eq!(meta.root.repeats[0].key_path.as_deref(), Some("id"));
+        assert_eq!(meta.root.repeats[1].key_path.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn html_defined_named_repeat_with_noscript_preserves_svg_descendants_and_strips_html() {
+        let source = concat!(
+            r#"<svg><for id="shared-ns" each="item in svgItems" /></svg>"#,
+            r#"<div><for id="shared-ns" each="item in htmlItems">"#,
+            r#"<noscript key="{{item.id}}"><g w-ref="{grp}" @click="{select(item.id)}"><text>{{item.label}}</text></g></noscript>"#,
+            "</for></div>",
+        );
+        let meta = compile_to_metadata("shared-noscript", source.into(), Vec::new()).unwrap();
+        assert_eq!(meta.blocks.len(), 2);
+        let svg_repeat = &meta.root.repeats[0];
+        let html_repeat = &meta.root.repeats[1];
+        assert_ne!(svg_repeat.block_index, html_repeat.block_index);
+        assert_eq!(svg_repeat.key_path.as_deref(), Some("id"));
+        assert_eq!(html_repeat.key_path.as_deref(), Some("id"));
+
+        let html_block = &meta.blocks[html_repeat.block_index];
+        assert_eq!(html_block.html, "<noscript></noscript>");
+        assert!(html_block.text_runs.is_empty());
+        assert!(html_block.events.is_empty());
+        assert!(html_block.refs.is_empty());
+
+        let svg_block = &meta.blocks[svg_repeat.block_index];
+        assert_eq!(svg_block.html, "<noscript><g><text></text></g></noscript>");
+        assert_eq!(svg_block.text_runs.len(), 1);
+        assert_eq!(svg_block.text_runs[0].0.parent_index, 3);
+        assert_eq!(svg_block.events.len(), 1);
+        assert_eq!(svg_block.events[0].1, "select");
+        assert_eq!(svg_block.event_targets, [2]);
+        assert_eq!(svg_block.refs, [("grp".to_string(), 2)]);
+
+        let plan = super::super::hydration_reads::compile("shared-noscript", &meta).unwrap();
+        let event_roots: Vec<_> = plan
+            .roots
+            .iter()
+            .filter(|root| root.reaches_event)
+            .map(|root| root.key.as_str())
+            .collect();
+        assert_eq!(event_roots, ["svgItems"]);
+    }
+
+    #[test]
+    fn svg_defined_named_repeat_with_noscript_strips_html_callsite() {
+        let source = concat!(
+            r#"<svg><for id="shared" each="item in svgItems"><noscript><g><text>{{item.label}}</text></g></noscript></for></svg>"#,
+            r#"<div><for id="shared" each="item in htmlItems" /></div>"#,
+        );
+        let meta = compile_to_metadata("svg-def-shared", source.into(), Vec::new()).unwrap();
+        assert_eq!(meta.blocks.len(), 2);
+        let svg_block = &meta.blocks[meta.root.repeats[0].block_index];
+        let html_block = &meta.blocks[meta.root.repeats[1].block_index];
+        assert_eq!(svg_block.html, "<noscript><g><text></text></g></noscript>");
+        assert_eq!(svg_block.text_runs.len(), 1);
+        assert_eq!(html_block.html, "<noscript></noscript>");
+        assert!(html_block.text_runs.is_empty());
+    }
+
+    #[test]
+    fn transitive_and_recursive_named_repeats_specialize_namespaces_finitely() {
+        // Transitive: `outer` has no direct `<noscript>` but calls `inner` which does.
+        let transitive = concat!(
+            r#"<svg><for id="outer" each="g in svgGroups" /></svg>"#,
+            r#"<div><for id="outer" each="g in htmlGroups"><for id="inner" each="item in g.items" /></for>"#,
+            r#"<for id="inner" each="item in rootItems"><noscript><g>{{item.label}}</g></noscript></for></div>"#,
+        );
+        let meta = compile_to_metadata("transitive-ns", transitive.into(), Vec::new()).unwrap();
+        let svg_outer = &meta.blocks[meta.root.repeats[0].block_index];
+        let html_outer = &meta.blocks[meta.root.repeats[1].block_index];
+        let svg_inner = &meta.blocks[svg_outer.repeats[0].block_index];
+        let html_inner = &meta.blocks[html_outer.repeats[0].block_index];
+        assert_eq!(svg_inner.html, "<noscript><g></g></noscript>");
+        assert_eq!(svg_inner.text_runs.len(), 1);
+        assert_eq!(html_inner.html, "<noscript></noscript>");
+        assert!(html_inner.text_runs.is_empty());
+
+        // Self-recursive repeat switching from HTML to SVG inside its own body.
+        let recursive = concat!(
+            r#"<for id="node" each="item in items">"#,
+            r#"<noscript><g>{{item.label}}</g></noscript>"#,
+            r#"<svg><for id="node" each="item in item.children" /></svg>"#,
+            "</for>",
+        );
+        let rec_meta = compile_to_metadata("recursive-ns", recursive.into(), Vec::new()).unwrap();
+        assert_eq!(rec_meta.blocks.len(), 2);
+        let html_node = &rec_meta.blocks[rec_meta.root.repeats[0].block_index];
+        assert_eq!(html_node.html, "<noscript></noscript><svg></svg>");
+        assert!(html_node.text_runs.is_empty());
+        let svg_idx = html_node.repeats[0].block_index;
+        assert_ne!(svg_idx, rec_meta.root.repeats[0].block_index);
+        let svg_node = &rec_meta.blocks[svg_idx];
+        assert_eq!(svg_node.html, "<noscript><g></g></noscript><svg></svg>");
+        assert_eq!(svg_node.text_runs.len(), 1);
+        assert_eq!(svg_node.repeats[0].block_index, svg_idx);
     }
 }

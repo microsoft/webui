@@ -52,15 +52,21 @@ Compile metadata        Inject SSR markers         existing DOM,
 8. **Path index is built lazily on the first reactive change.** Subsequent updates are O(affected bindings).
 
 Compiled client templates strip HTML-namespace `<noscript>` bodies to empty
-`<noscript></noscript>` placeholders (preserving opening-tag attributes).
-Fallback markup stays intact in SSR HTML for scripting-disabled documents,
-while compiled client HTML ships zero fallback bytes and contributes no
-descendant elements, bindings, blocks, refs, or event targets to the client
-topology. Because scripting-enabled SSR parsing also produces zero child
-elements inside HTML `<noscript>`, SSR and client element numbering and sibling
-slot indices stay aligned. Foreign-namespace `<noscript>` elements inside
-`<svg>` or `<math>` (outside HTML/MathML integration points) remain ordinary
-elements and retain their descendants and bindings.
+`<noscript></noscript>` placeholders (preserving opening-tag attributes, and
+normalizing self-closing HTML `<noscript/>` syntax since HTML ignores `/` on
+non-void `<noscript>`). Fallback markup stays intact in SSR HTML for
+scripting-disabled documents, while compiled client HTML ships zero fallback
+bytes and contributes no descendant elements, bindings, blocks, refs, or event
+targets to the client topology. Because scripting-enabled SSR parsing also
+produces zero child elements inside HTML `<noscript>`, SSR and client element
+numbering and sibling slot indices stay aligned. Foreign-namespace `<noscript>`
+elements inside `<svg>` or `<math>` (outside HTML/MathML integration points,
+with `<annotation-xml encoding>` character references decoded) remain ordinary
+elements and retain their descendants and bindings. Named `<for>` bodies whose
+markup reaches `<noscript>` compile per use-site namespace rather than reusing a
+single definition-namespace variant, while `<noscript>` inside a MathML
+`<annotation-xml>` with a dynamically bound `encoding` attribute is rejected at
+build time because its HTML vs MathML namespace cannot be determined statically.
 
 Authored decorated setters store construction and pre-connection values
 without invoking user callbacks or reflecting host attributes. On connected

@@ -505,6 +505,8 @@ const MIN_TEXT_MARKER_LEN: usize =
     TEXT_MARKER_PREFIX.len() + MIN_TEXT_MARKER_DIGITS + TEXT_MARKER_SUFFIX.len();
 const TEXT_MARKER_INDEX_RADIX: usize = 10;
 
+const MARKUP_NAMESPACE_COUNT: usize = 5;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MarkupNamespace {
     #[default]
@@ -512,6 +514,11 @@ enum MarkupNamespace {
     Svg,
     MathMl,
     MathMlTextIntegration,
+    /// Inside MathML `<annotation-xml>` whose `encoding` attribute is dynamic
+    /// (`{{...}}`). At runtime it may resolve to an HTML integration point or
+    /// stay MathML, so any nested `<noscript>` has no single static client
+    /// topology and is rejected at build time.
+    MathMlDynamicAnnotationXml,
 }
 
 impl MarkupNamespace {
@@ -519,20 +526,177 @@ impl MarkupNamespace {
     fn is_html_context(self) -> bool {
         matches!(self, Self::Html | Self::MathMlTextIntegration)
     }
+
+    #[inline]
+    fn index(self) -> usize {
+        match self {
+            Self::Html => 0,
+            Self::Svg => 1,
+            Self::MathMl => 2,
+            Self::MathMlTextIntegration => 3,
+            Self::MathMlDynamicAnnotationXml => 4,
+        }
+    }
+
+    #[inline]
+    fn bit(self) -> u8 {
+        1u8 << self.index()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnotationEncoding {
+    Html,
+    Foreign,
+    Dynamic,
 }
 
 #[inline]
-fn is_html_annotation_encoding(value: Option<&str>) -> bool {
-    value.is_some_and(|encoding| {
-        encoding.eq_ignore_ascii_case("text/html")
-            || encoding.eq_ignore_ascii_case("application/xhtml+xml")
-    })
+fn has_dynamic_binding(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 2 < len {
+        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let brace_count = if bytes[i + 2] == b'{' { 3 } else { 2 };
+            if find_brace_end(value, i + brace_count, brace_count).is_some() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
-fn child_namespace_for_tag<'a>(
+#[inline]
+fn is_html_annotation_encoding_decoded(encoding: &str) -> bool {
+    encoding.eq_ignore_ascii_case("text/html")
+        || encoding.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+#[cold]
+#[inline(never)]
+fn is_html_annotation_encoding_entities(encoding: &str) -> bool {
+    const MAX_LEN: usize = "application/xhtml+xml".len();
+    let bytes = encoding.as_bytes();
+    let mut decoded = [0u8; MAX_LEN];
+    let mut out_len = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if out_len >= MAX_LEN {
+            return false;
+        }
+        let byte = if bytes[i] == b'&' {
+            let Some((ch, next)) = decode_ascii_char_ref(encoding, i) else {
+                return false;
+            };
+            i = next;
+            ch
+        } else {
+            let b = bytes[i];
+            if !b.is_ascii() {
+                return false;
+            }
+            i += 1;
+            b
+        };
+        decoded[out_len] = byte.to_ascii_lowercase();
+        out_len += 1;
+    }
+
+    let value = &decoded[..out_len];
+    value == b"text/html" || value == b"application/xhtml+xml"
+}
+
+fn decode_ascii_char_ref(input: &str, start: usize) -> Option<(u8, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.get(start + 1) == Some(&b'#') {
+        return decode_ascii_numeric_ref(bytes, start + 2);
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    if end == start + 1 || bytes.get(end) != Some(&b';') {
+        return None;
+    }
+    let decoded = html_escape::decode_html_entities(&input[start..=end]);
+    let decoded_bytes = decoded.as_bytes();
+    if decoded_bytes.len() == 1 && decoded_bytes[0].is_ascii() && decoded_bytes[0] != b'&' {
+        Some((decoded_bytes[0], end + 1))
+    } else {
+        None
+    }
+}
+
+fn decode_ascii_numeric_ref(bytes: &[u8], start: usize) -> Option<(u8, usize)> {
+    let (radix, mut cursor) = match bytes.get(start) {
+        Some(b'x' | b'X') => (16u32, start + 1),
+        _ => (10u32, start),
+    };
+    let digit_start = cursor;
+    let mut code = 0u32;
+    while let Some(&b) = bytes.get(cursor) {
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' if radix == 16 => u32::from(b - b'a' + 10),
+            b'A'..=b'F' if radix == 16 => u32::from(b - b'A' + 10),
+            _ => break,
+        };
+        code = code.saturating_mul(radix).saturating_add(digit);
+        cursor += 1;
+    }
+    if cursor == digit_start {
+        return None;
+    }
+    if bytes.get(cursor) == Some(&b';') {
+        cursor += 1;
+    }
+    if code == 0 || code > 0x7F {
+        return None;
+    }
+    let ascii = u8::try_from(code).ok()?;
+    Some((ascii, cursor))
+}
+
+#[inline]
+fn is_html_annotation_encoding(encoding: &str) -> bool {
+    if !encoding.as_bytes().contains(&b'&') {
+        return is_html_annotation_encoding_decoded(encoding);
+    }
+    is_html_annotation_encoding_entities(encoding)
+}
+
+fn classify_annotation_encoding<'a>(
+    attrs: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+) -> AnnotationEncoding {
+    let mut first_static: Option<&str> = None;
+    for (name, value) in attrs {
+        if !name.eq_ignore_ascii_case("encoding") {
+            continue;
+        }
+        if let Some(value) = value {
+            if has_dynamic_binding(value) {
+                return AnnotationEncoding::Dynamic;
+            }
+            if first_static.is_none() {
+                first_static = Some(value);
+            }
+        } else if first_static.is_none() {
+            first_static = Some("");
+        }
+    }
+    match first_static {
+        Some(value) if is_html_annotation_encoding(value) => AnnotationEncoding::Html,
+        _ => AnnotationEncoding::Foreign,
+    }
+}
+
+fn child_namespace_for_tag(
     parent: MarkupNamespace,
     tag_name: &str,
-    encoding_attr: impl FnOnce() -> Option<&'a str>,
+    encoding_attr: impl FnOnce() -> AnnotationEncoding,
 ) -> MarkupNamespace {
     match parent {
         MarkupNamespace::Html => {
@@ -575,12 +739,25 @@ fn child_namespace_for_tag<'a>(
                 || tag_name.eq_ignore_ascii_case("mtext")
             {
                 MarkupNamespace::MathMlTextIntegration
+            } else if tag_name.eq_ignore_ascii_case("annotation-xml") {
+                match encoding_attr() {
+                    AnnotationEncoding::Html => MarkupNamespace::Html,
+                    AnnotationEncoding::Foreign => MarkupNamespace::MathMl,
+                    AnnotationEncoding::Dynamic => MarkupNamespace::MathMlDynamicAnnotationXml,
+                }
+            } else {
+                MarkupNamespace::MathMl
+            }
+        }
+        MarkupNamespace::MathMlDynamicAnnotationXml => {
+            if tag_name.eq_ignore_ascii_case("math") {
+                MarkupNamespace::MathMl
             } else if tag_name.eq_ignore_ascii_case("annotation-xml")
-                && is_html_annotation_encoding(encoding_attr())
+                && encoding_attr() == AnnotationEncoding::Html
             {
                 MarkupNamespace::Html
             } else {
-                MarkupNamespace::MathMl
+                MarkupNamespace::MathMlDynamicAnnotationXml
             }
         }
     }
@@ -617,9 +794,7 @@ impl<'a> ForeignNamespaceStack<'a> {
             return;
         }
         let next = child_namespace_for_tag(current, tag.name, || {
-            tag.attrs()
-                .find(|attr| attr.name.eq_ignore_ascii_case("encoding"))
-                .and_then(|attr| attr.value)
+            classify_annotation_encoding(tag.attrs().map(|attr| (attr.name, attr.value)))
         });
         if self.frames.is_empty()
             && self.initial == MarkupNamespace::Html
@@ -639,6 +814,32 @@ impl<'a> ForeignNamespaceStack<'a> {
             self.frames.truncate(pos);
         }
     }
+}
+
+/// Fast ASCII case-insensitive check for whether template markup contains any
+/// `<noscript` opening tag.
+pub(super) fn contains_noscript_tag(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    const NEEDLE: &[u8] = b"noscript";
+    let mut i = 0;
+    while i + 1 + NEEDLE.len() <= bytes.len() {
+        let Some(offset) = html[i..].find('<') else {
+            return false;
+        };
+        i += offset + 1;
+        let end = i + NEEDLE.len();
+        if end > bytes.len() {
+            return false;
+        }
+        if bytes[i..end].eq_ignore_ascii_case(NEEDLE)
+            && bytes
+                .get(end)
+                .is_none_or(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// A compiled template section.
@@ -713,6 +914,8 @@ struct CompiledRepeat {
     item_var: String,
     block_index: usize,
     key_path: Option<String>,
+    named_id: Option<usize>,
+    callsite_namespace: MarkupNamespace,
 }
 
 /// Borrowed authoring text; skipping a structural key never shifts source offsets.
@@ -1774,10 +1977,10 @@ fn compile_to_metadata(
     })
 }
 
-fn compile_section(
+fn compile_section<'a>(
     component: &str,
-    source: TemplateSource<'_>,
-    blocks: &mut CompileBlocks,
+    source: TemplateSource<'a>,
+    blocks: &mut CompileBlocks<'a>,
     initial_namespace: MarkupNamespace,
 ) -> Result<TemplateSectionMeta> {
     let input = source.html();
@@ -1870,18 +2073,21 @@ fn compile_section(
                 if let Some(repeat) = parse_for_block(component, tag_source.clone())
                     .map_err(|error| tag_source.locate_error(error))?
                 {
-                    let block_index = blocks.repeat_index(component, &repeat)?;
-                    if repeat.definition {
+                    let callsite_namespace = namespaces.current();
+                    let site = blocks.repeat_site(component, &repeat, callsite_namespace)?;
+                    if site.compile_body {
                         let block =
-                            compile_section(component, repeat.body, blocks, namespaces.current())?;
-                        blocks.blocks[block_index] = block;
+                            compile_section(component, repeat.body, blocks, callsite_namespace)?;
+                        blocks.blocks[site.block_index] = block;
                     }
                     let idx = meta.repeats.len();
                     meta.repeats.push(CompiledRepeat {
                         collection: repeat.collection,
                         item_var: repeat.item_var,
-                        block_index,
+                        block_index: site.block_index,
                         key_path: repeat.key_path,
+                        named_id: site.named_id,
+                        callsite_namespace,
                     });
                     meta.html.push_str(&format!("<!--r:{idx}-->"));
                     i += repeat.consumed;
@@ -1926,6 +2132,7 @@ fn compile_section(
                 }
             }
 
+            validate_noscript_namespace(component, &source, i, opening_tag, &namespaces)?;
             let repeat_key = source
                 .repeat_key
                 .and_then(|offset| offset.checked_sub(source.range.start + i));
@@ -1976,6 +2183,49 @@ fn compile_section(
     Ok(meta)
 }
 
+#[inline]
+fn validate_noscript_namespace(
+    component: &str,
+    source: &TemplateSource<'_>,
+    offset: usize,
+    opening_tag: Option<&crate::html_parser::Tag<'_>>,
+    namespaces: &ForeignNamespaceStack<'_>,
+) -> Result<()> {
+    if namespaces.current() == MarkupNamespace::MathMlDynamicAnnotationXml {
+        if let Some(tag) = opening_tag.filter(|tag| tag.name.eq_ignore_ascii_case("noscript")) {
+            return Err(dynamic_annotation_xml_noscript(
+                component, tag.name, source, offset,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn dynamic_annotation_xml_noscript(
+    component: &str,
+    tag_name: &str,
+    source: &TemplateSource<'_>,
+    offset: usize,
+) -> crate::ParserError {
+    source
+        .slice(offset..source.html().len())
+        .locate_error(
+            Diagnostic::error(
+                "<noscript> cannot appear inside <annotation-xml> with a dynamic encoding binding",
+            )
+            .code(codes::DYNAMIC_ANNOTATION_XML_NOSCRIPT)
+            .component(component)
+            .element(tag_name)
+            .snippet(format!("<{tag_name}>"))
+            .help(
+                "use a static encoding attribute on <annotation-xml> (for example separate <if> branches for encoding=\"text/html\" and non-HTML encodings), or move <noscript> outside the dynamically encoded <annotation-xml>",
+            )
+            .into(),
+        )
+}
+
 fn advance_compiled_tag<'a>(
     remaining: &'a str,
     consumed: usize,
@@ -1986,10 +2236,14 @@ fn advance_compiled_tag<'a>(
     let Some(tag) = opening_tag else {
         return consumed;
     };
-    if namespaces.is_html_context()
-        && !tag.self_closing
-        && tag.name.eq_ignore_ascii_case("noscript")
-    {
+    if namespaces.is_html_context() && tag.name.eq_ignore_ascii_case("noscript") {
+        // HTML ignores `/` on non-void `<noscript>` start tags, so normalize
+        // self-closing syntax before emitting the empty `</noscript>` pair and
+        // skipping fallback raw text through `</noscript>` (or EOF).
+        if tag.self_closing && html.ends_with(" />") {
+            html.truncate(html.len() - 3);
+            html.push('>');
+        }
         let end = raw_text_element_end(remaining, tag.name, consumed);
         html.push_str("</");
         html.push_str(tag.name);
@@ -2744,20 +2998,23 @@ fn parse_fragment_nodes_in_namespace(
         if remaining.starts_with('<') {
             if let Some((mut element, consumed)) = parse_fragment_start_tag(remaining) {
                 let current_namespace = namespaces.last().copied().unwrap_or(initial_namespace);
-                if element.self_closing {
-                    push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
-                } else if current_namespace.is_html_context()
+                if current_namespace.is_html_context()
                     && element.tag_name.eq_ignore_ascii_case("noscript")
                 {
                     // Compiled client templates omit HTML-namespace `<noscript>` bodies and
                     // keep an empty element placeholder: SSR retains fallback markup for no-JS
                     // documents, while client templates avoid parsing fallback HTML or shipping
-                    // dead bytes. Foreign-namespace `<noscript>` (e.g. SVG/MathML) keeps its
-                    // ordinary descendants.
+                    // dead bytes. HTML ignores `/` on non-void `<noscript>` start tags, so
+                    // normalize self-closing syntax to an empty paired element and skip
+                    // fallback raw text through `</noscript>` (or EOF). Foreign-namespace
+                    // `<noscript>` (e.g. SVG/MathML) keeps its ordinary semantics.
+                    element.self_closing = false;
                     let close_end = raw_text_element_end(remaining, &element.tag_name, consumed);
                     push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
                     index += close_end;
                     continue;
+                } else if element.self_closing {
+                    push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
                 } else if element.tag_name.eq_ignore_ascii_case("style") {
                     if let Some((content_offset, close_offset, close_end)) =
                         style_element_bounds(remaining)
@@ -2788,11 +3045,12 @@ fn parse_fragment_nodes_in_namespace(
                 } else {
                     let child_namespace =
                         child_namespace_for_tag(current_namespace, &element.tag_name, || {
-                            element
-                                .attrs
-                                .iter()
-                                .find(|attr| attr.name.eq_ignore_ascii_case("encoding"))
-                                .and_then(|attr| attr.value.as_deref())
+                            classify_annotation_encoding(
+                                element
+                                    .attrs
+                                    .iter()
+                                    .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
+                            )
                         });
                     stack.push(element);
                     namespaces.push(child_namespace);
@@ -4243,6 +4501,173 @@ mod tests {
         assert_eq!(meta.root.text_runs.len(), 2);
         assert_eq!(meta.root.events.len(), 1);
         assert_eq!(meta.root.events[0].1, "nested");
+    }
+
+    #[test]
+    fn annotation_xml_decodes_character_references_for_noscript_stripping() {
+        let source = concat!(
+            "<math>",
+            r#"<annotation-xml encoding="text&#47;html"><noscript><mn>{{a}}</mn></noscript></annotation-xml>"#,
+            r#"<annotation-xml encoding="TEXT&#x2f;HTML"><noscript><mn>{{b}}</mn></noscript></annotation-xml>"#,
+            r#"<annotation-xml encoding="text&sol;html"><noscript><mn>{{c}}</mn></noscript></annotation-xml>"#,
+            r#"<annotation-xml encoding="application&#47;xhtml&#43;xml"><noscript><mn>{{d}}</mn></noscript></annotation-xml>"#,
+            r#"<annotation-xml encoding="application&#47;mathml&#43;xml"><noscript><mn>{{kept}}</mn></noscript></annotation-xml>"#,
+            "</math>",
+        );
+        let meta =
+            compile_to_metadata("encoded-annotation-xml", source.into(), Vec::new()).unwrap();
+        assert_eq!(
+            meta.root.html,
+            concat!(
+                "<math>",
+                r#"<annotation-xml encoding="text&#47;html"><noscript></noscript></annotation-xml>"#,
+                r#"<annotation-xml encoding="TEXT&#x2f;HTML"><noscript></noscript></annotation-xml>"#,
+                r#"<annotation-xml encoding="text&sol;html"><noscript></noscript></annotation-xml>"#,
+                r#"<annotation-xml encoding="application&#47;xhtml&#43;xml"><noscript></noscript></annotation-xml>"#,
+                r#"<annotation-xml encoding="application&#47;mathml&#43;xml"><noscript><mn></mn></noscript></annotation-xml>"#,
+                "</math>",
+            )
+        );
+        assert_eq!(meta.root.text_runs.len(), 1);
+        assert_eq!(meta.root.text_runs[0].0.parent_index, 12);
+        assert!(is_html_annotation_encoding("text&#00047;html"));
+        assert!(is_html_annotation_encoding("text&#47html"));
+
+        // Verify the fragment parser pass decodes entities directly too.
+        let nodes = parse_fragment_nodes(
+            r#"<math><annotation-xml encoding="text&#47;html"><noscript><mn>1</mn></noscript></annotation-xml></math>"#,
+            &[],
+        );
+        let FragmentNode::Element(math) = &nodes[0] else {
+            panic!("expected math element");
+        };
+        let FragmentNode::Element(ann) = &math.children[0] else {
+            panic!("expected annotation-xml element");
+        };
+        let FragmentNode::Element(ns) = &ann.children[0] else {
+            panic!("expected noscript element");
+        };
+        assert!(ns.children.is_empty());
+    }
+
+    #[test]
+    fn dynamic_annotation_xml_encoding_rejects_nested_noscript_and_allows_other_content() {
+        // Dynamic encoding without `<noscript>` stays valid (matching foreign-content fixture).
+        let valid = concat!(
+            "<math>",
+            r#"<annotation-xml encoding="{{encoding}}">"#,
+            r##"<if condition="show"><a href="#ctx">{{label}}</a></if>"##,
+            r#"<math><noscript><mn>{{num}}</mn></noscript></math>"#,
+            r#"<annotation-xml encoding="text/html"><noscript><input name="x"></noscript></annotation-xml>"#,
+            "</annotation-xml>",
+            "</math>",
+        );
+        let meta = compile_to_metadata("dynamic-ann-ok", valid.into(), Vec::new()).unwrap();
+        assert!(meta
+            .root
+            .html
+            .contains("<math><noscript><mn></mn></noscript></math>"));
+        assert!(meta.root.html.contains(
+            r#"<annotation-xml encoding="text/html"><noscript></noscript></annotation-xml>"#
+        ));
+
+        // Direct, conditional, self-closing, and named-repeat `<noscript>` inside
+        // dynamically encoded `<annotation-xml>` must fail with an actionable diagnostic.
+        for source in [
+            r#"<math><annotation-xml encoding="{{encoding}}"><noscript><mn>{{num}}</mn></noscript></annotation-xml></math>"#,
+            r#"<math><annotation-xml encoding="text/{{sub}}"><if condition="show"><noscript><mn>{{num}}</mn></noscript></if></annotation-xml></math>"#,
+            r#"<math><annotation-xml encoding="{{encoding}}"><noscript/></annotation-xml></math>"#,
+            r#"<math><annotation-xml encoding="{{encoding}}"><for id="shared" each="item in items" /></annotation-xml></math><div><for id="shared" each="item in items"><noscript><mn>{{item}}</mn></noscript></for></div>"#,
+        ] {
+            let Err(crate::ParserError::Template(diagnostic)) =
+                compile_to_metadata("dynamic-ann-err", source.into(), Vec::new())
+            else {
+                panic!("expected diagnostic error for {source}");
+            };
+            assert_eq!(
+                diagnostic.error_code(),
+                Some(codes::DYNAMIC_ANNOTATION_XML_NOSCRIPT),
+                "{source}"
+            );
+            assert!(diagnostic.help_text().is_some(), "{source}");
+            assert!(diagnostic.position_line_column().is_some(), "{source}");
+        }
+    }
+
+    #[test]
+    fn self_closing_html_noscript_strips_fallback_while_foreign_noscript_stays_self_closing() {
+        let source = concat!(
+            r#"<noscript class="sc-fb" /><input name="density" value="docked"><button @click="{fake()}">{{hidden}}</button></noscript>"#,
+            r#"<span class="after">{{after}}</span>"#,
+            "<svg>",
+            r#"<noscript class="svg-sc" /><rect @click="{ping()}" width="10" height="10" />"#,
+            "<foreignObject>",
+            r#"<noscript data-fo-sc="1"/><input name="fo-dead"></noscript>"#,
+            r#"<em class="fo-after">{{foAfter}}</em>"#,
+            "</foreignObject>",
+            "</svg>",
+            r#"<math><mrow><noscript/><mn>{{num}}</mn></mrow></math>"#,
+        );
+        let meta = compile_to_metadata("self-closing-noscript", source.into(), Vec::new()).unwrap();
+        assert_eq!(
+            meta.root.html,
+            concat!(
+                r#"<noscript class="sc-fb"></noscript>"#,
+                r#"<span class="after"></span>"#,
+                "<svg>",
+                r#"<noscript class="svg-sc" /><rect width="10" height="10" />"#,
+                "<foreignObject>",
+                r#"<noscript data-fo-sc="1"></noscript>"#,
+                r#"<em class="fo-after"></em>"#,
+                "</foreignObject>",
+                "</svg>",
+                "<math><mrow><noscript /><mn></mn></mrow></math>",
+            )
+        );
+        assert_eq!(meta.root.events.len(), 1);
+        assert_eq!(meta.root.events[0].1, "ping");
+        assert_eq!(meta.root.event_targets, [5]);
+        assert_eq!(meta.root.text_runs.len(), 3);
+
+        // Unclosed HTML `<noscript/>` consumes trailing raw text through EOF.
+        let unclosed = compile_to_metadata(
+            "self-closing-unclosed",
+            r#"<p>{{before}}</p><noscript data-sc="1"/><input name="x"><span>dead</span>"#.into(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            unclosed.root.html,
+            r#"<p></p><noscript data-sc="1"></noscript>"#
+        );
+        assert_eq!(unclosed.root.text_runs.len(), 1);
+
+        // Verify `parse_fragment_nodes` directly on both HTML and foreign `<noscript/>`.
+        let html_nodes = parse_fragment_nodes(
+            r#"<noscript class="fb" /><input name="x"></noscript><span>ok</span>"#,
+            &[],
+        );
+        assert_eq!(html_nodes.len(), 2);
+        let FragmentNode::Element(ns) = &html_nodes[0] else {
+            panic!("expected html noscript");
+        };
+        assert_eq!(ns.tag_name, "noscript");
+        assert!(!ns.self_closing);
+        assert!(ns.children.is_empty());
+
+        let svg_nodes = parse_fragment_nodes("<svg><noscript/><rect /></svg>", &[]);
+        let FragmentNode::Element(svg) = &svg_nodes[0] else {
+            panic!("expected svg");
+        };
+        assert_eq!(svg.children.len(), 2);
+        let FragmentNode::Element(svg_ns) = &svg.children[0] else {
+            panic!("expected svg noscript");
+        };
+        assert!(svg_ns.self_closing);
+        let FragmentNode::Element(rect) = &svg.children[1] else {
+            panic!("expected rect sibling after svg noscript");
+        };
+        assert_eq!(rect.tag_name, "rect");
     }
 
     #[test]
