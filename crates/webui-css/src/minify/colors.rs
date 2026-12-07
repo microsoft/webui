@@ -527,16 +527,55 @@ fn parse_named_color(name: &str) -> Option<Rgba> {
 
 fn parse_finite_f64(s: &str) -> Option<f64> {
     let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // Reject non-CSS numeric forms like `NaN`, `inf`, `infinity`.
-    let first = trimmed.as_bytes()[0];
-    if !(first.is_ascii_digit() || matches!(first, b'+' | b'-' | b'.')) {
+    if !is_valid_css_number(trimmed) {
         return None;
     }
     let val = trimmed.parse::<f64>().ok()?;
     val.is_finite().then_some(val)
+}
+
+/// Strict CSS Syntax Level 3 `<number-token>` check (rejects trailing dots
+/// like `255.` or `1.e2` that Rust's `f64::from_str` accepts).
+fn is_valid_css_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        i = 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let has_int = i > int_start;
+    let mut has_frac = false;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+        has_frac = true;
+    }
+    if !has_int && !has_frac {
+        return false;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

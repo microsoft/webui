@@ -508,31 +508,35 @@ fn is_css2_length_or_pct(value: &str, allow_negative: bool) -> bool {
         return true;
     }
     let bytes = value.as_bytes();
-    let mut num_end = 0usize;
+    let mut i = 0usize;
     if matches!(bytes.first(), Some(b'+' | b'-')) {
         if bytes[0] == b'-' && !allow_negative {
             return false;
         }
-        num_end = 1;
+        i = 1;
     }
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    while num_end < bytes.len() {
-        let b = bytes[num_end];
-        if b.is_ascii_digit() {
-            saw_digit = true;
-            num_end += 1;
-        } else if b == b'.' && !saw_dot {
-            saw_dot = true;
-            num_end += 1;
-        } else {
-            break;
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let has_int = i > int_start;
+    let mut has_frac = false;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
         }
+        // CSS `<number-token>` requires at least one digit after `.` (reject `1.px`, `.px`).
+        if i == frac_start {
+            return false;
+        }
+        has_frac = true;
     }
-    if !saw_digit || num_end == bytes.len() {
+    if (!has_int && !has_frac) || i == bytes.len() {
         return false;
     }
-    let unit = &value[num_end..];
+    let unit = &value[i..];
     matches_ci(unit, &["px", "em", "%", "pt", "cm", "mm", "in", "pc"])
 }
 

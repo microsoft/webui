@@ -566,6 +566,21 @@ fn review_regressions_stale_meta_logical_sizes_fallbacks_and_popover_open() {
         ".tile { display: inline-block; display: flex; } .grid { display: flex; display: grid; } .pad { padding: 16px; padding: 1rem; }",
         ".tile{display:inline-block;display:flex}.grid{display:flex;display:grid}.pad{padding:16px;padding:1rem}",
     );
+    // Malformed decimal syntax (trailing `.` with no fraction digits) must never drop valid fallbacks
+    // or be rewritten into valid hex colors.
+    assert_minifies_and_idempotent(
+        ".a { height: 100px; height: 1.px; } .b { width: 50px; width: .px; }",
+        ".a{height:100px;height:1.px}.b{width:50px;width:.px}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: red; color: rgb(255., 0, 0); }",
+        ".a{color:red;color:rgb(255.,0,0)}",
+    );
+    // Valid CSS 2.1 decimals still override earlier values cleanly.
+    assert_minifies_and_idempotent(
+        ".a { height: 100px; height: 1.5px; width: 10px; width: .5em; }",
+        ".a{height:1.5px;width:.5em}",
+    );
     // Exact duplicates still deduplicate even for flex/grid/rem.
     assert_minifies_and_idempotent(
         ".tile { display: flex; display: flex; }",
