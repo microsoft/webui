@@ -2,7 +2,11 @@
 // Licensed under the MIT license.
 
 import { buildFixtureEntries, workspaceRoot } from '@microsoft/webui-test-support/fixture-build';
-import { renderFixtures } from '@microsoft/webui-test-support/fixture-render';
+import {
+  renderFixtureVariant,
+  renderFixtures,
+  type RenderedFixture,
+} from '@microsoft/webui-test-support/fixture-render';
 import { startFixtureServer } from '@microsoft/webui-test-support/fixture-server';
 import { prepareStreamingFixture } from '@microsoft/webui-test-support/fixture-streaming';
 import { dirname, resolve } from 'node:path';
@@ -53,6 +57,21 @@ const handleLazyPages = await prepareLazyPages(
 );
 const handleFastAssets = await prepareFastAssets(resolve(here, '../../..'), resolve(outDir, 'fast-assets'));
 
+const paintBenchVariants = new Map<string, RenderedFixture>();
+for (const dom of ['shadow', 'light'] as const) {
+  for (const css of ['link', 'style'] as const) {
+    const variant = renderFixtureVariant({
+      fixturePath: resolve(fixturesRoot, 'dom-download-paint-bench'),
+      name: 'dom-download-paint-bench',
+      projectionManifest,
+      overrides: { dom, css, retainProtocol: true },
+    });
+    if (variant) {
+      paintBenchVariants.set(`${dom}-${css}`, variant);
+    }
+  }
+}
+
 startFixtureServer({
   name: 'webui-framework',
   fixturesRoot,
@@ -63,6 +82,28 @@ startFixtureServer({
     if (handleLazyPages(context)) return true;
     if (handleFastAssets(context)) return true;
     const { url, send, serveStatic } = context;
+    const paintBenchMatch = url.pathname.match(
+      /^\/dom-download-paint-bench\/(shadow-link|shadow-style|light-link|light-style)\/([^/]+)$/,
+    );
+    if (paintBenchMatch) {
+      const variant = paintBenchVariants.get(paintBenchMatch[1]);
+      const file = paintBenchMatch[2];
+      if (variant) {
+        if (file === 'fixture.html') {
+          send(200, variant.html, 'text/html; charset=utf-8');
+          return true;
+        }
+        if (file === 'csr.html' && variant.render) {
+          send(200, variant.render(JSON.stringify({ ssr: false, cards: [] })), 'text/html; charset=utf-8');
+          return true;
+        }
+        const cssContent = variant.styles?.get(file);
+        if (cssContent !== undefined) {
+          send(200, cssContent, 'text/css; charset=utf-8');
+          return true;
+        }
+      }
+    }
     if (url.pathname === '/') {
       send(200, 'webui-framework fixture server');
       return true;

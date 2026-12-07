@@ -15,21 +15,22 @@ const EMPTY_ITEMS: readonly unknown[] = [];
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-/** Walk a dotted path without building a segment array. */
-export function dotWalk(cursor: unknown, path: string, from: number): unknown {
+/** Walk a dotted path without building a segment array. When `own` is true, returns whether every segment is an own property (or string `.length`). */
+export function dotWalk(cursor: unknown, path: string, from: number, own?: boolean): unknown {
   while (from <= path.length) {
     const dot = path.indexOf('.', from);
     const segment = path.slice(from, dot < 0 ? undefined : dot);
     if (cursor == null || typeof cursor !== 'object') {
       return typeof cursor === 'string' && dot < 0 && segment === 'length'
-        ? utf8Length(cursor)
-        : undefined;
+        ? (own || utf8Length(cursor))
+        : (own ? false : undefined);
     }
+    if (own && !Object.hasOwn(cursor, segment)) return false;
     cursor = (cursor as Record<string, unknown>)[segment];
     if (dot < 0) break;
     from = dot + 1;
   }
-  return cursor;
+  return own || cursor;
 }
 
 function utf8Length(value: string): number {
@@ -44,7 +45,7 @@ function utf8Length(value: string): number {
 
 /** Build a scope frame for a repeat item. */
 function itemScope(rep: RepeatBinding, item: unknown): ScopeFrame {
-  return { name: rep.itemVar, value: item, parent: rep.scope, known: true };
+  return { name: rep.itemVar, value: item, parent: rep.scope, known: true, partial: rep.partial };
 }
 
 /** Allocate keyed scratch state only for explicitly keyed repeats. */
@@ -69,10 +70,11 @@ export function seedHydratedRepeatKeys(
   else clearRepeatKeyState(state);
 }
 
-function setItemScope(instance: TemplateInstance, item: unknown): void {
+function setItemScope(instance: TemplateInstance, item: unknown, partial?: boolean): void {
   if (!instance.scope) return;
   instance.scope.value = item;
   instance.scope.known = true;
+  instance.scope.partial = partial;
 }
 
 function syncPositional(
@@ -88,7 +90,7 @@ function syncPositional(
   let created = false;
 
   for (let i = 0; i < reuseCount; i += 1) {
-    setItemScope(instances[i], items[i]);
+    setItemScope(instances[i], items[i], rep.partial);
   }
   for (let i = reuseCount; i < items.length; i += 1) {
     const instance = host.$createBlockInstance(
@@ -119,7 +121,7 @@ function syncPositional(
     cursor = host.$insertInstanceAfter(cursor, container, instances[i]);
   }
   for (let i = 0; i < reuseCount; i += 1) {
-    host.$updateInstance(instances[i]);
+    host.$updateInstance(instances[i], rep.partial || undefined);
   }
   if (created || removed) host.$changeStructure(removed ? rep.owner : undefined);
 }
@@ -194,7 +196,7 @@ function reconcileByKey(
     let instance = map.get(key);
     if (instance) {
       map.set(key, null);
-      setItemScope(instance, items[i]);
+      setItemScope(instance, items[i], rep.partial);
     } else {
       instance = host.$createBlockInstance(
         rep.blockIndex,
@@ -224,7 +226,7 @@ function reconcileByKey(
   }
   for (let i = 0; i < nextCount; i += 1) {
     if (map.get(state.nextKeys[i]) === null) {
-      host.$updateInstance(instances[i]);
+      host.$updateInstance(instances[i], rep.partial || undefined);
     }
   }
   map.clear();

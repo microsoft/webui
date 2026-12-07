@@ -83,6 +83,9 @@ pub struct ComponentTemplateArtifact {
     pub template_roots: Vec<String>,
     /// Compiler-owned initial state reads, independent of authored state keys.
     pub hydration_reads: Option<webui_protocol::HydrationReadPlan>,
+    /// Build-time trigger graph used at finalization to mark template-only reads
+    /// reached from reactive component state. Never serialized into protocols.
+    pub reactive_read_triggers: Option<webui::ReactiveReadTriggers>,
     /// Whether this component has an authored client module (sibling script
     /// or an externally client-owned package), as opposed to a scriptless
     /// compiled template. Only scripted components need separate proof of
@@ -115,6 +118,7 @@ impl ComponentTemplateArtifact {
             navigation: StateSurface::None,
             template_roots: Vec::new(),
             hydration_reads: None,
+            reactive_read_triggers: None,
             is_scripted: false,
             uses_shadow_dom,
             lazy_templates: Vec::new(),
@@ -135,6 +139,7 @@ impl ComponentTemplateArtifact {
             navigation: StateSurface::None,
             template_roots: Vec::new(),
             hydration_reads: None,
+            reactive_read_triggers: None,
             is_scripted: false,
             uses_shadow_dom,
             lazy_templates: Vec::new(),

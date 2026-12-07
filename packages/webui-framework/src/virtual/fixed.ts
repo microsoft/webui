@@ -117,7 +117,7 @@ export function registerRailEngine(factory: RailEngineFactory): void {
 }
 
 const EMPTY: readonly unknown[] = [];
-const { abs, max, min } = Math;
+const { abs, ceil, floor, max, min } = Math;
 const warned = new Set<string>();
 const hostStates = new WeakMap<VirtualHostElement, Set<VState>>();
 const bindingStates = new WeakMap<RepeatBinding, VState>();
@@ -144,7 +144,6 @@ interface ScrollWaiter {
 interface VState extends EventListenerObject {
   h: VirtualHostElement;
   d: Document;
-  w: Window | null;
   b: RepeatBinding;
   p: VirtualPlanV1;
   el: HTMLElement;
@@ -238,20 +237,23 @@ function isOnVerticalScrollbar(s: VState, e: PointerEvent): boolean {
 
 function handleVirtualEvent(this: VState, e: Event): void {
   const t = e.type;
+  const rl = this.rl;
   if (t === 'scroll') scheduleScroll(this);
   else if (t === 'scrollend') this.sc?.(true);
   else if (t === 'resize') { refreshViewport(this); refreshOrigin(this); scheduleScroll(this); }
   else if (t === 'wheel' || t === 'keydown' || t === 'touchstart') {
-    if (this.rl && t !== 'touchstart') { this.rl.lastInputKind = 0; this.rl.setThumbDragging(false); }
+    if (rl && t !== 'touchstart') { rl.lastInputKind = 0; rl.setThumbDragging(false); }
     if (this.sa) cancelJump(this);
   } else if (t === 'pointerdown') {
-    if ((this.rl || this.sa) && isOnVerticalScrollbar(this, e as PointerEvent)) {
-      this.rl?.setThumbDragging(true);
+    if ((rl || this.sa) && isOnVerticalScrollbar(this, e as PointerEvent)) {
+      rl?.setThumbDragging(true);
       if (this.sa) cancelJump(this);
     }
   } else if (t === 'pointerup' || t === 'pointercancel') {
-    this.rl?.setThumbDragging(false);
-  } else if (t === 'focusin' || t === 'compositionstart' || t === 'compositionend') {
+    rl?.setThumbDragging(false);
+  } else if (t === 'focusout' || t === 'toggle') {
+    refreshLeases(this);
+  } else {
     const r = findRowByNode(this, e.target as Node | null);
     if (r?.element) {
       if (t === 'compositionend') {
@@ -262,7 +264,7 @@ function handleVirtualEvent(this: VState, e: Event): void {
         acquireLease(this, r.key, r.index, f, !f, f && hasOpenPopoverOrDialog(r.element));
       }
     }
-  } else if (t === 'focusout' || t === 'toggle') refreshLeases(this);
+  }
 }
 
 function resolveTableMeta(s: VState): void {
@@ -287,6 +289,12 @@ function rowAria(s: VState, r: RenderedRow, g: number): void {
   setRowAriaPosition(r.element, g, s.tt, s.p.ck === CONTAINER_LIST, resolveInstanceAriaPosMask(s.h, r.instance, s.am, s.b.owner.fragment), s.th);
 }
 
+function makeRow(s: VState, g: number, val: unknown, inst: TemplateInstance): RenderedRow {
+  const r: RenderedRow = { index: g, key: extractItemKey(val, s.kp, g), instance: inst, element: firstRowElement(inst) };
+  rowAria(s, r, g);
+  return r;
+}
+
 function updateRow(s: VState, r: RenderedRow, g: number, val: unknown, key: RepeatKey): void {
   r.index = g;
   r.key = key;
@@ -309,7 +317,7 @@ function createState(
   const sp = plan.ct !== undefined;
   const ac = (el.hasAttribute('aria-rowcount') ? 1 : 0) | (el.hasAttribute('aria-colcount') ? 2 : 0);
   const s: VState = {
-    h: host, d: doc, w: doc.defaultView, b: binding, p: plan, el, an, sr: null,
+    h: host, d: doc, b: binding, p: plan, el, an, sr: null,
     sp, gr,
     am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment), true),
     ac, tb: null, th: -1,
@@ -349,7 +357,9 @@ function isWin(r: HTMLElement | Window): r is Window {
 
 /** Refresh cached viewport dimensions and RTL direction (called on attach/resize, never on scroll). */
 function refreshViewport(s: VState): void {
-  const { d: doc, w: win, sr: r } = s;
+  const doc = s.d;
+  const win = doc.defaultView;
+  const r = s.sr;
   s.rt = win?.getComputedStyle?.(s.el).direction === 'rtl';
   const winH = win?.innerHeight || doc.documentElement.clientHeight || 600;
   const winW = win?.innerWidth || doc.documentElement.clientWidth || 800;
@@ -401,10 +411,10 @@ function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'instant', 
   const r = s.sr;
   if (!r) return false;
   const top = max(0, s.oy + val);
-  const lx = left !== undefined ? (s.rt ? -max(0, s.ox + left) : max(0, s.ox + left)) : undefined;
+  const lx = left !== undefined ? (s.rt ? -1 : 1) * max(0, s.ox + left) : undefined;
   const canTo = typeof r.scrollTo === 'function';
   const smooth = (behavior === 'smooth' && canTo)
-    || (behavior === 'auto' && s.w?.getComputedStyle?.(isWin(r) ? s.d.documentElement : r)?.scrollBehavior === 'smooth');
+    || (behavior === 'auto' && s.d.defaultView?.getComputedStyle?.(isWin(r) ? s.d.documentElement : r)?.scrollBehavior === 'smooth');
   if (!smooth) {
     s.pg = true;
     s.lt = val;
@@ -485,14 +495,14 @@ function sizeOf(s: VState, i: number): number {
 }
 
 function totalPx(s: VState): number {
-  if (s.gr) return Math.ceil(s.tt / totalCols(s)) * s.rs;
+  if (s.gr) return ceil(s.tt / totalCols(s)) * s.rs;
   return s.me ? s.me.totalSize() : s.tt * s.rs;
 }
 
 function idxAt(s: VState, y: number): number {
   if (s.tt <= 0) return 0;
   if (s.me) return s.me.indexAtOffset(y);
-  const i = Math.floor(max(0, y) / s.rs);
+  const i = floor(max(0, y) / s.rs);
   return i >= s.tt ? s.tt - 1 : i;
 }
 
@@ -541,7 +551,7 @@ function bindListeners(s: VState, r: HTMLElement | Window, on: boolean): void {
   const opt = on ? PASSIVE : undefined;
   for (const t of ROOT_EVS) r[m](t, s, opt);
   if (s.rl) {
-    const win = s.w ?? window;
+    const win = s.d.defaultView ?? window;
     win[m]('pointerup', s, opt);
     win[m]('pointercancel', s, opt);
   }
@@ -564,7 +574,7 @@ function attach(s: VState): void {
   ensureVirtualBaseCss(s.el);
   if (!s.an && typeof s.p.sr === 'string') s.an = findEnclosingById(s.el, s.p.sr);
   resolveTableMeta(s);
-  const r: HTMLElement | Window = s.p.sr === 1 ? (s.w ?? window) : (s.an ?? s.el);
+  const r: HTMLElement | Window = s.p.sr === 1 ? (s.d.defaultView ?? window) : (s.an ?? s.el);
   s.sr = r;
   refreshViewport(s);
   if (s.p.ru || s.p.cu) initPitch(s);
@@ -579,21 +589,22 @@ function attach(s: VState): void {
       let resized = false;
       let inv = false;
       for (const e of entries) {
+        const tg = e.target;
         const b = e.borderBoxSize?.[0];
         const iw = b ? b.inlineSize : e.contentRect.width;
         const ih = b ? b.blockSize : e.contentRect.height;
-        if (e.target === s.pr) {
+        if (tg === s.pr) {
           const nr = s.p.ru ? ih / 10 : 0;
           const nc = s.p.cu ? iw / 10 : 0;
           if (nr > 0 && abs(nr - s.rs) > 0.01) { s.rs = nr; inv = true; }
           if (nc > 0 && abs(nc - s.cs) > 0.01) { s.cs = nc; inv = true; }
-        } else if (iw > 0 || ih > 0 || (e.target !== s.el && e.target !== t)) {
-          if (s.me && e.target === s.el && iw > 0) {
+        } else if (iw > 0 || ih > 0 || (tg !== s.el && tg !== t)) {
+          if (s.me && tg === s.el && iw > 0) {
             if (s.cw > 0 && abs(iw - s.cw) > 1) inv = true;
             s.cw = iw;
           }
           resized = true;
-        } else if (e.target === s.el && s.sr === s.el) {
+        } else if (tg === s.el && s.sr === s.el) {
           s.sv = s.lt || s.pv;
         }
       }
@@ -632,14 +643,11 @@ function attach(s: VState): void {
     observePreceding(s, r, s.mo);
     if (typeof IntersectionObserver === 'function') {
       s.io = new IntersectionObserver((entries) => {
-        if (s.di || s.su || entries.length === 0) return;
         const entry = entries[entries.length - 1];
+        if (s.di || s.su || !entry) return;
         s.vi = entry.isIntersecting;
         updateOriginFromRects(s, entry.boundingClientRect, entry.rootBounds);
-        if (s.vi && s.pd) {
-          s.pd = false;
-          reconcileViewport(s, true);
-        }
+        if (s.vi && s.pd) { s.pd = false; reconcileViewport(s, true); }
       }, { root: isWin(r) ? null : r, rootMargin: '100% 0px' });
       s.io.observe(s.el);
     }
@@ -865,7 +873,7 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false): void
   const oTrail = ov !== undefined ? min(MAX_EXPLICIT_OVERSCAN, max(0, ov)) : DEFAULT_REST_OVERSCAN;
   const oLead = ov !== undefined
     ? oTrail
-    : min(MAX_VELOCITY_LEADING_OVERSCAN, Math.ceil(DEFAULT_REST_OVERSCAN + (abs(s.vl) / max(1, s.rs)) * 3));
+    : min(MAX_VELOCITY_LEADING_OVERSCAN, ceil(DEFAULT_REST_OVERSCAN + (abs(s.vl) / max(1, s.rs)) * 3));
   const oBef = s.vl >= 0 ? oTrail : oLead;
   const oAft = s.vl >= 0 ? oLead : oTrail;
 
@@ -946,10 +954,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
 
   const mount = (g: number, val: unknown): RenderedRow | null => {
     const inst = s.h.$createBlockInstance(s.b.blockIndex, mkScope(s, val), s.b.owner, s.el);
-    if (!inst) return null;
-    const r: RenderedRow = { index: g, key: extractItemKey(val, s.kp, g), instance: inst, element: firstRowElement(inst) };
-    rowAria(s, r, g);
-    return r;
+    return inst ? makeRow(s, g, val, inst) : null;
   };
 
   let pc = 0;
@@ -1079,7 +1084,7 @@ function adoptSSR(
     const hydrateRow = (g: number, val: unknown, known: boolean, start: Comment, end: Node | null): RenderedRow => {
       const inst = s.h.$hydrate(s.el, blockMeta, mkScope(s, val, known), start, end);
       inst.parent = s.b.owner;
-      return { index: g, key: extractItemKey(val, s.kp, g), instance: inst, element: firstRowElement(inst) };
+      return makeRow(s, g, val, inst);
     };
 
     if (sStart && sEnd && seed?.stickyIndex !== undefined) {
@@ -1095,9 +1100,7 @@ function adoptSSR(
       const g = ssrStart + j;
       const has = hasItem(s, g);
       if (!has) s.h.$hasUnknownScopes = true;
-      const row = hydrateRow(g, has ? itemAt(s, g) : undefined, has, im[j], im[j + 1] ?? fEnd ?? endMarker);
-      rowAria(s, row, g);
-      s.rm.set(g, row);
+      s.rm.set(g, hydrateRow(g, has ? itemAt(s, g) : undefined, has, im[j], im[j + 1] ?? fEnd ?? endMarker));
       stale.push(im[j]);
     }
     s.ws = ssrStart;
@@ -1199,12 +1202,13 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
   s.vi = true;
   s.pd = false;
   refreshOrigin(s);
-  const ci = max(0, min(s.tt - 1, Math.floor(index)));
+  const ci = max(0, min(s.tt - 1, floor(index)));
   const align = opts.align ?? 'nearest';
   const behavior = opts.behavior ?? 'auto';
 
   const vh = s.vh;
-  const tOff = s.gr ? Math.floor(ci / totalCols(s)) * s.rs : offOf(s, ci);
+  const tc = s.gr ? totalCols(s) : 1;
+  const tOff = s.gr ? floor(ci / tc) * s.rs : offOf(s, ci);
   const rSz = s.gr ? s.rs : sizeOf(s, ci);
   const tot = totalPx(s);
   const nxt = alignTop(tOff, rSz, vh, align, logicalTop(s), max(0, tot - vh));
@@ -1215,10 +1219,10 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
 
   let physLeft: number | undefined;
   if (s.gr && s.p.cs) {
-    const colOff = (ci % totalCols(s)) * s.cs;
+    const colOff = (ci % tc) * s.cs;
     const cl = abs(relLeft(s));
     if (colOff < cl || colOff + s.cs > cl + s.vw) {
-      physLeft = max(0, colOff - Math.floor((s.vw - s.cs) / 2));
+      physLeft = max(0, colOff - floor((s.vw - s.cs) / 2));
     }
   }
 

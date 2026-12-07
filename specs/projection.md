@@ -88,7 +88,7 @@ their compiled body roots. Preparation must not erase those roots through an
 intermediate full-state fallback. Packs and generated module content do not
 depend on projection; preparation and finalization share their original payloads.
 
-### Template-owned event state
+### Template-owned narrow hydration state
 
 The protobuf hydration read graph is separate from the JavaScript proof and
 the whole-root navigation surface. One node describes one lexical name in one
@@ -98,13 +98,39 @@ item name. Equivalent facts are not multiplied by combinations of outer
 scopes. A recursive edge participates in the same fixed point as any other
 edge. The compiler bounds graph construction and rejects excessive input.
 This bound covers the read graph, not the separate lexical name-set traversal
-that produces template root metadata. The final protocol keeps an owner's plan
-only if it reads a root that an event can select outside authored whole keys.
-This includes display-only readers of the same root in other components.
+that produces template root metadata. During finalization, once authored hydration keys and parent-to-child dynamic
+attribute bindings are known, the compiler prunes each component's read plan to
+only its needed paths: event arguments, primed client-only native properties
+(such as `:indeterminate`), conditions and transitive bodies of reactive
+`<if>`/`<for>` blocks, sibling paths in mixed bindings that share a reactive
+root, enclosing `<for>` scopes and keys needed by event or reactive descendants,
+and free reads of descendant components reachable inside mountable blocks
+(merged into the mounting parent's plan, gated behind every enclosing
+`<if lazy>` edge chain so inactive lazy regions select nothing until open, and
+forwarded at mount time via projection-independent `ds` metadata propagated
+across both eager and lazy descendant edges - a sorted root list for
+scriptless descendants or `1` when scripted descendants are reachable - so
+static-only routes emit zero state, ancestor-retained roots still reach nested
+lazy descendants, and explicit callsite attributes or `:prop` bindings take
+precedence). Non-selecting conflict guards (marked with
+`reaches_event = false`) preserve full values across components at any depth
+when another consumer reads `.length` on the same path or passes a prefix of a
+selected path via `:prop`, without selecting that root on routes where no
+reader selects it. Static SSR-only bindings and display-only components that
+read the same root are otherwise pruned rather than duplicated into bootstrap
+state.
 
-The handler chooses template-owned roots reachable from event reads, then
-unions the reads of selected roots across reachable components. This includes
-fields needed for text, attributes, conditions, and keyed reconciliation.
+The handler selects surviving roots where `reaches_event` is true outside
+authored whole keys and unions only those pruned paths (plus any matching
+non-selecting conflict guards) across reachable components. Non-reactive root
+bindings, non-reactive `<if>`/`<for>` branches, and unused sibling fields stay
+excluded from initial hydration. The browser tracks partial SSR bootstrap roots
+and repeat scopes so unprojected siblings are skipped during hydration, guarded
+same-turn reconnect, and partial repeat reconciliation, while targeted reactive
+flushes keep updating when optional leaves are absent and explicit `setState`
+writes clear partiality so deletions apply authoritatively. Same-turn reconnect
+preserves SSR DOM; a structural remount after asynchronous microtask teardown
+renders with only the state retained on the client.
 Repeat arrays keep their positions; missing paths stay missing and reads of
 complete values keep those values. String `.length` is the UTF-8 byte count in
 both SSR and the browser. When length is the only observable read of a long

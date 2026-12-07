@@ -239,7 +239,9 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        let plan = super::super::hydration_reads::compile("shared-events", &meta).unwrap();
+        let plan = super::super::hydration_reads::compile("shared-events", &meta)
+            .unwrap()
+            .plan;
         let roots: Vec<_> = plan
             .roots
             .iter()

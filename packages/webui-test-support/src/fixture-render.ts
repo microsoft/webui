@@ -51,11 +51,19 @@ export interface RenderFixturesOptions {
   projectionManifest?: string;
 }
 
+export interface FixtureConfigOverrides {
+  css?: 'link' | 'style' | 'module';
+  dom?: 'shadow' | 'light';
+  cssBundle?: boolean;
+  retainProtocol?: boolean;
+}
+
 /** Build and render a single fixture from its src/ directory. */
 function renderOne(
   fixturePath: string,
   name: string,
   projectionManifest?: string,
+  overrides?: FixtureConfigOverrides,
 ): RenderedFixture | null {
   const srcDir = resolve(fixturePath, 'src');
   if (!existsSync(resolve(srcDir, 'index.html'))) {
@@ -68,9 +76,10 @@ function renderOne(
     : '{}';
 
   const configFile = resolve(fixturePath, 'webui.config.json');
-  const fixtureConfig: Record<string, unknown> = existsSync(configFile)
-    ? JSON.parse(readFileSync(configFile, 'utf-8'))
-    : {};
+  const fixtureConfig: Record<string, unknown> = {
+    ...(existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf-8')) : {}),
+    ...overrides,
+  };
 
   const authoredEntryPath = resolve(fixturePath, 'element.ts');
   const hasAuthoredEntry = existsSync(authoredEntryPath);
@@ -243,6 +252,24 @@ function writeAuthoredComponentMarkers(
       }
     }
   }
+}
+
+/**
+ * Build and render one fixture directory with optional `webui.config.json` overrides
+ * (for example, to render the same templates across `dom` and `css` modes).
+ */
+export function renderFixtureVariant(options: {
+  fixturePath: string;
+  name: string;
+  projectionManifest?: string;
+  overrides?: FixtureConfigOverrides;
+}): RenderedFixture | null {
+  return renderOne(
+    options.fixturePath,
+    options.name,
+    options.projectionManifest,
+    options.overrides,
+  );
 }
 
 /**

@@ -494,12 +494,14 @@ if your entry imports generated lazy or component modules.
 ## State Sent to the Browser
 
 For components with proven state surfaces, the initial page includes whole
-`@observable` and `@attr` values needed on the active route, plus the fields
-needed by template event arguments. Template values used only for server
-rendering stay out of browser state unless a selected value is also needed for
-client rendering. Closed lazy regions do not add initial event state.
-Projected `@attr` fields use JavaScript property names; an existing SSR host
-attribute still wins during hydration.
+`@observable` and `@attr` values needed on the active route, plus the narrow
+leaf fields needed by template event arguments, client-primed native properties,
+and template-only bindings driven by reactive state (such as inactive `<if>`
+branches, `<for>` bodies, mixed bindings, and child components mounted inside
+them). Template values used only for server rendering - including static sibling
+fields in the same object - stay out of browser state. Closed lazy regions do not
+add initial state. Projected `@attr` and template fields use JavaScript property
+names; an existing SSR host attribute still wins during hydration.
 
 For example, `open(note.body.length)` can receive the UTF-8 byte count
 without sending the text of a long note. Pass `note.body` instead if the
