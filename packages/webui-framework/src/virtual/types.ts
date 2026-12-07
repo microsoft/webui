@@ -133,11 +133,11 @@ export interface MeasuredEngine {
     keyPath?: string,
   ): void;
   /** Prune departed sparse deviations before spacer writes; returns delta above `anchorIndex`. */
-  pruneSparse(keepIndices: ReadonlySet<number>, anchorIndex: number): number;
+  pruneSparse(keepIndices: { has(index: number): boolean }, anchorIndex: number): number;
   /** Observe all currently materialized row elements (and unobserve departed ones). */
   syncObserved(
     doc: Document,
-    rows: readonly RenderedRow[],
+    rows: Iterable<RenderedRow>,
     onBatch: (deltaAboveAnchor: number) => void,
     anchorIndex: () => number,
   ): void;

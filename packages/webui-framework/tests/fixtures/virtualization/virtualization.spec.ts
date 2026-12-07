@@ -1374,4 +1374,96 @@ test.describe('virtualization E2E', () => {
     expect(res.pinnedToBottom).toBe(true);
     expect(res.row0).toBe('Message 0');
   });
+
+  test('disposing a conditional 2D virtual grid restores pre-existing container inline styles and generated ARIA counts', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => document.querySelector('test-virtual-grid')?.shadowRoot?.querySelectorAll('.fcell').length! > 0);
+
+    const res = await page.evaluate(async () => {
+      const waitFrames = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      const host = document.querySelector('test-virtual-grid') as HTMLElement & {
+        showCondGrid: boolean;
+        showCondAriaGrid: boolean;
+      };
+      const root = host.shadowRoot!;
+      const flatBox = root.querySelector('.cond-grid-host') as HTMLElement;
+      const ariaBox = root.querySelector('.cond-aria-grid-host') as HTMLElement;
+
+      // Author pre-existing inline styles before mounting the conditional virtual grid.
+      flatBox.style.display = 'flex';
+      flatBox.style.paddingInlineStart = '12px';
+      flatBox.style.gridTemplateColumns = '1fr 1fr';
+      flatBox.style.height = '200px';
+      flatBox.style.width = '350px';
+      flatBox.style.overflow = 'auto';
+
+      host.showCondGrid = true;
+      host.showCondAriaGrid = true;
+      await waitFrames();
+      await waitFrames();
+
+      const activeFlat = {
+        cells: root.querySelectorAll('.cgcell').length,
+        display: flatBox.style.display,
+        cols: flatBox.style.gridTemplateColumns,
+        rows: flatBox.style.gridTemplateRows,
+      };
+      const activeAria = {
+        cells: root.querySelectorAll('.cagcell').length,
+        rowCount: ariaBox.getAttribute('aria-rowcount'),
+        colCount: ariaBox.getAttribute('aria-colcount'),
+      };
+
+      // Remove conditional branches — container must restore exact pre-existing inline styles and ARIA state.
+      host.showCondGrid = false;
+      host.showCondAriaGrid = false;
+      await waitFrames();
+      await waitFrames();
+
+      const restoredFlat = {
+        cells: root.querySelectorAll('.cgcell').length,
+        siblingPresent: Boolean(flatBox.querySelector('.cond-sibling')),
+        display: flatBox.style.display,
+        computedDisplay: getComputedStyle(flatBox).display,
+        paddingInlineStart: flatBox.style.paddingInlineStart,
+        paddingInlineEnd: flatBox.style.paddingInlineEnd,
+        cols: flatBox.style.gridTemplateColumns,
+        rows: flatBox.style.gridTemplateRows,
+      };
+      const restoredAria = {
+        cells: root.querySelectorAll('.cagcell').length,
+        rowCount: ariaBox.getAttribute('aria-rowcount'),
+        colCount: ariaBox.getAttribute('aria-colcount'),
+      };
+
+      // Remounting takes a fresh snapshot and works cleanly again.
+      host.showCondGrid = true;
+      await waitFrames();
+      await waitFrames();
+      const remountedCells = root.querySelectorAll('.cgcell').length;
+
+      return { activeFlat, activeAria, restoredFlat, restoredAria, remountedCells };
+    });
+
+    expect(res.activeFlat.cells).toBeGreaterThan(0);
+    expect(res.activeFlat.display).toBe('grid');
+    expect(res.activeFlat.cols).toContain('repeat(');
+    expect(res.activeFlat.rows).toContain('40px');
+    expect(res.activeAria.cells).toBeGreaterThan(0);
+    expect(res.activeAria.rowCount).toBe('200');
+    expect(res.activeAria.colCount).toBe('20');
+
+    expect(res.restoredFlat.cells).toBe(0);
+    expect(res.restoredFlat.siblingPresent).toBe(true);
+    expect(res.restoredFlat.display).toBe('flex');
+    expect(res.restoredFlat.computedDisplay).toBe('flex');
+    expect(res.restoredFlat.paddingInlineStart).toBe('12px');
+    expect(res.restoredFlat.paddingInlineEnd).toBe('');
+    expect(res.restoredFlat.cols).toBe('1fr 1fr');
+    expect(res.restoredFlat.rows).toBe('');
+    expect(res.restoredAria.cells).toBe(0);
+    expect(res.restoredAria.rowCount).toBeNull();
+    expect(res.restoredAria.colCount).toBeNull();
+    expect(res.remountedCells).toBeGreaterThan(0);
+  });
 });

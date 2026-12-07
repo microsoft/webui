@@ -182,13 +182,6 @@ export function extractItemKey(
 
 const ARIA_ATTRS = ['aria-setsize', 'aria-posinset', 'aria-colindex', 'aria-rowindex'] as const;
 
-function ariaBit(n: string, p?: boolean): number {
-  const l = n.toLowerCase();
-  const k = p && l.startsWith('aria') && l[4] !== '-' ? `aria-${l.slice(4)}` : l;
-  const i = ARIA_ATTRS.indexOf(k as (typeof ARIA_ATTRS)[number]);
-  return i >= 0 ? 1 << i : 0;
-}
-
 /**
  * Detect whether a row/cell block's root element (pre-order index `1`)
  * explicitly authors static or dynamic positional ARIA attributes
@@ -223,7 +216,11 @@ export function detectAuthoredAriaPosMask(
       if (t !== 1) continue;
       for (let j = 0; j < c; j++) {
         const e = a[s + j];
-        if (e) m |= ariaBit(e[0], e[1] === 1 || e[1] >= 4);
+        if (!e) continue;
+        const l = e[0].toLowerCase();
+        const k = (e[1] === 1 || e[1] > 3) && l.startsWith('aria') && l[4] !== '-' ? `aria-${l.slice(4)}` : l;
+        const idx = ARIA_ATTRS.indexOf(k as (typeof ARIA_ATTRS)[number]);
+        if (idx >= 0) m |= 1 << idx;
       }
     }
   }
@@ -291,14 +288,14 @@ export function snapshotSeeds(root: ParentNode | null | undefined, doc?: Documen
     ? (window.__webui as { virtualSeeds?: VirtualSeedV1[] } | undefined)?.virtualSeeds
     : undefined;
   if (!seeds?.length) return;
-  const stack: ParentNode[] = doc && doc !== root ? [doc] : [];
+  const stack: ParentNode[] = [];
+  if (doc && doc !== root) stack.push(doc);
   if (root) stack.push(root);
   while (stack.length && seeds.length) {
     for (const el of stack.pop()!.querySelectorAll('*')) {
-      const seed = !savedSeeds.has(el) ? parseSeed(el) : undefined;
+      const seed = savedSeeds.has(el) ? undefined : parseSeed(el);
       if (seed) savedSeeds.set(el, seed);
       if (el.shadowRoot) stack.push(el.shadowRoot);
-      if (!seeds.length) break;
     }
   }
 }

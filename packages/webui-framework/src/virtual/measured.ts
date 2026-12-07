@@ -168,7 +168,7 @@ export class BoundedSparseDeviations {
    * Drop entries outside `keepIndices` and return the change to `offsetOf(anchorIndex)`
    * caused by removing measured rows above the viewport anchor (`-sum(removed deltas < anchorIndex)`).
    */
-  prune(keepIndices: ReadonlySet<number>, anchorIndex: number): number {
+  prune(keepIndices: { has(index: number): boolean }, anchorIndex: number): number {
     let write = 0;
     let sum = 0;
     let deltaAboveAnchor = 0;
@@ -442,14 +442,14 @@ class MeasuredEngineImpl implements MeasuredEngine {
     this.sparseStore = null;
   }
 
-  pruneSparse(keepIndices: ReadonlySet<number>, anchorIndex: number): number {
+  pruneSparse(keepIndices: { has(index: number): boolean }, anchorIndex: number): number {
     if (!this.sparse || !this.sparseStore) return 0;
     return this.sparseStore.prune(keepIndices, anchorIndex);
   }
 
   syncObserved(
     doc: Document,
-    rows: readonly RenderedRow[],
+    rows: Iterable<RenderedRow>,
     onBatch: (deltaAboveAnchor: number) => void,
     anchorIndex: () => number,
   ): void {
@@ -458,8 +458,7 @@ class MeasuredEngineImpl implements MeasuredEngine {
     this.observedDoc = doc;
 
     const nextSet = new Set<Element>();
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
+    for (const row of rows) {
       if (!row.element) continue;
       nextSet.add(row.element);
       shared.observe(row.element, {

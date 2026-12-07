@@ -120,7 +120,7 @@ const EMPTY: readonly unknown[] = [];
 const { abs, ceil, floor, max, min } = Math;
 let warned: Set<string> | undefined;
 const hostStates = new WeakMap<VirtualHostElement, Set<VState>>();
-const bindingStates = new WeakMap<RepeatBinding, VState>();
+const bindingStates = new WeakMap<RepeatBinding, VState | null>();
 
 function warnOnce(id: string, msg: string): void {
   if (typeof __WEBUI_DEV__ !== 'undefined' && !__WEBUI_DEV__) return;
@@ -423,12 +423,10 @@ function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'instant', 
 }
 
 const rAF: (fn: FrameRequestCallback) => number = typeof requestAnimationFrame === 'function'
-  ? (fn) => requestAnimationFrame(fn)
+  ? requestAnimationFrame
   : (fn) => setTimeout(() => fn(Date.now()), 0) as unknown as number;
 
-const cAF = (id: number): void => {
-  if (id) (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout)(id);
-};
+const cAF: (id: number) => void = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
 
 function waitSmoothScroll(
   s: VState,
@@ -968,9 +966,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   // Prune departed sparse deviations BEFORE writing spacers so scroll anchor and
   // spacer heights stay atomically consistent within the same frame.
   if (s.me && s.sp) {
-    const keepSet = new Set<number>(next.keys());
-    if (s.st) keepSet.add(s.st.index);
-    const pruneDelta = s.me.pruneSparse(keepSet, s.ai);
+    const pruneDelta = s.me.pruneSparse(next, s.ai);
     if (pruneDelta !== 0) {
       if (!s.pi) shiftScroll(s, pruneDelta);
       totPx = totalPx(s);
@@ -1019,7 +1015,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   syncInstances(s);
 
   if (s.me) {
-    s.me.syncObserved(s.d, [...s.rm.values()], (deltaAbove) => {
+    s.me.syncObserved(s.d, s.rm.values(), (deltaAbove) => {
       if (s.di || s.su) return;
       if (!s.pi && !s.sc) shiftScroll(s, deltaAbove);
       reconcileViewport(s, true);
@@ -1342,10 +1338,13 @@ function installVirtualRuntime(): void {
     if (!plans?.length) return res;
     for (const plan of plans) {
       const binding = instance.repeats[plan.r];
-      if (!binding?.container || binding.container.nodeType !== 1) continue;
-      const el = binding.container as HTMLElement;
-      const st = createState(this, binding, plan, el, resolveAnc(plan, elements));
-      queueMicrotask(() => { if (!st.di && this.isConnected) syncData(st); });
+      if (!binding?.container) continue;
+      const anc = resolveAnc(plan, elements);
+      bindingStates.set(binding, null);
+      queueMicrotask(() => {
+        if (!bindingStates.has(binding) || binding.container?.nodeType !== 1 || !this.isConnected) return;
+        syncData(createState(this, binding, plan, binding.container as HTMLElement, anc));
+      });
     }
     return res;
   };
@@ -1355,11 +1354,12 @@ function installVirtualRuntime(): void {
     let virt: VState[] | undefined;
     let ord: RepeatBinding[] | undefined;
     for (let i = 0; i < reps.length; i++) {
-      const st = bindingStates.get(reps[i]);
-      if (st) {
+      const r = reps[i];
+      const st = bindingStates.get(r);
+      if (st !== undefined) {
         if (!virt) { virt = []; ord = reps.slice(0, i); }
-        virt.push(st);
-      } else if (ord) ord.push(reps[i]);
+        if (st) virt.push(st);
+      } else if (ord) ord.push(r);
     }
     if (!virt) { origUpdateInstance.call(this, bindings, requireKnown); return; }
     origUpdateInstance.call(this, { ...bindings, repeats: ord! }, requireKnown);
@@ -1394,7 +1394,7 @@ function installVirtualRuntime(): void {
       for (const rep of inst.repeats) {
         const st = bindingStates.get(rep);
         if (st) disposeState(st);
-        else stack.push(...rep.instances);
+        else { bindingStates.delete(rep); stack.push(...rep.instances); }
       }
       for (const c of inst.conds) if (c.instance) stack.push(c.instance);
     }

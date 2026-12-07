@@ -109,6 +109,8 @@ export class TestVirtualGrid extends WebUIElement {
   @observable flatSparseTotal = 4000;
   @observable flatSparseStart = 200;
   @observable flatSparseCells: Array<{ id: string; idx: number; label: string }> = [];
+  @observable showCondGrid = false;
+  @observable showCondAriaGrid = false;
 
   onFlatSparseRange(e: CustomEvent<VirtualRangeDetail>): void {
     const start = Math.max(0, e.detail.overscanStart);

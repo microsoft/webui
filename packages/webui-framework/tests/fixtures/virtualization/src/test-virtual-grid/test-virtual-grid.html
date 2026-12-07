@@ -18,3 +18,18 @@
     <div key="{{cell.id}}" class="angcell" role="gridcell" data-idx="{{cell.idx}}">aria-colindex <span aria-colindex="99">{{cell.label}}</span><span aria-colindex="{{cell.idx}}"></span></div>
   </for>
 </div>
+<div class="cond-grid-host">
+  <span class="cond-sibling">Sibling</span>
+  <if condition="showCondGrid">
+    <for each="cell in gridCells" virtual-row-size="40" virtual-column-size="100" virtual-columns="20">
+      <div key="{{cell.id}}" class="cgcell" data-idx="{{cell.idx}}">{{cell.label}}</div>
+    </for>
+  </if>
+</div>
+<div class="cond-aria-grid-host" role="grid" aria-label="Conditional ARIA Grid">
+  <if condition="showCondAriaGrid">
+    <for each="cell in gridCells" virtual-row-size="40" virtual-column-size="100" virtual-columns="20">
+      <div key="{{cell.id}}" class="cagcell" role="gridcell" data-idx="{{cell.idx}}">{{cell.label}}</div>
+    </for>
+  </if>
+</div>

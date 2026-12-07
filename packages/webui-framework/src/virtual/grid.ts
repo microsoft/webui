@@ -33,6 +33,31 @@ import {
   type VirtualHostElement,
 } from './types.js';
 
+const CONTAINER_PROPS = [
+  'paddingInlineStart',
+  'paddingInlineEnd',
+  'display',
+  'gridTemplateColumns',
+  'gridTemplateRows',
+] as const;
+
+interface ContainerSnapshot {
+  s: string[];
+  ar?: boolean;
+  ac?: boolean;
+}
+
+const savedContainers = new WeakMap<HTMLElement, ContainerSnapshot>();
+
+function snapshotContainer(el: HTMLElement): ContainerSnapshot {
+  let snap = savedContainers.get(el);
+  if (!snap) {
+    snap = { s: CONTAINER_PROPS.map((p) => el.style[p]) };
+    savedContainers.set(el, snap);
+  }
+  return snap;
+}
+
 function setStyle(el: HTMLElement, prop: 'inlineSize' | 'blockSize' | 'paddingInlineStart' | 'paddingInlineEnd' | 'marginInlineStart' | 'display' | 'gridTemplateColumns' | 'gridTemplateRows' | 'gridRowStart' | 'gridColumnStart', val: string): void {
   if (el.style[prop] !== val) el.style[prop] = val;
 }
@@ -80,6 +105,7 @@ function applyContainerGridStyles(
   hasLead: boolean,
   hasTrail: boolean,
 ): void {
+  const snap = snapshotContainer(container);
   const cols = Math.max(1, win.colEnd - win.colStart);
   const sp = startSpacer as HTMLElement;
   if (selfScroll) {
@@ -92,8 +118,8 @@ function applyContainerGridStyles(
     setStyle(sp, 'inlineSize', `${Math.max(0, win.totalCols * cs - win.inlineStartPx)}px`);
   }
   if ((plan.fl & FLAG_IS_ARIA_GRID) !== 0) {
-    if ((acMask & 1) === 0) setAttr(container, 'aria-rowcount', String(win.totalRows));
-    if ((acMask & 2) === 0) setAttr(container, 'aria-colcount', String(win.totalCols));
+    if ((acMask & 1) === 0) { snap.ar = true; setAttr(container, 'aria-rowcount', String(win.totalRows)); }
+    if ((acMask & 2) === 0) { snap.ac = true; setAttr(container, 'aria-colcount', String(win.totalCols)); }
   } else {
     setStyle(container, 'display', 'grid');
     let tpl = `repeat(${cols}, ${cs}px)`;
@@ -492,9 +518,13 @@ const gridStrategyImpl: GridStrategy = {
   dispose(container, rowWrappers) {
     for (const w of rowWrappers.values()) w.remove();
     rowWrappers.clear();
-    container.style.paddingInlineStart = '';
-    container.style.paddingInlineEnd = '';
-    container.style.gridTemplateRows = '';
+    const snap = savedContainers.get(container);
+    if (snap) {
+      savedContainers.delete(container);
+      for (let i = 0; i < CONTAINER_PROPS.length; i++) container.style[CONTAINER_PROPS[i]] = snap.s[i];
+      if (snap.ar) container.removeAttribute('aria-rowcount');
+      if (snap.ac) container.removeAttribute('aria-colcount');
+    }
   },
 };
 
