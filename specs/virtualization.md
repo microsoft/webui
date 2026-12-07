@@ -883,18 +883,20 @@ CSS px:
 - One `{ passive: true }` `scroll` listener per active scroll root + one
   `ResizeObserver` on the scrollport, coalesced onto at most one
   `requestAnimationFrame` update per display refresh.
-- **Zero per-scroll style/layout readbacks (self-scrolling) & fresh outer-root
-  origins:** Viewport dimensions (`vh`/`vw`) and writing direction (`rtl`) are
-  cached on mount and updated only inside `ResizeObserver` / `window.resize`
+- **Zero per-scroll style/layout readbacks & fresh outer-root origins:**
+  Viewport dimensions (`vh`/`vw`) and writing direction (`rtl`) are cached on
+  mount and updated only inside `ResizeObserver` / `window.resize`
   callbacks—never via `getComputedStyle` or `clientHeight`/`scrollHeight` on
-  scroll frames. For self-scrolling lists (`scrollRoot === container`), scroll
-  frames perform **zero** `getBoundingClientRect` calls and read only the
-  compositor-committed `scrollTop`/`scrollLeft` once at the top of `rAF`.
-  For outer `#id` and `"window"` scroll roots, `ResizeObserver` (observing
-  `document.body` for `"window"`), `window.resize`, `IntersectionObserver`, and
-  the top of active `rAF` / programmatic jump refresh the list's origin offset
-  (`oy`/`ox`) before any DOM writes so dynamic above-the-list content resizing
-  never leaves stale offsets.
+  scroll frames. For all scroll root types (self-scrolling, outer `#id`, and
+  `"window"`), passive scroll frames perform **zero** `getBoundingClientRect`
+  and **zero** `getComputedStyle` calls, reading only the compositor-committed
+  `scrollTop`/`scrollLeft` once at the top of `rAF`. For outer `#id` and
+  `"window"` scroll roots, `ResizeObserver` (observing the scrollport and
+  preceding sibling flow elements along the ancestor chain), direct-ancestor
+  `childList` `MutationObserver`, `window.resize`, `IntersectionObserver`, and
+  programmatic `$scrollToIndex`/`$scrollToKey` jumps refresh the list's origin
+  offset (`oy`/`ox`) automatically when preceding content resizes or toggles
+  without scroll-time layout reads.
 - **CSS length units (`rem`, `em`, `lh`, `vh`, `vw`, `pt`, etc.):** When a
   sizing attribute uses a non-pixel CSS unit, SSR emits native CSS units
   directly in nonce-scoped spacer/grid rules (e.g. `block-size:1265rem`) and

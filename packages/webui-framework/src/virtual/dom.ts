@@ -77,7 +77,7 @@ export function deepActiveElement(doc: Document): Element | null {
   return active;
 }
 
-function parentAcrossShadow(node: Node): Node | null {
+export function parentAcrossShadow(node: Node): Node | null {
   return node.parentNode ?? (node.nodeType === 11 ? (node as ShadowRoot).host : null);
 }
 
@@ -288,11 +288,9 @@ export function resolveNonNegativeInt(value: unknown, fallback: number): number 
 export function readSeedId(anchor: Comment | null, endMarker: Comment | null): number | null {
   for (let c = anchor?.nextSibling ?? null; c && c !== endMarker; c = c.nextSibling) {
     if (c.nodeType !== 1) continue;
-    const el = c as Element;
-    const sp = el.getAttribute('data-wv-spacer');
-    if (sp === 'start' || sp === 'grid-start') {
-      const raw = el.getAttribute('data-wv-seed');
-      const n = raw !== null ? Number(raw) : -1;
+    const raw = (c as Element).getAttribute('data-wv-seed');
+    if (raw !== null) {
+      const n = Number(raw);
       return Number.isInteger(n) && n >= 0 ? n : null;
     }
   }

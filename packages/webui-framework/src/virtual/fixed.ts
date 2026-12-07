@@ -40,6 +40,7 @@ import {
   hasOpenPopoverOrDialog,
   moveInstanceAfter,
   moveNodeBefore,
+  parentAcrossShadow,
   readSeedId,
   resolveInstanceAriaPosMask,
   resolveNonNegativeInt,
@@ -143,10 +144,11 @@ interface ScrollWaiter {
 interface VState extends EventListenerObject {
   h: VirtualHostElement;
   d: Document;
+  w: Window | null;
   b: RepeatBinding;
   p: VirtualPlanV1;
   el: HTMLElement;
-  anc: HTMLElement | null;
+  an: HTMLElement | null;
   sr: HTMLElement | Window | null;
   sp: boolean;
   gr: boolean;
@@ -160,14 +162,14 @@ interface VState extends EventListenerObject {
   vh: number;
   vw: number;
   cw: number;
-  rtl: boolean;
-  vis: boolean;
-  pend: boolean;
+  rt: boolean;
+  vi: boolean;
+  pd: boolean;
   pr: HTMLElement | null;
   ss: Element;
   es: Element;
   gs: Element[];
-  rows: Map<number, RenderedRow>;
+  rm: Map<number, RenderedRow>;
   gw: Map<number, HTMLElement>;
   le: Map<RepeatKey, LeaseInfo>;
   st: RenderedRow | null;
@@ -175,32 +177,33 @@ interface VState extends EventListenerObject {
   rl: RailState | null;
   ws: number;
   we: number;
-  lgw: GridViewportResult | null;
-  tot: number;
+  lw: GridViewportResult | null;
+  tt: number;
   ds: number;
-  items: readonly unknown[];
+  it: readonly unknown[];
   ak: RepeatKey | undefined;
   ai: number;
   ao: number;
-  pin: boolean;
-  prog: boolean;
+  pi: boolean;
+  pg: boolean;
   oy: number;
   ox: number;
-  lst: number;
-  lts: number;
-  vel: number;
-  lrk: string;
-  raf: number;
-  sus: boolean;
-  dis: boolean;
+  lt: number;
+  ts: number;
+  vl: number;
+  lk: string;
+  rf: number;
+  su: boolean;
+  di: boolean;
   so: ResizeObserver | null;
   io: IntersectionObserver | null;
+  mo: MutationObserver | null;
   sw: ScrollWaiter | null;
   sc: ((ok: boolean) => void) | null;
   sa: boolean;
   sj: number;
   sv: number;
-  psv: number;
+  pv: number;
 }
 
 const UNIT_PX: Record<string, number> = {
@@ -226,9 +229,9 @@ function initPitch(s: VState): void {
 function isOnVerticalScrollbar(s: VState, e: PointerEvent): boolean {
   const r = s.sr;
   if (!r) return false;
-  if (isWin(r)) return s.rtl ? e.clientX <= 0 : e.clientX >= s.vw;
+  if (isWin(r)) return s.rt ? e.clientX <= 0 : e.clientX >= s.vw;
   const rect = r.getBoundingClientRect();
-  return s.rtl
+  return s.rt
     ? e.clientX <= rect.left + r.clientLeft
     : e.clientX >= rect.left + r.clientLeft + r.clientWidth;
 }
@@ -275,13 +278,13 @@ function resolveTableMeta(s: VState): void {
 }
 
 function syncTableRowCount(s: VState): void {
-  if (!s.tb || s.tot <= 0) return;
-  const val = String(s.th + s.tot);
+  if (!s.tb || s.tt <= 0) return;
+  const val = String(s.th + s.tt);
   if (s.tb.getAttribute('aria-rowcount') !== val) s.tb.setAttribute('aria-rowcount', val);
 }
 
 function rowAria(s: VState, r: RenderedRow, g: number): void {
-  setRowAriaPosition(r.element, g, s.tot, s.p.ck === CONTAINER_LIST, resolveInstanceAriaPosMask(s.h, r.instance, s.am, s.b.owner.fragment), s.th);
+  setRowAriaPosition(r.element, g, s.tt, s.p.ck === CONTAINER_LIST, resolveInstanceAriaPosMask(s.h, r.instance, s.am, s.b.owner.fragment), s.th);
 }
 
 function updateRow(s: VState, r: RenderedRow, g: number, val: unknown, key: RepeatKey): void {
@@ -298,7 +301,7 @@ function createState(
   binding: RepeatBinding,
   plan: VirtualPlanV1,
   el: HTMLElement,
-  anc: HTMLElement | null,
+  an: HTMLElement | null,
 ): VState {
   ensureVirtualBaseCss(el);
   const doc = host.ownerDocument;
@@ -306,20 +309,20 @@ function createState(
   const sp = plan.ct !== undefined;
   const ac = (el.hasAttribute('aria-rowcount') ? 1 : 0) | (el.hasAttribute('aria-colcount') ? 2 : 0);
   const s: VState = {
-    h: host, d: doc, b: binding, p: plan, el, anc, sr: null,
+    h: host, d: doc, w: doc.defaultView, b: binding, p: plan, el, an, sr: null,
     sp, gr,
     am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment), true),
     ac, tb: null, th: -1,
     kp: binding.keyState?.path,
-    rs: 1, cs: 1, vh: 600, vw: 800, cw: 0, rtl: false, vis: true, pend: false, pr: null,
+    rs: 1, cs: 1, vh: 600, vw: 800, cw: 0, rt: false, vi: true, pd: false, pr: null,
     ss: createSpacerElement(doc, plan, gr ? 'grid-start' : 'start'),
     es: createSpacerElement(doc, plan, gr ? 'grid-end' : 'end'),
-    gs: [], rows: new Map(), gw: new Map(), le: new Map(),
+    gs: [], rm: new Map(), gw: new Map(), le: new Map(),
     st: null, me: null, rl: railFactory ? railFactory.create() : null,
-    ws: 0, we: 0, lgw: null, tot: 0, ds: 0, items: EMPTY,
-    ak: undefined, ai: -1, ao: 0, pin: plan.an === ANCHOR_END, prog: false,
-    oy: 0, ox: 0, lst: 0, lts: 0, vel: 0, lrk: '', raf: 0,
-    sus: false, dis: false, so: null, io: null, sw: null, sc: null, sa: false, sj: 0, sv: 0, psv: 0,
+    ws: 0, we: 0, lw: null, tt: 0, ds: 0, it: EMPTY,
+    ak: undefined, ai: -1, ao: 0, pi: plan.an === ANCHOR_END, pg: false,
+    oy: 0, ox: 0, lt: 0, ts: 0, vl: 0, lk: '', rf: 0,
+    su: false, di: false, so: null, io: null, mo: null, sw: null, sc: null, sa: false, sj: 0, sv: 0, pv: 0,
     handleEvent: handleVirtualEvent,
   };
   initPitch(s);
@@ -346,12 +349,10 @@ function isWin(r: HTMLElement | Window): r is Window {
 
 /** Refresh cached viewport dimensions and RTL direction (called on attach/resize, never on scroll). */
 function refreshViewport(s: VState): void {
-  const doc = s.d;
-  const win = doc.defaultView;
-  s.rtl = win?.getComputedStyle?.(s.el).direction === 'rtl';
+  const { d: doc, w: win, sr: r } = s;
+  s.rt = win?.getComputedStyle?.(s.el).direction === 'rtl';
   const winH = win?.innerHeight || doc.documentElement.clientHeight || 600;
   const winW = win?.innerWidth || doc.documentElement.clientWidth || 800;
-  const r = s.sr;
   if (!r || isWin(r)) { s.vh = winH; s.vw = winW; return; }
   const ch = r.clientHeight;
   const cw = r.clientWidth;
@@ -366,7 +367,7 @@ function updateOriginFromRects(s: VState, cr: DOMRectReadOnly, rr: DOMRectReadOn
   if (!w && !rr) return;
   const sx = scrollPos(r, true);
   s.oy = max(0, cr.top - (w ? 0 : rr!.top) + scrollPos(r));
-  s.ox = s.rtl
+  s.ox = s.rt
     ? max(0, ((rr ? rr.right : s.vw) - cr.right) - sx)
     : max(0, cr.left - (w ? 0 : rr!.left) + sx);
 }
@@ -388,7 +389,7 @@ function relTop(s: VState): number {
 function relLeft(s: VState): number {
   if (!s.sr) return 0;
   const raw = scrollPos(s.sr, true);
-  return s.rtl ? min(0, raw + s.ox) : max(0, raw - s.ox);
+  return s.rt ? min(0, raw + s.ox) : max(0, raw - s.ox);
 }
 
 function shiftScroll(s: VState, delta: number): void {
@@ -399,16 +400,15 @@ function shiftScroll(s: VState, delta: number): void {
 function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'instant', left?: number): boolean {
   const r = s.sr;
   if (!r) return false;
-  const doc = s.d;
   const top = max(0, s.oy + val);
-  const lx = left !== undefined ? (s.rtl ? -max(0, s.ox + left) : max(0, s.ox + left)) : undefined;
+  const lx = left !== undefined ? (s.rt ? -max(0, s.ox + left) : max(0, s.ox + left)) : undefined;
   const canTo = typeof r.scrollTo === 'function';
   const smooth = (behavior === 'smooth' && canTo)
-    || (behavior === 'auto' && doc.defaultView?.getComputedStyle?.(isWin(r) ? doc.documentElement : r)?.scrollBehavior === 'smooth');
+    || (behavior === 'auto' && s.w?.getComputedStyle?.(isWin(r) ? s.d.documentElement : r)?.scrollBehavior === 'smooth');
   if (!smooth) {
-    s.prog = true;
-    s.lst = val;
-    queueMicrotask(() => { s.prog = false; });
+    s.pg = true;
+    s.lt = val;
+    queueMicrotask(() => { s.pg = false; });
   }
   if (canTo) {
     r.scrollTo(lx !== undefined ? { top, left: lx, behavior } : { top, behavior });
@@ -419,15 +419,13 @@ function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'instant', 
   return smooth;
 }
 
-function rAF(fn: FrameRequestCallback): number {
-  return typeof requestAnimationFrame === 'function'
-    ? requestAnimationFrame(fn)
-    : setTimeout(() => fn(Date.now()), 0) as unknown as number;
-}
+const rAF: (fn: FrameRequestCallback) => number = typeof requestAnimationFrame === 'function'
+  ? (fn) => requestAnimationFrame(fn)
+  : (fn) => setTimeout(() => fn(Date.now()), 0) as unknown as number;
 
-function cAF(id: number): void {
+const cAF = (id: number): void => {
   if (id) (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout)(id);
-}
+};
 
 function waitSmoothScroll(
   s: VState,
@@ -448,8 +446,6 @@ function waitSmoothScroll(
       if (s.sc !== finish) return;
       s.sc = null; s.sa = false;
       cAF(raf);
-      r.removeEventListener('scrollend', s);
-      r.removeEventListener('touchstart', s);
       resolve(ok && near(4));
     };
     const tick = (): void => {
@@ -462,18 +458,22 @@ function waitSmoothScroll(
       else raf = rAF(tick);
     };
     s.sc = finish; s.sa = false;
-    r.addEventListener('scrollend', s, PASSIVE);
-    r.addEventListener('touchstart', s, PASSIVE);
     queueMicrotask(() => { if (s.sc === finish) s.sa = true; });
     raf = rAF(tick);
   });
 }
 
+function resolveVal(s: VState, path: string): unknown {
+  return s.h.$resolveValue(path, s.b.scope);
+}
+
+function rmInst(s: VState, inst: TemplateInstance): void {
+  s.h.$removeInstance(inst);
+}
+
 function totalCols(s: VState): number {
   const cp = s.p.cp;
-  if (typeof cp === 'number' && cp > 0) return cp;
-  if (typeof cp === 'string') return max(1, resolveNonNegativeInt(s.h.$resolveValue(cp, s.b.scope), 1));
-  return 1;
+  return typeof cp === 'number' && cp > 0 ? cp : typeof cp === 'string' ? max(1, resolveNonNegativeInt(resolveVal(s, cp), 1)) : 1;
 }
 
 function offOf(s: VState, i: number): number {
@@ -485,26 +485,32 @@ function sizeOf(s: VState, i: number): number {
 }
 
 function totalPx(s: VState): number {
-  if (s.gr) return Math.ceil(s.tot / totalCols(s)) * s.rs;
-  return s.me ? s.me.totalSize() : s.tot * s.rs;
+  if (s.gr) return Math.ceil(s.tt / totalCols(s)) * s.rs;
+  return s.me ? s.me.totalSize() : s.tt * s.rs;
 }
 
 function idxAt(s: VState, y: number): number {
-  if (s.tot <= 0) return 0;
+  if (s.tt <= 0) return 0;
   if (s.me) return s.me.indexAtOffset(y);
   const i = Math.floor(max(0, y) / s.rs);
-  return i >= s.tot ? s.tot - 1 : i;
+  return i >= s.tt ? s.tt - 1 : i;
+}
+
+function activeRail(s: VState, tot = totalPx(s)): RailState | null {
+  return tot > SAFE_NATIVE_EXTENT_PX ? s.rl : null;
 }
 
 function logicalTop(s: VState, phys = relTop(s)): number {
-  return s.rl && totalPx(s) > SAFE_NATIVE_EXTENT_PX ? s.rl.logicalOriginPx + phys : phys;
+  const rl = activeRail(s);
+  return rl ? rl.logicalOriginPx + phys : phys;
 }
 
 function scrollToBottom(s: VState): void {
   const tot = totalPx(s);
   const maxL = max(0, tot - s.vh);
-  writeTop(s, s.rl && tot > SAFE_NATIVE_EXTENT_PX
-    ? s.rl.scrollToLogical(maxL, s.vh, tot, maxL, tot).physicalScrollTop
+  const rl = activeRail(s, tot);
+  writeTop(s, rl
+    ? rl.scrollToLogical(maxL, s.vh, tot, maxL, tot).physicalScrollTop
     : max(0, min(tot, SAFE_NATIVE_EXTENT_PX) - s.vh));
 }
 
@@ -527,7 +533,7 @@ function ensureProbe(s: VState): HTMLElement | null {
 }
 
 const PASSIVE = { passive: true } as const;
-const ROOT_EVS = ['scroll', 'wheel', 'keydown', 'pointerdown'] as const;
+const ROOT_EVS = ['scroll', 'scrollend', 'wheel', 'keydown', 'pointerdown', 'touchstart'] as const;
 const EL_EVS = ['focusin', 'focusout', 'compositionstart', 'compositionend'] as const;
 
 function bindListeners(s: VState, r: HTMLElement | Window, on: boolean): void {
@@ -535,7 +541,7 @@ function bindListeners(s: VState, r: HTMLElement | Window, on: boolean): void {
   const opt = on ? PASSIVE : undefined;
   for (const t of ROOT_EVS) r[m](t, s, opt);
   if (s.rl) {
-    const win = s.d.defaultView ?? window;
+    const win = s.w ?? window;
     win[m]('pointerup', s, opt);
     win[m]('pointercancel', s, opt);
   }
@@ -544,12 +550,21 @@ function bindListeners(s: VState, r: HTMLElement | Window, on: boolean): void {
   s.el[m]('toggle', s, true);
 }
 
+function observePreceding(s: VState, r: HTMLElement | Window, mo?: MutationObserver | null): void {
+  const stop: Node | null = isWin(r) ? s.d.body : r;
+  for (let cur: Node | null = s.el; cur && cur !== stop; cur = parentAcrossShadow(cur)) {
+    if (cur.parentNode) mo?.observe(cur.parentNode, { childList: true });
+    for (let prev = (cur as Element).previousElementSibling; prev; prev = prev.previousElementSibling) {
+      s.so?.observe(prev);
+    }
+  }
+}
+
 function attach(s: VState): void {
   ensureVirtualBaseCss(s.el);
-  if (!s.anc && typeof s.p.sr === 'string') s.anc = findEnclosingById(s.el, s.p.sr);
+  if (!s.an && typeof s.p.sr === 'string') s.an = findEnclosingById(s.el, s.p.sr);
   resolveTableMeta(s);
-  const win = s.d.defaultView ?? window;
-  const r: HTMLElement | Window = s.p.sr === 1 ? win : (s.anc ?? s.el);
+  const r: HTMLElement | Window = s.p.sr === 1 ? (s.w ?? window) : (s.an ?? s.el);
   s.sr = r;
   refreshViewport(s);
   if (s.p.ru || s.p.cu) initPitch(s);
@@ -560,7 +575,7 @@ function attach(s: VState): void {
   const t = isWin(r) ? s.d.body : r;
   if (typeof ResizeObserver === 'function') {
     s.so = new ResizeObserver((entries) => {
-      if (s.dis || s.sus) return;
+      if (s.di || s.su) return;
       let resized = false;
       let inv = false;
       for (const e of entries) {
@@ -572,17 +587,17 @@ function attach(s: VState): void {
           const nc = s.p.cu ? iw / 10 : 0;
           if (nr > 0 && abs(nr - s.rs) > 0.01) { s.rs = nr; inv = true; }
           if (nc > 0 && abs(nc - s.cs) > 0.01) { s.cs = nc; inv = true; }
-        } else if (iw > 0 || ih > 0) {
+        } else if (iw > 0 || ih > 0 || (e.target !== s.el && e.target !== t)) {
           if (s.me && e.target === s.el && iw > 0) {
             if (s.cw > 0 && abs(iw - s.cw) > 1) inv = true;
             s.cw = iw;
           }
           resized = true;
         } else if (e.target === s.el && s.sr === s.el) {
-          s.sv = s.lst || s.psv;
+          s.sv = s.lt || s.pv;
         }
       }
-      const { vh, vw, oy } = s;
+      const { vh, vw, oy, ox } = s;
       if (resized) {
         refreshViewport(s);
         refreshOrigin(s);
@@ -591,8 +606,8 @@ function attach(s: VState): void {
           if (relTop(s) > 0) { s.sv = 0; reconcileViewport(s, true); }
         }
       }
-      if (inv) { s.me?.reset(s.tot, s.sp, s.rs); reconcileViewport(s, true); }
-      else if (resized && (s.vh !== vh || s.vw !== vw || abs(s.oy - oy) > 0.5)) scheduleScroll(s);
+      if (inv) { s.me?.reset(s.tt, s.sp, s.rs); reconcileViewport(s, true); }
+      else if (resized && (s.vh !== vh || s.vw !== vw || abs(s.oy - oy) > 0.5 || abs(s.ox - ox) > 0.5)) scheduleScroll(s);
     });
     const box = { box: 'border-box' as const };
     if (t) s.so.observe(t);
@@ -600,20 +615,34 @@ function attach(s: VState): void {
     if (probe) s.so.observe(probe, box);
   }
 
-  // Outer scroll roots use IntersectionObserver to skip work while scrolled far
-  // away and refresh origin without synchronous getBoundingClientRect readbacks.
-  if (r !== s.el && typeof IntersectionObserver === 'function') {
-    s.io = new IntersectionObserver((entries) => {
-      if (s.dis || s.sus || entries.length === 0) return;
-      const entry = entries[entries.length - 1];
-      s.vis = entry.isIntersecting;
-      updateOriginFromRects(s, entry.boundingClientRect, entry.rootBounds);
-      if (s.vis && s.pend) {
-        s.pend = false;
-        reconcileViewport(s, true);
-      }
-    }, { root: isWin(r) ? null : r, rootMargin: '100% 0px' });
-    s.io.observe(s.el);
+  // Outer scroll roots observe preceding flow siblings (ResizeObserver) + direct
+  // ancestor childList changes (MutationObserver) and use IntersectionObserver
+  // gating so origin stays fresh with zero scroll-time layout readbacks.
+  if (r !== s.el) {
+    if (typeof MutationObserver === 'function') {
+      s.mo = new MutationObserver((recs) => {
+        if (s.di || s.su) return;
+        for (const rec of recs) for (const n of rec.removedNodes) if (n.nodeType === 1) s.so?.unobserve(n as Element);
+        observePreceding(s, r);
+        const { oy, ox } = s;
+        refreshOrigin(s);
+        if (abs(s.oy - oy) > 0.5 || abs(s.ox - ox) > 0.5) scheduleScroll(s);
+      });
+    }
+    observePreceding(s, r, s.mo);
+    if (typeof IntersectionObserver === 'function') {
+      s.io = new IntersectionObserver((entries) => {
+        if (s.di || s.su || entries.length === 0) return;
+        const entry = entries[entries.length - 1];
+        s.vi = entry.isIntersecting;
+        updateOriginFromRects(s, entry.boundingClientRect, entry.rootBounds);
+        if (s.vi && s.pd) {
+          s.pd = false;
+          reconcileViewport(s, true);
+        }
+      }, { root: isWin(r) ? null : r, rootMargin: '100% 0px' });
+      s.io.observe(s.el);
+    }
   }
 }
 
@@ -624,81 +653,73 @@ function cancelJump(s: VState): void {
 
 function detach(s: VState): void {
   cancelJump(s);
-  cAF(s.raf); s.raf = 0;
+  cAF(s.rf); s.rf = 0;
   s.me?.unobserve();
   if (s.sr) {
     bindListeners(s, s.sr, false);
     s.rl?.setThumbDragging(false);
     s.sr = null;
   }
-  s.so?.disconnect();
-  s.so = null;
-  s.io?.disconnect();
-  s.io = null;
+  for (const o of [s.so, s.io, s.mo]) o?.disconnect();
+  s.so = s.io = s.mo = null;
 }
 
 function scheduleScroll(s: VState): void {
-  if (s.dis || s.sus) return;
-  if (s.prog) { s.prog = false; return; }
-  if (s.io && !s.vis) { s.pend = true; return; }
-  if (s.raf) return;
-  s.raf = rAF((now) => {
-    s.raf = 0;
-    if (s.dis || s.sus) return;
-    refreshOrigin(s);
+  if (s.di || s.su) return;
+  if (s.pg) { s.pg = false; return; }
+  if (s.io && !s.vi) { s.pd = true; return; }
+  if (s.rf) return;
+  s.rf = rAF((now) => {
+    s.rf = 0;
+    if (s.di || s.su) return;
     const cur = relTop(s);
-    const dt = max(1, now - s.lts);
-    s.vel = dt < 200 ? ((cur - s.lst) / dt) * 8.33 : 0;
-    s.psv = cur === 0 && s.lst > 0 ? s.lst : 0;
-    s.lst = cur;
-    s.lts = now;
+    const dt = max(1, now - s.ts);
+    s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
+    s.pv = cur === 0 && s.lt > 0 ? s.lt : 0;
+    s.lt = cur;
+    s.ts = now;
     if (s.p.an === ANCHOR_END) {
       const maxS = max(0, min(totalPx(s), SAFE_NATIVE_EXTENT_PX) - s.vh);
-      s.pin = (maxS - cur) <= 2;
+      s.pi = (maxS - cur) <= 2;
     }
     reconcileViewport(s, false);
   });
 }
 
-function readItems(s: VState): readonly unknown[] {
-  const v = s.h.$resolveValue(s.b.collection, s.b.scope);
-  return Array.isArray(v) ? v : EMPTY;
-}
-
-function resolveTotal(s: VState, items: readonly unknown[], seedTotal?: number): number {
-  if (s.p.ct) {
-    const v = s.h.$resolveValue(s.p.ct, s.b.scope);
-    if (v !== undefined) return resolveNonNegativeInt(v, items.length);
-    if (seedTotal !== undefined) return seedTotal;
-  }
-  return items.length;
-}
-
-function resolveStart(s: VState, fallback: number, tot: number): number {
-  return s.p.st ? min(resolveNonNegativeInt(s.h.$resolveValue(s.p.st, s.b.scope), fallback), tot) : 0;
+function loadData(s: VState, seed?: VirtualSeedV1): readonly unknown[] {
+  const v = resolveVal(s, s.b.collection);
+  const items = Array.isArray(v) ? v : EMPTY;
+  const tv = s.p.ct ? resolveVal(s, s.p.ct) : undefined;
+  const tot = s.p.ct
+    ? (tv !== undefined ? resolveNonNegativeInt(tv, items.length) : (seed?.total ?? items.length))
+    : items.length;
+  s.it = items;
+  s.tt = tot;
+  s.ds = s.p.st ? min(resolveNonNegativeInt(resolveVal(s, s.p.st), seed?.start ?? 0), tot) : 0;
+  return items;
 }
 
 function hasItem(s: VState, g: number): boolean {
-  if (g < 0 || g >= s.tot) return false;
+  if (g < 0 || g >= s.tt) return false;
   const l = s.sp ? g - s.ds : g;
-  return l >= 0 && l < s.items.length;
+  return l >= 0 && l < s.it.length;
 }
 
 function itemAt(s: VState, g: number): unknown {
-  return s.items[s.sp ? g - s.ds : g];
+  return s.it[s.sp ? g - s.ds : g];
 }
 
-function findKey(s: VState, key: RepeatKey, items: readonly unknown[]): number {
-  for (let i = 0; i < items.length; i++) {
-    if (extractItemKey(items[i], s.kp, i) === key) return i;
+function findKey(s: VState, key: RepeatKey): number {
+  for (let i = 0; i < s.it.length; i++) {
+    if (extractItemKey(s.it[i], s.kp, i) === key) return i;
   }
   return -1;
 }
 
 function syncInstances(s: VState): void {
-  const arr = new Array<TemplateInstance>(s.rows.size);
+  const arr = new Array<TemplateInstance>(s.rm.size);
   let i = 0;
-  for (const r of s.rows.values()) arr[i++] = r.instance;
+  for (const r of s.rm.values()) arr[i++] = r.instance;
   s.b.instances = arr;
 }
 
@@ -715,7 +736,7 @@ function acquireLease(s: VState, key: RepeatKey, i: number, f: boolean, c: boole
 
 function detectPreActivation(s: VState): void {
   const act = deepActiveElement(s.d);
-  for (const r of s.rows.values()) {
+  for (const r of s.rm.values()) {
     const el = r.element;
     if (!el) continue;
     const f = act !== null && containsAcrossShadow(el, act);
@@ -726,7 +747,7 @@ function detectPreActivation(s: VState): void {
 
 function findRowByNode(s: VState, t: Node | null): RenderedRow | undefined {
   if (!t) return undefined;
-  for (const r of s.rows.values()) {
+  for (const r of s.rm.values()) {
     if (r.element && containsAcrossShadow(r.element, t)) return r;
   }
   return undefined;
@@ -736,7 +757,7 @@ function refreshLeases(s: VState): void {
   if (s.le.size === 0) return;
   const act = deepActiveElement(s.d);
   for (const [k, info] of s.le) {
-    const row = s.rows.get(info.i);
+    const row = s.rm.get(info.i);
     const el = row?.key === k ? row.element : null;
     if (!el?.isConnected) { s.le.delete(k); continue; }
     info.f = act !== null && containsAcrossShadow(el, act);
@@ -745,12 +766,12 @@ function refreshLeases(s: VState): void {
   }
 }
 
-function reconcileLeasesOnData(s: VState, items: readonly unknown[], ds: number, tot: number): { key: RepeatKey; idx: number } | null {
+function reconcileLeasesOnData(s: VState): { key: RepeatKey; idx: number } | null {
   let del: { key: RepeatKey; idx: number } | null = null;
   for (const [k, info] of s.le) {
-    const loc = findKey(s, k, items);
-    if (loc >= 0) { info.i = s.sp ? ds + loc : loc; continue; }
-    if (!s.sp || info.i >= tot || (info.i >= ds && info.i < ds + items.length)) {
+    const loc = findKey(s, k);
+    if (loc >= 0) { info.i = s.sp ? s.ds + loc : loc; continue; }
+    if (!s.sp || info.i >= s.tt || (info.i >= s.ds && info.i < s.ds + s.it.length)) {
       if (info.f && !del) del = { key: k, idx: info.i };
       s.le.delete(k);
     }
@@ -759,11 +780,11 @@ function reconcileLeasesOnData(s: VState, items: readonly unknown[], ds: number,
 }
 
 function recoverFocus(s: VState, deletedKey: RepeatKey, deletedIdx: number): void {
-  const ti = s.tot === 0 ? -1 : min(deletedIdx, s.tot - 1);
-  if (ti >= 0 && !s.rows.has(ti) && hasItem(s, ti)) {
+  const ti = s.tt === 0 ? -1 : min(deletedIdx, s.tt - 1);
+  if (ti >= 0 && !s.rm.has(ti) && hasItem(s, ti)) {
     void scrollToIdx(s, ti, { align: 'nearest', behavior: 'instant', focus: false });
   }
-  const row = ti >= 0 ? s.rows.get(ti) : undefined;
+  const row = ti >= 0 ? s.rm.get(ti) : undefined;
   focusRowElement(row?.element ?? null, s.el);
   const detail: VirtualFocusRecoveredDetail & { targetKey?: RepeatKey } = { deletedKey, targetIndex: ti };
   if (row) detail.targetKey = row.key;
@@ -773,19 +794,23 @@ function recoverFocus(s: VState, deletedKey: RepeatKey, deletedIdx: number): voi
   if (s.h.dispatchEvent(ev)) {
     announcePolite(
       s.d,
-      ti >= 0 ? `Item removed. Focus moved to item ${ti + 1} of ${s.tot}.` : 'Item removed. List is empty.',
+      ti >= 0 ? `Item removed. Focus moved to item ${ti + 1} of ${s.tt}.` : 'Item removed. List is empty.',
     );
   }
+}
+
+function mkScope(s: VState, value: unknown, known = true): ScopeFrame {
+  return { name: s.b.itemVar, value, parent: s.b.scope, known };
 }
 
 function findSticky(s: VState, before: number): number {
   const cond = s.p.sk;
   if (!cond) return -1;
   const resolver = s.h.$conditionResolver();
-  const lim = min(before, s.items.length);
-  const probe: ScopeFrame = { name: s.b.itemVar, value: undefined, parent: s.b.scope, known: true };
+  const lim = min(before, s.it.length);
+  const probe = mkScope(s, undefined);
   for (let i = lim - 1; i >= 0; i--) {
-    probe.value = s.items[i];
+    probe.value = s.it[i];
     if (evaluateCondition(cond, resolver, probe)) return i;
   }
   return -1;
@@ -793,14 +818,14 @@ function findSticky(s: VState, before: number): number {
 
 function dispatchRange(s: VState, start: number, end: number, os: number, oe: number): void {
   const ev = new CustomEvent<VirtualRangeDetail>('virtual-range', {
-    detail: { start, end, overscanStart: os, overscanEnd: oe, total: s.tot },
+    detail: { start, end, overscanStart: os, overscanEnd: oe, total: s.tt },
   });
   if (s.p.rh) {
     const [fnName, specs] = s.p.rh;
     const fn = (s.h as unknown as Record<string, unknown>)[fnName];
     if (typeof fn === 'function') {
       fn.apply(s.h, specs.map((a) => (
-        a[0] === 'e' ? ev : a[0] === 'p' ? s.h.$resolveValue(a[1], s.b.scope) : a[0] === 'b' ? a[1] === 1 : a[0] === 'z' ? null : a[1]
+        a[0] === 'e' ? ev : a[0] === 'p' ? resolveVal(s, a[1]) : a[0] === 'b' ? a[1] === 1 : a[0] === 'z' ? null : a[1]
       )));
     }
   }
@@ -808,25 +833,25 @@ function dispatchRange(s: VState, start: number, end: number, os: number, oe: nu
 }
 
 function maybeDispatchRange(s: VState, vs: number, ve: number, os: number, oe: number): void {
-  const k = `${os}:${oe}:${s.tot}`;
-  if (k === s.lrk) return;
-  s.lrk = k;
+  const k = `${os}:${oe}:${s.tt}`;
+  if (k === s.lk) return;
+  s.lk = k;
   dispatchRange(s, vs, ve, os, oe);
 }
 
 function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, rf: RailFrameResult | null): void {
-  const railed = s.rl && totPx > SAFE_NATIVE_EXTENT_PX;
-  const lim = railed ? SAFE_NATIVE_EXTENT_PX : min(totPx, SAFE_NATIVE_EXTENT_PX);
-  const top = railed ? s.rl!.toPhysicalOffset(startPx) : min(startPx, lim);
+  const rl = activeRail(s, totPx);
+  const lim = rl ? SAFE_NATIVE_EXTENT_PX : min(totPx, SAFE_NATIVE_EXTENT_PX);
+  const top = rl ? rl.toPhysicalOffset(startPx) : min(startPx, lim);
   setSpacerHeight(s.ss, s.p, top);
-  setSpacerHeight(s.es, s.p, max(0, lim - max(top, railed ? s.rl!.toPhysicalOffset(endPx) : endPx)));
-  if (railed && rf?.rebased) writeTop(s, rf.physicalScrollTop);
+  setSpacerHeight(s.es, s.p, max(0, lim - max(top, rl ? rl.toPhysicalOffset(endPx) : endPx)));
+  if (rl && rf?.rebased) writeTop(s, rf.physicalScrollTop);
 }
 
 function reconcileViewport(s: VState, force: boolean, dataChanged = false): void {
-  if (s.dis || s.sus) return;
+  if (s.di || s.su) return;
   if (s.le.size > 0) refreshLeases(s);
-  const tot = s.tot;
+  const tot = s.tt;
   const vh = s.vh;
   const totPx = totalPx(s);
   const phys = relTop(s);
@@ -840,29 +865,27 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false): void
   const oTrail = ov !== undefined ? min(MAX_EXPLICIT_OVERSCAN, max(0, ov)) : DEFAULT_REST_OVERSCAN;
   const oLead = ov !== undefined
     ? oTrail
-    : min(MAX_VELOCITY_LEADING_OVERSCAN, Math.ceil(DEFAULT_REST_OVERSCAN + (abs(s.vel) / max(1, s.rs)) * 3));
-  const oBef = s.vel >= 0 ? oTrail : oLead;
-  const oAft = s.vel >= 0 ? oLead : oTrail;
+    : min(MAX_VELOCITY_LEADING_OVERSCAN, Math.ceil(DEFAULT_REST_OVERSCAN + (abs(s.vl) / max(1, s.rs)) * 3));
+  const oBef = s.vl >= 0 ? oTrail : oLead;
+  const oAft = s.vl >= 0 ? oLead : oTrail;
 
   let logTop = phys;
-  let rf: RailFrameResult | null = null;
-  if (s.rl && totPx > SAFE_NATIVE_EXTENT_PX) {
-    rf = s.rl.beginFrame(phys, vh, totPx);
-    logTop = rf.logicalScrollTop;
-  }
+  const rl = activeRail(s, totPx);
+  const rf = rl ? rl.beginFrame(phys, vh, totPx) : null;
+  if (rf) logTop = rf.logicalScrollTop;
 
   if (s.gr && gridStrategy) {
     const tc = totalCols(s);
-    const gw = gridStrategy.computeWindow(s.p, s.rs, s.cs, tot, tc, logTop, vh, relLeft(s), s.vw, s.rtl, oBef, oAft);
-    const prev = s.lgw;
+    const gw = gridStrategy.computeWindow(s.p, s.rs, s.cs, tot, tc, logTop, vh, relLeft(s), s.vw, s.rt, oBef, oAft);
+    const prev = s.lw;
     if (!force && !dataChanged && !rf?.rebased && s.le.size === 0 && prev && gw.rowStart === prev.rowStart && gw.rowEnd === prev.rowEnd && gw.colStart === prev.colStart && gw.colEnd === prev.colEnd) return;
-    s.lgw = gw;
+    s.lw = gw;
     s.ws = gw.rowStart * tc;
     s.we = min(tot, gw.rowEnd * tc);
     if (s.sp) maybeDispatchRange(s, s.ws, s.we, s.ws, s.we);
     const [bStart, bEnd] = gridStrategy.reconcile(
       s.h, s.b, s.p, s.rs, s.cs, s.el, s.ss, s.es, s.gs,
-      s.items, s.ds, tot, tc, gw, s.rows, s.gw,
+      s.it, s.ds, tot, tc, gw, s.rm, s.gw,
       new Set(s.le.keys()), dataChanged, s.am, s.ac,
     );
     applySpacers(s, bStart, bEnd, totPx, rf);
@@ -896,7 +919,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   for (const [k, info] of s.le) {
     let idx = info.i;
     if (!(hasItem(s, idx) && extractItemKey(itemAt(s, idx), s.kp, idx) === k)) {
-      const loc = findKey(s, k, s.items);
+      const loc = findKey(s, k);
       idx = loc >= 0 ? (s.sp ? s.ds + loc : loc) : (s.sp ? idx : -1);
     }
     if (idx < 0 || idx >= tot) continue;
@@ -915,14 +938,14 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   const pool: RenderedRow[] = [];
   const next = new Map<number, RenderedRow>();
 
-  for (const [idx, row] of s.rows) {
+  for (const [idx, row] of s.rm) {
     if ((idx >= rs && idx < re && hasItem(s, idx)) || lSet.has(idx)) next.set(idx, row);
     else if (canReuse) pool.push(row);
-    else s.h.$removeInstance(row.instance);
+    else rmInst(s, row.instance);
   }
 
   const mount = (g: number, val: unknown): RenderedRow | null => {
-    const inst = s.h.$createBlockInstance(s.b.blockIndex, { name: s.b.itemVar, value: val, parent: s.b.scope, known: true }, s.b.owner, s.el);
+    const inst = s.h.$createBlockInstance(s.b.blockIndex, mkScope(s, val), s.b.owner, s.el);
     if (!inst) return null;
     const r: RenderedRow = { index: g, key: extractItemKey(val, s.kp, g), instance: inst, element: firstRowElement(inst) };
     rowAria(s, r, g);
@@ -944,9 +967,9 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
   for (const idx of abv) ensure(idx);
   for (let i = rs; i < re; i++) ensure(i);
   for (const idx of blw) ensure(idx);
-  while (pc < pool.length) s.h.$removeInstance(pool[pc++].instance);
+  while (pc < pool.length) rmInst(s, pool[pc++].instance);
 
-  if (s.st && s.st.index !== sIdx) { s.h.$removeInstance(s.st.instance); s.st = null; }
+  if (s.st && s.st.index !== sIdx) { rmInst(s, s.st.instance); s.st = null; }
   if (sIdx >= 0 && !s.st) s.st = mount(sIdx, itemAt(s, sIdx));
 
   // Prune departed sparse deviations BEFORE writing spacers so scroll anchor and
@@ -956,7 +979,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
     if (s.st) keepSet.add(s.st.index);
     const pruneDelta = s.me.pruneSparse(keepSet, s.ai);
     if (pruneDelta !== 0) {
-      if (!s.pin) shiftScroll(s, pruneDelta);
+      if (!s.pi) shiftScroll(s, pruneDelta);
       totPx = totalPx(s);
     }
   }
@@ -982,14 +1005,14 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
 
   let firstIdx = rs;
   let pe = -1;
-  for (const idx of abv) {
-    const r = idx === s.st?.index ? s.st : next.get(idx);
-    if (!r) continue;
+  const place = (idx: number, r: RenderedRow | undefined): void => {
+    if (!r) return;
     if (pe < 0) firstIdx = idx;
     else placeGap(offOf(s, idx) - offOf(s, pe));
     cur = moveInstanceAfter(cur, s.el, r.instance);
     pe = idx + 1;
-  }
+  };
+  for (const idx of abv) place(idx, idx === s.st?.index ? s.st : next.get(idx));
   if (pe >= 0) placeGap(offOf(s, rs) - offOf(s, pe));
 
   for (let i = rs; i < re; i++) {
@@ -997,30 +1020,24 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
     if (r) cur = moveInstanceAfter(cur, s.el, r.instance);
   }
 
-  let lastEnd = re;
-  for (const idx of blw) {
-    const r = next.get(idx);
-    if (!r) continue;
-    placeGap(offOf(s, idx) - offOf(s, lastEnd));
-    cur = moveInstanceAfter(cur, s.el, r.instance);
-    lastEnd = idx + 1;
-  }
+  pe = re;
+  for (const idx of blw) place(idx, next.get(idx));
 
   s.gs.length = gu;
   moveNodeBefore(s.el, s.es, cur ? cur.nextSibling : null);
 
-  applySpacers(s, offOf(s, firstIdx), offOf(s, lastEnd), totPx, rf);
-  s.rows = next;
+  applySpacers(s, offOf(s, firstIdx), offOf(s, pe), totPx, rf);
+  s.rm = next;
   s.ws = rs;
   s.we = re;
   syncInstances(s);
 
   if (s.me) {
-    s.me.syncObserved(s.d, Array.from(s.rows.values()), (deltaAbove) => {
-      if (s.dis || s.sus) return;
-      if (!s.pin && !s.sc) shiftScroll(s, deltaAbove);
+    s.me.syncObserved(s.d, [...s.rm.values()], (deltaAbove) => {
+      if (s.di || s.su) return;
+      if (!s.pi && !s.sc) shiftScroll(s, deltaAbove);
       reconcileViewport(s, true);
-      if (s.pin) scrollToBottom(s);
+      if (s.pi) scrollToBottom(s);
     }, () => s.ai);
   }
 }
@@ -1032,20 +1049,15 @@ function adoptSSR(
   seed: VirtualSeedV1 | undefined,
   stale: Node[],
 ): void {
-  const items = readItems(s);
-  s.items = items;
-  const tot = resolveTotal(s, items, seed?.total);
-  const ds = resolveStart(s, seed?.start ?? 0, tot);
-  s.tot = tot;
-  s.ds = ds;
-  s.me?.reset(tot, s.sp, s.rs);
+  const items = loadData(s, seed);
+  s.me?.reset(s.tt, s.sp, s.rs);
 
   const anchor = s.b.start;
   const endMarker = marker?.end ?? null;
   if (endMarker) stale.push(endMarker);
 
   if (s.gr && gridStrategy && anchor) {
-    [s.ss, s.es, s.rows, s.gw, s.lgw] = gridStrategy.adoptSSR(s.h, s.b, s.p, s.rs, s.cs, seed, s.el, anchor, endMarker, blockMeta, items, stale, s.am, s.ac);
+    [s.ss, s.es, s.rm, s.gw, s.lw] = gridStrategy.adoptSSR(s.h, s.b, s.p, s.rs, s.cs, seed, s.el, anchor, endMarker, blockMeta, items, stale, s.am, s.ac);
   } else {
     let fEnd: Element | null = null;
     let sStart: Comment | null = null;
@@ -1054,8 +1066,8 @@ function adoptSSR(
     for (let c = anchor?.nextSibling ?? null; c && c !== endMarker; c = c.nextSibling) {
       if (c.nodeType === 1) {
         const sp = (c as Element).getAttribute('data-wv-spacer');
-        if (sp === 'start' || sp === 'grid-start') s.ss = c as Element;
-        else if (sp === 'end' || sp === 'grid-end') s.es = fEnd = c as Element;
+        if (sp?.endsWith('start')) s.ss = c as Element;
+        else if (sp?.endsWith('end')) s.es = fEnd = c as Element;
         else if (sp === 'gap') s.gs.push(c as Element);
       } else if (c.nodeType === 8) {
         const d = (c as Comment).data;
@@ -1065,30 +1077,27 @@ function adoptSSR(
     }
 
     const hydrateRow = (g: number, val: unknown, known: boolean, start: Comment, end: Node | null): RenderedRow => {
-      const inst = s.h.$hydrate(s.el, blockMeta, { name: s.b.itemVar, value: val, parent: s.b.scope, known }, start, end);
+      const inst = s.h.$hydrate(s.el, blockMeta, mkScope(s, val, known), start, end);
       inst.parent = s.b.owner;
       return { index: g, key: extractItemKey(val, s.kp, g), instance: inst, element: firstRowElement(inst) };
     };
 
     if (sStart && sEnd && seed?.stickyIndex !== undefined) {
       const si = seed.stickyIndex;
-      const ls = s.sp ? si - ds : si;
-      const sv = ls >= 0 && ls < items.length ? items[ls] : undefined;
-      s.st = hydrateRow(si, sv, sv !== undefined, sStart, sEnd);
+      const has = hasItem(s, si);
+      s.st = hydrateRow(si, has ? itemAt(s, si) : undefined, has, sStart, sEnd);
       stale.push(sStart, sEnd);
     }
 
     const im = marker?.items ?? (EMPTY as unknown as Comment[]);
-    const ssrStart = seed?.start ?? ds;
+    const ssrStart = seed?.start ?? s.ds;
     for (let j = 0; j < im.length; j++) {
       const g = ssrStart + j;
-      const l = s.sp ? g - ds : g;
-      const has = l >= 0 && l < items.length;
-      const val = has ? items[l] : undefined;
+      const has = hasItem(s, g);
       if (!has) s.h.$hasUnknownScopes = true;
-      const row = hydrateRow(g, val, has, im[j], j + 1 < im.length ? im[j + 1] : (fEnd ?? endMarker));
+      const row = hydrateRow(g, has ? itemAt(s, g) : undefined, has, im[j], im[j + 1] ?? fEnd ?? endMarker);
       rowAria(s, row, g);
-      s.rows.set(g, row);
+      s.rm.set(g, row);
       stale.push(im[j]);
     }
     s.ws = ssrStart;
@@ -1099,13 +1108,13 @@ function adoptSSR(
   attach(s);
   detectPreActivation(s);
 
-  if (s.pin && relTop(s) > 2) s.pin = false;
+  if (s.pi && relTop(s) > 2) s.pi = false;
   reconcileViewport(s, true);
-  if (s.pin) scrollToBottom(s);
+  if (s.pi) scrollToBottom(s);
 }
 
 function syncData(s: VState): void {
-  if (s.dis) return;
+  if (s.di) return;
   const anchor = s.b.start;
   if (anchor && anchor.parentNode === s.el) {
     if (s.ss.parentNode !== s.el) moveNodeBefore(s.el, s.ss, anchor.nextSibling);
@@ -1113,20 +1122,17 @@ function syncData(s: VState): void {
   }
   if (!s.sr && s.h.isConnected) attach(s);
 
-  const items = readItems(s);
-  const prevItems = s.items;
-  const prevTot = s.tot;
+  const prevItems = s.it;
+  const prevTot = s.tt;
   const prevAk = s.ak;
   const prevAi = s.ai;
   const prevAo = s.me && prevAi >= 0 ? s.me.offsetOf(prevAi) : s.ao;
 
-  s.items = items;
-  const tot = resolveTotal(s, items);
-  const ds = resolveStart(s, 0, tot);
-  s.tot = tot;
-  s.ds = ds;
+  const items = loadData(s);
+  const tot = s.tt;
+  const ds = s.ds;
 
-  const del = reconcileLeasesOnData(s, items, ds, tot);
+  const del = reconcileLeasesOnData(s);
 
   if (s.me && (tot !== prevTot || (!s.sp && items !== prevItems))) {
     s.me.reset(tot, s.sp, s.rs, s.sp ? undefined : prevItems, s.sp ? undefined : items, s.kp);
@@ -1134,16 +1140,16 @@ function syncData(s: VState): void {
 
   let shiftPx = 0;
   if (!s.sp && !s.gr && prevAk !== undefined && prevAi >= 0 && items !== prevItems) {
-    const ni = findKey(s, prevAk, items);
+    const ni = findKey(s, prevAk);
     if (ni >= 0) {
       shiftPx = s.me ? s.me.offsetOf(ni) - prevAo : (ni - prevAi) * s.rs;
       s.ai = ni;
     }
   }
 
-  if (!s.gr && s.rows.size > 0) {
+  if (!s.gr && s.rm.size > 0) {
     const byKey = new Map<RepeatKey, RenderedRow>();
-    for (const r of s.rows.values()) byKey.set(r.key, r);
+    for (const r of s.rm.values()) byKey.set(r.key, r);
     const remapped = new Map<number, RenderedRow>();
     for (let i = 0; i < items.length && byKey.size > 0; i++) {
       const g = s.sp ? ds + i : i;
@@ -1158,14 +1164,14 @@ function syncData(s: VState): void {
     }
     for (const [k, r] of byKey) {
       if (s.sp && s.le.has(k)) remapped.set(r.index, r);
-      else s.h.$removeInstance(r.instance);
+      else rmInst(s, r.instance);
     }
-    s.rows = remapped;
+    s.rm = remapped;
   }
 
-  if (!s.pin) shiftScroll(s, shiftPx);
+  if (!s.pi) shiftScroll(s, shiftPx);
   reconcileViewport(s, true, true);
-  if (s.pin) scrollToBottom(s);
+  if (s.pi) scrollToBottom(s);
 
   if (del) recoverFocus(s, del.key, del.idx);
   if (s.sw && hasItem(s, s.sw.i)) {
@@ -1186,14 +1192,14 @@ function alignTop(off: number, sz: number, vh: number, align: string, cur: numbe
 }
 
 async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOptions = {}): Promise<boolean> {
-  if (s.dis || s.tot <= 0) return false;
+  if (s.di || s.tt <= 0) return false;
   const jid = ++s.sj;
-  const dead = (): boolean => s.dis || s.sj !== jid;
+  const dead = (): boolean => s.di || s.sj !== jid;
   cancelJump(s);
-  s.vis = true;
-  s.pend = false;
+  s.vi = true;
+  s.pd = false;
   refreshOrigin(s);
-  const ci = max(0, min(s.tot - 1, Math.floor(index)));
+  const ci = max(0, min(s.tt - 1, Math.floor(index)));
   const align = opts.align ?? 'nearest';
   const behavior = opts.behavior ?? 'auto';
 
@@ -1203,9 +1209,7 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
   const tot = totalPx(s);
   const nxt = alignTop(tOff, rSz, vh, align, logicalTop(s), max(0, tot - vh));
 
-  const railRes = s.rl && tot > SAFE_NATIVE_EXTENT_PX
-    ? s.rl.scrollToLogical(nxt, vh, tot, tOff, tOff + rSz)
-    : null;
+  const railRes = activeRail(s, tot)?.scrollToLogical(nxt, vh, tot, tOff, tOff + rSz) ?? null;
   const physTop = railRes ? railRes.physicalScrollTop : nxt;
   const effBeh: ScrollBehavior = railRes?.rebased ? 'instant' : behavior;
 
@@ -1225,11 +1229,11 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
     }
   }
 
-  if (s.p.an === ANCHOR_END) s.pin = ci === s.tot - 1;
+  if (s.p.an === ANCHOR_END) s.pi = ci === s.tt - 1;
   reconcileViewport(s, true);
 
   if (s.sp && !hasItem(s, ci)) {
-    const hi = min(s.tot, ci + 40);
+    const hi = min(s.tt, ci + 40);
     dispatchRange(s, ci, hi, ci, hi);
     const ok = await new Promise<boolean>((resolve) => { s.sw = { i: ci, r: resolve }; });
     if (!ok || dead()) return false;
@@ -1240,7 +1244,7 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
 
   if (s.me) {
     const ref = offOf(s, ci);
-    if (abs(ref - tOff) > 1 || !s.rows.has(ci)) {
+    if (abs(ref - tOff) > 1 || !s.rm.has(ci)) {
       writeTop(s, alignTop(ref, sizeOf(s, ci), vh, align, logicalTop(s), max(0, totalPx(s) - vh)));
       reconcileViewport(s, true);
       await s.h.$whenRendered();
@@ -1248,30 +1252,21 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
     }
   }
 
-  const row = s.rows.get(ci);
+  const row = s.rm.get(ci);
   if (opts.focus && row) focusRowElement(row.element, s.el);
   return Boolean(row);
 }
 
-function scrollToKey(s: VState, key: RepeatKey, opts?: VirtualScrollToOptions): Promise<boolean> {
-  if (!s.dis) {
-    for (const r of s.rows.values()) if (r.key === key) return scrollToIdx(s, r.index, opts);
-    const loc = findKey(s, key, s.items);
-    if (loc >= 0) return scrollToIdx(s, s.sp ? s.ds + loc : loc, opts);
-  }
-  return Promise.resolve(false);
-}
-
 function disposeState(s: VState): void {
-  if (s.dis) return;
-  s.dis = true;
+  if (s.di) return;
+  s.di = true;
   detach(s);
   s.me?.dispose();
   s.me = null;
   if (s.gr && gridStrategy) gridStrategy.dispose(s.el, s.gw);
-  s.rows.clear();
+  s.rm.clear();
   s.le.clear();
-  if (s.st) { s.h.$removeInstance(s.st.instance); s.st = null; }
+  if (s.st) { rmInst(s, s.st.instance); s.st = null; }
   s.pr?.remove(); s.pr = null;
   while (s.gs.length) s.gs.pop()!.remove();
   s.ss.remove();
@@ -1356,7 +1351,7 @@ function installVirtualRuntime(): void {
       if (!binding?.container || binding.container.nodeType !== 1) continue;
       const el = binding.container as HTMLElement;
       const st = createState(this, binding, plan, el, resolveAnc(plan, el, elements));
-      queueMicrotask(() => { if (!st.dis && this.isConnected) syncData(st); });
+      queueMicrotask(() => { if (!st.di && this.isConnected) syncData(st); });
     }
     return res;
   };
@@ -1384,19 +1379,17 @@ function installVirtualRuntime(): void {
     const idx = this.$pathIndex;
     const obs = this.$observableNames();
     const empty = () => ({ texts: [] as unknown[], attrs: [] as unknown[], conds: [] as unknown[], repeats: [] as RepeatBinding[] });
-    const bind = (path: string | undefined, rep: RepeatBinding): void => {
-      if (!path) return;
-      const dot = path.indexOf('.');
-      const root = dot < 0 ? path : path.slice(0, dot);
-      let b = obs.has(root) || this.$usesTemplateState(root)
-        ? (idx.get(root) ?? (idx.set(root, empty()), idx.get(root)!))
-        : (this.$wildcardBindings ??= empty());
-      if (!b.repeats.includes(rep)) b.repeats = [...b.repeats, rep];
-    };
     for (const s of states) {
-      bind(s.p.ct, s.b);
-      bind(s.p.st, s.b);
-      if (typeof s.p.cp === 'string') bind(s.p.cp, s.b);
+      for (const path of [s.p.ct, s.p.st, s.p.cp]) {
+        if (typeof path !== 'string') continue;
+        const dot = path.indexOf('.');
+        const root = dot < 0 ? path : path.slice(0, dot);
+        let b = obs.has(root) || this.$usesTemplateState(root)
+          ? idx.get(root)
+          : (this.$wildcardBindings ??= empty());
+        if (!b) idx.set(root, b = empty());
+        if (!b.repeats.includes(s.b)) b.repeats = [...b.repeats, s.b];
+      }
     }
   };
 
@@ -1417,8 +1410,8 @@ function installVirtualRuntime(): void {
   proto.connectedCallback = function (this: VirtualHostElement) {
     origConnected.call(this);
     hostStates.get(this)?.forEach((s) => {
-      if (s.sus && !s.dis) {
-        s.sus = false;
+      if (s.su && !s.di) {
+        s.su = false;
         attach(s);
         if (s.sv > 0) { writeTop(s, s.sv); if (relTop(s) > 0) s.sv = 0; }
         reconcileViewport(s, true);
@@ -1428,31 +1421,32 @@ function installVirtualRuntime(): void {
 
   proto.disconnectedCallback = function (this: VirtualHostElement) {
     hostStates.get(this)?.forEach((s) => {
-      if (!s.sus && !s.dis) { s.sus = true; s.sv = logicalTop(s, relTop(s) || s.lst); detach(s); }
+      if (!s.su && !s.di) { s.su = true; s.sv = logicalTop(s, relTop(s) || s.lt); detach(s); }
     });
     origDisconnected.call(this);
   };
 
-  const resolveTarget = (host: VirtualHostElement, target?: number | Element): VState | undefined => {
+  const jump = (host: VirtualHostElement, val: RepeatKey, byKey: boolean, opts?: VirtualScrollToOptions): Promise<boolean> => {
     const states = hostStates.get(host);
-    if (!states) return undefined;
-    let i = 0;
-    for (const s of states) {
-      if (target === undefined || (typeof target === 'number' ? i === target : s.el === target || s.anc === target)) return s;
-      i++;
+    if (states) {
+      let i = 0;
+      for (const s of states) {
+        const tgt = opts?.target;
+        if (tgt === undefined || (typeof tgt === 'number' ? i === tgt : s.el === tgt || s.an === tgt)) {
+          if (!byKey) return scrollToIdx(s, val as number, opts);
+          if (s.di) break;
+          for (const r of s.rm.values()) if (r.key === val) return scrollToIdx(s, r.index, opts);
+          const loc = findKey(s, val);
+          return loc >= 0 ? scrollToIdx(s, s.sp ? s.ds + loc : loc, opts) : Promise.resolve(false);
+        }
+        i++;
+      }
     }
-    return undefined;
+    return Promise.resolve(false);
   };
 
-  proto.$scrollToIndex = function (this: VirtualHostElement, index, opts) {
-    const target = resolveTarget(this, opts?.target);
-    return target ? scrollToIdx(target, index, opts) : Promise.resolve(false);
-  };
-
-  proto.$scrollToKey = function (this: VirtualHostElement, key, opts) {
-    const target = resolveTarget(this, opts?.target);
-    return target ? scrollToKey(target, key, opts) : Promise.resolve(false);
-  };
+  proto.$scrollToIndex = function (this: VirtualHostElement, index, opts) { return jump(this, index, false, opts); };
+  proto.$scrollToKey = function (this: VirtualHostElement, key, opts) { return jump(this, key, true, opts); };
 }
 
 installVirtualRuntime();

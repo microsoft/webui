@@ -897,30 +897,92 @@ test.describe('virtualization E2E', () => {
     expect(res.narrowOverlap).toBeLessThanOrEqual(1);
   });
 
-  test('virtual-scroll-root="window" refreshes list origin when above-the-list banner resizes dynamically', async ({ page }) => {
+  test('virtual-scroll-root="#id" and "window" refresh origin when preceding flow content resizes or toggles without scroll-time layout reads', async ({ page }) => {
     await page.goto('/virtualization/fixture.html');
     await page.waitForFunction(() => (document.querySelector('test-virtual-table') as any)?.$ready === true);
 
     const res = await page.evaluate(async () => {
       const host = document.querySelector('test-virtual-table') as HTMLElement;
       const root = host.shadowRoot as ShadowRoot;
+      const scroller = root.getElementById('table-scroll') as HTMLElement;
+      const tableBanner = root.querySelector('.table-banner') as HTMLElement;
+      const table = root.querySelector('table') as HTMLElement;
       const banner = root.querySelector('.win-banner') as HTMLElement;
       const winList = root.querySelector('.win-list') as HTMLElement;
       const waitFrames = async () => {
         await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
       };
 
-      // Bring the window-rooted list into view so IntersectionObserver marks it intersecting.
+      // 1a. With `overflow-anchor: none` on the shared fixed-height `#table-scroll` pane
+      // (so scrollTop stays pinned at 1440 with zero browser scroll events), growing,
+      // hiding, and inserting preceding flow content must still refresh origin and reconcile.
+      scroller.style.overflowAnchor = 'none';
+      scroller.scrollTop = 1440;
+      await waitFrames();
+      const idxBeforeGrow = Number(root.querySelector('tbody .trow')?.getAttribute('data-idx') ?? '-1');
+
+      tableBanner.style.height = '1400px';
+      await waitFrames();
+      const idxAfterGrow = Number(root.querySelector('tbody .trow')?.getAttribute('data-idx') ?? '-1');
+      const spacerAfterGrow = parseFloat((root.querySelector('tbody tr[data-wv-spacer="start"] > td') as HTMLElement).style.blockSize || '0');
+
+      // Collapsing preceding sibling via display: none (0x0) must also refresh origin immediately.
+      tableBanner.style.display = 'none';
+      await waitFrames();
+      const idxAfterCollapse = Number(root.querySelector('tbody .trow')?.getAttribute('data-idx') ?? '-1');
+      tableBanner.style.display = '';
+      tableBanner.style.height = '';
+      await waitFrames();
+
+      // Dynamically inserting a new preceding sibling directly into `#table-scroll` (e.g. <if> banner).
+      const dyn = document.createElement('div');
+      dyn.style.height = '1400px';
+      scroller.insertBefore(dyn, table);
+      await waitFrames();
+      const idxAfterInsert = Number(root.querySelector('tbody .trow')?.getAttribute('data-idx') ?? '-1');
+      dyn.remove();
+      await waitFrames();
+      const idxAfterRemove = Number(root.querySelector('tbody .trow')?.getAttribute('data-idx') ?? '-1');
+
+      // 1b. With default `overflow-anchor: auto`, Blink shifts scrollTop on banner growth;
+      // fresh s.oy keeps tbody anchored on the same rows instead of overshooting into blank space.
+      scroller.style.overflowAnchor = '';
+      scroller.scrollTop = 1440;
+      await waitFrames();
+      const idxAnchoredBefore = Number(root.querySelector('tbody .trow')?.getAttribute('data-idx') ?? '-1');
+      tableBanner.style.height = '1400px';
+      await waitFrames();
+      const idxAnchoredAfter = Number(root.querySelector('tbody .trow')?.getAttribute('data-idx') ?? '-1');
+      tableBanner.style.height = '';
+      await waitFrames();
+
+      // 2. Passive scrolling on outer `#table-scroll` and `window` must perform 0 layout/style reads.
+      let rectCalls = 0;
+      let styleCalls = 0;
+      const origRect = Element.prototype.getBoundingClientRect;
+      const origStyle = window.getComputedStyle;
+      Element.prototype.getBoundingClientRect = function (...args) { rectCalls++; return origRect.apply(this, args); };
+      window.getComputedStyle = function (...args: Parameters<typeof origStyle>) { styleCalls++; return origStyle.apply(this, args); };
+      try {
+        for (let i = 1; i <= 6; i++) {
+          scroller.scrollTop = i * 360;
+          await new Promise(r => requestAnimationFrame(r));
+        }
+        await waitFrames();
+      } finally {
+        Element.prototype.getBoundingClientRect = origRect;
+        window.getComputedStyle = origStyle;
+      }
+
+      // 3. `virtual-scroll-root="window"` refreshes origin when above-the-list banner resizes dynamically.
       const originBefore = winList.getBoundingClientRect().top + window.scrollY;
       window.scrollTo(0, originBefore);
       await waitFrames();
 
-      // Dynamically expand the banner above the list by +600px while the list remains intersecting.
       banner.style.height = '640px';
       await waitFrames();
 
       const originAfter = winList.getBoundingClientRect().top + window.scrollY;
-      // Scroll to row 25 relative to the new origin (25 * 40px = 1000px past list start).
       window.scrollTo(0, originAfter + 25 * 40);
       await waitFrames();
 
@@ -928,12 +990,32 @@ test.describe('virtualization E2E', () => {
       const row25Top = row25 ? row25.getBoundingClientRect().top : Number.NaN;
       const mountedCount = root.querySelectorAll('.wrow').length;
       return {
+        idxBeforeGrow,
+        idxAfterGrow,
+        spacerAfterGrow,
+        idxAfterCollapse,
+        idxAfterInsert,
+        idxAfterRemove,
+        idxAnchoredBefore,
+        idxAnchoredAfter,
+        rectCalls,
+        styleCalls,
         originDelta: originAfter - originBefore,
         hasRow25: row25 !== null,
         row25Top,
         mountedCount,
       };
     });
+
+    expect(res.idxBeforeGrow).toBeGreaterThanOrEqual(20);
+    expect(res.idxAfterGrow).toBe(0);
+    expect(res.spacerAfterGrow).toBe(0);
+    expect(res.idxAfterCollapse).toBeGreaterThanOrEqual(20);
+    expect(res.idxAfterInsert).toBe(0);
+    expect(res.idxAfterRemove).toBeGreaterThanOrEqual(20);
+    expect(Math.abs(res.idxAnchoredAfter - res.idxAnchoredBefore)).toBeLessThanOrEqual(4);
+    expect(res.rectCalls).toBe(0);
+    expect(res.styleCalls).toBe(0);
 
     expect(res.originDelta).toBeGreaterThanOrEqual(595);
     expect(res.hasRow25).toBe(true);
