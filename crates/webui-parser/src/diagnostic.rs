@@ -229,6 +229,10 @@ pub mod codes {
     pub const CONFLICTING_NATIVE_PROPERTY: &str = "conflicting-native-property";
     /// A scriptless component uses a client-only native property (such as `:indeterminate`) that has no SSR attribute.
     pub const SCRIPTLESS_CLIENT_PROPERTY: &str = "scriptless-client-property";
+    /// `<noscript>` appears inside a MathML `<annotation-xml>` whose `encoding`
+    /// attribute is dynamically bound, so its HTML vs MathML namespace cannot be
+    /// determined statically at compile time.
+    pub const DYNAMIC_ANNOTATION_XML_NOSCRIPT: &str = "dynamic-annotation-xml-noscript";
 }
 
 /// A build-time template-authoring diagnostic.

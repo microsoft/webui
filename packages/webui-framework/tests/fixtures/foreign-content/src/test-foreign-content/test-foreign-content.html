@@ -14,7 +14,14 @@
       <circle key="{{point.id}}" class="point" data-id="{{point.id}}" cx="{{point.x}}" cy="38" r="6"></circle>
     </for>
     <for id="shared-link" each="link in links" />
+    <for id="shared-noscript" each="item in noscriptItems" />
+    <noscript class="svg-noscript">
+      <g class="svg-noscript-group" w-ref="{svgNoscriptGroup}" @click="{clickSvgNoscript()}">
+        <text class="svg-noscript-label">{{label}}</text>
+      </g>
+    </noscript>
     <foreignObject x="4" y="52" width="190" height="35">
+      <noscript data-foreign-noscript><input name="density" value="docked"></noscript>
       <if condition="show"><if condition="show">
         <div class="foreign-html">{{label}}</div>
         <test-foreign-child label="{{label}}"></test-foreign-child>
@@ -24,6 +31,15 @@
   <div class="html-links">
     <for id="shared-link" each="link in links">
       <a key="{{link.id}}" href="{{link.href}}">{{link.label}}</a>
+    </for>
+  </div>
+  <div class="html-noscript-items">
+    <for id="shared-noscript" each="item in noscriptItems">
+      <noscript key="{{item.id}}" class="shared-noscript-item">
+        <g class="shared-svg-group" @click="{clickSharedSvg(item.id)}">
+          <text class="shared-svg-label">{{item.label}}</text>
+        </g>
+      </noscript>
     </for>
   </div>
   <math>
@@ -37,6 +53,9 @@
         <mglyph class="math-glyph"></mglyph>
       </if>
     </mtext>
+    <annotation-xml encoding="text&#47;html">
+      <noscript data-encoded-annotation-noscript><input name="encoded-fb" value="encoded-dead"></noscript>
+    </annotation-xml>
     <annotation-xml encoding="{{encoding}}">
       <if condition="show"><a class="annotation-link" href="#context">{{label}}</a></if>
     </annotation-xml>

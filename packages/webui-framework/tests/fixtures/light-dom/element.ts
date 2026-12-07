@@ -19,7 +19,15 @@ export class TestLightDom extends WebUIElement {
   }
 }
 
-export class TestLightChild extends WebUIElement {}
+export class TestLightChild extends WebUIElement {
+  @observable afterText = 'After';
+  @observable afterLabel = 'After fallback';
+  @observable clicks = 0;
+
+  bump(): void {
+    this.clicks += 1;
+  }
+}
 
 export class TestShadowOptIn extends WebUIElement {}
 

@@ -1005,6 +1005,12 @@ not a general alternative to declarative composition.
 
 ### Hydration entry point
 
+Keep `<noscript>` bodies as ordinary no-JavaScript fallback HTML, without
+client bindings or events. SSR preserves their markup for scripting-disabled
+documents, while compiled client templates strip `<noscript>` bodies to empty
+`<noscript></noscript>` placeholders (contributing zero fallback bytes,
+elements, bindings, or event targets). See [Hydration](/build/hydration).
+
 ```typescript
 // index.ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
