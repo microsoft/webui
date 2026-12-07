@@ -12767,7 +12767,7 @@ mod tests {
             .expect("registered component");
         assert_eq!(
             component.css_content.as_deref(),
-            Some(":host{padding:.5rem;color:var(--missing-token)}")
+            Some(":host{color:var(--missing-token);padding:.5rem}")
         );
         let analysis = comp_parser.token_analysis();
         let theme = webui_tokens::TokenFile {
@@ -12834,9 +12834,8 @@ mod tests {
             .find(|t| t.tag_name == "mini-box")
             .expect("mini-box artifact");
         assert!(
-            artifact
-                .template_json
-                .contains(".box{padding:0 .5rem;color:")
+            artifact.template_json.contains(".box{color:")
+                && artifact.template_json.contains("padding:0 .5rem}")
                 && !artifact.template_json.contains("/* strip */")
                 && !artifact.template_json.contains("0.5rem"),
             "expected minified style inside WebUI client template JSON, got: {}",

@@ -1713,7 +1713,7 @@ mod tests {
         let emitted_css = fs::read_to_string(link_out.path().join(href)).unwrap();
         assert_eq!(
             emitted_css,
-            "/*! @license MIT */:host([size=small]){padding:0 .5rem;color:#abc}"
+            "/*! @license MIT */:host([size=small]){color:#abc;padding:0 .5rem}"
         );
         let entry_raw: String = protocol
             .fragments
@@ -1761,7 +1761,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             style_proto.components.get("my-card").unwrap().css,
-            ":host([size=small]){padding:0 .5rem;color:#abc}"
+            ":host([size=small]){color:#abc;padding:0 .5rem}"
         );
 
         // Module mode
@@ -1795,7 +1795,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             module_proto.components.get("my-card").unwrap().css,
-            ":host([size=small]){padding:0 .5rem;color:#abc}"
+            ":host([size=small]){color:#abc;padding:0 .5rem}"
         );
     }
 }

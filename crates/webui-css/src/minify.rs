@@ -10,6 +10,12 @@
 //! `calc()`/math spacing, selector combinators, and CSS Nesting syntax.
 
 mod classify;
+mod colors;
+mod props;
+mod selectors;
+mod shorthands;
+mod structure;
+mod values;
 
 use crate::scan::{
     block_comment_end, css_escape_end, css_identifier_eq, find_css_line_comment_end, ident_end,
@@ -59,6 +65,16 @@ pub struct CssMinifyOptions {
     pub strip_zero_length_units: bool,
     /// Unquote attribute selector values that are already valid CSS identifiers (`[a="b"]` -> `[a=b]`).
     pub unquote_attr_selectors: bool,
+    /// Shorten colors (`rgb()`/`rgba()`/`hsl()`/`hsla()`, named <-> hex, static `color-mix(in srgb, ...)`, `background:0 0`).
+    pub shorten_colors: bool,
+    /// Apply Stage A value optimizations (time units, gradients, box collapse, `font-weight`, `flex`, `transition`, `url()` unquoting, quotes).
+    pub optimize_values: bool,
+    /// Apply Stage A selector optimizations (`::before` -> `:before`, single `:is(...)` unwrap, `@keyframes` `from`/`100%`).
+    pub optimize_selectors: bool,
+    /// Apply Stage B cascade-safe structural optimizations (empty rule drop, dedup, shorthand merging, rule & at-rule merging).
+    pub optimize_structure: bool,
+    /// Apply Stage C canonical selector-list and cascade-safe declaration sorting for Brotli compression.
+    pub sort_declarations: bool,
 }
 
 impl Default for CssMinifyOptions {
@@ -71,11 +87,27 @@ impl Default for CssMinifyOptions {
             shorten_hex_colors: true,
             strip_zero_length_units: true,
             unquote_attr_selectors: true,
+            shorten_colors: true,
+            optimize_values: true,
+            optimize_selectors: true,
+            optimize_structure: true,
+            sort_declarations: true,
         }
     }
 }
 
-/// Minify CSS source in a single iterative lexical pass.
+impl CssMinifyOptions {
+    fn needs_pass2(&self) -> bool {
+        self.shorten_colors
+            || self.optimize_values
+            || self.optimize_selectors
+            || self.optimize_structure
+            || self.sort_declarations
+    }
+}
+
+/// Minify CSS source in a single iterative lexical pass followed by optional
+/// cascade-safe value, structural, and canonical ordering passes.
 #[must_use]
 pub fn minify_css(source: &str, options: CssMinifyOptions) -> String {
     let mut output = String::with_capacity(source.len());
@@ -87,8 +119,19 @@ pub fn minify_css(source: &str, options: CssMinifyOptions) -> String {
 /// when sufficient capacity is already present.
 pub fn minify_css_into(source: &str, options: CssMinifyOptions, output: &mut String) {
     output.reserve(source.len());
-    let mut minifier = CssMinifier::new(source, options, output);
+    if !options.needs_pass2() {
+        let mut minifier = CssMinifier::new(source, options, output);
+        minifier.run();
+        return;
+    }
+
+    let mut pass1 = String::with_capacity(source.len());
+    let mut minifier = CssMinifier::new(source, options, &mut pass1);
     minifier.run();
+
+    if !structure::optimize_pass2_into(&pass1, options, output) {
+        output.push_str(&pass1);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

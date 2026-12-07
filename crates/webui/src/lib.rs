@@ -4689,7 +4689,7 @@ mod tests {
             .expect("my-card css file");
         assert_eq!(
             card_out,
-            "/*! @license MIT */:host([size=small]){padding:0 .5rem;color:#abc}"
+            "/*! @license MIT */:host([size=small]){color:#abc;padding:0 .5rem}"
         );
         let unminified_card_file = unminified_link
             .css_files
@@ -4724,7 +4724,7 @@ mod tests {
             .unwrap();
         let rendered = writer.buf;
         assert!(
-            rendered.contains("<style>body{margin:0 .5rem;color:teal}</style>"),
+            rendered.contains("<style>body{color:teal;margin:0 .5rem}</style>"),
             "expected minified inline style in SSR output, got:\n{rendered}"
         );
 
@@ -4740,7 +4740,7 @@ mod tests {
                 .components
                 .get("my-card")
                 .map(|c| c.css.as_str()),
-            Some(":host([size=small]){padding:0 .5rem;color:#abc}")
+            Some(":host([size=small]){color:#abc;padding:0 .5rem}")
         );
 
         // 3. Module mode: CSS is minified before module delivery.
@@ -4755,7 +4755,7 @@ mod tests {
                 .components
                 .get("my-card")
                 .map(|c| c.css.as_str()),
-            Some(":host([size=small]){padding:0 .5rem;color:#abc}")
+            Some(":host([size=small]){color:#abc;padding:0 .5rem}")
         );
 
         // 4. Bundled Light CSS (`--css-bundle` + `--minify`): chunks concatenate minified CSS.
