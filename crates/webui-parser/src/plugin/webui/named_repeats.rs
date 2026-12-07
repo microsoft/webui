@@ -737,7 +737,9 @@ mod tests {
         assert_eq!(svg_block.event_targets, [2]);
         assert_eq!(svg_block.refs, [("grp".to_string(), 2)]);
 
-        let plan = super::super::hydration_reads::compile("shared-noscript", &meta).unwrap();
+        let plan = super::super::hydration_reads::compile("shared-noscript", &meta)
+            .unwrap()
+            .plan;
         let event_roots: Vec<_> = plan
             .roots
             .iter()
