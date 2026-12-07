@@ -34,24 +34,15 @@ export function ensureVirtualBaseCss(node: Node): void {
   if (!doc) return;
   const root = rootNodeFor(node);
   const isDoc = root.nodeType === 9;
-  const isShadow = root.nodeType === 11 && Boolean((root as ShadowRoot).host);
   // Detached client staging roots (DocumentFragment / staging element) are not
   // cached so CSS installs once the list attaches to its real Document/ShadowRoot.
-  if (!isDoc && !isShadow) return;
+  if (!isDoc && !(root.nodeType === 11 && (root as ShadowRoot).host)) return;
   if (styledRoots.has(root)) return;
   styledRoots.add(root);
 
-  if (isDoc) {
-    if (doc.querySelector('style[data-webui-render-policy],style[data-webui-resource="webui-virtual-ssr"]')) {
-      return;
-    }
-    const target = doc.head ?? doc.documentElement;
-    if (target) appendBaseStyle(doc, target);
-    return;
-  }
-  const sr = root as ShadowRoot;
-  if (sr.querySelector('style[data-webui-resource="webui-virtual-ssr"]')) return;
-  if ('adoptedStyleSheets' in sr && typeof CSSStyleSheet === 'function') {
+  const sel = 'style[data-webui-resource="webui-virtual-ssr"]';
+  if ((root as ParentNode).querySelector(isDoc ? `style[data-webui-render-policy],${sel}` : sel)) return;
+  if (!isDoc && 'adoptedStyleSheets' in root && typeof CSSStyleSheet === 'function') {
     try {
       let sheet = sharedSheets.get(doc);
       if (!sheet) {
@@ -59,18 +50,15 @@ export function ensureVirtualBaseCss(node: Node): void {
         sheet.replaceSync(VIRTUAL_BASE_CSS);
         sharedSheets.set(doc, sheet);
       }
-      if (!sr.adoptedStyleSheets.includes(sheet)) {
-        sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, sheet];
-      }
+      const sr = root as ShadowRoot;
+      if (!sr.adoptedStyleSheets.includes(sheet)) sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, sheet];
       return;
     } catch {
       // Fall back to <style> element.
     }
   }
-  appendBaseStyle(doc, sr);
-}
-
-function appendBaseStyle(doc: Document, target: ParentNode): void {
+  const target = isDoc ? (doc.head ?? doc.documentElement) : (root as ParentNode);
+  if (!target) return;
   const style = doc.createElement('style');
   style.setAttribute('data-webui-resource', 'webui-virtual-ssr');
   style.setAttribute('data-webui-strategy', 'style');
@@ -182,13 +170,13 @@ export function extractItemKey(
   return fallbackIndex;
 }
 
-const ARIA_BITS: Record<string, number> = {
-  setsize: 1, posinset: 2, colindex: 4, rowindex: 8,
-};
+const ARIA_ATTRS = ['aria-setsize', 'aria-posinset', 'aria-colindex', 'aria-rowindex'] as const;
 
 function ariaBit(n: string, p?: boolean): number {
   const l = n.toLowerCase();
-  return l.startsWith('aria') ? ARIA_BITS[l[4] === '-' ? l.slice(5) : p ? l.slice(4) : ''] || 0 : 0;
+  const k = p && l.startsWith('aria') && l[4] !== '-' ? `aria-${l.slice(4)}` : l;
+  const i = ARIA_ATTRS.indexOf(k as (typeof ARIA_ATTRS)[number]);
+  return i >= 0 ? 1 << i : 0;
 }
 
 /**
@@ -211,14 +199,9 @@ export function detectAuthoredAriaPosMask(
   let m = 0;
   if (hasDoc && h) {
     const l = h.toLowerCase();
-    if (l.includes('aria-setsize') || l.includes('aria-posinset') || l.includes('aria-colindex') || l.includes('aria-rowindex')) {
+    if (ARIA_ATTRS.some((n) => l.includes(n))) {
       const root = getTemplateFragment(meta).firstElementChild;
-      if (root) {
-        if (root.hasAttribute('aria-setsize')) m |= 1;
-        if (root.hasAttribute('aria-posinset')) m |= 2;
-        if (root.hasAttribute('aria-colindex')) m |= 4;
-        if (root.hasAttribute('aria-rowindex')) m |= 8;
-      }
+      if (root) for (let i = 0; i < 4; i++) if (root.hasAttribute(ARIA_ATTRS[i])) m |= 1 << i;
     }
   }
   const { a, ag } = meta;
@@ -284,28 +267,19 @@ export function setRowAriaPosition(
 }
 
 export function resolveNonNegativeInt(value: unknown, fallback: number): number {
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.floor(value);
-  if (typeof value === 'string') {
-    const parsed = Number(value.trim());
-    if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
-  }
-  return fallback;
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : -1;
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
 export function readSeedId(anchor: Comment | null, endMarker: Comment | null): number | null {
-  if (!anchor) return null;
-  for (let c = anchor.nextSibling; c && c !== endMarker; c = c.nextSibling) {
-    if (c.nodeType === 1) {
-      const el = c as Element;
-      const sp = el.getAttribute('data-wv-spacer');
-      if (sp === 'start' || sp === 'grid-start') {
-        const raw = el.getAttribute('data-wv-seed');
-        if (raw !== null) {
-          const parsed = Number(raw);
-          if (Number.isInteger(parsed) && parsed >= 0) return parsed;
-        }
-        return null;
-      }
+  for (let c = anchor?.nextSibling ?? null; c && c !== endMarker; c = c.nextSibling) {
+    if (c.nodeType !== 1) continue;
+    const el = c as Element;
+    const sp = el.getAttribute('data-wv-spacer');
+    if (sp === 'start' || sp === 'grid-start') {
+      const raw = el.getAttribute('data-wv-seed');
+      const n = raw !== null ? Number(raw) : -1;
+      return Number.isInteger(n) && n >= 0 ? n : null;
     }
   }
   return null;
@@ -343,25 +317,20 @@ export function announcePolite(doc: Document, message: string): void {
 }
 
 export function focusRowElement(el: Element | null, fallbackContainer: HTMLElement): void {
-  const target = el as HTMLElement | null;
-  if (target) {
-    if (target.hasAttribute('tabindex') || (typeof target.tabIndex === 'number' && target.tabIndex >= 0)) {
-      target.focus({ preventScroll: true });
-      return;
-    }
-    const focusable = target.querySelector<HTMLElement>(
-      'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])',
-    );
-    if (focusable) {
-      focusable.focus({ preventScroll: true });
-      return;
-    }
-    if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
-    target.focus({ preventScroll: true });
-    return;
+  const ok = (x: HTMLElement): boolean => x.hasAttribute('tabindex') || x.tabIndex >= 0;
+  let t = el as HTMLElement | null;
+  if (t && !ok(t)) {
+    t = t.querySelector<HTMLElement>(
+      'a[href],:is(button,input,select,textarea):not([disabled]),[tabindex]:not([tabindex="-1"])',
+    ) ?? t;
   }
-  if (!fallbackContainer.hasAttribute('tabindex')) fallbackContainer.setAttribute('tabindex', '-1');
-  fallbackContainer.focus({ preventScroll: true });
+  t ??= fallbackContainer;
+  if (!ok(t)) t.setAttribute('tabindex', '-1');
+  t.focus({ preventScroll: true });
+}
+
+function isPopOpen(el: Element): boolean {
+  try { return el.matches(':popover-open'); } catch { return false; }
 }
 
 /** Iteratively inspect `el` and any open descendant ShadowRoots for active popovers or dialogs. */
@@ -369,28 +338,14 @@ export function hasOpenPopoverOrDialog(el: Element): boolean {
   const stack: Element[] = [el];
   while (stack.length > 0) {
     const cur = stack.pop()!;
-    try {
-      if (cur.matches(':popover-open')) return true;
-    } catch {
-      // Ignore engines lacking :popover-open.
-    }
-    if (cur.localName === 'dialog' && (cur as HTMLDialogElement).open) return true;
+    if (isPopOpen(cur) || (cur.localName === 'dialog' && (cur as HTMLDialogElement).open)) return true;
     const targetId = cur.getAttribute('popovertarget');
     if (targetId) {
       const root = rootNodeFor(cur) as Document | ShadowRoot;
       const pop = typeof root.getElementById === 'function' ? root.getElementById(targetId) : null;
-      if (pop) {
-        try {
-          if (pop.matches(':popover-open')) return true;
-        } catch {
-          // Ignore.
-        }
-      }
+      if (pop && isPopOpen(pop)) return true;
     }
-    const sr = cur.shadowRoot;
-    if (sr) {
-      for (let c = sr.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
-    }
+    for (let c = cur.shadowRoot?.firstElementChild ?? null; c; c = c.nextElementSibling) stack.push(c);
     for (let c = cur.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
   }
   return false;

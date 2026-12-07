@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { expect, test } from '@playwright/test';
+import { chromium, expect, test } from '@playwright/test';
 import type {
   TestVirtualChat,
   TestVirtualFixed,
@@ -125,6 +125,91 @@ test.describe('virtualization E2E', () => {
     expect(jumped.focused).toBe(true);
     expect(jumped.okSecond).toBe(true);
     expect(jumped.pure320Present).toBe(true);
+  });
+
+  test('smooth $scrollToIndex/$scrollToKey waits for scroll settlement before focusing and handles cancellation', async ({ baseURL }) => {
+    const smoothBrowser = await chromium.launch({
+      args: ['--enable-blink-features=DeclarativeCSSModules', '--enable-smooth-scrolling'],
+    });
+    try {
+      const page = await smoothBrowser.newPage({ baseURL });
+      await page.goto('/virtualization/fixture.html');
+      await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+
+      const res = await page.evaluate(async () => {
+        const host = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+        const root = host.shadowRoot!;
+        const vp = root.querySelector('.vp') as HTMLElement;
+
+        // 1. Distant smooth jump with focus: starts asynchronously (scrollTop stays 0 initially),
+        // waits until row 420 enters the window, transfers focus to row 420, and resolves true.
+        vp.scrollTop = 0;
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const jump420 = host.$scrollToKey('item-420', { align: 'center', behavior: 'smooth', focus: true });
+        const topImmediately = vp.scrollTop;
+        const ok = await jump420;
+        const row420 = vp.querySelector('.row[data-idx="420"]');
+        const focused420 = root.activeElement === row420;
+        const topAfter420 = vp.scrollTop;
+
+        // 2. Superseded smooth jump: starting a second jump mid-flight cancels the first (false) and focuses the second.
+        const p1 = host.$scrollToIndex(20, { align: 'start', behavior: 'smooth', focus: true });
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const p2 = host.$scrollToIndex(260, { align: 'center', behavior: 'smooth', focus: true });
+        const [firstOk, secondOk] = await Promise.all([p1, p2]);
+        const row260 = vp.querySelector('.row[data-idx="260"]');
+        const focused260 = root.activeElement === row260;
+
+        // 3. User wheel interruption mid-flight: cancels smooth jump (false) without stealing focus to the container.
+        const p3 = host.$scrollToIndex(5, { align: 'start', behavior: 'smooth', focus: true });
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 20, bubbles: true, cancelable: true }));
+        const abortedOk = await p3;
+        const focusedAfterAbort = root.activeElement === vp;
+
+        // 4. External script interruption mid-flight: snapping scrollTop away cancels without stealing focus.
+        const p4 = host.$scrollToIndex(480, { align: 'start', behavior: 'smooth', focus: true });
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        vp.scrollTop = 0;
+        const scriptAbortOk = await p4;
+        const focusedAfterScriptAbort = root.activeElement === vp;
+
+        return {
+          topImmediately,
+          ok,
+          has420: row420 !== null,
+          focused420,
+          topAfter420,
+          firstOk,
+          secondOk,
+          has260: row260 !== null,
+          focused260,
+          abortedOk,
+          focusedAfterAbort,
+          scriptAbortOk,
+          focusedAfterScriptAbort,
+        };
+      });
+
+      expect(res.topImmediately).toBe(0);
+      expect(res.ok).toBe(true);
+      expect(res.has420).toBe(true);
+      expect(res.focused420).toBe(true);
+      expect(res.topAfter420).toBeGreaterThan(15_000);
+
+      expect(res.firstOk).toBe(false);
+      expect(res.secondOk).toBe(true);
+      expect(res.has260).toBe(true);
+      expect(res.focused260).toBe(true);
+
+      expect(res.abortedOk).toBe(false);
+      expect(res.focusedAfterAbort).toBe(false);
+
+      expect(res.scriptAbortOk).toBe(false);
+      expect(res.focusedAfterScriptAbort).toBe(false);
+    } finally {
+      await smoothBrowser.close();
+    }
   });
 
   test('preserves focus lease across scroll-away and recovers focus on confirmed deletion', async ({ page }) => {
