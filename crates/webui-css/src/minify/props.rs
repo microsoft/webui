@@ -39,7 +39,7 @@ const GROUP_WHITE_SPACE: u64 = 1 << 25;
 const GROUP_TEXT_BOX: u64 = 1 << 26;
 const GROUP_OVERSCROLL: u64 = 1 << 27;
 const GROUP_CONTAIN_INTRINSIC: u64 = 1 << 28;
-const GROUP_BORDER_IMAGE: u64 = 1 << 29;
+pub(super) const GROUP_BORDER_IMAGE: u64 = 1 << 29;
 const GROUP_POSITION: u64 = 1 << 30;
 const GROUP_TRANSFORM: u64 = 1 << 31;
 const GROUP_DISPLAY: u64 = 1 << 32;
@@ -76,10 +76,10 @@ pub(super) fn property_overlap_mask(prop: &str) -> u64 {
     if base == "border-radius" || (base.starts_with("border-") && base.ends_with("-radius")) {
         return GROUP_BORDER_RADIUS;
     }
-    if base == "border-image" || base.starts_with("border-image-") {
+    if base == "border-image" || base.starts_with("border-image-") || base == "border" {
         return GROUP_BORDER | GROUP_BORDER_IMAGE;
     }
-    if base == "border" || base.starts_with("border-") {
+    if base.starts_with("border-") {
         return GROUP_BORDER;
     }
     if base == "background" || base.starts_with("background-") {
@@ -193,6 +193,9 @@ pub(super) fn properties_overlap(a: &str, b: &str) -> bool {
     }
     let ma = property_overlap_mask(a);
     let mb = property_overlap_mask(b);
+    if ma == GROUP_ALL || mb == GROUP_ALL {
+        return true;
+    }
     (ma & mb) != 0
 }
 
@@ -321,6 +324,12 @@ fn has_progressive_unit_or_keyword(value: &str) -> bool {
         "svb",
         "lvi",
         "lvb",
+        "dvmin",
+        "dvmax",
+        "svmin",
+        "svmax",
+        "lvmin",
+        "lvmax",
         "cqw",
         "cqh",
         "cqi",

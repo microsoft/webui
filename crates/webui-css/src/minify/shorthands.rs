@@ -6,9 +6,9 @@
 
 use super::props::{
     contains_ascii_ci, is_css_wide_keyword, is_progressive_fallback_pair, properties_overlap,
-    property_overlap_mask, GROUP_BORDER, GROUP_BORDER_RADIUS, GROUP_CONTAINER, GROUP_GAP,
-    GROUP_GRID, GROUP_INSET, GROUP_MARGIN, GROUP_OVERFLOW, GROUP_PADDING, GROUP_PLACE,
-    GROUP_SCROLL_MARGIN, GROUP_SCROLL_PADDING,
+    property_overlap_mask, strip_vendor_prefix, GROUP_BORDER, GROUP_BORDER_IMAGE,
+    GROUP_BORDER_RADIUS, GROUP_CONTAINER, GROUP_GAP, GROUP_GRID, GROUP_INSET, GROUP_MARGIN,
+    GROUP_OVERFLOW, GROUP_PADDING, GROUP_PLACE, GROUP_SCROLL_MARGIN, GROUP_SCROLL_PADDING,
 };
 use super::values::collapse_box_tokens;
 
@@ -481,6 +481,18 @@ fn merge_border_shorthand<'a>(decls: &mut Vec<Decl<'a>>) {
     ) else {
         return;
     };
+    // The `border` shorthand resets `border-image` to `none`, unlike its
+    // width/style/color longhands; abort if any earlier `border-image*` exists.
+    let Some(&max_idx) = indices.iter().max() else {
+        return;
+    };
+    let has_earlier_border_image = decls[..max_idx].iter().any(|d| {
+        (property_overlap_mask(&d.prop) & GROUP_BORDER_IMAGE) != 0
+            && strip_vendor_prefix(&d.prop) != "border"
+    });
+    if has_earlier_border_image {
+        return;
+    }
     let merged = Decl {
         prop: Cow::Borrowed("border"),
         value: Cow::Owned(format!(
@@ -526,7 +538,6 @@ fn sort_declarations_small<'a>(decls: &mut Vec<Decl<'a>>) {
         let mi = masks[i];
         for j in (i + 1)..n {
             let overlaps = ((mi & masks[j]) != 0)
-                || (mi == 0 && masks[j] == 0 && properties_overlap(&decls[i].prop, &decls[j].prop))
                 || ((mi == 0 || masks[j] == 0)
                     && properties_overlap(&decls[i].prop, &decls[j].prop));
             if overlaps {

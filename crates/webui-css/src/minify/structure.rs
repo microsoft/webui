@@ -10,7 +10,7 @@ use super::classify::{
     is_conditional_group_at_rule, is_declaration_start, is_declarations_only_at_rule,
     is_keyframes_at_rule, skip_lookahead_trivia,
 };
-use super::props::{properties_overlap, property_overlap_mask, strip_vendor_prefix};
+use super::props::{properties_overlap, property_overlap_mask, strip_vendor_prefix, GROUP_ALL};
 use super::selectors::{
     canonicalize_selector_list, has_unmergeable_selector_pseudo, optimize_selector,
     push_ascii_lower,
@@ -719,6 +719,8 @@ fn merge_adjacent_at_blocks<'a>(
 struct RuleMeta {
     mask: u64,
     unmasked_bloom: u64,
+    has_all: bool,
+    has_standard: bool,
     body_hash: u64,
     unmergeable_sel: bool,
 }
@@ -726,12 +728,20 @@ struct RuleMeta {
 fn compute_rule_meta(block: &Block<'_>) -> RuleMeta {
     let mut mask = 0u64;
     let mut unmasked_bloom = 0u64;
+    let mut has_all = false;
+    let mut has_standard = false;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for item in &block.items {
         let RuleItem::Decl(d) = item else {
             continue;
         };
+        if !d.is_custom {
+            has_standard = true;
+        }
         let m = property_overlap_mask(&d.prop);
+        if m == GROUP_ALL {
+            has_all = true;
+        }
         if m == 0 {
             let key = if d.is_custom {
                 d.prop.as_ref()
@@ -760,6 +770,8 @@ fn compute_rule_meta(block: &Block<'_>) -> RuleMeta {
     RuleMeta {
         mask,
         unmasked_bloom,
+        has_all,
+        has_standard,
         body_hash: h,
         unmergeable_sel,
     }
@@ -779,6 +791,9 @@ fn rules_are_property_disjoint(
     b: &[RuleItem<'_>],
     meta_b: RuleMeta,
 ) -> bool {
+    if (meta_a.has_all && meta_b.has_standard) || (meta_b.has_all && meta_a.has_standard) {
+        return false;
+    }
     if (meta_a.mask & meta_b.mask) != 0 {
         return false;
     }

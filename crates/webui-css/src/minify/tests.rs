@@ -468,6 +468,64 @@ fn stage_b_and_c_merge_safely_and_preserve_modern_css_invariants() {
 }
 
 #[test]
+fn review_regressions_all_border_image_flex_utf8_has_and_viewport_units() {
+    // 1. `all` overlaps every standard property in declaration sorting and rule merging,
+    //    while leaving custom properties independent.
+    assert_minifies_and_idempotent(
+        ".a { color: red; all: initial; }",
+        ".a{color:red;all:initial}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b { all: initial; } .a { z-index: 1; }",
+        ".a{color:red}.b{all:initial}.a{z-index:1}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { --x: 1; } .b { all: initial; } .a { --y: 2; }",
+        ".a{--x:1;--y:2}.b{all:initial}",
+    );
+
+    // 2. Earlier `border-image` prevents merging `border-width/style/color` into `border`,
+    //    because the `border` shorthand resets `border-image` to `none`.
+    assert_minifies_and_idempotent(
+        ".a { border-image: url(x.png) 30; border-width: 1px; border-style: solid; border-color: red; }",
+        ".a{border-image:url(x.png) 30;border-width:1px;border-style:solid;border-color:red}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { border-width: 1px; border-style: solid; border-color: red; }",
+        ".a{border:1px solid red}",
+    );
+
+    // 3. Only `flex: 1 1 0%` collapses to `flex:1`; `0px` and `0` bases remain distinct.
+    assert_minifies_and_idempotent(
+        ".a { flex: 1 1 0%; } .b { flex: 1 1 0px; } .c { flex: 1 1 0; }",
+        ".a{flex:1}.b{flex:1 1 0px}.c{flex:1 1 0}",
+    );
+
+    // 4. Non-ASCII pseudo names and gradient tokens never panic on UTF-8 slicing boundaries.
+    assert_minifies_and_idempotent(
+        ".a, :is(:a💩💩) { color: red; }",
+        ".a,:is(:a💩💩){color:red}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { background-image: linear-gradient(💩, red, white); }",
+        ".a{background-image:linear-gradient(💩,red,#fff)}",
+    );
+
+    // 5. `:is(:has(...))` preserves the forgiving selector boundary (never unwrapped).
+    assert_minifies_and_idempotent(
+        ".a, :is(:has(.b)) { color: red; }",
+        ".a,:is(:has(.b)){color:red}",
+    );
+
+    // 6. Full viewport min/max unit family preserves preceding `100vh` fallbacks.
+    for unit in ["svmin", "svmax", "lvmin", "lvmax", "dvmin", "dvmax"] {
+        let input = format!(".a {{ height: 100vh; height: 100{unit}; }}");
+        let expected = format!(".a{{height:100vh;height:100{unit}}}");
+        assert_minifies_and_idempotent(&input, &expected);
+    }
+}
+
+#[test]
 fn minify_css_into_reuses_buffer_and_never_panics_on_malformed_input() {
     let mut buf = String::with_capacity(64);
     minify_css_into(".a { color: red; }", CssMinifyOptions::default(), &mut buf);

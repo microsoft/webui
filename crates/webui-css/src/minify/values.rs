@@ -517,13 +517,15 @@ fn optimize_linear_gradient(inner: &str, repeating: bool) -> String {
             parts[0] = "270deg".to_string();
             true
         } else {
-            first.len() >= 3
-                && (first[..3].eq_ignore_ascii_case("to ")
-                    || first.ends_with("deg")
-                    || first.ends_with("rad")
-                    || first.ends_with("grad")
-                    || first.ends_with("turn")
-                    || first.starts_with("in "))
+            first
+                .as_bytes()
+                .get(..3)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"to "))
+                || first.ends_with("deg")
+                || first.ends_with("rad")
+                || first.ends_with("grad")
+                || first.ends_with("turn")
+                || first.starts_with("in ")
         };
 
     if !repeating {
@@ -596,7 +598,7 @@ fn optimize_flex_value(value: String) -> String {
         ["1", "1", "auto"] => "auto".to_string(),
         ["0", "0", "auto"] => "none".to_string(),
         ["0", "1", "auto"] => "initial".to_string(),
-        ["1", "1", "0%"] | ["1", "1", "0px"] | ["1", "1", "0"] => "1".to_string(),
+        ["1", "1", "0%"] => "1".to_string(),
         _ => value,
     }
 }
