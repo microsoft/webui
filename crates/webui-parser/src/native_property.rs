@@ -59,23 +59,6 @@ pub(crate) fn is_blocked_complex_property(name: &str) -> bool {
         || (name.len() >= 2 && name.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
 }
 
-/// Fast ASCII case-insensitive scan for client-only `:indeterminate` bindings
-/// so builds without events or primed properties skip read-plan compilation.
-pub(crate) fn contains_primed_native_property(html: &str) -> bool {
-    const NEEDLE: &[u8] = b":indeterminate";
-    let bytes = html.as_bytes();
-    let mut cursor = 0;
-    while let Some(offset) = html[cursor..].find(':') {
-        let start = cursor + offset;
-        let end = start + NEEDLE.len();
-        if end <= bytes.len() && bytes[start..end].eq_ignore_ascii_case(NEEDLE) {
-            return true;
-        }
-        cursor = start + 1;
-    }
-    false
-}
-
 /// Resolve an authored `:prop` binding on a native HTML element.
 ///
 /// Returns `None` when `prop_name` is not an allowed live DOM property on
@@ -273,19 +256,6 @@ mod tests {
         assert_eq!(resolve_native_property("textarea", "checked"), None);
         assert_eq!(resolve_native_property("input", "selected"), None);
         assert_eq!(resolve_native_property("option", "checked"), None);
-    }
-
-    #[test]
-    fn detects_primed_native_properties_case_insensitively() {
-        assert!(contains_primed_native_property(
-            r#"<input type="checkbox" :indeterminate="{{mixed}}" />"#
-        ));
-        assert!(contains_primed_native_property(
-            r#"<input type="checkbox" :INDETERMINATE="{{mixed}}" />"#
-        ));
-        assert!(!contains_primed_native_property(
-            r#"<div style="color: red"><input :value="{{name}}" /></div>"#
-        ));
     }
 
     #[test]

@@ -170,6 +170,8 @@ export interface TemplateMeta extends TemplateBlockMeta {
   re?: [string, string, CompiledEventArgs][];
   /** Component-level state roots referenced by template bindings. */
   tr?: string[];
+  /** Descendant state roots captured from bootstrap for client-created children (`1` forwards all bootstrap keys). */
+  ds?: readonly string[] | 1;
   /** Shared reactive root for a compiler-proven fully covered flat section. */
   rp?: string;
   /** Observed host attributes index-aligned with `tr`; omitted for derived names. */
