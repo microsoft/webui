@@ -24,10 +24,11 @@ use crate::scan::{
 };
 use classify::{
     hex_pair_eq, is_conditional_group_at_rule, is_css_length_unit, is_declaration_start,
-    is_declarations_only_at_rule, is_keyframes_at_rule, is_math_fn, is_nth_fn, is_plain_css_ident,
-    is_preserve_units_fn, is_selector_fn, is_var_fn, scan_number_parts, skip_lookahead_trivia,
-    tokens_would_merge, NumberParts,
+    is_declarations_only_at_rule, is_keyframes_at_rule, is_length_fn, is_math_fn, is_nth_fn,
+    is_plain_css_ident, is_preserve_units_fn, is_selector_fn, is_var_fn, scan_number_parts,
+    skip_lookahead_trivia, tokens_would_merge, NumberParts,
 };
+use props::{zero_length_mode, ZeroLengthMode};
 
 /// How a custom comment classifier instructs the minifier to handle a comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +153,7 @@ struct BlockFrame {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParenKind {
     Normal,
+    LengthFn,
     Math,
     Var,
     Selector,
@@ -250,7 +252,7 @@ struct CssMinifier<'a, 'out> {
     stmt: StmtKind,
     at_rule_name: &'a str,
     is_custom_prop: bool,
-    current_prop_preserves_zero: bool,
+    current_prop_zero_len: ZeroLengthMode,
     custom_prop_has_token: bool,
     custom_prop_saw_ws: bool,
     has_stmt_content: bool,
@@ -276,7 +278,7 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
             stmt: StmtKind::Start,
             at_rule_name: "",
             is_custom_prop: false,
-            current_prop_preserves_zero: false,
+            current_prop_zero_len: ZeroLengthMode::None,
             custom_prop_has_token: false,
             custom_prop_saw_ws: false,
             has_stmt_content: false,
@@ -452,9 +454,24 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
         }
     }
 
+    fn can_strip_zero_length(&self) -> bool {
+        if !self.options.strip_zero_length_units || self.in_preserve_units_context() {
+            return false;
+        }
+        match self.current_prop_zero_len {
+            ZeroLengthMode::None => false,
+            ZeroLengthMode::TopLevelAndFn => {
+                self.parens.iter().all(|f| f.kind == ParenKind::LengthFn)
+            }
+            ZeroLengthMode::FnOnly => {
+                !self.parens.is_empty() && self.parens.iter().all(|f| f.kind == ParenKind::LengthFn)
+            }
+        }
+    }
+
     fn begin_statement(&mut self, byte: u8) {
         self.is_custom_prop = false;
-        self.current_prop_preserves_zero = false;
+        self.current_prop_zero_len = ZeroLengthMode::None;
         self.at_rule_name = "";
         self.has_stmt_content = false;
 
@@ -699,8 +716,7 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
         let ident = &self.source[start..end];
 
         if self.stmt == StmtKind::DeclName && !self.is_custom_prop {
-            self.current_prop_preserves_zero =
-                ident.eq_ignore_ascii_case("flex") || ident.eq_ignore_ascii_case("font");
+            self.current_prop_zero_len = zero_length_mode(ident);
         }
 
         if let Some(frame) = self.parens.last_mut() {
@@ -820,6 +836,9 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
         if self.stmt == StmtKind::AtRule && ident.eq_ignore_ascii_case("selector") {
             return ParenKind::Selector;
         }
+        if self.stmt == StmtKind::DeclValue && is_length_fn(ident) {
+            return ParenKind::LengthFn;
+        }
         ParenKind::Normal
     }
 
@@ -878,13 +897,7 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
         let int_is_zero = int_part.is_empty() || int_part.bytes().all(|b| b == b'0');
         let is_zero = int_is_zero && frac.is_empty();
 
-        if is_zero
-            && sign.is_empty()
-            && self.options.strip_zero_length_units
-            && !self.current_prop_preserves_zero
-            && !self.in_preserve_units_context()
-            && is_css_length_unit(unit)
-        {
+        if is_zero && sign.is_empty() && self.can_strip_zero_length() && is_css_length_unit(unit) {
             self.flush_pending_semi();
             self.maybe_emit_separator(TokenKind::Number, b'0');
             self.output.push('0');

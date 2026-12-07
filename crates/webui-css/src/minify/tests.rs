@@ -690,6 +690,57 @@ fn shorthand_overlap_preserves_order_in_sort_and_rule_movement() {
 }
 
 #[test]
+fn zero_length_stripping_respects_property_and_function_grammars() {
+    // Non-length and unknown properties must preserve `0px` so invalid tokens never
+    // become valid unitless numbers and override earlier valid fallbacks.
+    assert_minifies_and_idempotent(
+        ".a { opacity: 1; opacity: 0px; }",
+        ".a{opacity:1;opacity:0px}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { z-index: 1; z-index: 0px; order: 2; order: 0px; line-height: 1.5; line-height: 0px; }",
+        ".a{line-height:1.5;line-height:0px;order:2;order:0px;z-index:1;z-index:0px}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { unknown-prop: 0px; columns: 0px; flex: 1 1 0px; border-image-slice: 0px; }",
+        ".a{border-image-slice:0px;columns:0px;flex:1 1 0px;unknown-prop:0px}",
+    );
+    // Function-only length properties must not strip bare top-level `0px` or `0px` inside non-length fns.
+    assert_minifies_and_idempotent(
+        ".a { transform: translateX(10px); transform: 0px; } .b { transform: scale(0px); } .c { border: 1px solid rgb(0px, 0, 0); }",
+        ".a{transform:translateX(10px);transform:0px}.b{transform:scale(0px)}.c{border:1px solid rgb(0px,0,0)}",
+    );
+    // Length-accepting properties and length-accepting CSS functions still shorten `0<unit>` to `0`.
+    assert_minifies_and_idempotent(
+        ".a { margin: 0px; padding-inline: 0rem; flex-basis: 0px; transform: translate3d(0px, 0px, 0px); filter: blur(0px); grid-template-columns: minmax(0px, 1fr); }",
+        ".a{filter:blur(0);flex-basis:0;grid-template-columns:minmax(0,1fr);margin:0;padding-inline:0;transform:translate3d(0,0,0)}",
+    );
+}
+
+#[test]
+fn oversized_declaration_runs_preserve_order_with_bounded_work() {
+    // 1. Above `MAX_PAIRWISE_DECLS` (512): skips pairwise dedup and topological sort,
+    //    preserving exact source order (even independent `z-index` before `a-prop`)
+    //    without quadratic scans or edge blowup.
+    let mut big_rule = String::from(".big{z-index:1");
+    for i in 0..1_200usize {
+        big_rule.push_str(&format!(";color:unknown-{i:04}"));
+    }
+    big_rule.push_str(";a-prop:1}");
+    assert_minifies_and_idempotent(&big_rule, &big_rule);
+
+    // 2. Within `65..=512` declarations but > `MAX_SORT_EDGES` (8,192): 200 overlapping
+    //    declarations generate 19,900 edges -> aborts sort cleanly and preserves source order
+    //    (`z-index:1` stays before `a-prop:1`).
+    let mut dense_rule = String::from(".dense{z-index:1");
+    for i in 0..200usize {
+        dense_rule.push_str(&format!(";color:unknown-{i:03}"));
+    }
+    dense_rule.push_str(";a-prop:1}");
+    assert_minifies_and_idempotent(&dense_rule, &dense_rule);
+}
+
+#[test]
 fn minify_css_into_reuses_buffer_and_never_panics_on_malformed_input() {
     let mut buf = String::with_capacity(64);
     minify_css_into(".a { color: red; }", CssMinifyOptions::default(), &mut buf);

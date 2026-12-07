@@ -293,6 +293,36 @@ pub(super) fn is_preserve_units_fn(name: &str) -> bool {
     matches_any_ascii_ci(name, FNS)
 }
 
+/// CSS functions whose direct numeric arguments unambiguously accept `<length>`
+/// (so stripping `0px` -> `0` never turns an invalid token into a valid number).
+pub(super) fn is_length_fn(name: &str) -> bool {
+    const FNS: &[&str] = &[
+        "translate",
+        "translatex",
+        "translatey",
+        "translatez",
+        "translate3d",
+        "perspective",
+        "blur",
+        "drop-shadow",
+        "inset",
+        "rect",
+        "xywh",
+        "circle",
+        "ellipse",
+        "polygon",
+        "linear-gradient",
+        "repeating-linear-gradient",
+        "radial-gradient",
+        "repeating-radial-gradient",
+        "-webkit-linear-gradient",
+        "-webkit-radial-gradient",
+        "minmax",
+        "fit-content",
+    ];
+    matches_any_ascii_ci(name, FNS)
+}
+
 pub(super) fn is_nth_fn(name: &str) -> bool {
     const FNS: &[&str] = &[
         "nth-child",

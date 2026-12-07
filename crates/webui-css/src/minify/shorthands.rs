@@ -14,6 +14,15 @@ use super::values::collapse_box_tokens;
 
 use std::borrow::Cow;
 
+/// Upper bound on contiguous declaration runs for pairwise deduplication and
+/// cascade-safe topological sorting. Larger runs preserve source order in O(1)
+/// instead of doing quadratic scans or allocating large dependency graphs.
+const MAX_PAIRWISE_DECLS: usize = 512;
+
+/// Upper bound on materialized dependency edges inside `sort_declarations_large`
+/// (~64 KiB of `usize` indices). If exceeded, sorting aborts and preserves source order.
+const MAX_SORT_EDGES: usize = 8_192;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Decl<'a> {
     pub(super) prop: Cow<'a, str>,
@@ -31,7 +40,7 @@ impl Decl<'_> {
 /// Eliminate exact duplicates and cascade-dead earlier overrides within one
 /// contiguous declaration run, preserving progressive-enhancement fallbacks.
 pub(super) fn dedup_declarations(decls: &mut Vec<Decl<'_>>) {
-    if decls.len() <= 1 {
+    if decls.len() <= 1 || decls.len() > MAX_PAIRWISE_DECLS {
         return;
     }
     let mut keep = vec![true; decls.len()];
@@ -514,7 +523,7 @@ fn merge_border_shorthand<'a>(decls: &mut Vec<Decl<'a>>) {
 /// for Brotli LZ77 matching and same-body rule merging.
 pub(super) fn sort_declarations_cascade_safe<'a>(decls: &mut Vec<Decl<'a>>) {
     let n = decls.len();
-    if n <= 1 {
+    if n <= 1 || n > MAX_PAIRWISE_DECLS {
         return;
     }
     if n <= 64 {
@@ -591,10 +600,15 @@ fn sort_declarations_large<'a>(decls: &mut Vec<Decl<'a>>) {
     let n = decls.len();
     let mut in_degree = vec![0usize; n];
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut edge_count = 0usize;
 
     for i in 0..n {
         for j in (i + 1)..n {
             if properties_overlap(&decls[i].prop, &decls[j].prop) {
+                edge_count += 1;
+                if edge_count > MAX_SORT_EDGES {
+                    return;
+                }
                 edges[i].push(j);
                 in_degree[j] += 1;
             }

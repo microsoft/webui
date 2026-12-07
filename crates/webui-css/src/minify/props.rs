@@ -582,6 +582,183 @@ pub(super) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+/// How a CSS property allows stripping a length unit from unsigned zero
+/// (`0px` -> `0`) without changing browser parsing or error recovery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ZeroLengthMode {
+    /// Property does not accept `<length>`, is unknown, or has `<number>`/`<length>`
+    /// ambiguity (e.g. `opacity`, `z-index`, `flex`, `font`, `line-height`, `columns`).
+    None,
+    /// Property accepts `<length>` both at top level and inside length-accepting
+    /// CSS functions (e.g. `margin`, `padding`, `width`, `border`, `gap`, `box-shadow`).
+    TopLevelAndFn,
+    /// Property accepts `<length>` only inside length-accepting CSS functions
+    /// (e.g. `transform: translate(0px)`, `filter: blur(0px)`, `clip-path: inset(0px)`).
+    FnOnly,
+}
+
+/// Classify whether unsigned `0<length-unit>` may be shortened to `0` for `prop`.
+///
+/// Uses a positive allowlist (defaulting to `ZeroLengthMode::None`) so unknown
+/// or non-length properties such as `opacity: 0px` never turn invalid tokens
+/// into valid unitless numbers.
+pub(super) fn zero_length_mode(prop: &str) -> ZeroLengthMode {
+    let bytes = prop.as_bytes();
+    if bytes.is_empty() || bytes.len() > 48 || bytes.starts_with(b"--") {
+        return ZeroLengthMode::None;
+    }
+    let mut buf = [0u8; 48];
+    for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
+        if !b.is_ascii() || b == b'\\' {
+            return ZeroLengthMode::None;
+        }
+        *dst = b.to_ascii_lowercase();
+    }
+    let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) else {
+        return ZeroLengthMode::None;
+    };
+    let base = strip_vendor_prefix(lower);
+    if accepts_top_level_length(base) {
+        ZeroLengthMode::TopLevelAndFn
+    } else if matches!(
+        base,
+        "transform"
+            | "filter"
+            | "backdrop-filter"
+            | "clip-path"
+            | "background-image"
+            | "mask-image"
+            | "offset-path"
+            | "shape-outside"
+    ) {
+        ZeroLengthMode::FnOnly
+    } else {
+        ZeroLengthMode::None
+    }
+}
+
+fn accepts_top_level_length(base: &str) -> bool {
+    if (base == "margin" || (base.starts_with("margin-") && base != "margin-trim"))
+        || base == "padding"
+        || base.starts_with("padding-")
+        || base == "inset"
+        || base.starts_with("inset-")
+        || base == "scroll-margin"
+        || base.starts_with("scroll-margin-")
+        || base == "scroll-snap-margin"
+        || base.starts_with("scroll-snap-margin-")
+        || base == "scroll-padding"
+        || base.starts_with("scroll-padding-")
+    {
+        return true;
+    }
+    if base.starts_with("border-")
+        && ((base.ends_with("-width") && base != "border-image-width") || base.ends_with("-radius"))
+    {
+        return true;
+    }
+    matches!(
+        base,
+        "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "min-block-size"
+            | "max-inline-size"
+            | "max-block-size"
+            | "contain-intrinsic-size"
+            | "contain-intrinsic-width"
+            | "contain-intrinsic-height"
+            | "contain-intrinsic-inline-size"
+            | "contain-intrinsic-block-size"
+            | "border"
+            | "border-width"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-inline"
+            | "border-inline-start"
+            | "border-inline-end"
+            | "border-block"
+            | "border-block-start"
+            | "border-block-end"
+            | "border-radius"
+            | "border-spacing"
+            | "outline"
+            | "outline-width"
+            | "outline-offset"
+            | "gap"
+            | "row-gap"
+            | "column-gap"
+            | "grid-gap"
+            | "grid-row-gap"
+            | "grid-column-gap"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "grid-auto-columns"
+            | "grid-auto-rows"
+            | "flex-basis"
+            | "column-width"
+            | "column-rule"
+            | "column-rule-width"
+            | "row-rule"
+            | "row-rule-width"
+            | "rule"
+            | "rule-width"
+            | "overflow-clip-margin"
+            | "background"
+            | "background-position"
+            | "background-position-x"
+            | "background-position-y"
+            | "background-size"
+            | "mask"
+            | "mask-position"
+            | "mask-size"
+            | "box-shadow"
+            | "text-shadow"
+            | "object-position"
+            | "perspective"
+            | "perspective-origin"
+            | "transform-origin"
+            | "translate"
+            | "offset"
+            | "offset-distance"
+            | "offset-anchor"
+            | "offset-position"
+            | "font-size"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-indent"
+            | "text-decoration-thickness"
+            | "text-underline-offset"
+            | "vertical-align"
+            | "baseline-shift"
+            | "shape-margin"
+            | "view-timeline-inset"
+            | "clip"
+            | "x"
+            | "y"
+            | "cx"
+            | "cy"
+            | "r"
+            | "rx"
+            | "ry"
+            | "stroke-width"
+            | "stroke-dashoffset"
+            | "stroke-dasharray"
+    )
+}
+
 /// Whether `value` is a CSS-wide keyword (`initial`, `inherit`, `unset`,
 /// `revert`, `revert-layer`) that cannot be safely folded into a shorthand.
 pub(super) fn is_css_wide_keyword(value: &str) -> bool {

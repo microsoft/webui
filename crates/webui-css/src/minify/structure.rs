@@ -781,6 +781,14 @@ fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Maximum forward rule-merge scan distance per rule, keeping same-selector
+/// and same-body merging linear in total rule count on large stylesheets.
+const MAX_RULE_MERGE_WINDOW: usize = 256;
+
+/// Maximum pairwise declaration comparisons in the unmasked bloom fallback of
+/// `rules_are_property_disjoint`; larger pairs conservatively return `false`.
+const MAX_DISJOINT_PAIR_CHECKS: usize = 16_384;
+
 fn rules_are_property_disjoint(
     a: &[RuleItem<'_>],
     meta_a: RuleMeta,
@@ -795,6 +803,9 @@ fn rules_are_property_disjoint(
     }
     if (meta_a.unmasked_bloom & meta_b.unmasked_bloom) == 0 {
         return true;
+    }
+    if a.len().saturating_mul(b.len()) > MAX_DISJOINT_PAIR_CHECKS {
+        return false;
     }
     for ia in a {
         let RuleItem::Decl(da) = ia else {
@@ -860,7 +871,9 @@ fn merge_same_selector_rules<'a>(
 
         let mut advance = true;
         let mut j = i + 1;
-        while j < items.len() {
+        let mut scanned = 0usize;
+        while j < items.len() && scanned < MAX_RULE_MERGE_WINDOW {
+            scanned += 1;
             let (RuleItem::BlockRef(bid), Some(meta_b)) = (&items[j], metas[j]) else {
                 break;
             };
@@ -960,7 +973,9 @@ fn merge_same_body_rules<'a>(
         let aid = *aid;
 
         let mut j = i + 1;
-        while j < items.len() {
+        let mut scanned = 0usize;
+        while j < items.len() && scanned < MAX_RULE_MERGE_WINDOW {
+            scanned += 1;
             let (RuleItem::BlockRef(bid), Some(meta_b)) = (&items[j], metas[j]) else {
                 break;
             };
