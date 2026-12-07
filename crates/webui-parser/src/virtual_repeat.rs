@@ -1668,10 +1668,12 @@ mod tests {
             r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.kind == 'header'"><h2 key="{{row.id}}">{{row.title}}</h2></if><if condition="row.kind == 'header'"><div key="{{row.id}}">{{row.title}}</div></if></for></div>"#,
             // Overlapping inclusive numeric bounds (overlap at 50).
             r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.score <= 50"><div key="{{row.id}}">a</div></if><if condition="row.score >= 50"><div key="{{row.id}}">b</div></if></for></div>"#,
-            // JS loose-equality overlapping string literals ('1' vs '01' both == 1; '' vs '0' both == 0; '0x10' vs '16' both == 16).
+            // JS loose-equality overlapping string literals ('1' vs '01' both == 1; '' vs '0' both == 0; '0x10' vs '16' both == 16; '\u{FEFF}' vs '0' both == 0).
             r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.code == '1'"><div key="{{row.id}}">a</div></if><if condition="row.code == '01'"><div key="{{row.id}}">b</div></if></for></div>"#,
             r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.code == ''"><div key="{{row.id}}">a</div></if><if condition="row.code == '0'"><div key="{{row.id}}">b</div></if></for></div>"#,
             r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.code == '0x10'"><div key="{{row.id}}">a</div></if><if condition="row.code == '16'"><div key="{{row.id}}">b</div></if></for></div>"#,
+            "<div><for each=\"row in rows\" virtual-row-size=\"40\"><if condition=\"row.code == '\u{FEFF}'\"><div key=\"{{row.id}}\">a</div></if><if condition=\"row.code == '0'\"><div key=\"{{row.id}}\">b</div></if></for></div>",
+            "<div><for each=\"row in rows\" virtual-row-size=\"40\"><if condition=\"row.code == '\u{FEFF}1'\"><div key=\"{{row.id}}\">a</div></if><if condition=\"row.code == '1'\"><div key=\"{{row.id}}\">b</div></if></for></div>",
             // Truthy vs loose `== false` (in JS `"0"` satisfies both).
             r#"<div><for each="row in rows" virtual-row-size="40"><if condition="row.flag"><div key="{{row.id}}">a</div></if><if condition="row.flag == false"><div key="{{row.id}}">b</div></if></for></div>"#,
             // Partially overlapping OR (`!row.a && row.b` matches both).

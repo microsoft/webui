@@ -19,8 +19,9 @@ use webui_protocol::{
 const MAX_DNF_CLAUSES: usize = 32;
 /// Upper bound on iterative expansion steps per branch.
 const MAX_DNF_STEPS: usize = 256;
-/// Largest integer magnitude represented losslessly as an IEEE-754 `f64` (JS `Number`).
-const MAX_SAFE_INT: u64 = 1u64 << 53;
+/// Largest integer magnitude represented losslessly as an IEEE-754 `f64`
+/// (`Number.MAX_SAFE_INTEGER`, `2^53 - 1`), so `v + 1 != v` holds strictly.
+const MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
 
 #[derive(Clone, Copy)]
 enum CondAtom<'a> {
@@ -355,7 +356,7 @@ fn js_numeric_coercion(op: PredicateOperand<'_>) -> Option<JsNumeric> {
             }
         }
         PredicateOperand::Float(v) => {
-            if v.is_finite() {
+            if v.is_finite() && v.abs() <= MAX_SAFE_INT as f64 {
                 Some(JsNumeric::Finite(v))
             } else {
                 Some(JsNumeric::Ambiguous)
@@ -366,8 +367,74 @@ fn js_numeric_coercion(op: PredicateOperand<'_>) -> Option<JsNumeric> {
     }
 }
 
+/// Exact ECMAScript `StrWhiteSpaceChar` (`WhiteSpace | LineTerminator`,
+/// ECMA-262 §7.1.4.1.1 / §12.2 / §12.3), including `U+FEFF` (`<ZWNBSP>`) and
+/// all Unicode `Space_Separator` (`Zs`) code points.
+fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+/// Returns `true` iff `s` matches the finite decimal production of ECMAScript
+/// `StrDecimalLiteral` (`[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?`).
+fn is_js_decimal_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let has_int_digits = i > int_start;
+    let mut has_frac_digits = false;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        has_frac_digits = i > frac_start;
+    }
+    if !has_int_digits && !has_frac_digits {
+        return false;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
 fn js_string_to_numeric(s: &str) -> JsNumeric {
-    let trimmed = s.trim();
+    let trimmed = s.trim_matches(is_js_whitespace);
     if trimmed.is_empty() {
         return JsNumeric::Finite(0.0);
     }
@@ -375,6 +442,9 @@ fn js_string_to_numeric(s: &str) -> JsNumeric {
         .strip_prefix('+')
         .or_else(|| trimmed.strip_prefix('-'))
         .unwrap_or(trimmed);
+    if unsigned.eq_ignore_ascii_case("infinity") || unsigned.eq_ignore_ascii_case("inf") {
+        return JsNumeric::Ambiguous;
+    }
     if unsigned.len() >= 2
         && unsigned.as_bytes()[0] == b'0'
         && matches!(
@@ -384,10 +454,24 @@ fn js_string_to_numeric(s: &str) -> JsNumeric {
     {
         return JsNumeric::Ambiguous;
     }
-    match trimmed.parse::<f64>() {
-        Ok(v) if v.is_finite() => JsNumeric::Finite(v),
-        Ok(_) => JsNumeric::Ambiguous,
-        Err(_) => JsNumeric::Nan,
+    if is_js_decimal_literal(trimmed) {
+        return match trimmed.parse::<f64>() {
+            Ok(v) if v.is_finite() && v.abs() <= MAX_SAFE_INT as f64 => JsNumeric::Finite(v),
+            _ => JsNumeric::Ambiguous,
+        };
+    }
+    // Only prove `ToNumber(s) === NaN` (and `StringToBigInt(s) === undefined`)
+    // when every remaining character is a positively known non-whitespace
+    // printable/alphabetic character; any control, format, or unrecognized
+    // Unicode character stays `Ambiguous` so coercive conversions are never
+    // wrongly assumed disjoint.
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_graphic() || c == ' ' || c.is_alphabetic())
+    {
+        JsNumeric::Nan
+    } else {
+        JsNumeric::Ambiguous
     }
 }
 
@@ -469,11 +553,70 @@ mod tests {
             Some(both),
             Some(not_both)
         ]));
-        // Large integers beyond IEEE-754 safe integer precision (2^53) are conservatively NOT treated as disjoint.
+        // Large integers beyond Number.MAX_SAFE_INTEGER (2^53 - 1) are conservatively NOT treated as disjoint.
         let big1 =
             ConditionExpr::predicate("row.id", ComparisonOperator::Equal, "9007199254740992");
         let big2 =
             ConditionExpr::predicate("row.id", ComparisonOperator::Equal, "9007199254740993");
         assert!(!branches_are_mutually_exclusive(&[Some(big1), Some(big2)]));
+    }
+
+    #[test]
+    fn js_whitespace_and_coercive_string_literals_are_never_wrongly_proved_disjoint() {
+        // U+FEFF (BOM / ZWNBSP) converts to 0 in JS `ToNumber`, so `0 == "\uFEFF"` and `0 == "0"` are both true.
+        let bom_only =
+            ConditionExpr::predicate("row.code", ComparisonOperator::Equal, "'\u{FEFF}'");
+        let zero_str = ConditionExpr::predicate("row.code", ComparisonOperator::Equal, "'0'");
+        let zero_num = ConditionExpr::predicate("row.code", ComparisonOperator::Equal, "0");
+        let false_lit = ConditionExpr::predicate("row.code", ComparisonOperator::Equal, "false");
+        assert!(!branches_are_mutually_exclusive(&[
+            Some(bom_only.clone()),
+            Some(zero_str)
+        ]));
+        assert!(!branches_are_mutually_exclusive(&[
+            Some(bom_only.clone()),
+            Some(zero_num)
+        ]));
+        assert!(!branches_are_mutually_exclusive(&[
+            Some(bom_only),
+            Some(false_lit)
+        ]));
+
+        // Leading/trailing U+FEFF around a digit converts to that number (`1 == "\uFEFF1"`).
+        let bom_one =
+            ConditionExpr::predicate("row.code", ComparisonOperator::Equal, "'\u{FEFF}1'");
+        let one_str = ConditionExpr::predicate("row.code", ComparisonOperator::Equal, "'1'");
+        assert!(!branches_are_mutually_exclusive(&[
+            Some(bom_one),
+            Some(one_str)
+        ]));
+
+        // Non-JS control/format characters (U+0085 NEL, U+180E, U+200B) stay conservative (`Ambiguous`).
+        for tricky in ["'\u{0085}'", "'\u{180E}'", "'\u{200B}'", "'a\u{FEFF}b'"] {
+            let expr = ConditionExpr::predicate("row.code", ComparisonOperator::Equal, tricky);
+            let other = ConditionExpr::predicate("row.code", ComparisonOperator::Equal, "'0'");
+            assert!(
+                !branches_are_mutually_exclusive(&[Some(expr), Some(other)]),
+                "expected {tricky:?} vs '0' to stay conservatively rejected"
+            );
+        }
+
+        // Ordinary distinct non-numeric strings (including spaces and non-ASCII letters) remain provably disjoint.
+        let in_progress =
+            ConditionExpr::predicate("row.status", ComparisonOperator::Equal, "'In Progress'");
+        let done = ConditionExpr::predicate("row.status", ComparisonOperator::Equal, "'Done'");
+        assert!(branches_are_mutually_exclusive(&[
+            Some(in_progress),
+            Some(done)
+        ]));
+
+        let accented_a =
+            ConditionExpr::predicate("row.kind", ComparisonOperator::Equal, "'héader'");
+        let accented_b =
+            ConditionExpr::predicate("row.kind", ComparisonOperator::Equal, "'fóoter'");
+        assert!(branches_are_mutually_exclusive(&[
+            Some(accented_a),
+            Some(accented_b)
+        ]));
     }
 }
