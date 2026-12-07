@@ -562,6 +562,15 @@ fn review_regressions_stale_meta_logical_sizes_fallbacks_and_popover_open() {
         ".a { overflow: hidden; overflow: clip; }",
         ".a{overflow:hidden;overflow:clip}",
     );
+    assert_minifies_and_idempotent(
+        ".tile { display: inline-block; display: flex; } .grid { display: flex; display: grid; } .pad { padding: 16px; padding: 1rem; }",
+        ".tile{display:inline-block;display:flex}.grid{display:flex;display:grid}.pad{padding:16px;padding:1rem}",
+    );
+    // Exact duplicates still deduplicate even for flex/grid/rem.
+    assert_minifies_and_idempotent(
+        ".tile { display: flex; display: flex; }",
+        ".tile{display:flex}",
+    );
     // Known-universal overrides and exact duplicates still collapse.
     assert_minifies_and_idempotent(
         ".a { display: block; display: none; position: relative; position: absolute; }",

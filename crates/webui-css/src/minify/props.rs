@@ -295,11 +295,12 @@ pub(super) fn is_pair_shorthand(prop: &str) -> bool {
     )
 }
 
-/// Whether `value` is positively known to be a universally valid CSS2/baseline
+/// Whether `value` is positively known to be a universally valid CSS 2.1
 /// value for `prop`, making it safe to drop an earlier overridden declaration
 /// on the same property without breaking progressive enhancement or CSS error
-/// recovery (e.g. `position: relative; position: sticky`, `display: block;
-/// display: banana`, `height: 100vh; height: 100svmin`).
+/// recovery (e.g. `display: inline-block; display: flex`, `position: relative;
+/// position: sticky`, `display: block; display: banana`, `height: 100vh;
+/// height: 100svmin`).
 pub(super) fn is_known_universal_value(prop: &str, value: &str) -> bool {
     if value.is_empty() || !value.is_ascii() || value.contains('(') || value.contains("/*") {
         return false;
@@ -312,10 +313,6 @@ pub(super) fn is_known_universal_value(prop: &str, value: &str) -> bool {
                 "block",
                 "inline",
                 "inline-block",
-                "flex",
-                "inline-flex",
-                "grid",
-                "inline-grid",
                 "table",
                 "table-row",
                 "table-cell",
@@ -327,8 +324,6 @@ pub(super) fn is_known_universal_value(prop: &str, value: &str) -> bool {
             matches_ci(value, &["visible", "hidden", "scroll", "auto"])
         }
         "visibility" => matches_ci(value, &["visible", "hidden", "collapse"]),
-        "box-sizing" => matches_ci(value, &["content-box", "border-box"]),
-        "pointer-events" => matches_ci(value, &["auto", "none"]),
         "text-align" => matches_ci(value, &["left", "right", "center", "justify"]),
         "white-space" => matches_ci(value, &["normal", "nowrap", "pre", "pre-wrap", "pre-line"]),
         "float" => matches_ci(value, &["left", "right", "none"]),
@@ -348,14 +343,11 @@ pub(super) fn is_known_universal_value(prop: &str, value: &str) -> bool {
                 "pointer",
                 "text",
                 "move",
-                "not-allowed",
                 "crosshair",
                 "help",
                 "wait",
-                "none",
             ],
         ),
-        "opacity" => is_plain_css_number(value, false),
         "z-index" => value.eq_ignore_ascii_case("auto") || is_plain_css_integer(value),
         "color"
         | "background-color"
@@ -364,9 +356,7 @@ pub(super) fn is_known_universal_value(prop: &str, value: &str) -> bool {
         | "border-right-color"
         | "border-bottom-color"
         | "border-left-color"
-        | "outline-color"
-        | "fill"
-        | "stroke" => is_css2_color_literal(value),
+        | "outline-color" => is_css2_color_literal(value),
         "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "top"
         | "right" | "bottom" | "left" => {
             value.eq_ignore_ascii_case("auto") || is_css2_length_or_pct(value, true)
@@ -394,33 +384,6 @@ fn is_plain_css_integer(value: &str) -> bool {
         .or_else(|| bytes.strip_prefix(b"-"))
         .unwrap_or(bytes);
     !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
-}
-
-fn is_plain_css_number(value: &str, allow_negative: bool) -> bool {
-    let bytes = value.as_bytes();
-    let rest = if let Some(r) = bytes.strip_prefix(b"-") {
-        if !allow_negative {
-            return false;
-        }
-        r
-    } else {
-        bytes.strip_prefix(b"+").unwrap_or(bytes)
-    };
-    if rest.is_empty() {
-        return false;
-    }
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    for &b in rest {
-        if b.is_ascii_digit() {
-            saw_digit = true;
-        } else if b == b'.' && !saw_dot {
-            saw_dot = true;
-        } else {
-            return false;
-        }
-    }
-    saw_digit
 }
 
 fn is_css2_length_or_pct(value: &str, allow_negative: bool) -> bool {
@@ -453,10 +416,7 @@ fn is_css2_length_or_pct(value: &str, allow_negative: bool) -> bool {
         return false;
     }
     let unit = &value[num_end..];
-    matches_ci(
-        unit,
-        &["px", "em", "rem", "%", "pt", "cm", "mm", "in", "pc"],
-    )
+    matches_ci(unit, &["px", "em", "%", "pt", "cm", "mm", "in", "pc"])
 }
 
 fn is_css2_color_literal(value: &str) -> bool {
@@ -467,14 +427,12 @@ fn is_css2_color_literal(value: &str) -> bool {
         value,
         &[
             "transparent",
-            "currentcolor",
             "black",
             "white",
             "red",
             "green",
             "blue",
             "gray",
-            "grey",
             "silver",
             "maroon",
             "navy",
@@ -483,9 +441,7 @@ fn is_css2_color_literal(value: &str) -> bool {
             "teal",
             "yellow",
             "aqua",
-            "cyan",
             "fuchsia",
-            "magenta",
             "lime",
             "orange",
         ],
