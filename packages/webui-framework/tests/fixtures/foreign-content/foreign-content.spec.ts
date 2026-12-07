@@ -128,3 +128,153 @@ test('foreign integration points retain HTML and MathML children through nested 
     expect(namespace).toBe(expected);
   }
 });
+
+test('SVG noscript retains descendants, refs, events, and bindings while foreignObject noscript stays stripped', async ({ page }) => {
+  await openFixture(page);
+  const compiledHtml = await page.evaluate(() => {
+    const webui = Reflect.get(window, '__webui') as
+      | { templates?: Record<string, { h?: string }> }
+      | undefined;
+    return webui?.templates?.['test-foreign-content']?.h ?? '';
+  });
+  expect(compiledHtml).toContain('<noscript class="svg-noscript">');
+  expect(compiledHtml).toContain('<g class="svg-noscript-group">');
+  expect(compiledHtml).toContain('<text class="svg-noscript-label"></text>');
+  expect(compiledHtml).toContain('<noscript data-foreign-noscript></noscript>');
+  expect(compiledHtml).not.toContain('docked');
+
+  const verifyHost = (selector: string) => page.evaluate(async (sel) => {
+    const host = document.querySelector(sel) as (HTMLElement & {
+      label: string;
+      svgNoscriptGroup?: Element;
+      svgNoscriptClicks: number;
+      $whenRendered(): Promise<void>;
+    }) | null;
+    const root = host?.shadowRoot;
+    if (!host || !root) throw new Error(`Missing host ${sel}`);
+    const svgNs = root.querySelector('svg .svg-noscript');
+    const group = root.querySelector('svg .svg-noscript-group');
+    const text = root.querySelector('svg .svg-noscript-label');
+    const foNs = root.querySelector('foreignObject noscript[data-foreign-noscript]');
+    group?.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+    host.label = 'Updated SVG';
+    await host.$whenRendered();
+    return {
+      svgNamespace: svgNs?.namespaceURI,
+      groupNamespace: group?.namespaceURI,
+      refMatches: host.svgNoscriptGroup === group,
+      clicks: host.svgNoscriptClicks,
+      updatedText: text?.textContent,
+      foreignObjectInputCount: foNs?.querySelectorAll('input').length ?? -1,
+    };
+  }, selector);
+
+  expect(await verifyHost('#html-encoding')).toEqual({
+    svgNamespace: SVG,
+    groupNamespace: SVG,
+    refMatches: true,
+    clicks: 1,
+    updatedText: 'Updated SVG',
+    foreignObjectInputCount: 0,
+  });
+
+  await page.evaluate(() => {
+    const created = document.createElement('test-foreign-content');
+    created.id = 'client-foreign-content';
+    document.body.append(created);
+  });
+  await expect(page.locator('#client-foreign-content')).toHaveJSProperty('$ready', true);
+
+  expect(await verifyHost('#client-foreign-content')).toEqual({
+    svgNamespace: SVG,
+    groupNamespace: SVG,
+    refMatches: true,
+    clicks: 1,
+    updatedText: 'Updated SVG',
+    foreignObjectInputCount: 0,
+  });
+});
+
+test('named repeat with noscript and entity-encoded annotation-xml preserve per-use-site namespaces', async ({ page }) => {
+  await openFixture(page);
+
+  const metaSummary = await page.evaluate(() => {
+    const webui = Reflect.get(window, '__webui') as
+      | {
+        templates?: Record<string, {
+          h?: string;
+          r?: [string, string, number, ...unknown[]][];
+          b?: { h?: string }[];
+        }>;
+      }
+      | undefined;
+    const tpl = webui?.templates?.['test-foreign-content'];
+    const linkBlocks = (tpl?.r ?? []).filter(entry => entry[0] === 'links').map(entry => entry[2]);
+    const noscriptBlocks = (tpl?.r ?? [])
+      .filter(entry => entry[0] === 'noscriptItems')
+      .map(entry => entry[2]);
+    return {
+      hasEncodedDead: tpl?.h?.includes('encoded-dead') ?? true,
+      hasEncodedPlaceholder: tpl?.h?.includes('<noscript data-encoded-annotation-noscript></noscript>') ?? false,
+      sharedLinkSameBlock: linkBlocks.length === 2 && linkBlocks[0] === linkBlocks[1],
+      sharedNoscriptDistinctBlocks: noscriptBlocks.length === 2 && noscriptBlocks[0] !== noscriptBlocks[1],
+    };
+  });
+  expect(metaSummary).toEqual({
+    hasEncodedDead: false,
+    hasEncodedPlaceholder: true,
+    sharedLinkSameBlock: true,
+    sharedNoscriptDistinctBlocks: true,
+  });
+
+  const verifySharedNoscript = (selector: string) => page.evaluate(async (sel) => {
+    const host = document.querySelector(sel) as (HTMLElement & {
+      toggle(): void;
+      sharedSvgClicks: string[];
+      $whenRendered(): Promise<void>;
+    }) | null;
+    const root = host?.shadowRoot;
+    if (!host || !root) throw new Error(`Missing host ${sel}`);
+    host.toggle();
+    await host.$whenRendered();
+    const svgGroup = root.querySelector('svg .shared-svg-group');
+    const svgText = root.querySelector('svg .shared-svg-label');
+    const htmlGroupCount = root.querySelectorAll('.html-noscript-items .shared-svg-group').length;
+    const htmlNoscriptCount = root.querySelectorAll('.html-noscript-items noscript.shared-noscript-item').length;
+    const encodedInputs = root.querySelectorAll('noscript[data-encoded-annotation-noscript] input').length;
+    svgGroup?.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+    return {
+      svgGroupNamespace: svgGroup?.namespaceURI,
+      svgText: svgText?.textContent,
+      clicks: [...host.sharedSvgClicks],
+      htmlGroupCount,
+      htmlNoscriptCount,
+      encodedInputs,
+    };
+  }, selector);
+
+  expect(await verifySharedNoscript('#html-encoding')).toEqual({
+    svgGroupNamespace: SVG,
+    svgText: 'Shared SVG noscript',
+    clicks: ['n1'],
+    htmlGroupCount: 0,
+    htmlNoscriptCount: 1,
+    encodedInputs: 0,
+  });
+
+  await page.evaluate(() => {
+    const created = document.createElement('test-foreign-content');
+    created.id = 'client-shared-noscript';
+    document.body.append(created);
+  });
+  await expect(page.locator('#client-shared-noscript')).toHaveJSProperty('$ready', true);
+
+  expect(await verifySharedNoscript('#client-shared-noscript')).toEqual({
+    svgGroupNamespace: SVG,
+    svgText: 'Shared SVG noscript',
+    clicks: ['n1'],
+    htmlGroupCount: 0,
+    htmlNoscriptCount: 1,
+    encodedInputs: 0,
+  });
+});
