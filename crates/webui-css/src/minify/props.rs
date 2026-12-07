@@ -43,6 +43,12 @@ pub(super) const GROUP_BORDER_IMAGE: u64 = 1 << 29;
 const GROUP_POSITION: u64 = 1 << 30;
 const GROUP_TRANSFORM: u64 = 1 << 31;
 const GROUP_DISPLAY: u64 = 1 << 32;
+const GROUP_WIDTH: u64 = 1 << 33;
+const GROUP_HEIGHT: u64 = 1 << 34;
+const GROUP_MIN_WIDTH: u64 = 1 << 35;
+const GROUP_MIN_HEIGHT: u64 = 1 << 36;
+const GROUP_MAX_WIDTH: u64 = 1 << 37;
+const GROUP_MAX_HEIGHT: u64 = 1 << 38;
 
 /// Strip a known CSS vendor prefix (`-webkit-`, `-moz-`, `-ms-`, `-o-`) so
 /// vendor-prefixed properties stay ordered relative to their standard names.
@@ -174,7 +180,18 @@ fn property_overlap_mask_extra(base: &str) -> u64 {
     if base == "display" {
         return GROUP_DISPLAY;
     }
-    0
+    match base {
+        "width" => GROUP_WIDTH,
+        "height" => GROUP_HEIGHT,
+        "inline-size" | "block-size" => GROUP_WIDTH | GROUP_HEIGHT,
+        "min-width" => GROUP_MIN_WIDTH,
+        "min-height" => GROUP_MIN_HEIGHT,
+        "min-inline-size" | "min-block-size" => GROUP_MIN_WIDTH | GROUP_MIN_HEIGHT,
+        "max-width" => GROUP_MAX_WIDTH,
+        "max-height" => GROUP_MAX_HEIGHT,
+        "max-inline-size" | "max-block-size" => GROUP_MAX_WIDTH | GROUP_MAX_HEIGHT,
+        _ => 0,
+    }
 }
 
 /// Whether two CSS property names can interact in the cascade and therefore
@@ -278,76 +295,201 @@ pub(super) fn is_pair_shorthand(prop: &str) -> bool {
     )
 }
 
-/// Whether a declaration value looks like a progressive-enhancement override
-/// whose preceding fallback declaration must NOT be eliminated.
-pub(super) fn is_progressive_fallback_pair(earlier_val: &str, later_val: &str) -> bool {
-    if contains_ascii_ci(later_val, "var(")
-        || contains_ascii_ci(later_val, "env(")
-        || contains_ascii_ci(later_val, "oklch(")
-        || contains_ascii_ci(later_val, "oklab(")
-        || contains_ascii_ci(later_val, "lch(")
-        || contains_ascii_ci(later_val, "lab(")
-        || contains_ascii_ci(later_val, "color(")
-        || contains_ascii_ci(later_val, "color-mix(")
-        || contains_ascii_ci(later_val, "light-dark(")
-        || contains_ascii_ci(later_val, "anchor(")
-        || contains_ascii_ci(later_val, "anchor-size(")
-        || contains_ascii_ci(later_val, "attr(")
-        || contains_ascii_ci(later_val, "calc-size(")
-        || contains_ascii_ci(later_val, "from ")
-    {
-        return true;
+/// Whether `value` is positively known to be a universally valid CSS2/baseline
+/// value for `prop`, making it safe to drop an earlier overridden declaration
+/// on the same property without breaking progressive enhancement or CSS error
+/// recovery (e.g. `position: relative; position: sticky`, `display: block;
+/// display: banana`, `height: 100vh; height: 100svmin`).
+pub(super) fn is_known_universal_value(prop: &str, value: &str) -> bool {
+    if value.is_empty() || !value.is_ascii() || value.contains('(') || value.contains("/*") {
+        return false;
     }
-    if earlier_val.contains("-webkit-")
-        || earlier_val.contains("-moz-")
-        || earlier_val.contains("-ms-")
-        || later_val.contains("-webkit-")
-        || later_val.contains("-moz-")
-        || later_val.contains("-ms-")
-    {
-        return true;
+    match prop {
+        "display" => matches_ci(
+            value,
+            &[
+                "none",
+                "block",
+                "inline",
+                "inline-block",
+                "flex",
+                "inline-flex",
+                "grid",
+                "inline-grid",
+                "table",
+                "table-row",
+                "table-cell",
+                "list-item",
+            ],
+        ),
+        "position" => matches_ci(value, &["static", "relative", "absolute", "fixed"]),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            matches_ci(value, &["visible", "hidden", "scroll", "auto"])
+        }
+        "visibility" => matches_ci(value, &["visible", "hidden", "collapse"]),
+        "box-sizing" => matches_ci(value, &["content-box", "border-box"]),
+        "pointer-events" => matches_ci(value, &["auto", "none"]),
+        "text-align" => matches_ci(value, &["left", "right", "center", "justify"]),
+        "white-space" => matches_ci(value, &["normal", "nowrap", "pre", "pre-wrap", "pre-line"]),
+        "float" => matches_ci(value, &["left", "right", "none"]),
+        "clear" => matches_ci(value, &["left", "right", "both", "none"]),
+        "font-style" => matches_ci(value, &["normal", "italic", "oblique"]),
+        "font-weight" => matches_ci(
+            value,
+            &[
+                "normal", "bold", "100", "200", "300", "400", "500", "600", "700", "800", "900",
+            ],
+        ),
+        "cursor" => matches_ci(
+            value,
+            &[
+                "auto",
+                "default",
+                "pointer",
+                "text",
+                "move",
+                "not-allowed",
+                "crosshair",
+                "help",
+                "wait",
+                "none",
+            ],
+        ),
+        "opacity" => is_plain_css_number(value, false),
+        "z-index" => value.eq_ignore_ascii_case("auto") || is_plain_css_integer(value),
+        "color"
+        | "background-color"
+        | "border-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "outline-color"
+        | "fill"
+        | "stroke" => is_css2_color_literal(value),
+        "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "top"
+        | "right" | "bottom" | "left" => {
+            value.eq_ignore_ascii_case("auto") || is_css2_length_or_pct(value, true)
+        }
+        "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+        | "min-width" | "min-height" => is_css2_length_or_pct(value, false),
+        "width" | "height" => {
+            value.eq_ignore_ascii_case("auto") || is_css2_length_or_pct(value, false)
+        }
+        "max-width" | "max-height" => {
+            value.eq_ignore_ascii_case("none") || is_css2_length_or_pct(value, false)
+        }
+        _ => false,
     }
-    has_progressive_unit_or_keyword(later_val)
 }
 
-fn has_progressive_unit_or_keyword(value: &str) -> bool {
-    const PROGRESSIVE: &[&str] = &[
-        "dvh",
-        "svh",
-        "lvh",
-        "dvw",
-        "svw",
-        "lvw",
-        "dvi",
-        "dvb",
-        "svi",
-        "svb",
-        "lvi",
-        "lvb",
-        "dvmin",
-        "dvmax",
-        "svmin",
-        "svmax",
-        "lvmin",
-        "lvmax",
-        "cqw",
-        "cqh",
-        "cqi",
-        "cqb",
-        "cqmin",
-        "cqmax",
-        "fit-content",
-        "stretch",
-        "subgrid",
-        "masonry",
-        "balance",
-        "pretty",
-        "trim-both",
-        "squircle",
-    ];
-    PROGRESSIVE
-        .iter()
-        .any(|needle| contains_ascii_ci(value, needle))
+fn matches_ci(value: &str, allowed: &[&str]) -> bool {
+    allowed.iter().any(|c| value.eq_ignore_ascii_case(c))
+}
+
+fn is_plain_css_integer(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let digits = bytes
+        .strip_prefix(b"+")
+        .or_else(|| bytes.strip_prefix(b"-"))
+        .unwrap_or(bytes);
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
+fn is_plain_css_number(value: &str, allow_negative: bool) -> bool {
+    let bytes = value.as_bytes();
+    let rest = if let Some(r) = bytes.strip_prefix(b"-") {
+        if !allow_negative {
+            return false;
+        }
+        r
+    } else {
+        bytes.strip_prefix(b"+").unwrap_or(bytes)
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    for &b in rest {
+        if b.is_ascii_digit() {
+            saw_digit = true;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+        } else {
+            return false;
+        }
+    }
+    saw_digit
+}
+
+fn is_css2_length_or_pct(value: &str, allow_negative: bool) -> bool {
+    if value == "0" {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    let mut num_end = 0usize;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        if bytes[0] == b'-' && !allow_negative {
+            return false;
+        }
+        num_end = 1;
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while num_end < bytes.len() {
+        let b = bytes[num_end];
+        if b.is_ascii_digit() {
+            saw_digit = true;
+            num_end += 1;
+        } else if b == b'.' && !saw_dot {
+            saw_dot = true;
+            num_end += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_digit || num_end == bytes.len() {
+        return false;
+    }
+    let unit = &value[num_end..];
+    matches_ci(
+        unit,
+        &["px", "em", "rem", "%", "pt", "cm", "mm", "in", "pc"],
+    )
+}
+
+fn is_css2_color_literal(value: &str) -> bool {
+    if let Some(hex) = value.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    matches_ci(
+        value,
+        &[
+            "transparent",
+            "currentcolor",
+            "black",
+            "white",
+            "red",
+            "green",
+            "blue",
+            "gray",
+            "grey",
+            "silver",
+            "maroon",
+            "navy",
+            "olive",
+            "purple",
+            "teal",
+            "yellow",
+            "aqua",
+            "cyan",
+            "fuchsia",
+            "magenta",
+            "lime",
+            "orange",
+        ],
+    )
 }
 
 /// ASCII case-insensitive substring check without allocation.

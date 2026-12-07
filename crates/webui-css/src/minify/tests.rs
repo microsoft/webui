@@ -526,6 +526,64 @@ fn review_regressions_all_border_image_flex_utf8_has_and_viewport_units() {
 }
 
 #[test]
+fn review_regressions_stale_meta_logical_sizes_fallbacks_and_popover_open() {
+    // 1. After pulling `.a{background:red}` back into `.a{margin:1px}`, refreshed
+    //    metadata must prevent pushing the combined `.a` past `.b{background:blue;width:10px}`.
+    assert_minifies_and_idempotent(
+        ".a{margin:1px}.a{background:red}.b{background:blue;width:10px}.a{width:20px}",
+        ".a{background:red;margin:1px}.b{background:blue;width:10px}.a{width:20px}",
+    );
+
+    // 2. Physical and logical size properties overlap (both horizontal and vertical writing modes).
+    assert_minifies_and_idempotent(
+        ".a { width: 100px; inline-size: 200px; }",
+        ".a{width:100px;inline-size:200px}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { height: 100px; block-size: 200px; }",
+        ".a{height:100px;block-size:200px}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { min-width: 10px; min-inline-size: 20px; max-width: 100px; max-inline-size: 200px; }",
+        ".a{max-width:100px;max-inline-size:200px;min-width:10px;min-inline-size:20px}",
+    );
+
+    // 3. Same-property override preserves earlier declaration unless the later value
+    //    is positively known-valid (preserving `position:sticky` fallbacks and CSS error recovery).
+    assert_minifies_and_idempotent(
+        ".a { position: relative; position: sticky; }",
+        ".a{position:relative;position:sticky}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { display: block; display: banana; }",
+        ".a{display:block;display:banana}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { overflow: hidden; overflow: clip; }",
+        ".a{overflow:hidden;overflow:clip}",
+    );
+    // Known-universal overrides and exact duplicates still collapse.
+    assert_minifies_and_idempotent(
+        ".a { display: block; display: none; position: relative; position: absolute; }",
+        ".a{display:none;position:absolute}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { display: banana; display: banana; }",
+        ".a{display:banana}",
+    );
+
+    // 4. Non-baseline pseudos like `:popover-open` are never merged into a comma selector list.
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b:popover-open { color: red; }",
+        ".a{color:red}.b:popover-open{color:red}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b:state(active) { color: red; }",
+        ".a{color:red}.b:state(active){color:red}",
+    );
+}
+
+#[test]
 fn minify_css_into_reuses_buffer_and_never_panics_on_malformed_input() {
     let mut buf = String::with_capacity(64);
     minify_css_into(".a { color: red; }", CssMinifyOptions::default(), &mut buf);

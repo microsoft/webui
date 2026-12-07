@@ -69,119 +69,156 @@ fn optimize_keyframe_selector(selector: &str, sort_lists: bool) -> String {
     parts.join(",")
 }
 
-/// Whether a selector contains a vendor-prefixed or experimental pseudo
-/// selector that could cause a browser to invalidate an entire comma-separated
-/// selector list if merged with another selector.
+/// Whether a selector contains a pseudo-class or pseudo-element outside the
+/// universally supported allowlist, which could cause older browsers to reject
+/// an entire comma-separated selector list if merged with another rule.
 pub(super) fn has_unmergeable_selector_pseudo(selector: &str) -> bool {
-    let bytes = selector.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' | b'\'' => i = quoted_end(selector, i),
-            b'\\' => i = css_escape_end(bytes, i, bytes.len()),
-            b':' => {
-                let is_double = bytes.get(i + 1) == Some(&b':');
-                let name_start = i + 1 + usize::from(is_double);
-                let name_end = ident_end(bytes, name_start, bytes.len());
-                let name = &selector[name_start..name_end];
-                if is_risky_pseudo_name(name) {
-                    return true;
-                }
-                i = name_end.max(i + 1);
-            }
-            _ => i = next_char_boundary(selector, i),
-        }
-    }
-    false
+    !all_pseudos_satisfy(selector, is_merge_safe_pseudo)
 }
 
-fn is_risky_pseudo_name(name: &str) -> bool {
-    if !name.is_ascii() {
-        return true;
+fn matches_ci(name: &str, allowed: &[&str]) -> bool {
+    name.is_ascii() && allowed.iter().any(|c| name.eq_ignore_ascii_case(c))
+}
+
+/// Positive allowlist of well-established baseline pseudos that are safe to
+/// merge into a comma-separated selector list (`sel1,sel2{...}`). Any modern,
+/// vendor-prefixed, non-ASCII, or unknown pseudo (such as `:popover-open`,
+/// `:has()`, `:state()`, `::-webkit-*`) is excluded by default.
+fn is_merge_safe_pseudo(name: &str, is_double: bool) -> bool {
+    if is_double {
+        return matches_ci(
+            name,
+            &[
+                "before",
+                "after",
+                "first-line",
+                "first-letter",
+                "placeholder",
+                "selection",
+                "slotted",
+                "part",
+                "marker",
+            ],
+        );
     }
-    const PREFIXES: &[&[u8]] = &[b"-webkit-", b"-moz-", b"-ms-", b"-o-", b"scroll-"];
-    let name_bytes = name.as_bytes();
-    if PREFIXES.iter().any(|p| {
-        name_bytes
-            .get(..p.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(p))
-    }) {
-        return true;
-    }
-    const RISKY: &[&str] = &[
-        "has",
-        "has-slotted",
-        "host-context",
-        "picker",
-        "picker-icon",
-        "details-content",
-        "target-text",
-        "search-text",
-        "highlight",
-        "view-transition",
-        "view-transition-group",
-        "view-transition-image-pair",
-        "view-transition-old",
-        "view-transition-new",
-        "checkmark",
-        "column",
-    ];
-    RISKY.iter().any(|r| name.eq_ignore_ascii_case(r))
+    matches_ci(
+        name,
+        &[
+            "hover",
+            "active",
+            "focus",
+            "focus-within",
+            "focus-visible",
+            "visited",
+            "link",
+            "any-link",
+            "target",
+            "enabled",
+            "disabled",
+            "checked",
+            "indeterminate",
+            "required",
+            "optional",
+            "valid",
+            "invalid",
+            "in-range",
+            "out-of-range",
+            "read-only",
+            "read-write",
+            "placeholder-shown",
+            "default",
+            "empty",
+            "root",
+            "first-child",
+            "last-child",
+            "only-child",
+            "first-of-type",
+            "last-of-type",
+            "only-of-type",
+            "nth-child",
+            "nth-last-child",
+            "nth-of-type",
+            "nth-last-of-type",
+            "not",
+            "is",
+            "where",
+            "lang",
+            "scope",
+            "host",
+            "before",
+            "after",
+            "first-line",
+            "first-letter",
+        ],
+    )
 }
 
 /// Strict allowlist of universally baseline CSS pseudos that never rely on
 /// `:is(...)`'s forgiving selector list behavior.
 fn is_baseline_unwrap_safe_pseudo(name: &str, is_double: bool) -> bool {
     if is_double {
-        return matches!(
+        return matches_ci(
             name,
-            "before" | "after" | "first-line" | "first-letter" | "placeholder" | "selection"
+            &[
+                "before",
+                "after",
+                "first-line",
+                "first-letter",
+                "placeholder",
+                "selection",
+            ],
         );
     }
-    matches!(
+    matches_ci(
         name,
-        "hover"
-            | "active"
-            | "focus"
-            | "focus-within"
-            | "focus-visible"
-            | "visited"
-            | "link"
-            | "any-link"
-            | "target"
-            | "enabled"
-            | "disabled"
-            | "checked"
-            | "indeterminate"
-            | "required"
-            | "optional"
-            | "valid"
-            | "invalid"
-            | "read-only"
-            | "read-write"
-            | "placeholder-shown"
-            | "empty"
-            | "root"
-            | "first-child"
-            | "last-child"
-            | "only-child"
-            | "first-of-type"
-            | "last-of-type"
-            | "only-of-type"
-            | "nth-child"
-            | "nth-last-child"
-            | "nth-of-type"
-            | "nth-last-of-type"
-            | "not"
-            | "lang"
-            | "before"
-            | "after"
-            | "first-line"
-            | "first-letter"
+        &[
+            "hover",
+            "active",
+            "focus",
+            "focus-within",
+            "focus-visible",
+            "visited",
+            "link",
+            "any-link",
+            "target",
+            "enabled",
+            "disabled",
+            "checked",
+            "indeterminate",
+            "required",
+            "optional",
+            "valid",
+            "invalid",
+            "read-only",
+            "read-write",
+            "placeholder-shown",
+            "empty",
+            "root",
+            "first-child",
+            "last-child",
+            "only-child",
+            "first-of-type",
+            "last-of-type",
+            "only-of-type",
+            "nth-child",
+            "nth-last-child",
+            "nth-of-type",
+            "nth-last-of-type",
+            "not",
+            "lang",
+            "before",
+            "after",
+            "first-line",
+            "first-letter",
+        ],
     )
 }
 
 fn has_only_baseline_pseudos(selector: &str) -> bool {
+    all_pseudos_satisfy(selector, is_baseline_unwrap_safe_pseudo)
+}
+
+fn all_pseudos_satisfy(selector: &str, predicate: fn(&str, bool) -> bool) -> bool {
     let bytes = selector.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -193,7 +230,7 @@ fn has_only_baseline_pseudos(selector: &str) -> bool {
                 let name_start = i + 1 + usize::from(is_double);
                 let name_end = ident_end(bytes, name_start, bytes.len());
                 let name = &selector[name_start..name_end];
-                if !is_baseline_unwrap_safe_pseudo(name, is_double) {
+                if !predicate(name, is_double) {
                     return false;
                 }
                 i = name_end.max(i + 1);

@@ -5,7 +5,7 @@
 //! merging, and cascade-safe topological canonical declaration sorting.
 
 use super::props::{
-    contains_ascii_ci, is_css_wide_keyword, is_progressive_fallback_pair, properties_overlap,
+    contains_ascii_ci, is_css_wide_keyword, is_known_universal_value, properties_overlap,
     property_overlap_mask, strip_vendor_prefix, GROUP_BORDER, GROUP_BORDER_IMAGE,
     GROUP_BORDER_RADIUS, GROUP_CONTAINER, GROUP_GAP, GROUP_GRID, GROUP_INSET, GROUP_MARGIN,
     GROUP_OVERFLOW, GROUP_PADDING, GROUP_PLACE, GROUP_SCROLL_MARGIN, GROUP_SCROLL_PADDING,
@@ -68,8 +68,9 @@ pub(super) fn dedup_declarations(decls: &mut Vec<Decl<'_>>) {
                 }
                 continue;
             }
-            // Standard property override: preserve progressive-enhancement fallbacks.
-            if !is_progressive_fallback_pair(&decls[i].value, &decls[j].value) {
+            // Standard property override: drop the earlier declaration only
+            // when the later value is positively known to be universally valid.
+            if is_known_universal_value(&decls[j].prop, &decls[j].value) {
                 keep[i] = false;
                 break;
             }

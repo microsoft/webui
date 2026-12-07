@@ -848,7 +848,7 @@ fn merge_same_selector_rules<'a>(
     let mut i = 0usize;
 
     while i < items.len() {
-        let (RuleItem::BlockRef(aid), Some(meta_a)) = (&items[i], metas[i]) else {
+        let (RuleItem::BlockRef(aid), Some(mut meta_a)) = (&items[i], metas[i]) else {
             i += 1;
             continue;
         };
@@ -892,7 +892,9 @@ fn merge_same_selector_rules<'a>(
                 let mut b_items = std::mem::take(&mut blocks[bid].items);
                 blocks[aid].items.append(&mut b_items);
                 optimize_decl_runs(&mut blocks[aid].items, options);
-                metas[i] = Some(compute_rule_meta(&blocks[aid]));
+                let updated = compute_rule_meta(&blocks[aid]);
+                metas[i] = Some(updated);
+                meta_a = updated;
                 items.remove(j);
                 metas.remove(j);
                 continue;
