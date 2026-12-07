@@ -47,6 +47,7 @@ impl ShellState {
             app_dir: src_dir,
             entry: "index.html".to_string(),
             plugin: Some(Plugin::WebUI),
+            minify: true,
             ..BuildOptions::default()
         })
         .map_err(|e| anyhow::anyhow!("Failed to build shell protocol: {e}"))?;

@@ -6,10 +6,10 @@
   "scripts": {
     "build": "pnpm run build:deps && node ../../native-build.mjs client ../../build-client.mjs && pnpm run build:protocol",
     "build:deps": "pnpm --filter @microsoft/webui --filter @microsoft/webui-framework run build",
-    "build:protocol": "node ../../native-build.mjs cli build ./src --plugin=webui --projection-manifest ./dist/webui-projection.json --out ./dist",
+    "build:protocol": "node ../../native-build.mjs cli build ./src --plugin=webui --projection-manifest ./dist/webui-projection.json --out ./dist --minify",
     "build:client": "node ../../build-client.mjs",
     "start:client": "pnpm run build:deps && node ../../native-build.mjs client ../../build-client.mjs --watch",
-    "start:server": "cargo run -p microsoft-webui-cli -- serve ./src --state ./data/state.json --plugin=webui --projection-manifest ./dist/webui-projection.json --servedir ./dist --port 3006 --watch",
+    "start:server": "cargo run -p microsoft-webui-cli -- serve ./src --state ./data/state.json --plugin=webui --projection-manifest ./dist/webui-projection.json --servedir ./dist --port 3006 --minify --watch",
     "start": "cargo xtask dev todo-webui",
     "test": "playwright test",
     "test:update-snapshots": "playwright test --update-snapshots"

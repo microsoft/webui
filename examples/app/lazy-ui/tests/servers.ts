@@ -88,6 +88,7 @@ export async function startExampleServer(stateFile: string): Promise<TestServer>
     '--theme=@microsoft/webui-examples-theme',
     '--servedir', './dist',
     '--port', String(port),
+    '--minify',
   ], { cwd: exampleRoot, stdio: ['ignore', 'pipe', 'pipe'] });
   let failure: Error | undefined;
   child.once('error', error => { failure = error; });
