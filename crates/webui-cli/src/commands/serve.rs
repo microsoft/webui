@@ -2533,6 +2533,8 @@ mod tests {
                     asset_base: None,
                     component_modules: Vec::new(),
                     legal_comments: LegalComments::Inline,
+
+                    minify: false,
                 },
                 app_dir: app.path().to_path_buf(),
                 state_file: Some(app.path().join("state.json")),
@@ -2588,6 +2590,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: Some(app.path().join("state.json")),
@@ -2633,6 +2637,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: Some(app.path().join("state.json")),
@@ -2665,6 +2671,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: Some(app.path().join("state.json")),
@@ -3221,6 +3229,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir,
             state_file: Some(manifest_dir.join("../../examples/app/hello-world/data/state.json")),
@@ -3707,6 +3717,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
@@ -3781,6 +3793,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
@@ -3851,6 +3865,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
@@ -3901,6 +3917,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
@@ -4009,6 +4027,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
@@ -4097,6 +4117,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
@@ -4237,6 +4259,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
@@ -4533,6 +4557,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app_dir.path().to_path_buf(),
             state_file: None,
@@ -4729,6 +4755,8 @@ mod tests {
                 asset_base: Some("/static/".to_string()),
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             app_dir: app_dir.path().to_path_buf(),
             state_file: None,

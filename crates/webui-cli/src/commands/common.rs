@@ -78,6 +78,10 @@ pub struct AppArgs {
     /// Legal comment handling: inline preserves legal CSS comments, none strips all comments
     #[arg(long, value_enum, default_value_t = LegalComments::Inline)]
     pub legal_comments: LegalComments,
+
+    /// Minify component `.css` files and inline `<style>` tags during build
+    #[arg(long)]
+    pub minify: bool,
 }
 
 /// Parse and validate one `--component-module TAG=SPECIFIER` value.
@@ -113,6 +117,7 @@ impl AppArgs {
             component_modules: self.component_module_map()?,
             modules_out: None,
             legal_comments: self.legal_comments,
+            minify: self.minify,
             theme: None,
             projection_manifests: self
                 .projection_manifests
@@ -197,6 +202,34 @@ mod tests {
             .render_long_help()
             .to_string()
             .contains("--asset-base <BASE>"));
+    }
+
+    #[test]
+    fn minify_flag_defaults_false_and_forwards_to_build_options() {
+        let default_args = TestArgs::try_parse_from(["test"]).expect("default arguments");
+        assert!(!default_args.app.minify);
+        assert!(
+            !default_args
+                .app
+                .to_build_options(Path::new("."))
+                .expect("default options")
+                .minify
+        );
+
+        let minified_args =
+            TestArgs::try_parse_from(["test", "--minify"]).expect("--minify arguments");
+        assert!(minified_args.app.minify);
+        assert!(
+            minified_args
+                .app
+                .to_build_options(Path::new("."))
+                .expect("minified options")
+                .minify
+        );
+        assert!(TestArgs::command()
+            .render_long_help()
+            .to_string()
+            .contains("--minify"));
     }
 
     #[test]
@@ -290,6 +323,7 @@ mod tests {
             asset_base: Some("https://cdn.example.com/assets/".to_string()),
             component_modules: Vec::new(),
             legal_comments: LegalComments::None,
+            minify: true,
         };
         let options = args
             .to_build_options(std::path::Path::new("."))
@@ -303,6 +337,7 @@ mod tests {
         );
         assert!(options.component_asset_roots.is_empty());
         assert_eq!(options.legal_comments, LegalComments::None);
+        assert!(options.minify);
         assert_eq!(options.projection_manifests.len(), 2);
         assert!(matches!(
             &options.projection_manifests[0],

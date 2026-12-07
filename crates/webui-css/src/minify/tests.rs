@@ -1,11 +1,26 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use super::{minify_css, minify_css_into, CssMinifyOptions};
-use crate::LegalComments;
+use super::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};
+
+fn classify_signal_comment(comment: &str) -> Option<CommentRetention> {
+    let inner = comment.strip_prefix("/*")?.strip_suffix("*/")?.trim();
+    let is_signal = (inner.starts_with("{{{") && inner.ends_with("}}}"))
+        || (inner.starts_with("{{") && inner.ends_with("}}"));
+    is_signal.then_some(CommentRetention::KeepAsToken)
+}
+
+fn webui_options(preserve_legal_comments: bool) -> CssMinifyOptions {
+    CssMinifyOptions {
+        preserve_legal_comments,
+        allow_line_comments: true,
+        classify_comment: Some(classify_signal_comment),
+        ..CssMinifyOptions::default()
+    }
+}
 
 fn minify(css: &str) -> String {
-    minify_css(css, CssMinifyOptions::default())
+    minify_css(css, webui_options(true))
 }
 
 fn assert_minifies_and_idempotent(input: &str, expected: &str) {
@@ -268,38 +283,27 @@ fn handles_comments_legal_comments_and_signal_comments() {
         }
     ";
 
-    let inline = minify_css(
-        input,
-        CssMinifyOptions {
-            legal_comments: LegalComments::Inline,
-            ..CssMinifyOptions::default()
-        },
-    );
+    let inline = minify_css(input, webui_options(true));
     assert_eq!(
         inline,
         "/*! keep legal *//* @license MIT *//*{{tokens}}*/.a{color:red;/*{{{ raw.css }}}*/border:1px solid red;background:/*{{bg}}*/;margin:1px /*{{m}}*/}"
     );
-    assert_eq!(
-        minify_css(
-            &inline,
-            CssMinifyOptions {
-                legal_comments: LegalComments::Inline,
-                ..CssMinifyOptions::default()
-            }
-        ),
-        inline
-    );
+    assert_eq!(minify_css(&inline, webui_options(true)), inline);
 
-    let none = minify_css(
-        input,
-        CssMinifyOptions {
-            legal_comments: LegalComments::None,
-            ..CssMinifyOptions::default()
-        },
-    );
+    let none = minify_css(input, webui_options(false));
     assert_eq!(
         none,
         "/*{{tokens}}*/.a{color:red;/*{{{ raw.css }}}*/border:1px solid red;background:/*{{bg}}*/;margin:1px /*{{m}}*/}"
+    );
+
+    // Default standalone options treat `/*{{...}}*/` as an ordinary CSS comment
+    // and preserve legal comments without enabling `//` line comments.
+    assert_eq!(
+        minify_css(
+            "/*! keep */ /*{{ordinary}}*/ .a { color: red; }",
+            CssMinifyOptions::default()
+        ),
+        "/*! keep */.a{color:red}"
     );
 
     // Signal comment right before closing brace must NOT lose the preceding semicolon.
@@ -317,13 +321,7 @@ fn handles_comments_legal_comments_and_signal_comments() {
     // Comment between selector parts without whitespace must NOT become a descendant combinator.
     assert_minifies_and_idempotent(".a/**/.b { color: red; }", ".a.b{color:red}");
     // Preserved legal line comment keeps a trailing newline so following CSS is not commented out.
-    let legal_line = minify_css(
-        "//! Copyright\n.a { color: red; }",
-        CssMinifyOptions {
-            legal_comments: LegalComments::Inline,
-            ..CssMinifyOptions::default()
-        },
-    );
+    let legal_line = minify_css("//! Copyright\n.a { color: red; }", webui_options(true));
     assert_eq!(legal_line, "//! Copyright\n.a{color:red}");
 }
 
@@ -351,11 +349,11 @@ fn applies_safe_micro_reductions_and_protects_hazards() {
     );
     // Structural-only mode (micro-reductions disabled).
     let structural = CssMinifyOptions {
-        legal_comments: LegalComments::Inline,
         shorten_numbers: false,
         shorten_hex_colors: false,
         strip_zero_length_units: false,
         unquote_attr_selectors: false,
+        ..CssMinifyOptions::default()
     };
     assert_eq!(
         minify_css(

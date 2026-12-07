@@ -5,10 +5,9 @@
 //! helpers for [`super::minify_css`].
 
 use super::TokenKind;
-use crate::comment_policy::{find_css_line_comment_end, is_css_line_comment_start};
-use crate::css_scan::{
-    block_comment_end, css_escape_end, css_identifier_eq, ident_end, is_ident_start_byte,
-    quoted_end,
+use crate::scan::{
+    block_comment_end, css_escape_end, css_identifier_eq, find_css_line_comment_end, ident_end,
+    is_css_line_comment_start, is_ident_start_byte, quoted_end, unquoted_url_end,
 };
 
 #[derive(Clone, Copy)]
@@ -147,13 +146,13 @@ pub(super) fn tokens_would_merge(
     }
 }
 
-pub(super) fn is_declaration_start(source: &str, start: usize) -> bool {
+pub(super) fn is_declaration_start(source: &str, start: usize, allow_line_comments: bool) -> bool {
     let bytes = source.as_bytes();
     if !bytes.get(start).is_some_and(|b| is_ident_start_byte(*b)) {
         return false;
     }
     let name_end = ident_end(bytes, start, bytes.len());
-    let colon = skip_lookahead_trivia(source, name_end);
+    let colon = skip_lookahead_trivia(source, name_end, allow_line_comments);
     if bytes.get(colon) != Some(&b':') || bytes.get(colon + 1) == Some(&b':') {
         return false;
     }
@@ -165,7 +164,7 @@ pub(super) fn is_declaration_start(source: &str, start: usize) -> bool {
         match bytes[i] {
             b'"' | b'\'' => i = quoted_end(source, i),
             b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment_end(source, i),
-            b'/' if is_css_line_comment_start(source, i) => {
+            b'/' if allow_line_comments && is_css_line_comment_start(source, i) => {
                 i = find_css_line_comment_end(source, i + 2);
             }
             b'\\' => i = css_escape_end(bytes, i, bytes.len()),
@@ -174,7 +173,7 @@ pub(super) fn is_declaration_start(source: &str, start: usize) -> bool {
                 i += 1;
             }
             b'u' | b'U' if paren_depth == 0 && bracket_depth == 0 => {
-                if let Some(url_end) = try_skip_unquoted_url(bytes, i) {
+                if let Some(url_end) = unquoted_url_end(bytes, i) {
                     i = url_end;
                 } else {
                     i = ident_end(bytes, i, bytes.len());
@@ -200,45 +199,27 @@ pub(super) fn is_declaration_start(source: &str, start: usize) -> bool {
     true
 }
 
-pub(super) fn skip_lookahead_trivia(source: &str, mut index: usize) -> usize {
+pub(super) fn skip_lookahead_trivia(
+    source: &str,
+    mut index: usize,
+    allow_line_comments: bool,
+) -> usize {
     let bytes = source.as_bytes();
     while index < bytes.len() {
         if bytes[index].is_ascii_whitespace() {
             index += 1;
         } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
             index = block_comment_end(source, index);
-        } else if bytes[index] == b'/' && is_css_line_comment_start(source, index) {
+        } else if allow_line_comments
+            && bytes[index] == b'/'
+            && is_css_line_comment_start(source, index)
+        {
             index = find_css_line_comment_end(source, index + 2);
         } else {
             break;
         }
     }
     index
-}
-
-fn try_skip_unquoted_url(bytes: &[u8], start: usize) -> Option<usize> {
-    let end = ident_end(bytes, start, bytes.len());
-    if end - start != 3
-        || !bytes[start..end].eq_ignore_ascii_case(b"url")
-        || bytes.get(end) != Some(&b'(')
-    {
-        return None;
-    }
-    let mut cursor = end + 1;
-    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-        cursor += 1;
-    }
-    if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
-        return None;
-    }
-    while cursor < bytes.len() {
-        match bytes[cursor] {
-            b'\\' => cursor = css_escape_end(bytes, cursor, bytes.len()),
-            b')' => return Some(cursor + 1),
-            _ => cursor += 1,
-        }
-    }
-    Some(bytes.len())
 }
 
 pub(super) fn hex_pair_eq(a: u8, b: u8) -> bool {

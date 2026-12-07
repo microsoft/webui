@@ -1,0 +1,21 @@
+[package]
+name = "microsoft-webui-css"
+description = "Zero-dependency CSS lexical scanner and minifier for WebUI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["css", "minifier", "scanner", "webui", "wasm"]
+categories = ["web-programming", "parser-implementations"]
+
+[lib]
+name = "webui_css"
+
+[dependencies]
+
+[lints]
+workspace = true

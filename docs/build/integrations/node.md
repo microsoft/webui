@@ -582,6 +582,7 @@ Import this type from `@microsoft/webui/build.js`.
 | `cssFileNameTemplate` | `string` | `"[name].[ext]"` | Emitted filename template for Link-mode CSS. Tokens: `[name]`, `[hash]`, `[ext]` |
 | `assetBase` | `string` | - | Public URL or path ending in `/` that maps to the build output. Stored in the protocol; requests override it with `$webui.assetBase`. See [Asset base](/reference/cli/) |
 | `legalComments` | `"inline" \| "none"` | `"inline"` | Preserve legal CSS comments inline, or strip all comments |
+| `minify` | `boolean` | `false` | Minify component `.css` files and inline `<style>` tags during build |
 | `theme` | `string` | - | Design token theme JSON path or npm package name. Missing required CSS tokens fail the build (literal `var()` fallbacks are exempt) |
 
 Unwrapped components default to generated open Shadow roots. Set `dom: "light"`

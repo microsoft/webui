@@ -11,15 +11,11 @@
 
 mod classify;
 
-use crate::comment_policy::{
-    find_css_line_comment_end, is_css_line_comment_start, parse_css_signal_comment,
-    should_preserve_css_comment,
+use crate::scan::{
+    block_comment_end, css_escape_end, css_identifier_eq, find_css_line_comment_end, ident_end,
+    is_css_line_comment_start, is_ident_start_byte, is_legal_css_comment, next_char_boundary,
+    quoted_end,
 };
-use crate::css_scan::{
-    block_comment_end, css_escape_end, css_identifier_eq, ident_end, is_ident_start_byte,
-    next_char_boundary, quoted_end,
-};
-use crate::LegalComments;
 use classify::{
     hex_pair_eq, is_conditional_group_at_rule, is_css_length_unit, is_declaration_start,
     is_declarations_only_at_rule, is_keyframes_at_rule, is_math_fn, is_nth_fn, is_plain_css_ident,
@@ -27,11 +23,34 @@ use classify::{
     tokens_would_merge, NumberParts,
 };
 
-/// Options controlling lexical CSS minification.
+/// How a custom comment classifier instructs the minifier to handle a comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentRetention {
+    /// Strip the comment (ordinary CSS comment).
+    Strip,
+    /// Preserve verbatim as a passive comment (for example a legal/license header).
+    Keep,
+    /// Preserve verbatim as a value-bearing token slot (for example a template
+    /// signal comment such as `/*{{color}}*/` that expands to CSS text at
+    /// runtime), keeping required adjacent whitespace and preceding semicolons.
+    KeepAsToken,
+}
+
+/// Options controlling lexical CSS minification.
+#[derive(Debug, Clone, Copy)]
 pub struct CssMinifyOptions {
-    /// How legal comments (`/*! ... */`, `@license`, `@preserve`) are handled.
-    pub legal_comments: LegalComments,
+    /// Preserve legal CSS comments (`/*! ... */`, `@license`, `@preserve`, and
+    /// `//! ...` when `allow_line_comments` is enabled). Defaults to `true`.
+    pub preserve_legal_comments: bool,
+    /// Recognize `//` line comments outside strings and unquoted URLs.
+    ///
+    /// Defaults to `false` for standard CSS. Template/compiler hosts that
+    /// support `//` line comments in authored CSS can set this to `true`.
+    pub allow_line_comments: bool,
+    /// Optional classifier evaluated on every block comment before applying
+    /// `preserve_legal_comments`. Return `Some(CommentRetention)` to override
+    /// handling, or `None` to fall back to the default legal-comment policy.
+    pub classify_comment: Option<fn(&str) -> Option<CommentRetention>>,
     /// Normalize decimal numbers (`0.5` -> `.5`, `1.0` -> `1`) in standard declaration values.
     pub shorten_numbers: bool,
     /// Shorten 6- and 8-digit hex colors (`#aabbcc` -> `#abc`) in standard declaration values.
@@ -45,7 +64,9 @@ pub struct CssMinifyOptions {
 impl Default for CssMinifyOptions {
     fn default() -> Self {
         Self {
-            legal_comments: LegalComments::Inline,
+            preserve_legal_comments: true,
+            allow_line_comments: false,
+            classify_comment: None,
             shorten_numbers: true,
             shorten_hex_colors: true,
             strip_zero_length_units: true,
@@ -312,7 +333,7 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
             self.handle_block_comment();
             return true;
         }
-        if is_css_line_comment_start(self.source, self.index) {
+        if self.options.allow_line_comments && is_css_line_comment_start(self.source, self.index) {
             self.handle_line_comment();
             return true;
         }
@@ -325,32 +346,44 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
         let comment = &self.source[start..end];
         self.index = end;
 
-        if parse_css_signal_comment(comment).is_some() {
-            self.flush_pending_semi();
-            if self.stmt == StmtKind::Start {
-                self.output.push_str(comment);
-                self.mark_emitted_token(TokenKind::CloseBrace, b'/');
-            } else {
-                self.maybe_emit_separator(TokenKind::Ident, b'/');
-                self.output.push_str(comment);
-                self.mark_emitted_token(TokenKind::Ident, b'/');
-            }
-            return;
-        }
+        let retention = self
+            .options
+            .classify_comment
+            .and_then(|classify| classify(comment))
+            .unwrap_or_else(|| {
+                if self.options.preserve_legal_comments && is_legal_css_comment(comment) {
+                    CommentRetention::Keep
+                } else {
+                    CommentRetention::Strip
+                }
+            });
 
-        if should_preserve_css_comment(comment, self.options.legal_comments) {
-            self.flush_pending_semi();
-            if self.pending_ws && self.is_selector_context() && self.prev_can_descend() {
-                self.output.push(' ');
-                self.pending_ws = false;
+        match retention {
+            CommentRetention::KeepAsToken => {
+                self.flush_pending_semi();
+                if self.stmt == StmtKind::Start {
+                    self.output.push_str(comment);
+                    self.mark_emitted_token(TokenKind::CloseBrace, b'/');
+                } else {
+                    self.maybe_emit_separator(TokenKind::Ident, b'/');
+                    self.output.push_str(comment);
+                    self.mark_emitted_token(TokenKind::Ident, b'/');
+                }
             }
-            self.output.push_str(comment);
-            self.saw_comment_sep = false;
-            return;
-        }
-
-        if !self.pending_ws {
-            self.saw_comment_sep = true;
+            CommentRetention::Keep => {
+                self.flush_pending_semi();
+                if self.pending_ws && self.is_selector_context() && self.prev_can_descend() {
+                    self.output.push(' ');
+                    self.pending_ws = false;
+                }
+                self.output.push_str(comment);
+                self.saw_comment_sep = false;
+            }
+            CommentRetention::Strip => {
+                if !self.pending_ws {
+                    self.saw_comment_sep = true;
+                }
+            }
         }
     }
 
@@ -360,7 +393,7 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
         let comment = &self.source[start..end];
         self.index = end;
 
-        if should_preserve_css_comment(comment, self.options.legal_comments) {
+        if self.options.preserve_legal_comments && is_legal_css_comment(comment) {
             self.flush_pending_semi();
             self.output.push_str(comment);
             if self.index < self.bytes.len() {
@@ -404,7 +437,11 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
                     b'&' | b'.' | b'#' | b'[' | b':' | b'*' | b'>' | b'+' | b'~'
                 ) {
                     self.stmt = StmtKind::Selector;
-                } else if is_declaration_start(self.source, self.index) {
+                } else if is_declaration_start(
+                    self.source,
+                    self.index,
+                    self.options.allow_line_comments,
+                ) {
                     self.stmt = StmtKind::DeclName;
                 } else {
                     self.stmt = StmtKind::Selector;
@@ -423,7 +460,7 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
         if end == self.index + 2 {
             return false;
         }
-        let after = skip_lookahead_trivia(self.source, end);
+        let after = skip_lookahead_trivia(self.source, end, self.options.allow_line_comments);
         self.bytes.get(after) == Some(&b':') && self.bytes.get(after + 1) != Some(&b':')
     }
 

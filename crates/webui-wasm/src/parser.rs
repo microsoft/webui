@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
 use webui_parser::plugin::webui::WebUIParserPlugin;
 use webui_parser::plugin::{ParserPluginArtifacts, StateSurface};
-use webui_parser::{CssStrategy, Diagnostic, DomStrategy, HtmlParser};
+use webui_parser::{CssStrategy, Diagnostic, DomStrategy, HtmlParser, ParserOptions};
 use webui_protocol::projection_manifest::{ProjectionComponent, ProjectionManifest};
 use webui_protocol::{InitialStateStrategy, StateProjectionMode, WebUIProtocol};
 
@@ -16,6 +16,21 @@ use webui_protocol::{InitialStateStrategy, StateProjectionMode, WebUIProtocol};
 mod app;
 #[cfg(feature = "all")]
 pub use app::build_app;
+#[cfg(all(test, feature = "all"))]
+pub(crate) fn build_app_inner_for_test(
+    files: &HashMap<String, String>,
+    entry: &str,
+    minify: bool,
+) -> Result<app::App, WasmError> {
+    app::build_app_inner(
+        files,
+        entry,
+        &app::AppOptions {
+            minify,
+            ..app::AppOptions::default()
+        },
+    )
+}
 
 /// Build protocol protobuf bytes from virtual files without rendering.
 ///
@@ -31,10 +46,27 @@ pub fn build_protocol(
     entry: &str,
     projection_manifests: Option<JsValue>,
     dom: Option<String>,
+    minify: Option<bool>,
 ) -> Result<Vec<u8>, JsValue> {
     let (files_map, manifests, dom) = build_inputs(files, projection_manifests, dom)?;
-    build_protocol_inner_with_dom(&files_map, entry, &manifests, dom)
-        .map_err(|e| JsValue::from_str(&e.to_string()))
+    build_protocol_inner_with_options(
+        &files_map,
+        entry,
+        &manifests,
+        CompileOptions {
+            dom,
+            asset_base: String::new(),
+            minify: minify.unwrap_or(false),
+        },
+    )
+    .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[derive(Default)]
+pub(crate) struct CompileOptions {
+    pub(crate) dom: DomStrategy,
+    pub(crate) asset_base: String,
+    pub(crate) minify: bool,
 }
 
 type BuildInputs = (
@@ -72,16 +104,21 @@ pub(crate) fn build_protocol_inner(
     entry: &str,
     projection_manifests: &[ProjectionManifest],
 ) -> Result<Vec<u8>, WasmError> {
-    build_protocol_inner_with_dom(files, entry, projection_manifests, DomStrategy::Shadow)
+    build_protocol_inner_with_options(
+        files,
+        entry,
+        projection_manifests,
+        CompileOptions::default(),
+    )
 }
 
-fn build_protocol_inner_with_dom(
+fn build_protocol_inner_with_options(
     files: &HashMap<String, String>,
     entry: &str,
     projection_manifests: &[ProjectionManifest],
-    dom: DomStrategy,
+    options: CompileOptions,
 ) -> Result<Vec<u8>, WasmError> {
-    let (mut protocol, _) = compile(files, entry, projection_manifests, dom, String::new())?;
+    let (mut protocol, _) = compile(files, entry, projection_manifests, options)?;
     if protocol
         .client_fragments
         .values()
@@ -219,7 +256,16 @@ pub(crate) fn parse_to_protocol_with_dom(
     projection_manifests: &[ProjectionManifest],
     dom: DomStrategy,
 ) -> Result<WebUIProtocol, WasmError> {
-    let (mut protocol, _) = compile(files, entry, projection_manifests, dom, String::new())?;
+    let (mut protocol, _) = compile(
+        files,
+        entry,
+        projection_manifests,
+        CompileOptions {
+            dom,
+            asset_base: String::new(),
+            minify: false,
+        },
+    )?;
     protocol.assign_build_id().map_err(WasmError::Protocol)?;
     Ok(protocol)
 }
@@ -232,8 +278,7 @@ fn compile(
     files: &HashMap<String, String>,
     entry: &str,
     projection_manifests: &[ProjectionManifest],
-    dom: DomStrategy,
-    asset_base: String,
+    options: CompileOptions,
 ) -> Result<(WebUIProtocol, Vec<Diagnostic>), WasmError> {
     let entry_html = files
         .get(entry)
@@ -241,8 +286,14 @@ fn compile(
 
     let mut parser = HtmlParser::with_plugin_options(
         Box::new(WebUIParserPlugin::new()),
-        (CssStrategy::Style, dom),
+        ParserOptions {
+            css_strategy: CssStrategy::Style,
+            dom_strategy: options.dom,
+            minify: options.minify,
+            ..ParserOptions::default()
+        },
     );
+    let asset_base = options.asset_base;
     register_components(&mut parser, files, entry)?;
     parser.parse(entry, entry_html)?;
     let component_delivery = component_delivery_snapshot(&parser);

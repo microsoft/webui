@@ -49,6 +49,7 @@ build_to_disk(
         dom: DomStrategy::Light,       // opt into global Light + authored Shadow islands
         plugin: Some(Plugin::FastV3),    // @microsoft/fast-element 3.x hydration plugin
         legal_comments: LegalComments::Inline, // preserve legal CSS comments
+        minify: true,                   // minify component .css files and inline <style> tags
         components: vec![],             // additional component sources
         ..BuildOptions::default()
     },
@@ -211,7 +212,7 @@ let partial = protocol.render_partial_json(
 
 | Type | Description |
 |------|-------------|
-| `BuildOptions` | Build configuration (app_dir, entry, css, plugin, components, css_file_name_template, asset_base, component_modules, modules_out) |
+| `BuildOptions` | Build configuration (app_dir, entry, css, plugin, components, css_file_name_template, asset_base, component_modules, modules_out, legal_comments, minify) |
 | `BuildResult` | Build output (protocol, css_files, component_templates with metadata/closures, lazy_pack_files, lazy_scripts_module, stats) |
 | `BuildStats` | Build metrics (duration, fragment_count, protocol_size_bytes) |
 | `Protocol` | Loaded immutable runtime protocol with reusable indices |

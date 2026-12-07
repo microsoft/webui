@@ -2426,6 +2426,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "microsoft-webui-css"
+version = "3.4.0"
+
+[[package]]
 name = "microsoft-webui-desktop"
 version = "3.4.0"
 dependencies = [
@@ -2592,6 +2596,7 @@ dependencies = [
  "clap",
  "criterion",
  "html-escape",
+ "microsoft-webui-css",
  "microsoft-webui-protocol",
  "microsoft-webui-test-utils",
  "microsoft-webui-tokens",
