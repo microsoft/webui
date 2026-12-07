@@ -1963,7 +1963,7 @@ export class TemplateElement extends HTMLElement {
     const repMarkers = ssrIndex.repeats.length === repeats.length ? ssrIndex.repeats : null;
     for (let i = 0; i < repeats.length; i++) {
       const [collection, itemVar, blockIndex, slotMeta, keyPath] = repeats[i];
-      const marker = repMarkers ? repMarkers[i] : null;
+      const marker = repMarkers?.[i];
       const blockMeta = this.$block(blockIndex, instance.fragment);
       const anchor = marker?.start ?? hydrateAnchor(this.ownerDocument, context, slotMeta);
       const hasCollectionState = this.$hasStateRoot(collection, scope);
@@ -1974,9 +1974,10 @@ export class TemplateElement extends HTMLElement {
       // Virtualized SSR repeats begin with a leading spacer element directly after
       // <!--wr-->, whereas ordinary repeats always begin with <!--wi--> or <!--/wr-->.
       // When the opt-in virtual runtime is absent, only virtual repeats fall back to
-      // full sync so sibling ordinary repeats still adopt their SSR nodes in place.
-      const vp = hasCollectionState && endMarker && anchor.nextSibling?.nodeType === 1;
-      const itemMarkers = vp ? EMPTY_ARR : marker?.items ?? EMPTY_ARR;
+      // full sync (or strip SSR spacers while keeping items on deferred state) so
+      // sibling ordinary repeats still adopt their SSR nodes in place.
+      const vp = endMarker && anchor.nextSibling?.nodeType === 1;
+      const itemMarkers = vp && hasCollectionState ? EMPTY_ARR : marker?.items ?? EMPTY_ARR;
 
       const container = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
       const count = blockMeta && anchor.parentNode ? itemMarkers.length : 0;
@@ -1998,11 +1999,13 @@ export class TemplateElement extends HTMLElement {
         for (let j = 0; j < count; j++) {
           const known = hasCollectionState && j < items.length;
           if (!known) this.$hasUnknownScopes = true;
-          const itemScope: ScopeFrame = {
-            name: itemVar, value: items[j], parent: scope, known,
-          };
-          const itemEnd = j + 1 < count ? itemMarkers[j + 1] : endMarker;
-          const item = this.$hydrate(container, blockMeta!, itemScope, itemMarkers[j], itemEnd);
+          const item = this.$hydrate(
+            container,
+            blockMeta!,
+            { name: itemVar, value: items[j], parent: scope, known },
+            itemMarkers[j],
+            itemMarkers[j + 1] ?? (vp ? endMarker.previousSibling : endMarker),
+          );
           item.parent = instance;
           instances[j] = item;
           // Defer <!--wi--> item marker removal (anchor <!--wr--> stays
@@ -2020,8 +2023,8 @@ export class TemplateElement extends HTMLElement {
       // Defer <!--/wr--> end marker removal (including empty repeats).
       if (endMarker) staleMarkers.push(endMarker);
       if (vp) {
-        staleMarkers.push(...rangeNodesArray(anchor, endMarker));
-        syncRepeat(this, binding);
+        staleMarkers.push(endMarker.previousSibling!, ...rangeNodesArray(anchor, itemMarkers[0] ?? endMarker));
+        if (hasCollectionState) syncRepeat(this, binding);
       }
       instance.repeats[i] = binding;
     }

@@ -13,3 +13,8 @@
     <div key="{{msg.id}}" class="trow">{{msg.label}}</div>
   </for>
 </div>
+<div class="vp-deferred">
+  <for each="item in deferredItems" virtual-row-size="40">
+    <div key="{{item.id}}" class="drow">{{item.label}}</div>
+  </for>
+</div>

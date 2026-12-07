@@ -737,4 +737,213 @@ test.describe('virtualization E2E', () => {
     expect(res.ag0Col).toBe('1');
     expect(res.ag6Col).toBe('7');
   });
+
+  test('measured mode handles 0px (display: none) row collapse/expand and invalidates offscreen Fenwick heights on container width resize', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-measured') as any;
+      const root = host.shadowRoot as ShadowRoot;
+      const vp = root.querySelector('.vp') as HTMLElement;
+      const waitFrames = async () => {
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      };
+      vp.style.width = '360px';
+      await waitFrames();
+
+      // 1. Collapse active row 1 to display: none (0px) and verify scrollHeight & zero gap.
+      const row1Before = root.querySelector('.card[data-idx="1"]') as HTMLElement;
+      const row1HeightBefore = row1Before.getBoundingClientRect().height;
+      const scrollHeightBeforeCollapse = vp.scrollHeight;
+
+      host.growIndex(1, 'none');
+      await host.$whenRendered();
+      await waitFrames();
+
+      const scrollHeightCollapsed = vp.scrollHeight;
+      const row0Rect = root.querySelector('.card[data-idx="0"]')!.getBoundingClientRect();
+      const row2Rect = root.querySelector('.card[data-idx="2"]')!.getBoundingClientRect();
+      const collapsedGap = Math.abs(row2Rect.top - row0Rect.bottom);
+
+      // Expand row 1 back to 120px (lg).
+      host.growIndex(1, 'lg');
+      await host.$whenRendered();
+      await waitFrames();
+      const scrollHeightRestored = vp.scrollHeight;
+
+      // 2. Responsive container width resize invalidates offscreen Fenwick heights.
+      const copy = host.measuredItems.slice();
+      copy[0] = { ...copy[0], size: 'wrap', label: 'ResponsiveWord '.repeat(35) };
+      host.measuredItems = copy;
+      await host.$whenRendered();
+      await waitFrames();
+      const wideRow0H = root.querySelector('.card[data-idx="0"]')!.getBoundingClientRect().height;
+
+      // Scroll far down so row 0 is unmounted while its wide-layout height sits in the Fenwick tree.
+      vp.scrollTop = 4000;
+      await waitFrames();
+      const row0MountedDown = root.querySelector('.card[data-idx="0"]') !== null;
+
+      // Shrink container width while row 0 is offscreen; ResizeObserver invalidates offscreen heights.
+      vp.style.width = '110px';
+      await waitFrames();
+
+      // Scroll back to top: row 0 must re-measure cleanly at narrow width (significantly taller).
+      vp.scrollTop = 0;
+      await waitFrames();
+      const narrowRow0H = root.querySelector('.card[data-idx="0"]')!.getBoundingClientRect().height;
+      const row0Bottom = root.querySelector('.card[data-idx="0"]')!.getBoundingClientRect().bottom;
+      const row1Top = root.querySelector('.card[data-idx="1"]')!.getBoundingClientRect().top;
+
+      return {
+        row1HeightBefore,
+        scrollHeightBeforeCollapse,
+        scrollHeightCollapsed,
+        collapsedGap,
+        scrollHeightRestored,
+        wideRow0H,
+        row0MountedDown,
+        narrowRow0H,
+        narrowOverlap: Math.abs(row1Top - row0Bottom),
+      };
+    });
+
+    expect(res.row1HeightBefore).toBeGreaterThan(20);
+    expect(Math.abs((res.scrollHeightBeforeCollapse - res.scrollHeightCollapsed) - res.row1HeightBefore)).toBeLessThanOrEqual(2);
+    expect(res.collapsedGap).toBeLessThanOrEqual(1);
+    expect(Math.abs((res.scrollHeightRestored - res.scrollHeightCollapsed) - 120)).toBeLessThanOrEqual(2);
+    expect(res.row0MountedDown).toBe(false);
+    expect(res.narrowRow0H).toBeGreaterThan(res.wideRow0H + 40);
+    expect(res.narrowOverlap).toBeLessThanOrEqual(1);
+  });
+
+  test('virtual-scroll-root="window" refreshes list origin when above-the-list banner resizes dynamically', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-table') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-table') as HTMLElement;
+      const root = host.shadowRoot as ShadowRoot;
+      const banner = root.querySelector('.win-banner') as HTMLElement;
+      const winList = root.querySelector('.win-list') as HTMLElement;
+      const waitFrames = async () => {
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      };
+
+      // Bring the window-rooted list into view so IntersectionObserver marks it intersecting.
+      const originBefore = winList.getBoundingClientRect().top + window.scrollY;
+      window.scrollTo(0, originBefore);
+      await waitFrames();
+
+      // Dynamically expand the banner above the list by +600px while the list remains intersecting.
+      banner.style.height = '640px';
+      await waitFrames();
+
+      const originAfter = winList.getBoundingClientRect().top + window.scrollY;
+      // Scroll to row 25 relative to the new origin (25 * 40px = 1000px past list start).
+      window.scrollTo(0, originAfter + 25 * 40);
+      await waitFrames();
+
+      const row25 = root.querySelector('.wrow[data-idx="25"]') as HTMLElement | null;
+      const row25Top = row25 ? row25.getBoundingClientRect().top : Number.NaN;
+      const mountedCount = root.querySelectorAll('.wrow').length;
+      return {
+        originDelta: originAfter - originBefore,
+        hasRow25: row25 !== null,
+        row25Top,
+        mountedCount,
+      };
+    });
+
+    expect(res.originDelta).toBeGreaterThanOrEqual(595);
+    expect(res.hasRow25).toBe(true);
+    expect(Math.abs(res.row25Top)).toBeLessThanOrEqual(4);
+    expect(res.mountedCount).toBeLessThan(80);
+  });
+
+  test('keep-alive hide/show, synchronous reparenting, and full disconnect/reconnect preserve measured heights and re-observe rows', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-measured') as any;
+      const root = host.shadowRoot as ShadowRoot;
+      const vp = root.querySelector('.vp') as HTMLElement;
+      const parent = host.parentElement!;
+      const waitFrames = async () => {
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      };
+
+      vp.scrollTop = 600;
+      await waitFrames();
+      const scrollHeightInitial = vp.scrollHeight;
+      const scrollTopInitial = vp.scrollTop;
+
+      // 1. keep-alive display:none hide/show must NOT corrupt measured heights to 0px and restores scrollTop.
+      host.style.display = 'none';
+      await waitFrames();
+      host.style.display = '';
+      await waitFrames();
+      const scrollHeightAfterHideShow = vp.scrollHeight;
+      const scrollTopAfterHideShow = vp.scrollTop;
+
+      // 2. Synchronous reparent (detach -> unobserve -> connectedCallback -> restore scroll & re-observe).
+      host.remove();
+      parent.appendChild(host);
+      await waitFrames();
+      const restoredScrollTop = vp.scrollTop;
+
+      const cardAfterReparent = root.querySelector('.card') as HTMLElement;
+      const reparentIdx = Number(cardAfterReparent.getAttribute('data-idx') ?? '-1');
+      const hBefore1 = cardAfterReparent.getBoundingClientRect().height;
+      const sBefore1 = vp.scrollHeight;
+      const nextSize1 = hBefore1 >= 150 ? 'sm' : 'xl';
+      const expectedDelta1 = (nextSize1 === 'sm' ? 32 : 180) - hBefore1;
+      host.growIndex(reparentIdx, nextSize1);
+      await host.$whenRendered();
+      await waitFrames();
+      const actualDelta1 = vp.scrollHeight - sBefore1;
+
+      // 3. Full disconnect across frames ($destroy) followed by reconnect remounts cleanly and re-observes.
+      host.remove();
+      await waitFrames();
+      parent.appendChild(host);
+      await waitFrames();
+      const vpRemounted = root.querySelector('.vp') as HTMLElement;
+      const cardRemounted = root.querySelector('.card') as HTMLElement;
+      const remountIdx = Number(cardRemounted.getAttribute('data-idx') ?? '-1');
+      const hBefore2 = cardRemounted.getBoundingClientRect().height;
+      const sBefore2 = vpRemounted.scrollHeight;
+      const nextSize2 = hBefore2 >= 150 ? 'sm' : 'xl';
+      const expectedDelta2 = (nextSize2 === 'sm' ? 32 : 180) - hBefore2;
+      host.growIndex(remountIdx, nextSize2);
+      await host.$whenRendered();
+      await waitFrames();
+      const actualDelta2 = vpRemounted.scrollHeight - sBefore2;
+
+      return {
+        scrollHeightInitial,
+        scrollTopInitial,
+        scrollHeightAfterHideShow,
+        scrollTopAfterHideShow,
+        restoredScrollTop,
+        expectedDelta1,
+        actualDelta1,
+        expectedDelta2,
+        actualDelta2,
+      };
+    });
+
+    expect(errors).toEqual([]);
+    expect(res.scrollTopInitial).toBeGreaterThanOrEqual(550);
+    expect(Math.abs(res.scrollHeightAfterHideShow - res.scrollHeightInitial)).toBeLessThanOrEqual(2);
+    expect(Math.abs(res.scrollTopAfterHideShow - res.scrollTopInitial)).toBeLessThanOrEqual(4);
+    expect(Math.abs(res.restoredScrollTop - res.scrollTopInitial)).toBeLessThanOrEqual(4);
+    expect(Math.abs(res.actualDelta1 - res.expectedDelta1)).toBeLessThanOrEqual(2);
+    expect(Math.abs(res.actualDelta2 - res.expectedDelta2)).toBeLessThanOrEqual(2);
+  });
 });

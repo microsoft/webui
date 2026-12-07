@@ -518,6 +518,7 @@ export class WebUIRouter {
       // SSR state was consumed by framework $applySSRState() during
       // DOMContentLoaded — free it to reduce memory.
       delete window.__webui!.state;
+      delete (window.__webui as Record<string, unknown>).virtualSeeds;
 
       this.config.diagnostics?.(this.activeChain);
     } else {

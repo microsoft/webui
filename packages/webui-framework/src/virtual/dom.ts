@@ -77,14 +77,28 @@ export function deepActiveElement(doc: Document): Element | null {
   return active;
 }
 
+function parentAcrossShadow(node: Node): Node | null {
+  return node.parentNode ?? (node.nodeType === 11 ? (node as ShadowRoot).host : null);
+}
+
 /** Cross-realm ShadowRoot-safe ancestry check (`nodeType === 11` + `.host`). */
 export function containsAcrossShadow(ancestor: Node, descendant: Node | null): boolean {
   let cur: Node | null = descendant;
   while (cur) {
     if (cur === ancestor) return true;
-    cur = cur.parentNode ?? (cur.nodeType === 11 ? (cur as ShadowRoot).host : null);
+    cur = parentAcrossShadow(cur);
   }
   return false;
+}
+
+/** Cross-ShadowRoot ancestor lookup by static element `id`. */
+export function findEnclosingById(el: HTMLElement, id: string): HTMLElement | null {
+  let cur = parentAcrossShadow(el);
+  while (cur) {
+    if (cur.nodeType === 1 && (cur as HTMLElement).id === id) return cur as HTMLElement;
+    cur = parentAcrossShadow(cur);
+  }
+  return null;
 }
 
 /** Create a host-valid inert `aria-hidden` spacer element. */

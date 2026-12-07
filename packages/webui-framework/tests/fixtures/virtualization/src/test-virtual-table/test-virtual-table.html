@@ -12,3 +12,9 @@
     </tbody>
   </table>
 </div>
+<div class="win-banner"></div>
+<div class="win-list">
+  <for each="row in tableRows" virtual-row-size="40" virtual-scroll-root="window">
+    <div key="{{row.id}}" class="wrow" data-idx="{{row.idx}}">{{row.name}}</div>
+  </for>
+</div>

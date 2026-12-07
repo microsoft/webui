@@ -140,6 +140,8 @@ export interface MeasuredEngine {
     onBatch: (deltaAboveAnchor: number) => void,
     anchorIndex: () => number,
   ): void;
+  /** Unobserve all currently observed row elements without discarding cached measurements. */
+  unobserve(): void;
   /** Return logical block offset of `index` in CSS px. */
   offsetOf(index: number): number;
   /** Return height of `index` in CSS px (measured or estimate). */

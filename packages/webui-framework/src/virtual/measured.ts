@@ -70,9 +70,9 @@ export class DeviationFenwickTree {
     }
   }
 
-  /** Record measured height for `index`; returns change vs previous height. */
+  /** Record measured height for `index`; returns change vs previous height (supports 0px collapses). */
   setHeight(index: number, height: number): number {
-    if (index < 0 || index >= this.count || !Number.isFinite(height) || height <= 0) return 0;
+    if (index < 0 || index >= this.count || !Number.isFinite(height) || height < 0) return 0;
     const prevDev = this.pointQuery(index);
     const nextDev = height - this.estimate;
     const diff = nextDev - prevDev;
@@ -84,7 +84,7 @@ export class DeviationFenwickTree {
   sizeOf(index: number): number {
     if (index < 0 || index >= this.count) return this.estimate;
     const size = this.estimate + this.pointQuery(index);
-    return size > 0 ? size : this.estimate;
+    return size > 0 ? size : 0;
   }
 
   offsetOf(index: number): number {
@@ -127,7 +127,7 @@ function highestPowerOfTwo(n: number): number {
 
 // ── Sparse O(K + L) bounded deviation store (zero N-sized allocations) ──
 
-class BoundedSparseDeviations {
+export class BoundedSparseDeviations {
   private total: number;
   private estimate: number;
   private indices: number[] = [];
@@ -191,7 +191,7 @@ class BoundedSparseDeviations {
   }
 
   setHeight(index: number, height: number): number {
-    if (index < 0 || index >= this.total || !Number.isFinite(height) || height <= 0) return 0;
+    if (index < 0 || index >= this.total || !Number.isFinite(height) || height < 0) return 0;
     const nextDev = height - this.estimate;
     const pos = this.lowerBound(index);
     if (pos < this.indices.length && this.indices[pos] === index) {
@@ -212,7 +212,7 @@ class BoundedSparseDeviations {
     const pos = this.lowerBound(index);
     if (pos < this.indices.length && this.indices[pos] === index) {
       const s = this.estimate + this.deltas[pos];
-      return s > 0 ? s : this.estimate;
+      return s > 0 ? s : 0;
     }
     return this.estimate;
   }
@@ -243,7 +243,7 @@ class BoundedSparseDeviations {
         const steps = Math.floor((y - (prevIdx * est + cumDev)) / est);
         return Math.min(this.total - 1, Math.max(prevIdx, prevIdx + steps));
       }
-      const rowHeight = Math.max(1, est + this.deltas[i]);
+      const rowHeight = Math.max(0, est + this.deltas[i]);
       if (y < offsetBeforeDev + rowHeight) return devIdx;
       cumDev += this.deltas[i];
       prevIdx = devIdx + 1;
@@ -284,9 +284,13 @@ class SharedDocumentRowObserver {
       for (let i = 0; i < resizeEntries.length; i++) {
         const entry = resizeEntries[i];
         const info = this.entries.get(entry.target);
-        if (!info) continue;
+        if (!info || !entry.target.isConnected) continue;
         const height = extractBorderBoxBlockSize(entry);
-        if (height <= 0) continue;
+        if (height < 0 || !Number.isFinite(height)) continue;
+        if (height === 0) {
+          const p = entry.target.parentElement;
+          if (p && p.clientWidth === 0 && p.clientHeight === 0) continue;
+        }
         const diff = info.engine.recordSize(info.index, height);
         if (diff === 0) continue;
         const anchor = info.anchorIndex();
@@ -337,11 +341,8 @@ class SharedDocumentRowObserver {
 
 function extractBorderBoxBlockSize(entry: ResizeObserverEntry): number {
   const bbs = entry.borderBoxSize;
-  if (bbs && bbs.length > 0 && bbs[0].blockSize > 0) {
-    return bbs[0].blockSize;
-  }
-  const rect = entry.contentRect;
-  return rect ? rect.height : 0;
+  if (bbs && bbs.length > 0) return bbs[0].blockSize;
+  return entry.contentRect ? entry.contentRect.height : -1;
 }
 
 const docObservers = new WeakMap<Document, SharedDocumentRowObserver>();
@@ -387,11 +388,13 @@ class MeasuredEngineImpl implements MeasuredEngine {
       this.fenwick = null;
       if (!this.sparseStore) this.sparseStore = new BoundedSparseDeviations(total, estimate);
       else this.sparseStore.reset(total, estimate);
+      if (!prevItems) this.unobserve();
       return;
     }
 
     const prevTree = this.fenwick;
     const nextTree = new DeviationFenwickTree(total, estimate);
+    if (!prevItems) this.unobserve();
     if (prevTree && prevTree.length > 0 && total > 0 && prevItems && nextItems) {
       const prevLen = Math.min(prevTree.length, prevItems.length);
       const nextLen = Math.min(total, nextItems.length);
@@ -502,7 +505,7 @@ class MeasuredEngineImpl implements MeasuredEngine {
     return 0;
   }
 
-  dispose(): void {
+  unobserve(): void {
     if (this.observedDoc) {
       const shared = docObservers.get(this.observedDoc);
       if (shared) {
@@ -510,6 +513,10 @@ class MeasuredEngineImpl implements MeasuredEngine {
       }
     }
     this.observedElements.clear();
+  }
+
+  dispose(): void {
+    this.unobserve();
     this.observedDoc = null;
     this.fenwick = null;
     this.sparseStore = null;

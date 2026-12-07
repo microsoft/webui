@@ -35,8 +35,24 @@ startRuntime();
 ```
 
 If a template uses `<for virtual-*>` without importing its virtual subpath,
-development builds log a warning naming the missing import and the list falls
-back safely to ordinary repeat rendering without crashing.
+development builds log a warning naming the missing import, inert SSR spacer
+elements are stripped cleanly during hydration (including when state is
+deferred), and the list falls back safely to ordinary repeat rendering without
+crashing.
+
+## Custom-element row lifecycle
+
+Virtualization keeps only the visible viewport window (plus overscan and active
+focus/IME/popover interaction leases) mounted in the DOM. Non-leased rows fire
+`disconnectedCallback` when scrolled out of the active window and mount fresh
+instances (`connectedCallback`) when scrolled back in:
+
+- Clean up timers, subscriptions, and in-flight requests in
+  `disconnectedCallback`.
+- Store persistent row state (selection, draft edits, loaded data) in parent or
+  application state rather than private custom-element instance fields.
+- In `virtual-estimate-size` mode, collapsing a row to `0px` (`display: none`)
+  and responsive container width resizes re-measure automatically.
 
 ## When to use virtualization (and when not to)
 

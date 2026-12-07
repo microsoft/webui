@@ -71,3 +71,51 @@ test('omitting virtual/fixed.js strips virtual spacers, adopts offset windows, r
   expect(state.trows[54]).toBe('Tail 54');
   expect(warnings.some(w => w.includes('@microsoft/webui-framework/virtual/fixed.js'))).toBe(true);
 });
+
+test('omitting virtual/fixed.js strips inert SSR spacers immediately even when collection state is deferred', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  // Defer template-only `deferredItems` by removing it from the initial SSR #webui-data payload.
+  await page.route('**/virtualization-fallback/fixture.html', async (route) => {
+    const response = await route.fetch();
+    const html = await response.text();
+    const modified = html.replace(
+      /(<script[^>]*id="webui-data"[^>]*>)([\s\S]*?)(<\/script>)/,
+      (_m, open, json, close) => {
+        const data = JSON.parse(json);
+        if (data.state) delete data.state.deferredItems;
+        return `${open}${JSON.stringify(data)}${close}`;
+      },
+    );
+    await route.fulfill({ response, body: modified });
+  });
+
+  await page.goto('/virtualization-fallback/fixture.html');
+  await page.waitForFunction(() => (document.querySelector('test-virtual-fallback') as any)?.$ready === true);
+
+  const deferred = await page.evaluate(async () => {
+    const host = document.querySelector('test-virtual-fallback') as any;
+    const root = host.shadowRoot as ShadowRoot;
+    const spacersBeforeState = root.querySelectorAll('[data-wv-spacer]').length;
+    const ssrDrowsBeforeState = Array.from(root.querySelectorAll('.drow')).map(el => el.textContent?.trim());
+
+    // Now deliver deferred state via setState() and confirm full reconciliation without orphaned spacers.
+    host.setState({
+      deferredItems: Array.from({ length: 12 }, (_, i) => ({ id: `d-${i}`, label: `Deferred ${i}` })),
+    });
+    await host.$whenRendered();
+
+    const spacersAfterState = root.querySelectorAll('[data-wv-spacer]').length;
+    const drowsAfterState = Array.from(root.querySelectorAll('.drow')).map(el => el.textContent?.trim());
+    return { spacersBeforeState, ssrDrowsBeforeState, spacersAfterState, drowsAfterState };
+  });
+
+  expect(errors).toEqual([]);
+  expect(deferred.spacersBeforeState).toBe(0);
+  expect(deferred.ssrDrowsBeforeState).toEqual(['Deferred SSR 0', 'Deferred SSR 1', 'Deferred SSR 2', 'Deferred SSR 3']);
+  expect(deferred.spacersAfterState).toBe(0);
+  expect(deferred.drowsAfterState.length).toBe(12);
+  expect(deferred.drowsAfterState[0]).toBe('Deferred 0');
+  expect(deferred.drowsAfterState[11]).toBe('Deferred 11');
+});

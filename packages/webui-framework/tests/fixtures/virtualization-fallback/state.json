@@ -456,5 +456,23 @@
       "id": "o-2",
       "label": "Ordinary 2"
     }
+  ],
+  "deferredItems": [
+    {
+      "id": "d-0",
+      "label": "Deferred SSR 0"
+    },
+    {
+      "id": "d-1",
+      "label": "Deferred SSR 1"
+    },
+    {
+      "id": "d-2",
+      "label": "Deferred SSR 2"
+    },
+    {
+      "id": "d-3",
+      "label": "Deferred SSR 3"
+    }
   ]
 }

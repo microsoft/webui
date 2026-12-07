@@ -19,10 +19,11 @@ if (typeof (globalThis as { HTMLElement?: unknown }).HTMLElement === 'undefined'
   (globalThis as { HTMLElement?: unknown }).HTMLElement = class {};
 }
 
-const [{ DeviationFenwickTree }, { SegmentedRail }, dom] = await Promise.all([
+const [{ BoundedSparseDeviations, DeviationFenwickTree }, { SegmentedRail }, dom, { applyBoundaryBootstrap }] = await Promise.all([
   import('./measured.js'),
   import('./rail.js'),
   import('./dom.js'),
+  import('./../streaming-bootstrap.js'),
 ]);
 
 /** Deterministic xorshift32 PRNG for reproducible property-based oracles. */
@@ -331,6 +332,51 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
 
     assert.equal(dom.hasOpenPopoverOrDialog(rowEl), true);
   });
+
+  test('findEnclosingById traverses across ShadowRoot.host boundaries', () => {
+    const outerScroller = { nodeType: 1, id: 'outer-scroll', parentNode: null };
+    const shadowHost = { nodeType: 1, id: 'inner-host', parentNode: outerScroller };
+    const shadowRoot = { nodeType: 11, parentNode: null, host: shadowHost };
+    const wrapper = { nodeType: 1, id: 'wrap', parentNode: shadowRoot };
+    const listEl = { nodeType: 1, id: 'list', parentNode: wrapper } as unknown as HTMLElement;
+
+    assert.equal(dom.findEnclosingById(listEl, 'outer-scroll'), outerScroller as unknown as HTMLElement);
+    assert.equal(dom.findEnclosingById(listEl, 'inner-host'), shadowHost as unknown as HTMLElement);
+    assert.equal(dom.findEnclosingById(listEl, 'missing'), null);
+  });
+
+  test('applyBoundaryBootstrap replaces unconsumed virtualSeeds with matching id instead of duplicating', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {};
+    (globalThis as { window?: unknown }).window = {
+      __webui: {
+        virtualSeeds: [
+          { v: 1, id: 0, start: 0, count: 10, total: 100, topPx: 0, bottomPx: 3600 },
+          { v: 1, id: 1, start: 0, count: 10, total: 50, topPx: 0, bottomPx: 1600 },
+        ],
+      },
+    };
+    try {
+      applyBoundaryBootstrap({
+        componentStyles: { version: 1, strategy: 'link', resources: {}, closures: {} },
+        virtualSeeds: [
+          { v: 1, id: 0, start: 20, count: 10, total: 200, topPx: 800, bottomPx: 6800 },
+          { v: 1, id: 2, start: 0, count: 5, total: 25, topPx: 0, bottomPx: 800 },
+        ],
+      } as unknown as import('../streaming-protocol.js').BoundaryBootstrap);
+      const seeds = (globalThis as unknown as { window: { __webui: { virtualSeeds: Array<{ id: number; total: number; start: number }> } } }).window.__webui.virtualSeeds;
+      assert.equal(seeds.length, 3);
+      assert.deepEqual(seeds.map((s) => [s.id, s.start, s.total]), [
+        [0, 20, 200],
+        [1, 0, 50],
+        [2, 0, 25],
+      ]);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  });
 });
 
 describe('DeviationFenwickTree (resident measured geometry)', () => {
@@ -386,6 +432,44 @@ describe('DeviationFenwickTree (resident measured geometry)', () => {
     assert.equal(tree.offsetOf(50_001), 2_000_120);
     assert.equal(tree.indexAtOffset(2_000_050), 50_000);
     assert.equal(tree.indexAtOffset(2_000_120), 50_001);
+  });
+
+  test('supports 0px collapsed rows (display: none) and subsequent expansion in both resident Fenwick and sparse stores', () => {
+    const tree = new DeviationFenwickTree(10, 48);
+    assert.equal(tree.byteLength, 8 * 11, '0px support must keep exact single Float64Array(N+1)');
+    const sparse = new BoundedSparseDeviations(10, 48);
+
+    // Collapse index 3 from 48px -> 0px.
+    assert.equal(tree.setHeight(3, 0), -48);
+    assert.equal(sparse.setHeight(3, 0), -48);
+    assert.equal(tree.sizeOf(3), 0);
+    assert.equal(sparse.sizeOf(3), 0);
+    assert.equal(tree.offsetOf(3), 144);
+    assert.equal(tree.offsetOf(4), 144);
+    assert.equal(sparse.offsetOf(3), 144);
+    assert.equal(sparse.offsetOf(4), 144);
+    assert.equal(tree.totalSize(), 432);
+    assert.equal(sparse.totalSize(), 432);
+    // Offset 144 skips the 0px row 3 directly to row 4 in both engines.
+    assert.equal(tree.indexAtOffset(144), 4);
+    assert.equal(sparse.indexAtOffset(144), 4);
+    // Re-recording 0px is a no-op; negative heights are ignored.
+    assert.equal(tree.setHeight(3, 0), 0);
+    assert.equal(tree.setHeight(3, -10), 0);
+    assert.equal(sparse.setHeight(3, 0), 0);
+    assert.equal(sparse.setHeight(3, -10), 0);
+
+    // Expand index 3 back from 0px -> 96px.
+    assert.equal(tree.setHeight(3, 96), 96);
+    assert.equal(sparse.setHeight(3, 96), 96);
+    assert.equal(tree.sizeOf(3), 96);
+    assert.equal(sparse.sizeOf(3), 96);
+    assert.equal(tree.offsetOf(4), 240);
+    assert.equal(sparse.offsetOf(4), 240);
+    assert.equal(tree.totalSize(), 528);
+    assert.equal(sparse.totalSize(), 528);
+    assert.equal(tree.indexAtOffset(180), 3);
+    assert.equal(sparse.indexAtOffset(180), 3);
   });
 });
 

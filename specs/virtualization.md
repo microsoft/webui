@@ -97,17 +97,18 @@ Use `virtual-scroll-root` **only** when the element whose `scrollTop` /
 parent:
 
 - **`virtual-scroll-root="#id"`**: Names a static ancestor element in the **same
-  template section** (compiled to an O(1) `TemplateNodeIndex`—never a runtime
-  CSS selector query or cross-ShadowRoot piercing lookup). Use this when
-  structural HTML sits between the scrolling container and `<for>`, such as:
+  template section** (validated at build time so typos fail fast, and resolved
+  at runtime by walking ancestors across ShadowRoot boundaries via `nodeType === 11`
+  and `.host`). Use this when structural HTML sits between the scrolling
+  container and `<for>`, such as:
   - a scrollable `<table>` where `<for>` lives inside `<tbody>` while an outer
     `<div id="table-scroll">` scrolls both `<thead>` and `<tbody>`, or
   - a shared scroll pane holding a non-virtualized header/summary banner above
     the virtualized `<ul role="list">`.
 - **`virtual-scroll-root="window"`**: Binds visibility to the document viewport
   (`document.scrollingElement` / `window`). Use this for full-page scrolling
-  feeds, catalogs, or search result pages that scroll with the browser window
-  rather than inside an inner scroll box.
+  feeds, catalogs, search result pages, or lists whose outer scroll container
+  lives outside the component's own template.
 
 ### Complete attribute, event, and helper surface
 
@@ -617,7 +618,7 @@ leaves an inert empty container**:
 
 | Missing import | Runtime fallback behavior | Dev diagnostic (`__WEBUI_DEV__`) |
 | --- | --- | --- |
-| `virtual/fixed.js` not imported | Ordinary `<for>` hydration adopts the SSR-rendered items in place, removes inert SSR `[data-wv-spacer]` nodes cleanly on reconciliation, and falls back to ordinary repeat behavior (all resident items, or the supplied slice + persistent navigable fallback links in sparse mode). | One-time console warning (stripped to 0 B in production) naming the exact `@microsoft/webui-framework/virtual/*` import(s) required. |
+| `virtual/fixed.js` not imported | Ordinary `<for>` hydration adopts the SSR-rendered items in place, strips inert SSR `[data-wv-spacer]` nodes immediately during hydration (including when collection state is deferred), and falls back to ordinary repeat behavior (all resident items, or the supplied slice + persistent navigable fallback links in sparse mode). | One-time console warning (stripped to 0 B in production) naming the exact `@microsoft/webui-framework/virtual/*` import(s) required. |
 | `virtual/measured.js` not imported (with `fixed.js` loaded) | Runs fixed-pitch windowing using `virtual-estimate-size` (`rs`) without `ResizeObserver` or Fenwick measurement. | One-time console warning naming `@microsoft/webui-framework/virtual/measured.js`. |
 | `virtual/grid.js` not imported (with `fixed.js` loaded) | Falls back to 1D fixed row windowing over the collection without crashing. | One-time console warning naming `@microsoft/webui-framework/virtual/grid.js`. |
 | `virtual/rail.js` not imported (when extent exceeds `8,000,000` px) | Clamps physical spacer extent to `SAFE_NATIVE_EXTENT_PX` (`8,000,000` px) to prevent Blink `LayoutUnit` overflow while keeping `$scrollToIndex`/`$scrollToKey` functional. | One-time console warning naming `@microsoft/webui-framework/virtual/rail.js`. |
@@ -686,7 +687,13 @@ container:
 Rows are keyed by `key="{{item.id}}"` at all times. When the active window
 shifts, keys remaining inside `[rStart, rEnd)` stay mounted in place with zero
 DOM churn. Keys leaving `[rStart, rEnd)` are destroyed **unless** held by an
-active lease:
+active lease. Consequently, non-leased custom-element rows fire
+`disconnectedCallback` when scrolled out of `[rStart, rEnd)` and mount a fresh
+instance (`connectedCallback`) when scrolled back in: row components MUST clean
+up timers, subscriptions, and in-flight requests in `disconnectedCallback`, and
+store persistent state (draft edits, fetched data, selection) in parent or
+application state rather than private element fields. Leases cover active
+transient interactions:
 
 1. **Focus lease:** The row contains `activeElement` (resolved across open
    ShadowRoots via `node.nodeType === 11` and `(node as ShadowRoot).host`—never
@@ -769,11 +776,19 @@ raw blocks, zero `w-ref`, zero per-row event listeners):
   - Exact single-row prior deviation read via standard Fenwick point-query
     (`O(log N)` worst case, `< 2` array reads average) so updates compute
     `diff = newHeight - (estimateSize + pointQuery(i))` with **zero second
-    array**.
+    array**. Collapsed `0px` rows (e.g. `display: none`) are recorded directly
+    as `-estimateSize` deviation (`sizeOf(i) === 0`), while disconnected rows
+    and rows inside a fully hidden container (`clientWidth === 0 &&
+    clientHeight === 0`) are ignored so background-tab or detached layouts
+    never corrupt cached measurements.
   - `indexAtOffset(y)` uses iterative Fenwick binary lifting in `O(log N)`
     (zero recursion, zero floating-point drift up to `2^53` px).
   - On resident collection growth/reorder, rebuilds the flat array in linear
     `O(N)` time without retaining any unbounded `Map<Key, Height>`.
+  - **Responsive inline-width invalidation:** Observing the list container's
+    `border-box` inline size (`> 1px` change) resets cached Fenwick/sparse
+    deviations and re-observes active rows so text-wrapping height changes
+    never retain stale offscreen measurements.
 - **Sparse mode (`virtual-count` + `virtual-estimate-size`):**
   - Allocates **zero** `N`-sized arrays or maps.
   - Retains only a bounded deviation buffer covering active window + leased
@@ -868,12 +883,18 @@ CSS px:
 - One `{ passive: true }` `scroll` listener per active scroll root + one
   `ResizeObserver` on the scrollport, coalesced onto at most one
   `requestAnimationFrame` update per display refresh.
-- **Zero per-scroll style/layout readbacks:** Viewport dimensions (`vh`/`vw`)
-  and writing direction (`rtl`) are cached on mount and updated only inside
-  `ResizeObserver` / `window.resize` callbacks—never via `getComputedStyle`,
-  `getBoundingClientRect`, or `clientHeight`/`scrollHeight` on scroll frames.
-  Scroll frames read only the compositor-committed `scrollTop`/`scrollLeft`
-  once at the top of the `rAF` callback before any DOM or CSSOM writes.
+- **Zero per-scroll style/layout readbacks (self-scrolling) & fresh outer-root
+  origins:** Viewport dimensions (`vh`/`vw`) and writing direction (`rtl`) are
+  cached on mount and updated only inside `ResizeObserver` / `window.resize`
+  callbacks—never via `getComputedStyle` or `clientHeight`/`scrollHeight` on
+  scroll frames. For self-scrolling lists (`scrollRoot === container`), scroll
+  frames perform **zero** `getBoundingClientRect` calls and read only the
+  compositor-committed `scrollTop`/`scrollLeft` once at the top of `rAF`.
+  For outer `#id` and `"window"` scroll roots, `ResizeObserver` (observing
+  `document.body` for `"window"`), `window.resize`, `IntersectionObserver`, and
+  the top of active `rAF` / programmatic jump refresh the list's origin offset
+  (`oy`/`ox`) before any DOM writes so dynamic above-the-list content resizing
+  never leaves stale offsets.
 - **CSS length units (`rem`, `em`, `lh`, `vh`, `vw`, `pt`, etc.):** When a
   sizing attribute uses a non-pixel CSS unit, SSR emits native CSS units
   directly in nonce-scoped spacer/grid rules (e.g. `block-size:1265rem`) and
@@ -884,10 +905,10 @@ CSS px:
 - **Outer scroll-root `IntersectionObserver` gating:** When
   `virtual-scroll-root` is `"#id"` or `"window"`, an `IntersectionObserver`
   (`rootMargin: '100% 0px'`) suspends scroll reconciliation while the list is
-  far outside the scrollport and refreshes the list's logical origin directly
-  from `entry.boundingClientRect` / `entry.rootBounds` without synchronous
-  layout readbacks. Programmatic `$scrollToIndex`/`$scrollToKey` jumps bypass
-  offscreen suspension so direct navigation always materializes immediately.
+  far outside the scrollport and refreshes the list's logical origin from
+  `entry.boundingClientRect` / `entry.rootBounds`. Programmatic
+  `$scrollToIndex`/`$scrollToKey` jumps bypass offscreen suspension so direct
+  navigation always materializes immediately.
 - **Velocity-aware overscan (default):** 2 leading / 2 trailing rows at rest;
   scales leading overscan smoothly with measured px/frame velocity up to a hard
   cap of **16 leading / 2 trailing** rows (or explicit `virtual-overscan`,
@@ -901,10 +922,15 @@ CSS px:
   existing completion scheduler ([hydration.md](hydration.md#affected-render-completion)).
   Passive scroll-driven window shifts never allocate promises or observer sets
   when no completion boundary is open.
-- **`keep-alive` route suspension:** Disconnecting or hiding a `keep-alive`
-  virtualized view detaches its scroll listener and `ResizeObserver` targets,
-  retains its logical scroll offset and measured deviations, and restores the
-  exact viewport on reconnection.
+- **`keep-alive` route suspension & seed hygiene:** Disconnecting or hiding a
+  `keep-alive` virtualized view detaches its scroll listener, cancels active
+  smooth jumps, and unobserves its `ResizeObserver` row targets while retaining
+  its logical scroll offset and measured deviations, restoring the viewport and
+  re-observing active rows on reconnection. Incoming streaming `virtualSeeds`
+  deduplicate by `id` (replacing any unconsumed prior entry), aborted streaming
+  halts clear pending `virtualSeeds`, and initial hydration clears unconsumed
+  `virtualSeeds` once complete so stale seeds never collide across soft
+  navigations.
 
 ---
 
