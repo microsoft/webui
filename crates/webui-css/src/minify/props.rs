@@ -49,6 +49,21 @@ const GROUP_MIN_WIDTH: u64 = 1 << 35;
 const GROUP_MIN_HEIGHT: u64 = 1 << 36;
 const GROUP_MAX_WIDTH: u64 = 1 << 37;
 const GROUP_MAX_HEIGHT: u64 = 1 << 38;
+const GROUP_VIEW_TIMELINE: u64 = 1 << 39;
+const GROUP_SCROLL_TIMELINE: u64 = 1 << 40;
+const GROUP_MARKER: u64 = 1 << 41;
+const GROUP_CARET: u64 = 1 << 42;
+const GROUP_BREAK: u64 = 1 << 43;
+const GROUP_LINE_CLAMP: u64 = 1 << 44;
+const GROUP_CORNER_SHAPE: u64 = 1 << 45;
+const GROUP_SCROLL_START: u64 = 1 << 46;
+const GROUP_TEXT_SPACING: u64 = 1 << 47;
+const GROUP_TEXT_ALIGN: u64 = 1 << 48;
+const GROUP_SPEECH: u64 = 1 << 49;
+const GROUP_BASELINE: u64 = 1 << 50;
+const GROUP_BOX_SHADOW: u64 = 1 << 51;
+const GROUP_PRINT_COLOR_ADJUST: u64 = 1 << 52;
+const GROUP_INTEREST_DELAY: u64 = 1 << 53;
 
 /// Strip a known CSS vendor prefix (`-webkit-`, `-moz-`, `-ms-`, `-o-`) so
 /// vendor-prefixed properties stay ordered relative to their standard names.
@@ -59,6 +74,23 @@ pub(super) fn strip_vendor_prefix(prop: &str) -> &str {
         }
     }
     prop
+}
+
+/// Bloom-filter key for properties with `property_overlap_mask(prop) == 0`.
+///
+/// Custom properties (`--*`) have no shorthands and hash their full name.
+/// Unmodeled standard properties hash their first hyphen-delimited stem so any
+/// future or unmodeled shorthand/longhand pair (`foo` vs `foo-bar`) maps to
+/// the same bloom bit and falls through to exact `properties_overlap`.
+pub(super) fn unmasked_bloom_key(prop: &str, is_custom: bool) -> &str {
+    if is_custom {
+        return prop;
+    }
+    let base = strip_vendor_prefix(prop);
+    match base.find('-') {
+        Some(idx) => &base[..idx],
+        None => base,
+    }
 }
 
 /// Cascade-overlap bitmask for a standard (non-custom) lowercase CSS property.
@@ -79,7 +111,10 @@ pub(super) fn property_overlap_mask(prop: &str) -> u64 {
     if matches!(base, "inset" | "top" | "right" | "bottom" | "left") || base.starts_with("inset-") {
         return GROUP_INSET;
     }
-    if base == "border-radius" || (base.starts_with("border-") && base.ends_with("-radius")) {
+    if base == "border-radius"
+        || base.starts_with("border-radius-")
+        || (base.starts_with("border-") && base.ends_with("-radius"))
+    {
         return GROUP_BORDER_RADIUS;
     }
     if base == "border-image" || base.starts_with("border-image-") || base == "border" {
@@ -97,7 +132,10 @@ pub(super) fn property_overlap_mask(prop: &str) -> u64 {
     if base == "flex" || base.starts_with("flex-") {
         return GROUP_FLEX;
     }
-    if base == "grid" {
+    if matches!(
+        base,
+        "grid" | "grid-gap" | "grid-row-gap" | "grid-column-gap"
+    ) {
         return GROUP_GRID | GROUP_GAP;
     }
     if base.starts_with("grid-") {
@@ -113,7 +151,7 @@ fn property_overlap_mask_extra(base: &str) -> u64 {
     if base.starts_with("place-") || base.starts_with("align-") || base.starts_with("justify-") {
         return GROUP_PLACE;
     }
-    if base == "overflow" || base.starts_with("overflow-") {
+    if base == "overflow" || base.starts_with("overflow-") || base == "word-wrap" {
         return GROUP_OVERFLOW;
     }
     if base == "transition" || base.starts_with("transition-") {
@@ -134,7 +172,13 @@ fn property_overlap_mask_extra(base: &str) -> u64 {
     if base == "text-emphasis" || base.starts_with("text-emphasis-") {
         return GROUP_TEXT_EMPHASIS;
     }
-    if base == "column-rule" || base.starts_with("column-rule-") {
+    if base == "column-rule"
+        || base.starts_with("column-rule-")
+        || base == "row-rule"
+        || base.starts_with("row-rule-")
+        || base == "rule"
+        || base.starts_with("rule-")
+    {
         return GROUP_COLUMN_RULE;
     }
     if matches!(base, "columns" | "column-width" | "column-count") {
@@ -143,10 +187,18 @@ fn property_overlap_mask_extra(base: &str) -> u64 {
     if base == "mask" || base.starts_with("mask-") {
         return GROUP_MASK;
     }
-    if base == "offset" || base.starts_with("offset-") {
+    if base == "offset"
+        || base.starts_with("offset-")
+        || base == "motion"
+        || base.starts_with("motion-")
+    {
         return GROUP_OFFSET;
     }
-    if base == "scroll-margin" || base.starts_with("scroll-margin-") {
+    if base == "scroll-margin"
+        || base.starts_with("scroll-margin-")
+        || base == "scroll-snap-margin"
+        || base.starts_with("scroll-snap-margin-")
+    {
         return GROUP_SCROLL_MARGIN;
     }
     if base == "scroll-padding" || base.starts_with("scroll-padding-") {
@@ -155,6 +207,10 @@ fn property_overlap_mask_extra(base: &str) -> u64 {
     if base == "container" || base.starts_with("container-") {
         return GROUP_CONTAINER;
     }
+    property_overlap_mask_modern(base)
+}
+
+fn property_overlap_mask_modern(base: &str) -> u64 {
     if base == "white-space"
         || base.starts_with("white-space-")
         || base == "text-wrap"
@@ -174,13 +230,55 @@ fn property_overlap_mask_extra(base: &str) -> u64 {
     if base == "position" || base.starts_with("position-") {
         return GROUP_POSITION;
     }
-    if matches!(base, "transform" | "translate" | "rotate" | "scale") {
-        return GROUP_TRANSFORM;
+    if base == "view-timeline" || base.starts_with("view-timeline-") {
+        return GROUP_VIEW_TIMELINE;
     }
-    if base == "display" {
-        return GROUP_DISPLAY;
+    if base == "scroll-timeline" || base.starts_with("scroll-timeline-") {
+        return GROUP_SCROLL_TIMELINE;
+    }
+    if base == "marker" || base.starts_with("marker-") {
+        return GROUP_MARKER;
+    }
+    if base == "caret" || base.starts_with("caret-") {
+        return GROUP_CARET;
+    }
+    if base == "corners" {
+        return GROUP_BORDER_RADIUS | GROUP_CORNER_SHAPE;
+    }
+    if base == "corner-shape" || base.starts_with("corner-") {
+        return GROUP_CORNER_SHAPE;
+    }
+    if base == "scroll-start" || base.starts_with("scroll-start-") {
+        return GROUP_SCROLL_START;
+    }
+    property_overlap_mask_misc(base)
+}
+
+fn property_overlap_mask_misc(base: &str) -> u64 {
+    if base == "text-spacing" || base.starts_with("text-spacing-") || base == "text-autospace" {
+        return GROUP_TEXT_SPACING;
+    }
+    if base == "text-align" || base.starts_with("text-align-") {
+        return GROUP_TEXT_ALIGN;
+    }
+    if base == "cue"
+        || base.starts_with("cue-")
+        || base == "pause"
+        || base.starts_with("pause-")
+        || base == "rest"
+        || base.starts_with("rest-")
+    {
+        return GROUP_SPEECH;
+    }
+    if base == "box-shadow" || base.starts_with("box-shadow-") {
+        return GROUP_BOX_SHADOW;
+    }
+    if base == "interest-delay" || base.starts_with("interest-delay-") {
+        return GROUP_INTEREST_DELAY;
     }
     match base {
+        "transform" | "translate" | "rotate" | "scale" => GROUP_TRANSFORM,
+        "display" => GROUP_DISPLAY,
         "width" => GROUP_WIDTH,
         "height" => GROUP_HEIGHT,
         "inline-size" | "block-size" => GROUP_WIDTH | GROUP_HEIGHT,
@@ -190,6 +288,13 @@ fn property_overlap_mask_extra(base: &str) -> u64 {
         "max-width" => GROUP_MAX_WIDTH,
         "max-height" => GROUP_MAX_HEIGHT,
         "max-inline-size" | "max-block-size" => GROUP_MAX_WIDTH | GROUP_MAX_HEIGHT,
+        "break-before" | "break-after" | "break-inside" | "page-break-before"
+        | "page-break-after" | "page-break-inside" => GROUP_BREAK,
+        "line-clamp" | "max-lines" | "block-ellipsis" | "continue" => GROUP_LINE_CLAMP,
+        "vertical-align" | "alignment-baseline" | "baseline-shift" | "baseline-source" => {
+            GROUP_BASELINE
+        }
+        "print-color-adjust" | "color-adjust" => GROUP_PRINT_COLOR_ADJUST,
         _ => 0,
     }
 }
@@ -200,12 +305,12 @@ pub(super) fn properties_overlap(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let a_custom = a.starts_with("--");
-    let b_custom = b.starts_with("--");
-    if a_custom || b_custom {
-        return a == b;
+    if a.starts_with("--") || b.starts_with("--") {
+        return false;
     }
-    if strip_vendor_prefix(a) == strip_vendor_prefix(b) {
+    let a_base = strip_vendor_prefix(a);
+    let b_base = strip_vendor_prefix(b);
+    if a_base == b_base {
         return true;
     }
     let ma = property_overlap_mask(a);
@@ -213,7 +318,19 @@ pub(super) fn properties_overlap(a: &str, b: &str) -> bool {
     if ma == GROUP_ALL || mb == GROUP_ALL {
         return true;
     }
-    (ma & mb) != 0
+    if (ma & mb) != 0 {
+        return true;
+    }
+    // Defense-in-depth for any unmodeled or future CSS shorthand/longhand pair
+    // (`foo` vs `foo-bar`), paired with stem hashing in `unmasked_bloom_key`.
+    ma == 0 && mb == 0 && (is_hyphen_prefix(a_base, b_base) || is_hyphen_prefix(b_base, a_base))
+}
+
+fn is_hyphen_prefix(prefix: &str, full: &str) -> bool {
+    full.as_bytes()
+        .get(prefix.len())
+        .is_some_and(|&b| b == b'-')
+        && full.starts_with(prefix)
 }
 
 /// Whether a standard property accepts CSS `<color>` values (safe for named

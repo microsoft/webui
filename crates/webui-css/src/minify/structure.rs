@@ -10,7 +10,7 @@ use super::classify::{
     is_conditional_group_at_rule, is_declaration_start, is_declarations_only_at_rule,
     is_keyframes_at_rule, skip_lookahead_trivia,
 };
-use super::props::{properties_overlap, property_overlap_mask, strip_vendor_prefix, GROUP_ALL};
+use super::props::{properties_overlap, property_overlap_mask, unmasked_bloom_key, GROUP_ALL};
 use super::selectors::{
     canonicalize_selector_list, has_unmergeable_selector_pseudo, optimize_selector,
     push_ascii_lower,
@@ -743,11 +743,7 @@ fn compute_rule_meta(block: &Block<'_>) -> RuleMeta {
             has_all = true;
         }
         if m == 0 {
-            let key = if d.is_custom {
-                d.prop.as_ref()
-            } else {
-                strip_vendor_prefix(&d.prop)
-            };
+            let key = unmasked_bloom_key(&d.prop, d.is_custom);
             let bit = fnv_update(0xcbf2_9ce4_8422_2325, key.as_bytes()) & 63;
             unmasked_bloom |= 1u64 << bit;
         } else {

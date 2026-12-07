@@ -593,6 +593,88 @@ fn review_regressions_stale_meta_logical_sizes_fallbacks_and_popover_open() {
 }
 
 #[test]
+fn shorthand_overlap_preserves_order_in_sort_and_rule_movement() {
+    // 1. `view-timeline` family: in-rule sort, blocked pull-back, push-forward preserving order,
+    //    and blocked same-body merge across an intervening shorthand.
+    assert_minifies_and_idempotent(
+        ".a { view-timeline-name: --foo; view-timeline: --bar block; }",
+        ".a{view-timeline-name:--foo;view-timeline:--bar block}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b { color: blue; view-timeline: --bar block; } .a { view-timeline-name: --foo; }",
+        ".a{color:red}.b{color:blue;view-timeline:--bar block}.a{view-timeline-name:--foo}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b { view-timeline: --bar block; } .a { view-timeline-name: --foo; }",
+        ".b{view-timeline:--bar block}.a{color:red;view-timeline-name:--foo}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { view-timeline-name: --foo; } .b { view-timeline: --bar block; } .c { view-timeline-name: --foo; }",
+        ".a{view-timeline-name:--foo}.b{view-timeline:--bar block}.c{view-timeline-name:--foo}",
+    );
+
+    // 2. `scroll-timeline` family: in-rule sort and cross-rule movement.
+    assert_minifies_and_idempotent(
+        ".a { scroll-timeline-name: --foo; scroll-timeline: --bar inline; }",
+        ".a{scroll-timeline-name:--foo;scroll-timeline:--bar inline}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b { color: blue; scroll-timeline: --bar inline; } .a { scroll-timeline-name: --foo; }",
+        ".a{color:red}.b{color:blue;scroll-timeline:--bar inline}.a{scroll-timeline-name:--foo}",
+    );
+
+    // 3. `marker` family: in-rule sort and cross-rule movement.
+    assert_minifies_and_idempotent(
+        ".a { marker-end: url(#a); marker: url(#b); }",
+        ".a{marker-end:url(#a);marker:url(#b)}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b { color: blue; marker: url(#b); } .a { marker-end: url(#a); }",
+        ".a{color:red}.b{color:blue;marker:url(#b)}.a{marker-end:url(#a)}",
+    );
+
+    // 4. Other shorthand / legacy-alias families (`grid-gap`/`gap`, `word-wrap`/`overflow-wrap`,
+    //    `caret`/`caret-color`, `text-align`/`text-align-last`, `page-break-inside`/`break-inside`).
+    assert_minifies_and_idempotent(
+        ".a { grid-gap: 8px; gap: 16px; }",
+        ".a{grid-gap:8px;gap:16px}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { word-wrap: break-word; overflow-wrap: normal; }",
+        ".a{word-wrap:break-word;overflow-wrap:normal}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { caret-color: red; caret: auto; }",
+        ".a{caret-color:red;caret:auto}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { text-align-last: right; text-align: left; }",
+        ".a{text-align-last:right;text-align:left}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { page-break-inside: avoid; break-inside: auto; }",
+        ".a{page-break-inside:avoid;break-inside:auto}",
+    );
+
+    // 5. Generic defense-in-depth for unmodeled/future shorthand/longhand pairs
+    //    across both declaration sorting and bloom-gated rule movement.
+    assert_minifies_and_idempotent(
+        ".a { future-prop-sub: 1; future-prop: 2; }",
+        ".a{future-prop-sub:1;future-prop:2}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b { color: blue; future-prop: 2; } .a { future-prop-sub: 1; }",
+        ".a{color:red}.b{color:blue;future-prop:2}.a{future-prop-sub:1}",
+    );
+
+    // 6. Custom properties with shared prefixes remain independent (no shorthands).
+    assert_minifies_and_idempotent(
+        ".a { color: red; } .b { --foo: 2; } .a { --foo-bar: 1; }",
+        ".a{--foo-bar:1;color:red}.b{--foo:2}",
+    );
+}
+
+#[test]
 fn minify_css_into_reuses_buffer_and_never_panics_on_malformed_input() {
     let mut buf = String::with_capacity(64);
     minify_css_into(".a { color: red; }", CssMinifyOptions::default(), &mut buf);
