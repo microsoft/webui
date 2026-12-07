@@ -148,14 +148,14 @@ interface VState extends EventListenerObject {
   p: VirtualPlanV1;
   el: HTMLElement;
   an: HTMLElement | null;
-  sr: HTMLElement | Window | null;
+  sr?: HTMLElement | Window | null;
   sp: boolean;
   gr: boolean;
   am: number;
   ac: number;
-  tb: HTMLTableElement | null;
+  tb?: HTMLTableElement | null;
   th: number;
-  kp: string | undefined;
+  kp?: string;
   rs: number;
   cs: number;
   vh: number;
@@ -163,28 +163,28 @@ interface VState extends EventListenerObject {
   cw: number;
   rt: boolean;
   vi: boolean;
-  pd: boolean;
-  pr: HTMLElement | null;
+  pd?: boolean;
+  pr?: HTMLElement | null;
   ss: Element;
   es: Element;
   gs: Element[];
   rm: Map<number, RenderedRow>;
   gw: Map<number, HTMLElement>;
   le: Map<RepeatKey, LeaseInfo>;
-  st: RenderedRow | null;
-  me: MeasuredEngine | null;
+  st?: RenderedRow | null;
+  me?: MeasuredEngine | null;
   rl: RailState | null;
   ws: number;
   we: number;
-  lw: GridViewportResult | null;
+  lw?: GridViewportResult | null;
   tt: number;
   ds: number;
   it: readonly unknown[];
-  ak: RepeatKey | undefined;
+  ak?: RepeatKey;
   ai: number;
   ao: number;
   pi: boolean;
-  pg: boolean;
+  pg?: boolean;
   oy: number;
   ox: number;
   lt: number;
@@ -192,14 +192,14 @@ interface VState extends EventListenerObject {
   vl: number;
   lk: string;
   rf: number;
-  su: boolean;
-  di: boolean;
-  so: ResizeObserver | null;
-  io: IntersectionObserver | null;
-  mo: MutationObserver | null;
-  sw: ScrollWaiter | null;
-  sc: ((ok: boolean) => void) | null;
-  sa: boolean;
+  su?: boolean;
+  di?: boolean;
+  so?: ResizeObserver | null;
+  io?: IntersectionObserver | null;
+  mo?: MutationObserver | null;
+  sw?: ScrollWaiter | null;
+  sc?: ((ok: boolean) => void) | null;
+  sa?: boolean;
   sj: number;
   sv: number;
   pv: number;
@@ -317,20 +317,17 @@ function createState(
   const sp = plan.ct !== undefined;
   const ac = (el.hasAttribute('aria-rowcount') ? 1 : 0) | (el.hasAttribute('aria-colcount') ? 2 : 0);
   const s: VState = {
-    h: host, d: doc, b: binding, p: plan, el, an, sr: null,
-    sp, gr,
+    h: host, d: doc, b: binding, p: plan, el, an, sp, gr,
     am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment), true),
-    ac, tb: null, th: -1,
-    kp: binding.keyState?.path,
-    rs: 1, cs: 1, vh: 600, vw: 800, cw: 0, rt: false, vi: true, pd: false, pr: null,
+    ac, th: -1, kp: binding.keyState?.path,
+    rs: 1, cs: 1, vh: 600, vw: 800, cw: 0, rt: false, vi: true,
     ss: createSpacerElement(doc, plan, gr ? 'grid-start' : 'start'),
     es: createSpacerElement(doc, plan, gr ? 'grid-end' : 'end'),
     gs: [], rm: new Map(), gw: new Map(), le: new Map(),
-    st: null, me: null, rl: railFactory ? railFactory.create() : null,
-    ws: 0, we: 0, lw: null, tt: 0, ds: 0, it: EMPTY,
-    ak: undefined, ai: -1, ao: 0, pi: plan.an === ANCHOR_END, pg: false,
-    oy: 0, ox: 0, lt: 0, ts: 0, vl: 0, lk: '', rf: 0,
-    su: false, di: false, so: null, io: null, mo: null, sw: null, sc: null, sa: false, sj: 0, sv: 0, pv: 0,
+    rl: railFactory?.create() ?? null,
+    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY,
+    ai: -1, ao: 0, pi: plan.an === ANCHOR_END,
+    oy: 0, ox: 0, lt: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0,
     handleEvent: handleVirtualEvent,
   };
   initPitch(s);
@@ -357,12 +354,12 @@ function isWin(r: HTMLElement | Window): r is Window {
 
 /** Refresh cached viewport dimensions and RTL direction (called on attach/resize, never on scroll). */
 function refreshViewport(s: VState): void {
-  const doc = s.d;
-  const win = doc.defaultView;
+  const de = s.d.documentElement;
+  const win = s.d.defaultView;
   const r = s.sr;
   s.rt = win?.getComputedStyle?.(s.el).direction === 'rtl';
-  const winH = win?.innerHeight || doc.documentElement.clientHeight || 600;
-  const winW = win?.innerWidth || doc.documentElement.clientWidth || 800;
+  const winH = win?.innerHeight || de.clientHeight || 600;
+  const winW = win?.innerWidth || de.clientWidth || 800;
   if (!r || isWin(r)) { s.vh = winH; s.vw = winW; return; }
   const ch = r.clientHeight;
   const cw = r.clientWidth;
@@ -802,7 +799,7 @@ function recoverFocus(s: VState, deletedKey: RepeatKey, deletedIdx: number): voi
   if (s.h.dispatchEvent(ev)) {
     announcePolite(
       s.d,
-      ti >= 0 ? `Item removed. Focus moved to item ${ti + 1} of ${s.tt}.` : 'Item removed. List is empty.',
+      `Item removed. ${ti >= 0 ? `Focus moved to item ${ti + 1} of ${s.tt}.` : 'List is empty.'}`,
     );
   }
 }
@@ -1018,20 +1015,13 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totPx: numb
     pe = idx + 1;
   };
   for (const idx of abv) place(idx, idx === s.st?.index ? s.st : next.get(idx));
-  if (pe >= 0) placeGap(offOf(s, rs) - offOf(s, pe));
-
-  for (let i = rs; i < re; i++) {
-    const r = next.get(i);
-    if (r) cur = moveInstanceAfter(cur, s.el, r.instance);
-  }
-
-  pe = re;
+  for (let i = rs; i < re; i++) place(i, next.get(i));
   for (const idx of blw) place(idx, next.get(idx));
 
   s.gs.length = gu;
   moveNodeBefore(s.el, s.es, cur ? cur.nextSibling : null);
 
-  applySpacers(s, offOf(s, firstIdx), offOf(s, pe), totPx, rf);
+  applySpacers(s, offOf(s, firstIdx), offOf(s, pe < 0 ? firstIdx : pe), totPx, rf);
   s.rm = next;
   s.ws = rs;
   s.we = re;
@@ -1118,11 +1108,6 @@ function adoptSSR(
 
 function syncData(s: VState): void {
   if (s.di) return;
-  const anchor = s.b.start;
-  if (anchor && anchor.parentNode === s.el) {
-    if (s.ss.parentNode !== s.el) moveNodeBefore(s.el, s.ss, anchor.nextSibling);
-    if (s.es.parentNode !== s.el) moveNodeBefore(s.el, s.es, s.ss.nextSibling);
-  }
   if (!s.sr && s.h.isConnected) attach(s);
 
   const prevItems = s.it;

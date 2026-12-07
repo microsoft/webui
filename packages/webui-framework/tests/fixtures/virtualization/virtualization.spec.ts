@@ -490,6 +490,119 @@ test.describe('virtualization E2E', () => {
     expect(res.rangeCalls).toBeGreaterThanOrEqual(1);
   });
 
+  test('1D sparse mode preserves exact scroll extent and row offsets across missing leading, trailing, interior, and all-missing async spans', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const root = host.shadowRoot!;
+      const vp = root.querySelector('.vp') as HTMLElement;
+      const waitFrames = async () => {
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+      };
+
+      // Switch to a 500-row non-railed sparse list (500 * 40px = 20,000px exact extent) with async/deferred fetches.
+      host.deferRange = true;
+      host.sparseTotal = 500;
+      host.loadSlice(0, 20);
+      await host.$whenRendered();
+      await waitFrames();
+
+      // 1. All-missing active window: scroll to row 100 (4000px) while slice stays [0, 20).
+      vp.scrollTop = 4000;
+      await waitFrames();
+      const allMissing = {
+        scrollHeight: vp.scrollHeight,
+        scrollTop: vp.scrollTop,
+        domCount: vp.querySelectorAll('.srow').length,
+      };
+
+      const rowTop = (el: HTMLElement | null): number =>
+        el ? Math.round(el.getBoundingClientRect().top - vp.getBoundingClientRect().top + vp.scrollTop) : -1;
+
+      // 2. Leading-missing span: slice covers trailing portion [103, 115) of window [98, 108).
+      host.loadSlice(103, 12);
+      await host.$whenRendered();
+      await waitFrames();
+      const leadingMissing = {
+        scrollHeight: vp.scrollHeight,
+        scrollTop: vp.scrollTop,
+        row103Top: rowTop(vp.querySelector('.srow[data-idx="103"]')),
+      };
+
+      // 3. Trailing-missing span: slice covers leading portion [95, 103) of window [98, 108).
+      host.loadSlice(95, 8);
+      await host.$whenRendered();
+      await waitFrames();
+      const row100 = vp.querySelector('.srow[data-idx="100"]') as HTMLElement | null;
+      const trailingMissing = {
+        scrollHeight: vp.scrollHeight,
+        scrollTop: vp.scrollTop,
+        row100Top: rowTop(row100),
+      };
+
+      // 4. Interior hole: focus row 100 (retaining it via focus lease) while slice shifts to [104, 115).
+      row100!.focus({ preventScroll: true });
+      await waitFrames();
+      host.loadSlice(104, 11);
+      await host.$whenRendered();
+      await waitFrames();
+      const interiorHole = {
+        scrollHeight: vp.scrollHeight,
+        scrollTop: vp.scrollTop,
+        row100Top: rowTop(vp.querySelector('.srow[data-idx="100"]')),
+        row104Top: rowTop(vp.querySelector('.srow[data-idx="104"]')),
+      };
+
+      // 5. Async resolution of the full window restores all rows with zero scroll drift.
+      (root.activeElement as HTMLElement | null)?.blur?.();
+      vp.scrollTop = 12_000; // row 300, completely outside [104, 115)
+      await waitFrames();
+      const pending300 = { scrollHeight: vp.scrollHeight, scrollTop: vp.scrollTop, domCount: vp.querySelectorAll('.srow').length };
+      host.loadSlice(295, 25);
+      await host.$whenRendered();
+      await waitFrames();
+      const resolved300 = {
+        scrollHeight: vp.scrollHeight,
+        scrollTop: vp.scrollTop,
+        row300Top: rowTop(vp.querySelector('.srow[data-idx="300"]')),
+      };
+
+      // 6. Railed (>8M px) all-missing active window keeps full 8,000,000px physical extent without collapse.
+      host.sparseTotal = 10_000_000;
+      host.loadSlice(0, 20);
+      await host.$whenRendered();
+      await waitFrames();
+      vp.scrollTop = 4_000_000;
+      await waitFrames();
+      const railedAllMissing = {
+        scrollHeight: vp.scrollHeight,
+        domCount: vp.querySelectorAll('.srow').length,
+      };
+
+      return { allMissing, leadingMissing, trailingMissing, interiorHole, pending300, resolved300, railedAllMissing };
+    });
+
+    expect(res.allMissing).toEqual({ scrollHeight: 20_000, scrollTop: 4000, domCount: 0 });
+    expect(res.leadingMissing.scrollHeight).toBe(20_000);
+    expect(res.leadingMissing.scrollTop).toBe(4000);
+    expect(Math.abs(res.leadingMissing.row103Top - 4120)).toBeLessThanOrEqual(2);
+    expect(res.trailingMissing.scrollHeight).toBe(20_000);
+    expect(res.trailingMissing.scrollTop).toBe(4000);
+    expect(Math.abs(res.trailingMissing.row100Top - 4000)).toBeLessThanOrEqual(2);
+    expect(res.interiorHole.scrollHeight).toBe(20_000);
+    expect(res.interiorHole.scrollTop).toBe(4000);
+    expect(Math.abs(res.interiorHole.row100Top - 4000)).toBeLessThanOrEqual(2);
+    expect(Math.abs(res.interiorHole.row104Top - 4160)).toBeLessThanOrEqual(2);
+    expect(res.pending300).toEqual({ scrollHeight: 20_000, scrollTop: 12_000, domCount: 0 });
+    expect(res.resolved300.scrollHeight).toBe(20_000);
+    expect(res.resolved300.scrollTop).toBe(12_000);
+    expect(Math.abs(res.resolved300.row300Top - 12_000)).toBeLessThanOrEqual(2);
+    expect(res.railedAllMissing.scrollHeight).toBe(8_000_000);
+    expect(res.railedAllMissing.domCount).toBe(0);
+  });
+
   test('2D ARIA grid uses single container inline padding (zero per-row horizontal spacers) and valid ARIA row/col indices', async ({ page }) => {
     await page.goto('/virtualization/fixture.html');
     await page.waitForFunction(() => (document.querySelector('test-virtual-grid') as any)?.$ready === true);

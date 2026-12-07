@@ -70,18 +70,25 @@ export class TestVirtualSparse extends WebUIElement {
   @observable sparseStart = 0;
   @observable sparseRows: Array<{ id: string; idx: number; label: string }> = [];
   rangeCalls: VirtualRangeDetail[] = [];
+  deferRange = false;
+
+  loadSlice(start: number, count: number): void {
+    const slice = new Array<{ id: string; idx: number; label: string }>(count);
+    for (let i = 0; i < count; i++) {
+      const idx = start + i;
+      slice[i] = { id: `s-${idx}`, idx, label: `Sparse ${idx}` };
+    }
+    this.sparseStart = start;
+    this.sparseRows = slice;
+  }
 
   onRange(e: CustomEvent<VirtualRangeDetail>): void {
     const d = e.detail;
     this.rangeCalls.push(d);
+    if (this.deferRange) return;
     const start = Math.max(0, d.overscanStart);
     const end = Math.min(this.sparseTotal, Math.max(d.overscanEnd, start + 30));
-    const slice = new Array<{ id: string; idx: number; label: string }>(end - start);
-    for (let i = start; i < end; i++) {
-      slice[i - start] = { id: `s-${i}`, idx: i, label: `Sparse ${i}` };
-    }
-    this.sparseStart = start;
-    this.sparseRows = slice;
+    this.loadSlice(start, end - start);
   }
 }
 TestVirtualSparse.define('test-virtual-sparse');

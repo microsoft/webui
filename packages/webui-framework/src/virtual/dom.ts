@@ -301,15 +301,11 @@ export function consumeSeedById(seedId: number | null): VirtualSeedV1 | undefine
   if (seedId === null || typeof window === 'undefined') return undefined;
   const w = window.__webui as (Record<string, unknown> & { virtualSeeds?: VirtualSeedV1[] }) | undefined;
   const seeds = w?.virtualSeeds;
-  if (!Array.isArray(seeds) || seeds.length === 0) return undefined;
-  for (let i = 0; i < seeds.length; i++) {
-    if (seeds[i]?.id === seedId) {
-      const seed = seeds.splice(i, 1)[0];
-      if (seeds.length === 0 && w) delete w.virtualSeeds;
-      return seed;
-    }
-  }
-  return undefined;
+  const idx = Array.isArray(seeds) ? seeds.findIndex((s) => s?.id === seedId) : -1;
+  if (idx < 0) return undefined;
+  const seed = seeds!.splice(idx, 1)[0];
+  if (!seeds!.length) delete w!.virtualSeeds;
+  return seed;
 }
 
 export function announcePolite(doc: Document, message: string): void {
@@ -357,8 +353,9 @@ export function hasOpenPopoverOrDialog(el: Element): boolean {
       const pop = typeof root.getElementById === 'function' ? root.getElementById(targetId) : null;
       if (pop && isPopOpen(pop)) return true;
     }
-    for (let c = cur.shadowRoot?.firstElementChild ?? null; c; c = c.nextElementSibling) stack.push(c);
-    for (let c = cur.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
+    for (let c of [cur.shadowRoot?.firstElementChild, cur.firstElementChild]) {
+      for (; c; c = c.nextElementSibling) stack.push(c);
+    }
   }
   return false;
 }

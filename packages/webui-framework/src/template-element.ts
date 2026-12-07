@@ -1950,11 +1950,10 @@ export class TemplateElement extends HTMLElement {
       const markerIndex = i * 2;
       const [condition, blockIndex, slotMeta] = conditions[i];
       let blockMeta = this.$block(blockIndex, instance.fragment);
-      let condInstance: TemplateInstance | null = null;
+      let condInstance: TemplateInstance | undefined;
 
-      const marker = condMarkers ? condMarkers[markerIndex] : null;
+      const marker = condMarkers?.[markerIndex];
       const condAnchor = marker ?? hydrateAnchor(this.ownerDocument, context, slotMeta);
-      const ssrParent = condAnchor.parentNode ?? ssrRoot;
       if (marker) {
         // Trust the SSR marker range regardless of the current condition.
         // Parent bindings may not have arrived yet, so the client value can
@@ -1970,7 +1969,7 @@ export class TemplateElement extends HTMLElement {
           // Wire bindings only — do NOT call $updateInstance. SSR text
           // already holds trusted values; evaluating bindings now could
           // overwrite them with state a parent has not delivered yet.
-          condInstance = this.$hydrate(ssrParent, blockMeta, scope, marker, endMarker);
+          condInstance = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker);
           condInstance.parent = instance;
         }
         // Defer <!--/wc--> removal: later phases still need intact marker
@@ -1978,17 +1977,11 @@ export class TemplateElement extends HTMLElement {
         if (endMarker) staleMarkers.push(endMarker);
       }
 
-      let liveAnchor: Comment | null = condAnchor;
-      if (condInstance && condInstance.nodes.length > 0) {
-        staleMarkers.push(condAnchor);
-        liveAnchor = null;
-      }
-      const binding: CondBinding = {
+      instance.conds[i] = {
         condition: condition as CompiledCondition, blockIndex,
-        anchor: liveAnchor,
-        scope, owner: instance, instance: condInstance ?? undefined,
+        anchor: condInstance?.nodes.length ? (staleMarkers.push(condAnchor), null) : condAnchor,
+        scope, owner: instance, instance: condInstance,
       };
-      instance.conds[i] = binding;
     }
   }
 
@@ -2006,28 +1999,35 @@ export class TemplateElement extends HTMLElement {
     const repMarkers = ssrIndex.repeats.length === repeats.length ? ssrIndex.repeats : null;
     for (let i = 0; i < repeats.length; i++) {
       const [collection, itemVar, blockIndex, slotMeta, keyPath] = repeats[i];
-      const marker = repMarkers?.[i];
+      const marker = repMarkers ? repMarkers[i] : null;
       const blockMeta = this.$block(blockIndex, instance.fragment);
-      const anchor = marker?.start ?? hydrateAnchor(this.ownerDocument, context, slotMeta);
+      const anchor = marker ? marker.start : hydrateAnchor(this.ownerDocument, context, slotMeta);
       const hasCollectionState = this.$hasStateRoot(collection, scope);
       const itemsArr = this.$resolveValue(collection, scope);
       const items = Array.isArray(itemsArr) ? itemsArr as unknown[] : EMPTY_ARR;
 
-      const endMarker = marker?.end ?? null;
+      let endMarker: Node | null = marker ? marker.end : null;
+      let itemMarkers = marker ? marker.items : EMPTY_ARR;
+      let resync = false;
       // Virtualized SSR repeats begin with a leading spacer element directly after
       // <!--wr-->, whereas ordinary repeats always begin with <!--wi--> or <!--/wr-->.
       // When the opt-in virtual runtime is absent, only virtual repeats fall back to
       // full sync (or strip SSR spacers while keeping items on deferred state) so
       // sibling ordinary repeats still adopt their SSR nodes in place.
-      const vp = endMarker && anchor.nextSibling?.nodeType === 1;
-      const itemMarkers = vp && hasCollectionState ? EMPTY_ARR : marker?.items ?? EMPTY_ARR;
+      if (endMarker) {
+        staleMarkers.push(endMarker);
+        if (anchor.nextSibling!.nodeType === 1) {
+          if (hasCollectionState) { itemMarkers = EMPTY_ARR; resync = true; }
+          staleMarkers.push(...rangeNodesArray(anchor, itemMarkers[0] ?? endMarker), (endMarker = endMarker.previousSibling)!);
+        }
+      }
 
-      const container = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
-      const count = blockMeta && anchor.parentNode ? itemMarkers.length : 0;
+      const parent = anchor.parentNode;
+      const count = blockMeta && parent ? itemMarkers.length : 0;
       const instances = new Array<TemplateInstance>(count);
       const binding: RepeatBinding = {
         collection, itemVar, blockIndex,
-        container,
+        container: (parent ?? ssrRoot) as ParentNode & Node,
         start: anchor,
         scope, owner: instance, instances,
         synced: hasCollectionState,
@@ -2044,16 +2044,16 @@ export class TemplateElement extends HTMLElement {
           const known = hasCollectionState && j < items.length;
           if (!known) this.$hasUnknownScopes = true;
           const item = this.$hydrate(
-            container,
+            parent!,
             blockMeta!,
             { name: itemVar, value: items[j], parent: scope, known, partial },
             itemMarkers[j],
-            itemMarkers[j + 1] ?? (vp ? endMarker.previousSibling : endMarker),
+            itemMarkers[j + 1] ?? endMarker,
           );
           item.parent = instance;
           instances[j] = item;
           // Defer <!--wi--> item marker removal (anchor <!--wr--> stays
-          // as the runtime repeat anchor; <!--/wr--> collected below).
+          // as the runtime repeat anchor; <!--/wr--> collected above).
           staleMarkers.push(itemMarkers[j]);
         }
       }
@@ -2062,12 +2062,7 @@ export class TemplateElement extends HTMLElement {
         binding.keyState = createRepeatKeyState(keyPath);
         if (hasCollectionState) seedHydratedRepeatKeys(binding, items);
       }
-      // Defer <!--/wr--> end marker removal (including empty repeats).
-      if (endMarker) staleMarkers.push(endMarker);
-      if (vp) {
-        staleMarkers.push(endMarker.previousSibling!, ...rangeNodesArray(anchor, itemMarkers[0] ?? endMarker));
-        if (hasCollectionState) syncRepeat(this, binding);
-      }
+      if (resync) syncRepeat(this, binding);
       instance.repeats[i] = binding;
     }
   }
