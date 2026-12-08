@@ -1485,6 +1485,62 @@ describe('shared component link sheets', () => {
   });
 });
 describe('route style readiness and reconciliation', () => {
+  test('nested route descendant styles are tracked as route-owned (not permanent)', async () => {
+    const document = fakeDocument();
+    const prevDocument = (globalThis as { document?: Document }).document;
+    (globalThis as { document?: Document }).document = document;
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          a: { kind: 'link', href: '/a.css' },
+          nested: { kind: 'link', href: '/nested.css' },
+          b: { kind: 'link', href: '/b.css' },
+        },
+        closures: {
+          routeA: ['a'],
+          nested: ['nested'],
+          routeB: ['b'],
+        },
+      }, document);
+
+      const prepareA = prepareRouteStyles(['routeA'], { timeoutMs: 1000 });
+      const head = document.head as unknown as FakeParent;
+      const aLink = head.children[0] as unknown as FakeElement;
+      aLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      aLink.dispatchEvent(new Event('load'));
+      assert.equal(await prepareA, true);
+      activateRouteStyles(['routeA']);
+
+      const routeA = { localName: 'webui-route' } as unknown as HTMLElement;
+      const pageA = { localName: 'page-a', parentElement: routeA } as unknown as HTMLElement;
+      const nestedHost = { localName: 'nested-child', parentElement: pageA } as unknown as HTMLElement;
+
+      installComponentStyles('nested', document, nestedHost);
+      const nestedLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'nested') as unknown as FakeElement;
+      assert.ok(nestedLink, 'nested descendant style should be installed');
+      nestedLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+
+      const prepareB = prepareRouteStyles(['routeB'], { timeoutMs: 1000 });
+      const bLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'b') as unknown as FakeElement;
+      assert.ok(bLink);
+      bLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      bLink.dispatchEvent(new Event('load'));
+      assert.equal(await prepareB, true);
+
+      activateRouteStyles(['routeB']);
+
+      assert.equal((nestedLink.sheet as unknown as { disabled: boolean }).disabled, true,
+        'nested route-descendant stylesheet must not leak as permanent after route exit');
+      assert.equal((aLink.sheet as unknown as { disabled: boolean }).disabled, true);
+      assert.equal((bLink.sheet as unknown as { disabled: boolean }).disabled, false);
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
+      else (globalThis as { document?: Document }).document = prevDocument;
+    }
+  });
+
   test('prepares route links as non-applying media and activates shared A->B->C links by resource ID', async () => {
     const document = fakeDocument();
     const prevDocument = (globalThis as { document?: Document }).document;

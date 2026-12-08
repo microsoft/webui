@@ -511,7 +511,10 @@ function routeStyleState(document: Document): RouteStyleDocumentState {
 }
 
 function isRouteContextHost(host: HTMLElement | undefined): boolean {
-  return host?.parentElement?.localName === 'webui-route';
+  for (let el = host?.parentElement ?? null; el; el = el.parentElement) {
+    if (el.localName === 'webui-route') return true;
+  }
+  return false;
 }
 
 function addRequiredLinkIds(
