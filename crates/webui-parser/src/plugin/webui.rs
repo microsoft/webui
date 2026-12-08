@@ -4724,13 +4724,10 @@ mod tests {
         assert_eq!(meta.root.ssr_layout.text_successor(0), 1);
         assert_eq!(meta.root.ssr_layout.text_successor(1), 5);
         assert_eq!(meta.root.ssr_layout.text_successor(2), 0);
-        let plan = hydration_reads::compile("noscript-fallback", &meta).unwrap();
-        let keys: Vec<_> = plan
-            .plan
-            .roots
-            .iter()
-            .map(|root| root.key.as_str())
-            .collect();
+        let plan = hydration_reads::compile("noscript-fallback", &meta)
+            .unwrap()
+            .plan;
+        let keys: Vec<_> = plan.roots.iter().map(|root| root.key.as_str()).collect();
         assert_eq!(keys, ["after", "before", "label", "showAfter"]);
 
         let compiled = super::generate_compiled_template("noscript-fallback", source).unwrap();
@@ -4834,13 +4831,10 @@ mod tests {
         assert_eq!(meta.blocks[1].event_targets, [2]);
         assert_eq!(meta.blocks[1].refs, [("dot".to_string(), 2)]);
 
-        let plan = hydration_reads::compile("svg-noscript", &meta).unwrap();
-        let keys: Vec<_> = plan
-            .plan
-            .roots
-            .iter()
-            .map(|root| root.key.as_str())
-            .collect();
+        let plan = hydration_reads::compile("svg-noscript", &meta)
+            .unwrap()
+            .plan;
+        let keys: Vec<_> = plan.roots.iter().map(|root| root.key.as_str()).collect();
         assert_eq!(keys, ["after", "condInSvg", "label", "show"]);
 
         let svg_nodes =
