@@ -915,6 +915,38 @@ export class WebUIRouter {
 
   // ── Commit ─────────────────────────────────────────────────────
 
+  private collectRouteRootIds(chain: readonly RouteChainEntry[]): string[] {
+    const ids: string[] = [];
+    for (let i = 0; i < chain.length; i++) {
+      const component = chain[i].component;
+      if (component) ids.push(component);
+    }
+    return ids;
+  }
+
+  private async prepareRouteStyles(
+    rootIds: readonly string[],
+    navigationGeneration: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (rootIds.length === 0) return true;
+    const prepare = window.__webuiPrepareRouteStyles;
+    if (typeof prepare !== 'function') return true;
+    try {
+      const result = await prepare(rootIds, { signal, timeoutMs: this.timeoutMs });
+      if (result === false) return false;
+    } catch {
+      // Bounded readiness must not deadlock navigation.
+    }
+    return !signal?.aborted && navigationGeneration === this.navGeneration;
+  }
+
+  private activateRouteStyles(chain: readonly RouteChainEntry[]): void {
+    const activate = window.__webuiActivateRouteStyles;
+    if (typeof activate !== 'function') return;
+    activate(this.collectRouteRootIds(chain));
+  }
+
   private async commitWithData(
     partialData: PartialResponse & { inventory?: string },
     requestPath: string,
@@ -972,6 +1004,12 @@ export class WebUIRouter {
       return false;
     }
 
+    const routeRoots = this.collectRouteRootIds(newChain);
+    const stylesReady = await this.prepareRouteStyles(routeRoots, navigationGeneration, signal);
+    if (!stylesReady || signal?.aborted || navigationGeneration !== this.navGeneration) {
+      return false;
+    }
+
     const changeLevel = findChangeLevel(this.activeChain, newChain);
     const isQueryOnlyChange = changeLevel === newChain.length && newChain.length > 0;
 
@@ -1006,6 +1044,10 @@ export class WebUIRouter {
         }
         oldEntry.compEl = undefined; // Release component reference
       }
+
+      // Enable destination route styles after the leaving route is hidden but
+      // before mounting/activating the destination so first paint is styled.
+      this.activateRouteStyles(newChain);
       for (let i = 0; i < changeLevel; i++) {
         newChain[i].el = this.activeChain[i].el;
         newChain[i].compEl = this.activeChain[i].compEl;

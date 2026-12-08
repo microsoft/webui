@@ -5,6 +5,7 @@ import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import { sameComponentStyleResource } from './style-catalog.js';
 import {
+  activateRouteStyles,
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
   COMPONENT_LAZY_OWNER,
@@ -12,6 +13,7 @@ import {
   installComponentStyles,
   installMountedComponentStyles,
   installLazyComponentStyles,
+  prepareRouteStyles,
   registerComponentStyles,
   setCssModuleLoaderForTests,
   type ComponentStyles,
@@ -40,6 +42,8 @@ class FakeElement extends EventTarget {
   type = '';
   rel = '';
   href = '';
+  media = '';
+  disabled = false;
   nonce = '';
   textContent = '';
   removed = false;
@@ -135,7 +139,7 @@ function fakeDocument(globalNonce = '', metaNonce = ''): Document {
     createElement: (name: string) => new FakeElement(name),
     defaultView: globalNonce ? { __webui: { nonce: globalNonce } } : null,
     querySelector: () => metaNonce ? { content: metaNonce } : null,
-    querySelectorAll: () => head.querySelectorAll(),
+    querySelectorAll: (_selector?: string) => head.querySelectorAll(),
   } as unknown as Document;
 }
 
@@ -1477,6 +1481,273 @@ describe('shared component link sheets', () => {
         if (descriptor) Object.defineProperty(globalThis, name, descriptor);
         else Reflect.deleteProperty(globalThis, name);
       }
+    }
+  });
+});
+describe('route style readiness and reconciliation', () => {
+  test('prepares route links as non-applying media and activates shared A->B->C links by resource ID', async () => {
+    const document = fakeDocument();
+    const prevDocument = (globalThis as { document?: Document }).document;
+    (globalThis as { document?: Document }).document = document;
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          a: { kind: 'link', href: '/a.css' },
+          b: { kind: 'link', href: '/b.css' },
+          c: { kind: 'link', href: '/c.css' },
+          shared: { kind: 'link', href: '/shared.css' },
+        },
+        closures: {
+          routeA: ['a', 'shared'],
+          routeB: ['b'],
+          routeC: ['c', 'shared'],
+        },
+      }, document);
+
+      const prepareA = prepareRouteStyles(['routeA'], { timeoutMs: 1000 });
+      const head = document.head as unknown as FakeParent;
+      assert.deepEqual(head.children.map(link => link.getAttribute('data-webui-resource')), ['a', 'shared']);
+      assert.deepEqual(head.children.map(link => link.getAttribute('media')), ['not all', 'not all']);
+      assert.deepEqual(head.children.map(link => (link as unknown as FakeElement).media), ['not all', 'not all']);
+
+      for (const child of head.children) {
+        child.sheet = { disabled: false } as unknown as CSSStyleSheet;
+        child.dispatchEvent(new Event('load'));
+      }
+      assert.equal(await prepareA, true);
+
+      activateRouteStyles(['routeA']);
+      assert.deepEqual(head.children.map(link => link.getAttribute('media')), ['all', 'all']);
+      assert.deepEqual(head.children.map(link => ((link.sheet as unknown as { disabled: boolean }).disabled)), [false, false]);
+
+      const prepareB = prepareRouteStyles(['routeB'], { timeoutMs: 1000 });
+      // shared/a already exist and are settled; b is new.
+      assert.deepEqual(head.children.map(link => link.getAttribute('data-webui-resource')), ['a', 'shared', 'b']);
+      const bLink = head.children[2] as unknown as FakeElement;
+      assert.equal(bLink.getAttribute('media'), 'not all');
+      bLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      bLink.dispatchEvent(new Event('load'));
+      assert.equal(await prepareB, true);
+
+      activateRouteStyles(['routeB']);
+      const [aLink, sharedLink, bLinkActive] = head.children as unknown as FakeElement[];
+      assert.equal((aLink.sheet as unknown as { disabled: boolean }).disabled, true);
+      assert.equal((sharedLink.sheet as unknown as { disabled: boolean }).disabled, true);
+      assert.equal((bLinkActive.sheet as unknown as { disabled: boolean }).disabled, false);
+      assert.equal(aLink.disabled, false);
+      assert.equal(sharedLink.disabled, false);
+      assert.equal(bLinkActive.disabled, false);
+      assert.equal(aLink.getAttribute('media'), 'all');
+      assert.equal(bLinkActive.getAttribute('media'), 'all');
+
+      const prepareC = prepareRouteStyles(['routeC'], { timeoutMs: 1000 });
+      const cLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'c') as unknown as FakeElement;
+      assert.ok(cLink);
+      assert.equal(head.children.length, 4);
+      assert.equal(cLink.getAttribute('media'), 'not all');
+      cLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      cLink.dispatchEvent(new Event('load'));
+      assert.equal(await prepareC, true);
+
+      activateRouteStyles(['routeC']);
+      const aAfterC = head.children.find(child => child.getAttribute('data-webui-resource') === 'a') as unknown as FakeElement;
+      const sharedAfterC = head.children.find(child => child.getAttribute('data-webui-resource') === 'shared') as unknown as FakeElement;
+      const bAfterC = head.children.find(child => child.getAttribute('data-webui-resource') === 'b') as unknown as FakeElement;
+      const cAfterC = head.children.find(child => child.getAttribute('data-webui-resource') === 'c') as unknown as FakeElement;
+      assert.equal((sharedAfterC.sheet as unknown as { disabled: boolean }).disabled, false);
+      assert.equal((cAfterC.sheet as unknown as { disabled: boolean }).disabled, false);
+      assert.equal((aAfterC.sheet as unknown as { disabled: boolean }).disabled, true);
+      assert.equal((bAfterC.sheet as unknown as { disabled: boolean }).disabled, true);
+      assert.equal(sharedAfterC.disabled, false);
+      assert.equal(cAfterC.disabled, false);
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
+      else (globalThis as { document?: Document }).document = prevDocument;
+    }
+  });
+
+  test('warm revisit reuses existing links without reinsertion or load waits', async () => {
+    const document = fakeDocument();
+    const prevDocument = (globalThis as { document?: Document }).document;
+    (globalThis as { document?: Document }).document = document;
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          shell: { kind: 'link', href: '/shell.css' },
+          a: { kind: 'link', href: '/a.css' },
+          b: { kind: 'link', href: '/b.css' },
+        },
+        closures: { shell: ['shell'], routeA: ['a'], routeB: ['b'] },
+      }, document);
+
+      const initialA = prepareRouteStyles(['shell', 'routeA'], { timeoutMs: 1000 });
+      const head = document.head as unknown as FakeParent;
+      for (const child of head.children) {
+        child.sheet = { disabled: false } as unknown as CSSStyleSheet;
+        child.dispatchEvent(new Event('load'));
+      }
+      assert.equal(await initialA, true);
+      activateRouteStyles(['shell', 'routeA']);
+
+      const initialB = prepareRouteStyles(['shell', 'routeB'], { timeoutMs: 1000 });
+      const bLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'b') as unknown as FakeElement;
+      bLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      bLink.dispatchEvent(new Event('load'));
+      assert.equal(await initialB, true);
+      activateRouteStyles(['shell', 'routeB']);
+
+      const beforeRevisit = [...head.children] as unknown as FakeElement[];
+      const prepareBack = prepareRouteStyles(['shell', 'routeA'], { timeoutMs: 0 });
+      assert.equal(await prepareBack, true); // no load waits; settled links
+      activateRouteStyles(['shell', 'routeA']);
+
+      assert.deepEqual(head.children, beforeRevisit);
+      const shell = beforeRevisit.find(link => link.getAttribute('data-webui-resource') === 'shell') as FakeElement;
+      const a = beforeRevisit.find(link => link.getAttribute('data-webui-resource') === 'a') as FakeElement;
+      const b = beforeRevisit.find(link => link.getAttribute('data-webui-resource') === 'b') as FakeElement;
+      assert.equal((shell.sheet as unknown as { disabled: boolean }).disabled, false);
+      assert.equal((a.sheet as unknown as { disabled: boolean }).disabled, false);
+      assert.equal((b.sheet as unknown as { disabled: boolean }).disabled, true);
+      assert.equal(shell.disabled, false);
+      assert.equal(a.disabled, false);
+      assert.equal(b.disabled, false);
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
+      else (globalThis as { document?: Document }).document = prevDocument;
+    }
+  });
+
+  test('recognizes pre-attached non-applying route links without duplicating them', async () => {
+    const document = fakeDocument();
+    const prevDocument = (globalThis as { document?: Document }).document;
+    (globalThis as { document?: Document }).document = document;
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          route: { kind: 'link', href: '/route.css' },
+        },
+        closures: { route: ['route'] },
+      }, document);
+
+      const existing = new FakeElement('link');
+      existing.setAttribute('data-webui-resource', 'route');
+      existing.setAttribute('data-webui-strategy', 'link');
+      existing.setAttribute('rel', 'stylesheet');
+      existing.setAttribute('href', '/route.css');
+      existing.setAttribute('media', 'not all');
+      existing.media = 'not all';
+      (document.head as unknown as FakeParent).appendChild(existing);
+
+      const prepare = prepareRouteStyles(['route'], { timeoutMs: 1000 });
+      const head = document.head as unknown as FakeParent;
+      assert.equal(head.children.length, 1);
+      existing.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      existing.dispatchEvent(new Event('load'));
+      assert.equal(await prepare, true);
+      activateRouteStyles(['route']);
+      assert.equal(head.children.length, 1);
+      assert.equal(existing.getAttribute('media'), 'all');
+      assert.equal((existing.sheet as unknown as { disabled: boolean }).disabled, false);
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
+      else (globalThis as { document?: Document }).document = prevDocument;
+    }
+  });
+
+  test('aborted or timed-out route style preparation does not deadlock', async () => {
+    const document = fakeDocument();
+    const prevDocument = (globalThis as { document?: Document }).document;
+    (globalThis as { document?: Document }).document = document;
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          slow: { kind: 'link', href: '/slow.css' },
+        },
+        closures: { slow: ['slow'] },
+      }, document);
+
+      const controller = new AbortController();
+      const aborted = prepareRouteStyles(['slow'], { signal: controller.signal, timeoutMs: 1000 });
+      controller.abort();
+      assert.equal(await aborted, false);
+
+      const timedOut = prepareRouteStyles(['slow'], { timeoutMs: 0 });
+      assert.equal(await timedOut, true);
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
+      else (globalThis as { document?: Document }).document = prevDocument;
+    }
+  });
+
+  test('reconciles bundle-member overlaps for active route requirements', async () => {
+    const document = fakeDocument();
+    const prevDocument = (globalThis as { document?: Document }).document;
+    (globalThis as { document?: Document }).document = document;
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          bundleAB: { kind: 'link', href: '/bundle-ab.css', members: ['comp-a', 'comp-shared'] },
+          bOnly: { kind: 'link', href: '/b-only.css', members: ['comp-b', 'comp-b2'] },
+          cOnly: { kind: 'link', href: '/c-only.css', members: ['comp-c', 'comp-c2'] },
+        },
+        closures: {
+          routeA: ['bundleAB'],
+          routeB: ['bundleAB', 'bOnly'],
+          routeC: ['bundleAB', 'cOnly'],
+        },
+      }, document);
+
+      const prepareA = prepareRouteStyles(['routeA'], { timeoutMs: 1000 });
+      const head = document.head as unknown as FakeParent;
+      for (const child of head.children) {
+        child.sheet = { disabled: false } as unknown as CSSStyleSheet;
+        child.dispatchEvent(new Event('load'));
+      }
+      await prepareA;
+      activateRouteStyles(['routeA']);
+
+      const prepareB = prepareRouteStyles(['routeB'], { timeoutMs: 1000 });
+      for (const child of head.children) {
+        if (child.sheet == null) {
+          child.sheet = { disabled: false } as unknown as CSSStyleSheet;
+          child.dispatchEvent(new Event('load'));
+        }
+      }
+      await prepareB;
+      activateRouteStyles(['routeB']);
+
+      const bundle = head.children.find(link => link.getAttribute('data-webui-resource') === 'bundleAB') as unknown as FakeElement;
+      const bOnly = head.children.find(link => link.getAttribute('data-webui-resource') === 'bOnly') as unknown as FakeElement;
+      assert.equal((bundle.sheet as unknown as { disabled: boolean }).disabled, false);
+      assert.equal((bOnly.sheet as unknown as { disabled: boolean }).disabled, false);
+
+      const prepareC = prepareRouteStyles(['routeC'], { timeoutMs: 1000 });
+      for (const child of head.children) {
+        if (child.sheet == null) {
+          child.sheet = { disabled: false } as unknown as CSSStyleSheet;
+          child.dispatchEvent(new Event('load'));
+        }
+      }
+      await prepareC;
+      activateRouteStyles(['routeC']);
+
+      const cOnly = head.children.find(link => link.getAttribute('data-webui-resource') === 'cOnly') as unknown as FakeElement;
+      assert.equal((bundle.sheet as unknown as { disabled: boolean }).disabled, false);
+      assert.equal((bOnly.sheet as unknown as { disabled: boolean }).disabled, true);
+      assert.equal((cOnly.sheet as unknown as { disabled: boolean }).disabled, false);
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
+      else (globalThis as { document?: Document }).document = prevDocument;
     }
   });
 });

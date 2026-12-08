@@ -32,6 +32,15 @@ declare global {
       ids: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
+    __webuiPreloadStyles?: (
+      hrefs: readonly string[],
+      priority?: RequestPriority,
+    ) => Promise<void> | undefined;
+    __webuiPrepareRouteStyles?: (
+      rootIds: readonly string[],
+      options?: { signal?: AbortSignal; timeoutMs?: number },
+    ) => Promise<boolean> | boolean;
+    __webuiActivateRouteStyles?: (rootIds: readonly string[]) => void;
     __webuiCollectTemplates?: (keep?: readonly string[]) => number;
     __webuiRetainTemplate?: (tag: string) => unknown;
   }

@@ -231,6 +231,19 @@ declare global {
       hrefs: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
+    /**
+     * Installed by the style runtime: preload route stylesheet links without
+     * applying them to the active route, then report readiness.
+     */
+    __webuiPrepareRouteStyles?: (
+      rootIds: readonly string[],
+      options?: { signal?: AbortSignal; timeoutMs?: number },
+    ) => Promise<boolean> | boolean;
+    /**
+     * Installed by the style runtime: enable route stylesheets required by the
+     * active route roots and disable inactive route-only sheets.
+     */
+    __webuiActivateRouteStyles?: (rootIds: readonly string[]) => void;
     __webuiCollectTemplates?: (keep?: readonly string[]) => number;
     __webuiRetainTemplate?: (tag: string) => unknown;
   }

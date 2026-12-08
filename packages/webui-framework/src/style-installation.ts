@@ -4,8 +4,10 @@
 import { installTemplateResourcePreparation } from './template-registry.js';
 import { installComponentStyleRuntime, type ComponentStyleRuntime } from './element/style-runtime.js';
 import {
+  activateRouteStyles,
   COMPONENT_LAZY_OWNER,
   installMountedComponentStyles,
+  prepareRouteStyles,
 } from './element/styles.js';
 import {
   cancelTemplateLinkStyleMount,
@@ -52,6 +54,8 @@ export function installStylesRuntime(): void {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
+    window.__webuiPrepareRouteStyles = prepareRouteStyles;
+    window.__webuiActivateRouteStyles = activateRouteStyles;
     installTemplateResourcePreparation(prepareRegisteredLinkStyles);
     window.__webuiRegisterComponentStyles = registerStyles;
   }

@@ -175,8 +175,8 @@ test('normal bootstrap includes styling once and keeps optional coordinators sep
     'template-cache.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
     'form.js',
   ]);
-  assert.ok(core.initialBytes <= 89_350, `default startup: ${core.initialBytes} bytes`);
-  assert.ok(core.initialGzip <= 30_150, `default startup gzip: ${core.initialGzip} bytes`);
+  assert.ok(core.initialBytes <= 91_200, `default startup: ${core.initialBytes} bytes`);
+  assert.ok(core.initialGzip <= 31_400, `default startup gzip: ${core.initialGzip} bytes`);
   assert.ok(Math.abs(core.initialBytes - styled.initialBytes) <= 128,
     'the compatibility import must not bundle another style implementation');
   for (const [input, copies] of core.inputCopies) {
@@ -236,7 +236,7 @@ test('virtual subpaths are strictly opt-in and tree-shake unselected strategies'
   const measuredDelta = vMeasured.initialBrotli - vFixed.initialBrotli;
   const gridDelta = vGrid.initialBrotli - vFixed.initialBrotli;
   const railDelta = vRail.initialBrotli - vFixed.initialBrotli;
-  assert.ok(fixedDelta <= 9_400, `virtual/fixed.js adds ${fixedDelta} brotli bytes`);
+  assert.ok(fixedDelta <= 9_600, `virtual/fixed.js adds ${fixedDelta} brotli bytes`);
   assert.ok(measuredDelta <= 2_000, `virtual/measured.js adds ${measuredDelta} brotli bytes`);
   assert.ok(gridDelta <= 3_000, `virtual/grid.js adds ${gridDelta} brotli bytes`);
   assert.ok(railDelta <= 800, `virtual/rail.js adds ${railDelta} brotli bytes`);

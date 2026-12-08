@@ -14,6 +14,7 @@ import {
 } from './link-styles.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
 import { resolveAsset } from '../asset-base.js';
+import { getTemplate } from '../template-registry.js';
 import { catalogFor } from './style-catalog.js';
 import type { ComponentStyleResource, DocumentCatalog } from './style-catalog.js';
 export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
@@ -372,10 +373,15 @@ function appendLinkResource(
   id: string,
   href: string,
   before: Element | null,
+  media?: string,
 ): HTMLLinkElement {
   const link = owner.createElement('link');
   link.rel = 'stylesheet';
   link.href = href;
+  if (media) {
+    link.media = media;
+    link.setAttribute('media', media);
+  }
   link.setAttribute('data-webui-resource', id);
   link.setAttribute('data-webui-strategy', 'link');
   parent.insertBefore(link, before);
@@ -387,11 +393,19 @@ function appendResource(
   id: string,
   resource: ComponentStyleResource,
   before?: Element,
+  linkMedia?: string,
 ): Element {
   const document = owningDocument(target);
   const parent: ParentNode = isDocument(target) ? target.head : target;
   if (resource.kind === 'link') {
-    return appendLinkResource(document, parent, id, resolveAsset(resource.href, document, resource), before ?? null);
+    return appendLinkResource(
+      document,
+      parent,
+      id,
+      resolveAsset(resource.href, document, resource),
+      before ?? null,
+      linkMedia,
+    );
   }
   if (resource.kind === 'style') {
     const style = document.createElement('style');
@@ -471,6 +485,303 @@ function markClosureComplete(state: TargetStyleState, rootId: string): void {
   state.completed = addCompactId(state.completed, rootId);
 }
 
+const ROUTE_STYLE_TIMEOUT_MS = 3000;
+
+interface RouteStyleDocumentState {
+  active: boolean;
+  activeRoots: readonly string[];
+  permanentRoots: Set<string>;
+  /** Lazy route-component roots, keyed by rootId -> activeRoots owner key. */
+  dynamicRoots: Map<string, string>;
+}
+
+const routeStyleDocumentStates = new WeakMap<Document, RouteStyleDocumentState>();
+
+function routeOwnerKey(rootIds: readonly string[]): string {
+  return rootIds.join('\0');
+}
+
+function routeStyleState(document: Document): RouteStyleDocumentState {
+  let state = routeStyleDocumentStates.get(document);
+  if (!state) {
+    state = { active: false, activeRoots: [], permanentRoots: new Set(), dynamicRoots: new Map() };
+    routeStyleDocumentStates.set(document, state);
+  }
+  return state;
+}
+
+function isRouteContextHost(host: HTMLElement | undefined): boolean {
+  return host?.parentElement?.localName === 'webui-route';
+}
+
+function addRequiredLinkIds(
+  required: Set<string>,
+  catalog: DocumentCatalog,
+  rootIds: Iterable<string>,
+): void {
+  for (const root of rootIds) {
+    const closure = catalog.closures.get(root);
+    if (!closure) continue;
+    for (let i = 0; i < closure.length; i++) {
+      const id = closure[i];
+      const resource = catalog.resources.get(id);
+      if (!resource || resource.kind !== 'link') continue;
+      required.add(id);
+      const members = resource.members;
+      if (members) for (let m = 0; m < members.length; m++) required.add(members[m]);
+    }
+  }
+}
+
+function linkResourceRequired(
+  catalog: DocumentCatalog,
+  resourceId: string,
+  requiredIds: ReadonlySet<string>,
+): boolean {
+  if (requiredIds.has(resourceId)) return true;
+  const resource = catalog.resources.get(resourceId);
+  const members = resource?.members;
+  if (!members) return false;
+  for (let i = 0; i < members.length; i++) {
+    if (requiredIds.has(members[i])) return true;
+  }
+  return false;
+}
+
+function setRouteLinkActive(link: HTMLLinkElement, active: boolean): void {
+  const sheet = link.sheet;
+  if (active) {
+    if (link.getAttribute('media') === 'not all') {
+      link.media = 'all';
+      link.setAttribute('media', 'all');
+    }
+    if (sheet) {
+      if (sheet.disabled) sheet.disabled = false;
+    } else if (link.disabled) {
+      link.disabled = false;
+    }
+    return;
+  }
+  // Keep a preload (media="not all") non-applying without toggling link.disabled.
+  if (link.getAttribute('media') === 'not all') {
+    if (sheet && !sheet.disabled) sheet.disabled = true;
+    return;
+  }
+  if (sheet) {
+    if (!sheet.disabled) sheet.disabled = true;
+  } else if (!link.disabled) {
+    link.disabled = true;
+  }
+}
+
+function reconcileRouteStyles(document: Document): void {
+  const routeState = routeStyleDocumentStates.get(document);
+  if (!routeState?.active) return;
+  const catalog = catalogFor(document);
+  const required = new Set<string>();
+  addRequiredLinkIds(required, catalog, routeState.activeRoots);
+  addRequiredLinkIds(required, catalog, routeState.permanentRoots);
+  addRequiredLinkIds(required, catalog, routeState.dynamicRoots.keys());
+  const links = document.querySelectorAll<HTMLLinkElement>(
+    'link[data-webui-resource][data-webui-strategy="link"]',
+  );
+  for (let i = 0; i < links.length; i++) {
+    const link = links[i];
+    const id = link.getAttribute('data-webui-resource');
+    if (!id) continue;
+    setRouteLinkActive(link, linkResourceRequired(catalog, id, required));
+  }
+}
+
+function recordRouteStyleMount(
+  document: Document,
+  host: HTMLElement,
+  rootId: string,
+): void {
+  const inRoute = isRouteContextHost(host);
+  let state = routeStyleDocumentStates.get(document);
+  if (!state) {
+    if (!inRoute) {
+      // Record permanent roots before the first route activation so shell styles remain enabled.
+      state = routeStyleState(document);
+      state.permanentRoots.add(rootId);
+    }
+    return;
+  }
+  if (inRoute) {
+    if (state.active && !state.activeRoots.includes(rootId) && !state.dynamicRoots.has(rootId)) {
+      state.dynamicRoots.set(rootId, routeOwnerKey(state.activeRoots));
+      reconcileRouteStyles(document);
+    }
+    return;
+  }
+  if (!state.permanentRoots.has(rootId)) {
+    state.permanentRoots.add(rootId);
+    if (state.active) reconcileRouteStyles(document);
+  }
+}
+
+export interface PrepareRouteStylesOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+function resolveRouteStyleTimeoutMs(options?: PrepareRouteStylesOptions): number {
+  const ms = options?.timeoutMs;
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return ROUTE_STYLE_TIMEOUT_MS;
+  return ms;
+}
+
+function isSettledRouteLink(link: HTMLLinkElement): boolean {
+  return link.disabled || link.sheet !== null;
+}
+
+function findTrackedLink(document: Document, id: string): HTMLLinkElement | undefined {
+  const links = document.querySelectorAll<HTMLLinkElement>(
+    'link[data-webui-resource][data-webui-strategy="link"]',
+  );
+  for (let i = 0; i < links.length; i++) {
+    if (links[i].getAttribute('data-webui-resource') === id) return links[i];
+  }
+  return undefined;
+}
+
+function waitForRouteLinks(
+  links: readonly HTMLLinkElement[],
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+
+  return new Promise<boolean>((resolve) => {
+    let remaining = 0;
+    let done = false;
+    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+
+    const finish = (result: boolean): void => {
+      if (done) return;
+      done = true;
+      if (timer !== undefined) globalThis.clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      for (let i = 0; i < links.length; i++) {
+        links[i].removeEventListener('load', onSettled);
+        links[i].removeEventListener('error', onSettled);
+      }
+      resolve(result);
+    };
+
+    const onAbort = (): void => {
+      finish(false);
+    };
+    const onSettled = (): void => {
+      remaining -= 1;
+      if (remaining <= 0) finish(!signal?.aborted);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        finish(false);
+        return;
+      }
+    }
+
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i];
+      if (isSettledRouteLink(link)) continue;
+      remaining += 1;
+      link.addEventListener('load', onSettled, { once: true });
+      link.addEventListener('error', onSettled, { once: true });
+    }
+
+    if (remaining === 0) {
+      finish(!signal?.aborted);
+      return;
+    }
+
+    if (timeoutMs <= 0) {
+      finish(!signal?.aborted);
+      return;
+    }
+
+    timer = globalThis.setTimeout(() => {
+      // Bounded timeout: don't deadlock navigation.
+      finish(!signal?.aborted);
+    }, timeoutMs);
+  });
+}
+
+/** @internal */
+export function prepareRouteStyles(
+  rootIds: readonly string[],
+  options?: PrepareRouteStylesOptions,
+): Promise<boolean> | boolean {
+  if (typeof document === 'undefined') return true;
+  const signal = options?.signal;
+  if (signal?.aborted) return false;
+  const catalog = catalogFor(document);
+  const state = targetStyleState(document, catalog);
+  const markers = directResourceMarkers(document, state, catalog);
+  const pending: HTMLLinkElement[] = [];
+  const seen = new Set<string>();
+
+  for (let r = 0; r < rootIds.length; r++) {
+    const rootId = rootIds[r];
+    const meta = typeof window !== 'undefined' ? getTemplate(rootId) : undefined;
+    if (meta?.sd) continue; // Shadow DOM routes use link-styles guard; avoid document-side preload side effects.
+
+    const closure = catalog.closures.get(rootId);
+    if (!closure) continue;
+
+    for (let i = 0; i < closure.length; i++) {
+      const id = closure[i];
+      if (seen.has(id)) continue;
+      const resource = catalog.resources.get(id);
+      if (!resource || resource.kind !== 'link') continue;
+
+      let link = (markers?.get(id) as HTMLLinkElement | undefined) ?? findTrackedLink(document, id);
+      if (!link) {
+        link = appendLinkResource(
+          document,
+          document.head,
+          id,
+          resolveAsset(resource.href, document, resource),
+          null,
+          'not all',
+        );
+        // Keep the marker cache consistent with the inserted link.
+        const wrapper = state.markers;
+        if (wrapper) {
+          wrapper.count++;
+          wrapper.markers.set(id, link);
+        }
+      }
+
+      seen.add(id);
+      if (!isSettledRouteLink(link)) pending.push(link);
+    }
+  }
+
+  if (pending.length === 0) return !signal?.aborted;
+  return waitForRouteLinks(pending, signal, resolveRouteStyleTimeoutMs(options));
+}
+
+/** @internal */
+export function activateRouteStyles(rootIds: readonly string[]): void {
+  if (typeof document === 'undefined') return;
+  const state = routeStyleState(document);
+  state.active = true;
+  state.activeRoots = rootIds;
+  // Keep dynamic route-mounted roots owned by this route (lazy/async route
+  // component styles) so revisits do not disable links still in use; drop
+  // dynamic roots owned by a different active route to avoid stale bleed.
+  const ownerKey = routeOwnerKey(rootIds);
+  for (const [rootId, owner] of state.dynamicRoots) {
+    if (owner !== ownerKey) state.dynamicRoots.delete(rootId);
+  }
+  reconcileRouteStyles(document);
+}
+
 function installElementRange(
   target: StyleTarget,
   catalog: DocumentCatalog,
@@ -480,13 +791,16 @@ function installElementRange(
   end: number,
   before?: Element,
   linkElements?: HTMLLinkElement[],
+  linkOnly = false,
+  linkMedia?: string,
 ): void {
   for (let i = start; i < end; i++) {
     const id = closure[i];
     if (hasCompactId(state.installed, id)) continue;
     const resource = catalog.resources.get(id);
     if (!resource || resource.kind === 'module') continue;
-    const element = appendResource(target, id, resource, before);
+    if (linkOnly && resource.kind !== 'link') continue;
+    const element = appendResource(target, id, resource, before, linkMedia);
     noteMarkerInserted(state, id, element);
     if (linkElements && resource.kind === 'link') {
       linkElements.push(element as HTMLLinkElement);
@@ -538,6 +852,8 @@ function installElements(
   markers: Map<string, Element> | undefined,
   rootId: string,
   linkElements?: HTMLLinkElement[],
+  linkOnly = false,
+  linkMedia?: string,
 ): void {
   // Existing markers delimit ranges that can be inserted in closure order
   // without searching the target again for every resource.
@@ -559,10 +875,23 @@ function installElements(
         segmentEnd,
         before,
         linkElements,
+        linkOnly,
+        linkMedia,
       );
       const resource = catalog.resources.get(closure[i]);
-      if (resource && resource.kind !== 'module') {
+      if (resource && resource.kind !== 'module' && (!linkOnly || resource.kind === 'link')) {
         markResourceInstalled(state, closure[i], resource);
+      }
+      if (linkElements && resource?.kind === 'link' && (marker as Element).localName === 'link') {
+        const link = marker as HTMLLinkElement;
+        if (link.getAttribute('media') === 'not all' && isDocument(target)) {
+          const routeState = routeStyleDocumentStates.get(target);
+          if (!routeState?.active) {
+            link.media = 'all';
+            link.setAttribute('media', 'all');
+          }
+        }
+        linkElements.push(link);
       }
       before = marker;
       segmentEnd = i;
@@ -577,6 +906,8 @@ function installElements(
     segmentEnd,
     before,
     linkElements,
+    linkOnly,
+    linkMedia,
   );
 }
 
@@ -799,7 +1130,22 @@ function finishLazyStyles(
     }));
   }
   const finish = (): void => {
-    if (!isDocument(target) && linkElements?.length) {
+    if (isDocument(target)) {
+      const routeState = routeStyleDocumentStates.get(target);
+      if (routeState?.active) {
+        reconcileRouteStyles(target);
+      } else {
+        // Activate non-applying preloads for non-route lazy installs.
+        for (let i = 0; i < closure.length; i++) {
+          const closureId = closure[i];
+          const resource = catalog.resources.get(closureId);
+          if (resource?.kind !== 'link') continue;
+          const link = (markers ?? directResourceMarkers(target, state, catalog))
+            ?.get(closureId) as HTMLLinkElement | undefined;
+          if (link && link.media === 'not all') link.media = 'all';
+        }
+      }
+    } else if (linkElements?.length) {
       installComponentLinkStyles(host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
     }
     markClosureComplete(state, rootId);
@@ -856,6 +1202,7 @@ function installStyles(
 ): Promise<void> | undefined {
   const catalog = catalogFor(owningDocument(target));
   const closure = catalog.closures.get(rootId);
+  if (isDocument(target) && host) recordRouteStyleMount(target, host, rootId);
   if (mounting && host && (flags & COMPONENT_ROOT_FRESH) !== 0 &&
       closure?.length === 1 && !isDocument(target) &&
       target.firstChild === null && host.parentElement?.localName !== 'webui-route' &&
@@ -925,6 +1272,8 @@ function installStyles(
         markers,
         rootId,
         linkElements,
+        false,
+        isDocument(target) && onLazy ? 'not all' : undefined,
       );
       if (host && !isDocument(target) && !onLazy) {
         installComponentLinkStyles(host, target, linkElements, flags, linkStartedAt);
