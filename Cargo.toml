@@ -23,7 +23,7 @@ homepage = "https://microsoft.github.io/webui"
 
 [workspace.dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2.0.18"
 anyhow = "1.0.104"
 log = "0.4.34"

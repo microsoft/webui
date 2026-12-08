@@ -39,6 +39,8 @@ impl Fixture {
     }
 
     fn build(&self) -> Result<(PathBuf, bool)> {
+        // Run from the isolated fixture directory and allow workspace-cached crates
+        // published inside the repository's global-min-publish-age cooldown window.
         let output = Command::new(env!("CARGO"))
             .args([
                 "build",
@@ -49,7 +51,8 @@ impl Fixture {
             .arg(self.cli.join("Cargo.toml"))
             .arg("--target-dir")
             .arg(self.root.path().join("target"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .current_dir(&self.cli)
+            .env("CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE", "allow")
             .output()?;
         anyhow::ensure!(
             output.status.success(),
