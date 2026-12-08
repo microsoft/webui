@@ -336,7 +336,7 @@ function markerScope(target: StyleTarget): Element | ShadowRoot {
  *
  * `installElements` uses these to insert new resources in closure order without
  * re-searching the tree per resource. The result is cached and kept current by
- * {@link appendResource}, because otherwise every closure install re-reads
+ * {@link installElements}, because otherwise every closure install re-reads
  * `data-webui-resource` from every element in a head that we ourselves keep
  * growing — quadratic in the number of installed resources.
  */
@@ -361,16 +361,6 @@ function directResourceMarkers(
   scanSsrMarkerElements(candidates, catalog, state, target, markers);
   state.markers = { count: candidates.length, markers };
   return markers.size > 0 ? markers : undefined;
-}
-
-/** Keep the marker cache current for a resource element we just inserted. */
-function noteMarkerInserted(state: TargetStyleState, id: string, element: Element): void {
-  const cached = state.markers;
-  if (!cached) return;
-  // Exactly one element was inserted into the scanned scope, so the expected
-  // child count advances by one without re-reading the live collection.
-  cached.count++;
-  cached.markers.set(id, element);
 }
 
 function insertMarker<T extends Element>(parent: ParentNode, node: T, id: string, kind: string, before: Element | null): T {
@@ -399,19 +389,19 @@ function appendResource(
   target: StyleTarget,
   id: string,
   resource: Exclude<ComponentStyleResource, { kind: 'module' }>,
-  before?: Element,
+  before: Element | null = null,
   staged = false,
 ): Element {
   const document = owningDocument(target);
   const parent = markerScope(target);
   if (resource.kind === 'link') {
-    return appendLinkResource(document, parent, id, resolveAsset(resource.href, document, resource), before ?? null, staged);
+    return appendLinkResource(document, parent, id, resolveAsset(resource.href, document, resource), before, staged);
   }
   const style = document.createElement('style');
   const nonce = readNonce(document);
   if (nonce) style.nonce = nonce;
   style.textContent = resource.css;
-  return insertMarker(parent, style, id, 'style', before ?? null);
+  return insertMarker(parent, style, id, 'style', before);
 }
 
 /** Install the import map for a specifier not already seeded by SSR. */
@@ -511,17 +501,26 @@ function installElements(
   }
   // Insert each missing run before its next direct anchor, in source order.
   const scope = markerScope(target);
+  const count = closure.length;
+  const cached = state.markers;
   let start = 0;
-  for (let end = markers ? 0 : closure.length; end <= closure.length; end++) {
-    const anchor = markers?.get(closure[end]) ?? state.documentLinks?.byId.get(closure[end]);
-    if (end < closure.length && anchor?.parentNode !== scope) continue;
+  for (let end = markers ? 0 : count; end <= count; end++) {
+    let anchor: Element | undefined;
+    if (markers && end < count) {
+      const id = closure[end];
+      anchor = markers.get(id) ?? state.documentLinks?.byId.get(id);
+      if (anchor?.parentNode !== scope) continue;
+    }
     for (; start < end; start++) {
       const id = closure[start];
       if (hasCompactId(state.installed, id)) continue;
       const resource = catalog.resources.get(id);
       if (!resource || resource.kind === 'module' || (!linkElements && resource.kind !== 'link')) continue;
       const element = appendResource(target, id, resource, anchor, !linkElements);
-      noteMarkerInserted(state, id, element);
+      if (cached) {
+        cached.count++;
+        cached.markers.set(id, element);
+      }
       if (resource.kind === 'link') linkElements?.push(element as HTMLLinkElement);
       markResourceInstalled(state, id, resource, element);
     }

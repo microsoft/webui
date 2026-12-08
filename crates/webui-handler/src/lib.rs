@@ -11494,7 +11494,7 @@ mod tests {
                 .render(
                     &Protocol::new(protocol),
                     &test_json!({}),
-                    &RenderOptions::new("index.html", "/").with_nonce("css-nonce"),
+                    &RenderOptions::new("index.html", "/"),
                     &mut writer,
                 )
                 .unwrap();
