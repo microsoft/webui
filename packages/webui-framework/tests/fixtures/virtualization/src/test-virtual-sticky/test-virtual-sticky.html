@@ -1,0 +1,20 @@
+<div class="vp">
+  <for each="row in groupedRows" virtual-row-size="40">
+    <if condition="row.isHeader">
+      <h2 key="{{row.id}}" virtual-sticky class="shead" data-idx="{{row.idx}}">{{row.label}}</h2>
+    </if>
+    <if condition="!row.isHeader">
+      <div key="{{row.id}}" class="sitem" data-idx="{{row.idx}}">{{row.label}}</div>
+    </if>
+  </for>
+</div>
+<div class="vp-dep">
+  <for each="row in depRows" virtual-row-size="40">
+    <if condition="row.kind == activeStickyKind">
+      <h2 key="{{row.id}}" virtual-sticky class="shead" data-idx="{{row.idx}}">{{row.label}}</h2>
+    </if>
+    <if condition="row.kind != activeStickyKind">
+      <div key="{{row.id}}" class="sitem" data-idx="{{row.idx}}">{{row.label}}</div>
+    </if>
+  </for>
+</div>

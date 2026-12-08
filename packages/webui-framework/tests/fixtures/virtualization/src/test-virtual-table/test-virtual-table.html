@@ -1,0 +1,21 @@
+<div id="table-scroll" class="vp">
+  <div class="table-banner"></div>
+  <table>
+    <thead>
+      <tr><th>ID</th><th>Name</th><th>Role</th></tr>
+    </thead>
+    <tbody>
+      <for each="row in tableRows" virtual-row-size="36" virtual-scroll-root="#table-scroll">
+        <tr key="{{row.id}}" class="trow" data-idx="{{row.idx}}">
+          <td>{{row.id}}</td><td>{{row.name}}</td><td>{{row.role}}</td>
+        </tr>
+      </for>
+    </tbody>
+  </table>
+</div>
+<div class="win-banner"></div>
+<div class="win-list">
+  <for each="row in tableRows" virtual-row-size="40" virtual-scroll-root="window">
+    <div key="{{row.id}}" class="wrow" data-idx="{{row.idx}}">{{row.name}}</div>
+  </for>
+</div>

@@ -223,6 +223,9 @@ function fail(reason: string): void {
   abandonOpenSpans();
   clearUpdatableBoundaries();
   clearRangeState();
+  if (typeof window !== 'undefined' && window.__webui) {
+    delete (window.__webui as Record<string, unknown>).virtualSeeds;
+  }
   settlePendingTerminal(false);
   for (let i = queueHead; i < queue.length; i++) {
     discardRejectedBoundary(queue[i]);

@@ -51,6 +51,7 @@ pub(super) struct ReactiveRepeatEdge {
     pub(super) collection_node: u32,
     pub(super) item_node: u32,
     pub(super) key_read: Option<ReadRef>,
+    pub(super) is_virtual: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +102,7 @@ struct PendingRepeat<'a> {
     collection: &'a str,
     item_node: u32,
     key_read: Option<ReadRef>,
+    is_virtual: bool,
 }
 
 struct Compiler<'a> {
@@ -351,10 +353,14 @@ impl<'a> Compiler<'a> {
                 is_lazy: section.is_lazy_condition(position),
             });
         }
-        for repeat in &section.repeats {
+        for (repeat_index, repeat) in section.repeats.iter().enumerate() {
+            let is_virtual = section
+                .virtual_plans
+                .iter()
+                .any(|plan| plan.repeat_index == repeat_index);
             let symbol = (repeat.block_index + 1, repeat.item_var.as_str());
             let (item_node, key_read) = if let Some(key) = &repeat.key_path {
-                let read = self.add_path(symbol, key, false, false)?;
+                let read = self.add_path(symbol, key, false, is_virtual)?;
                 (read.0, Some(read))
             } else {
                 // The collection's positions matter even if no item fields are read.
@@ -366,7 +372,31 @@ impl<'a> Compiler<'a> {
                 collection: repeat.collection.as_str(),
                 item_node,
                 key_read,
+                is_virtual,
             });
+        }
+        for plan in &section.virtual_plans {
+            if let Some(ct) = &plan.count_path {
+                self.read_ref(index, ct, false, true)?;
+            }
+            if let Some(st) = &plan.start_path {
+                self.read_ref(index, st, false, true)?;
+            }
+            if let Some(crate::virtual_repeat::VirtualColumns::Path(cp)) = &plan.columns {
+                self.read_ref(index, cp, false, true)?;
+            }
+            if let Some((_, args)) = &plan.range_handler {
+                for arg in args {
+                    if let EventArg::Path(path) = arg {
+                        self.read_ref(index, path, false, true)?;
+                    }
+                }
+            }
+            if let Some(sticky) = &plan.sticky_condition {
+                if let Some(repeat) = section.repeats.get(plan.repeat_index) {
+                    self.add_condition(repeat.block_index + 1, sticky, true, &mut binding_reads)?;
+                }
+            }
         }
         Some(())
     }
@@ -407,6 +437,7 @@ impl<'a> Compiler<'a> {
                     collection_node,
                     item_node: pending.item_node,
                     key_read: pending.key_read,
+                    is_virtual: pending.is_virtual,
                 });
             }
         }

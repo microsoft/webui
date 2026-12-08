@@ -362,7 +362,7 @@ fn seed_triggered_sections(
         }
     }
     for edge in &triggers.repeats {
-        if may_trigger[edge.collection_node as usize] {
+        if edge.is_virtual || may_trigger[edge.collection_node as usize] {
             section_active[edge.section as usize] = true;
             select_repeat_items[edge.item_node as usize] = true;
             if let Some((node, val)) = edge.key_read {

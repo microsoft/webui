@@ -353,11 +353,54 @@ message WebUIFragmentComponent {
   bool streaming_style_source = 2;
 }
 
+// Virtualized `<for>` layout mode.
+enum VirtualMode {
+  VIRTUAL_MODE_FIXED = 0;
+  VIRTUAL_MODE_MEASURED = 1;
+  VIRTUAL_MODE_GRID = 2;
+}
+
+// Virtualized `<for>` scroll anchoring edge.
+enum VirtualAnchor {
+  VIRTUAL_ANCHOR_START = 0;
+  VIRTUAL_ANCHOR_END = 1;
+}
+
+// Host container classification proven at build time for inert spacer tags.
+enum VirtualContainerKind {
+  VIRTUAL_CONTAINER_BLOCK = 0;
+  VIRTUAL_CONTAINER_LIST = 1;
+  VIRTUAL_CONTAINER_TABLE_BODY = 2;
+  VIRTUAL_CONTAINER_GRID_2D = 3;
+}
+
+// Compile-time configuration for a virtualized `<for>` directive.
+// Absent on ordinary `<for>` fragments (zero wire bytes).
+message VirtualRepeatConfig {
+  VirtualMode mode = 1;
+  double row_size = 2;
+  VirtualAnchor anchor = 3;
+  VirtualContainerKind container_kind = 4;
+  uint32 table_cols = 5;
+  double column_size = 6;
+  string columns_path = 7;
+  uint32 columns_literal = 8;
+  string count_path = 9;
+  string start_path = 10;
+  ConditionExpr sticky_condition = 11;
+  bool is_aria_grid = 12;
+  // CSS length unit for row_size (empty string means "px", 0 wire bytes).
+  string row_unit = 13;
+  // CSS length unit for column_size (empty string means "px", 0 wire bytes).
+  string column_unit = 14;
+}
+
 // Loop directive iterating over a collection.
 message WebUIFragmentFor {
   string item = 1;
   string collection = 2;
   string fragment_id = 3;
+  optional VirtualRepeatConfig virtual_config = 4;
 }
 
 // Dynamic data binding via signal.

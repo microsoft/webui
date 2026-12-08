@@ -21,6 +21,7 @@ pub mod route_matcher;
 pub(crate) mod route_renderer;
 pub(crate) mod streaming;
 mod template_assets;
+pub(crate) mod virtual_ssr;
 
 #[doc(hidden)]
 pub use html_encode::{append_escaped_to_bytes, append_escaped_to_string};
@@ -1263,6 +1264,8 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     pub(crate) shadow_style_roots: Vec<ShadowStyleRoot>,
     /// Capacity-preserving pool for borrowed component scope maps.
     borrowed_scope_pool: Vec<BorrowedScope<'protocol, 'state>>,
+    /// Per-render virtualized `<for>` seeds and nonce-scoped spacer CSS.
+    pub(crate) virtual_ssr: virtual_ssr::VirtualSsrState,
 }
 
 /// Compiler-owned signal namespace. The leading `}}}` cannot be produced by
@@ -1535,6 +1538,7 @@ pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value
     pub(crate) style_specs: &'a [&'a str],
     pub(crate) component_styles: &'a ComponentStyles,
     pub(crate) templates: &'a [WebUiTemplatePayload<'a>],
+    pub(crate) virtual_seeds: &'a [virtual_ssr::VirtualSeedV1],
 }
 
 /// Get the component attribute name, stripping `:` prefix and converting to camelCase.
@@ -2316,6 +2320,15 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
     {
         write_json_field_name(writer, &mut wrote_field, "templates")?;
         write_webui_template_json_map(writer, scratch, bootstrap.templates)?;
+    }
+    if !bootstrap.virtual_seeds.is_empty() {
+        write_json_field(
+            writer,
+            scratch,
+            &mut wrote_field,
+            "virtualSeeds",
+            bootstrap.virtual_seeds,
+        )?;
     }
     writer.write("}")
 }
@@ -3606,6 +3619,9 @@ impl WebUIHandler {
                 "Shadow component `{component}` lost its active style root"
             ))
         })?;
+        context
+            .virtual_ssr
+            .trim_shadow_stack(context.shadow_style_roots.len());
         Ok(())
     }
 
@@ -3666,6 +3682,16 @@ impl WebUIHandler {
         target: Option<usize>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
+        if let Some(vcfg) = for_loop.virtual_config.as_ref() {
+            return self.process_virtual_for_loop(
+                virtual_ssr::VirtualForSpec {
+                    for_loop,
+                    config: vcfg,
+                    target,
+                },
+                context,
+            );
+        }
         if let Some(items) = resolve_borrowed_collection(
             &for_loop.collection,
             &context.loop_vars,
@@ -3838,7 +3864,22 @@ impl WebUIHandler {
         };
 
         if let Some(root) = structural_value.strip_prefix("shadow_styles:") {
+            context.virtual_ssr.push_shadow_root();
             return self.process_shadow_style_signal(root, context);
+        }
+
+        if structural_value == "shadow_virtual_styles" {
+            if let Some((has_virtual, rules)) = context.virtual_ssr.pop_shadow_root_styles() {
+                if has_virtual || !rules.is_empty() {
+                    return virtual_ssr::write_virtual_ssr_style_tag(
+                        context.writer,
+                        context.nonce,
+                        has_virtual,
+                        &rules,
+                    );
+                }
+            }
+            return Ok(());
         }
 
         if context.streaming.is_some()
@@ -3967,6 +4008,13 @@ impl WebUIHandler {
         // protocol that fires `body_end` more than once per render.
         if structural_value == "body_end" && !context.body_end_emitted {
             context.body_end_emitted = true;
+            let light_virtual_css = context.virtual_ssr.take_light_style_rules();
+            virtual_ssr::write_virtual_ssr_style_tag(
+                context.writer,
+                context.nonce,
+                false,
+                &light_virtual_css,
+            )?;
             if context.plugin.is_some() {
                 // Emit templates for all REACHABLE components on the current route,
                 // not just those rendered in this SSR pass. Components inside false
@@ -4144,6 +4192,7 @@ impl WebUIHandler {
                         style_specs: &style_specs,
                         component_styles: &component_styles,
                         templates: payloads,
+                        virtual_seeds: &context.virtual_ssr.seeds,
                     },
                 )?;
 
@@ -4641,6 +4690,7 @@ impl WebUIHandler {
             document_style_resources: HashSet::new(),
             shadow_style_roots: Vec::new(),
             borrowed_scope_pool: Vec::new(),
+            virtual_ssr: virtual_ssr::VirtualSsrState::default(),
         };
 
         if entry_owns_css_tree {

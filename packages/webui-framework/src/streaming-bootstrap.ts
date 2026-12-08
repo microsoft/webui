@@ -59,6 +59,21 @@ export function applyBoundaryBootstrap(
       appendUniqueStrings(runtime, key, bootstrap[key]);
       continue;
     }
+    if (key === 'virtualSeeds') {
+      const incoming = (bootstrap as Record<string, unknown>)[key];
+      if (Array.isArray(incoming) && incoming.length > 0) {
+        const cur = (runtime as Record<string, unknown>)[key];
+        if (Array.isArray(cur)) {
+          for (let i = 0; i < incoming.length; i++) {
+            const seed = incoming[i] as { id?: unknown } | undefined;
+            const idx = cur.findIndex((s: { id?: unknown } | undefined) => s?.id === seed?.id);
+            if (idx >= 0) cur[idx] = seed;
+            else cur.push(seed);
+          }
+        } else (runtime as Record<string, unknown>)[key] = incoming.slice();
+      }
+      continue;
+    }
     runtime[key] = bootstrap[key];
   }
 }

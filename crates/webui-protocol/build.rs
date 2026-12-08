@@ -19,6 +19,10 @@ fn main() -> std::io::Result<()> {
             "webui.WebUIProtocol.hydration_reads",
             "#[serde(default, skip_serializing_if = \"::std::collections::HashMap::is_empty\")]",
         );
+        config.field_attribute(
+            "webui.WebUIFragmentFor.virtual_config",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        );
         for name in [
             "HydrationReadPlan",
             "HydrationReadNode",

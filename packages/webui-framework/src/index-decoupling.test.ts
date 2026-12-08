@@ -272,6 +272,49 @@ describe('default entry decoupling', () => {
     );
   });
 
+  test('default entries have zero static or dynamic path to any virtual/* module', () => {
+    const distDir = dirname(fileURLToPath(import.meta.url));
+    const virtualDir = resolve(distDir, 'virtual');
+    assert.ok(existsSync(virtualDir), 'expected emitted virtual/ subpath directory');
+    const virtualModules = readdirSync(virtualDir)
+      .filter((name) => name.endsWith('.js') && !name.endsWith('.test.js'))
+      .map((name) => `./virtual/${name}`);
+    assert.ok(virtualModules.length >= 4, 'expected fixed/measured/grid/rail virtual modules');
+
+    for (const entry of ['./index.js', './runtime.js', './templates-entry.js']) {
+      const visited = walkIndexImportGraph(distDir, entry);
+      const leaked = virtualModules.filter((mod) => visited.has(mod));
+      assert.deepEqual(
+        leaked,
+        [],
+        `${entry} must not reach any virtual/* module, but reached: ${leaked.join(', ')}`,
+      );
+    }
+  });
+
+  test('virtual subpaths preserve strict 4-subpath layering without cross-imports', () => {
+    const distDir = dirname(fileURLToPath(import.meta.url));
+    const fixedGraph = walkIndexImportGraph(distDir, './virtual/fixed.js');
+    for (const excluded of ['./virtual/measured.js', './virtual/grid.js', './virtual/rail.js']) {
+      assert.equal(fixedGraph.has(excluded), false, `virtual/fixed.js must not import ${excluded}`);
+    }
+
+    const measuredGraph = walkIndexImportGraph(distDir, './virtual/measured.js');
+    assert.equal(measuredGraph.has('./virtual/fixed.js'), true);
+    assert.equal(measuredGraph.has('./virtual/grid.js'), false);
+    assert.equal(measuredGraph.has('./virtual/rail.js'), false);
+
+    const gridGraph = walkIndexImportGraph(distDir, './virtual/grid.js');
+    assert.equal(gridGraph.has('./virtual/fixed.js'), true);
+    assert.equal(gridGraph.has('./virtual/measured.js'), false);
+    assert.equal(gridGraph.has('./virtual/rail.js'), false);
+
+    const railGraph = walkIndexImportGraph(distDir, './virtual/rail.js');
+    assert.equal(railGraph.has('./virtual/fixed.js'), true);
+    assert.equal(railGraph.has('./virtual/measured.js'), false);
+    assert.equal(railGraph.has('./virtual/grid.js'), false);
+  });
+
   test('dist/index.js has no static or dynamic path to the opt-in form.js subpath', () => {
     const distDir = dirname(fileURLToPath(import.meta.url));
     assert.ok(existsSync(resolve(distDir, 'form.js')), 'the opt-in form module must be emitted');

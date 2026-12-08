@@ -1,0 +1,16 @@
+.vp {
+  height: 256px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+.tree-row {
+  height: 32px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline-start: 8px;
+}
+.tree-row[data-depth="2"] { padding-inline-start: 28px; }
+.tree-row[data-depth="3"] { padding-inline-start: 48px; }
+.tree-row[data-depth="4"] { padding-inline-start: 68px; }

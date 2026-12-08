@@ -1,0 +1,9 @@
+.vp {
+  height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+.srow {
+  height: 40px;
+  box-sizing: border-box;
+}

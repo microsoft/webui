@@ -1,0 +1,9 @@
+.vp {
+  height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+table { width: 100%; border-collapse: collapse; }
+.trow td { height: 36px; box-sizing: border-box; }
+.win-banner { height: 40px; }
+.wrow { height: 40px; box-sizing: border-box; }

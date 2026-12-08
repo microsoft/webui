@@ -1,0 +1,15 @@
+.vp {
+  height: 240px;
+  overflow-y: auto;
+  border: 1px solid #ccc;
+}
+.card {
+  box-sizing: border-box;
+  border-bottom: 1px solid #eee;
+}
+.card[data-size="sm"] { height: 32px; }
+.card[data-size="md"] { height: 64px; }
+.card[data-size="lg"] { height: 120px; }
+.card[data-size="xl"] { height: 180px; }
+.card[data-size="none"] { display: none; }
+.card[data-size="wrap"] { height: auto; line-height: 20px; word-break: break-word; }

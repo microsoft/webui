@@ -392,6 +392,7 @@ impl WebUIHandler {
                 context.style_resource_index,
             )?
         };
+        let virtual_seeds = context.virtual_ssr.take_seeds();
         write_webui_bootstrap(
             context.writer,
             &mut context.json_scratch,
@@ -413,6 +414,7 @@ impl WebUIHandler {
                 style_specs: &style_specs,
                 component_styles: &component_styles,
                 templates: payloads,
+                virtual_seeds: &virtual_seeds,
             },
         )?;
         context.writer.write("]</script>")?;

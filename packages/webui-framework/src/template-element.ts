@@ -874,6 +874,12 @@ export class TemplateElement extends HTMLElement {
         this.$updateInstance(this.$root, true);
       }
 
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        if (hasVirtualPlans(meta) && !(this as { $virtualInstalled?: 1 }).$virtualInstalled) {
+          warnMissingVirtualRuntime(this.localName);
+        }
+      }
+
       // SSR only: warn when a pre-ready write left an observable disagreeing
       // with the server-rendered DOM. Client-created components have no SSR
       // content to diverge from. The compile-time guard drops it in production.
@@ -1671,8 +1677,7 @@ export class TemplateElement extends HTMLElement {
     let rawIndex = 0;
     let textCount = 0;
     if (meta.tx) {
-      for (let i = 0; i < meta.tx.length; i++) {
-        const entry = meta.tx[i];
+      for (const entry of meta.tx) {
         const [slot, parts] = entry;
         const pending = pendingSlot(elements, slot);
         if (!pending) continue;
@@ -1722,48 +1727,38 @@ export class TemplateElement extends HTMLElement {
     const scope = instance.scope;
     // Conditional bindings: create insertion anchors and queue their placement.
     // Visible blocks release these anchors during the first binding pass.
+    const queueAnchor = (slotMeta: Parameters<typeof pendingSlot>[1]): [Comment, Node] | null => {
+      const pending = pendingSlot(elements, slotMeta);
+      if (!pending) return null;
+      const anchor = ownerDocument.createComment('');
+      pending.node = anchor;
+      pendingSlots[pendingSlotCount++] = pending;
+      return [anchor, pending.parent];
+    };
     let condCount = 0;
     if (meta.c) {
-      for (let i = 0; i < meta.c.length; i++) {
-        const [condition, blockIndex, slotMeta] = meta.c[i];
-        const pending = pendingSlot(elements, slotMeta);
-        if (!pending) continue;
-        const anchor = ownerDocument.createComment('');
+      for (const [condition, blockIndex, slotMeta] of meta.c) {
+        const queued = queueAnchor(slotMeta);
+        if (!queued) continue;
         instance.conds[condCount++] = {
-          condition: condition as CompiledCondition,
-          blockIndex,
-          anchor,
-          scope,
-          owner: instance,
-          instance: null,
+          condition: condition as CompiledCondition, blockIndex, anchor: queued[0], scope, owner: instance, instance: null,
         };
-        pending.node = anchor;
-        pendingSlots[pendingSlotCount++] = pending;
       }
     }
-
     instance.conds.length = condCount;
 
-    // Repeat bindings: create stable anchors and queue their placement.
     let repeatCount = 0;
     if (meta.r) {
-      for (let i = 0; i < meta.r.length; i++) {
-        const [collection, itemVar, blockIndex, slotMeta, keyPath] = meta.r[i];
-        const pending = pendingSlot(elements, slotMeta);
-        if (!pending) continue;
-        const anchor = ownerDocument.createComment('');
-        const binding: RepeatBinding = {
+      for (const [collection, itemVar, blockIndex, slotMeta, keyPath] of meta.r) {
+        const queued = queueAnchor(slotMeta);
+        if (!queued) continue;
+        instance.repeats[repeatCount++] = {
           collection, itemVar, blockIndex,
-          container: pending.parent as ParentNode & Node, start: anchor,
+          container: queued[1] as ParentNode & Node, start: queued[0],
           scope, owner: instance, instances: [],
+          keyState: keyPath !== undefined ? createRepeatKeyState(keyPath) : undefined,
           fixed: !hasRootStructuralSlot(this.$block(blockIndex, instance.fragment)),
         };
-        if (keyPath !== undefined) {
-          binding.keyState = createRepeatKeyState(keyPath);
-        }
-        instance.repeats[repeatCount++] = binding;
-        pending.node = anchor;
-        pendingSlots[pendingSlotCount++] = pending;
       }
     }
 
@@ -1816,34 +1811,27 @@ export class TemplateElement extends HTMLElement {
     // range, so the element pairing stays valid for the whole pass.
     let rawTextCount = 0;
     let textCount = 0;
-    if (meta.tx) {
-      for (let i = 0; i < meta.tx.length; i++) {
-        if (meta.tx[i][2] === 1) rawTextCount++;
-      }
-    }
-    const layout = getTemplateSSRLayout(meta);
+    if (meta.tx) for (const entry of meta.tx) if (entry[2] === 1) rawTextCount++;
+    const hasBlocks = !!(meta.c || meta.r || rawTextCount);
     const ssrIndex = buildSSRIndex(
-      layout,
+      getTemplateSSRLayout(meta),
       ssrRoot,
-      meta.c !== undefined || meta.r !== undefined || rawTextCount !== 0,
+      hasBlocks,
       rangeStart ? rangeStart.nextSibling : ssrRoot.firstChild,
       rangeEnd,
     );
     const ssrElements = ssrIndex.elements;
-    const textMarkerBoundaries = meta.tx && (meta.c?.length || meta.r?.length || rawTextCount)
+    const textMarkerBoundaries = meta.tx && hasBlocks
       ? getTextMarkerBoundaries(meta, meta.tx)
       : EMPTY_ARR;
     if (meta.tx) {
       const rawRanges = ssrIndex.raws.length === rawTextCount ? ssrIndex.raws : null;
       let rawIndex = 0;
       for (let i = 0; i < meta.tx.length; i++) {
-        const entry = meta.tx[i];
-        const [slot, parts] = entry;
-        const raw = entry[2] === 1;
-        const [parentIndex] = slot;
-        const ssrParent = ssrElements[parentIndex];
+        const [slot, parts, raw, textRef] = meta.tx[i];
+        const ssrParent = ssrElements[slot[0]];
         if (!ssrParent) continue;
-        if (raw) {
+        if (raw === 1) {
           const rawRange = rawRanges?.[rawIndex++];
           if (!rawRange) continue;
           instance.texts[textCount++] = this.$hydrateRawText(rawRange, parts, instance);
@@ -1856,7 +1844,7 @@ export class TemplateElement extends HTMLElement {
             meta,
             ssrIndex,
             textMarkerBoundaries[i] ?? 0,
-            entry[3] ?? 0,
+            textRef ?? 0,
             rootStart ? rootStart.nextSibling : ssrParent.firstChild,
             slotEnd,
           );
@@ -1904,9 +1892,7 @@ export class TemplateElement extends HTMLElement {
     // All path-based resolution is complete. Remove the SSR markers that
     // were kept alive for structural-block skipping. Repeat starts and starts
     // for absent conditions remain anchors; visible conditions discard theirs.
-    for (let i = 0; i < staleMarkers.length; i++) {
-      staleMarkers[i].parentNode?.removeChild(staleMarkers[i]);
-    }
+    for (const marker of staleMarkers) marker.parentNode?.removeChild(marker);
     if (rangeStart) {
       // The parent still holds this range's boundary markers.
       instance.nodes = rangeNodesArray(rangeStart, rangeEnd);
@@ -1944,11 +1930,10 @@ export class TemplateElement extends HTMLElement {
       const markerIndex = i * 2;
       const [condition, blockIndex, slotMeta] = conditions[i];
       let blockMeta = this.$block(blockIndex, instance.fragment);
-      let condInstance: TemplateInstance | null = null;
+      let condInstance: TemplateInstance | undefined;
 
-      const marker = condMarkers ? condMarkers[markerIndex] : null;
+      const marker = condMarkers?.[markerIndex];
       const condAnchor = marker ?? hydrateAnchor(this.ownerDocument, context, slotMeta);
-      const ssrParent = condAnchor.parentNode ?? ssrRoot;
       if (marker) {
         // Trust the SSR marker range regardless of the current condition.
         // Parent bindings may not have arrived yet, so the client value can
@@ -1964,7 +1949,7 @@ export class TemplateElement extends HTMLElement {
           // Wire bindings only — do NOT call $updateInstance. SSR text
           // already holds trusted values; evaluating bindings now could
           // overwrite them with state a parent has not delivered yet.
-          condInstance = this.$hydrate(ssrParent, blockMeta, scope, marker, endMarker);
+          condInstance = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker);
           condInstance.parent = instance;
         }
         // Defer <!--/wc--> removal: later phases still need intact marker
@@ -1972,17 +1957,11 @@ export class TemplateElement extends HTMLElement {
         if (endMarker) staleMarkers.push(endMarker);
       }
 
-      let liveAnchor: Comment | null = condAnchor;
-      if (condInstance && condInstance.nodes.length > 0) {
-        staleMarkers.push(condAnchor);
-        liveAnchor = null;
-      }
-      const binding: CondBinding = {
+      instance.conds[i] = {
         condition: condition as CompiledCondition, blockIndex,
-        anchor: liveAnchor,
-        scope, owner: instance, instance: condInstance ?? undefined,
+        anchor: condInstance?.nodes.length ? (staleMarkers.push(condAnchor), null) : condAnchor,
+        scope, owner: instance, instance: condInstance,
       };
-      instance.conds[i] = binding;
     }
   }
 
@@ -2002,26 +1981,47 @@ export class TemplateElement extends HTMLElement {
       const [collection, itemVar, blockIndex, slotMeta, keyPath] = repeats[i];
       const marker = repMarkers ? repMarkers[i] : null;
       const blockMeta = this.$block(blockIndex, instance.fragment);
-      const anchor = marker?.start ?? hydrateAnchor(this.ownerDocument, context, slotMeta);
+      const anchor = marker ? marker.start : hydrateAnchor(this.ownerDocument, context, slotMeta);
       const hasCollectionState = this.$hasStateRoot(collection, scope);
       const itemsArr = this.$resolveValue(collection, scope);
-      const items = Array.isArray(itemsArr) ? itemsArr as unknown[] : [];
+      const items = Array.isArray(itemsArr) ? itemsArr as unknown[] : EMPTY_ARR;
 
-      const itemMarkers = marker?.items ?? EMPTY_ARR;
-      const endMarker = marker?.end ?? null;
+      let endMarker: Node | null = marker ? marker.end : null;
+      let itemMarkers = marker ? marker.items : EMPTY_ARR;
+      let resync = false;
+      const parent = anchor.parentNode;
+      let staleRows: Node[] | undefined;
+      // Virtualized SSR repeats begin with a leading spacer element directly after
+      // <!--wr-->, whereas ordinary repeats always begin with <!--wi--> or <!--/wr-->.
+      // When the opt-in virtual runtime is absent, only virtual repeats fall back to
+      // full sync (or strip SSR spacers while keeping items on deferred state) so
+      // sibling ordinary repeats still adopt their SSR nodes in place.
+      if (endMarker) {
+        staleMarkers.push(endMarker);
+        if (anchor.nextSibling!.nodeType === 1) {
+          const direct = !hasCollectionState && itemMarkers[0]?.parentNode === parent;
+          const nodes = rangeNodesArray(anchor, direct ? itemMarkers[0] : endMarker);
+          if (!direct) {
+            itemMarkers = EMPTY_ARR;
+            if (hasCollectionState) resync = true;
+            else staleRows = nodes.splice(1, nodes.length - 2);
+          }
+          staleMarkers.push(...nodes, (endMarker = endMarker.previousSibling)!);
+        }
+      }
 
-      const container = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
-      const count = blockMeta && anchor.parentNode ? itemMarkers.length : 0;
+      const count = blockMeta && parent ? itemMarkers.length : 0;
       const instances = new Array<TemplateInstance>(count);
+      const keyState = keyPath !== undefined ? createRepeatKeyState(keyPath) : undefined;
       const binding: RepeatBinding = {
         collection, itemVar, blockIndex,
-        container,
+        container: (parent ?? ssrRoot) as ParentNode & Node,
         start: anchor,
-        scope, owner: instance, instances,
+        scope, owner: instance, instances, keyState,
         synced: hasCollectionState,
         fixed: !hasRootStructuralSlot(blockMeta),
       };
-      if (blockMeta && count > 0) {
+      if (count) {
         if (!this.$activatingDeferredSSR && hasCollectionState && count !== items.length) {
           console.warn(
             `[webui] hydration: repeat marker count (${count}) ≠ data length (${items.length}) for "${collection}"`,
@@ -2031,31 +2031,29 @@ export class TemplateElement extends HTMLElement {
         for (let j = 0; j < count; j++) {
           const known = hasCollectionState && j < items.length;
           if (!known) this.$hasUnknownScopes = true;
-          const itemScope: ScopeFrame = {
-            name: itemVar, value: items[j], parent: scope, known, partial,
-          };
-          const itemEnd = j + 1 < count ? itemMarkers[j + 1] : endMarker;
-          const item = this.$hydrate(container, blockMeta, itemScope, itemMarkers[j], itemEnd);
+          const item = this.$hydrate(
+            parent!,
+            blockMeta!,
+            { name: itemVar, value: items[j], parent: scope, known, partial },
+            itemMarkers[j],
+            itemMarkers[j + 1] ?? endMarker,
+          );
           item.parent = instance;
           instances[j] = item;
-        }
-
-        // Defer <!--wi--> item marker removal (anchor <!--wr--> stays
-        // as the runtime repeat anchor; <!--/wr--> collected below).
-        for (let m = 0; m < itemMarkers.length; m++) {
-          staleMarkers.push(itemMarkers[m]);
+          // Defer <!--wi--> item marker removal (anchor <!--wr--> stays
+          // as the runtime repeat anchor; <!--/wr--> collected above).
+          staleMarkers.push(itemMarkers[j]);
         }
       }
 
-      // Defer <!--/wr--> end marker removal (including empty repeats).
-      if (endMarker) staleMarkers.push(endMarker);
-
-      if (keyPath !== undefined) {
-        binding.keyState = createRepeatKeyState(keyPath);
-        if (hasCollectionState) {
-          seedHydratedRepeatKeys(binding, items);
+      if (keyState) {
+        if (hasCollectionState) seedHydratedRepeatKeys(binding, items);
+        else if (staleRows?.length) {
+          (instances[0] = createTemplateInstance(parent!, EMPTY_ARR as unknown as TemplateBlockMeta)).nodes = staleRows;
+          keyState.keys = [NaN];
         }
       }
+      if (resync) syncRepeat(this, binding);
       instance.repeats[i] = binding;
     }
   }
@@ -2174,19 +2172,14 @@ export class TemplateElement extends HTMLElement {
       }
       for (const rep of instance.repeats) {
         append(rep.collection, 'repeats', rep);
-        for (let i = 0; i < rep.instances.length; i++) {
-          visit(rep.instances[i]);
-        }
+        for (const child of rep.instances) visit(child);
       }
     };
     visit(instance);
 
     // Store wildcard bindings separately — avoids duplicating them into every path
-    const wc = index.get('*');
-    if (wc) {
-      index.delete('*');
-    }
-    this.$wildcardBindings = wc ?? null;
+    this.$wildcardBindings = index.get('*') ?? null;
+    index.delete('*');
     this.$pathIndex = index;
   }
 
@@ -2661,6 +2654,26 @@ function patchRawText(binding: TextBinding, value: string, end: Comment): void {
 
 const defaultFinalizer = TemplateElement.prototype['$finalize'];
 const defaultUpdater = TemplateElement.prototype.$updateInstance;
+let warnedMissingVirtual = false;
+function hasVirtualPlans(meta: TemplateMeta): boolean {
+  if (meta.vp?.length) return true;
+  const blocks = meta.b;
+  if (blocks) {
+    for (let i = 0; i < blocks.length; i++) {
+      if (blocks[i].vp?.length) return true;
+    }
+  }
+  return false;
+}
+function warnMissingVirtualRuntime(tag: string): void {
+  if (warnedMissingVirtual) return;
+  warnedMissingVirtual = true;
+  console.warn(
+    `[WebUI] <${tag}> uses virtualized <for>, but ` +
+    "'@microsoft/webui-framework/virtual/fixed.js' was not imported before startRuntime(). " +
+    'Falling back to ordinary repeat rendering.',
+  );
+}
 
 function nearestHydrationBarrier(
   start: Element,

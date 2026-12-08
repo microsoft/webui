@@ -1,0 +1,496 @@
+{
+  "fallbackItems": [
+    {
+      "id": "f-0",
+      "label": "Fallback 0"
+    },
+    {
+      "id": "f-1",
+      "label": "Fallback 1"
+    },
+    {
+      "id": "f-2",
+      "label": "Fallback 2"
+    },
+    {
+      "id": "f-3",
+      "label": "Fallback 3"
+    },
+    {
+      "id": "f-4",
+      "label": "Fallback 4"
+    },
+    {
+      "id": "f-5",
+      "label": "Fallback 5"
+    },
+    {
+      "id": "f-6",
+      "label": "Fallback 6"
+    },
+    {
+      "id": "f-7",
+      "label": "Fallback 7"
+    },
+    {
+      "id": "f-8",
+      "label": "Fallback 8"
+    },
+    {
+      "id": "f-9",
+      "label": "Fallback 9"
+    },
+    {
+      "id": "f-10",
+      "label": "Fallback 10"
+    },
+    {
+      "id": "f-11",
+      "label": "Fallback 11"
+    },
+    {
+      "id": "f-12",
+      "label": "Fallback 12"
+    },
+    {
+      "id": "f-13",
+      "label": "Fallback 13"
+    },
+    {
+      "id": "f-14",
+      "label": "Fallback 14"
+    },
+    {
+      "id": "f-15",
+      "label": "Fallback 15"
+    },
+    {
+      "id": "f-16",
+      "label": "Fallback 16"
+    },
+    {
+      "id": "f-17",
+      "label": "Fallback 17"
+    },
+    {
+      "id": "f-18",
+      "label": "Fallback 18"
+    },
+    {
+      "id": "f-19",
+      "label": "Fallback 19"
+    },
+    {
+      "id": "f-20",
+      "label": "Fallback 20"
+    },
+    {
+      "id": "f-21",
+      "label": "Fallback 21"
+    },
+    {
+      "id": "f-22",
+      "label": "Fallback 22"
+    },
+    {
+      "id": "f-23",
+      "label": "Fallback 23"
+    },
+    {
+      "id": "f-24",
+      "label": "Fallback 24"
+    },
+    {
+      "id": "f-25",
+      "label": "Fallback 25"
+    },
+    {
+      "id": "f-26",
+      "label": "Fallback 26"
+    },
+    {
+      "id": "f-27",
+      "label": "Fallback 27"
+    },
+    {
+      "id": "f-28",
+      "label": "Fallback 28"
+    },
+    {
+      "id": "f-29",
+      "label": "Fallback 29"
+    },
+    {
+      "id": "f-30",
+      "label": "Fallback 30"
+    },
+    {
+      "id": "f-31",
+      "label": "Fallback 31"
+    },
+    {
+      "id": "f-32",
+      "label": "Fallback 32"
+    },
+    {
+      "id": "f-33",
+      "label": "Fallback 33"
+    },
+    {
+      "id": "f-34",
+      "label": "Fallback 34"
+    },
+    {
+      "id": "f-35",
+      "label": "Fallback 35"
+    },
+    {
+      "id": "f-36",
+      "label": "Fallback 36"
+    },
+    {
+      "id": "f-37",
+      "label": "Fallback 37"
+    },
+    {
+      "id": "f-38",
+      "label": "Fallback 38"
+    },
+    {
+      "id": "f-39",
+      "label": "Fallback 39"
+    },
+    {
+      "id": "f-40",
+      "label": "Fallback 40"
+    },
+    {
+      "id": "f-41",
+      "label": "Fallback 41"
+    },
+    {
+      "id": "f-42",
+      "label": "Fallback 42"
+    },
+    {
+      "id": "f-43",
+      "label": "Fallback 43"
+    },
+    {
+      "id": "f-44",
+      "label": "Fallback 44"
+    },
+    {
+      "id": "f-45",
+      "label": "Fallback 45"
+    },
+    {
+      "id": "f-46",
+      "label": "Fallback 46"
+    },
+    {
+      "id": "f-47",
+      "label": "Fallback 47"
+    },
+    {
+      "id": "f-48",
+      "label": "Fallback 48"
+    },
+    {
+      "id": "f-49",
+      "label": "Fallback 49"
+    },
+    {
+      "id": "f-50",
+      "label": "Fallback 50"
+    },
+    {
+      "id": "f-51",
+      "label": "Fallback 51"
+    },
+    {
+      "id": "f-52",
+      "label": "Fallback 52"
+    },
+    {
+      "id": "f-53",
+      "label": "Fallback 53"
+    },
+    {
+      "id": "f-54",
+      "label": "Fallback 54"
+    }
+  ],
+  "tailItems": [
+    {
+      "id": "t-0",
+      "label": "Tail 0"
+    },
+    {
+      "id": "t-1",
+      "label": "Tail 1"
+    },
+    {
+      "id": "t-2",
+      "label": "Tail 2"
+    },
+    {
+      "id": "t-3",
+      "label": "Tail 3"
+    },
+    {
+      "id": "t-4",
+      "label": "Tail 4"
+    },
+    {
+      "id": "t-5",
+      "label": "Tail 5"
+    },
+    {
+      "id": "t-6",
+      "label": "Tail 6"
+    },
+    {
+      "id": "t-7",
+      "label": "Tail 7"
+    },
+    {
+      "id": "t-8",
+      "label": "Tail 8"
+    },
+    {
+      "id": "t-9",
+      "label": "Tail 9"
+    },
+    {
+      "id": "t-10",
+      "label": "Tail 10"
+    },
+    {
+      "id": "t-11",
+      "label": "Tail 11"
+    },
+    {
+      "id": "t-12",
+      "label": "Tail 12"
+    },
+    {
+      "id": "t-13",
+      "label": "Tail 13"
+    },
+    {
+      "id": "t-14",
+      "label": "Tail 14"
+    },
+    {
+      "id": "t-15",
+      "label": "Tail 15"
+    },
+    {
+      "id": "t-16",
+      "label": "Tail 16"
+    },
+    {
+      "id": "t-17",
+      "label": "Tail 17"
+    },
+    {
+      "id": "t-18",
+      "label": "Tail 18"
+    },
+    {
+      "id": "t-19",
+      "label": "Tail 19"
+    },
+    {
+      "id": "t-20",
+      "label": "Tail 20"
+    },
+    {
+      "id": "t-21",
+      "label": "Tail 21"
+    },
+    {
+      "id": "t-22",
+      "label": "Tail 22"
+    },
+    {
+      "id": "t-23",
+      "label": "Tail 23"
+    },
+    {
+      "id": "t-24",
+      "label": "Tail 24"
+    },
+    {
+      "id": "t-25",
+      "label": "Tail 25"
+    },
+    {
+      "id": "t-26",
+      "label": "Tail 26"
+    },
+    {
+      "id": "t-27",
+      "label": "Tail 27"
+    },
+    {
+      "id": "t-28",
+      "label": "Tail 28"
+    },
+    {
+      "id": "t-29",
+      "label": "Tail 29"
+    },
+    {
+      "id": "t-30",
+      "label": "Tail 30"
+    },
+    {
+      "id": "t-31",
+      "label": "Tail 31"
+    },
+    {
+      "id": "t-32",
+      "label": "Tail 32"
+    },
+    {
+      "id": "t-33",
+      "label": "Tail 33"
+    },
+    {
+      "id": "t-34",
+      "label": "Tail 34"
+    },
+    {
+      "id": "t-35",
+      "label": "Tail 35"
+    },
+    {
+      "id": "t-36",
+      "label": "Tail 36"
+    },
+    {
+      "id": "t-37",
+      "label": "Tail 37"
+    },
+    {
+      "id": "t-38",
+      "label": "Tail 38"
+    },
+    {
+      "id": "t-39",
+      "label": "Tail 39"
+    },
+    {
+      "id": "t-40",
+      "label": "Tail 40"
+    },
+    {
+      "id": "t-41",
+      "label": "Tail 41"
+    },
+    {
+      "id": "t-42",
+      "label": "Tail 42"
+    },
+    {
+      "id": "t-43",
+      "label": "Tail 43"
+    },
+    {
+      "id": "t-44",
+      "label": "Tail 44"
+    },
+    {
+      "id": "t-45",
+      "label": "Tail 45"
+    },
+    {
+      "id": "t-46",
+      "label": "Tail 46"
+    },
+    {
+      "id": "t-47",
+      "label": "Tail 47"
+    },
+    {
+      "id": "t-48",
+      "label": "Tail 48"
+    },
+    {
+      "id": "t-49",
+      "label": "Tail 49"
+    },
+    {
+      "id": "t-50",
+      "label": "Tail 50"
+    },
+    {
+      "id": "t-51",
+      "label": "Tail 51"
+    },
+    {
+      "id": "t-52",
+      "label": "Tail 52"
+    },
+    {
+      "id": "t-53",
+      "label": "Tail 53"
+    },
+    {
+      "id": "t-54",
+      "label": "Tail 54"
+    }
+  ],
+  "ordinaryItems": [
+    {
+      "id": "o-0",
+      "label": "Ordinary 0"
+    },
+    {
+      "id": "o-1",
+      "label": "Ordinary 1"
+    },
+    {
+      "id": "o-2",
+      "label": "Ordinary 2"
+    }
+  ],
+  "deferredItems": [
+    {
+      "id": "d-0",
+      "label": "Deferred SSR 0"
+    },
+    {
+      "id": "d-1",
+      "label": "Deferred SSR 1"
+    },
+    {
+      "id": "d-2",
+      "label": "Deferred SSR 2"
+    },
+    {
+      "id": "d-3",
+      "label": "Deferred SSR 3"
+    }
+  ],
+  "deferredAriaCells": [
+    {
+      "id": "ag-0",
+      "label": "Grid SSR 0"
+    },
+    {
+      "id": "ag-1",
+      "label": "Grid SSR 1"
+    },
+    {
+      "id": "ag-2",
+      "label": "Grid SSR 2"
+    },
+    {
+      "id": "ag-3",
+      "label": "Grid SSR 3"
+    }
+  ]
+}

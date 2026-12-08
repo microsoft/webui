@@ -78,6 +78,7 @@
             { "text": "Text bindings", "link": "/learn/directives/signals" },
             { "text": "Conditions", "link": "/learn/directives/if" },
             { "text": "Lists and keys", "link": "/learn/directives/for" },
+            { "text": "Virtualized lists and grids", "link": "/learn/directives/virtual" },
             { "text": "Attributes", "link": "/learn/directives/attributes" },
             { "text": "Lazy policies", "link": "/learn/directives/lazy" },
             { "text": "Routes", "link": "/learn/directives/route" },
