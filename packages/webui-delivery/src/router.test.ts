@@ -1859,6 +1859,47 @@ describe('WebUIRouter', () => {
       assert.ok(deactivateIdx < activateIdx, 'old route should be hidden before old-only styles are disabled');
       assert.ok(activateIdx < mountIdx, 'destination styles must be active before mounting destination components');
     });
+
+    test('prepareRouteStyles bridge handles missing, pending, false, rejected, aborted, and superseded results', async () => {
+      const router = new WebUIRouter() as any;
+      const original = (globalThis as any).__webuiPrepareRouteStyles;
+
+      try {
+        delete (globalThis as any).__webuiPrepareRouteStyles;
+        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration), true);
+
+        (globalThis as any).__webuiPrepareRouteStyles = () => false;
+        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration), false);
+
+        (globalThis as any).__webuiPrepareRouteStyles = () => { throw new Error('boom'); };
+        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration), true);
+
+        const controller = new AbortController();
+        controller.abort();
+        (globalThis as any).__webuiPrepareRouteStyles = () => true;
+        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration, controller.signal), false);
+
+        (globalThis as any).__webuiPrepareRouteStyles = () => true;
+        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration + 1), false);
+
+        const pending = Promise.withResolvers<boolean>();
+        let awaited = false;
+        (globalThis as any).__webuiPrepareRouteStyles = async () => {
+          const value = await pending.promise;
+          awaited = true;
+          return value;
+        };
+        const p = router.prepareRouteStyles(['a'], router.navGeneration);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.equal(awaited, false, 'prepareRouteStyles must await the readiness bridge');
+        pending.resolve(true);
+        assert.equal(await p, true);
+        assert.equal(awaited, true);
+      } finally {
+        if (original === undefined) delete (globalThis as any).__webuiPrepareRouteStyles;
+        else (globalThis as any).__webuiPrepareRouteStyles = original;
+      }
+    });
   });
 
   describe('keep-alive state preservation', () => {

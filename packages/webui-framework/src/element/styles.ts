@@ -491,8 +491,10 @@ interface RouteStyleDocumentState {
   active: boolean;
   activeRoots: readonly string[];
   permanentRoots: Set<string>;
-  /** Lazy route-component roots, keyed by rootId -> activeRoots owner key. */
-  dynamicRoots: Map<string, string>;
+  /** Lazy route-component roots keyed by host element identity. */
+  dynamicHosts: Map<object, { rootId: string; ownerKey: string }>;
+  /** Root IDs managed by route-style reconciliation. Only managed resources are disabled. */
+  managedRoots: Set<string>;
 }
 
 const routeStyleDocumentStates = new WeakMap<Document, RouteStyleDocumentState>();
@@ -504,7 +506,13 @@ function routeOwnerKey(rootIds: readonly string[]): string {
 function routeStyleState(document: Document): RouteStyleDocumentState {
   let state = routeStyleDocumentStates.get(document);
   if (!state) {
-    state = { active: false, activeRoots: [], permanentRoots: new Set(), dynamicRoots: new Map() };
+    state = {
+      active: false,
+      activeRoots: [],
+      permanentRoots: new Set(),
+      dynamicHosts: new Map<object, { rootId: string; ownerKey: string }>(),
+      managedRoots: new Set(),
+    };
     routeStyleDocumentStates.set(document, state);
   }
   return state;
@@ -515,6 +523,24 @@ function isRouteContextHost(host: HTMLElement | undefined): boolean {
     if (el.localName === 'webui-route') return true;
   }
   return false;
+}
+
+function documentOwnedRouteRootIds(rootIds: readonly string[]): readonly string[] {
+  if (typeof window === 'undefined') return rootIds;
+  const result: string[] = [];
+  for (let i = 0; i < rootIds.length; i++) {
+    const rootId = rootIds[i];
+    let shadow = false;
+    try {
+      shadow = !!(getTemplate(rootId) as { sd?: boolean } | undefined)?.sd;
+    } catch {
+      // Missing template metadata must not block route-style readiness.
+      shadow = false;
+    }
+    if (shadow) break; // shadow route boundary: descendants render inside shadow root
+    result.push(rootId);
+  }
+  return result.length === rootIds.length ? rootIds : result;
 }
 
 function addRequiredLinkIds(
@@ -584,15 +610,30 @@ function reconcileRouteStyles(document: Document): void {
   const required = new Set<string>();
   addRequiredLinkIds(required, catalog, routeState.activeRoots);
   addRequiredLinkIds(required, catalog, routeState.permanentRoots);
-  addRequiredLinkIds(required, catalog, routeState.dynamicRoots.keys());
-  const links = document.querySelectorAll<HTMLLinkElement>(
-    'link[data-webui-resource][data-webui-strategy="link"]',
-  );
+  const currentOwnerKey = routeOwnerKey(routeState.activeRoots);
+  for (const [host, entry] of routeState.dynamicHosts) {
+    const connected = (host as { isConnected?: boolean }).isConnected;
+    // Disconnected hosts were unmounted (real DOM). Also prune stale-owner entries
+    // when connectedness is unknown (fake DOM) to avoid style bleed after route exit.
+    // Keep explicitly-connected hosts (keep-alive mounts) across owner changes.
+    if (connected === false || (connected !== true && entry.ownerKey !== currentOwnerKey)) {
+      routeState.dynamicHosts.delete(host);
+      continue;
+    }
+    addRequiredLinkIds(required, catalog, [entry.rootId]);
+  }
+  const managed = new Set<string>();
+  addRequiredLinkIds(managed, catalog, routeState.managedRoots);
+  const links = document.querySelectorAll<HTMLLinkElement>('link[data-webui-resource]');
   for (let i = 0; i < links.length; i++) {
     const link = links[i];
     const id = link.getAttribute('data-webui-resource');
     if (!id) continue;
-    setRouteLinkActive(link, linkResourceRequired(catalog, id, required));
+    const resource = catalog.resources.get(id);
+    if (!resource || resource.kind !== 'link') continue;
+    const isRequired = linkResourceRequired(catalog, id, required);
+    if (!isRequired && !linkResourceRequired(catalog, id, managed)) continue;
+    setRouteLinkActive(link, isRequired);
   }
 }
 
@@ -602,20 +643,14 @@ function recordRouteStyleMount(
   rootId: string,
 ): void {
   const inRoute = isRouteContextHost(host);
-  let state = routeStyleDocumentStates.get(document);
-  if (!state) {
-    if (!inRoute) {
-      // Record permanent roots before the first route activation so shell styles remain enabled.
-      state = routeStyleState(document);
-      state.permanentRoots.add(rootId);
-    }
-    return;
-  }
+  const state = routeStyleState(document);
+  state.managedRoots.add(rootId);
   if (inRoute) {
-    if (state.active && !state.activeRoots.includes(rootId) && !state.dynamicRoots.has(rootId)) {
-      state.dynamicRoots.set(rootId, routeOwnerKey(state.activeRoots));
-      reconcileRouteStyles(document);
-    }
+    const ownerKey = state.active ? routeOwnerKey(state.activeRoots) : '';
+    const existing = state.dynamicHosts.get(host);
+    if (existing && existing.rootId === rootId && existing.ownerKey === ownerKey) return;
+    state.dynamicHosts.set(host, { rootId, ownerKey });
+    if (state.active) reconcileRouteStyles(document);
     return;
   }
   if (!state.permanentRoots.has(rootId)) {
@@ -635,18 +670,10 @@ function resolveRouteStyleTimeoutMs(options?: PrepareRouteStylesOptions): number
   return ms;
 }
 
-function isSettledRouteLink(link: HTMLLinkElement): boolean {
-  return link.disabled || link.sheet !== null;
-}
+const settledRouteLinks = new WeakSet<HTMLLinkElement>();
 
-function findTrackedLink(document: Document, id: string): HTMLLinkElement | undefined {
-  const links = document.querySelectorAll<HTMLLinkElement>(
-    'link[data-webui-resource][data-webui-strategy="link"]',
-  );
-  for (let i = 0; i < links.length; i++) {
-    if (links[i].getAttribute('data-webui-resource') === id) return links[i];
-  }
-  return undefined;
+function isSettledRouteLink(link: HTMLLinkElement): boolean {
+  return settledRouteLinks.has(link) || link.sheet !== null;
 }
 
 function waitForRouteLinks(
@@ -660,25 +687,24 @@ function waitForRouteLinks(
     let remaining = 0;
     let done = false;
     let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+    const handlers: Array<[HTMLLinkElement, () => void]> = [];
 
-    const finish = (result: boolean): void => {
+    const finish = (result: boolean, settleRemaining = false): void => {
       if (done) return;
       done = true;
       if (timer !== undefined) globalThis.clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
-      for (let i = 0; i < links.length; i++) {
-        links[i].removeEventListener('load', onSettled);
-        links[i].removeEventListener('error', onSettled);
+      for (let i = 0; i < handlers.length; i++) {
+        const [link, handler] = handlers[i];
+        link.removeEventListener('load', handler);
+        link.removeEventListener('error', handler);
+        if (settleRemaining) settledRouteLinks.add(link);
       }
       resolve(result);
     };
 
     const onAbort = (): void => {
       finish(false);
-    };
-    const onSettled = (): void => {
-      remaining -= 1;
-      if (remaining <= 0) finish(!signal?.aborted);
     };
 
     if (signal) {
@@ -693,8 +719,16 @@ function waitForRouteLinks(
       const link = links[i];
       if (isSettledRouteLink(link)) continue;
       remaining += 1;
-      link.addEventListener('load', onSettled, { once: true });
-      link.addEventListener('error', onSettled, { once: true });
+      const onLoadOrError = (): void => {
+        link.removeEventListener('load', onLoadOrError);
+        link.removeEventListener('error', onLoadOrError);
+        settledRouteLinks.add(link);
+        remaining -= 1;
+        if (remaining <= 0) finish(!signal?.aborted);
+      };
+      handlers.push([link, onLoadOrError]);
+      link.addEventListener('load', onLoadOrError, { once: true });
+      link.addEventListener('error', onLoadOrError, { once: true });
     }
 
     if (remaining === 0) {
@@ -703,13 +737,16 @@ function waitForRouteLinks(
     }
 
     if (timeoutMs <= 0) {
-      finish(!signal?.aborted);
+      // Mark unsettled links as settled to avoid repeated waits for links whose
+      // error/load already fired before listeners were attached.
+      finish(!signal?.aborted, true);
       return;
     }
 
     timer = globalThis.setTimeout(() => {
-      // Bounded timeout: don't deadlock navigation.
-      finish(!signal?.aborted);
+      // Bounded timeout: don't deadlock navigation. Mark remaining as settled to
+      // avoid re-waiting the same failed/slow links on every revisit.
+      finish(!signal?.aborted, true);
     }, timeoutMs);
   });
 }
@@ -722,46 +759,109 @@ export function prepareRouteStyles(
   if (typeof document === 'undefined') return true;
   const signal = options?.signal;
   if (signal?.aborted) return false;
+
+  const docRootIds = documentOwnedRouteRootIds(rootIds);
+  const routeState = routeStyleState(document);
+  for (let i = 0; i < docRootIds.length; i++) routeState.managedRoots.add(docRootIds[i]);
+  if (docRootIds.length === 0) return !signal?.aborted;
+
   const catalog = catalogFor(document);
   const state = targetStyleState(document, catalog);
   const markers = directResourceMarkers(document, state, catalog);
-  const pending: HTMLLinkElement[] = [];
+
+  const existingById = new Map<string, HTMLLinkElement>();
+  const existingLinks = document.querySelectorAll<HTMLLinkElement>('link[data-webui-resource]');
+  for (let i = 0; i < existingLinks.length; i++) {
+    const link = existingLinks[i];
+    const id = link.getAttribute('data-webui-resource');
+    if (!id) continue;
+    const resource = catalog.resources.get(id);
+    if (!resource || resource.kind !== 'link') continue;
+    if (!existingById.has(id)) existingById.set(id, link);
+  }
+
+  const coveredByExistingBundle = new Map<string, HTMLLinkElement>();
+  for (const [id, link] of existingById) {
+    const resource = catalog.resources.get(id);
+    const members = resource?.members;
+    if (!members) continue;
+    for (let m = 0; m < members.length; m++) {
+      if (!coveredByExistingBundle.has(members[m])) coveredByExistingBundle.set(members[m], link);
+    }
+  }
+
+  const needed: string[] = [];
   const seen = new Set<string>();
-
-  for (let r = 0; r < rootIds.length; r++) {
-    const rootId = rootIds[r];
-    const meta = typeof window !== 'undefined' ? getTemplate(rootId) : undefined;
-    if (meta?.sd) continue; // Shadow DOM routes use link-styles guard; avoid document-side preload side effects.
-
-    const closure = catalog.closures.get(rootId);
+  for (let r = 0; r < docRootIds.length; r++) {
+    const closure = catalog.closures.get(docRootIds[r]);
     if (!closure) continue;
-
     for (let i = 0; i < closure.length; i++) {
       const id = closure[i];
       if (seen.has(id)) continue;
       const resource = catalog.resources.get(id);
       if (!resource || resource.kind !== 'link') continue;
+      seen.add(id);
+      needed.push(id);
+    }
+  }
 
-      let link = (markers?.get(id) as HTMLLinkElement | undefined) ?? findTrackedLink(document, id);
-      if (!link) {
+  const anchorForIndex = (index: number): Element | null => {
+    for (let j = index + 1; j < needed.length; j++) {
+      const nextId = needed[j];
+      const existing =
+        (markers?.get(nextId) as HTMLLinkElement | undefined) ??
+        existingById.get(nextId) ??
+        coveredByExistingBundle.get(nextId);
+      if (existing?.parentNode) return existing;
+    }
+    return null;
+  };
+
+  const pending: HTMLLinkElement[] = [];
+  const pendingSet = new Set<HTMLLinkElement>();
+  for (let i = 0; i < needed.length; i++) {
+    if (signal?.aborted) return false;
+    const id = needed[i];
+    let link = (markers?.get(id) as HTMLLinkElement | undefined) ?? existingById.get(id);
+    if (!link) {
+      const covering = coveredByExistingBundle.get(id);
+      if (covering) {
+        link = covering;
+      } else {
+        const resource = catalog.resources.get(id);
+        if (!resource || resource.kind !== 'link') continue;
         link = appendLinkResource(
           document,
           document.head,
           id,
           resolveAsset(resource.href, document, resource),
-          null,
+          anchorForIndex(i),
           'not all',
         );
-        // Keep the marker cache consistent with the inserted link.
+        existingById.set(id, link);
+        const members = resource.members;
+        if (members) {
+          for (let m = 0; m < members.length; m++) {
+            if (!coveredByExistingBundle.has(members[m])) coveredByExistingBundle.set(members[m], link);
+          }
+        }
         const wrapper = state.markers;
-        if (wrapper) {
+        if (wrapper && !wrapper.markers.has(id)) {
           wrapper.count++;
           wrapper.markers.set(id, link);
         }
       }
+    }
 
-      seen.add(id);
-      if (!isSettledRouteLink(link)) pending.push(link);
+    if (!link) continue;
+    if (!isSettledRouteLink(link) && !pendingSet.has(link)) {
+      if (link.disabled) {
+        link.disabled = false;
+        link.media = 'not all';
+        link.setAttribute('media', 'not all');
+      }
+      pendingSet.add(link);
+      pending.push(link);
     }
   }
 
@@ -773,15 +873,17 @@ export function prepareRouteStyles(
 export function activateRouteStyles(rootIds: readonly string[]): void {
   if (typeof document === 'undefined') return;
   const state = routeStyleState(document);
+  const docRootIds = documentOwnedRouteRootIds(rootIds);
   state.active = true;
-  state.activeRoots = rootIds;
-  // Keep dynamic route-mounted roots owned by this route (lazy/async route
-  // component styles) so revisits do not disable links still in use; drop
-  // dynamic roots owned by a different active route to avoid stale bleed.
-  const ownerKey = routeOwnerKey(rootIds);
-  for (const [rootId, owner] of state.dynamicRoots) {
-    if (owner !== ownerKey) state.dynamicRoots.delete(rootId);
+  state.activeRoots = docRootIds;
+  const ownerKey = routeOwnerKey(docRootIds);
+  for (const entry of state.dynamicHosts.values()) {
+    if (entry.ownerKey === '') entry.ownerKey = ownerKey;
   }
+  for (let i = 0; i < docRootIds.length; i++) state.managedRoots.add(docRootIds[i]);
+  // Reconcile required/managed route styles. Dynamic roots are tracked per host
+  // so connected keep-alive hosts survive owner changes, while disconnected
+  // hosts are pruned during reconciliation.
   reconcileRouteStyles(document);
 }
 
@@ -894,7 +996,6 @@ function installElements(
             link.setAttribute('media', 'all');
           }
         }
-        linkElements.push(link);
       }
       before = marker;
       segmentEnd = i;
@@ -1145,7 +1246,10 @@ function finishLazyStyles(
           if (resource?.kind !== 'link') continue;
           const link = (markers ?? directResourceMarkers(target, state, catalog))
             ?.get(closureId) as HTMLLinkElement | undefined;
-          if (link && link.media === 'not all') link.media = 'all';
+          if (link && link.media === 'not all') {
+            link.media = 'all';
+            link.setAttribute('media', 'all');
+          }
         }
       }
     } else if (linkElements?.length) {

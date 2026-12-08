@@ -918,8 +918,10 @@ export class WebUIRouter {
   private collectRouteRootIds(chain: readonly RouteChainEntry[]): string[] {
     const ids: string[] = [];
     for (let i = 0; i < chain.length; i++) {
-      const component = chain[i].component;
-      if (component) ids.push(component);
+      const entry = chain[i];
+      if (entry.component) ids.push(entry.component);
+      if (entry.pendingComponent) ids.push(entry.pendingComponent);
+      if (entry.errorComponent) ids.push(entry.errorComponent);
     }
     return ids;
   }
@@ -933,7 +935,7 @@ export class WebUIRouter {
     const prepare = window.__webuiPrepareRouteStyles;
     if (typeof prepare !== 'function') return true;
     try {
-      const result = await prepare(rootIds, { signal, timeoutMs: this.timeoutMs });
+      const result = await prepare(rootIds, { signal });
       if (result === false) return false;
     } catch {
       // Bounded readiness must not deadlock navigation.

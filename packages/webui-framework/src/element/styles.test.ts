@@ -1541,6 +1541,63 @@ describe('route style readiness and reconciliation', () => {
     }
   });
 
+  test('route mount recording keeps connected lazy hosts across owner changes and prunes disconnected hosts', async () => {
+    const document = fakeDocument();
+    const prevDocument = (globalThis as { document?: Document }).document;
+    const prevWindow = (globalThis as { window?: Window & typeof globalThis }).window;
+    (globalThis as { document?: Document }).document = document;
+    (globalThis as { window?: Window & typeof globalThis }).window = { document } as unknown as Window & typeof globalThis;
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          a: { kind: 'link', href: '/a.css' },
+          lazy: { kind: 'link', href: '/lazy.css' },
+          b: { kind: 'link', href: '/b.css' },
+        },
+        closures: { routeA: ['a'], lazy: ['lazy'], routeB: ['b'] },
+      }, document);
+
+      const head = document.head as unknown as FakeParent;
+      const prepareA = prepareRouteStyles(['routeA'], { timeoutMs: 10 });
+      const aLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'a') as unknown as FakeElement;
+      aLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      aLink.dispatchEvent(new Event('load'));
+      assert.equal(await prepareA, true);
+      activateRouteStyles(['routeA']);
+
+      const routeA = { localName: 'webui-route', isConnected: true } as unknown as HTMLElement;
+      const pageA = { localName: 'page-a', parentElement: routeA, isConnected: true } as unknown as HTMLElement;
+      const lazyHost = { localName: 'lazy-comp', parentElement: pageA, isConnected: true } as unknown as HTMLElement;
+      installComponentStyles('lazy', document, lazyHost);
+      const lazyLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'lazy') as unknown as FakeElement;
+      assert.ok(lazyLink);
+      lazyLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+
+      // Keep-alive: connected host survives route owner change.
+      activateRouteStyles(['routeB']);
+      const bLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'b') as unknown as FakeElement;
+      if (bLink) {
+        bLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+        bLink.dispatchEvent(new Event('load'));
+      }
+      assert.equal((lazyLink.sheet as unknown as { disabled: boolean }).disabled, false,
+        'connected keep-alive lazy host styles should survive owner change');
+
+      // Disconnected host is pruned.
+      (lazyHost as unknown as { isConnected: boolean }).isConnected = false;
+      activateRouteStyles(['routeA']);
+      assert.equal((lazyLink.sheet as unknown as { disabled: boolean }).disabled, true,
+        'disconnected lazy host styles should be prunable after route reconciliation');
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
+      else (globalThis as { document?: Document }).document = prevDocument;
+      if (prevWindow === undefined) delete (globalThis as { window?: Window & typeof globalThis }).window;
+      else (globalThis as { window?: Window & typeof globalThis }).window = prevWindow;
+    }
+  });
+
   test('prepares route links as non-applying media and activates shared A->B->C links by resource ID', async () => {
     const document = fakeDocument();
     const prevDocument = (globalThis as { document?: Document }).document;
@@ -1716,7 +1773,7 @@ describe('route style readiness and reconciliation', () => {
     }
   });
 
-  test('aborted or timed-out route style preparation does not deadlock', async () => {
+  test('aborted, errored, or timed-out route style preparation does not deadlock', async () => {
     const document = fakeDocument();
     const prevDocument = (globalThis as { document?: Document }).document;
     (globalThis as { document?: Document }).document = document;
@@ -1726,8 +1783,9 @@ describe('route style readiness and reconciliation', () => {
         strategy: 'link',
         resources: {
           slow: { kind: 'link', href: '/slow.css' },
+          broken: { kind: 'link', href: '/broken.css' },
         },
-        closures: { slow: ['slow'] },
+        closures: { slow: ['slow'], broken: ['broken'] },
       }, document);
 
       const controller = new AbortController();
@@ -1735,8 +1793,15 @@ describe('route style readiness and reconciliation', () => {
       controller.abort();
       assert.equal(await aborted, false);
 
-      const timedOut = prepareRouteStyles(['slow'], { timeoutMs: 0 });
+      const timedOut = prepareRouteStyles(['slow'], { timeoutMs: 5 });
       assert.equal(await timedOut, true);
+
+      const errored = prepareRouteStyles(['broken'], { timeoutMs: 1000 });
+      const head = document.head as unknown as FakeParent;
+      const brokenLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'broken') as unknown as FakeElement;
+      assert.ok(brokenLink, 'broken link should be preloaded');
+      brokenLink.dispatchEvent(new Event('error'));
+      assert.equal(await errored, true);
     } finally {
       if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
       else (globalThis as { document?: Document }).document = prevDocument;
