@@ -370,6 +370,8 @@ pub fn build(app: &std::path::Path, out: &std::path::Path, entry: &str) -> Resul
             asset_base: None,
             component_modules: Vec::new(),
             legal_comments: LegalComments::Inline,
+
+            minify: false,
         },
         out: out.to_path_buf(),
         emit_component_assets: Vec::new(),
@@ -458,6 +460,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -487,6 +491,8 @@ mod tests {
                 asset_base: Some(asset_base.to_string()),
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out.to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -566,6 +572,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string()],
@@ -640,6 +648,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["component-mail-card".to_string()],
@@ -691,6 +701,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string(), "mail-thread".to_string()],
@@ -727,6 +739,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -770,6 +784,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: linked_out,
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -813,6 +829,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: linked.join(".."),
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -855,6 +873,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out,
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -895,6 +915,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out,
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -926,6 +948,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -959,6 +983,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out.to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1137,6 +1163,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["fast-card".to_string()],
@@ -1174,6 +1202,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string()],
@@ -1301,6 +1331,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1374,6 +1406,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1452,6 +1486,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1516,6 +1552,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1564,6 +1602,8 @@ mod tests {
                 asset_base: None,
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
+
+                minify: false,
             },
             out: custom_path.clone(),
             emit_component_assets: Vec::new(),
@@ -1620,6 +1660,142 @@ mod tests {
             protocol.tokens.is_empty(),
             "Entry-defined tokens should be excluded: {:?}",
             protocol.tokens
+        );
+    }
+
+    #[test]
+    fn test_build_minify_flag_minifies_component_css_and_inline_styles() {
+        let app_dir = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head><style>/* strip */ body { margin: 0px 0.5rem; }</style></head><body><my-card>Hi</my-card></body></html>",
+            ),
+            (
+                "my-card.html",
+                r#"<template shadowrootmode="open"><div class="card"><slot></slot></div></template>"#,
+            ),
+            (
+                "my-card.css",
+                "/*! @license MIT */\n/* drop */\n:host([size=\"small\"]) {\n  padding: 0px 0.5rem;\n  color: #aabbcc;\n}\n",
+            ),
+        ]);
+
+        // Link mode with hashed filename
+        let link_out = TempDir::new().unwrap();
+        let link_args = BuildArgs {
+            app_args: AppArgs {
+                app: app_dir.path().to_path_buf(),
+                entry: "index.html".to_string(),
+                css: CssStrategy::Link,
+                dom: DomStrategy::Shadow,
+                css_bundle: false,
+                plugin: None,
+                components: Vec::new(),
+                projection_manifests: Vec::new(),
+                asset_file_name_template: "[name]-[hash].[ext]".to_string(),
+                asset_base: None,
+                component_modules: Vec::new(),
+                legal_comments: LegalComments::Inline,
+                minify: true,
+            },
+            out: link_out.path().to_path_buf(),
+            emit_component_assets: Vec::new(),
+            metafile: None,
+            modules_out: None,
+            theme: None,
+        };
+        execute(&link_args).unwrap();
+
+        let protocol_bytes = fs::read(link_out.path().join("protocol.bin")).unwrap();
+        let protocol = WebUIProtocol::from_protobuf(&protocol_bytes).unwrap();
+        let href = &protocol.components.get("my-card").unwrap().css_href;
+        assert!(href.starts_with("my-card-") && href.ends_with(".css"));
+        let emitted_css = fs::read_to_string(link_out.path().join(href)).unwrap();
+        assert_eq!(
+            emitted_css,
+            "/*! @license MIT */:host([size=small]){color:#abc;padding:0 .5rem}"
+        );
+        let entry_raw: String = protocol
+            .fragments
+            .get("index.html")
+            .unwrap()
+            .fragments
+            .iter()
+            .filter_map(|f| match &f.fragment {
+                Some(webui_protocol::web_ui_fragment::Fragment::Raw(r)) => Some(r.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            entry_raw.contains("<style>body{margin:0 .5rem}</style>"),
+            "expected minified inline style in protocol: {entry_raw}"
+        );
+
+        // Style mode with LegalComments::None
+        let style_out = TempDir::new().unwrap();
+        let style_args = BuildArgs {
+            app_args: AppArgs {
+                app: app_dir.path().to_path_buf(),
+                entry: "index.html".to_string(),
+                css: CssStrategy::Style,
+                dom: DomStrategy::Shadow,
+                css_bundle: false,
+                plugin: None,
+                components: Vec::new(),
+                projection_manifests: Vec::new(),
+                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
+                asset_base: None,
+                component_modules: Vec::new(),
+                legal_comments: LegalComments::None,
+                minify: true,
+            },
+            out: style_out.path().to_path_buf(),
+            emit_component_assets: Vec::new(),
+            metafile: None,
+            modules_out: None,
+            theme: None,
+        };
+        execute(&style_args).unwrap();
+        let style_proto =
+            WebUIProtocol::from_protobuf(&fs::read(style_out.path().join("protocol.bin")).unwrap())
+                .unwrap();
+        assert_eq!(
+            style_proto.components.get("my-card").unwrap().css,
+            ":host([size=small]){color:#abc;padding:0 .5rem}"
+        );
+
+        // Module mode
+        let module_out = TempDir::new().unwrap();
+        let module_args = BuildArgs {
+            app_args: AppArgs {
+                app: app_dir.path().to_path_buf(),
+                entry: "index.html".to_string(),
+                css: CssStrategy::Module,
+                dom: DomStrategy::Shadow,
+                css_bundle: false,
+                plugin: None,
+                components: Vec::new(),
+                projection_manifests: Vec::new(),
+                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
+                asset_base: None,
+                component_modules: Vec::new(),
+                legal_comments: LegalComments::None,
+                minify: true,
+            },
+            out: module_out.path().to_path_buf(),
+            emit_component_assets: Vec::new(),
+            metafile: None,
+            modules_out: None,
+            theme: None,
+        };
+        execute(&module_args).unwrap();
+        let module_proto = WebUIProtocol::from_protobuf(
+            &fs::read(module_out.path().join("protocol.bin")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            module_proto.components.get("my-card").unwrap().css,
+            ":host([size=small]){color:#abc;padding:0 .5rem}"
         );
     }
 }

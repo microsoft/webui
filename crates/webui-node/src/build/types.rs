@@ -144,6 +144,8 @@ pub struct JsBuildOptions {
     pub modules_out: Option<String>,
     /// Legal comment handling: "inline" (default) or "none".
     pub legal_comments: Option<String>,
+    /// Minify component `.css` files and inline `<style>` tags during build.
+    pub minify: Option<bool>,
     /// Design token theme: a JSON file path or npm package name.
     pub theme: Option<String>,
     /// Projection manifest paths.

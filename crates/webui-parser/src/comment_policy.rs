@@ -17,25 +17,28 @@ pub(crate) fn should_preserve_css_comment(comment: &str, legal_comments: LegalCo
 }
 
 pub(crate) fn is_legal_css_comment(comment: &str) -> bool {
-    let trimmed = comment.trim_start();
-    trimmed.starts_with("//!")
-        || trimmed.starts_with("/*!")
-        || comment.contains("@license")
-        || comment.contains("@preserve")
+    webui_css::scan::is_legal_css_comment(comment)
 }
 
 pub(crate) fn is_css_line_comment_start(input: &str, index: usize) -> bool {
-    let bytes = input.as_bytes();
-    if index + 1 >= bytes.len() || bytes[index] != b'/' || bytes[index + 1] != b'/' {
-        return false;
-    }
-    index == 0 || bytes[index - 1].is_ascii_whitespace() || matches!(bytes[index - 1], b'{' | b';')
+    webui_css::scan::is_css_line_comment_start(input, index)
 }
 
 pub(crate) fn find_css_line_comment_end(input: &str, start: usize) -> usize {
-    input[start..]
-        .find('\n')
-        .map_or(input.len(), |offset| start + offset)
+    webui_css::scan::find_css_line_comment_end(input, start)
+}
+
+pub(crate) fn classify_webui_css_comment(comment: &str) -> Option<webui_css::CommentRetention> {
+    parse_css_signal_comment(comment).map(|_| webui_css::CommentRetention::KeepAsToken)
+}
+
+pub(crate) fn css_minify_options(legal_comments: LegalComments) -> webui_css::CssMinifyOptions {
+    webui_css::CssMinifyOptions {
+        preserve_legal_comments: legal_comments == LegalComments::Inline,
+        allow_line_comments: true,
+        classify_comment: Some(classify_webui_css_comment),
+        ..webui_css::CssMinifyOptions::default()
+    }
 }
 
 pub(crate) fn parse_css_signal_comment(comment: &str) -> Option<CssSignalComment> {

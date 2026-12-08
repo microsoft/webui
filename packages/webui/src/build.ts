@@ -123,6 +123,8 @@ export interface BuildOptions {
    * imports start here. Write modules before bundling the browser entry.
    */
   modulesOut?: string;
+  /** Minify component `.css` files and inline `<style>` tags during build. */
+  minify?: boolean;
   /** Design token theme: a JSON path or npm package name. */
   theme?: string;
   /** Optional v1 proof files from a completed browser build. */

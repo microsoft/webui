@@ -46,6 +46,7 @@ pub(super) fn record(output: &str, prefix: &str) -> Result<Value, String> {
 pub(super) fn runtime_dependencies(tree: &str) -> Result<(), String> {
     const FORBIDDEN: &[&str] = &[
         "microsoft-webui",
+        "microsoft-webui-css",
         "microsoft-webui-parser",
         "microsoft-webui-discovery",
         "microsoft-webui-desktop-build",

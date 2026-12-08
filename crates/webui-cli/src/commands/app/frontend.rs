@@ -76,6 +76,7 @@ pub(super) async fn build_frontend(
         css: webui::CssStrategy::Link,
         asset_base: Some("/assets/".into()),
         modules_out: Some(project.root.join(".webui/modules")),
+        minify: !development,
         ..Default::default()
     };
     let mut outputs = BTreeMap::new();

@@ -62,6 +62,8 @@ fn projection_build_options(app_dir: &std::path::Path) -> JsBuildOptions {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -194,6 +196,8 @@ fn test_build_simple_app() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -226,6 +230,8 @@ fn test_build_with_custom_entry() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -252,6 +258,8 @@ fn test_build_missing_app_dir() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -281,6 +289,8 @@ fn test_build_invalid_css() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -310,6 +320,8 @@ fn test_build_invalid_dom_strategy() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -340,6 +352,8 @@ fn test_build_with_components_css() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -381,6 +395,8 @@ fn test_build_with_theme_missing_token_errors() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: Some(theme_path.to_string_lossy().to_string()),
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -422,6 +438,8 @@ fn test_build_reports_lazy_packs_and_the_generated_scripts_module() {
         component_modules: modules,
         modules_out: Some(dir.path().join("generated").to_string_lossy().to_string()),
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -519,6 +537,8 @@ fn test_build_returns_component_asset_files() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -573,6 +593,7 @@ fn test_build_legal_comments_none_strips_legal_css() {
         component_modules: None,
         modules_out: None,
         legal_comments: Some("none".to_string()),
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -602,6 +623,7 @@ fn test_build_invalid_legal_comments() {
         component_modules: None,
         modules_out: None,
         legal_comments: Some("linked".to_string()),
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -632,6 +654,8 @@ fn test_build_with_unwrapped_component_defaults_to_shadow() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -663,6 +687,8 @@ fn test_build_with_light_dom_omits_generated_shadow_root() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -698,6 +724,8 @@ fn test_build_with_authored_shadow_dom_preserves_shadow_root_template() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -736,6 +764,7 @@ fn test_build_rejects_invalid_shadow_wrapper() {
         component_modules: None,
         modules_out: None,
         legal_comments: None,
+        minify: None,
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
@@ -743,4 +772,38 @@ fn test_build_rejects_invalid_shadow_wrapper() {
 
     let result = build(options);
     assert!(result.is_err());
+}
+
+#[test]
+fn build_minify_option_minifies_css_files_and_inline_styles(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::TempDir::new()?;
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<html><head><style>/* c */ body { margin: 0px 0.5rem; }</style></head><body><mini-card>Hi</mini-card></body></html>",
+    )?;
+    std::fs::write(
+        dir.path().join("mini-card.html"),
+        r#"<template shadowrootmode="open"><slot></slot></template>"#,
+    )?;
+    std::fs::write(
+        dir.path().join("mini-card.css"),
+        "/* c */ :host([size=\"small\"]) { color: #aabbcc; padding: 0px 0.5rem; }",
+    )?;
+
+    let mut options = projection_build_options(dir.path());
+    options.minify = Some(true);
+    let result = build(options)?;
+
+    assert_eq!(result.css_files.len(), 2);
+    assert_eq!(
+        result.css_files[1],
+        ":host([size=small]){color:#abc;padding:0 .5rem}"
+    );
+    let json = inspect(result.protocol)?;
+    assert!(
+        json.contains("<style>body{margin:0 .5rem}</style>"),
+        "expected minified inline style in protocol JSON: {json}"
+    );
+    Ok(())
 }

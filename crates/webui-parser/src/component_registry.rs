@@ -18,7 +18,13 @@ use std::sync::Arc;
 #[cfg(feature = "fs")]
 use walkdir::WalkDir;
 
-type ProcessedCss = (String, Vec<String>, Vec<CssFallbackChain>, Vec<usize>);
+struct ProcessedCss {
+    content: String,
+    diagnostic_source: Option<String>,
+    definitions: Vec<String>,
+    requirements: Vec<CssFallbackChain>,
+    offsets: Vec<usize>,
+}
 
 /// Represents a web component in the registry.
 ///
@@ -127,8 +133,13 @@ pub struct ComponentRegistry {
     css_parser: CssParser,
     // Starts of surviving var() calls in the retained, comment-stripped CSS.
     css_requirement_offsets: HashMap<String, Vec<usize>>,
+    // Comment-stripped CSS retained only when minification alters byte offsets
+    // of surviving var() calls, so unresolved-token diagnostics stay exact.
+    css_diagnostic_sources: HashMap<String, String>,
     /// Legal comment preservation policy for component CSS.
     legal_comments: LegalComments,
+    /// Whether to minify component CSS after token extraction and validation.
+    minify: bool,
 }
 
 #[cfg(feature = "fs")]
@@ -158,10 +169,15 @@ impl Default for ComponentRegistry {
 impl ComponentRegistry {
     /// Create a new component registry.
     pub fn new() -> Self {
-        Self::with_legal_comments(LegalComments::default())
+        Self::with_options(LegalComments::default(), false)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_legal_comments(legal_comments: LegalComments) -> Self {
+        Self::with_options(legal_comments, false)
+    }
+
+    pub(crate) fn with_options(legal_comments: LegalComments, minify: bool) -> Self {
         Self {
             components: HashMap::new(),
             render_policies: HashMap::new(),
@@ -171,7 +187,9 @@ impl ComponentRegistry {
             source_transform: None,
             css_parser: CssParser::new(),
             css_requirement_offsets: HashMap::new(),
+            css_diagnostic_sources: HashMap::new(),
             legal_comments,
+            minify,
         }
     }
 
@@ -290,22 +308,29 @@ impl ComponentRegistry {
         }
 
         // Read CSS content and extract definitions/fallback requirements if available
-        let (css_content, css_definitions, css_fallback_chains, css_offsets) =
-            if let Some(css_path) = css_path {
-                if css_path.exists() {
-                    let content =
-                        fs::read_to_string(css_path).map_err(|source| ParserError::IO {
-                            context: format!("Failed to read CSS file: {}", css_path.display()),
-                            source,
-                        })?;
-                    let (content, definitions, requirements, offsets) =
-                        self.process_css_content(&content)?;
-                    (Some(content), definitions, requirements, offsets)
-                } else {
-                    (None, Vec::new(), Vec::new(), Vec::new())
-                }
+        let processed_css = if let Some(css_path) = css_path {
+            if css_path.exists() {
+                let content = fs::read_to_string(css_path).map_err(|source| ParserError::IO {
+                    context: format!("Failed to read CSS file: {}", css_path.display()),
+                    source,
+                })?;
+                Some(self.process_css_content(&content)?)
             } else {
-                (None, Vec::new(), Vec::new(), Vec::new())
+                None
+            }
+        } else {
+            None
+        };
+        let (css_content, css_diagnostic_source, css_definitions, css_fallback_chains, css_offsets) =
+            match processed_css {
+                Some(css) => (
+                    Some(css.content),
+                    css.diagnostic_source,
+                    css.definitions,
+                    css.requirements,
+                    css.offsets,
+                ),
+                None => (None, None, Vec::new(), Vec::new(), Vec::new()),
             };
 
         let script_path = component_script(html_path)?;
@@ -334,6 +359,10 @@ impl ComponentRegistry {
         if !css_offsets.is_empty() {
             self.css_requirement_offsets
                 .insert(component.tag_name.clone(), css_offsets);
+        }
+        if let Some(diagnostic_source) = css_diagnostic_source {
+            self.css_diagnostic_sources
+                .insert(component.tag_name.clone(), diagnostic_source);
         }
         self.render_policies
             .insert(component.tag_name.clone(), render_policy);
@@ -388,14 +417,20 @@ impl ComponentRegistry {
         }
 
         // Extract CSS definitions/fallback requirements if CSS content is provided
-        let (css_content, css_definitions, css_fallback_chains, css_offsets) = match css_content {
-            Some(css) => {
-                let (content, definitions, requirements, offsets) =
-                    self.process_css_content(css)?;
-                (Some(content), definitions, requirements, offsets)
-            }
-            None => (None, Vec::new(), Vec::new(), Vec::new()),
-        };
+        let (css_content, css_diagnostic_source, css_definitions, css_fallback_chains, css_offsets) =
+            match css_content {
+                Some(css) => {
+                    let processed = self.process_css_content(css)?;
+                    (
+                        Some(processed.content),
+                        processed.diagnostic_source,
+                        processed.definitions,
+                        processed.requirements,
+                        processed.offsets,
+                    )
+                }
+                None => (None, None, Vec::new(), Vec::new(), Vec::new()),
+            };
         let render_policy =
             parse_component_render_policy(&resolved.tag_name, &resolved.parser_content)?;
         validate_policy_client_ownership(
@@ -417,6 +452,10 @@ impl ComponentRegistry {
         if !css_offsets.is_empty() {
             self.css_requirement_offsets
                 .insert(component.tag_name.clone(), css_offsets);
+        }
+        if let Some(diagnostic_source) = css_diagnostic_source {
+            self.css_diagnostic_sources
+                .insert(component.tag_name.clone(), diagnostic_source);
         }
         // Register the component
         self.render_policies
@@ -445,7 +484,7 @@ impl ComponentRegistry {
         )))
     }
 
-    /// Strip comments and extract CSS definitions/fallback requirements.
+    /// Strip comments (and optionally minify) while extracting CSS definitions/fallback requirements.
     fn process_css_content(&mut self, css_content: &str) -> Result<ProcessedCss> {
         let (definitions, requirements, stripped, offsets) = self
             .css_parser
@@ -455,12 +494,23 @@ impl ComponentRegistry {
             )?;
         let mut sorted_definitions: Vec<String> = definitions.into_iter().collect();
         sorted_definitions.sort();
-        Ok((
-            stripped.into_owned(),
-            sorted_definitions,
+        let (content, diagnostic_source) = if self.minify {
+            let minified = webui_css::minify_css(
+                css_content,
+                crate::comment_policy::css_minify_options(self.legal_comments),
+            );
+            let diagnostic_source = (!offsets.is_empty()).then(|| stripped.into_owned());
+            (minified, diagnostic_source)
+        } else {
+            (stripped.into_owned(), None)
+        };
+        Ok(ProcessedCss {
+            content,
+            diagnostic_source,
+            definitions: sorted_definitions,
             requirements,
             offsets,
-        ))
+        })
     }
 
     /// Append the render policy CSS appropriate for the component's CSS tree.
@@ -523,9 +573,14 @@ impl ComponentRegistry {
     /// Return component CSS for source diagnostics.
     pub(crate) fn diagnostic_css_content(&self, tag_name: &str) -> Option<(&str, &[usize])> {
         let content = self
-            .components
+            .css_diagnostic_sources
             .get(tag_name)
-            .and_then(|component| component.css_content.as_deref())?;
+            .map(String::as_str)
+            .or_else(|| {
+                self.components
+                    .get(tag_name)
+                    .and_then(|component| component.css_content.as_deref())
+            })?;
         self.css_requirement_offsets
             .get(tag_name)
             .map(|offsets| (content, offsets.as_slice()))

@@ -753,6 +753,7 @@ pub fn build_docs_with_cache(
             entry: "index.html".to_string(),
             plugin: Some(webui::Plugin::WebUI),
             components: component_sources.clone(),
+            minify: !dev_mode,
             theme: appearance.validation_tokens(),
             projection_manifests: vec![projection_source.clone()],
             ..BuildOptions::default()
@@ -888,6 +889,7 @@ pub fn build_docs_with_cache(
         entry: "index.html".to_string(),
         plugin: Some(webui::Plugin::WebUI),
         components: component_sources.clone(),
+        minify: !dev_mode,
         theme: appearance.validation_tokens(),
         projection_manifests: vec![projection_source],
         ..BuildOptions::default()

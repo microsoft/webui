@@ -86,7 +86,7 @@ fn spawn_app_server(app: &AppEntry) -> anyhow::Result<Child> {
 
             // Pass base path for sub-path deployment
             let base = format!("/{}/", app.slug);
-            cmd.arg("--base-path").arg(&base);
+            cmd.arg("--base-path").arg(&base).arg("--minify");
 
             cmd.current_dir(&app.dir)
                 .stdout(Stdio::inherit())

@@ -56,6 +56,7 @@ Do not substitute the latest website for a missing guide.
 - **DOM and CSS strategies:** Open Shadow DOM (default) or global Light DOM
   (`--dom light`, bare `<template>`, or explicit `<template shadowrootmode="open">`
   islands); `--css link`, `style`, or `module`; `--css-bundle` chunk grouping;
+  `--minify` CSS minification for `.css` files and `<style>` tags;
   native `@layer`; and build-time CSS tokens (`--theme`).
 - **Layered hydration, lazy packs, and component assets:** Scriptless islands
   (no browser JavaScript required), visibility deferral (`w-hydrate="lazy"`),
@@ -1623,8 +1624,8 @@ npm install @microsoft/webui @microsoft/webui-framework
 # Dev server with live reload
 webui serve ./src --state ./data/state.json --servedir ./dist --plugin=webui --watch
 
-# Production build
-webui build ./src --out ./dist --plugin=webui
+# Production build (add --minify to minify component .css files and <style> tags)
+webui build ./src --out ./dist --plugin=webui --minify
 
 # Inspect the compiled protocol
 webui inspect ./dist/protocol.bin

@@ -65,6 +65,7 @@ pub use webui_parser::ParserError;
 pub use webui_parser::ParserOptions;
 pub use webui_parser::Plugin;
 pub use webui_parser::DEFAULT_CSS_FILE_NAME_TEMPLATE;
+pub use webui_parser::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};
 pub use webui_parser::{
     AssetFileNameTemplate, AssetFileNameTemplateError, DEFAULT_ASSET_FILE_NAME_TEMPLATE,
 };
@@ -334,6 +335,8 @@ pub struct BuildOptions {
     pub modules_out: Option<PathBuf>,
     /// Legal comment preservation strategy.
     pub legal_comments: LegalComments,
+    /// Minify component `.css` files and inline `<style>` tags during build.
+    pub minify: bool,
     /// Optional loaded design-token theme used to validate discovered CSS tokens.
     ///
     /// When present, every discovered CSS token that remains unresolved after
@@ -377,6 +380,7 @@ impl Default for BuildOptions {
             component_modules: BTreeMap::new(),
             modules_out: None,
             legal_comments: LegalComments::default(),
+            minify: false,
             theme: None,
             projection_manifests: Vec::new(),
         }
@@ -605,7 +609,8 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         &options.css_file_name_template,
         options.legal_comments,
     )
-    .map_err(|e| WebUIError::InvalidBuildOptions(e.to_string()))?;
+    .map_err(|e| WebUIError::InvalidBuildOptions(e.to_string()))?
+    .with_minify(options.minify);
     let css_link_options = parser_options.css_link_options.clone();
 
     let mut parser = match options.plugin {
@@ -4647,6 +4652,138 @@ mod tests {
         let result = build(options).unwrap();
 
         assert_eq!(result.css_files[0].1, " .card { color: red; }");
+    }
+
+    #[test]
+    fn test_build_minify_link_style_module_bundle_and_inline_style() {
+        let index_html = concat!(
+            "<!doctype html><html><head>",
+            "<style>/* strip */ body { margin: 0px 0.5rem; color: /*{{accent}}*/; }</style>",
+            "</head><body><my-card>Hello</my-card><my-badge>New</my-badge></body></html>"
+        );
+        let card_html =
+            r#"<template shadowrootmode="open"><div class="card"><slot></slot></div></template>"#;
+        let card_css = "/*! @license MIT */\n/* strip */\n:host([size=\"small\"]) {\n  padding: 0px 0.5rem;\n  color: #aabbcc;\n}\n";
+        let badge_html = r#"<span class="badge"><slot></slot></span>"#;
+        let badge_css = "/* strip */\n.badge {\n  margin: 0px;\n  opacity: 0.5;\n}\n";
+
+        let app = create_app_dir(&[
+            ("index.html", index_html),
+            ("my-card.html", card_html),
+            ("my-card.css", card_css),
+            ("my-badge.html", badge_html),
+            ("my-badge.css", badge_css),
+        ]);
+
+        // 1. Link mode with hashed filenames: hashes and bytes reflect minified CSS.
+        let mut unminified_link_opts = default_options(app.path());
+        unminified_link_opts.css_file_name_template = "[name]-[hash].[ext]".to_string();
+        let unminified_link = build(unminified_link_opts).unwrap();
+
+        let mut link_opts = default_options(app.path());
+        link_opts.css_file_name_template = "[name]-[hash].[ext]".to_string();
+        link_opts.minify = true;
+        let minified_link = build(link_opts).unwrap();
+
+        let (card_file, card_out) = minified_link
+            .css_files
+            .iter()
+            .find(|(name, _)| name.starts_with("my-card-"))
+            .expect("my-card css file");
+        assert_eq!(
+            card_out,
+            "/*! @license MIT */:host([size=small]){color:#abc;padding:0 .5rem}"
+        );
+        let unminified_card_file = unminified_link
+            .css_files
+            .iter()
+            .find(|(name, _)| name.starts_with("my-card-"))
+            .map(|(name, _)| name.as_str())
+            .expect("unminified my-card css file");
+        assert_ne!(
+            card_file.as_str(),
+            unminified_card_file,
+            "hashed filename must reflect minified CSS bytes"
+        );
+        assert_eq!(
+            minified_link
+                .protocol
+                .components
+                .get("my-card")
+                .map(|c| c.css_href.as_str()),
+            Some(card_file.as_str())
+        );
+
+        // Verify SSR inline <style> was minified and kept its signal binding.
+        let protocol = Protocol::new(minified_link.protocol.clone());
+        let mut writer = StringWriter { buf: String::new() };
+        WebUIHandler::new()
+            .render(
+                &protocol,
+                &serde_json::json!({"accent": "teal"}),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .unwrap();
+        let rendered = writer.buf;
+        assert!(
+            rendered.contains("<style>body{color:teal;margin:0 .5rem}</style>"),
+            "expected minified inline style in SSR output, got:\n{rendered}"
+        );
+
+        // 2. Style mode: protocol carries minified CSS.
+        let mut style_opts = default_options(app.path());
+        style_opts.css = CssStrategy::Style;
+        style_opts.legal_comments = LegalComments::None;
+        style_opts.minify = true;
+        let minified_style = build(style_opts).unwrap();
+        assert_eq!(
+            minified_style
+                .protocol
+                .components
+                .get("my-card")
+                .map(|c| c.css.as_str()),
+            Some(":host([size=small]){color:#abc;padding:0 .5rem}")
+        );
+
+        // 3. Module mode: CSS is minified before module delivery.
+        let mut module_opts = default_options(app.path());
+        module_opts.css = CssStrategy::Module;
+        module_opts.legal_comments = LegalComments::None;
+        module_opts.minify = true;
+        let minified_module = build(module_opts).unwrap();
+        assert_eq!(
+            minified_module
+                .protocol
+                .components
+                .get("my-card")
+                .map(|c| c.css.as_str()),
+            Some(":host([size=small]){color:#abc;padding:0 .5rem}")
+        );
+
+        // 4. Bundled Light CSS (`--css-bundle` + `--minify`): chunks concatenate minified CSS.
+        let light_app = create_app_dir(&[
+            ("index.html", "<my-a></my-a><my-b></my-b>"),
+            ("my-a.html", "<div class=\"a\">A</div>"),
+            ("my-a.css", "/* a */ .a { padding: 0.5rem; }"),
+            ("my-b.html", "<div class=\"b\">B</div>"),
+            ("my-b.css", "/* b */ .b { margin: 0px; }"),
+        ]);
+        let mut bundle_opts = light_options(light_app.path());
+        bundle_opts.css = CssStrategy::Link;
+        bundle_opts.css_bundle = true;
+        bundle_opts.css_file_name_template = "[name]-[hash].[ext]".to_string();
+        bundle_opts.minify = true;
+        let bundled = build(bundle_opts).unwrap();
+        assert_eq!(bundled.protocol.style_chunks.len(), 1);
+        let chunk_href = &bundled.protocol.style_chunks[0].css_href;
+        let chunk_css = bundled
+            .css_files
+            .iter()
+            .find(|(name, _)| name == chunk_href)
+            .map(|(_, css)| css.as_str())
+            .expect("bundled chunk css file");
+        assert_eq!(chunk_css, ".a{padding:.5rem}\n.b{margin:0}");
     }
 
     #[test]

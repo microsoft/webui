@@ -7,9 +7,9 @@
     "build": "pnpm run build:deps && node ../../native-build.mjs client ../../build-client.mjs && pnpm run build:server",
     "build:deps": "pnpm --filter @microsoft/webui --filter @microsoft/webui-framework run build",
     "build:client": "node ../../build-client.mjs",
-    "build:server": "node ../../native-build.mjs cli build ./src --plugin=webui --projection-manifest ./dist/webui-projection.json --out ./dist",
+    "build:server": "node ../../native-build.mjs cli build ./src --plugin=webui --projection-manifest ./dist/webui-projection.json --out ./dist --minify",
     "start:client": "pnpm run build:deps && node ../../native-build.mjs client ../../build-client.mjs --watch",
-    "start:server": "cargo run -p microsoft-webui-cli -- serve ./src --state ./data/state.json --plugin=webui --projection-manifest ./dist/webui-projection.json --servedir ./dist --port 3002 --watch",
+    "start:server": "cargo run -p microsoft-webui-cli -- serve ./src --state ./data/state.json --plugin=webui --projection-manifest ./dist/webui-projection.json --servedir ./dist --port 3002 --minify --watch",
     "start": "cargo xtask dev calculator",
     "test": "playwright test",
     "test:update-snapshots": "playwright test --update-snapshots"

@@ -27,6 +27,7 @@ cli = ["clap"]
 ignored = ["clap"]
 
 [dependencies]
+microsoft-webui-css = { path = "../webui-css", version = "3.4.0" }
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.4.0" }
 microsoft-webui-tokens = { path = "../webui-tokens", version = "3.4.0" }
 thiserror = { workspace = true }
