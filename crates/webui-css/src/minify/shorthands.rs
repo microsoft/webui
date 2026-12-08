@@ -6,9 +6,9 @@
 
 use super::props::{
     contains_ascii_ci, is_css_wide_keyword, is_known_universal_value, properties_overlap,
-    property_overlap_mask, strip_vendor_prefix, GROUP_BORDER, GROUP_BORDER_IMAGE,
-    GROUP_BORDER_RADIUS, GROUP_CONTAINER, GROUP_GAP, GROUP_GRID, GROUP_INSET, GROUP_MARGIN,
-    GROUP_OVERFLOW, GROUP_PADDING, GROUP_PLACE, GROUP_SCROLL_MARGIN, GROUP_SCROLL_PADDING,
+    property_overlap_mask, GROUP_BORDER_RADIUS, GROUP_CONTAINER, GROUP_GAP, GROUP_GRID,
+    GROUP_INSET, GROUP_MARGIN, GROUP_OVERFLOW, GROUP_PADDING, GROUP_PLACE, GROUP_SCROLL_MARGIN,
+    GROUP_SCROLL_PADDING,
 };
 use super::values::collapse_box_tokens;
 
@@ -231,9 +231,6 @@ pub(super) fn merge_shorthands<'a>(decls: &mut Vec<Decl<'a>>) {
     }
     if (mask & GROUP_CONTAINER) != 0 {
         merge_container_shorthand(decls);
-    }
-    if (mask & GROUP_BORDER) != 0 {
-        merge_border_shorthand(decls);
     }
     if (mask & GROUP_GRID) != 0 {
         merge_grid_area_shorthand(decls);
@@ -477,38 +474,6 @@ fn merge_container_shorthand<'a>(decls: &mut Vec<Decl<'a>>) {
     let merged = Decl {
         prop: Cow::Borrowed("container"),
         value: Cow::Owned(format!("{name}/{ctype}")),
-        important: decls[indices[0]].important,
-        is_custom: false,
-    };
-    apply_shorthand_replacement(decls, &indices, merged);
-}
-
-fn merge_border_shorthand<'a>(decls: &mut Vec<Decl<'a>>) {
-    let Some(indices) = find_mergeable_group(
-        decls,
-        "border",
-        &["border-width", "border-style", "border-color"],
-    ) else {
-        return;
-    };
-    // The `border` shorthand resets `border-image` to `none`, unlike its
-    // width/style/color longhands; abort if any earlier `border-image*` exists.
-    let Some(&max_idx) = indices.iter().max() else {
-        return;
-    };
-    let has_earlier_border_image = decls[..max_idx].iter().any(|d| {
-        (property_overlap_mask(&d.prop) & GROUP_BORDER_IMAGE) != 0
-            && strip_vendor_prefix(&d.prop) != "border"
-    });
-    if has_earlier_border_image {
-        return;
-    }
-    let merged = Decl {
-        prop: Cow::Borrowed("border"),
-        value: Cow::Owned(format!(
-            "{} {} {}",
-            decls[indices[0]].value, decls[indices[1]].value, decls[indices[2]].value
-        )),
         important: decls[indices[0]].important,
         is_custom: false,
     };

@@ -484,15 +484,16 @@ fn review_regressions_all_border_image_flex_utf8_has_and_viewport_units() {
         ".a{--x:1;--y:2}.b{all:initial}",
     );
 
-    // 2. Earlier `border-image` prevents merging `border-width/style/color` into `border`,
-    //    because the `border` shorthand resets `border-image` to `none`.
+    // 2. Never merge `border-width`/`border-style`/`border-color` into `border`, because
+    //    the `border` shorthand implicitly resets `border-image` to `none` — including across
+    //    separate rules or stylesheets matching the same element.
     assert_minifies_and_idempotent(
         ".a { border-image: url(x.png) 30; border-width: 1px; border-style: solid; border-color: red; }",
         ".a{border-image:url(x.png) 30;border-width:1px;border-style:solid;border-color:red}",
     );
     assert_minifies_and_idempotent(
-        ".a { border-width: 1px; border-style: solid; border-color: red; }",
-        ".a{border:1px solid red}",
+        ".a { border-image: url(x.png) 30; } .b { border-width: 1px; border-style: solid; border-color: red; }",
+        ".a{border-image:url(x.png) 30}.b{border-width:1px;border-style:solid;border-color:red}",
     );
 
     // 3. Only `flex: 1 1 0%` collapses to `flex:1`; `0px` and `0` bases remain distinct.
