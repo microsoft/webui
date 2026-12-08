@@ -474,5 +474,23 @@
       "id": "d-3",
       "label": "Deferred SSR 3"
     }
+  ],
+  "deferredAriaCells": [
+    {
+      "id": "ag-0",
+      "label": "Grid SSR 0"
+    },
+    {
+      "id": "ag-1",
+      "label": "Grid SSR 1"
+    },
+    {
+      "id": "ag-2",
+      "label": "Grid SSR 2"
+    },
+    {
+      "id": "ag-3",
+      "label": "Grid SSR 3"
+    }
   ]
 }

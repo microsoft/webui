@@ -18,3 +18,9 @@
     <div key="{{item.id}}" class="drow">{{item.label}}</div>
   </for>
 </div>
+<div class="vp-aria-grid-deferred" role="grid" aria-label="Deferred ARIA Grid">
+  <for each="cell in deferredAriaCells" virtual-row-size="40" virtual-column-size="100" virtual-columns="2">
+    <div key="{{cell.id}}" class="agcell" role="gridcell">{{cell.label}}</div>
+  </for>
+  <div class="grid-trailing-sibling">Trailing sibling content</div>
+</div>

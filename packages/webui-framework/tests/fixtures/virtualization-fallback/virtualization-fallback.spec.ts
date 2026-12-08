@@ -119,3 +119,77 @@ test('omitting virtual/fixed.js strips inert SSR spacers immediately even when c
   expect(deferred.drowsAfterState[0]).toBe('Deferred 0');
   expect(deferred.drowsAfterState[11]).toBe('Deferred 11');
 });
+
+test('omitting virtual/fixed.js on a deferred ARIA 2D grid strips only spacers, preserves SSR rows and trailing siblings, and reconciles cleanly when state arrives', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  await page.route('**/virtualization-fallback/fixture.html', async (route) => {
+    const response = await route.fetch();
+    const html = await response.text();
+    const modified = html.replace(
+      /(<script[^>]*id="webui-data"[^>]*>)([\s\S]*?)(<\/script>)/,
+      (_m, open, json, close) => {
+        const data = JSON.parse(json);
+        if (data.state) delete data.state.deferredAriaCells;
+        return `${open}${JSON.stringify(data)}${close}`;
+      },
+    );
+    await route.fulfill({ response, body: modified });
+  });
+
+  await page.goto('/virtualization-fallback/fixture.html');
+  await page.waitForFunction(() => (document.querySelector('test-virtual-fallback') as any)?.$ready === true);
+
+  const res = await page.evaluate(async () => {
+    const host = document.querySelector('test-virtual-fallback') as any;
+    const root = host.shadowRoot as ShadowRoot;
+    const grid = root.querySelector('.vp-aria-grid-deferred') as HTMLElement;
+
+    const before = {
+      spacers: grid.querySelectorAll('[data-wv-spacer]').length,
+      rows: grid.querySelectorAll('[role="row"]').length,
+      cells: Array.from(grid.querySelectorAll('.agcell')).map(el => el.textContent?.trim()),
+      trailing: grid.querySelector('.grid-trailing-sibling')?.textContent?.trim() ?? null,
+    };
+
+    // Unrelated observable update while grid state is still deferred must preserve SSR rows.
+    host.ordinaryItems = [{ id: 'o-x', label: 'Updated Ordinary' }];
+    await host.$whenRendered();
+    const afterUnrelated = {
+      rows: grid.querySelectorAll('[role="row"]').length,
+      cells: Array.from(grid.querySelectorAll('.agcell')).map(el => el.textContent?.trim()),
+      trailing: grid.querySelector('.grid-trailing-sibling')?.textContent?.trim() ?? null,
+    };
+
+    // Now supply deferred ARIA-grid state: old SSR [role="row"] wrappers are replaced cleanly,
+    // no duplicate cells remain, and the trailing sibling stays intact.
+    host.setState({
+      deferredAriaCells: Array.from({ length: 6 }, (_, i) => ({ id: `ag-live-${i}`, label: `Grid Live ${i}` })),
+    });
+    await host.$whenRendered();
+    const afterState = {
+      spacers: grid.querySelectorAll('[data-wv-spacer]').length,
+      staleRowWrappers: grid.querySelectorAll('[role="row"]').length,
+      cells: Array.from(grid.querySelectorAll('.agcell')).map(el => el.textContent?.trim()),
+      trailing: grid.querySelector('.grid-trailing-sibling')?.textContent?.trim() ?? null,
+    };
+
+    return { before, afterUnrelated, afterState };
+  });
+
+  expect(errors).toEqual([]);
+  expect(res.before.spacers).toBe(0);
+  expect(res.before.rows).toBe(2);
+  expect(res.before.cells).toEqual(['Grid SSR 0', 'Grid SSR 1', 'Grid SSR 2', 'Grid SSR 3']);
+  expect(res.before.trailing).toBe('Trailing sibling content');
+  expect(res.afterUnrelated.rows).toBe(2);
+  expect(res.afterUnrelated.cells).toEqual(['Grid SSR 0', 'Grid SSR 1', 'Grid SSR 2', 'Grid SSR 3']);
+  expect(res.afterUnrelated.trailing).toBe('Trailing sibling content');
+  expect(res.afterState.spacers).toBe(0);
+  expect(res.afterState.staleRowWrappers).toBe(0);
+  expect(res.afterState.cells).toEqual([
+    'Grid Live 0', 'Grid Live 1', 'Grid Live 2', 'Grid Live 3', 'Grid Live 4', 'Grid Live 5',
+  ]);
+  expect(res.afterState.trailing).toBe('Trailing sibling content');
+});
