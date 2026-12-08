@@ -30,12 +30,12 @@ const BASELINE = {
 const BUDGETS = {
   // Route-style readiness/reconciliation keeps Light DOM SPA navigations from
   // painting unstyled while destination CSS loads.
-  startupRaw: 94_500,
-  startupGzip: 31_500,
-  startupBrotli: 27_850,
-  totalRaw: 96_650,
-  totalGzip: 32_600,
-  totalBrotli: 28_750,
+  startupRaw: 96_000,
+  startupGzip: 32_150,
+  startupBrotli: 28_300,
+  totalRaw: 98_100,
+  totalGzip: 33_200,
+  totalBrotli: 29_200,
   coldRaw: Math.ceil(BASELINE.coldRaw * 1.1),
   coldGzip: Math.ceil(BASELINE.coldGzip * 1.1),
   coldBrotli: Math.ceil(BASELINE.coldBrotli * 1.1),

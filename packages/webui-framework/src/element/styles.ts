@@ -637,6 +637,19 @@ function reconcileRouteStyles(document: Document): void {
   }
 }
 
+function scheduleDisconnectedRouteHostPrune(document: Document, host: object): void {
+  queueMicrotask(() => {
+    const routeState = routeStyleDocumentStates.get(document);
+    if (!routeState) return;
+    const entry = routeState.dynamicHosts.get(host);
+    if (!entry) return;
+    const connected = (host as { isConnected?: boolean }).isConnected;
+    if (connected !== false) return;
+    routeState.dynamicHosts.delete(host);
+    if (routeState.active) reconcileRouteStyles(document);
+  });
+}
+
 function recordRouteStyleMount(
   document: Document,
   host: HTMLElement,
@@ -645,11 +658,18 @@ function recordRouteStyleMount(
   const inRoute = isRouteContextHost(host);
   const state = routeStyleState(document);
   state.managedRoots.add(rootId);
+  // Opportunistic prune: drop hosts already confirmed disconnected.
+  for (const [entryHost] of state.dynamicHosts) {
+    if ((entryHost as { isConnected?: boolean }).isConnected === false) {
+      state.dynamicHosts.delete(entryHost);
+    }
+  }
   if (inRoute) {
     const ownerKey = state.active ? routeOwnerKey(state.activeRoots) : '';
     const existing = state.dynamicHosts.get(host);
     if (existing && existing.rootId === rootId && existing.ownerKey === ownerKey) return;
     state.dynamicHosts.set(host, { rootId, ownerKey });
+    scheduleDisconnectedRouteHostPrune(document, host);
     if (state.active) reconcileRouteStyles(document);
     return;
   }

@@ -1541,6 +1541,55 @@ describe('route style readiness and reconciliation', () => {
     }
   });
 
+  test('disconnected route hosts are pruned without a later mount or activation', async () => {
+    const document = fakeDocument();
+    const prevDocument = (globalThis as { document?: Document }).document;
+    const prevWindow = (globalThis as { window?: Window & typeof globalThis }).window;
+    (globalThis as { document?: Document }).document = document;
+    (globalThis as { window?: Window & typeof globalThis }).window = { document } as unknown as Window & typeof globalThis;
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          a: { kind: 'link', href: '/a.css' },
+          lazy: { kind: 'link', href: '/lazy.css' },
+        },
+        closures: { routeA: ['a'], lazy: ['lazy'] },
+      }, document);
+
+      const head = document.head as unknown as FakeParent;
+      const prepareA = prepareRouteStyles(['routeA'], { timeoutMs: 10 });
+      const aLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'a') as unknown as FakeElement;
+      aLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      aLink.dispatchEvent(new Event('load'));
+      assert.equal(await prepareA, true);
+      activateRouteStyles(['routeA']);
+
+      const routeA = { localName: 'webui-route', isConnected: true } as unknown as HTMLElement;
+      const pageA = { localName: 'page-a', parentElement: routeA, isConnected: true } as unknown as HTMLElement;
+      const lazyHost = { localName: 'lazy-comp', parentElement: pageA, isConnected: true } as unknown as HTMLElement;
+      installComponentStyles('lazy', document, lazyHost);
+      const lazyLink = head.children.find(child => child.getAttribute('data-webui-resource') === 'lazy') as unknown as FakeElement;
+      assert.ok(lazyLink);
+      lazyLink.sheet = { disabled: false } as unknown as CSSStyleSheet;
+      activateRouteStyles(['routeA']);
+      assert.equal((lazyLink.sheet as unknown as { disabled: boolean }).disabled, false);
+
+      (lazyHost as unknown as { isConnected: boolean }).isConnected = false;
+      // No further route activation/mount/style install; deferred prune should run.
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal((lazyLink.sheet as unknown as { disabled: boolean }).disabled, true,
+        'disconnected host should not keep route-only stylesheet enabled');
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as { document?: Document }).document;
+      else (globalThis as { document?: Document }).document = prevDocument;
+      if (prevWindow === undefined) delete (globalThis as { window?: Window & typeof globalThis }).window;
+      else (globalThis as { window?: Window & typeof globalThis }).window = prevWindow;
+    }
+  });
+
   test('route mount recording keeps connected lazy hosts across owner changes and prunes disconnected hosts', async () => {
     const document = fakeDocument();
     const prevDocument = (globalThis as { document?: Document }).document;
