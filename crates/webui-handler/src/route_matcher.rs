@@ -70,6 +70,10 @@ impl CompiledRouteIndex {
         Self { patterns }
     }
 
+    pub(crate) fn has_routes(&self) -> bool {
+        !self.patterns.is_empty()
+    }
+
     fn get(&self, template: &str) -> Option<&[SegmentPattern]> {
         self.patterns.get(template).map(Vec::as_slice)
     }

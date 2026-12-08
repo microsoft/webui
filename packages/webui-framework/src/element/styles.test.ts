@@ -8,6 +8,7 @@ import {
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
   COMPONENT_LAZY_OWNER,
+  documentLinks,
   enableLazyComponentStyles,
   installComponentStyles,
   installMountedComponentStyles,
@@ -514,6 +515,21 @@ describe('component style resources', () => {
       parent.children.map(child => child.getAttribute('data-webui-resource')),
       ['first', 'second'],
     );
+  });
+
+  test('stages both sides of a resident route link without looking up a past-end ID', (t) => {
+    const doc = fakeDocument();
+    const ids = ['before', 'resident', 'after'];
+    registerComponentStyles({
+      version: 1, strategy: 'link', closures: {},
+      resources: Object.fromEntries(ids.map(id => [id, { kind: 'link', href: `/${id}.css` }])),
+    }, doc);
+    const links = documentLinks(doc);
+    links.install(['resident']);
+    const lookup = t.mock.method(links.byId, 'get');
+    links.install(ids);
+    assert.deepEqual((doc.head as unknown as FakeParent).children.map(el => el.getAttribute('data-webui-resource')), ids);
+    assert.ok(lookup.mock.calls.every(call => call.arguments[0] !== undefined));
   });
 
   test('successive closures reuse cached markers instead of rescanning', async () => {

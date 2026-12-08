@@ -173,10 +173,13 @@ test('normal bootstrap includes styling once and keeps optional coordinators sep
   excludes(core.inputs, [
     'styles-entry.js',
     'template-cache.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
-    'form.js',
+    'form.js', 'route-links.js', 'router-core.js',
   ]);
-  assert.ok(core.initialBytes <= 89_350, `default startup: ${core.initialBytes} bytes`);
-  assert.ok(core.initialGzip <= 30_150, `default startup gzip: ${core.initialGzip} bytes`);
+  for (const [encoding, bytes, limit] of [
+    ['raw', core.initialBytes, 89_350], ['gzip', core.initialGzip, 30_150],
+  ] as const) {
+    assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
+  }
   assert.ok(Math.abs(core.initialBytes - styled.initialBytes) <= 128,
     'the compatibility import must not bundle another style implementation');
   for (const [input, copies] of core.inputCopies) {

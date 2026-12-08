@@ -26,6 +26,7 @@ import {
   setupFallbackNavigation,
 } from './fallback-navigation.js';
 import { isStateful } from './types.js';
+import { RouteLinks } from './route-links.js';
 import type { RouterConfig, NavigationEvent } from './types.js';
 import { ResourceRequest, resourceHeaders, validateTimeout, DEFAULT_TIMEOUT_MS } from './request.js';
 import { jsonTransport } from './transport.js';
@@ -103,6 +104,7 @@ export class WebUIRouter {
   private loaders: Record<string, () => Promise<unknown>> = {};
   private loaderPromises = new Map<string, Promise<void>>();
   private activeChain: RouteChainEntry[] = [];
+  private routeLinks?: RouteLinks;
   private basePath = '';
   /** O(1) lookup sets backed by the global arrays — kept in sync. */
   private cssSet = new Set<string>();
@@ -180,6 +182,7 @@ export class WebUIRouter {
     const generation = ++this.boundaryGeneration;
     this.clearPendingTimer();
     this.pending?.clearElements();
+    if (generation === this.boundaryGeneration) this.routeLinks?.clearBoundary();
     return generation === this.boundaryGeneration ? generation : null;
   }
 
@@ -463,6 +466,8 @@ export class WebUIRouter {
     this.nativeInterception = false;
     this.startupNavigation = null;
     this.cssSet.clear();
+    this.routeLinks?.dispose();
+    this.routeLinks = undefined;
 
     this.currentRequestPath = '/';
     this.navCache?.clear();
@@ -490,6 +495,8 @@ export class WebUIRouter {
       this.isInitialNavigation = false;
       const thisGen = ++this.navGeneration;
       this.activeChain = buildChainFromSSR();
+      const links = this.routeLinks;
+      if (links) links.activate(links.required(this.activeChain, false), this.activeChain);
       // Chain was one-shot SSR data — free it now that we've hydrated
       delete window.__webui!.chain;
 
@@ -894,6 +901,9 @@ export class WebUIRouter {
     } else {
       notifyTemplatesRegistered(meta.templates);
     }
+    if (meta.documentLinkRoot && window.__webuiDocumentLinks) {
+      this.routeLinks = new RouteLinks(window.__webuiDocumentLinks(document), meta.documentLinkRoot, !this.isInitialNavigation);
+    }
     const startup = this.handleNavigation(this.currentTarget());
     const startupGeneration = this.navGeneration;
     this.startupNavigation = startup;
@@ -953,6 +963,9 @@ export class WebUIRouter {
         .filter(entry => entry.component)
         .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
     );
+    const links = this.routeLinks;
+    const required = links?.required(newChain, true, this.activeChain);
+    const styleReady = required && links?.wait(required, signal);
     if (!await waitForTemplateReadiness(preload, signal)) return false;
     if (signal?.aborted || navigationGeneration !== this.navGeneration) {
       return false;
@@ -968,6 +981,7 @@ export class WebUIRouter {
     // Resolve static loader() methods on component constructors (pre-commit).
     // Loader results replace server state for those components.
     const loaderStates = await resolveLoaders(newChain, query, signal);
+    if (styleReady) await styleReady;
     if (signal?.aborted || navigationGeneration !== this.navGeneration) {
       return false;
     }
@@ -1000,6 +1014,7 @@ export class WebUIRouter {
                 (existing as unknown as { $destroy: () => void }).$destroy();
               }
               clearRouteContent(oldEntry.el);
+              links?.forget(oldEntry.el);
             }
           }
           deactivateRoute(oldEntry.el);
@@ -1016,6 +1031,7 @@ export class WebUIRouter {
           });
         }
       }
+      if (required) links?.activate(required, newChain);
       if (changeLevel > 0 || isQueryOnlyChange) {
         const end = isQueryOnlyChange ? newChain.length : changeLevel;
         for (let i = 0; i < end; i++) {
@@ -1028,6 +1044,7 @@ export class WebUIRouter {
         const parent = i > 0 ? newChain[i - 1] : null;
         if (oldEntry?.el && sameRouteDeclaration(oldEntry, entry)) {
           entry.el = oldEntry.el;
+          links?.enter(entry.el);
           entry.compEl = oldEntry.compEl;
           setRouteMeta(entry.el, {
             allowedQuery: entry.allowedQuery,
@@ -1039,6 +1056,7 @@ export class WebUIRouter {
         }
         const routeEl = findOrCreateRouteElement(parent, entry);
         entry.el = routeEl;
+        links?.enter(routeEl);
         setRouteMeta(routeEl, {
           allowedQuery: entry.allowedQuery,
           keepAlive: entry.keepAlive ?? false,

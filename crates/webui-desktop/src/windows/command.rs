@@ -245,7 +245,7 @@ fn start_drag(hwnd: HWND) {
 /// Mirrors `MAKELPARAM`: the low word carries x and the high word carries y.
 /// `isize` has no `From<u16>` impl, so the truncated halves are combined as a
 /// `u32` and converted once.
-fn pack_point(point: POINT) -> isize {
+pub(super) fn pack_point(point: POINT) -> isize {
     let x = point.x.cast_unsigned() & 0xffff;
     let y = point.y.cast_unsigned() & 0xffff;
     isize::try_from((y << 16) | x).unwrap_or_default()

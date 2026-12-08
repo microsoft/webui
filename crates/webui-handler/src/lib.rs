@@ -1525,6 +1525,7 @@ pub(crate) enum WebUiBootstrapState<'a> {
 
 pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value> {
     pub(crate) build_id: &'a str,
+    pub(crate) document_link_root: Option<&'a str>,
     pub(crate) style_inventory: &'a str,
     /// Asset base the browser resolves pack and stylesheet paths against.
     pub(crate) asset_base: Option<&'a str>,
@@ -2223,6 +2224,9 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
     }
     if let Some(asset_base) = bootstrap.asset_base {
         write_json_field(writer, scratch, &mut wrote_field, "assetBase", asset_base)?;
+    }
+    if let Some(root) = bootstrap.document_link_root {
+        write_json_field(writer, scratch, &mut wrote_field, "documentLinkRoot", root)?;
     }
     if let Some(declaration_id) = bootstrap.declaration_id {
         write_json_field(
@@ -4176,6 +4180,8 @@ impl WebUIHandler {
                     &mut context.json_scratch,
                     WebUiBootstrap {
                         build_id: &context.protocol.build_id,
+                        document_link_root: (is_link && context.route_index.has_routes())
+                            .then_some(context.entry_id),
                         style_inventory: &style_inventory,
                         asset_base: context.state_inject.effective_asset_base(context.protocol),
                         declaration_id: None,
@@ -11244,7 +11250,7 @@ mod tests {
     #[test]
     fn routed_styles_take_the_asset_base_in_both_render_modes() {
         let route = WebUiFragmentRoute {
-            path: "/".to_string(),
+            path: "/app".to_string(),
             fragment_id: "app-shell".to_string(),
             children: vec![WebUiFragmentRoute {
                 path: String::new(),
@@ -11301,19 +11307,35 @@ mod tests {
         protocol.asset_base = "/static/b7/".to_string();
         protocol.populate_style_closures(&["index.html"]);
         let protocol = Protocol::new(protocol);
-        let options = RenderOptions::new("index.html", "/");
+        let options = RenderOptions::new("index.html", "/app");
 
         let mut ordinary = TestWriter::new();
-        WebUIHandler::new()
+        let handler =
+            WebUIHandler::with_plugin(|| Box::new(plugin::webui::WebUIHydrationPlugin::new()));
+        handler
             .render(&protocol, &test_json!({}), &options, &mut ordinary)
             .unwrap();
         let mut streamed = FlushTestWriter::default();
-        WebUIHandler::new()
+        handler
             .render_streaming(&protocol, &test_json!({}), &options, &mut streamed)
             .unwrap();
 
+        let mut landing = TestWriter::new();
+        handler
+            .render(
+                &protocol,
+                &test_json!({}),
+                &RenderOptions::new("index.html", "/landing"),
+                &mut landing,
+            )
+            .unwrap();
+        let landing = landing.get_content();
+        assert!(!landing.contains(r#""chain":"#));
+        assert!(landing.contains(r#""documentLinkRoot":"index.html""#));
+
         let escaped_base = encode_safe("/static/b7/");
         for html in [ordinary.get_content(), streamed.output] {
+            assert!(html.contains(r#""documentLinkRoot":"index.html""#));
             let head = &html[..html.find("</head>").expect("head close")];
             for resource in ["app-shell", "dashboard-page"] {
                 assert!(
@@ -11468,13 +11490,14 @@ mod tests {
             protocol.populate_style_closures(&["index.html"]);
 
             let mut writer = TestWriter::new();
-            handle(
-                &protocol,
-                &test_json!({}),
-                &RenderOptions::new("index.html", "/").with_nonce("css-nonce"),
-                &mut writer,
-            )
-            .unwrap();
+            WebUIHandler::with_plugin(|| Box::new(plugin::webui::WebUIHydrationPlugin::new()))
+                .render(
+                    &Protocol::new(protocol),
+                    &test_json!({}),
+                    &RenderOptions::new("index.html", "/"),
+                    &mut writer,
+                )
+                .unwrap();
             let html = writer.get_content();
             let head_end = html.find("</head>").expect("head close");
             let marker = r#"data-webui-resource="dashboard-page""#;
@@ -11488,6 +11511,8 @@ mod tests {
             let style_marker = format!(
                 r#"data-webui-resource="dashboard-page" data-webui-strategy="{strategy_name}""#
             );
+            assert!(html.contains(r#""componentStyles""#));
+            assert!(!html.contains(r#""documentLinkRoot""#));
 
             assert!(
                 style < head_end && head_end < host,

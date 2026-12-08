@@ -146,6 +146,15 @@ Resource work can be shared; navigation generations and request cancellation
 are consumer-owned. Cancelling one reader does not cancel a shared stylesheet
 preparation promise.
 
+Routed Link builds publish the entry closure as `documentLinkRoot` on initial
+bootstrap, including the first streaming checkpoint. The renderer claims and
+installs native document links in closure order. Navigation waits on the
+physical links covering the selected resource IDs (including bundle members)
+and applies them at commit. Pending and error alternatives are not part of that
+chain: their exclusive links apply only while the boundary is mounted.
+A deadline abandons the wait, not the native load.
+Shadow trees, inline styles and CSS modules keep their own installation paths.
+
 ## Lazy template bodies
 
 `WebUIFragmentIf.lazy` extends the existing if instruction. `fragment_id`

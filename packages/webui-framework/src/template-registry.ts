@@ -211,7 +211,8 @@ declare global {
   interface Window {
     /** Consolidated SSR metadata loaded from `#webui-data` or partial responses. */
     __webui?: WebUIRuntimeGlobal;
-    __webuiRegisterComponentStyles?: (value: unknown) => Promise<void> | undefined;
+    __webuiDocumentLinks?: typeof import('./element/styles.js').documentLinks;
+    __webuiRegisterComponentStyles?: (value: unknown, resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined) => Promise<void> | undefined;
     __webuiPrepareTemplates?: (templates: Record<string, unknown>) => void;
     /**
      * Installed by the style runtime: prepare the stylesheets of component style

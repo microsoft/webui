@@ -9,6 +9,7 @@ import type { PartialTransport } from './transport.js';
 
 declare global {
   interface WebUIRuntimeGlobal {
+    documentLinkRoot?: string;
     /** Base of compiler-emitted asset hrefs, such as the `css` list, when not the document. */
     assetBase?: string;
     chain?: unknown[];
@@ -26,7 +27,8 @@ declare global {
 
   interface Window {
     __webui?: WebUIRuntimeGlobal;
-    __webuiRegisterComponentStyles?: (value: unknown) => Promise<void> | undefined;
+    __webuiDocumentLinks?: (doc: Document, refresh?: boolean) => import('./route-links.js').DocumentLinkSource;
+    __webuiRegisterComponentStyles?: (value: unknown, resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined) => Promise<void> | undefined;
     __webuiPrepareTemplates?: (templates: Record<string, unknown>) => void;
     __webuiPrepareResources?: (
       ids: readonly string[],

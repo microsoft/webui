@@ -307,25 +307,21 @@ mod tests {
         let native = WindowFrame::attach(None, frame.hwnd, &options).unwrap();
         let browser = BrowserWindow::new(frame.hwnd).unwrap();
         resize_browser(frame.hwnd, browser.hwnd).unwrap();
-        let caption = caption_rect(frame.hwnd).unwrap();
-        let mut accessible = wm::TITLEBARINFO {
-            cbSize: u32::try_from(std::mem::size_of::<wm::TITLEBARINFO>()).unwrap(),
+        // Ask for each button's screen rectangle. Dividing the combined DWM
+        // bounds into thirds mixes DWM and hit-test coordinates under DPI virtualization.
+        let mut buttons = wm::TITLEBARINFOEX {
+            cbSize: u32::try_from(std::mem::size_of::<wm::TITLEBARINFOEX>()).unwrap(),
             ..Default::default()
         };
-        // SAFETY: The owned native fixture and writable titlebar-info structure are live.
-        unsafe { wm::GetTitleBarInfo(frame.hwnd, &mut accessible).unwrap() };
-        for button in [2, 3, 5] {
-            const STATE_SYSTEM_INVISIBLE: u32 = 0x8000;
-            assert_eq!(
-                accessible.rgstate[button] & STATE_SYSTEM_INVISIBLE,
-                0,
-                "native caption accessibility button {button}"
+        // SAFETY: The initialized output buffer remains writable for the synchronous message.
+        unsafe {
+            wm::SendMessageW(
+                frame.hwnd,
+                wm::WM_GETTITLEBARINFOEX,
+                None,
+                Some(LPARAM(std::ptr::from_mut(&mut buttons) as isize)),
             );
         }
-        let mut origin = POINT::default();
-        // SAFETY: Read-only coordinate translation for the owned fixture.
-        unsafe { Gdi::ClientToScreen(frame.hwnd, &mut origin).ok().unwrap() };
-        let width = (caption.right - caption.left) / 3;
         // SAFETY: Copy the owned child's region into a fixture-owned region.
         let region = unsafe { Gdi::CreateRectRgn(0, 0, 0, 0) };
         assert!(!region.is_invalid());
@@ -334,26 +330,37 @@ mod tests {
             Gdi::RGN_ERROR
         );
         assert!(unsafe { Gdi::PtInRegion(region, 10, 60) }.as_bool());
-        for (index, expected) in [(0, wm::HTMINBUTTON), (1, wm::HTMAXBUTTON), (2, wm::HTCLOSE)] {
-            let x = origin.x + caption.left + width * index + width / 2;
-            let y = origin.y + (caption.top + caption.bottom) / 2;
-            let packed =
-                u32::from(u16::try_from(x).unwrap()) | (u32::from(u16::try_from(y).unwrap()) << 16);
+        for (index, expected) in [(2, wm::HTMINBUTTON), (3, wm::HTMAXBUTTON), (5, wm::HTCLOSE)] {
+            const STATE_SYSTEM_INVISIBLE: u32 = 0x8000;
+            assert_eq!(buttons.rgstate[index] & STATE_SYSTEM_INVISIBLE, 0);
+            let rect = buttons.rgrect[index];
+            assert!(
+                rect.left < rect.right && rect.top < rect.bottom,
+                "button {index}: {rect:?}"
+            );
+            let mut point = POINT {
+                x: rect.left.midpoint(rect.right),
+                y: rect.top.midpoint(rect.bottom),
+            };
             // SAFETY: Synchronous read-only hit testing with a valid screen point.
             let hit = unsafe {
                 wm::SendMessageW(
                     frame.hwnd,
                     wm::WM_NCHITTEST,
                     Some(WPARAM(0)),
-                    Some(LPARAM(isize::try_from(packed).unwrap())),
+                    Some(LPARAM(super::super::command::pack_point(point))),
                 )
             };
             assert_eq!(
                 hit.0,
                 isize::try_from(expected).unwrap(),
-                "caption index {index}, bounds {caption:?}"
+                "button {index} at {point:?}, bounds {rect:?}"
             );
-            assert!(!unsafe { Gdi::PtInRegion(region, x - origin.x, y - origin.y) }.as_bool());
+            // SAFETY: Compare the same physical target in the browser region's client coordinates.
+            unsafe {
+                Gdi::ScreenToClient(browser.hwnd, &mut point).ok().unwrap();
+                assert!(!Gdi::PtInRegion(region, point.x, point.y).as_bool());
+            }
         }
         // SAFETY: The copied test region was never transferred to an HWND.
         unsafe { Gdi::DeleteObject(region.into()).ok().unwrap() };

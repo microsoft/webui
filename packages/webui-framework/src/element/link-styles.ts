@@ -219,12 +219,16 @@ export function prepareRegisteredLinkStyles(
 /** Prepare every Link-mode component stylesheet in a registered catalog. */
 export function prepareComponentStyleLinks(
   styles: ComponentStyles,
+  resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
 ): Promise<void> | undefined {
   if (styles.strategy !== 'link') return undefined;
+  const ids = Object.keys(styles.resources);
+  if (!ids.length) return undefined;
+  const installed = resident?.();
   const hrefs = new Set<string>();
-  for (const id of Object.keys(styles.resources)) {
+  for (const id of ids) {
     const resource = styles.resources[id];
-    if (resource.kind === 'link') hrefs.add(resource.href);
+    if (resource.kind === 'link' && !installed?.has(id)) hrefs.add(resource.href);
   }
   return preloadComponentAssetStyles([...hrefs]);
 }
