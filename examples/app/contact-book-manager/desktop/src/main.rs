@@ -135,6 +135,7 @@ fn contact_book_build_options(app_dir: PathBuf) -> webui_desktop::BuildOptions {
         dom: webui_desktop::DomStrategy::Shadow,
         plugin: Some(webui_desktop::Plugin::WebUI),
         css_file_name_template: DEFAULT_CSS_FILE_NAME_TEMPLATE.to_string(),
+        minify: true,
         projection_manifests: vec![projection_manifest.into()],
         ..webui_desktop::BuildOptions::default()
     }

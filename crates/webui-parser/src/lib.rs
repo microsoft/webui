@@ -13,7 +13,7 @@ mod condition_parser;
 mod css_light;
 mod css_link;
 mod css_parser;
-mod css_scan;
+pub(crate) use webui_css::scan as css_scan;
 mod diagnostic;
 mod error;
 mod handlebars_parser;
@@ -36,6 +36,7 @@ pub use css_parser::CssParser;
 pub use diagnostic::{codes, Diagnostic, Severity};
 pub use error::{ParserError, Result};
 pub use handlebars_parser::HandlebarsParser;
+pub use webui_css::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};
 pub use webui_tokens::CssFallbackChain;
 
 use crate::component_policy::{
@@ -318,6 +319,8 @@ pub struct ParserOptions {
     pub css_link_options: CssLinkOptions,
     /// Legal comment preservation strategy.
     pub legal_comments: LegalComments,
+    /// Minify component `.css` files and inline `<style>` tags during build.
+    pub minify: bool,
 }
 
 impl ParserOptions {
@@ -343,7 +346,15 @@ impl ParserOptions {
             dom_strategy,
             css_link_options,
             legal_comments,
+            minify: false,
         })
+    }
+
+    /// Enable or disable CSS minification for component `.css` files and inline `<style>` tags.
+    #[must_use]
+    pub fn with_minify(mut self, minify: bool) -> Self {
+        self.minify = minify;
+        self
     }
 }
 
@@ -1880,7 +1891,10 @@ impl HtmlParser {
         let options = options.into();
 
         Self {
-            component_registry: ComponentRegistry::with_legal_comments(options.legal_comments),
+            component_registry: ComponentRegistry::with_options(
+                options.legal_comments,
+                options.minify,
+            ),
             css_parser: CssParser::new(),
             id_counter: FragmentIdCounter::new(),
             condition_parser: ConditionParser::new(),
@@ -4455,6 +4469,45 @@ impl HtmlParser {
         self.add_raw_fragment(&css[last_end..]);
     }
 
+    fn process_minified_style_content(&mut self, css: &str, fragments: &mut Vec<WebUIFragment>) {
+        let bytes = css.as_bytes();
+        let mut index = 0usize;
+        let mut last_end = 0usize;
+
+        while index < bytes.len() {
+            match bytes[index] {
+                b'"' | b'\'' => {
+                    index = css_scan::quoted_end(css, index);
+                }
+                b'\\' => {
+                    index = css_scan::css_escape_end(bytes, index, bytes.len());
+                }
+                b'u' | b'U' => {
+                    if let Some(url_end) = css_scan::unquoted_url_end(bytes, index) {
+                        index = url_end;
+                    } else {
+                        index = css_scan::ident_end(bytes, index, bytes.len());
+                    }
+                }
+                b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    let end = css_scan::block_comment_end(css, index);
+                    let comment_text = &css[index..end];
+                    if let Some(fragment) = self.css_signal_comment_fragment(comment_text) {
+                        self.add_raw_fragment(&css[last_end..index]);
+                        self.add_fragment(fragment, fragments);
+                        last_end = end;
+                    }
+                    index = end;
+                }
+                _ => {
+                    index = css_scan::next_char_boundary(css, index);
+                }
+            }
+        }
+
+        self.add_raw_fragment(&css[last_end..]);
+    }
+
     fn css_signal_comment_fragment(&self, comment: &str) -> Option<WebUIFragment> {
         let signal = comment_policy::parse_css_signal_comment(comment)?;
         Some(WebUIFragment::raw_text_signal(signal.path, signal.raw))
@@ -5076,7 +5129,15 @@ impl HtmlParser {
             )
             .map_err(|e| self.css_diagnostic(e))?;
         self.record_fragment_css_tokens(defs, requirements);
-        self.process_style_content(style_content, &comments, fragments);
+        if self.options.minify {
+            let minified = minify_css(
+                style_content,
+                comment_policy::css_minify_options(self.options.legal_comments),
+            );
+            self.process_minified_style_content(&minified, fragments);
+        } else {
+            self.process_style_content(style_content, &comments, fragments);
+        }
         if element.close_end() > element.content_end() {
             // Reconstruct the closing tag from the parsed name so the emitted
             // case mirrors the source (e.g. `<STYLE>` closes with `</STYLE>`),
@@ -6009,6 +6070,10 @@ impl HtmlParser {
         let mut style_ranges = Vec::new();
         Self::collect_html_comment_and_style_ranges(&html, &mut ranges, &mut style_ranges)?;
 
+        if self.options.minify {
+            return self.strip_and_minify_template_styles(html, &ranges, &style_ranges);
+        }
+
         for (style_start, style_end) in style_ranges {
             let css = &html[style_start..style_end];
             let (_defs, _requirements, comments) = self
@@ -6032,6 +6097,60 @@ impl HtmlParser {
         }
 
         Ok(comment_policy::strip_ranges(&html, ranges.as_mut_slice()).into_owned())
+    }
+
+    fn strip_and_minify_template_styles(
+        &mut self,
+        html: String,
+        comment_ranges: &[(usize, usize)],
+        style_ranges: &[(usize, usize)],
+    ) -> Result<String> {
+        for &(style_start, style_end) in style_ranges {
+            let css = &html[style_start..style_end];
+            self.css_parser
+                .extract_definitions_requirements_and_comments(css, self.options.legal_comments)
+                .map_err(|e| self.css_diagnostic(e))?;
+        }
+        if comment_ranges.is_empty() && style_ranges.is_empty() {
+            return Ok(html);
+        }
+
+        let minify_options = comment_policy::css_minify_options(self.options.legal_comments);
+        let mut output = String::with_capacity(html.len());
+        let mut cursor = 0usize;
+        let mut c_idx = 0usize;
+        let mut s_idx = 0usize;
+
+        while c_idx < comment_ranges.len() || s_idx < style_ranges.len() {
+            let take_comment = match (comment_ranges.get(c_idx), style_ranges.get(s_idx)) {
+                (Some(&(cs, _)), Some(&(ss, _))) => cs <= ss,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+
+            if take_comment {
+                let (start, end) = comment_ranges[c_idx];
+                c_idx += 1;
+                if start >= cursor {
+                    output.push_str(&html[cursor..start]);
+                    cursor = end;
+                } else if end > cursor {
+                    cursor = end;
+                }
+            } else {
+                let (start, end) = style_ranges[s_idx];
+                s_idx += 1;
+                if start >= cursor {
+                    output.push_str(&html[cursor..start]);
+                    minify_css_into(&html[start..end], minify_options, &mut output);
+                    cursor = end;
+                }
+            }
+        }
+
+        output.push_str(&html[cursor..]);
+        Ok(output)
     }
 
     /// Collect HTML comment ranges and `<style>` raw-text ranges in one scan.
@@ -12546,6 +12665,252 @@ mod tests {
                 raw("</body></html>"),
             ]
         );
+    }
+
+    #[test]
+    fn test_minify_inline_style_handles_signals_legal_comments_and_bare_braces() {
+        let mut parser = HtmlParser::with_options(ParserOptions {
+            legal_comments: LegalComments::Inline,
+            minify: true,
+            ..ParserOptions::default()
+        });
+        let html = concat!(
+            "<html><head>",
+            "<style>/*! @license MIT */ /* strip */ :root { /*{{{tokens.light}}}*/ } </style>",
+            "<style>:root { /*{{{tokens.light}}}*/ --a: 1; }</style>",
+            "<style>body { color: /*{{color}}*/; content: \"/*{{literal}}*/\"; /* strip */ } .b { width: {{textColor}}; }</style>",
+            "<style>/* only a comment */</style>",
+            "</head><body></body></html>"
+        );
+
+        parser.parse("test.html", html).expect("parse failed");
+        let fragment_records = parser.into_fragment_records();
+
+        assert_stream!(
+            fragment_records,
+            "test.html",
+            [
+                raw("<html><head>"),
+                structural_matcher("head_start"),
+                raw("<style>/*! @license MIT */:root{"),
+                raw_text_signal("tokens.light", true),
+                raw("}</style><style>:root{"),
+                raw_text_signal("tokens.light", true),
+                raw("--a:1}</style><style>body{color:"),
+                raw_text_signal("color", false),
+                raw(";content:\"/*{{literal}}*/\"}.b{width:{{textColor}}}</style><style></style>"),
+                structural_matcher("head_end"),
+                raw("</head><body>"),
+                structural_matcher("body_start"),
+                structural_matcher("body_end"),
+                raw("</body></html>"),
+            ]
+        );
+
+        let mut no_legal_parser = HtmlParser::with_options(ParserOptions {
+            legal_comments: LegalComments::None,
+            minify: true,
+            ..ParserOptions::default()
+        });
+        let legal_and_signal =
+            "<style>/*! @license MIT */ :root { /*{{tokens}}*/ color: red; }</style>";
+        no_legal_parser
+            .parse("test.html", legal_and_signal)
+            .expect("parse failed");
+        let records = no_legal_parser.into_fragment_records();
+        assert_stream!(
+            records,
+            "test.html",
+            [
+                raw("<style>:root{"),
+                raw_text_signal("tokens", false),
+                raw("color:red}</style>"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_minify_preserves_original_line_column_for_style_and_component_css_diagnostics() {
+        let mut parser = HtmlParser::with_options(ParserOptions {
+            minify: true,
+            ..ParserOptions::default()
+        });
+        let html = "<style>\n.ok { color: red; }\n.broken { color: var(--unclosed;\n</style>";
+        let err = parser
+            .parse("index.html", html)
+            .expect_err("unterminated var() must fail");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("line 3"),
+            "diagnostic should reference original line 3, got:\n{rendered}"
+        );
+
+        let mut comp_parser = HtmlParser::with_options(ParserOptions {
+            minify: true,
+            ..ParserOptions::default()
+        });
+        comp_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "my-card",
+                "<template shadowrootmode=\"open\"><slot></slot></template>",
+                Some("/* header */\n:host {\n  padding: 0.5rem;\n  color: var(--missing-token);\n}\n"),
+                false,
+            ))
+            .expect("register component");
+        comp_parser
+            .parse("index.html", "<my-card></my-card>")
+            .expect("parse component");
+        let component = comp_parser
+            .component_registry()
+            .get("my-card")
+            .expect("registered component");
+        assert_eq!(
+            component.css_content.as_deref(),
+            Some(":host{color:var(--missing-token);padding:.5rem}")
+        );
+        let analysis = comp_parser.token_analysis();
+        let theme = webui_tokens::TokenFile {
+            themes: HashMap::from([("light".to_string(), HashMap::new())]),
+        };
+        let Err(ParserError::Template(diagnostic)) = analysis.validate_theme_tokens(&theme) else {
+            panic!("missing --missing-token must fail theme validation");
+        };
+        let rendered_diag = diagnostic.to_string();
+        assert!(
+            rendered_diag.contains("my-card.css:4:")
+                || rendered_diag.contains("my-card.css:3:"),
+            "unresolved token diagnostic should keep original multi-line location, got:\n{rendered_diag}"
+        );
+        assert!(
+            rendered_diag.contains("var(--missing-token)"),
+            "unresolved token diagnostic should keep source snippet, got:\n{rendered_diag}"
+        );
+    }
+
+    #[test]
+    fn test_minify_component_client_template_inline_styles_for_webui_and_fast() {
+        use crate::plugin::fast_v3::FastV3ParserPlugin;
+        use crate::plugin::webui::WebUIParserPlugin;
+
+        let html = "<template shadowrootmode=\"open\"><!-- drop --><style>/* strip */ .box { padding: 0px 0.5rem; color: /*{{accent}}*/; }</style><div class=\"box\">{{label}}</div></template>";
+        let css = "/* banner */\n:host {\n  display: block;\n  gap: 0.5rem;\n}\n";
+
+        let mut webui_parser = HtmlParser::with_plugin_options(
+            Box::new(WebUIParserPlugin::new()),
+            ParserOptions {
+                css_strategy: CssStrategy::Style,
+                minify: true,
+                ..ParserOptions::default()
+            },
+        );
+        webui_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "mini-box",
+                html,
+                Some(css),
+                false,
+            ))
+            .expect("register webui component");
+        webui_parser
+            .parse("index.html", "<mini-box></mini-box>")
+            .expect("parse webui");
+        assert_eq!(
+            webui_parser
+                .component_registry()
+                .get("mini-box")
+                .and_then(|c| c.css_content.as_deref()),
+            Some(":host{display:block;gap:.5rem}")
+        );
+        let ParserPluginArtifacts::ComponentTemplates(templates) = webui_parser
+            .take_plugin_artifacts()
+            .expect("webui artifacts")
+        else {
+            panic!("expected component templates");
+        };
+        let artifact = templates
+            .iter()
+            .find(|t| t.tag_name == "mini-box")
+            .expect("mini-box artifact");
+        assert!(
+            artifact.template_json.contains(".box{color:")
+                && artifact.template_json.contains("padding:0 .5rem}")
+                && !artifact.template_json.contains("/* strip */")
+                && !artifact.template_json.contains("0.5rem"),
+            "expected minified style inside WebUI client template JSON, got: {}",
+            artifact.template_json
+        );
+
+        let fast_html = "<f-template name=\"fast-box\"><template shadowrootmode=\"open\"><!-- drop --><style>/* strip */ .box { padding: 0px 0.5rem; }</style><div>{{label}}</div></template></f-template>";
+        let mut fast_parser = HtmlParser::with_plugin_options(
+            Box::new(FastV3ParserPlugin::new()),
+            ParserOptions {
+                css_strategy: CssStrategy::Style,
+                minify: true,
+                ..ParserOptions::default()
+            },
+        );
+        fast_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "fast-box",
+                fast_html,
+                Some(css),
+                false,
+            ))
+            .expect("register fast component");
+        fast_parser
+            .parse("index.html", "<fast-box></fast-box>")
+            .expect("parse fast");
+        let ParserPluginArtifacts::ComponentTemplates(fast_templates) =
+            fast_parser.take_plugin_artifacts().expect("fast artifacts")
+        else {
+            panic!("expected fast templates");
+        };
+        let fast_artifact = fast_templates
+            .iter()
+            .find(|t| t.tag_name == "fast-box")
+            .expect("fast-box artifact");
+        assert!(
+            fast_artifact
+                .template
+                .contains("<style>.box{padding:0 .5rem}</style>"),
+            "expected minified inline style inside FAST artifact, got: {}",
+            fast_artifact.template
+        );
+        assert!(
+            fast_artifact
+                .template
+                .contains("<style>:host{display:block;gap:.5rem}</style>"),
+            "expected minified injected component CSS inside FAST artifact, got: {}",
+            fast_artifact.template
+        );
+    }
+
+    #[test]
+    fn test_minify_light_dom_still_rejects_shadow_only_selectors() {
+        let mut parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            minify: true,
+            ..ParserOptions::default()
+        });
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "light-card",
+                "<div>hi</div>",
+                Some("/* c */ :host { color: red; }"),
+                false,
+            ))
+            .expect("register light component");
+        let err = parser
+            .parse("index.html", "<light-card></light-card>")
+            .expect_err("Light DOM must reject :host even when minified");
+        let ParserError::Template(diag) = err else {
+            panic!("expected diagnostic error, got {err:?}");
+        };
+        assert_eq!(diag.error_code(), Some(codes::UNSUPPORTED_LIGHT_CSS));
     }
 
     #[test]

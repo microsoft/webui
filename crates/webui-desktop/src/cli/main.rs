@@ -295,6 +295,10 @@ struct AppArgs {
     /// Legal comment handling
     #[arg(long, value_enum, default_value_t = webui::LegalComments::Inline)]
     legal_comments: webui::LegalComments,
+
+    /// Minify component `.css` files and inline `<style>` tags during build
+    #[arg(long)]
+    minify: bool,
 }
 
 impl AppArgs {
@@ -314,6 +318,7 @@ impl AppArgs {
             component_modules: std::collections::BTreeMap::new(),
             modules_out: None,
             legal_comments: self.legal_comments,
+            minify: self.minify,
             theme: None,
             projection_manifests: self
                 .projection_manifests
@@ -1313,6 +1318,7 @@ fn generated_css_names(
         component_modules: std::collections::BTreeMap::new(),
         modules_out: None,
         legal_comments: webui::LegalComments::Inline,
+        minify: false,
         theme: None,
         projection_manifests: Vec::new(),
     })
@@ -1422,6 +1428,7 @@ fn resolve_theme_for_source(
         component_modules: std::collections::BTreeMap::new(),
         modules_out: None,
         legal_comments: webui::LegalComments::Inline,
+        minify: false,
         theme: None,
         projection_manifests: Vec::new(),
     };

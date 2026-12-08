@@ -252,4 +252,45 @@ mod tests {
         let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
         assert_eq!(decoded.tokens, tokens);
     }
+
+    #[test]
+    fn test_build_app_minify_option_minifies_css_and_inline_styles() {
+        let mut files = HashMap::new();
+        files.insert(
+            "index.html".to_string(),
+            "<style>/* c */ body { margin: 0px 0.5rem; }</style><mini-card>Hi</mini-card>"
+                .to_string(),
+        );
+        files.insert(
+            "mini-card.html".to_string(),
+            r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+        );
+        files.insert(
+            "mini-card.css".to_string(),
+            "/* c */ :host([size=\"small\"]) { color: #aabbcc; }".to_string(),
+        );
+
+        let unminified = parser::build_app_inner_for_test(&files, "index.html", false).unwrap();
+        let unminified_proto = WebUIProtocol::from_protobuf(&unminified.protocol).unwrap();
+        assert!(unminified_proto
+            .components
+            .get("mini-card")
+            .unwrap()
+            .css
+            .contains("color: #aabbcc;"));
+
+        let minified = parser::build_app_inner_for_test(&files, "index.html", true).unwrap();
+        let minified_proto = WebUIProtocol::from_protobuf(&minified.protocol).unwrap();
+        assert_eq!(
+            minified_proto.components.get("mini-card").unwrap().css,
+            ":host([size=small]){color:#abc}"
+        );
+        let rendered =
+            handler::render_protocol_to_string(&minified_proto, "{}", "index.html", "/", None)
+                .unwrap();
+        assert!(
+            rendered.contains("<style>body{margin:0 .5rem}</style>"),
+            "expected minified inline style, got: {rendered}"
+        );
+    }
 }

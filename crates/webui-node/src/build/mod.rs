@@ -90,6 +90,7 @@ fn build_options(options: JsBuildOptions) -> napi::Result<webui::BuildOptions> {
             .collect(),
         modules_out: options.modules_out.map(std::path::PathBuf::from),
         legal_comments,
+        minify: options.minify.unwrap_or(false),
         theme,
         projection_manifests,
     };

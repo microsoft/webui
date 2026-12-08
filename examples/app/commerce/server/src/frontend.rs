@@ -57,6 +57,7 @@ impl FrontendRuntime {
             css,
             css_bundle,
             plugin: Some(Plugin::WebUI),
+            minify: true,
             projection_manifests,
             ..BuildOptions::default()
         })

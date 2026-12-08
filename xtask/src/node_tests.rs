@@ -61,6 +61,7 @@ fn check_runtime_dependencies(output: &[u8]) -> Result<(), String> {
         if matches!(
             package,
             "microsoft-webui"
+                | "microsoft-webui-css"
                 | "microsoft-webui-parser"
                 | "microsoft-webui-discovery"
                 | "microsoft-webui-projection"

@@ -4,7 +4,7 @@
 //! `buildApp`: protocol, lazy-region packs, and the generated `lazy.webui.js`
 //! with its `lazy.webui.d.ts`.
 
-use super::{compile, component_script, parse_dom};
+use super::{compile, component_script, parse_dom, CompileOptions};
 use crate::error::WasmError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -35,6 +35,9 @@ pub(crate) struct AppOptions {
     /// Virtual directory that will receive `lazy.webui.js`; the file map root
     /// by default.
     pub(crate) modules_out: Option<String>,
+    /// Minify component `.css` files and inline `<style>` tags during build.
+    #[serde(default)]
+    pub(crate) minify: bool,
 }
 
 /// A `buildApp` result before conversion to JavaScript values.
@@ -86,12 +89,13 @@ pub fn build_app(
 
 /// Option names `buildApp` accepts. Deserializing a struct from JavaScript
 /// reads only known properties, so misspelled options are rejected here.
-const OPTION_NAMES: [&str; 5] = [
+const OPTION_NAMES: [&str; 6] = [
     "projectionManifests",
     "dom",
     "assetBase",
     "componentModules",
     "modulesOut",
+    "minify",
 ];
 
 fn reject_unknown_options(value: &JsValue) -> Result<(), JsValue> {
@@ -125,8 +129,16 @@ pub(crate) fn build_app_inner(
             .map_err(WasmError::ComponentModules)?;
     }
     let dom = parse_dom(options.dom.clone()).map_err(WasmError::InvalidBuild)?;
-    let (mut protocol, diagnostics) =
-        compile(files, entry, &options.projection_manifests, dom, asset_base)?;
+    let (mut protocol, diagnostics) = compile(
+        files,
+        entry,
+        &options.projection_manifests,
+        CompileOptions {
+            dom,
+            asset_base,
+            minify: options.minify,
+        },
+    )?;
     let mut warnings: Vec<String> = diagnostics.iter().map(ToString::to_string).collect();
     unknown_mapping_warnings(files, entry, &options.component_modules, &mut warnings);
     // Packs are referenced from final metadata, so identity is assigned last.
