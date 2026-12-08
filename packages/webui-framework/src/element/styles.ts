@@ -789,8 +789,8 @@ function installElementRange(
   state: TargetStyleState,
   start: number,
   end: number,
-  before?: Element,
-  linkElements?: HTMLLinkElement[],
+  before: Element | undefined,
+  linkElements: HTMLLinkElement[],
   linkOnly = false,
   linkMedia?: string,
 ): void {
@@ -802,7 +802,7 @@ function installElementRange(
     if (linkOnly && resource.kind !== 'link') continue;
     const element = appendResource(target, id, resource, before, linkMedia);
     noteMarkerInserted(state, id, element);
-    if (linkElements && resource.kind === 'link') {
+    if (resource.kind === 'link') {
       linkElements.push(element as HTMLLinkElement);
     }
     markResourceInstalled(state, id, resource);
@@ -851,7 +851,7 @@ function installElements(
   state: TargetStyleState,
   markers: Map<string, Element> | undefined,
   rootId: string,
-  linkElements?: HTMLLinkElement[],
+  linkElements: HTMLLinkElement[],
   linkOnly = false,
   linkMedia?: string,
 ): void {
@@ -879,10 +879,10 @@ function installElements(
         linkMedia,
       );
       const resource = catalog.resources.get(closure[i]);
-      if (resource && resource.kind !== 'module' && (!linkOnly || resource.kind === 'link')) {
+      if (resource && resource.kind !== 'module') {
         markResourceInstalled(state, closure[i], resource);
       }
-      if (linkElements && resource?.kind === 'link' && (marker as Element).localName === 'link') {
+      if (resource?.kind === 'link' && (marker as Element).localName === 'link') {
         const link = marker as HTMLLinkElement;
         if (link.getAttribute('media') === 'not all' && isDocument(target)) {
           const routeState = routeStyleDocumentStates.get(target);
