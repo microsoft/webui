@@ -47,6 +47,8 @@ router.start({
 ```
 
 Selected listeners and transport implementations are ready at startup.
+With WebUI Light DOM and `--css link`, navigation waits for the destination's
+document stylesheets; revisits reuse loaded sheets without a host workaround.
 Application component modules load on demand. Calling `start()` again while
 active is an error; use `destroy()` before restarting. Do not mutate loader maps
 after startup. For pre-hydration intent loading, call a preload policy's

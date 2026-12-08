@@ -4,10 +4,9 @@
 import { installTemplateResourcePreparation } from './template-registry.js';
 import { installComponentStyleRuntime, type ComponentStyleRuntime } from './element/style-runtime.js';
 import {
-  activateRouteStyles,
   COMPONENT_LAZY_OWNER,
+  documentLinks,
   installMountedComponentStyles,
-  prepareRouteStyles,
 } from './element/styles.js';
 import {
   cancelTemplateLinkStyleMount,
@@ -45,8 +44,8 @@ const runtime: ComponentStyleRuntime = {
   observeLinkGuard: setLinkGuardHook,
 };
 
-function registerStyles(value: unknown): Promise<void> | undefined {
-  return prepareComponentStyleLinks(registerComponentStyleCatalog(value));
+function registerStyles(value: unknown, resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined): Promise<void> | undefined {
+  return prepareComponentStyleLinks(registerComponentStyleCatalog(value), resident);
 }
 
 export function installStylesRuntime(): void {
@@ -54,8 +53,7 @@ export function installStylesRuntime(): void {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
-    window.__webuiPrepareRouteStyles = prepareRouteStyles;
-    window.__webuiActivateRouteStyles = activateRouteStyles;
+    window.__webuiDocumentLinks = documentLinks;
     installTemplateResourcePreparation(prepareRegisteredLinkStyles);
     window.__webuiRegisterComponentStyles = registerStyles;
   }

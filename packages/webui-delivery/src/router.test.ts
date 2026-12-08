@@ -1828,77 +1828,19 @@ describe('WebUIRouter', () => {
       );
     });
 
-    test('commitWithData resolves loaders and prepares route styles before commitNavigation', () => {
+    test('commitWithData resolves loaders before commitNavigation', () => {
       const router = new WebUIRouter();
       const source = (router as any).commitWithData.toString() as string;
 
       const resolveIdx = source.indexOf('resolveLoaders');
-      const prepareIdx = source.indexOf('prepareRouteStyles');
       const commitIdx = source.indexOf('commitNavigation');
 
       assert.ok(resolveIdx > -1, 'commitWithData should call resolveLoaders');
-      assert.ok(prepareIdx > -1, 'commitWithData should prepare route styles');
       assert.ok(commitIdx > -1, 'commitWithData should define commitNavigation');
-      assert.ok(resolveIdx < prepareIdx, 'resolveLoaders must run before route style preparation');
-      assert.ok(prepareIdx < commitIdx, 'route styles must be ready before commitNavigation is defined');
-      assert.ok(source.includes('!stylesReady'), 'commitWithData should bail when route style preparation is not ready');
-    });
-
-    test('commitNavigation hides old routes before style activation and activates before mounting destination', () => {
-      const router = new WebUIRouter();
-      const source = (router as any).commitWithData.toString() as string;
-      const commitIdx = source.indexOf('const commitNavigation');
-      const deactivateIdx = source.indexOf('deactivateRoute', commitIdx);
-      const activateIdx = source.indexOf('activateRouteStyles', commitIdx);
-      const mountIdx = source.indexOf('this.mountComponent(', commitIdx);
-
-      assert.ok(commitIdx > -1, 'commitWithData should define commitNavigation');
-      assert.ok(deactivateIdx > commitIdx, 'commitNavigation should deactivate old routes');
-      assert.ok(activateIdx > commitIdx, 'commitNavigation should activate route styles');
-      assert.ok(mountIdx > commitIdx, 'commitNavigation should mount destination components');
-      assert.ok(deactivateIdx < activateIdx, 'old route should be hidden before old-only styles are disabled');
-      assert.ok(activateIdx < mountIdx, 'destination styles must be active before mounting destination components');
-    });
-
-    test('prepareRouteStyles bridge handles missing, pending, false, rejected, aborted, and superseded results', async () => {
-      const router = new WebUIRouter() as any;
-      const original = (globalThis as any).__webuiPrepareRouteStyles;
-
-      try {
-        delete (globalThis as any).__webuiPrepareRouteStyles;
-        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration), true);
-
-        (globalThis as any).__webuiPrepareRouteStyles = () => false;
-        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration), false);
-
-        (globalThis as any).__webuiPrepareRouteStyles = () => { throw new Error('boom'); };
-        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration), true);
-
-        const controller = new AbortController();
-        controller.abort();
-        (globalThis as any).__webuiPrepareRouteStyles = () => true;
-        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration, controller.signal), false);
-
-        (globalThis as any).__webuiPrepareRouteStyles = () => true;
-        assert.equal(await router.prepareRouteStyles(['a'], router.navGeneration + 1), false);
-
-        const pending = Promise.withResolvers<boolean>();
-        let awaited = false;
-        (globalThis as any).__webuiPrepareRouteStyles = async () => {
-          const value = await pending.promise;
-          awaited = true;
-          return value;
-        };
-        const p = router.prepareRouteStyles(['a'], router.navGeneration);
-        await new Promise(resolve => setTimeout(resolve, 0));
-        assert.equal(awaited, false, 'prepareRouteStyles must await the readiness bridge');
-        pending.resolve(true);
-        assert.equal(await p, true);
-        assert.equal(awaited, true);
-      } finally {
-        if (original === undefined) delete (globalThis as any).__webuiPrepareRouteStyles;
-        else (globalThis as any).__webuiPrepareRouteStyles = original;
-      }
+      assert.ok(
+        resolveIdx < commitIdx,
+        'resolveLoaders must run before commitNavigation is defined',
+      );
     });
   });
 

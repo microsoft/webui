@@ -74,6 +74,8 @@ Do not substitute the latest website for a missing guide.
   `<outlet />` (one outlet per level), `keep-alive`, `static loader()`,
   `static action()`, tagged cache and invalidation, `routePreload`, pending and
   error boundaries, and tree-shakeable JSON or NDJSON partial navigation.
+  Light DOM routes using `--css link` handle stylesheet readiness on navigation;
+  no host-side preload or filename convention is needed.
 - **CI-enforced client bundle budgets:** Scriptless pages require no browser
   runtime; the default buffered runtime, separate progressive streaming early
   bootstrap, opt-in `<if lazy>` runtime, component-assets startup, and

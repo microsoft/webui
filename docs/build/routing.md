@@ -384,6 +384,12 @@ Initial SSR delivers component CSS only for the matched route chain. Styles for
 inactive routes remain deferred until navigation activates those components,
 including when an `<outlet />` is inside a Shadow component.
 
+With `--dom light --css link`, a soft navigation waits for the destination's
+document stylesheets before mounting it. Preloading a route does not apply its
+CSS to the visible page. Revisiting a route reuses its loaded stylesheets;
+shared shell styles stay active. A failed or stalled stylesheet does not
+block navigation indefinitely, so a failed load can still leave content unstyled.
+
 ### Tagged Cache
 
 The router caches partial responses and tags them with server-provided cache tags for precise invalidation. Enable caching at startup:

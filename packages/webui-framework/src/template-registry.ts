@@ -211,7 +211,8 @@ declare global {
   interface Window {
     /** Consolidated SSR metadata loaded from `#webui-data` or partial responses. */
     __webui?: WebUIRuntimeGlobal;
-    __webuiRegisterComponentStyles?: (value: unknown) => Promise<void> | undefined;
+    __webuiDocumentLinks?: typeof import('./element/styles.js').documentLinks;
+    __webuiRegisterComponentStyles?: (value: unknown, resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined) => Promise<void> | undefined;
     __webuiPrepareTemplates?: (templates: Record<string, unknown>) => void;
     /**
      * Installed by the style runtime: prepare the stylesheets of component style
@@ -231,19 +232,6 @@ declare global {
       hrefs: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
-    /**
-     * Installed by the style runtime: preload route stylesheet links without
-     * applying them to the active route, then report readiness.
-     */
-    __webuiPrepareRouteStyles?: (
-      rootIds: readonly string[],
-      options?: { signal?: AbortSignal; timeoutMs?: number },
-    ) => Promise<boolean> | boolean;
-    /**
-     * Installed by the style runtime: enable route stylesheets required by the
-     * active route roots and disable inactive route-only sheets.
-     */
-    __webuiActivateRouteStyles?: (rootIds: readonly string[]) => void;
     __webuiCollectTemplates?: (keep?: readonly string[]) => number;
     __webuiRetainTemplate?: (tag: string) => unknown;
   }

@@ -398,6 +398,10 @@ impl WebUIHandler {
             &mut context.json_scratch,
             WebUiBootstrap {
                 build_id: &context.protocol.build_id,
+                document_link_root: (first_checkpoint
+                    && context.route_index.has_routes()
+                    && context.css_strategy == CssStrategy::Link)
+                    .then_some(context.entry_id),
                 style_inventory: &style_inventory,
                 // Response-wide, like the route chain: the first record
                 // carries it to the browser before any range activates.

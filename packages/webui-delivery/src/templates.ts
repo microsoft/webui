@@ -56,7 +56,7 @@ export function registerTemplatesAndStyles(
     : undefined;
   validateTemplatePayload(data.templates);
   const styleRegistration = componentStyles
-    ? registerComponentStyleCatalog(componentStyles)
+    ? registerComponentStyleCatalog(componentStyles, 'chain' in data)
     : undefined;
 
   let registeredTemplates: Record<string, unknown> | undefined;
@@ -120,20 +120,25 @@ export function registerInitialTemplatesAndStyles(
 ): void {
   const styles = validateComponentStyles(componentStyles);
   validateTemplatePayload(templates);
-  const styleRegistration = registerComponentStyleCatalog(styles);
+  const styleRegistration = registerComponentStyleCatalog(styles, true);
   notifyTemplatesRegistered(
     templates,
     styleRegistration.bridged ? undefined : styles,
   );
 }
 
-function registerComponentStyleCatalog(componentStyles: ComponentStyles): {
+function residentLinks(): ReadonlyMap<string, HTMLLinkElement> | undefined {
+  return window.__webuiDocumentLinks?.(document, true).byId;
+}
+
+function registerComponentStyleCatalog(componentStyles: ComponentStyles, route: boolean): {
   bridged: boolean;
   ready?: Promise<void>;
 } {
   const register = window.__webuiRegisterComponentStyles;
   if (register) {
-    return { bridged: true, ready: register(componentStyles) };
+    const resident = route && window.__webui?.documentLinkRoot ? residentLinks : undefined;
+    return { bridged: true, ready: register(componentStyles, resident) };
   }
   const w = window as Window;
   if (!w.__webui) w.__webui = {};

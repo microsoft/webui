@@ -14,7 +14,6 @@ import {
 } from './link-styles.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
 import { resolveAsset } from '../asset-base.js';
-import { getTemplate } from '../template-registry.js';
 import { catalogFor } from './style-catalog.js';
 import type { ComponentStyleResource, DocumentCatalog } from './style-catalog.js';
 export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
@@ -67,6 +66,7 @@ export function enableLazyComponentStyles(): void {
       return;
     }
     if (node.getAttribute(attr) === null) return;
+    state.documentLinks?.record(node, [node.getAttribute('data-webui-resource')!]);
     // Conditional/repeat ranges are disposable; their CSS belongs to the
     // containing tree and must precede styles installed by later activations.
     const scope = markerScope(target);
@@ -88,13 +88,24 @@ type CompactIds = string | Set<string> | undefined;
  */
 interface TargetStyleState {
   /** Closure root IDs fully installed in this tree. */
-  completed: CompactIds;
+  completed?: CompactIds;
   /** Resource IDs installed in this tree, including bundle members. */
-  installed: CompactIds;
+  installed?: CompactIds;
   /** Cached direct resource markers; see {@link directResourceMarkers}. */
-  markers: ResourceMarkerCache | undefined;
+  markers?: ResourceMarkerCache;
   /** SSR Module markers by resource ID, in document order. */
-  moduleElements: Map<string, Element> | undefined;
+  moduleElements?: Map<string, Element>;
+  moduleOrder?: ModuleAdoptionState;
+  documentLinks?: DocumentLinks;
+}
+
+/** Renderer-owned native links. Only routed Link documents allocate this index. */
+interface DocumentLinks {
+  catalog: DocumentCatalog;
+  byId: Map<string, HTMLLinkElement>;
+  uses: WeakMap<Node, Set<string>>;
+  install(ids: readonly string[]): void;
+  record(host: Element | undefined, ids: readonly string[], owner?: Node): void;
 }
 
 /**
@@ -164,10 +175,8 @@ interface WebUIStyleGlobal {
 const targetStates = new WeakMap<StyleTarget, TargetStyleState | string>();
 // Only streamed owners with lazy declarations can add late lazy SSR markers.
 export const COMPONENT_LAZY_OWNER = 4;
-const moduleLoadsByDocument = new WeakMap<Document, Map<string, Promise<CSSStyleSheet>>>();
-const moduleAdoption = new WeakMap<StyleTarget, ModuleAdoptionState>();
-const moduleImportsInstalled = new WeakMap<Document, Set<string>>();
-const moduleImportsSeeded = new WeakSet<Document>();
+// An undefined slot is a registered import-map specifier with no current load.
+const moduleLoadsByDocument = new WeakMap<Document, Map<string, Promise<CSSStyleSheet> | undefined>>();
 // The specifier names an import map entry that `loadModule()` installs, never
 // a module an application bundler can resolve.
 const defaultCssModuleLoader: CssModuleLoader = (specifier) =>
@@ -188,16 +197,12 @@ function owningDocument(target: StyleTarget): Document {
 }
 
 function styleGlobal(owner: Document): WebUIStyleGlobal | undefined {
-  const configured: WebUIStyleGlobal | undefined = owner.defaultView?.__webui;
-  if (configured || owner !== globalThis.document || typeof window === 'undefined') {
-    return configured;
-  }
-  return window.__webui;
+  return owner.defaultView?.__webui ??
+    (owner === globalThis.document ? globalThis.window?.__webui : undefined);
 }
 
 /** Read the owning document's configured CSP nonce for dynamic resources. */
-function readNonce(target: StyleTarget = document): string {
-  const owner = owningDocument(target);
+function readNonce(owner: Document): string {
   const nonce = styleGlobal(owner)?.nonce;
   if (nonce) return nonce;
   const meta = owner.querySelector<HTMLMetaElement>('meta[name="webui-nonce"]');
@@ -205,7 +210,7 @@ function readNonce(target: StyleTarget = document): string {
 }
 
 function hasCompactId(ids: CompactIds, id: string): boolean {
-  return typeof ids === 'string' ? ids === id : ids !== undefined && ids.has(id);
+  return typeof ids === 'string' ? ids === id : ids?.has(id) === true;
 }
 
 function addCompactId(ids: CompactIds, id: string): string | Set<string> {
@@ -226,10 +231,11 @@ function targetStyleState(
   const state: TargetStyleState = {
     completed: existing,
     installed: existing,
-    markers: undefined,
-    moduleElements: undefined,
   };
   targetStates.set(target, state);
+  if (isDocument(target) && styleGlobal(target)?.documentLinkRoot) {
+    state.documentLinks = linkSource(target, state, catalog);
+  }
   if (existing !== undefined) return state;
   // A freshly attached, empty root cannot have parser-emitted style markers.
   if (freshShadow && !isDocument(target) && target.firstChild === null) return state;
@@ -243,13 +249,17 @@ function targetStyleState(
 function markResourceInstalled(
   state: TargetStyleState,
   id: string,
-  resource: ComponentStyleResource,
+  resource: ComponentStyleResource | undefined,
+  element?: Element,
 ): void {
   state.installed = addCompactId(state.installed, id);
-  const members = resource.members;
+  const index = element && resource?.kind === 'link' ? state.documentLinks?.byId : undefined;
+  if (index) index.set(id, element as HTMLLinkElement);
+  const members = resource?.members;
   if (!members) return;
   for (let i = 0; i < members.length; i++) {
     state.installed = addCompactId(state.installed, members[i]);
+    if (index) index.set(members[i], element as HTMLLinkElement);
   }
 }
 
@@ -269,6 +279,7 @@ function scanSsrMarkerElements(
   catalog: DocumentCatalog,
   state: TargetStyleState,
   target: StyleTarget,
+  direct?: Map<string, Element>,
 ): void {
   for (let i = 0; i < candidates.length; i++) {
     const candidate = candidates[i];
@@ -276,17 +287,18 @@ function scanSsrMarkerElements(
     if (id === null) continue;
     const resource = catalog.resources.get(id);
     if (!resource || !isMatchingResourceMarker(candidate, resource)) continue;
-    if (lazySsrHook) {
+    if (resource.kind !== 'module') markResourceInstalled(state, id, resource, candidate);
+    if (direct) {
+      if (!direct.has(id)) direct.set(id, candidate);
+    } else if (lazySsrHook) {
       lazySsrHook(candidate, target, state);
       // Moving a direct child out of a live HTMLCollection shifts remaining indices.
       if (candidates[i] !== candidate) i--;
     }
-    if (resource.kind !== 'module') {
-      markResourceInstalled(state, id, resource);
-      continue;
+    if (!direct && resource.kind === 'module') {
+      const modules = state.moduleElements ??= new Map();
+      if (!modules.has(id)) modules.set(id, candidate);
     }
-    const moduleElements = state.moduleElements ??= new Map();
-    if (!moduleElements.has(id)) moduleElements.set(id, candidate);
   }
 }
 
@@ -346,13 +358,7 @@ function directResourceMarkers(
   }
   const candidates = scope.children;
   const markers = new Map<string, Element>();
-  for (let i = 0; i < candidates.length; i++) {
-    const id = candidates[i].getAttribute('data-webui-resource');
-    if (id === null) continue;
-    const resource = catalog.resources.get(id);
-    if (!resource || !isMatchingResourceMarker(candidates[i], resource)) continue;
-    if (!markers.has(id)) markers.set(id, candidates[i]);
-  }
+  scanSsrMarkerElements(candidates, catalog, state, target, markers);
   state.markers = { count: candidates.length, markers };
   return markers.size > 0 ? markers : undefined;
 }
@@ -364,7 +370,14 @@ function noteMarkerInserted(state: TargetStyleState, id: string, element: Elemen
   // Exactly one element was inserted into the scanned scope, so the expected
   // child count advances by one without re-reading the live collection.
   cached.count++;
-  if (!cached.markers.has(id)) cached.markers.set(id, element);
+  cached.markers.set(id, element);
+}
+
+function insertMarker<T extends Element>(parent: ParentNode, node: T, id: string, kind: string, before: Element | null): T {
+  node.setAttribute('data-webui-resource', id);
+  node.setAttribute('data-webui-strategy', kind);
+  parent.insertBefore(node, before);
+  return node;
 }
 
 function appendLinkResource(
@@ -373,87 +386,46 @@ function appendLinkResource(
   id: string,
   href: string,
   before: Element | null,
-  media?: string,
+  staged = false,
 ): HTMLLinkElement {
   const link = owner.createElement('link');
   link.rel = 'stylesheet';
   link.href = href;
-  if (media) {
-    link.media = media;
-    link.setAttribute('media', media);
-  }
-  link.setAttribute('data-webui-resource', id);
-  link.setAttribute('data-webui-strategy', 'link');
-  parent.insertBefore(link, before);
-  return link;
+  if (staged) link.media = 'not all';
+  return insertMarker(parent, link, id, 'link', before);
 }
 
 function appendResource(
   target: StyleTarget,
   id: string,
-  resource: ComponentStyleResource,
+  resource: Exclude<ComponentStyleResource, { kind: 'module' }>,
   before?: Element,
-  linkMedia?: string,
+  staged = false,
 ): Element {
   const document = owningDocument(target);
-  const parent: ParentNode = isDocument(target) ? target.head : target;
+  const parent = markerScope(target);
   if (resource.kind === 'link') {
-    return appendLinkResource(
-      document,
-      parent,
-      id,
-      resolveAsset(resource.href, document, resource),
-      before ?? null,
-      linkMedia,
-    );
+    return appendLinkResource(document, parent, id, resolveAsset(resource.href, document, resource), before ?? null, staged);
   }
-  if (resource.kind === 'style') {
-    const style = document.createElement('style');
-    const nonce = readNonce(target);
-    if (nonce) style.nonce = nonce;
-    style.textContent = resource.css;
-    style.setAttribute('data-webui-resource', id);
-    style.setAttribute('data-webui-strategy', 'style');
-    parent.insertBefore(style, before ?? null);
-    return style;
-  }
-  throw new Error(`[WebUI] Module resource "${id}" cannot be installed as an element.`);
+  const style = document.createElement('style');
+  const nonce = readNonce(document);
+  if (nonce) style.nonce = nonce;
+  style.textContent = resource.css;
+  return insertMarker(parent, style, id, 'style', before ?? null);
 }
 
-/** Specifiers already emitted in an owning Document's SSR bootstrap payload. */
-function seededModuleSpecifiers(owner: Document): Set<string> {
-  let installedSpecifiers = moduleImportsInstalled.get(owner);
-  if (!installedSpecifiers) {
-    installedSpecifiers = new Set();
-    moduleImportsInstalled.set(owner, installedSpecifiers);
-  }
-  if (moduleImportsSeeded.has(owner)) return installedSpecifiers;
-  moduleImportsSeeded.add(owner);
-  const styles = styleGlobal(owner)?.styles;
-  if (!styles) return installedSpecifiers;
-  for (let i = 0; i < styles.length; i++) {
-    installedSpecifiers.add(styles[i]);
-  }
-  return installedSpecifiers;
-}
-
-/** Install one Module resource's import-map entry once per owning Document. */
+/** Install the import map for a specifier not already seeded by SSR. */
 function installModuleImportMap(
-  target: StyleTarget,
+  owner: Document,
   specifier: string,
   css: string,
 ): void {
-  const owner = owningDocument(target);
-  const installedSpecifiers = seededModuleSpecifiers(owner);
-  if (installedSpecifiers.has(specifier)) return;
-
   const script = owner.createElement('script');
   script.type = 'importmap';
-  const nonce = readNonce(target);
+  const nonce = readNonce(owner);
   if (nonce) script.nonce = nonce;
   setImportMapContent(script, specifier, css, owner.defaultView);
   owner.head.appendChild(script);
-  installedSpecifiers.add(specifier);
 }
 
 function loadModule(
@@ -465,473 +437,28 @@ function loadModule(
   let loads = moduleLoadsByDocument.get(owner);
   if (!loads) {
     loads = new Map();
+    for (const name of styleGlobal(owner)?.styles ?? []) loads.set(name, undefined);
     moduleLoadsByDocument.set(owner, loads);
   }
   const existing = loads.get(specifier);
   if (existing) return existing;
 
-  installModuleImportMap(target, specifier, css);
+  if (!loads.has(specifier)) {
+    installModuleImportMap(owner, specifier, css);
+    loads.set(specifier, undefined);
+  }
 
   const promise = loadCssModule(specifier)
     .then((module: CssModule) => module.default);
   loads.set(specifier, promise);
   void promise.catch(() => {
-    if (loads.get(specifier) === promise) loads.delete(specifier);
+    if (loads.get(specifier) === promise) loads.set(specifier, undefined);
   });
   return promise;
 }
 
 function markClosureComplete(state: TargetStyleState, rootId: string): void {
   state.completed = addCompactId(state.completed, rootId);
-}
-
-const ROUTE_STYLE_TIMEOUT_MS = 3000;
-
-interface RouteStyleDocumentState {
-  active: boolean;
-  activeRoots: readonly string[];
-  permanentRoots: Set<string>;
-  /** Lazy route-component roots keyed by host element identity. */
-  dynamicHosts: Map<object, { rootId: string; ownerKey: string }>;
-  /** Root IDs managed by route-style reconciliation. Only managed resources are disabled. */
-  managedRoots: Set<string>;
-}
-
-const routeStyleDocumentStates = new WeakMap<Document, RouteStyleDocumentState>();
-
-function routeOwnerKey(rootIds: readonly string[]): string {
-  return rootIds.join('\0');
-}
-
-function routeStyleState(document: Document): RouteStyleDocumentState {
-  let state = routeStyleDocumentStates.get(document);
-  if (!state) {
-    state = {
-      active: false,
-      activeRoots: [],
-      permanentRoots: new Set(),
-      dynamicHosts: new Map<object, { rootId: string; ownerKey: string }>(),
-      managedRoots: new Set(),
-    };
-    routeStyleDocumentStates.set(document, state);
-  }
-  return state;
-}
-
-function isRouteContextHost(host: HTMLElement | undefined): boolean {
-  for (let el = host?.parentElement ?? null; el; el = el.parentElement) {
-    if (el.localName === 'webui-route') return true;
-  }
-  return false;
-}
-
-function documentOwnedRouteRootIds(rootIds: readonly string[]): readonly string[] {
-  if (typeof window === 'undefined') return rootIds;
-  const result: string[] = [];
-  for (let i = 0; i < rootIds.length; i++) {
-    const rootId = rootIds[i];
-    let shadow = false;
-    try {
-      shadow = !!(getTemplate(rootId) as { sd?: boolean } | undefined)?.sd;
-    } catch {
-      // Missing template metadata must not block route-style readiness.
-      shadow = false;
-    }
-    if (shadow) break; // shadow route boundary: descendants render inside shadow root
-    result.push(rootId);
-  }
-  return result.length === rootIds.length ? rootIds : result;
-}
-
-function addRequiredLinkIds(
-  required: Set<string>,
-  catalog: DocumentCatalog,
-  rootIds: Iterable<string>,
-): void {
-  for (const root of rootIds) {
-    const closure = catalog.closures.get(root);
-    if (!closure) continue;
-    for (let i = 0; i < closure.length; i++) {
-      const id = closure[i];
-      const resource = catalog.resources.get(id);
-      if (!resource || resource.kind !== 'link') continue;
-      required.add(id);
-      const members = resource.members;
-      if (members) for (let m = 0; m < members.length; m++) required.add(members[m]);
-    }
-  }
-}
-
-function linkResourceRequired(
-  catalog: DocumentCatalog,
-  resourceId: string,
-  requiredIds: ReadonlySet<string>,
-): boolean {
-  if (requiredIds.has(resourceId)) return true;
-  const resource = catalog.resources.get(resourceId);
-  const members = resource?.members;
-  if (!members) return false;
-  for (let i = 0; i < members.length; i++) {
-    if (requiredIds.has(members[i])) return true;
-  }
-  return false;
-}
-
-function setRouteLinkActive(link: HTMLLinkElement, active: boolean): void {
-  const sheet = link.sheet;
-  if (active) {
-    if (link.getAttribute('media') === 'not all') {
-      link.media = 'all';
-      link.setAttribute('media', 'all');
-    }
-    if (sheet) {
-      if (sheet.disabled) sheet.disabled = false;
-    } else if (link.disabled) {
-      link.disabled = false;
-    }
-    return;
-  }
-  // Keep a preload (media="not all") non-applying without toggling link.disabled.
-  if (link.getAttribute('media') === 'not all') {
-    if (sheet && !sheet.disabled) sheet.disabled = true;
-    return;
-  }
-  if (sheet) {
-    if (!sheet.disabled) sheet.disabled = true;
-  } else if (!link.disabled) {
-    link.disabled = true;
-  }
-}
-
-function reconcileRouteStyles(document: Document): void {
-  const routeState = routeStyleDocumentStates.get(document);
-  if (!routeState?.active) return;
-  const catalog = catalogFor(document);
-  const required = new Set<string>();
-  addRequiredLinkIds(required, catalog, routeState.activeRoots);
-  addRequiredLinkIds(required, catalog, routeState.permanentRoots);
-  const currentOwnerKey = routeOwnerKey(routeState.activeRoots);
-  for (const [host, entry] of routeState.dynamicHosts) {
-    const connected = (host as { isConnected?: boolean }).isConnected;
-    // Disconnected hosts were unmounted (real DOM). Also prune stale-owner entries
-    // when connectedness is unknown (fake DOM) to avoid style bleed after route exit.
-    // Keep explicitly-connected hosts (keep-alive mounts) across owner changes.
-    if (connected === false || (connected !== true && entry.ownerKey !== currentOwnerKey)) {
-      routeState.dynamicHosts.delete(host);
-      continue;
-    }
-    addRequiredLinkIds(required, catalog, [entry.rootId]);
-  }
-  const managed = new Set<string>();
-  addRequiredLinkIds(managed, catalog, routeState.managedRoots);
-  const links = document.querySelectorAll<HTMLLinkElement>('link[data-webui-resource]');
-  for (let i = 0; i < links.length; i++) {
-    const link = links[i];
-    const id = link.getAttribute('data-webui-resource');
-    if (!id) continue;
-    const resource = catalog.resources.get(id);
-    if (!resource || resource.kind !== 'link') continue;
-    const isRequired = linkResourceRequired(catalog, id, required);
-    if (!isRequired && !linkResourceRequired(catalog, id, managed)) continue;
-    setRouteLinkActive(link, isRequired);
-  }
-}
-
-function scheduleDisconnectedRouteHostPrune(document: Document, host: object): void {
-  queueMicrotask(() => {
-    const routeState = routeStyleDocumentStates.get(document);
-    if (!routeState) return;
-    const entry = routeState.dynamicHosts.get(host);
-    if (!entry) return;
-    const connected = (host as { isConnected?: boolean }).isConnected;
-    if (connected !== false) return;
-    routeState.dynamicHosts.delete(host);
-    if (routeState.active) reconcileRouteStyles(document);
-  });
-}
-
-function recordRouteStyleMount(
-  document: Document,
-  host: HTMLElement,
-  rootId: string,
-): void {
-  const inRoute = isRouteContextHost(host);
-  const state = routeStyleState(document);
-  state.managedRoots.add(rootId);
-  // Opportunistic prune: drop hosts already confirmed disconnected.
-  for (const [entryHost] of state.dynamicHosts) {
-    if ((entryHost as { isConnected?: boolean }).isConnected === false) {
-      state.dynamicHosts.delete(entryHost);
-    }
-  }
-  if (inRoute) {
-    const ownerKey = state.active ? routeOwnerKey(state.activeRoots) : '';
-    const existing = state.dynamicHosts.get(host);
-    if (existing && existing.rootId === rootId && existing.ownerKey === ownerKey) return;
-    state.dynamicHosts.set(host, { rootId, ownerKey });
-    scheduleDisconnectedRouteHostPrune(document, host);
-    if (state.active) reconcileRouteStyles(document);
-    return;
-  }
-  if (!state.permanentRoots.has(rootId)) {
-    state.permanentRoots.add(rootId);
-    if (state.active) reconcileRouteStyles(document);
-  }
-}
-
-export interface PrepareRouteStylesOptions {
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}
-
-function resolveRouteStyleTimeoutMs(options?: PrepareRouteStylesOptions): number {
-  const ms = options?.timeoutMs;
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return ROUTE_STYLE_TIMEOUT_MS;
-  return ms;
-}
-
-const settledRouteLinks = new WeakSet<HTMLLinkElement>();
-
-function isSettledRouteLink(link: HTMLLinkElement): boolean {
-  return settledRouteLinks.has(link) || link.sheet !== null;
-}
-
-function waitForRouteLinks(
-  links: readonly HTMLLinkElement[],
-  signal: AbortSignal | undefined,
-  timeoutMs: number,
-): Promise<boolean> {
-  if (signal?.aborted) return Promise.resolve(false);
-
-  return new Promise<boolean>((resolve) => {
-    let remaining = 0;
-    let done = false;
-    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
-    const handlers: Array<[HTMLLinkElement, () => void]> = [];
-
-    const finish = (result: boolean, settleRemaining = false): void => {
-      if (done) return;
-      done = true;
-      if (timer !== undefined) globalThis.clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onAbort);
-      for (let i = 0; i < handlers.length; i++) {
-        const [link, handler] = handlers[i];
-        link.removeEventListener('load', handler);
-        link.removeEventListener('error', handler);
-        if (settleRemaining) settledRouteLinks.add(link);
-      }
-      resolve(result);
-    };
-
-    const onAbort = (): void => {
-      finish(false);
-    };
-
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-      if (signal.aborted) {
-        finish(false);
-        return;
-      }
-    }
-
-    for (let i = 0; i < links.length; i++) {
-      const link = links[i];
-      if (isSettledRouteLink(link)) continue;
-      remaining += 1;
-      const onLoadOrError = (): void => {
-        link.removeEventListener('load', onLoadOrError);
-        link.removeEventListener('error', onLoadOrError);
-        settledRouteLinks.add(link);
-        remaining -= 1;
-        if (remaining <= 0) finish(!signal?.aborted);
-      };
-      handlers.push([link, onLoadOrError]);
-      link.addEventListener('load', onLoadOrError, { once: true });
-      link.addEventListener('error', onLoadOrError, { once: true });
-    }
-
-    if (remaining === 0) {
-      finish(!signal?.aborted);
-      return;
-    }
-
-    if (timeoutMs <= 0) {
-      // Mark unsettled links as settled to avoid repeated waits for links whose
-      // error/load already fired before listeners were attached.
-      finish(!signal?.aborted, true);
-      return;
-    }
-
-    timer = globalThis.setTimeout(() => {
-      // Bounded timeout: don't deadlock navigation. Mark remaining as settled to
-      // avoid re-waiting the same failed/slow links on every revisit.
-      finish(!signal?.aborted, true);
-    }, timeoutMs);
-  });
-}
-
-/** @internal */
-export function prepareRouteStyles(
-  rootIds: readonly string[],
-  options?: PrepareRouteStylesOptions,
-): Promise<boolean> | boolean {
-  if (typeof document === 'undefined') return true;
-  const signal = options?.signal;
-  if (signal?.aborted) return false;
-
-  const docRootIds = documentOwnedRouteRootIds(rootIds);
-  const routeState = routeStyleState(document);
-  for (let i = 0; i < docRootIds.length; i++) routeState.managedRoots.add(docRootIds[i]);
-  if (docRootIds.length === 0) return !signal?.aborted;
-
-  const catalog = catalogFor(document);
-  const state = targetStyleState(document, catalog);
-  const markers = directResourceMarkers(document, state, catalog);
-
-  const existingById = new Map<string, HTMLLinkElement>();
-  const existingLinks = document.querySelectorAll<HTMLLinkElement>('link[data-webui-resource]');
-  for (let i = 0; i < existingLinks.length; i++) {
-    const link = existingLinks[i];
-    const id = link.getAttribute('data-webui-resource');
-    if (!id) continue;
-    const resource = catalog.resources.get(id);
-    if (!resource || resource.kind !== 'link') continue;
-    if (!existingById.has(id)) existingById.set(id, link);
-  }
-
-  const coveredByExistingBundle = new Map<string, HTMLLinkElement>();
-  for (const [id, link] of existingById) {
-    const resource = catalog.resources.get(id);
-    const members = resource?.members;
-    if (!members) continue;
-    for (let m = 0; m < members.length; m++) {
-      if (!coveredByExistingBundle.has(members[m])) coveredByExistingBundle.set(members[m], link);
-    }
-  }
-
-  const needed: string[] = [];
-  const seen = new Set<string>();
-  for (let r = 0; r < docRootIds.length; r++) {
-    const closure = catalog.closures.get(docRootIds[r]);
-    if (!closure) continue;
-    for (let i = 0; i < closure.length; i++) {
-      const id = closure[i];
-      if (seen.has(id)) continue;
-      const resource = catalog.resources.get(id);
-      if (!resource || resource.kind !== 'link') continue;
-      seen.add(id);
-      needed.push(id);
-    }
-  }
-
-  const anchorForIndex = (index: number): Element | null => {
-    for (let j = index + 1; j < needed.length; j++) {
-      const nextId = needed[j];
-      const existing =
-        (markers?.get(nextId) as HTMLLinkElement | undefined) ??
-        existingById.get(nextId) ??
-        coveredByExistingBundle.get(nextId);
-      if (existing?.parentNode) return existing;
-    }
-    return null;
-  };
-
-  const pending: HTMLLinkElement[] = [];
-  const pendingSet = new Set<HTMLLinkElement>();
-  for (let i = 0; i < needed.length; i++) {
-    if (signal?.aborted) return false;
-    const id = needed[i];
-    let link = (markers?.get(id) as HTMLLinkElement | undefined) ?? existingById.get(id);
-    if (!link) {
-      const covering = coveredByExistingBundle.get(id);
-      if (covering) {
-        link = covering;
-      } else {
-        const resource = catalog.resources.get(id);
-        if (!resource || resource.kind !== 'link') continue;
-        link = appendLinkResource(
-          document,
-          document.head,
-          id,
-          resolveAsset(resource.href, document, resource),
-          anchorForIndex(i),
-          'not all',
-        );
-        existingById.set(id, link);
-        const members = resource.members;
-        if (members) {
-          for (let m = 0; m < members.length; m++) {
-            if (!coveredByExistingBundle.has(members[m])) coveredByExistingBundle.set(members[m], link);
-          }
-        }
-        const wrapper = state.markers;
-        if (wrapper && !wrapper.markers.has(id)) {
-          wrapper.count++;
-          wrapper.markers.set(id, link);
-        }
-      }
-    }
-
-    if (!link) continue;
-    if (!isSettledRouteLink(link) && !pendingSet.has(link)) {
-      if (link.disabled) {
-        link.disabled = false;
-        link.media = 'not all';
-        link.setAttribute('media', 'not all');
-      }
-      pendingSet.add(link);
-      pending.push(link);
-    }
-  }
-
-  if (pending.length === 0) return !signal?.aborted;
-  return waitForRouteLinks(pending, signal, resolveRouteStyleTimeoutMs(options));
-}
-
-/** @internal */
-export function activateRouteStyles(rootIds: readonly string[]): void {
-  if (typeof document === 'undefined') return;
-  const state = routeStyleState(document);
-  const docRootIds = documentOwnedRouteRootIds(rootIds);
-  state.active = true;
-  state.activeRoots = docRootIds;
-  const ownerKey = routeOwnerKey(docRootIds);
-  for (const entry of state.dynamicHosts.values()) {
-    if (entry.ownerKey === '') entry.ownerKey = ownerKey;
-  }
-  for (let i = 0; i < docRootIds.length; i++) state.managedRoots.add(docRootIds[i]);
-  // Reconcile required/managed route styles. Dynamic roots are tracked per host
-  // so connected keep-alive hosts survive owner changes, while disconnected
-  // hosts are pruned during reconciliation.
-  reconcileRouteStyles(document);
-}
-
-function installElementRange(
-  target: StyleTarget,
-  catalog: DocumentCatalog,
-  closure: readonly string[],
-  state: TargetStyleState,
-  start: number,
-  end: number,
-  before: Element | undefined,
-  linkElements: HTMLLinkElement[],
-  linkOnly = false,
-  linkMedia?: string,
-): void {
-  for (let i = start; i < end; i++) {
-    const id = closure[i];
-    if (hasCompactId(state.installed, id)) continue;
-    const resource = catalog.resources.get(id);
-    if (!resource || resource.kind === 'module') continue;
-    if (linkOnly && resource.kind !== 'link') continue;
-    const element = appendResource(target, id, resource, before, linkMedia);
-    noteMarkerInserted(state, id, element);
-    if (resource.kind === 'link') {
-      linkElements.push(element as HTMLLinkElement);
-    }
-    markResourceInstalled(state, id, resource);
-  }
 }
 
 /**
@@ -975,64 +502,61 @@ function installElements(
   closure: readonly string[],
   state: TargetStyleState,
   markers: Map<string, Element> | undefined,
-  rootId: string,
-  linkElements: HTMLLinkElement[],
-  linkOnly = false,
-  linkMedia?: string,
+  rootId?: string,
+  // Mounts collect inserted links; route preparation stages only native links, non-applying.
+  linkElements?: HTMLLinkElement[],
 ): void {
-  // Existing markers delimit ranges that can be inserted in closure order
-  // without searching the target again for every resource.
-  let segmentEnd = closure.length;
-  let before: Element | undefined;
-  if (markers) {
-    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      warnOnContradictoryOrder(rootId, closure, markers);
-    }
-    for (let i = closure.length - 1; i >= 0; i--) {
-      const marker = markers.get(closure[i]);
-      if (!marker) continue;
-      installElementRange(
-        target,
-        catalog,
-        closure,
-        state,
-        i + 1,
-        segmentEnd,
-        before,
-        linkElements,
-        linkOnly,
-        linkMedia,
-      );
-      const resource = catalog.resources.get(closure[i]);
-      if (resource && resource.kind !== 'module') {
-        markResourceInstalled(state, closure[i], resource);
-      }
-      if (resource?.kind === 'link' && (marker as Element).localName === 'link') {
-        const link = marker as HTMLLinkElement;
-        if (link.getAttribute('media') === 'not all' && isDocument(target)) {
-          const routeState = routeStyleDocumentStates.get(target);
-          if (!routeState?.active) {
-            link.media = 'all';
-            link.setAttribute('media', 'all');
-          }
-        }
-      }
-      before = marker;
-      segmentEnd = i;
-    }
+  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && markers) {
+    warnOnContradictoryOrder(rootId ?? 'route', closure, markers);
   }
-  installElementRange(
-    target,
-    catalog,
-    closure,
-    state,
-    0,
-    segmentEnd,
-    before,
-    linkElements,
-    linkOnly,
-    linkMedia,
-  );
+  // Insert each missing run before its next direct anchor, in source order.
+  const scope = markerScope(target);
+  let start = 0;
+  for (let end = markers ? 0 : closure.length; end <= closure.length; end++) {
+    const anchor = markers?.get(closure[end]) ?? state.documentLinks?.byId.get(closure[end]);
+    if (end < closure.length && anchor?.parentNode !== scope) continue;
+    for (; start < end; start++) {
+      const id = closure[start];
+      if (hasCompactId(state.installed, id)) continue;
+      const resource = catalog.resources.get(id);
+      if (!resource || resource.kind === 'module' || (!linkElements && resource.kind !== 'link')) continue;
+      const element = appendResource(target, id, resource, anchor, !linkElements);
+      noteMarkerInserted(state, id, element);
+      if (resource.kind === 'link') linkElements?.push(element as HTMLLinkElement);
+      markResourceInstalled(state, id, resource, element);
+    }
+    start = end + 1;
+  }
+}
+
+/** Open the normal document installer for a routed Link build. */
+export function documentLinks(doc: Document, refresh = false): DocumentLinks {
+  const catalog = catalogFor(doc);
+  const state = targetStyleState(doc, catalog);
+  if (!state.documentLinks || refresh) {
+    // A native marker may predate its catalog definition, even at the same head child count.
+    const scope = state.documentLinks ? doc.head : doc;
+    state.documentLinks ??= linkSource(doc, state, catalog);
+    scanSsrMarkerElements(scope.querySelectorAll('link[data-webui-resource]'), catalog, state, doc);
+  }
+  return state.documentLinks;
+}
+
+function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCatalog): DocumentLinks {
+  const uses = new WeakMap<Node, Set<string>>();
+  return {
+    catalog, byId: new Map(), uses,
+    record(host, ids, owner) {
+      if (!host || !ids.length) return;
+      owner ??= host.closest('webui-route') ?? doc;
+      const current = uses.get(owner);
+      if (current) for (const id of ids) current.add(id);
+      else uses.set(owner, new Set(ids));
+    },
+    install(ids) {
+      installElements(doc, catalog, ids, state, directResourceMarkers(doc, state, catalog));
+    },
+  };
 }
 
 /**
@@ -1061,7 +585,7 @@ function adoptPromotedLinkClosure(
     if (resource.kind !== 'link') return false;
     (ids ??= []).push(id);
     (hrefs ??= []).push(resolveAsset(resource.href, target.ownerDocument, resource));
-    // Mirror installElementRange: a bundle's members count as installed for
+    // Mirror element installation: a bundle's members count as installed for
     // the rest of this closure.
     const members = resource.members;
     if (!members) continue;
@@ -1074,21 +598,6 @@ function adoptPromotedLinkClosure(
     if (resource) markResourceInstalled(state, ids[i], resource);
   }
   return true;
-}
-
-function moduleAdoptionState(target: StyleTarget): ModuleAdoptionState {
-  let state = moduleAdoption.get(target);
-  if (!state) {
-    state = new Map();
-    moduleAdoption.set(target, state);
-  }
-  return state;
-}
-
-/** Reserve a stored-order slot before the module load starts. */
-function reserveModuleSlot(target: StyleTarget, id: string): void {
-  const state = moduleAdoptionState(target);
-  if (!state.has(id)) state.set(id, undefined);
 }
 
 /**
@@ -1121,7 +630,7 @@ function commitModules(
   sheets: readonly CSSStyleSheet[],
   styleState: TargetStyleState,
 ): void {
-  const state = moduleAdoptionState(target);
+  const state = styleState.moduleOrder!;
   const catalog = catalogFor(owningDocument(target));
   for (let i = 0; i < sheets.length; i++) {
     state.set(ids[i], sheets[i]);
@@ -1130,9 +639,7 @@ function commitModules(
   const markers = styleState.moduleElements;
   for (let i = 0; i < sheets.length; i++) {
     const id = ids[i];
-    const resource = catalog.resources.get(id);
-    if (resource) markResourceInstalled(styleState, id, resource);
-    else styleState.installed = addCompactId(styleState.installed, id);
+    markResourceInstalled(styleState, id, catalog.resources.get(id));
     // Drop the element reference with the node so an adopted fallback does not
     // stay reachable for the lifetime of the CSS tree.
     const marker = markers?.get(id);
@@ -1158,13 +665,11 @@ async function finishModuleLoads(
     for (let i = 0; i < loads.length; i++) {
       sheets.push(await loads[i]);
     }
-  } catch (error) {
+  } finally {
     if (sheets.length > 0) {
       commitModules(target, ids, sheets, styleState);
     }
-    throw error;
   }
-  commitModules(target, ids, sheets, styleState);
   if (rootId !== undefined) markClosureComplete(styleState, rootId);
 }
 
@@ -1240,6 +745,10 @@ function finishLazyStyles(
         listenLink(link, settled, true);
         if (event.type === 'load') return resolve();
         link.remove();
+        const index = state.documentLinks?.byId;
+        if (index) {
+          for (const [key, element] of index) if (element === link) index.delete(key);
+        }
         state.markers = state.completed = undefined;
         const installed = state.installed;
         if (typeof installed === 'string') {
@@ -1254,25 +763,7 @@ function finishLazyStyles(
     }));
   }
   const finish = (): void => {
-    if (isDocument(target)) {
-      const routeState = routeStyleDocumentStates.get(target);
-      if (routeState?.active) {
-        reconcileRouteStyles(target);
-      } else {
-        // Activate non-applying preloads for non-route lazy installs.
-        for (let i = 0; i < closure.length; i++) {
-          const closureId = closure[i];
-          const resource = catalog.resources.get(closureId);
-          if (resource?.kind !== 'link') continue;
-          const link = (markers ?? directResourceMarkers(target, state, catalog))
-            ?.get(closureId) as HTMLLinkElement | undefined;
-          if (link && link.media === 'not all') {
-            link.media = 'all';
-            link.setAttribute('media', 'all');
-          }
-        }
-      }
-    } else if (linkElements?.length) {
+    if (!isDocument(target) && linkElements?.length) {
       installComponentLinkStyles(host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
     }
     markClosureComplete(state, rootId);
@@ -1304,12 +795,7 @@ function tryInstallFreshStyle(
   if (rootId === id && !resource.members && !unsettledLink) {
     targetStates.set(target, rootId);
   } else {
-    const state: TargetStyleState = {
-      completed: undefined,
-      installed: undefined,
-      markers: undefined,
-      moduleElements: undefined,
-    };
+    const state: TargetStyleState = {};
     markResourceInstalled(state, id, resource);
     // The guard can call author code. Publish the installed resource first.
     targetStates.set(target, state);
@@ -1329,7 +815,6 @@ function installStyles(
 ): Promise<void> | undefined {
   const catalog = catalogFor(owningDocument(target));
   const closure = catalog.closures.get(rootId);
-  if (isDocument(target) && host) recordRouteStyleMount(target, host, rootId);
   if (mounting && host && (flags & COMPONENT_ROOT_FRESH) !== 0 &&
       closure?.length === 1 && !isDocument(target) &&
       target.firstChild === null && host.parentElement?.localName !== 'webui-route' &&
@@ -1346,10 +831,18 @@ function installStyles(
   // An empty own closure can still need SSR Module resources from its CSS tree.
   if (!closure || (mounting && closure.length === 0 && catalog.resources.size === 0)) return undefined;
   const state = claimed ?? targetStyleState(target, catalog);
-  if (hasCompactId(state.completed, rootId)) return undefined;
+  if (hasCompactId(state.completed, rootId)) {
+    state.documentLinks?.record(host, closure);
+    return undefined;
+  }
 
   let hasElementWork = false;
-  let hasClosureModuleWork = false;
+  let modules: Set<string> | undefined;
+  if (state.moduleElements) {
+    for (const id of state.moduleElements.keys()) {
+      if (!hasCompactId(state.installed, id)) (modules ??= new Set()).add(id);
+    }
+  }
   for (let i = 0; i < closure.length; i++) {
     const id = closure[i];
     if (hasCompactId(state.installed, id)) continue;
@@ -1358,20 +851,9 @@ function installStyles(
       throw new Error(`[WebUI] Missing component style resource "${id}" for closure "${rootId}".`);
     }
     if (resource.kind === 'module') {
-      hasClosureModuleWork = true;
+      (modules ??= new Set()).add(id);
     } else {
       hasElementWork = true;
-    }
-  }
-
-  let hasSsrModuleWork = false;
-  const ssrModules = state.moduleElements;
-  if (ssrModules) {
-    for (const id of ssrModules.keys()) {
-      if (!hasCompactId(state.installed, id)) {
-        hasSsrModuleWork = true;
-        break;
-      }
     }
   }
 
@@ -1399,8 +881,6 @@ function installStyles(
         markers,
         rootId,
         linkElements,
-        false,
-        isDocument(target) && onLazy ? 'not all' : undefined,
       );
       if (host && !isDocument(target) && !onLazy) {
         installComponentLinkStyles(host, target, linkElements, flags, linkStartedAt);
@@ -1408,41 +888,23 @@ function installStyles(
     }
   }
 
-  let moduleIds: string[] | undefined;
-  let moduleLoads: Promise<CSSStyleSheet>[] | undefined;
-  if (hasClosureModuleWork || hasSsrModuleWork) {
-    let queuedModules: Set<string> | undefined;
-    const queueModule = (id: string, resource: { specifier: string; css: string }): void => {
-      if (!moduleIds || !moduleLoads || !queuedModules) {
-        moduleIds = [];
-        moduleLoads = [];
-        queuedModules = new Set();
-      }
-      reserveModuleSlot(target, id);
-      moduleIds.push(id);
-      moduleLoads.push(loadModule(target, resource));
-      queuedModules.add(id);
-    };
-    if (ssrModules) {
-      for (const id of ssrModules.keys()) {
-        if (hasCompactId(state.installed, id)) continue;
-        const resource = catalog.resources.get(id);
-        if (!resource || resource.kind !== 'module') continue;
-        queueModule(id, resource);
-      }
-    }
-    for (let i = 0; i < closure.length; i++) {
-      const id = closure[i];
-      if (hasCompactId(state.installed, id) || queuedModules?.has(id)) continue;
+  state.documentLinks?.record(host, closure);
+
+  let ready: Promise<void> | undefined;
+  if (modules) {
+    const order = state.moduleOrder ??= new Map();
+    const ids: string[] = [];
+    const loads: Promise<CSSStyleSheet>[] = [];
+    for (const id of modules) {
       const resource = catalog.resources.get(id);
       if (resource?.kind === 'module') {
-        queueModule(id, resource);
+        if (!order.has(id)) order.set(id, undefined);
+        ids.push(id);
+        loads.push(loadModule(target, resource));
       }
     }
+    ready = finishModuleLoads(target, onLazy ? undefined : rootId, ids, loads, state);
   }
-  const ready = moduleLoads && moduleIds
-    ? finishModuleLoads(target, onLazy ? undefined : rootId, moduleIds, moduleLoads, state)
-    : undefined;
   if (onLazy) {
     const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!, linkElements);
     return ready ? ready.then(finish) : finish();
