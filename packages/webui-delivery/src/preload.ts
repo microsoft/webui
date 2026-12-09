@@ -286,9 +286,21 @@ function warmRouteLazyPacks(
 ): void {
   if ((navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
   const prefetchLazy = window.__webuiPrefetchLazy;
-  for (let i = 0; i < roots.length; i++) {
-    const meta = (delivered?.[roots[i]] ?? registry?.[roots[i]]) as PreloadTemplateMeta | undefined;
-    if (!meta?.lp) continue;
+  const visited = new Set<string>(roots);
+  const queue = [...roots];
+  for (let i = 0; i < queue.length; i++) {
+    const meta = (delivered?.[queue[i]] ?? registry?.[queue[i]]) as PreloadTemplateMeta | undefined;
+    if (!meta) continue;
+    const deps = meta.d;
+    if (deps) {
+      for (let j = 0; j < deps.length; j++) {
+        if (!visited.has(deps[j])) {
+          visited.add(deps[j]);
+          queue.push(deps[j]);
+        }
+      }
+    }
+    if (!meta.lp) continue;
     const blocks = meta.b;
     for (let b = -1; b < (blocks?.length ?? 0); b++) {
       const conds = b < 0 ? meta.c : blocks![b].c;

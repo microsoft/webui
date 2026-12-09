@@ -1822,6 +1822,97 @@ describe('WebUIRouter', () => {
       }
     });
 
+    test('warmRouteLazyPacks expands transitive resident d closure without eagerly loading transitive JS modules', async () => {
+      const docListeners = new Map<string, (event: unknown) => void>();
+      const origAddEventListener = (globalThis as any).document.addEventListener;
+      const origRemoveEventListener = (globalThis as any).document.removeEventListener;
+      const origPrefetchLazy = window.__webuiPrefetchLazy;
+      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        docListeners.set(type, fn);
+      };
+      (globalThis as any).document.removeEventListener = (type: string) => {
+        docListeners.delete(type);
+      };
+
+      const loadedModules: string[] = [];
+      const prefetchedPacks: Array<[string, string, readonly string[] | undefined]> = [];
+      window.__webuiPrefetchLazy = (region, url, styles) => {
+        prefetchedPacks.push([region, url, styles]);
+      };
+
+      // A -> B -> C (with cycle C -> A). B and C are resident in registry.
+      globals().__webui!.templates = {
+        'comp-b': { v: 8, h: '<comp-c></comp-c>', d: ['comp-c'] },
+        'comp-c': {
+          v: 8,
+          h: '',
+          d: ['page-a'],
+          lp: {
+            'comp-c::lazy:@0': '_webui/packs/comp-c.eager.json',
+            'comp-c::lazy:@1': '_webui/packs/comp-c.demand.json',
+          },
+          lc: { 'comp-c::lazy:@0': ['comp-c-pack.css'] },
+          c: [
+            [[[], []], 'comp-c::lazy:@0', [0, 0], 3],
+            [[[], []], 'comp-c::lazy:@1', [0, 1], 4],
+          ],
+        },
+      };
+
+      const loaders: Record<string, () => Promise<unknown>> = {
+        'page-a': async () => { loadedModules.push('page-a'); },
+        'comp-b': async () => { loadedModules.push('comp-b'); },
+        'comp-c': async () => { loadedModules.push('comp-c'); },
+      };
+
+      try {
+        const cleanup = setupPreloadListeners({
+          basePath: '',
+          excludePaths: [],
+          currentRequestPath: '/',
+          loaders,
+          loaderPromises: new Map(),
+          hasCache: () => false,
+          storeCache: () => {},
+          fetchPartial: async (p) => ({
+            path: p,
+            chain: [{ component: 'page-a', path: '/a', params: {} }],
+            templates: { 'page-a': { v: 8, h: '<comp-b></comp-b>', d: ['comp-b'] } },
+            componentStyles: emptyComponentStyles(),
+          }),
+        });
+
+        docListeners.get('pointermove')?.({
+          pointerType: 'mouse',
+          composedPath: () => [{
+            tagName: 'A',
+            origin: location.origin,
+            pathname: '/a',
+            search: '',
+            getAttribute: (name: string) => name === 'href' ? '/a' : null,
+          }],
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+
+        assert.deepEqual(
+          loadedModules,
+          ['page-a', 'comp-b'],
+          'JS module warming remains bounded to route and direct dependencies',
+        );
+        assert.deepEqual(
+          prefetchedPacks,
+          [['comp-c::lazy:@0', '_webui/packs/comp-c.eager.json', ['comp-c-pack.css']]],
+          'transitive eager lazy pack is warmed while demand stays deferred and cycles terminate',
+        );
+        cleanup();
+      } finally {
+        (globalThis as any).document.addEventListener = origAddEventListener;
+        (globalThis as any).document.removeEventListener = origRemoveEventListener;
+        window.__webuiPrefetchLazy = origPrefetchLazy;
+      }
+    });
+
     test('warmRouteStyles skips already-resident document links and warms only missing ones', async () => {
       const docListeners = new Map<string, (event: unknown) => void>();
       const origAddEventListener = (globalThis as any).document.addEventListener;
