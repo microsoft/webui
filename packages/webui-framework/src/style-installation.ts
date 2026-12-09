@@ -4,6 +4,7 @@
 import { installTemplateResourcePreparation } from './template-registry.js';
 import { installComponentStyleRuntime, type ComponentStyleRuntime } from './element/style-runtime.js';
 import {
+  captureInlineStylesBeforeRemove,
   COMPONENT_LAZY_OWNER,
   documentLinks,
   installMountedComponentStyles,
@@ -42,6 +43,7 @@ const runtime: ComponentStyleRuntime = {
   installTemplateLinks: installTemplateLinkStyles,
   cancelTemplateMount: cancelTemplateLinkStyleMount,
   observeLinkGuard: setLinkGuardHook,
+  captureBeforeRemove: captureInlineStylesBeforeRemove,
 };
 
 function registerStyles(value: unknown, resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined): Promise<void> | undefined {

@@ -77,6 +77,7 @@ pub struct Protocol {
     component_index: HashMap<String, u32>,
     style_resource_index: HashMap<String, u32>,
     style_resources_requiring_escape: HashSet<String>,
+    inline_style_source_ineligible: Box<[u8]>,
     prepared_shadow_styles: Box<[PreparedShadowStyle]>,
     component_reachability: OnceLock<ComponentReachabilityIndex>,
     fragment_ids: Vec<Arc<str>>,
@@ -167,7 +168,13 @@ impl Protocol {
         };
         let component_index = build_component_index(&protocol);
         let style_resource_index = build_style_resource_index(&protocol);
-        let style_resources_requiring_escape = build_style_escape_resources(&protocol);
+        let effective_style_index = if style_resource_index.is_empty() {
+            &component_index
+        } else {
+            &style_resource_index
+        };
+        let (style_resources_requiring_escape, inline_style_source_ineligible) =
+            build_style_escape_and_ineligible_resources(&protocol, effective_style_index);
         let prepared_shadow_styles = if style_metadata_error.is_none()
             && matches!(css_strategy, CssStrategy::Link | CssStrategy::Style)
             && protocol.style_chunks.is_empty()
@@ -175,7 +182,9 @@ impl Protocol {
             prepare_shadow_styles(
                 &protocol,
                 &component_index,
+                effective_style_index,
                 &style_resources_requiring_escape,
+                &inline_style_source_ineligible,
             )
         } else {
             Box::default()
@@ -216,6 +225,7 @@ impl Protocol {
             component_index,
             style_resource_index,
             style_resources_requiring_escape,
+            inline_style_source_ineligible,
             prepared_shadow_styles,
             component_reachability: OnceLock::new(),
             fragment_ids,
@@ -288,6 +298,10 @@ impl Protocol {
 
     pub(crate) fn style_resources_requiring_escape(&self) -> &HashSet<String> {
         &self.style_resources_requiring_escape
+    }
+
+    pub(crate) fn inline_style_source_ineligible(&self) -> &[u8] {
+        &self.inline_style_source_ineligible
     }
 
     pub(crate) fn prepared_shadow_styles(&self) -> &[PreparedShadowStyle] {
@@ -646,6 +660,7 @@ struct ComponentAssets {
 
 /// Build the versioned, tree-local component style metadata for the requested
 /// roots.
+#[cfg(test)]
 pub(crate) fn collect_component_styles<'a>(
     protocol: &WebUIProtocol,
     roots: impl IntoIterator<Item = &'a str>,
@@ -728,17 +743,21 @@ impl<'a> BorrowedComponentStyleDelta<'a> {
         self.resources.is_empty() && self.closures.is_empty()
     }
 
-    pub(crate) fn refer_to_inline_sources(&mut self, sources: &HashSet<&str>) {
-        if self.strategy != CssStrategy::Style {
+    pub(crate) fn refer_to_inline_sources(
+        &mut self,
+        sources: &[u8],
+        style_resource_index: &HashMap<String, u32>,
+    ) {
+        if self.strategy != CssStrategy::Style || sources.is_empty() {
             return;
         }
         for resource in &mut self.resources {
-            if let Some(css) = resource.resource {
-                // HTML preprocesses CR and replaces NUL in raw text. Also
-                // keep the original catalog text for such a stylesheet.
-                if sources.contains(resource.name) && memchr2(b'\r', 0, css.as_bytes()).is_none() {
-                    resource.resource = None;
-                }
+            if resource.resource.is_some()
+                && style_resource_index
+                    .get(resource.name)
+                    .is_some_and(|&index| has_component(sources, index))
+            {
+                resource.resource = None;
             }
         }
     }
@@ -1330,23 +1349,36 @@ fn build_style_resource_index(protocol: &WebUIProtocol) -> HashMap<String, u32> 
     index
 }
 
-fn build_style_escape_resources(protocol: &WebUIProtocol) -> HashSet<String> {
+fn build_style_escape_and_ineligible_resources(
+    protocol: &WebUIProtocol,
+    style_resource_index: &HashMap<String, u32>,
+) -> (HashSet<String>, Box<[u8]>) {
     if protocol.css_strategy() == CssStrategy::Link {
-        return HashSet::new();
+        return (HashSet::new(), Box::default());
     }
 
-    let mut resources = HashSet::new();
-    for (name, component) in &protocol.components {
-        if crate::html_encode::style_text_needs_escape(&component.css) {
-            resources.insert(name.clone());
+    let mut escape = HashSet::new();
+    let mut ineligible = Vec::new();
+    let mut check = |name: &str, css: &str| {
+        let needs_escape = crate::html_encode::style_text_needs_escape(css);
+        if needs_escape {
+            escape.insert(name.to_string());
         }
+        // HTML raw-text parsing normalizes CR to LF and replaces NUL with U+FFFD,
+        // and `write_style_text` escapes `</style`. Keep catalog text for those.
+        if needs_escape || memchr2(b'\r', 0, css.as_bytes()).is_some() {
+            if let Some(&index) = style_resource_index.get(name) {
+                set_component(&mut ineligible, index);
+            }
+        }
+    };
+    for (name, component) in &protocol.components {
+        check(name, &component.css);
     }
     for chunk in &protocol.style_chunks {
-        if crate::html_encode::style_text_needs_escape(&chunk.css) {
-            resources.insert(chunk.name.clone());
-        }
+        check(&chunk.name, &chunk.css);
     }
-    resources
+    (escape, ineligible.into_boxed_slice())
 }
 
 /// Maximum total string bytes retained for prepared Shadow style tags per protocol.
@@ -1355,6 +1387,8 @@ const PREPARED_SHADOW_STYLE_LIMIT: usize = 64 * 1024;
 /// Static markup for a single unbundled Shadow stylesheet.
 pub(crate) struct PreparedShadowStyle {
     pub(crate) component_index: u32,
+    pub(crate) style_resource_index: u32,
+    pub(crate) inline_source_eligible: bool,
     pub(crate) tag: Box<str>,
     pub(crate) html: Box<str>,
 }
@@ -1363,7 +1397,9 @@ pub(crate) struct PreparedShadowStyle {
 fn prepare_shadow_styles(
     protocol: &WebUIProtocol,
     component_index: &HashMap<String, u32>,
+    style_resource_index: &HashMap<String, u32>,
     style_resources_requiring_escape: &HashSet<String>,
+    inline_style_source_ineligible: &[u8],
 ) -> Box<[PreparedShadowStyle]> {
     let strategy = protocol.css_strategy();
     let mut budget = PREPARED_SHADOW_STYLE_LIMIT;
@@ -1421,8 +1457,13 @@ fn prepare_shadow_styles(
             return Box::default();
         };
         budget = remaining;
+        let resource_index = style_resource_index.get(tag).copied().unwrap_or(index);
+        let inline_source_eligible = strategy == CssStrategy::Style
+            && !has_component(inline_style_source_ineligible, resource_index);
         prepared.push(PreparedShadowStyle {
             component_index: index,
+            style_resource_index: resource_index,
+            inline_source_eligible,
             tag: Box::from(tag.as_str()),
             html: html.into_boxed_str(),
         });
@@ -5948,7 +5989,10 @@ mod tests {
         )
         .unwrap();
         let inventory = borrowed_style_inventory(&streamed, &style_index).unwrap();
-        streamed.refer_to_inline_sources(&HashSet::from(["_chunk-a-card-2"]));
+        let chunk_idx = style_index["_chunk-a-card-2"];
+        let mut inline_sources = vec![0u8; style_index.len().div_ceil(8)];
+        set_component(&mut inline_sources, chunk_idx);
+        streamed.refer_to_inline_sources(&inline_sources, &style_index);
         let payload = serde_json::to_value(&streamed).unwrap();
         assert_eq!(
             payload["resources"],
@@ -5979,7 +6023,8 @@ mod tests {
                 closures: Vec::new(),
                 ordered: Vec::new(),
             };
-            delta.refer_to_inline_sources(&HashSet::from(["test-card"]));
+            let style_index = HashMap::from([("test-card".to_string(), 0)]);
+            delta.refer_to_inline_sources(&[0], &style_index);
             let payload = serde_json::to_value(delta).unwrap();
             assert_eq!(payload["resources"]["test-card"]["css"], css);
         }

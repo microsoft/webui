@@ -120,7 +120,10 @@ export class TestRuntimeStaticShadow extends WebUIElement {
   override attributeChangedCallback(name: string, before: string | null, after: string | null): void {
     super.attributeChangedCallback(name, before, after);
     if (name === 'label' && this.hydratedCalls === 0 && this.shadowRoot) {
-      this.styleDuringReflection = this.shadowRoot.querySelector('style')?.textContent ?? '';
+      const sheet = this.shadowRoot.adoptedStyleSheets[0];
+      this.styleDuringReflection = sheet
+        ? Array.from(sheet.cssRules, rule => rule.cssText).join('')
+        : this.shadowRoot.querySelector('style')?.textContent ?? '';
       this.reflectedContent = this.shadowRoot.querySelector('span')?.textContent;
     }
   }

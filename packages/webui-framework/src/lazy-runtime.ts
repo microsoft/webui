@@ -113,13 +113,13 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   // Only mounting revives a released region, before the template cache's weak
   // copy can mask it; lookups must not pin it again.
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
-  if (!template) return undefined;
+  if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
     throw new Error(`[WebUI] Template fragment "${id}" does not belong to <${owner}>. Reload matching resources.`);
   }
   if (!owners.has(template)) {
     owners.set(template, template);
-    if (template.b) for (const block of template.b) owners.set(block, template);
+    for (const block of template.b ?? []) owners.set(block, template);
   }
   return template;
 }
@@ -127,10 +127,10 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
 /** Reuse a released region template that is still alive instead of refetching it. */
 function revive(id: string): TemplateMeta | undefined {
   const entry = released.get(id);
-  if (!entry) return undefined;
+  if (!entry) return;
   released.delete(id);
   const template = entry[1].deref();
-  if (!template) return undefined;
+  if (!template) return;
   const runtime = window.__webui ??= {};
   (runtime.templates ??= {})[id] = template;
   registered.set(id, [entry[0], runtime.inventoryEpoch]);
@@ -265,7 +265,7 @@ export function activate(
       const meta = url && installing(url) ? undefined : resolve(region, host.localName, !!url);
       if (meta && (!url || !loadScripts(region)?.catch(noop))) return prepare(meta);
     }
-    return url ? load(region, url, 'high', styles) : undefined;
+    if (url) return load(region, url, 'high', styles);
   });
 }
 
@@ -294,7 +294,7 @@ function track(
     return existing;
   }
   const work = start();
-  if (!work) return undefined;
+  if (!work) return;
   if (!entries) pending.set(host, entries = new Map());
   const entry: Activation = { element: host, instances: existing?.instances };
   entries.set(key, entry);
@@ -409,9 +409,8 @@ export function joinHydratedMount(host: LazyHost): boolean {
   if (!observingRender || !hydrating.size) return false;
   let associated = false;
   for (const entry of hydrating) {
-    const instances = entry.instances;
-    if (!instances || entry.element === host) continue;
-    for (const instance of instances) {
+    if (entry.element === host) continue;
+    for (const instance of entry.instances ?? []) {
       if (instance.nodes.some(node => inScope(host, node))) {
         associated = associateRenderTask(entry, host) || associated;
         break;
@@ -455,11 +454,9 @@ function regions(
   const packs = template?.lp;
   if (!packs) return;
   for (const block of [template, ...(template.b ?? [])]) {
-    if (block.c) {
-      for (const cond of block.c) {
-        const url = packs[cond[1]];
-        if (url) visit(block, cond, url, template.lc?.[cond[1]]);
-      }
+    for (const cond of block.c ?? []) {
+      const url = packs[cond[1]];
+      if (url) visit(block, cond, url, template.lc?.[cond[1]]);
     }
   }
 }
