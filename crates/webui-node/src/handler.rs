@@ -51,19 +51,51 @@ thread_local! {
     static STATE_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
 }
 
+/// RAII guard that temporarily moves the cached `JsonTapeBuf` out of the
+/// thread-local `RefCell` instead of holding a `RefMut` borrow across rendering
+/// or JavaScript callbacks. Re-entrant calls (e.g., `onChunk` invoking `render`
+/// or `renderStream`) safely operate on an independent buffer without panicking.
+struct TapeBufGuard {
+    buf: JsonTapeBuf,
+}
+
+impl TapeBufGuard {
+    fn take() -> Self {
+        let buf = STATE_TAPE_BUF.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        });
+        Self { buf }
+    }
+}
+
+impl Drop for TapeBufGuard {
+    fn drop(&mut self) {
+        self.buf.shrink_if_oversized();
+        let buf = std::mem::take(&mut self.buf);
+        if buf.retained_bytes() == 0 {
+            return;
+        }
+        STATE_TAPE_BUF.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if buf.retained_bytes() > slot.retained_bytes() {
+                    *slot = buf;
+                }
+            }
+        });
+    }
+}
+
 fn with_parsed_tape<R>(
     state_json: &str,
     f: impl FnOnce(&webui_handler::JsonTape<'_>) -> napi::Result<R>,
 ) -> napi::Result<R> {
-    STATE_TAPE_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let result = match buf.parse(state_json) {
-            Ok(tape) => f(&tape),
-            Err(error) => Err(NapiError::from_reason(format!("State JSON error: {error}"))),
-        };
-        buf.shrink_if_oversized();
-        result
-    })
+    let mut guard = TapeBufGuard::take();
+    match guard.buf.parse(state_json) {
+        Ok(tape) => f(&tape),
+        Err(error) => Err(NapiError::from_reason(format!("State JSON error: {error}"))),
+    }
 }
 
 fn borrow_utf8_input<'a>(input: &'a Either<String, BufferSlice<'a>>) -> napi::Result<&'a str> {
@@ -169,9 +201,19 @@ impl Protocol {
         request_path: String,
         on_chunk: Function<String>,
     ) -> napi::Result<()> {
-        let state_str = borrow_utf8_input(&state_json)?;
+        // `on_chunk` runs arbitrary JavaScript while the tape borrows `state_str`.
+        // Copy Buffer input into Rust-owned storage before parsing so callback
+        // mutations to the caller's JS Buffer cannot alias or invalidate `&str`.
+        let owned_json = match state_json {
+            Either::A(text) => text,
+            Either::B(bytes) => std::str::from_utf8(bytes.as_ref())
+                .map(str::to_owned)
+                .map_err(|error| {
+                    NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
+                })?,
+        };
         let options = RenderOptions::new(&entry, &request_path);
-        with_parsed_tape(state_str, |tape| {
+        with_parsed_tape(&owned_json, |tape| {
             render_to_callback(&self.handler, &self.inner, tape, &options, &on_chunk)
         })
     }

@@ -636,7 +636,7 @@ impl<'a> TapeObj<'a> {
         Some((key, self.tape.node_ref(member.value_node)))
     }
 
-    pub(crate) fn for_each_entry(self, visitor: &mut dyn FnMut(&str, StateRef<'_>)) {
+    pub(crate) fn for_each_entry(self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
         let input = self.tape.input;
         let unescaped = self.tape.arena.unescaped.as_str();
         for member in self.members_slice() {

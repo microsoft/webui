@@ -31,7 +31,29 @@ use syn::{
 #[proc_macro_derive(WebUIState, attributes(webui))]
 pub fn derive_webui_state(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match expand_derive(input) {
+    match expand_derive(input, parse_quote!(::webui_state)) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
+/// Internal derive entrypoint re-exported as `webui_handler::WebUIState`.
+#[doc(hidden)]
+#[proc_macro_derive(WebUIStateHandler, attributes(webui))]
+pub fn derive_webui_state_handler(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_derive(input, parse_quote!(::webui_handler)) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
+/// Internal derive entrypoint re-exported as `webui::WebUIState`.
+#[doc(hidden)]
+#[proc_macro_derive(WebUIStateFacade, attributes(webui))]
+pub fn derive_webui_state_facade(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_derive(input, parse_quote!(::webui)) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.into_compile_error().into(),
     }
@@ -119,15 +141,6 @@ struct ContainerAttrs {
     crate_path: Path,
 }
 
-impl Default for ContainerAttrs {
-    fn default() -> Self {
-        Self {
-            rename_all: RenameRule::None,
-            crate_path: parse_quote!(::webui_state),
-        }
-    }
-}
-
 struct FieldAttrs {
     rename: Option<String>,
     skip: bool,
@@ -147,8 +160,14 @@ fn parse_string_lit(expr: &Expr) -> Result<syn::LitStr, Error> {
     Err(Error::new_spanned(expr, "expected a string literal"))
 }
 
-fn parse_container_attrs(attrs: &[Attribute]) -> Result<ContainerAttrs, Error> {
-    let mut result = ContainerAttrs::default();
+fn parse_container_attrs(
+    attrs: &[Attribute],
+    default_crate_path: Path,
+) -> Result<ContainerAttrs, Error> {
+    let mut result = ContainerAttrs {
+        rename_all: RenameRule::None,
+        crate_path: default_crate_path,
+    };
     for attr in attrs {
         if !attr.path().is_ident("webui") {
             continue;
@@ -255,8 +274,8 @@ fn collect_fields(input: &DeriveInput, rename_all: RenameRule) -> Result<Vec<Exp
     Ok(exposed)
 }
 
-fn expand_derive(input: DeriveInput) -> Result<TokenStream2, Error> {
-    let container = parse_container_attrs(&input.attrs)?;
+fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenStream2, Error> {
+    let container = parse_container_attrs(&input.attrs, default_crate_path)?;
     let fields = collect_fields(&input, container.rename_all)?;
     let crate_path = &container.crate_path;
     let struct_ident = &input.ident;
@@ -337,9 +356,12 @@ fn expand_derive(input: DeriveInput) -> Result<TokenStream2, Error> {
                 }
             }
 
-            fn state_for_each_entry(
-                &self,
-                visitor: &mut dyn ::core::ops::FnMut(&str, #crate_path::StateRef<'_>),
+            fn state_for_each_entry<'__webui_state>(
+                &'__webui_state self,
+                visitor: &mut dyn ::core::ops::FnMut(
+                    &'__webui_state str,
+                    #crate_path::StateRef<'__webui_state>,
+                ),
             ) {
                 #(#visit_stmts)*
             }

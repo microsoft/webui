@@ -159,7 +159,10 @@ pub trait HandlerPlugin: Send {
         writer: &mut dyn ResponseWriter,
     ) -> Result<()> {
         if !self.reads_route_component_state() {
-            return Ok(());
+            // Preserve the hook for plugins that emit state-independent
+            // attributes without materializing the full request state tree.
+            const EMPTY_STATE: serde_json::Value = serde_json::Value::Null;
+            return self.write_route_component_state(&EMPTY_STATE, writer);
         }
         let owned = state.to_value();
         self.write_route_component_state(&owned, writer)
@@ -407,5 +410,76 @@ mod tests {
 
         assert_eq!(plugin.binding_calls.get(), 2);
         assert_eq!(plugin.raw_binding_calls.get(), 2);
+    }
+
+    #[test]
+    fn route_component_state_hook_still_fires_when_reads_route_component_state_is_false() {
+        struct StaticRouteAttrPlugin;
+
+        impl HandlerPlugin for StaticRouteAttrPlugin {
+            fn push_scope(&mut self) {}
+            fn pop_scope(&mut self) {}
+            fn on_binding_start(
+                &mut self,
+                _: &str,
+                _: bool,
+                _: &mut dyn ResponseWriter,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn on_binding_end(
+                &mut self,
+                _: &str,
+                _: bool,
+                _: &mut dyn ResponseWriter,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn on_repeat_item_start(&mut self, _: usize, _: &mut dyn ResponseWriter) -> Result<()> {
+                Ok(())
+            }
+            fn on_repeat_item_end(&mut self, _: usize, _: &mut dyn ResponseWriter) -> Result<()> {
+                Ok(())
+            }
+            fn on_element_data(&mut self, _: &[u8], _: &mut dyn ResponseWriter) -> Result<()> {
+                Ok(())
+            }
+            fn reads_route_component_state(&self) -> bool {
+                false
+            }
+            fn write_route_component_state(
+                &self,
+                state: &serde_json::Value,
+                writer: &mut dyn ResponseWriter,
+            ) -> Result<()> {
+                assert!(
+                    state.is_null(),
+                    "state should not be materialized when reads_route_component_state is false"
+                );
+                writer.write(" data-static-route=\"1\"")
+            }
+        }
+
+        struct CaptureWriter(String);
+        impl ResponseWriter for CaptureWriter {
+            fn write(&mut self, content: &str) -> Result<()> {
+                self.0.push_str(content);
+                Ok(())
+            }
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let plugin = StaticRouteAttrPlugin;
+        let state = serde_json::json!({ "large": [1, 2, 3] });
+        let mut writer = CaptureWriter(String::new());
+        plugin
+            .write_route_component_state_ref(
+                webui_state::StateSource::as_state_ref(&state),
+                &mut writer,
+            )
+            .expect("hook should succeed");
+        assert_eq!(writer.0, " data-static-route=\"1\"");
     }
 }

@@ -16,6 +16,12 @@ pub use tape::{JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError, MAX_RETAINED_TAP
 #[cfg(feature = "derive")]
 pub use webui_state_derive::WebUIState;
 
+#[cfg(feature = "derive")]
+#[doc(hidden)]
+pub mod __derive {
+    pub use webui_state_derive::{WebUIStateFacade, WebUIStateHandler};
+}
+
 #[cfg(test)]
 use source::LINEAR_MEMBER_LOOKUP_MAX;
 use source::{json_object_member, StateRefRepr};
@@ -682,5 +688,38 @@ mod tests {
         assert!(StateRef::uint(0).json_equals(StateRef::float(-0.0)));
         assert!(!StateRef::int(-1).json_equals(StateRef::uint(1)));
         assert!(!StateRef::uint(u64::MAX).json_equals(StateRef::float(18446744073709551616.0)));
+    }
+
+    #[test]
+    fn large_map_equality_and_to_value_work_across_json_btree_and_tape() {
+        let mut left_map = serde_json::Map::with_capacity(500);
+        let mut right_map = serde_json::Map::with_capacity(500);
+        let mut btree = std::collections::BTreeMap::new();
+        for index in 0..500usize {
+            let key = format!("field_{index:04}");
+            left_map.insert(key.clone(), Value::from(index));
+            right_map.insert(key.clone(), Value::from(index));
+            btree.insert(key, index);
+        }
+        let left_val = Value::Object(left_map);
+        let mut right_val = Value::Object(right_map);
+        let json = serde_json::to_string(&left_val).expect("serialize large object");
+        let mut tape_buf = JsonTapeBuf::new();
+        let tape = tape_buf.parse(&json).expect("parse large object");
+
+        assert!(left_val
+            .as_state_ref()
+            .json_equals(right_val.as_state_ref()));
+        assert!(left_val.as_state_ref().json_equals(btree.as_state_ref()));
+        assert!(btree.as_state_ref().json_equals(tape.as_state_ref()));
+        assert_eq!(btree.as_state_ref().to_value(), left_val);
+
+        if let Some(obj) = right_val.as_object_mut() {
+            obj.insert("field_0499".to_string(), Value::from(9999));
+        }
+        assert!(!left_val
+            .as_state_ref()
+            .json_equals(right_val.as_state_ref()));
+        assert!(!btree.as_state_ref().json_equals(right_val.as_state_ref()));
     }
 }

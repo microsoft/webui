@@ -271,7 +271,7 @@ fn build_contact_state(contact_count: usize) -> Value {
 }
 
 #[derive(Clone, WebUIState)]
-#[webui(crate = "webui", rename_all = "camelCase")]
+#[webui(rename_all = "camelCase")]
 struct TypedContact {
     address: String,
     avatar_color: &'static str,
@@ -288,7 +288,7 @@ struct TypedContact {
 }
 
 #[derive(WebUIState)]
-#[webui(crate = "webui", rename_all = "camelCase")]
+#[webui(rename_all = "camelCase")]
 struct TypedContactBookState {
     active_group: &'static str,
     contacts: Vec<TypedContact>,

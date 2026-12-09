@@ -27,6 +27,38 @@ thread_local! {
     static STATE_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
 }
 
+struct TapeBufGuard {
+    buf: JsonTapeBuf,
+}
+
+impl TapeBufGuard {
+    fn take() -> Self {
+        let buf = STATE_TAPE_BUF.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        });
+        Self { buf }
+    }
+}
+
+impl Drop for TapeBufGuard {
+    fn drop(&mut self) {
+        self.buf.shrink_if_oversized();
+        let buf = std::mem::take(&mut self.buf);
+        if buf.retained_bytes() == 0 {
+            return;
+        }
+        STATE_TAPE_BUF.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if buf.retained_bytes() > slot.retained_bytes() {
+                    *slot = buf;
+                }
+            }
+        });
+    }
+}
+
 webui_handler::define_string_response_writer!(StringWriter, content);
 
 /// A writer that batches rendered fragments before crossing into JavaScript.
@@ -161,23 +193,18 @@ impl Protocol {
     ) -> Result<(), JsValue> {
         let options =
             parse_render_options(options).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        STATE_TAPE_BUF
-            .with(|cell| {
-                let mut tape_buf = cell.borrow_mut();
-                let result = match tape_buf.parse(state_json) {
-                    Ok(tape) => render_protocol_to_callback_value(
-                        &self.handler,
-                        &self.inner,
-                        &tape,
-                        &options,
-                        on_chunk,
-                    ),
-                    Err(error) => Err(WasmError::State(error.to_string())),
-                };
-                tape_buf.shrink_if_oversized();
-                result
-            })
-            .map_err(|error| JsValue::from_str(&error.to_string()))
+        let mut guard = TapeBufGuard::take();
+        let result = match guard.buf.parse(state_json) {
+            Ok(tape) => render_protocol_to_callback_value(
+                &self.handler,
+                &self.inner,
+                &tape,
+                &options,
+                on_chunk,
+            ),
+            Err(error) => Err(WasmError::State(error.to_string())),
+        };
+        result.map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     /// Produce a complete partial-navigation response.
@@ -440,15 +467,11 @@ impl Protocol {
         state_json: &str,
         options: &WasmRenderOptions,
     ) -> Result<String, WasmError> {
-        STATE_TAPE_BUF.with(|cell| {
-            let mut tape_buf = cell.borrow_mut();
-            let result = match tape_buf.parse(state_json) {
-                Ok(tape) => self.render_state(&tape, options),
-                Err(error) => Err(WasmError::State(error.to_string())),
-            };
-            tape_buf.shrink_if_oversized();
-            result
-        })
+        let mut guard = TapeBufGuard::take();
+        match guard.buf.parse(state_json) {
+            Ok(tape) => self.render_state(&tape, options),
+            Err(error) => Err(WasmError::State(error.to_string())),
+        }
     }
 
     fn render_state<S: StateSource + ?Sized>(

@@ -504,6 +504,44 @@ describe('renderStream', () => {
       /chunk callback failed/,
     );
   });
+
+  test('remains safe when chunk callback mutates input Buffer or re-enters render/renderStream', () => {
+    const result = build({ appDir });
+    const protocol = new Protocol(result.protocol);
+    // Generate >32 KiB of rendered output so multiple 16 KiB chunks flush into JS.
+    const items = Array.from({ length: 1500 }, (_, i) => `item-value-${i}-padding-text`);
+    const sourceJson = JSON.stringify({ name: 'Outer', items, show: true });
+    const expected = protocol.render(sourceJson).toString('utf8');
+
+    const inputBuffer = Buffer.from(sourceJson, 'utf8');
+    const chunks: string[] = [];
+    let nestedRenderHtml = '';
+    let nestedStreamHtml = '';
+    protocol.renderStream(inputBuffer, (chunk) => {
+      if (chunks.length === 0) {
+        // Mutate the caller's Buffer mid-stream; Rust must not hold a live borrow into it.
+        inputBuffer.fill(0x21);
+        // Re-entrantly invoke render and renderStream on the same thread without RefCell panic.
+        nestedRenderHtml = protocol
+          .render({ name: 'NestedRender', items: ['n1'], show: false })
+          .toString('utf8');
+        const innerChunks: string[] = [];
+        protocol.renderStream(
+          Buffer.from(JSON.stringify({ name: 'NestedStream', items: ['n2'], show: false })),
+          (inner) => {
+            innerChunks.push(inner);
+          },
+        );
+        nestedStreamHtml = innerChunks.join('');
+      }
+      chunks.push(chunk);
+    });
+
+    assert.ok(chunks.length >= 2, `expected multiple streamed chunks, got ${chunks.length}`);
+    assert.equal(chunks.join(''), expected);
+    assert.ok(nestedRenderHtml.includes('Hello, NestedRender!'));
+    assert.ok(nestedStreamHtml.includes('Hello, NestedStream!'));
+  });
 });
 
 describe('streamResponse', () => {

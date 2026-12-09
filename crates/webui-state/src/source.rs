@@ -131,7 +131,7 @@ pub trait StateObject {
     fn state_entry_at(&self, index: usize) -> Option<(&str, StateRef<'_>)>;
 
     /// Visit every `(key, value)` entry in order without heap allocation.
-    fn state_for_each_entry(&self, visitor: &mut dyn FnMut(&str, StateRef<'_>)) {
+    fn state_for_each_entry<'a>(&'a self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
         for index in 0..self.state_len() {
             if let Some((key, value)) = self.state_entry_at(index) {
                 visitor(key, value);
@@ -543,8 +543,8 @@ fn format_f64_stack(value: f64, buf: &mut [u8; 48]) -> Option<&str> {
 
 #[cold]
 #[inline(never)]
-fn deep_equals(left: StateRef<'_>, right: StateRef<'_>) -> bool {
-    let mut worklist = Vec::with_capacity(8);
+fn deep_equals<'l, 'r>(left: StateRef<'l>, right: StateRef<'r>) -> bool {
+    let mut worklist: Vec<(StateRef<'l>, StateRef<'r>)> = Vec::with_capacity(8);
     worklist.push((left, right));
     while let Some((left, right)) = worklist.pop() {
         if let Some(result) = shallow_equals(left, right) {
@@ -560,7 +560,11 @@ fn deep_equals(left: StateRef<'_>, right: StateRef<'_>) -> bool {
                 }
                 for index in 0..a.len() {
                     match (a.get(index), b.get(index)) {
-                        (Some(lv), Some(rv)) => worklist.push((lv, rv)),
+                        (Some(lv), Some(rv)) => match shallow_equals(lv, rv) {
+                            Some(true) => {}
+                            Some(false) => return false,
+                            None => worklist.push((lv, rv)),
+                        },
                         _ => return false,
                     }
                 }
@@ -569,14 +573,23 @@ fn deep_equals(left: StateRef<'_>, right: StateRef<'_>) -> bool {
                 if a.len() != b.len() {
                     return false;
                 }
-                for index in 0..a.len() {
-                    let Some((key, lv)) = a.entry_at(index) else {
-                        return false;
-                    };
+                let mut all_matched = true;
+                a.for_each_entry(&mut |key, lv| {
+                    if !all_matched {
+                        return;
+                    }
                     let Some(rv) = b.get(key) else {
-                        return false;
+                        all_matched = false;
+                        return;
                     };
-                    worklist.push((lv, rv));
+                    match shallow_equals(lv, rv) {
+                        Some(true) => {}
+                        Some(false) => all_matched = false,
+                        None => worklist.push((lv, rv)),
+                    }
+                });
+                if !all_matched {
+                    return false;
                 }
             }
             _ => return false,
@@ -591,8 +604,14 @@ enum BuildFrame<'a> {
         index: usize,
         out: Vec<Value>,
     },
-    Object {
-        obj: StateObjectRef<'a>,
+    TapeObject {
+        obj: TapeObj<'a>,
+        index: usize,
+        pending_key: Option<&'a str>,
+        out: Map<String, Value>,
+    },
+    DynObject {
+        entries: Vec<(&'a str, StateRef<'a>)>,
         index: usize,
         pending_key: Option<&'a str>,
         out: Map<String, Value>,
@@ -626,8 +645,8 @@ fn enter_to_value<'a>(value: StateRef<'a>, stack: &mut Vec<BuildFrame<'a>>) -> O
             None
         }
         StateRefRepr::TapeObject(obj) => {
-            stack.push(BuildFrame::Object {
-                obj: StateObjectRef(StateObjectRepr::Tape(obj)),
+            stack.push(BuildFrame::TapeObject {
+                obj,
                 index: 0,
                 pending_key: None,
                 out: Map::with_capacity(obj.len()),
@@ -635,11 +654,14 @@ fn enter_to_value<'a>(value: StateRef<'a>, stack: &mut Vec<BuildFrame<'a>>) -> O
             None
         }
         StateRefRepr::DynObject(obj) => {
-            stack.push(BuildFrame::Object {
-                obj: StateObjectRef(StateObjectRepr::Dyn(obj)),
+            let len = obj.state_len();
+            let mut entries = Vec::with_capacity(len);
+            obj.state_for_each_entry(&mut |key, val| entries.push((key, val)));
+            stack.push(BuildFrame::DynObject {
+                entries,
                 index: 0,
                 pending_key: None,
-                out: Map::with_capacity(obj.state_len()),
+                out: Map::with_capacity(len),
             });
             None
         }
@@ -652,7 +674,10 @@ fn drain_to_value_stack(mut stack: Vec<BuildFrame<'_>>) -> Value {
         if let Some(val) = completed.take() {
             match top {
                 BuildFrame::Array { out, .. } => out.push(val),
-                BuildFrame::Object {
+                BuildFrame::TapeObject {
+                    pending_key, out, ..
+                }
+                | BuildFrame::DynObject {
                     pending_key, out, ..
                 } => {
                     if let Some(key) = pending_key.take() {
@@ -670,7 +695,7 @@ fn drain_to_value_stack(mut stack: Vec<BuildFrame<'_>>) -> Value {
                     completed = Some(Value::Array(out));
                 }
             }
-            BuildFrame::Object {
+            BuildFrame::TapeObject {
                 obj,
                 index,
                 pending_key,
@@ -680,7 +705,21 @@ fn drain_to_value_stack(mut stack: Vec<BuildFrame<'_>>) -> Value {
                     *index += 1;
                     *pending_key = Some(key);
                     completed = enter_to_value(val, &mut stack);
-                } else if let Some(BuildFrame::Object { out, .. }) = stack.pop() {
+                } else if let Some(BuildFrame::TapeObject { out, .. }) = stack.pop() {
+                    completed = Some(Value::Object(out));
+                }
+            }
+            BuildFrame::DynObject {
+                entries,
+                index,
+                pending_key,
+                ..
+            } => {
+                if let Some(&(key, val)) = entries.get(*index) {
+                    *index += 1;
+                    *pending_key = Some(key);
+                    completed = enter_to_value(val, &mut stack);
+                } else if let Some(BuildFrame::DynObject { out, .. }) = stack.pop() {
                     completed = Some(Value::Object(out));
                 }
             }
@@ -1053,7 +1092,7 @@ impl<'a> StateObjectRef<'a> {
     }
 
     /// Visit every `(key, value)` entry without heap allocation.
-    pub fn for_each_entry(self, visitor: &mut dyn FnMut(&str, StateRef<'_>)) {
+    pub fn for_each_entry(self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
         match self.0 {
             StateObjectRepr::Json(map) => {
                 for (key, value) in map {
@@ -1348,7 +1387,7 @@ impl<V: StateSource> StateObject for BTreeMap<String, V> {
             .map(|(k, v)| (k.as_str(), v.as_state_ref()))
     }
 
-    fn state_for_each_entry(&self, visitor: &mut dyn FnMut(&str, StateRef<'_>)) {
+    fn state_for_each_entry<'a>(&'a self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
         for (k, v) in self {
             visitor(k.as_str(), v.as_state_ref());
         }
@@ -1384,7 +1423,7 @@ impl<V: StateSource, S: BuildHasher> StateObject for HashMap<String, V, S> {
             .map(|(k, v)| (k.as_str(), v.as_state_ref()))
     }
 
-    fn state_for_each_entry(&self, visitor: &mut dyn FnMut(&str, StateRef<'_>)) {
+    fn state_for_each_entry<'a>(&'a self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
         for (k, v) in self {
             visitor(k.as_str(), v.as_state_ref());
         }
@@ -1418,7 +1457,7 @@ impl<V: StateSource> StateObject for BTreeMap<&str, V> {
         self.iter().nth(index).map(|(k, v)| (*k, v.as_state_ref()))
     }
 
-    fn state_for_each_entry(&self, visitor: &mut dyn FnMut(&str, StateRef<'_>)) {
+    fn state_for_each_entry<'a>(&'a self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
         for (k, v) in self {
             visitor(k, v.as_state_ref());
         }
@@ -1452,7 +1491,7 @@ impl<V: StateSource, S: BuildHasher> StateObject for HashMap<&str, V, S> {
         self.iter().nth(index).map(|(k, v)| (*k, v.as_state_ref()))
     }
 
-    fn state_for_each_entry(&self, visitor: &mut dyn FnMut(&str, StateRef<'_>)) {
+    fn state_for_each_entry<'a>(&'a self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
         for (k, v) in self {
             visitor(k, v.as_state_ref());
         }

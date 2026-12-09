@@ -32,10 +32,16 @@ pub use response_writer::{
     append_attribute_to_bytes, append_attribute_to_string, append_boolean_attribute_to_bytes,
     append_boolean_attribute_to_string, append_component_style_link_to_string,
 };
+#[cfg(test)]
+extern crate self as webui_handler;
+
 pub use route_handler::Protocol;
+#[doc(hidden)]
+pub use webui_state::__derive::WebUIStateFacade;
+pub use webui_state::__derive::WebUIStateHandler as WebUIState;
 pub use webui_state::{
     JsonTape, JsonTapeBuf, OwnedJsonTape, StateArrayRef, StateKind, StateObject, StateObjectRef,
-    StateRef, StateSeq, StateSource, TapeError, WebUIState,
+    StateRef, StateSeq, StateSource, TapeError,
 };
 
 /// Minimal HTML escaper for the 6 XSS-critical characters

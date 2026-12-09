@@ -16,9 +16,10 @@ output or a backpressured streaming writer.
 zero-copy borrowed `JsonTape` parsed via a reusable `JsonTapeBuf` (or
 `OwnedJsonTape`), or native Rust domain structs deriving `#[derive(WebUIState)]`
 (with optional `#[webui(rename_all = "camelCase")]`, `#[webui(rename = "...")]`,
-`#[webui(skip)]`, and `#[webui(crate = "webui")]`). Derived structs perform
-compiled `O(1)` field lookups and serialize only compiler-projected hydration
-keys into `#webui-data`, avoiding `serde_json::Value` / `BTreeMap` allocation.
+`#[webui(skip)]`, and `#[webui(crate = "...")]` when renaming the dependency).
+Derived structs perform compiled `O(1)` field lookups and serialize only
+compiler-projected hydration keys into `#webui-data`, avoiding
+`serde_json::Value` / `BTreeMap` allocation.
 
 Custom writers only need to implement `write` and `end`. The optional
 `write_escaped` and `write_escaped_attribute` methods let buffered writers append
