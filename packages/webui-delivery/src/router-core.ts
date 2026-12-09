@@ -93,6 +93,7 @@ interface PartialReadResult {
 interface PartialReadOptions {
   speculative?: boolean;
   epoch?: number;
+  onResponse?: (response: Response) => void;
 }
 
 export class WebUIRouter {
@@ -304,7 +305,7 @@ export class WebUIRouter {
           hasCache: (p) => cache.has(p) || this.preparedPreload?.has(p) === true,
           storeCache: (p, d, pre, streaming) =>
             cache.store(p, d, pre, streaming),
-          fetchPartial: (p, s, spec) => this.fetchPartial(p, s, spec),
+          fetchPartial: (p, s, spec, onResp) => this.fetchPartial(p, s, spec, onResp),
       }));
     }
 
@@ -674,6 +675,7 @@ export class WebUIRouter {
     requestPath: string,
     signal?: AbortSignal,
     speculative?: boolean,
+    onResponse?: (response: Response) => void,
   ): Promise<StreamingPartialResponse | null> {
     const epoch = inventoryEpoch();
     const fullPath = prependBasePath(requestPath, this.basePath);
@@ -693,7 +695,7 @@ export class WebUIRouter {
         requestPath,
         requestController,
         requestSignal,
-        { speculative, epoch },
+        { speculative, epoch, onResponse },
       );
       hasDeferredReader = result.hasDeferredReader;
       return result.data;
@@ -772,6 +774,7 @@ export class WebUIRouter {
       requestController.abort();
       return { data: null, hasDeferredReader: false };
     }
+    options.onResponse?.(response);
     const data = await readStreamingPartial(
       response, requestPath, this.streamingContext(requestController, options.epoch),
       signal, this.config.transport ?? jsonTransport,

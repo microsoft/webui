@@ -8,6 +8,7 @@ function anchorPreloadPath(
   event: Event,
   basePath: string,
   excludePaths: readonly string[],
+  requireFocusVisible = false,
 ): string | null {
   const path = event.composedPath();
   let anchor: HTMLAnchorElement | undefined;
@@ -18,6 +19,14 @@ function anchorPreloadPath(
     }
   }
   if (!anchor) return null;
+
+  if (requireFocusVisible && typeof anchor.matches === 'function') {
+    try {
+      if (!anchor.matches(':focus-visible')) return null;
+    } catch {
+      // Older engines without :focus-visible support still allow focusin.
+    }
+  }
 
   const href = anchor.getAttribute('href');
   if (!href || href.startsWith('#') || anchor.origin !== location.origin) {
@@ -50,7 +59,7 @@ export function focusPreloadPath(
   basePath: string,
   excludePaths: readonly string[],
 ): string | null {
-  return anchorPreloadPath(event, basePath, excludePaths);
+  return anchorPreloadPath(event, basePath, excludePaths, true);
 }
 
 const MAX_LINK_HINTS = 16;
@@ -229,7 +238,8 @@ export function appendWarmLink(
   const link = document.createElement('link');
   if (kind === 'module') {
     link.rel = 'modulepreload';
-    const nonce = window.__webui?.nonce;
+    const nonce = window.__webui?.nonce
+      || document.querySelector?.<HTMLMetaElement>('meta[name="webui-nonce"]')?.content;
     if (nonce) link.nonce = nonce;
   } else {
     link.rel = 'preload';

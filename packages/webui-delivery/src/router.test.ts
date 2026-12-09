@@ -1760,19 +1760,25 @@ describe('WebUIRouter', () => {
           },
         });
 
-        // Excluded / download / _blank links are ignored.
-        const makeFocus = (pathname: string, attrs: Record<string, string | null> = {}) => ({
+        // Excluded / download / _blank / non-:focus-visible links are ignored.
+        const makeFocus = (
+          pathname: string,
+          attrs: Record<string, string | null> = {},
+          focusVisible = true,
+        ) => ({
           composedPath: () => [{
             tagName: 'A',
             origin: location.origin,
             pathname,
             search: '',
             getAttribute: (name: string) => name === 'href' ? pathname : (attrs[name] ?? null),
+            matches: (selector: string) => selector === ':focus-visible' && focusVisible,
           }],
         });
         docListeners.get('focusin')?.(makeFocus('/auth/login'));
         docListeners.get('focusin')?.(makeFocus('/machines', { download: '' }));
         docListeners.get('focusin')?.(makeFocus('/machines', { target: '_blank' }));
+        docListeners.get('focusin')?.(makeFocus('/machines', {}, false));
         assert.deepEqual(fetched, []);
 
         // Valid focusin triggers partial fetch + warms route JS, descendant JS, CSS, and lazy pack.
@@ -1871,6 +1877,168 @@ describe('WebUIRouter', () => {
         (globalThis as any).document.removeEventListener = origRemoveEventListener;
         window.__webuiDocumentLinks = origDocLinks;
         window.__webuiPreloadStyles = origPreloadStyles;
+      }
+    });
+
+    test('settled preload stops warming unrelated webui:templates-registered events (e.g. ensureLoaded)', async () => {
+      const docListeners = new Map<string, (event: unknown) => void>();
+      const winListeners = new Map<string, (event: unknown) => void>();
+      const origDocAdd = (globalThis as any).document.addEventListener;
+      const origDocRemove = (globalThis as any).document.removeEventListener;
+      const origWinAdd = (globalThis as any).window.addEventListener;
+      const origWinRemove = (globalThis as any).window.removeEventListener;
+      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        docListeners.set(type, fn);
+      };
+      (globalThis as any).document.removeEventListener = (type: string) => {
+        docListeners.delete(type);
+      };
+      (globalThis as any).window.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        winListeners.set(type, fn);
+      };
+      (globalThis as any).window.removeEventListener = (type: string) => {
+        winListeners.delete(type);
+      };
+
+      const loaded: string[] = [];
+      const loaders: Record<string, () => Promise<unknown>> = {
+        'route-a': async () => { loaded.push('route-a'); },
+        'dialog-only': async () => { loaded.push('dialog-only'); },
+      };
+
+      try {
+        const cleanup = setupPreloadListeners({
+          basePath: '',
+          excludePaths: [],
+          currentRequestPath: '/',
+          loaders,
+          loaderPromises: new Map(),
+          hasCache: () => false,
+          storeCache: () => {},
+          fetchPartial: async (p) => ({
+            path: p,
+            chain: [{ component: 'route-a', path: '/a', params: {} }],
+            templates: { 'route-a': { v: 7, h: '' } },
+            componentStyles: emptyComponentStyles(),
+          }),
+        });
+
+        docListeners.get('pointermove')?.({
+          pointerType: 'mouse',
+          composedPath: () => [{
+            tagName: 'A',
+            origin: location.origin,
+            pathname: '/a',
+            search: '',
+            getAttribute: (name: string) => name === 'href' ? '/a' : null,
+          }],
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(loaded, ['route-a']);
+
+        // Unrelated template publication (like ensureLoaded) after preload settled must not warm modules.
+        winListeners.get('webui:templates-registered')?.({
+          detail: { templates: { 'dialog-only': { v: 7, h: '' } } },
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(
+          loaded,
+          ['route-a'],
+          'settled preload must not warm unrelated later template registrations',
+        );
+        cleanup();
+      } finally {
+        (globalThis as any).document.addEventListener = origDocAdd;
+        (globalThis as any).document.removeEventListener = origDocRemove;
+        (globalThis as any).window.addEventListener = origWinAdd;
+        (globalThis as any).window.removeEventListener = origWinRemove;
+      }
+    });
+
+    test('active router preload warms assets from response Link header before body finishes parsing', async () => {
+      const origFetch = (globalThis as any).fetch;
+      const origPreloadStyles = window.__webuiPreloadStyles;
+      const preloaded: Array<[readonly string[], RequestPriority | undefined]> = [];
+      window.__webuiPreloadStyles = (hrefs, priority) => {
+        preloaded.push([hrefs, priority]);
+        return undefined;
+      };
+
+      const bodyGate = Promise.withResolvers<void>();
+      (globalThis as any).fetch = async () => {
+        const resp = {
+          ok: true,
+          url: `${location.origin}/next`,
+          headers: new Headers({
+            'content-type': 'application/json',
+            link: '</next-header.css>; rel=preload; as=style',
+          }),
+          async json() {
+            await bodyGate.promise;
+            return {
+              path: '/next',
+              chain: [{ component: 'next-page', path: '/next', params: {} }],
+              templates: {},
+              componentStyles: emptyComponentStyles(),
+            };
+          },
+        };
+        return resp;
+      };
+
+      const docListeners = new Map<string, (event: unknown) => void>();
+      const origDocAdd = (globalThis as any).document.addEventListener;
+      const origDocRemove = (globalThis as any).document.removeEventListener;
+      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        docListeners.set(type, fn);
+      };
+      (globalThis as any).document.removeEventListener = (type: string) => {
+        docListeners.delete(type);
+      };
+
+      try {
+        const router = new WebUIRouter();
+        const fetchPartial = (router as any).fetchPartial.bind(router) as (
+          path: string,
+          signal?: AbortSignal,
+          speculative?: boolean,
+          onResponse?: (response: Response) => void,
+        ) => Promise<PartialResponse | null>;
+        const cleanup = setupPreloadListeners({
+          basePath: '',
+          excludePaths: [],
+          currentRequestPath: '/',
+          hasCache: () => false,
+          storeCache: () => {},
+          fetchPartial,
+        });
+
+        docListeners.get('pointermove')?.({
+          pointerType: 'mouse',
+          composedPath: () => [{
+            tagName: 'A',
+            origin: location.origin,
+            pathname: '/next',
+            search: '',
+            getAttribute: (name: string) => name === 'href' ? '/next' : null,
+          }],
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(
+          preloaded,
+          [[[`${location.origin}/next-header.css`], 'low']],
+          'Link header should start style warming before response body resolves',
+        );
+        bodyGate.resolve();
+        await new Promise(resolve => setImmediate(resolve));
+        cleanup();
+      } finally {
+        bodyGate.resolve();
+        (globalThis as any).fetch = origFetch;
+        window.__webuiPreloadStyles = origPreloadStyles;
+        (globalThis as any).document.addEventListener = origDocAdd;
+        (globalThis as any).document.removeEventListener = origDocRemove;
       }
     });
 

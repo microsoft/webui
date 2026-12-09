@@ -370,14 +370,81 @@ test('pre-hydration prepare() warms style Link headers via <link rel="preload" a
   }
 });
 
-function focusEvent(pathname: string): FocusEvent {
-  const anchor = {
+test('focusin ignores pointer-generated focus when :focus-visible does not match', async () => {
+  let fetches = 0;
+  globalThis.fetch = async () => {
+    fetches++;
+    return jsonResponse({ path: '/tap', chain: [] });
+  };
+  const prepared = prepareRoutePreload();
+  focusIn?.(focusEvent('/tap', false));
+  assert.equal(fetches, 0, 'non-:focus-visible focusin must not trigger speculative fetch');
+  focusIn?.(focusEvent('/tap', true));
+  const raw = await prepared.take('/tap', '0a');
+  assert.equal(fetches, 1, ':focus-visible focusin triggers speculative fetch');
+  assert.ok(raw);
+  prepared.destroy();
+});
+
+test('pre-hydration modulepreload reads CSP nonce from <meta name="webui-nonce"> when window.__webui is absent', async () => {
+  const appendedLinks: Array<{ rel: string; href: string; nonce?: string; fetchPriority?: string }> = [];
+  const origHead = document.head;
+  const origCreateElement = document.createElement;
+  window.__webui = undefined;
+  documentHooks.querySelector = (selector: string) =>
+    selector === 'meta[name="webui-nonce"]'
+      ? ({ content: 'meta-csp-99' } as unknown as Element)
+      : null;
+  (document as unknown as { createElement: (tag: string) => unknown }).createElement = () => ({
+    rel: '',
+    href: '',
+    nonce: '',
+    fetchPriority: '',
+    remove() {},
+  });
+  Object.defineProperty(document, 'head', {
+    value: {
+      querySelectorAll: () => [],
+      appendChild(el: { rel: string; href: string; nonce?: string; fetchPriority?: string }) {
+        appendedLinks.push(el);
+      },
+    },
+    configurable: true,
+  });
+  globalThis.fetch = async () => new Response(JSON.stringify({ path: '/mod', chain: [] }), {
+    headers: {
+      'content-type': 'application/json',
+      link: '</chunks/mod.js>; rel=modulepreload',
+    },
+    status: 200,
+  });
+
+  try {
+    const prepared = prepareRoutePreload();
+    focusIn?.(focusEvent('/mod'));
+    const raw = await prepared.take('/mod', '');
+    assert.ok(raw);
+    assert.equal(appendedLinks.length, 1);
+    assert.equal(appendedLinks[0].rel, 'modulepreload');
+    assert.equal(appendedLinks[0].nonce, 'meta-csp-99');
+    prepared.destroy();
+  } finally {
+    (document as unknown as { createElement: typeof origCreateElement }).createElement = origCreateElement;
+    Object.defineProperty(document, 'head', { value: origHead, configurable: true });
+  }
+});
+
+function focusEvent(pathname: string, focusVisible?: boolean): FocusEvent {
+  const anchor: Record<string, unknown> = {
     getAttribute: (name: string) => name === 'href' ? pathname : null,
     origin: location.origin,
     pathname,
     search: '',
     tagName: 'A',
   };
+  if (focusVisible !== undefined) {
+    anchor.matches = (selector: string) => selector === ':focus-visible' && focusVisible;
+  }
   return {
     composedPath: () => [anchor],
   } as unknown as FocusEvent;

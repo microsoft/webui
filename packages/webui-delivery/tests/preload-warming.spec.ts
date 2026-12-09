@@ -270,7 +270,7 @@ async function mountWarmFixture(page: Page, rttMs = 50): Promise<{
         body: `<!doctype html><html><head>
           <link rel="stylesheet" href="/w/page-a.css" data-webui-resource="page-a" data-webui-strategy="link">
         </head><body>
-          <nav><a href="/w/a">A</a> <a href="/w/b">B</a> <a href="/w/c">C</a></nav>
+          <nav><a href="/w/a">A</a> <a href="/w/c">C</a> <a href="/w/b">B</a></nav>
           <webui-route data-ri="0" path="/w/a" component="page-a" exact active>
             <page-a><span class="probe">Page A</span><island-probe id="ssr-island"><span>SSR</span></island-probe></page-a>
           </webui-route>
@@ -394,9 +394,10 @@ test('hover (pointermove) prewarms partial, CSS, JS module, and eager lazy pack 
 test('keyboard focus (focusin) prewarms partial, CSS, and JS module before Enter with 0 post-activation RTTs', async ({ page }) => {
   const { requests, markAfter } = await mountWarmFixture(page, 60);
 
-  // Move keyboard focus directly onto link C (no mouse pointermove).
-  const linkC = page.getByRole('link', { name: 'C', exact: true });
-  await linkC.focus();
+  // Navigate from A (current route, skipped) to C using real keyboard Tab (:focus-visible).
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('link', { name: 'C', exact: true })).toBeFocused();
   await expect.poll(() =>
     requests.filter(r => r.phase === 'before').map(r => r.path).sort(),
   ).toEqual([
@@ -430,6 +431,20 @@ test('keyboard focus (focusin) prewarms partial, CSS, and JS module before Enter
     afterActivateRequests: afterActivate.length,
     enterToPaintMs,
   }));
+});
+
+test.describe('touch tap without hover', () => {
+  test.use({ hasTouch: true });
+
+  test('touch tap does not trigger duplicate focusin preload before navigation', async ({ page }) => {
+    const { requests, markAfter } = await mountWarmFixture(page, 60);
+    markAfter();
+    await page.getByRole('link', { name: 'C', exact: true }).tap();
+    await expect(page.locator('page-c .probe')).toHaveCSS('color', 'rgb(128, 0, 128)');
+
+    const cPartials = requests.filter(r => r.path === '/w/c');
+    expect(cPartials).toHaveLength(1);
+  });
 });
 
 test('cold navigation without hover/focus pays chained post-click RTTs (control comparison)', async ({ page }) => {

@@ -13,6 +13,7 @@ import {
   pointerPreloadPath,
   appendWarmLink,
   resolveAssetUrl,
+  warmFromLinkHeader,
   type TrackedWarmLink,
 } from './preload-path.js';
 import { PreparedRoutePreload, type PreparedRoutePreloadOptions } from './prepared-preload.js';
@@ -77,6 +78,7 @@ export interface PreloadContext {
     requestPath: string,
     signal: AbortSignal,
     speculative: boolean,
+    onResponse?: (response: Response) => void,
   ): Promise<StreamingPartialResponse | null>;
 }
 
@@ -115,7 +117,7 @@ export function setupPreloadListeners(ctx: PreloadContext): () => void {
   // as registerTemplatesAndStyles() announces newly delivered templates — in
   // parallel with stylesheet readiness rather than waiting behind it.
   const onTemplatesRegistered = (event: Event): void => {
-    if (!preloadController || preloadController.signal.aborted) return;
+    if (!preloadPath || !preloadController || preloadController.signal.aborted) return;
     const templates = (event as CustomEvent<{ templates?: Record<string, unknown> }>)
       .detail?.templates;
     if (!templates) return;
@@ -136,7 +138,11 @@ export function setupPreloadListeners(ctx: PreloadContext): () => void {
     preloadPath = requestPath;
     const gen = ++preloadGeneration;
 
-    ctx.fetchPartial(requestPath, controller.signal, true)
+    ctx.fetchPartial(requestPath, controller.signal, true, response => {
+      if (gen === preloadGeneration && !controller.signal.aborted) {
+        warmFromLinkHeader(response, warmLinks, releaseWarmLink);
+      }
+    })
       .then(async data => {
         // Only cache if this is still the latest preload request
         if (data && gen === preloadGeneration && !controller.signal.aborted) {
@@ -158,7 +164,10 @@ export function setupPreloadListeners(ctx: PreloadContext): () => void {
       })
       .catch(noop) // Speculative — silently discard errors
       .finally(() => {
-        if (gen === preloadGeneration) preloadPath = null;
+        if (gen === preloadGeneration) {
+          preloadPath = null;
+          preloadController = null;
+        }
       });
   };
 
@@ -275,8 +284,8 @@ function warmRouteLazyPacks(
   warmLinks: Map<string, TrackedWarmLink>,
   releaseWarmLink: (key: string) => void,
 ): void {
+  if ((navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
   const prefetchLazy = window.__webuiPrefetchLazy;
-  const saveData = (navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
   for (let i = 0; i < roots.length; i++) {
     const meta = (delivered?.[roots[i]] ?? registry?.[roots[i]]) as PreloadTemplateMeta | undefined;
     if (!meta?.lp) continue;
@@ -291,8 +300,7 @@ function warmRouteLazyPacks(
       for (let c = 0; c < conds.length; c++) {
         const region = conds[c][1];
         const trigger = conds[c][3];
-        if (typeof region !== 'string') continue;
-        if (trigger !== 3 && (trigger !== 2 || saveData)) continue;
+        if (typeof region !== 'string' || (trigger !== 3 && trigger !== 2)) continue;
         const url = meta.lp[region];
         if (!url || registry?.[region]) continue;
         const styles = meta.lc?.[region];

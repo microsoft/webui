@@ -485,12 +485,14 @@ export function prefetchRegions(template: TemplateMeta | undefined, path?: strin
 
 /**
  * Speculatively warm eager and idle lazy regions of an incoming route template
- * at low priority. Demand (`4`) and owner-intent (`1`) regions stay deferred.
+ * at low priority. Honors Save-Data and released-region guards matching `arm()`,
+ * while allowing resident regions through so `load()` can warm unloaded scripts
+ * without refetching their pack. Demand (`4`) and owner-intent (`1`) stay deferred.
  */
-export function warmTemplatePacks(template: TemplateMeta | undefined): void {
-  const saveData = (navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
-  regions(template, (_block, [, region, , trigger], url, styles) => {
-    if ((trigger === EAGER || (trigger === 2 && !saveData)) && !resolve(region as string)) {
+export function warmTemplatePacks(template: unknown): void {
+  if ((navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
+  regions(template as TemplateMeta | undefined, (_block, [, region, , trigger], url, styles) => {
+    if ((trigger === EAGER || trigger === 2) && !released.has(region as string)) {
       prefetch(region as string, url, styles, true);
     }
   });

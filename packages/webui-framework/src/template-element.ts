@@ -563,7 +563,7 @@ export class TemplateElement extends HTMLElement {
    * mount to avoid double-fetching immediately after SSR hydration.
    */
   get $hydratedFromSSR(): boolean {
-    return !!(this.$ssr || this.$deferredSSR);
+    return !!this.$ssr;
   }
 
   /** Internal single-key state hook used by compiled parent-to-child bindings. */
@@ -604,8 +604,7 @@ export class TemplateElement extends HTMLElement {
     // invoking connectedCallback(). Preserve the same marker-driven dormant
     // state those roots would have entered while connected before activation.
     if (!this.$deferredSSR && this.hasAttribute(STREAMED_HOST_ATTR)) {
-      this.$deferredSSR = true;
-      this.$ready = true;
+      this.$ssr = this.$deferredSSR = this.$ready = true;
     }
     if (!this.$deferredSSR) return ACTIVATION_ACTIVATED;
     // Report missing metadata explicitly. A silent no-op would let the
@@ -644,6 +643,7 @@ export class TemplateElement extends HTMLElement {
   [STREAMING_BOUNDARY_ABANDON](): void {
     clearAncestorDeferral(this);
     abandonDeferredDescendants(this);
+    if (!this.$mountPhase) this.$ssr = false;
     this.$deferredSSR = false;
     this.$activatingDeferredSSR = false;
     this.$ready = false;
@@ -695,8 +695,7 @@ export class TemplateElement extends HTMLElement {
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
-      this.$deferredSSR = true;
-      this.$ready = true;
+      this.$ssr = this.$deferredSSR = this.$ready = true;
       if (resumeStreamingRoot?.(this)) return;
       this.$didDeferSSRHydration();
       return;

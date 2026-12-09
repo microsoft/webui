@@ -2143,7 +2143,28 @@ describe('$hydratedFromSSR hydration-origin flag', () => {
     assert.equal(el.$hydratedFromSSR, true, 'remains true after boundary activation');
     assert.deepEqual(seen, [true]);
 
-    // 2. Fatal abandon before mount resets deferred flag cleanly
+    // 2. Destroying a streamed host before boundary commit preserves sticky SSR origin
+    const destroyedEarly = new StreamedEl();
+    const destroyedEarlyRaw = destroyedEarly as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      setAttribute(name: string, value: string): void;
+      $deferredSSR: boolean;
+    };
+    destroyedEarlyRaw.tagName = tag.toUpperCase();
+    destroyedEarlyRaw.setAttribute('data-ws', '');
+    destroyedEarlyRaw.isConnected = true;
+    destroyedEarly.connectedCallback();
+    assert.equal(destroyedEarly.$hydratedFromSSR, true);
+    destroyedEarly.$destroy();
+    assert.equal(destroyedEarlyRaw.$deferredSSR, false);
+    assert.equal(
+      destroyedEarly.$hydratedFromSSR,
+      true,
+      'sticky SSR origin must survive $destroy() before boundary commit',
+    );
+
+    // 3. Fatal abandon before mount resets deferred flag cleanly
     const abandoned = new StreamedEl();
     const abandonedRaw = abandoned as unknown as {
       tagName: string;

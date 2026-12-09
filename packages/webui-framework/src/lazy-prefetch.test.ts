@@ -493,7 +493,7 @@ test('warmTemplatePacks warms eager and idle regions at low priority without tou
     ]);
     await tick();
 
-    // Respect saveData for idle regions while still warming eager regions.
+    // Respect saveData for BOTH eager and idle regions, matching arm() and specs/client-delivery.md.
     const saved = owner('route-warm-save', [[0, 3], [1, 2]]);
     const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     Object.defineProperty(globalThis, 'navigator', {
@@ -504,12 +504,64 @@ test('warmTemplatePacks warms eager and idle regions at low priority without tou
       runtime.warmTemplatePacks(saved);
       assert.deepEqual(
         requests.filter(r => r.url.includes('route-warm-save')),
-        [{ url: pack('route-warm-save', 0), priority: 'low' }],
+        [],
+        'Save-Data must suppress both eager and idle speculative warming',
       );
       await tick();
     } finally {
       if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
       else Reflect.deleteProperty(globalThis, 'navigator');
+    }
+
+    // Resident eager/idle regions skip refetching the pack while still warming unloaded scripts.
+    const residentId = region('route-warm-resident', 0);
+    let residentScriptLoads = 0;
+    registerGeneratedLazyScripts(
+      { [residentId]: ['warm-resident-child'] },
+      { 'warm-resident-child': async () => { residentScriptLoads++; } },
+    );
+    (browser.__webui.templates ??= {})[residentId] = { v: 7, f: residentId, o: 'route-warm-resident', h: '' };
+    const residentMeta = owner('route-warm-resident', [[0, 3]]);
+    runtime.warmTemplatePacks(residentMeta);
+    await tick();
+    assert.equal(residentScriptLoads, 1, 'resident region should still warm unloaded generated scripts');
+    assert.deepEqual(
+      requests.filter(r => r.url.includes('route-warm-resident')),
+      [],
+      'resident region must not refetch its pack JSON',
+    );
+
+    // Released regions are skipped rather than revived or refetched.
+    const releasedId = region('route-warm-released', 0);
+    const releasedRequests: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => {
+      releasedRequests.push(url);
+      return new Response(JSON.stringify({
+        type: 'webui-pack',
+        version: 1,
+        fragment: releasedId,
+        templates: { [releasedId]: { v: 7, f: releasedId, o: 'route-warm-released', h: '' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    try {
+      await runtime.load(releasedId, pack('route-warm-released', 0), 'high');
+      const binding = { instance: {} } as unknown as CondBinding;
+      runtime.opened(releasedId, binding);
+      binding.instance = null;
+      runtime.disposed();
+      runIdle();
+      releasedRequests.length = 0;
+      runtime.warmTemplatePacks(owner('route-warm-released', [[0, 3]]));
+      await tick();
+      assert.deepEqual(releasedRequests, [], 'released region must not be refetched');
+      assert.equal(
+        browser.__webui.templates?.[releasedId],
+        undefined,
+        'released region must not be revived by warmTemplatePacks',
+      );
+    } finally {
+      globalThis.fetch = origFetch;
     }
   } finally {
     delete target.__webuiPreloadStyles;

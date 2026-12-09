@@ -312,7 +312,7 @@ keyboard (skipping `download`, non-`_self` targets, `#hash` links, external
 origins, and `excludePaths`). When a speculative partial arrives, `routePreload`
 proactively warms the destination route's non-resident Link CSS at low priority
 (without applying it to the visible page), eager and idle `<if lazy>` template
-packs, and lazy route component JS modules from `loaders` — without mounting
+packs, and lazy route component JS modules from `loaders`, without mounting
 elements or running `static loader()`. Moving hover or focus to another link
 cancels the previous preload. It is opt-in and tree-shaken out of applications
 that do not select `routePreload()`.
