@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 import {
+  adoptPreparedSheets,
   adoptPromotedComponentLinks,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
@@ -11,6 +12,7 @@ import {
   isSettledNativeComponentLink,
   performanceNow,
   listenLink,
+  supportsConstructableStylesheets,
 } from './link-styles.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
 import { resolveAsset } from '../asset-base.js';
@@ -203,10 +205,9 @@ function styleGlobal(owner: Document): WebUIStyleGlobal | undefined {
 
 /** Read the owning document's configured CSP nonce for dynamic resources. */
 function readNonce(owner: Document): string {
-  const nonce = styleGlobal(owner)?.nonce;
-  if (nonce) return nonce;
-  const meta = owner.querySelector<HTMLMetaElement>('meta[name="webui-nonce"]');
-  return meta?.content ?? '';
+  return styleGlobal(owner)?.nonce ||
+    owner.querySelector<HTMLMetaElement>('meta[name="webui-nonce"]')?.content ||
+    '';
 }
 
 function hasCompactId(ids: CompactIds, id: string): boolean {
@@ -389,19 +390,22 @@ function appendLinkResource(
   return insertMarker(parent, link, id, 'link', before);
 }
 
-function harvestInlineStyles(roots: ArrayLike<Node>, catalog: DocumentCatalog): void {
+function harvestInlineStyles(roots: ArrayLike<Node | null>, catalog: DocumentCatalog): void {
   const stack: ParentNode[] = [];
-  for (let i = roots.length - 1; i >= 0; i--) {
-    if (roots[i].nodeType === 1) stack.push(roots[i] as Element);
+  for (let i = 0; i < roots.length; i++) {
+    const r = roots[i];
+    if (r?.nodeType === 1) stack.push(r as Element);
   }
   for (let node: ParentNode | undefined; catalog.pendingInline && (node = stack.pop()); ) {
-    if ((node as Element).localName === 'style' && (node as Element).getAttribute('data-webui-strategy') === 'style') {
-      const id = (node as Element).getAttribute('data-webui-resource');
-      if (id !== null) resolveInlineStyle(catalog, id, node.textContent ?? '');
+    const el = node as Element;
+    if (el.localName === 'style') {
+      const id = el.getAttribute('data-webui-resource');
+      if (id !== null && el.getAttribute('data-webui-strategy') === 'style') {
+        resolveInlineStyle(catalog, id, el.textContent ?? '');
+      }
     }
     for (let c = node.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
-    const s = (node as Element).shadowRoot;
-    if (s?.nodeType === 11 && 'host' in s) stack.push(s);
+    if (el.shadowRoot) stack.push(el.shadowRoot);
   }
 }
 
@@ -421,10 +425,32 @@ function resolveStyleCss(
   resource: { kind: 'style'; css: string | null },
   owner: Document,
 ): string {
-  if (resource.css === null && owner.head) harvestInlineStyles(owner.head.children, catalog);
-  if (resource.css === null && owner.body) harvestInlineStyles([owner.body], catalog);
+  if (resource.css === null) harvestInlineStyles([owner.body, owner.head], catalog);
   if (resource.css === null) throw new Error(`[WebUI] Missing component style resource "${id}".`);
   return resource.css;
+}
+
+/** Promote an inline style resource once into a per-Document shared CSSStyleSheet. */
+function promoteInlineStyle(
+  catalog: DocumentCatalog,
+  id: string,
+  resource: Extract<ComponentStyleResource, { kind: 'style' }>,
+  owner: Document,
+): CSSStyleSheet | undefined {
+  if (resource.sheet !== undefined) return resource.sheet || undefined;
+  if (!supportsConstructableStylesheets()) return undefined;
+  const css = resolveStyleCss(catalog, id, resource, owner);
+  if (!/@import\b/i.test(css)) {
+    try {
+      const sheet = new ((owner.defaultView as typeof globalThis | null)?.CSSStyleSheet ?? CSSStyleSheet)();
+      sheet.replaceSync(css);
+      return (resource.sheet = sheet);
+    } catch {
+      // Fall through to mark unpromotable and keep the <style> fallback.
+    }
+  }
+  resource.sheet = false;
+  return undefined;
 }
 
 function appendResource(
@@ -602,14 +628,16 @@ function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCat
 }
 
 /**
- * Adopt shared sheets for every Link resource a ShadowRoot closure still needs.
+ * Adopt shared sheets for every Link or inline Style resource a ShadowRoot
+ * closure still needs.
  *
- * Applies only when earlier roots mounted all of them and each shared sheet
- * exists or can be promoted from a loaded link. Any other pending element
- * resource keeps the native install path, so cascade order and the native-link
- * fallback stay exactly as they were.
+ * For Link resources, applies only when earlier roots mounted all of them and
+ * each shared sheet exists or can be promoted from a loaded link. For Style
+ * resources, promotes each resource once per Document via `CSSStyleSheet` and
+ * adopts the shared sheets in closure order. Any unpromotable resource falls
+ * back cleanly to the native element install path.
  */
-function adoptPromotedLinkClosure(
+function adoptPromotedClosure(
   target: ShadowRoot,
   catalog: DocumentCatalog,
   closure: readonly string[],
@@ -618,15 +646,23 @@ function adoptPromotedLinkClosure(
 ): boolean {
   let ids: string[] | undefined;
   let hrefs: string[] | undefined;
+  let sheets: CSSStyleSheet[] | undefined;
   let covered: Set<string> | undefined;
   for (let i = 0; i < closure.length; i++) {
     const id = closure[i];
     if (hasCompactId(state.installed, id) || covered?.has(id)) continue;
     const resource = catalog.resources.get(id);
     if (!resource || resource.kind === 'module') continue;
-    if (resource.kind !== 'link') return false;
+    if (resource.kind === 'link') {
+      if (sheets) return false;
+      (hrefs ??= []).push(resolveAsset(resource.href, target.ownerDocument, resource));
+    } else {
+      if (hrefs) return false;
+      const sheet = promoteInlineStyle(catalog, id, resource, target.ownerDocument);
+      if (!sheet) return false;
+      (sheets ??= []).push(sheet);
+    }
     (ids ??= []).push(id);
-    (hrefs ??= []).push(resolveAsset(resource.href, target.ownerDocument, resource));
     // Mirror element installation: a bundle's members count as installed for
     // the rest of this closure.
     const members = resource.members;
@@ -634,7 +670,10 @@ function adoptPromotedLinkClosure(
     covered ??= new Set();
     for (let m = 0; m < members.length; m++) covered.add(members[m]);
   }
-  if (!ids || !hrefs || !adoptPromotedComponentLinks(target, hrefs, flags)) return false;
+  if (!ids) return false;
+  if (hrefs ? !adoptPromotedComponentLinks(target, hrefs, flags) : !adoptPreparedSheets(target, sheets!, flags)) {
+    return false;
+  }
   for (let i = 0; i < ids.length; i++) {
     const resource = catalog.resources.get(ids[i]);
     if (resource) markResourceInstalled(state, ids[i], resource);
@@ -825,7 +864,10 @@ function tryInstallFreshStyle(
 ): boolean {
   let unsettledLink: HTMLLinkElement | undefined;
   if (resource.kind === 'style') {
-    appendResource(target, catalog, id, resource);
+    const sheet = promoteInlineStyle(catalog, id, resource, target.ownerDocument);
+    if (!sheet || !adoptPreparedSheets(target, [sheet], flags)) {
+      appendResource(target, catalog, id, resource);
+    }
   } else if (resource.kind === 'link' && !resource.members) {
     const owner = target.ownerDocument;
     const href = resolveAsset(resource.href, owner, resource);
@@ -912,7 +954,7 @@ function installStyles(
       host !== undefined &&
       !isDocument(target) &&
       markers === undefined &&
-      adoptPromotedLinkClosure(target, catalog, closure, state, flags);
+      adoptPromotedClosure(target, catalog, closure, state, flags);
     if (!adopted) {
       linkElements = [];
       const linkStartedAt = performanceNow();

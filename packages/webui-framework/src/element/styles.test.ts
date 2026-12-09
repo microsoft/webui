@@ -67,6 +67,10 @@ class FakeElement extends EventTarget {
     return this.parent;
   }
 
+  get nextElementSibling(): FakeElement | null {
+    return this.parent?.nextSiblingOf(this) ?? null;
+  }
+
   removeAttribute(name: string): void {
     this.attributes.delete(name);
   }
@@ -90,6 +94,15 @@ class FakeParent {
   /** Mirrors the DOM property, which reading must not count as a scan. */
   get childElementCount(): number {
     return this.childElements.length;
+  }
+
+  get firstElementChild(): FakeElement | null {
+    return this.childElements[0] ?? null;
+  }
+
+  nextSiblingOf(child: FakeElement): FakeElement | null {
+    const index = this.childElements.indexOf(child);
+    return index >= 0 ? this.childElements[index + 1] ?? null : null;
   }
 
   querySelectorAll(): FakeElement[] {
@@ -131,7 +144,7 @@ class FakeParent {
 }
 
 function fakeDocument(globalNonce = '', metaNonce = ''): Document {
-  const head = new FakeParent();
+  const head = Object.assign(new FakeParent(), { nodeType: 1, localName: 'head' });
   return {
     nodeType: 9,
     head,
@@ -1589,5 +1602,206 @@ describe('inline style dedup harvesting', () => {
     const children = (dynamicRoot as unknown as FakeParent).children;
     assert.equal(children.length, 1);
     assert.equal(children[0].textContent, '.light{color:navy}');
+  });
+});
+
+describe('inline style CSSStyleSheet promotion', () => {
+  function withInlineConstructableSheets(
+    run: (counts: { replaceSync: number }) => void,
+    onReplace?: (css: string) => void,
+  ): void {
+    const counts = { replaceSync: 0 };
+    class CountingSheet {
+      cssText = '';
+      replaceSync(css: string): void {
+        counts.replaceSync += 1;
+        onReplace?.(css);
+        this.cssText = css;
+      }
+    }
+    const previous = new Map<string, PropertyDescriptor | undefined>();
+    const define = (name: string, value: unknown): void => {
+      previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+      Object.defineProperty(globalThis, name, { configurable: true, value, writable: true });
+    };
+    const fakeShadowCtor = function FakeShadowRootCtor() {};
+    Object.defineProperty(fakeShadowCtor.prototype, 'adoptedStyleSheets', {
+      configurable: true,
+      value: [],
+      writable: true,
+    });
+    define('CSSStyleSheet', CountingSheet);
+    define('ShadowRoot', fakeShadowCtor);
+    define('document', { adoptedStyleSheets: [] });
+    try {
+      run(counts);
+    } finally {
+      for (const [name, descriptor] of previous) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+    }
+  }
+
+  test('promotes css:style once per Document and shares the CSSStyleSheet across dynamic ShadowRoots', () => {
+    withInlineConstructableSheets((counts) => {
+      const doc = fakeDocument();
+      const host = {} as HTMLElement;
+      registerComponentStyles({
+        version: 1,
+        strategy: 'style',
+        resources: { card: { kind: 'style', css: ':host{color:teal}' } },
+        closures: { card: ['card'] },
+      }, doc);
+
+      const first = fakeShadow(doc);
+      Object.defineProperty(first, 'firstChild', { get: () => null });
+      installMountedComponentStyles('card', first, host, COMPONENT_ROOT_FRESH);
+      assert.equal((first as unknown as FakeParent).children.length, 0);
+      assert.equal(first.adoptedStyleSheets.length, 1);
+      assert.equal((first.adoptedStyleSheets[0] as unknown as { cssText: string }).cssText, ':host{color:teal}');
+      assert.equal(counts.replaceSync, 1);
+
+      const second = fakeShadow(doc);
+      Object.defineProperty(second, 'firstChild', { get: () => null });
+      installMountedComponentStyles('card', second, host, COMPONENT_ROOT_FRESH);
+      assert.equal((second as unknown as FakeParent).children.length, 0);
+      assert.equal(second.adoptedStyleSheets.length, 1);
+      assert.equal(second.adoptedStyleSheets[0], first.adoptedStyleSheets[0]);
+      assert.equal(counts.replaceSync, 1, 'second mount reuses the cached CSSStyleSheet');
+    });
+  });
+
+  test('harvests css:null from SSR marker and promotes it to a shared CSSStyleSheet for dynamic mounts', () => {
+    withInlineConstructableSheets((counts) => {
+      const doc = fakeDocument();
+      const host = {} as HTMLElement;
+      const ssrRoot = fakeShadow(doc);
+      const styleEl = new FakeElement('style');
+      styleEl.setAttribute('data-webui-resource', 'card');
+      styleEl.setAttribute('data-webui-strategy', 'style');
+      styleEl.textContent = ':host{display:grid}';
+      (ssrRoot as unknown as FakeParent).appendNested(styleEl);
+
+      registerComponentStyles({
+        version: 1,
+        strategy: 'style',
+        resources: { card: { kind: 'style', css: null } },
+        closures: { card: ['card'] },
+      }, doc);
+
+      installMountedComponentStyles('card', ssrRoot, host, 0);
+      assert.equal(counts.replaceSync, 0, 'SSR root keeps its SSR <style> without constructing a sheet');
+
+      const dynamic = fakeShadow(doc);
+      Object.defineProperty(dynamic, 'firstChild', { get: () => null });
+      installMountedComponentStyles('card', dynamic, host, COMPONENT_ROOT_FRESH);
+      assert.equal((dynamic as unknown as FakeParent).children.length, 0);
+      assert.equal(dynamic.adoptedStyleSheets.length, 1);
+      assert.equal((dynamic.adoptedStyleSheets[0] as unknown as { cssText: string }).cssText, ':host{display:grid}');
+      assert.equal(counts.replaceSync, 1);
+    });
+  });
+
+  test('promotes multi-resource closures in closure order and shares sheets across roots', () => {
+    withInlineConstructableSheets((counts) => {
+      const doc = fakeDocument();
+      const host = {} as HTMLElement;
+      registerComponentStyles({
+        version: 1,
+        strategy: 'style',
+        resources: {
+          base: { kind: 'style', css: ':host{margin:0}' },
+          card: { kind: 'style', css: ':host{color:coral}' },
+        },
+        closures: { card: ['base', 'card'] },
+      }, doc);
+
+      const first = fakeShadow(doc);
+      installMountedComponentStyles('card', first, host, COMPONENT_ROOT_FRESH);
+      assert.equal((first as unknown as FakeParent).children.length, 0);
+      assert.equal(first.adoptedStyleSheets.length, 2);
+      assert.deepEqual(
+        first.adoptedStyleSheets.map(s => (s as unknown as { cssText: string }).cssText),
+        [':host{margin:0}', ':host{color:coral}'],
+      );
+      assert.equal(counts.replaceSync, 2);
+
+      const second = fakeShadow(doc);
+      installMountedComponentStyles('card', second, host, COMPONENT_ROOT_FRESH);
+      assert.equal((second as unknown as FakeParent).children.length, 0);
+      assert.equal(second.adoptedStyleSheets[0], first.adoptedStyleSheets[0]);
+      assert.equal(second.adoptedStyleSheets[1], first.adoptedStyleSheets[1]);
+      assert.equal(counts.replaceSync, 2);
+    });
+  });
+
+  test('falls back to <style> and caches unpromotable state for @import CSS and replaceSync errors', () => {
+    withInlineConstructableSheets((counts) => {
+      const doc = fakeDocument();
+      const host = {} as HTMLElement;
+      registerComponentStyles({
+        version: 1,
+        strategy: 'style',
+        resources: {
+          imported: { kind: 'style', css: '@import url("/extra.css"); :host{color:red}' },
+          broken: { kind: 'style', css: 'THROW_ME' },
+        },
+        closures: { imported: ['imported'], broken: ['broken'] },
+      }, doc);
+
+      const r1 = fakeShadow(doc);
+      Object.defineProperty(r1, 'firstChild', { get: () => null });
+      installMountedComponentStyles('imported', r1, host, COMPONENT_ROOT_FRESH);
+      assert.equal(r1.adoptedStyleSheets.length, 0);
+      assert.equal((r1 as unknown as FakeParent).children.length, 1);
+      assert.equal(counts.replaceSync, 0, '@import skips replaceSync');
+
+      const b1 = fakeShadow(doc);
+      Object.defineProperty(b1, 'firstChild', { get: () => null });
+      installMountedComponentStyles('broken', b1, host, COMPONENT_ROOT_FRESH);
+      assert.equal(b1.adoptedStyleSheets.length, 0);
+      assert.equal((b1 as unknown as FakeParent).children.length, 1);
+      assert.equal(counts.replaceSync, 1);
+
+      const b2 = fakeShadow(doc);
+      Object.defineProperty(b2, 'firstChild', { get: () => null });
+      installMountedComponentStyles('broken', b2, host, COMPONENT_ROOT_FRESH);
+      assert.equal((b2 as unknown as FakeParent).children.length, 1);
+      assert.equal(counts.replaceSync, 1, 'cached failure avoids retrying replaceSync');
+    }, (css) => {
+      if (css === 'THROW_ME') throw new Error('blocked');
+    });
+  });
+
+  test('keeps Light DOM document targets on <style> and isolates promoted sheets per Document', () => {
+    withInlineConstructableSheets((counts) => {
+      const doc1 = fakeDocument();
+      const doc2 = fakeDocument();
+      const host = {} as HTMLElement;
+      const payload: ComponentStyles = {
+        version: 1,
+        strategy: 'style',
+        resources: { card: { kind: 'style', css: '.card{padding:4px}' } },
+        closures: { card: ['card'] },
+      };
+      registerComponentStyles(payload, doc1);
+      registerComponentStyles(payload, doc2);
+
+      // Light DOM always uses <style> in <head>.
+      installMountedComponentStyles('card', doc1, host, 0);
+      assert.equal((doc1.head as unknown as FakeParent).children.length, 1);
+      assert.equal(counts.replaceSync, 0);
+
+      // Separate Documents get distinct CSSStyleSheet instances.
+      const s1 = fakeShadow(doc1);
+      const s2 = fakeShadow(doc2);
+      Object.defineProperty(s1, 'firstChild', { get: () => null });
+      Object.defineProperty(s2, 'firstChild', { get: () => null });
+      installMountedComponentStyles('card', s1, host, COMPONENT_ROOT_FRESH);
+      installMountedComponentStyles('card', s2, host, COMPONENT_ROOT_FRESH);
+      assert.equal(counts.replaceSync, 2);
+      assert.notEqual(s1.adoptedStyleSheets[0], s2.adoptedStyleSheets[0]);
+    });
   });
 });

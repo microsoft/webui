@@ -176,7 +176,7 @@ test('normal bootstrap includes styling once and keeps optional coordinators sep
     'form.js', 'route-links.js', 'router-core.js',
   ]);
   for (const [encoding, bytes, limit] of [
-    ['raw', core.initialBytes, 89_350], ['gzip', core.initialGzip, 30_550],
+    ['raw', core.initialBytes, 89_350], ['gzip', core.initialGzip, 30_150],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
