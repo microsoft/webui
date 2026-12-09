@@ -20,9 +20,11 @@ const PACKAGE_ENTRY = pathToFileURL(
   path.resolve("dist", "index.js")
 ).href;
 const BUILD_ENTRY = pathToFileURL(path.resolve("dist", "build.js")).href;
+const CHUNKS_ENTRY = pathToFileURL(path.resolve("dist", "chunks.js")).href;
 
 test("compiler export uses the explicit build.js entry", async () => {
   assert.equal(import.meta.resolve("@microsoft/webui/build.js"), BUILD_ENTRY);
+  assert.equal(import.meta.resolve("@microsoft/webui/chunks.js"), CHUNKS_ENTRY);
   const obsoleteEntry = "@microsoft/webui/build";
   await assert.rejects(import(obsoleteEntry), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
 });
@@ -140,6 +142,7 @@ test("runtime and compiler imports load only their own native binaries", t => {
     };
     const runtime = await import(${JSON.stringify(PACKAGE_ENTRY)});
     const compiler = await import(${JSON.stringify(BUILD_ENTRY)});
+    const chunks = await import(${JSON.stringify(CHUNKS_ENTRY)});
     assert.deepEqual(loaded, []);
     assert.equal(runtime.partialContentType('application/x-ndjson, application/json'), 'application/json');
     assert.equal(runtime.partialContentType('application/x-ndjson, application/json;q=0'), null);
@@ -160,7 +163,20 @@ test("runtime and compiler imports load only their own native binaries", t => {
     assert.equal('build' in runtime, false);
     assert.equal('compileProjection' in runtime, false);
     assert.equal('Protocol' in compiler, false);
-    assert.deepEqual(Object.keys(compiler).sort(), ['build', 'compileProjection', 'prepareBuild']);
+    assert.deepEqual(Object.keys(compiler).sort(), [
+      'build',
+      'compileProjection',
+      'createAdvancedChunks',
+      'createManualChunks',
+      'prepareBuild',
+    ]);
+    assert.deepEqual(Object.keys(chunks).sort(), [
+      'createAdvancedChunks',
+      'createManualChunks',
+    ]);
+    assert.equal(typeof chunks.createManualChunks([]), 'function');
+    assert.deepEqual(chunks.createAdvancedChunks([]), { groups: [] });
+    assert.deepEqual(loaded, []);
   `;
   const scenarios = [
     {

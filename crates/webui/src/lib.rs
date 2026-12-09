@@ -20,11 +20,13 @@
 //! println!("Built {} fragments in {:?}", result.stats.fragment_count, result.stats.duration);
 //! ```
 
+mod chunk_groups;
 mod chunking;
 pub mod component_asset_output;
 mod component_assets;
 mod error;
 mod external_projection;
+mod lazy_defeats;
 mod lazy_report;
 mod lazy_scripts;
 mod module_preload;
@@ -35,6 +37,7 @@ mod source_projection;
 pub mod streaming;
 mod style_bundle;
 
+pub use chunk_groups::{ChunkGroup, ChunkGroupComponent, ChunkGroupKind};
 pub use component_assets::{render_component_assets, ComponentAssetFile, ComponentAssetGraph};
 pub use error::WebUIError;
 pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
@@ -45,6 +48,7 @@ pub use webui_handler::lazy_packs::{
     LazyPackFile, LazyScript, LazyTrigger, LAZY_SCRIPTS_DECLARATION, LAZY_SCRIPTS_MODULE,
     PACK_OUTPUT_DIR,
 };
+pub use webui_parser::codes::LAZY_STATIC_IMPORT_DEFEAT;
 pub use webui_parser::component_modules::validate_component_module;
 pub use webui_protocol::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 
@@ -434,6 +438,9 @@ pub struct BuildResult {
     /// introduces. Write both files to [`BuildOptions::modules_out`] and import
     /// the module from the application entry through the bundler.
     pub lazy_scripts_module: Option<GeneratedModule>,
+    /// Bundler-agnostic route and lazy-pack component groups derived from the
+    /// compiled fragment graph without crossing `<if lazy>` boundaries.
+    pub chunk_groups: Vec<ChunkGroup>,
     /// Component client template payloads.
     /// Includes templates for all components encountered during parsing,
     /// including route-referenced components.
@@ -586,6 +593,7 @@ struct RawBuildOutput {
     component_count: usize,
     token_count: usize,
     module_entry_srcs: Vec<String>,
+    all_module_entry_srcs: Vec<String>,
 }
 
 /// Internal build logic shared by `build()` and `build_to_disk()`.
@@ -709,6 +717,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     // Read before synthetic asset roots parse because module entry sources are
     // entry-local. Boundary declarations live in the fragment graph itself.
     let module_entry_srcs = parser.module_entry_srcs().to_vec();
+    let all_module_entry_srcs = parser.all_module_entry_srcs().to_vec();
 
     let synthetic_asset_fragments =
         parse_component_asset_roots(&mut parser, &options.component_asset_roots)?;
@@ -934,6 +943,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         component_count,
         token_count,
         module_entry_srcs,
+        all_module_entry_srcs,
     })
 }
 

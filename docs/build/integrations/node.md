@@ -57,8 +57,11 @@ JavaScript-only edge-runtime package.
 
 One npm package ships both native addons. Import runtime APIs (`Protocol`,
 streaming, and `inspect`) from `@microsoft/webui`. Import compiler APIs
-(`build`, `prepareBuild`, and `compileProjection`) from `@microsoft/webui/build.js`;
-the root does not export them.
+(`build`, `prepareBuild`, `compileProjection`, `createManualChunks`, and
+`createAdvancedChunks`) from `@microsoft/webui/build.js`; the root does not
+export them. Bundler configs that consume a pre-generated `--metafile` JSON can
+import `createManualChunks` and `createAdvancedChunks` directly from
+`@microsoft/webui/chunks.js` without loading any native addon.
 
 ```typescript
 import { Protocol } from '@microsoft/webui';
@@ -188,13 +191,15 @@ Bun.serve({
 | `setImmutableCacheHeaders(res, assetPath)` | Set `Cache-Control: public, max-age=31536000, immutable` on compiler-owned immutable WebUI assets; plugs into `express.static({ setHeaders })` |
 | `PARTIAL_JSON_CONTENT_TYPE`, `PARTIAL_NDJSON_CONTENT_TYPE`, `IMMUTABLE_CACHE_CONTROL` | Canonical header constants for partial responses and immutable static assets |
 
-Compiler APIs from `@microsoft/webui/build.js`:
+Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk helpers also exported standalone from `@microsoft/webui/chunks.js`):
 
 | API | Description |
 |----------|-------------|
-| `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, metafile?, warnings, stats }` |
-| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` |
+| `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, metafile?, warnings, stats }` |
+| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `lazyPackFiles`, and `lazyScriptsModule` |
 | `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
+| `createManualChunks(input, options?)` | Create a Rollup / Vite `output.manualChunks` function from WebUI `chunkGroups` without crossing `<if lazy>` boundaries |
+| `createAdvancedChunks(input, options?)` | Create a Rolldown / Vite 8 `output.codeSplitting` (or `output.advancedChunks`) config from WebUI `chunkGroups` |
 
 ### RenderOptions
 
@@ -248,6 +253,74 @@ fails; subsequent methods or getters throw. Native retained data is released
 when consumed, or when an abandoned handle is garbage-collected.
 `stats.durationMs` counts WebUI preparation and finalization, not time spent
 in your client bundler.
+
+## Route and lazy-pack chunk grouping
+
+In multi-route applications with per-component dynamic imports, default bundler
+code splitting can emit a separate chunk per component and inflate cold network
+requests. WebUI derives a bundler-agnostic `chunkGroups` manifest from your
+compiled entry, `<route>`, and `<if lazy>` graph:
+
+- Components reachable from the entry page stay in the `entry` group (kept in
+  the main entry chunk by default so startup does not gain an extra request).
+- Components exclusive to one `<route>` level coalesce into a single `route-*`
+  group; multi-route shared components coalesce by exact consumer set into
+  `shared-*` groups.
+- Components used only inside `<if lazy>` packs stay strictly isolated in
+  `lazy-*` (single pack) or `lazy-shared-*` (multiple lazy packs) groups and
+  never merge with `entry`, `route`, or eager `shared` chunks.
+
+Pass `prepared.chunkGroups`, `build().chunkGroups`, or a parsed
+`webui build --metafile` JSON directly to `createManualChunks()` (Vite /
+Rollup) or `createAdvancedChunks()` (Rolldown / Vite 8):
+
+```typescript
+// Vite / Rollup (using PreparedBuild before running Vite)
+import { prepareBuild, createManualChunks } from '@microsoft/webui/build.js';
+
+const prepared = prepareBuild({
+  appDir: './src',
+  plugin: 'webui',
+  modulesOut: './.webui',
+});
+prepared.writeModules();
+
+// vite.config.ts / programmatic vite build (Rollup 4.35+):
+export const rollupOutput = {
+  onlyExplicitManualChunks: true,
+  manualChunks: createManualChunks(prepared.chunkGroups),
+};
+```
+
+> **Rollup note:** Set `onlyExplicitManualChunks: true` alongside
+> `manualChunks` so Rollup does not implicitly pull a helper shared between
+> startup and a `<if lazy>` pack into the named lazy chunk. (`createAdvancedChunks`
+> defaults `includeDependenciesRecursively` to `false` for Rolldown / Vite 8.)
+
+```typescript
+// Rolldown / Vite 8 (zero-addon import consuming `webui build --metafile`)
+import { readFileSync } from 'node:fs';
+import { createAdvancedChunks } from '@microsoft/webui/chunks.js';
+
+const metafile = JSON.parse(readFileSync('./dist/meta.json', 'utf8'));
+
+export const rolldownOutput = {
+  codeSplitting: createAdvancedChunks(metafile, { modulesDir: './.webui' }),
+};
+```
+
+Options shared by both helpers:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `prefix` | `"webui-"` | Prefix prepended to emitted chunk names (use `""` for raw group names) |
+| `modulesDir` | `process.cwd()` | Base directory for resolving relative `component.module` entries when `file` is omitted |
+| `entryChunk` | `false` | Keep `entry` components in the main entry chunk (`false`), emit `${prefix}entry` (`true`), or name a custom chunk |
+| `groupLazyPacks` | `true` | Coalesce co-loaded components within each `<if lazy>` pack into one isolated lazy chunk; `false` leaves lazy components ungrouped while still preventing `fallback` from absorbing them |
+| `resolve` | - | Optional `(specifier, importerDir) => string \| undefined \| null` hook for custom bundler aliases; a returned ID is authoritative and skips built-in file/package resolution |
+| `conditions` | `["browser", "module", "import", "default"]` | Active `package.json` `exports` conditions used when resolving package specifiers on disk; only the first matching branch is claimed |
+| `fallback` | - | (`createManualChunks` only) Fallback callback invoked only for non-WebUI modules such as `node_modules` |
+| `includeDependenciesRecursively` | `false` | (`createAdvancedChunks` only) Passed to Rolldown group rules; defaults to `false` so route groups never pull in lazy or cross-route modules |
 
 ### Exact proof from an external bundler
 

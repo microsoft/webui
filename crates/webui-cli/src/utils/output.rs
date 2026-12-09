@@ -310,7 +310,10 @@ pub fn hint(message: &str) {
 /// blank line frames it. Projection fallback warnings are also emitted in JSON mode.
 pub fn warning_diagnostic(diag: &Diagnostic) {
     if is_json() {
-        if diag.error_code() == Some(webui::FULL_STATE_WARNING) {
+        if matches!(
+            diag.error_code(),
+            Some(webui::FULL_STATE_WARNING | webui::LAZY_STATIC_IMPORT_DEFEAT)
+        ) {
             let mut map = serde_json::Map::new();
             diagnostic_fields(&mut map, diag);
             map.insert("chain".into(), serde_json::Value::Array(Vec::new()));

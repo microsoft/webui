@@ -807,3 +807,63 @@ fn build_minify_option_minifies_css_files_and_inline_styles(
     );
     Ok(())
 }
+
+#[test]
+fn prepared_build_and_build_expose_chunk_groups_and_lazy_defeat_warnings() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let write = |rel: &str, content: &str| {
+        let full = dir.path().join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, content).unwrap();
+    };
+    write(
+        "index.html",
+        r#"<app-shell></app-shell><route path="/chats" component="chats-page" exact />"#,
+    );
+    write("app-shell/app-shell.html", "<outlet />");
+    write(
+        "app-shell/app-shell.ts",
+        "import { WebUIElement } from '@microsoft/webui-framework'; class A extends WebUIElement {} A.define('app-shell');",
+    );
+    write(
+        "chats-page/chats-page.html",
+        r#"<chat-row></chat-row><if condition="open" lazy><emoji-picker></emoji-picker></if>"#,
+    );
+    write(
+        "chats-page/chats-page.ts",
+        "import '../emoji-picker/emoji-picker';\nimport { WebUIElement, observable } from '@microsoft/webui-framework'; class C extends WebUIElement { @observable open = false; } C.define('chats-page');",
+    );
+    write("chat-row/chat-row.html", "<div>Row</div>");
+    write(
+        "chat-row/chat-row.ts",
+        "import { WebUIElement } from '@microsoft/webui-framework'; class R extends WebUIElement {} R.define('chat-row');",
+    );
+    write("emoji-picker/emoji-picker.html", "<div>Emoji</div>");
+    write(
+        "emoji-picker/emoji-picker.ts",
+        "import { WebUIElement } from '@microsoft/webui-framework'; class E extends WebUIElement {} E.define('emoji-picker');",
+    );
+
+    let mut prepared = prepare_build(projection_build_options(dir.path())).unwrap();
+    let prepared_groups = prepared.chunk_groups().unwrap();
+    let names: Vec<&str> = prepared_groups.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, ["entry", "route-chats", "lazy-chats-page-0"]);
+
+    let result = prepared
+        .finish(JsFinishBuildOptions {
+            projection_manifests: None,
+            projection_manifest_objects: None,
+        })
+        .unwrap();
+    assert_eq!(result.chunk_groups.len(), 3);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("lazy-static-import-defeat") && w.contains("<emoji-picker>")),
+        "expected lazy-static-import-defeat warning: {:?}",
+        result.warnings
+    );
+}

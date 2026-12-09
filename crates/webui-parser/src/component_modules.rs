@@ -130,6 +130,105 @@ pub fn lazy_component_without_module(tag: &str, regions: &[&str]) -> Diagnostic 
     ))
 }
 
+/// Source details for a static import that defeats `<if lazy>` code-splitting.
+pub struct LazyStaticImportDefeat<'a> {
+    /// Custom element tag gated behind `<if lazy>`.
+    pub tag: &'a str,
+    /// Sorted lazy region identities that introduce `tag`.
+    pub regions: &'a [&'a str],
+    /// Portable relative path of the module containing the static import.
+    pub importer: &'a str,
+    /// Eager entry or component module(s) that statically reach `importer`,
+    /// empty when `importer` itself is an eager root.
+    pub eager_roots: &'a [&'a str],
+    /// 1-based line number of the offending static import.
+    pub line: usize,
+    /// 1-based column number of the offending static import.
+    pub column: usize,
+    /// Trimmed source line containing the static import.
+    pub snippet: &'a str,
+}
+
+/// Warning for an eager static import that pulls a `<if lazy>`-only component
+/// into an eager module graph, silently defeating code-splitting.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn lazy_static_import_defeat(defeat: &LazyStaticImportDefeat<'_>) -> Diagnostic {
+    let region_label = if defeat.regions.len() == 1 {
+        "region"
+    } else {
+        "regions"
+    };
+    let regions = defeat.regions.join(", ");
+    let (title, help) = if defeat.eager_roots.is_empty() {
+        (
+            format!(
+                "static import in {} defeats <if lazy> splitting for <{}> ({region_label} {regions})",
+                defeat.importer, defeat.tag
+            ),
+            format!(
+                "remove this static import so lazy.webui.js can load <{}> on demand when {regions} activates, use `import type` if only types are needed, or remove `lazy` from <if> if <{}> is intentionally eager",
+                defeat.tag, defeat.tag
+            ),
+        )
+    } else {
+        let roots = defeat.eager_roots.join(", ");
+        (
+            format!(
+                "static import in {} (reached eagerly from {roots}) defeats <if lazy> splitting for <{}> ({region_label} {regions})",
+                defeat.importer, defeat.tag
+            ),
+            format!(
+                "remove this static import (or break the eager import chain from {roots}) so lazy.webui.js can load <{}> on demand when {regions} activates, use `import type` if only types are needed, or remove `lazy` from <if> if <{}> is intentionally eager",
+                defeat.tag, defeat.tag
+            ),
+        )
+    };
+    let mut diag = Diagnostic::warning(title)
+        .code(codes::LAZY_STATIC_IMPORT_DEFEAT)
+        .component(defeat.importer)
+        .position(defeat.line, defeat.column)
+        .help(help);
+    if !defeat.snippet.is_empty() {
+        diag = diag.snippet(defeat.snippet);
+    }
+    diag
+}
+
+/// Warning when a bundler projection manifest proves that a `<if lazy>`-only
+/// component was bundled into an eager entry output or static entry closure.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn lazy_manifest_defeat(
+    tag: &str,
+    module: &str,
+    regions: &[&str],
+    eager_outputs: &[&str],
+) -> Diagnostic {
+    let region_label = if regions.len() == 1 {
+        "region"
+    } else {
+        "regions"
+    };
+    let output_label = if eager_outputs.len() == 1 {
+        "output"
+    } else {
+        "outputs"
+    };
+    let regions_joined = regions.join(", ");
+    let outputs_joined = eager_outputs.join(", ");
+    Diagnostic::warning(format!(
+        "eager bundle {output_label} {outputs_joined} includes <{tag}> ({module}), defeating <if lazy> splitting ({region_label} {regions_joined})"
+    ))
+    .code(codes::LAZY_STATIC_IMPORT_DEFEAT)
+    .component(tag)
+    .help(format!(
+        "remove static imports of {module} from eager entry modules so lazy.webui.js can load <{tag}> on demand when {regions_joined} activates, or remove `lazy` from <if> if <{tag}> is intentionally eager"
+    ))
+}
+
 /// Error for a component module with no path relative to the directory that
 /// receives `lazy.webui.js`.
 #[cold]
@@ -243,5 +342,36 @@ mod tests {
             .help_text()
             .unwrap_or_default()
             .contains("--modules-out"));
+
+        let defeat = lazy_static_import_defeat(&LazyStaticImportDefeat {
+            tag: "emoji-picker",
+            regions: &["chats-page::lazy:@0"],
+            importer: "chats-page/chats-page.ts",
+            eager_roots: &[],
+            line: 4,
+            column: 1,
+            snippet: "import '../emoji-picker/emoji-picker';",
+        });
+        assert_eq!(defeat.error_code(), Some(codes::LAZY_STATIC_IMPORT_DEFEAT));
+        assert_eq!(defeat.severity(), crate::Severity::Warning);
+        assert_eq!(defeat.position_line_column(), Some((4, 1)));
+        assert!(defeat.title().contains("<emoji-picker>"));
+        assert!(defeat.title().contains("chats-page::lazy:@0"));
+        assert!(defeat
+            .help_text()
+            .unwrap_or_default()
+            .contains("import type"));
+
+        let manifest = lazy_manifest_defeat(
+            "emoji-picker",
+            "src/emoji-picker.ts",
+            &["chats-page::lazy:@0"],
+            &["dist/index.js"],
+        );
+        assert_eq!(
+            manifest.error_code(),
+            Some(codes::LAZY_STATIC_IMPORT_DEFEAT)
+        );
+        assert!(manifest.title().contains("dist/index.js"));
     }
 }
