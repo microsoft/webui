@@ -179,6 +179,14 @@ Bun.serve({
 | `protocol.renderComponentTemplates(tags, inventory)` | Return on-demand template payloads |
 | `protocol.tokens()` | Return CSS token names in build order |
 | `inspect(protocol)` | Convert protocol to JSON for debugging |
+| `partialContentType(accept, options?)` | Negotiate partial-navigation `Content-Type` (`application/json` when accepted for buffered partials; `application/x-ndjson` when `{ streaming: true }` and accepted) |
+| `acceptsPartial(accept, options?)` | Return `true` when an `Accept` header accepts a partial response over HTML |
+| `createCompressionFilter(fallback?)` | Wrap Express `compression.filter` so `application/x-ndjson` is compressed alongside standard compressible types |
+| `isCompressibleContentType(contentType)` | Return `true` for compressible text, JSON, NDJSON, JS, CSS, SVG, XML, and WASM types |
+| `isImmutableAssetPath(assetPath, options?)` | Return `true` for compiler-owned `_webui/packs/` files, hashed `.webui.css` / `.webui.js` chunks, or trusted build-emitted `immutableAssets` |
+| `createImmutableCacheHeaders(options?)` | Create an `express.static` `setHeaders` callback pre-bound with trusted `immutableAssets` and optional `root` directory |
+| `setImmutableCacheHeaders(res, assetPath)` | Set `Cache-Control: public, max-age=31536000, immutable` on compiler-owned immutable WebUI assets; plugs into `express.static({ setHeaders })` |
+| `PARTIAL_JSON_CONTENT_TYPE`, `PARTIAL_NDJSON_CONTENT_TYPE`, `IMMUTABLE_CACHE_CONTROL` | Canonical header constants for partial responses and immutable static assets |
 
 Compiler APIs from `@microsoft/webui/build.js`:
 
@@ -422,7 +430,9 @@ The call does not publish files.
 [Lazy bodies](/learn/lazy) need no request-time API. `build()` returns
 their packs in `lazyPackFiles`; `webui build` writes them for you. Publish each
 pack at its `path`, under `_webui/packs/` beside the page, as an immutable
-static file. When the build has lazy regions, `lazyScriptsModule` is the
+static file with `Cache-Control: public, max-age=31536000, immutable` (see
+[Compression and static caching](#compression-and-static-caching)). When the
+build has lazy regions, `lazyScriptsModule` is the
 generated `lazy.webui.js`, and its `declaration` is the `lazy.webui.d.ts` that
 gives TypeScript entries its types without `allowJs`. Write both to the
 directory you passed as `modulesOut`.
@@ -502,6 +512,172 @@ if your entry has static imports, put the line in its own module and import
 that module first. This steers chunks that the bundler's runtime loads. With
 native ES module output, chunks load relative to the entry script's URL
 instead, so serve the entry script from the same base.
+
+## Compression and static caching
+
+<webui-blockquote appearance="warning" title="application/x-ndjson is not compressed by default in Express compression()" icon="⚠️">
+
+`@microsoft/webui-delivery`'s `ndjson()` transport sends
+`Accept: application/x-ndjson, application/json`. Because `application/x-ndjson`
+is not listed as compressible in `mime-db`, Express `compression()` silently
+skips compression on any response with `Content-Type: application/x-ndjson`.
+
+1. Return `Content-Type: application/json` for single-record buffered partials
+   produced by `protocol.renderPartial()`. `ndjson()` transparently accepts
+   `application/json`, and `compression()` compresses it automatically.
+2. Reserve `Content-Type: application/x-ndjson` for genuine multi-record
+   streaming partials, and configure `compression()` with
+   `createCompressionFilter(compression.filter)` so NDJSON responses are
+   compressed too.
+
+</webui-blockquote>
+
+### Express configuration
+
+`@microsoft/webui` exports zero-dependency HTTP helpers that load no native
+addon and work with Express, Connect, Fastify, or `node:http`:
+
+```javascript
+import compression from 'compression';
+import express from 'express';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import {
+  Protocol,
+  createCompressionFilter,
+  createImmutableCacheHeaders,
+  partialContentType,
+} from '@microsoft/webui';
+
+const app = express();
+const publicDir = path.resolve('./dist/public');
+const protocol = new Protocol(
+  readFileSync('./dist/protocol.bin'),
+  { plugin: 'webui' },
+);
+// Optional trusted list of hashed CSS filenames emitted at build time
+// (for example when using cssFileNameTemplate: '[name]-[hash].[ext]').
+const hashedCssFiles = JSON.parse(
+  readFileSync('./dist/immutable-css.json', 'utf8'),
+);
+
+// 1. Compress application/x-ndjson alongside mime-db's default compressible types.
+app.use(compression({
+  filter: createCompressionFilter(compression.filter),
+}));
+
+// 2. Serve _webui/packs/*.json, *.webui.css / *.webui.js chunks, and trusted
+//    build-emitted hashed cssFiles with Cache-Control: public, max-age=31536000, immutable.
+//    Unhashed or unlisted files keep express.static's default revalidation header.
+app.use(express.static(publicDir, {
+  setHeaders: createImmutableCacheHeaders({
+    root: publicDir,
+    immutableAssets: hashedCssFiles,
+  }),
+}));
+
+// 3. Negotiate buffered partial responses as application/json.
+app.get('/items/:id', (req, res) => {
+  const state = loadItemState(req.params.id);
+  const contentType = partialContentType(req.headers.accept);
+
+  if (contentType) {
+    const inv = req.get('X-WebUI-Inventory') ?? '';
+    const partial = protocol.renderPartial(state, 'index.html', req.path, inv);
+    // Partials depend on X-WebUI-Inventory (omitting already-loaded templates),
+    // so prevent shared/browser caching or vary on both Accept and X-WebUI-Inventory.
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+    res.type(contentType).send(partial);
+    return;
+  }
+
+  const html = protocol.render(state, {
+    entry: 'index.html',
+    requestPath: req.path,
+  });
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+  res.type('html').send(html);
+});
+```
+
+When a handler genuinely streams multiple NDJSON records (metadata first,
+deferred `states` records later), negotiate with `{ streaming: true }`:
+
+```javascript
+const contentType = partialContentType(req.headers.accept, { streaming: true });
+if (contentType === 'application/x-ndjson') {
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+  // Write metadata line, flush, then write deferred { states: [...] } line(s).
+} else if (contentType === 'application/json') {
+  // Client accepted application/json (default jsonTransport or higher q-weight).
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+  res.type(contentType).send(protocol.renderPartial(state, 'index.html', req.path, inv));
+}
+```
+
+### Immutable caching for `_webui/packs/` and hashed `cssFiles`
+
+Emit content-hashed CSS filenames at build time so stylesheets are safe to
+cache immutably alongside `_webui/packs/`:
+
+```javascript
+import { writeFileSync } from 'node:fs';
+import { build } from '@microsoft/webui/build.js';
+
+// Option A: record emitted hashed CSS filenames as trusted build metadata.
+const result = build({
+  appDir: './src',
+  plugin: 'webui',
+  css: 'link',
+  cssFileNameTemplate: '[name]-[hash].[ext]',
+});
+const hashedCssFiles = result.cssFiles.filter((_, index) => index % 2 === 0);
+writeFileSync('./dist/immutable-css.json', JSON.stringify(hashedCssFiles));
+```
+
+If you prefer zero-config matching without a separate manifest file, use the
+WebUI-namespaced template `cssFileNameTemplate: '[name].[hash].webui.[ext]'`
+and pass `setImmutableCacheHeaders` directly to `express.static`:
+
+```javascript
+import express from 'express';
+import { setImmutableCacheHeaders } from '@microsoft/webui';
+
+app.use(express.static('./dist/public', {
+  setHeaders: setImmutableCacheHeaders,
+}));
+```
+
+With `node:http` (without Express), apply `IMMUTABLE_CACHE_CONTROL` using
+`isImmutableAssetPath()` or `createImmutableCacheHeaders()`:
+
+```javascript
+import {
+  IMMUTABLE_CACHE_CONTROL,
+  isImmutableAssetPath,
+} from '@microsoft/webui';
+
+const cacheControl = isImmutableAssetPath(pathname, {
+  immutableAssets: hashedCssFiles,
+})
+  ? IMMUTABLE_CACHE_CONTROL
+  : 'no-cache';
+res.setHeader('Cache-Control', cacheControl);
+```
+
+Without `immutableAssets`, `isImmutableAssetPath()` matches only compiler-owned
+content-addressed paths: `_webui/packs/<name>.<16-hex>.json`,
+`components/<tag>.<16-hex>.webui.js`, and `<name>.<8-hex>.webui.css`. Generic
+`.css` filenames with hex-looking suffixes (such as `app-20241101.css`) are
+never matched heuristically; supply trusted build metadata in `immutableAssets`
+(plus `root` for filesystem paths) when using custom hashed CSS templates like
+`[name]-[hash].[ext]`. Unhashed stylesheets, entry scripts, and paths
+containing `..` return `false`.
 
 ## Reusing Protocol
 
