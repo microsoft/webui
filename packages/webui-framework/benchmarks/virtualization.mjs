@@ -56,12 +56,15 @@ const harnessCode = await bundleInline(`
   import { startRuntime } from '@microsoft/webui-framework/runtime.js';
   import { WebUIElement, observable, registerTemplateData } from '@microsoft/webui-framework';
 
+  const listPaths = ['items', 'id', ['item', 'label'], ['item', 'sub']];
+  const gridPaths = ['items', 'id', ['item', 'label']];
+
   const flatRowBlock = {
     h: '<div class="row"><span></span><small></small></div>',
     l: [2, 4, 0, 0],
     tx: [
-      [[2, 0], [['item.label']]],
-      [[3, 0], [['item.sub']]],
+      [[2, 0], [2]],
+      [[3, 0], [3]],
     ],
   };
 
@@ -70,9 +73,11 @@ const harnessCode = await bundleInline(`
     h: '<div class="card"><strong></strong><span></span><button type="button">Open</button></div>',
     l: [2, 6, 0, 0, 0],
     tx: [
-      [[2, 0], [['title']]],
-      [[3, 0], [['subtitle']]],
+      [[2, 0], [0]],
+      [[3, 0], [1]],
     ],
+    dp: { title: [0], subtitle: [1] },
+    p: ['title', 'subtitle'],
     tr: ['title', 'subtitle'],
     sd: 1,
   };
@@ -81,8 +86,8 @@ const harnessCode = await bundleInline(`
     h: '<bench-card class="row"></bench-card>',
     l: [2, 0],
     a: [
-      ['title', 0, 'item.label'],
-      ['subtitle', 0, 'item.sub'],
+      ['title', 0, 2],
+      ['subtitle', 0, 3],
     ],
     ag: [[1, 0, 2]],
   };
@@ -90,54 +95,62 @@ const harnessCode = await bundleInline(`
   const gridCellBlock = {
     h: '<div class="gcell" role="gridcell"><span></span></div>',
     l: [2, 2, 0],
-    tx: [[[2, 0], [['item.label']]]],
+    tx: [[[2, 0], [2]]],
   };
 
   registerTemplateData({
     'bench-card': cardMeta,
     'bench-plain': {
       v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [['items', 'item', 0, [1, 0], 'id']],
+      r: [[0, 'item', 0, [1, 0], 1]],
+      dp: { items: [0] }, p: listPaths,
       b: [flatRowBlock], tr: ['items'], sd: 1,
     },
     'bench-vfixed': {
       v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [['items', 'item', 0, [1, 0], 'id']],
+      r: [[0, 'item', 0, [1, 0], 1]],
       vp: [{ v: 1, r: 0, m: 0, rs: 36, sr: 0, an: 0, ck: 0, fl: 1 }],
+      dp: { items: [0] }, p: listPaths,
       b: [flatRowBlock], tr: ['items'], sd: 1,
     },
     'bench-vmeasured': {
       v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [['items', 'item', 0, [1, 0], 'id']],
+      r: [[0, 'item', 0, [1, 0], 1]],
       vp: [{ v: 1, r: 0, m: 1, rs: 44, sr: 0, an: 0, ck: 0, fl: 1 }],
+      dp: { items: [0] }, p: listPaths,
       b: [flatRowBlock], tr: ['items'], sd: 1,
     },
     'bench-vsparse': {
       v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [['items', 'item', 0, [1, 0], 'id']],
+      r: [[0, 'item', 0, [1, 0], 1]],
       vp: [{ v: 1, r: 0, m: 0, rs: 36, sr: 0, an: 0, ck: 0, fl: 3, ct: 'total', st: 'offset', rh: ['onRange', [['e']]] }],
+      dp: { items: [0], total: [0], offset: [0] }, p: listPaths,
       b: [flatRowBlock], tr: ['items', 'total', 'offset'], sd: 1,
     },
     'bench-plain-shadow': {
       v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [['items', 'item', 0, [1, 0], 'id']],
+      r: [[0, 'item', 0, [1, 0], 1]],
+      dp: { items: [0] }, p: listPaths,
       b: [cardRowBlock], tr: ['items'], sd: 1,
     },
     'bench-vfixed-shadow': {
       v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [['items', 'item', 0, [1, 0], 'id']],
+      r: [[0, 'item', 0, [1, 0], 1]],
       vp: [{ v: 1, r: 0, m: 0, rs: 48, sr: 0, an: 0, ck: 0, fl: 0 }],
+      dp: { items: [0] }, p: listPaths,
       b: [cardRowBlock], tr: ['items'], sd: 1,
     },
     'bench-plain-grid': {
       v: 8, h: '<div class="vp grid-plain"></div>', l: [2, 1],
-      r: [['items', 'item', 0, [1, 0], 'id']],
+      r: [[0, 'item', 0, [1, 0], 1]],
+      dp: { items: [0] }, p: gridPaths,
       b: [gridCellBlock], tr: ['items'], sd: 1,
     },
     'bench-vgrid': {
       v: 8, h: '<div class="vp" role="grid"></div>', l: [2, 1],
-      r: [['items', 'item', 0, [1, 0], 'id']],
+      r: [[0, 'item', 0, [1, 0], 1]],
       vp: [{ v: 1, r: 0, m: 2, rs: 40, sr: 0, an: 0, ck: 3, fl: 9, cs: 100, cp: 20 }],
+      dp: { items: [0] }, p: gridPaths,
       b: [gridCellBlock], tr: ['items'], sd: 1,
     },
   });
@@ -280,6 +293,9 @@ async function runCase(label, tagName, count, opts = {}) {
     (t) => document.querySelector(t).shadowRoot.querySelectorAll('.row, .gcell').length,
     tagName,
   );
+  if (liveRows === 0) {
+    throw new Error(`Expected liveRows > 0 for ${label} (${tagName})`);
+  }
 
   await context.close();
   return {

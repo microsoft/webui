@@ -38,4 +38,6 @@ def test_open_regions_render_inline_with_their_template(lazy_renderer: Renderer)
     assert fragment["f"] == REGION
     assert fragment["o"] == "test-panel"
     assert fragment["e"] == 1
-    assert fragment["r"] == [["items", "item", -1, [3, 0]]]
+    assert fragment["r"] == [[1, "item", -1, [3, 0]]]
+    assert fragment["p"] == ["message", "items", "item"]
+    assert fragment["dp"] == {"message": [0], "items": [1]}

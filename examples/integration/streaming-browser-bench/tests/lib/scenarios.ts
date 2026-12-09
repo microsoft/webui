@@ -69,9 +69,11 @@ export const ISLAND_TEMPLATE = {
   l: [5, 1, 1],
   tr: ['label', 'note'],
   tx: [
-    [[1, 0], [['label']]],
-    [[2, 0], [['note']]],
+    [[1, 0], [0]],
+    [[2, 0], [1]],
   ],
+  dp: { label: [0], note: [1] },
+  p: ['label', 'note'],
 } as const;
 
 /** Marker layout for a boundary's SSR roots. */
