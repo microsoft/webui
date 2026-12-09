@@ -212,6 +212,7 @@ declare global {
     /** Consolidated SSR metadata loaded from `#webui-data` or partial responses. */
     __webui?: WebUIRuntimeGlobal;
     __webuiDocumentLinks?: typeof import('./element/styles.js').documentLinks;
+    __webuiCaptureStyles?: (nodes: ArrayLike<Node>) => void;
     __webuiRegisterComponentStyles?: (value: unknown, resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined) => Promise<void> | undefined;
     __webuiPrepareTemplates?: (templates: Record<string, unknown>) => void;
     /**

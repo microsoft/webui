@@ -326,11 +326,20 @@ message WebUIFragmentRoute {
   // contains typed boundary references and is rendered only for this route
   // path; nested route declarations remain in children.
   string content_fragment_id = 11;
+  // The compiler placed this route in ordinary HTML where its matched host's
+  // inline stylesheet can be harvested from the live document during buffered
+  // rendering.
+  bool streaming_style_source = 12;
 }
 
 // Outlet placeholder — marks where matched child route content renders.
 // Components use this to indicate where nested route children are rendered.
-message WebUIFragmentOutlet {}
+message WebUIFragmentOutlet {
+  // The compiler placed this outlet in ordinary HTML where its matched child
+  // route's inline stylesheet can be harvested from the live document during
+  // buffered rendering.
+  bool streaming_style_source = 1;
+}
 
 // Opaque plugin-specific data passed from parser plugin to handler plugin.
 // WebUI framework does not interpret this data — it is a pass-through conduit.

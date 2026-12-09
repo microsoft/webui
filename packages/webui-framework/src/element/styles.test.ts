@@ -1804,4 +1804,100 @@ describe('inline style CSSStyleSheet promotion', () => {
       assert.notEqual(s1.adoptedStyleSheets[0], s2.adoptedStyleSheets[0]);
     });
   });
+
+  test('keeps roots with author styles or lazy owners on native <style> to preserve cascade order', () => {
+    withInlineConstructableSheets((counts) => {
+      const doc = fakeDocument();
+      const host = {} as HTMLElement;
+      registerComponentStyles({
+        version: 1,
+        strategy: 'style',
+        resources: { card: { kind: 'style', css: ':host{color:blue}' } },
+        closures: { card: ['card'] },
+      }, doc);
+
+      const eagerRoot = fakeShadow(doc);
+      Object.defineProperty(eagerRoot, 'firstChild', { get: () => null });
+      installMountedComponentStyles('card', eagerRoot, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
+      assert.equal(eagerRoot.adoptedStyleSheets.length, 0);
+      assert.equal((eagerRoot as unknown as FakeParent).children.length, 1);
+
+      const lazyRoot = fakeShadow(doc);
+      Object.defineProperty(lazyRoot, 'firstChild', { get: () => null });
+      installMountedComponentStyles('card', lazyRoot, host, COMPONENT_ROOT_FRESH | COMPONENT_LAZY_OWNER);
+      assert.equal(lazyRoot.adoptedStyleSheets.length, 0);
+      assert.equal((lazyRoot as unknown as FakeParent).children.length, 1);
+      assert.equal(counts.replaceSync, 0, 'neither root should promote ahead of author/lazy styles');
+    });
+  });
+
+  test('falls back to <style> for CSS-escaped @import rules', () => {
+    withInlineConstructableSheets((counts) => {
+      const doc = fakeDocument();
+      const host = {} as HTMLElement;
+      registerComponentStyles({
+        version: 1,
+        strategy: 'style',
+        resources: { escaped: { kind: 'style', css: '@\\69mport url("/extra.css"); :host{color:red}' } },
+        closures: { escaped: ['escaped'] },
+      }, doc);
+
+      const root = fakeShadow(doc);
+      Object.defineProperty(root, 'firstChild', { get: () => null });
+      installMountedComponentStyles('escaped', root, host, COMPONENT_ROOT_FRESH);
+      assert.equal(root.adoptedStyleSheets.length, 0);
+      assert.equal((root as unknown as FakeParent).children.length, 1);
+      assert.equal(counts.replaceSync, 0, 'escaped @import must bypass replaceSync');
+    });
+  });
+
+  test('harvests deferred css:null from <head> before scanning <body> and catches conflicts against pending SSR styles', () => {
+    const doc = fakeDocument();
+    const host = {} as HTMLElement;
+    const headStyle = new FakeElement('style');
+    headStyle.setAttribute('data-webui-resource', 'head-only');
+    headStyle.setAttribute('data-webui-strategy', 'style');
+    headStyle.textContent = '.head-only{color:green}';
+    (doc.head as unknown as FakeParent).appendChild(headStyle);
+
+    let bodyTouched = false;
+    const fakeBody = new FakeElement('body');
+    Object.defineProperty(fakeBody, 'firstElementChild', {
+      get() {
+        bodyTouched = true;
+        return null;
+      },
+    });
+    (doc as unknown as { body: FakeElement }).body = fakeBody;
+
+    registerComponentStyles({
+      version: 1,
+      strategy: 'style',
+      resources: { 'head-only': { kind: 'style', css: null } },
+      closures: { 'head-only': ['head-only'] },
+    }, doc);
+
+    // Re-registering with conflicting CSS must harvest the pending SSR marker and throw.
+    assert.throws(() => registerComponentStyles({
+      version: 1,
+      strategy: 'style',
+      resources: { 'head-only': { kind: 'style', css: '.head-only{color:red}' } },
+      closures: { 'head-only': ['head-only'] },
+    }, doc), /Conflicting component style resource/);
+    assert.equal(bodyTouched, false, 'head harvest should resolve without walking document.body');
+
+    // Re-registering with identical CSS succeeds once harvested.
+    assert.doesNotThrow(() => registerComponentStyles({
+      version: 1,
+      strategy: 'style',
+      resources: { 'head-only': { kind: 'style', css: '.head-only{color:green}' } },
+      closures: { 'head-only': ['head-only'] },
+    }, doc));
+    assert.equal(bodyTouched, false);
+    assert.equal(
+      (doc.head as unknown as FakeParent).children.length,
+      1,
+    );
+    void host;
+  });
 });

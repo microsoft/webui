@@ -81,6 +81,11 @@ pub(crate) struct StreamingRenderState<'data> {
     /// template or closure is emitted.
     pub(super) style_resource_inventory: Vec<u8>,
     style_source_scope: bool,
+    /// Bitset of style resource indices already marked with `data-ws-style`
+    /// anywhere in this streaming response (across open spans and boundaries).
+    /// Prevents a later nested boundary or span from emitting a duplicate
+    /// source marker for a resource already claimed by an active open span.
+    pub(super) emitted_style_sources: Vec<u8>,
     /// Bitset of style resource indices emitted with `data-ws-style` in the
     /// active boundary or span. Indexed by `style_resource_index` so open spans
     /// can retain them across host steps with O(1) lookups.
@@ -139,6 +144,7 @@ pub(crate) struct StreamingProgress {
     pub(super) template_inventory: Vec<u8>,
     pub(super) style_resource_inventory: Vec<u8>,
     style_source_scope: bool,
+    pub(super) emitted_style_sources: Vec<u8>,
     pub(super) inline_style_sources: Vec<u8>,
     pub(super) checkpoint_tags: Vec<u32>,
     pub(super) checkpoint_walk_roots: Vec<(u32, Option<Box<str>>)>,
@@ -181,6 +187,7 @@ impl StreamingProgress {
             template_inventory: vec![0; inventory_bytes],
             style_resource_inventory: vec![0; style_inventory_bytes],
             style_source_scope: true,
+            emitted_style_sources: Vec::new(),
             inline_style_sources: Vec::new(),
             checkpoint_tags: Vec::new(),
             checkpoint_walk_roots: Vec::new(),
@@ -229,6 +236,7 @@ impl<'data> StreamingRenderState<'data> {
             template_inventory: progress.template_inventory,
             style_resource_inventory: progress.style_resource_inventory,
             style_source_scope: progress.style_source_scope,
+            emitted_style_sources: progress.emitted_style_sources,
             inline_style_sources: progress.inline_style_sources,
             checkpoint_tags: progress.checkpoint_tags,
             checkpoint_walk_roots: progress.checkpoint_walk_roots,
@@ -264,6 +272,7 @@ impl<'data> StreamingRenderState<'data> {
             template_inventory: self.template_inventory,
             style_resource_inventory: self.style_resource_inventory,
             style_source_scope: self.style_source_scope,
+            emitted_style_sources: self.emitted_style_sources,
             inline_style_sources: self.inline_style_sources,
             checkpoint_tags: self.checkpoint_tags,
             checkpoint_walk_roots: self.checkpoint_walk_roots,
@@ -339,9 +348,10 @@ impl<'data> StreamingRenderState<'data> {
         {
             return false;
         }
-        if route_handler::has_component(&self.inline_style_sources, index) {
+        if route_handler::has_component(&self.emitted_style_sources, index) {
             return false;
         }
+        route_handler::set_component(&mut self.emitted_style_sources, index);
         route_handler::set_component(&mut self.inline_style_sources, index);
         true
     }

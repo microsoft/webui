@@ -10,7 +10,7 @@ import { WebUIRouter } from './router.js';
 import { ndjson } from './ndjson.js';
 import { navigationCache } from './cache.js';
 import { viewTransitions } from './view-transitions.js';
-import { parseQuery, filterQuery } from './route-element.js';
+import { clearRouteContent, parseQuery, filterQuery } from './route-element.js';
 import { resolveLoaders } from './loaders.js';
 import { ensureComponentLoaded } from './loaders.js';
 import { NavigationCache, type PartialResponse } from './cache.js';
@@ -659,6 +659,91 @@ describe('WebUIRouter', () => {
       } finally {
         window.__webuiRegisterComponentStyles = origBridge;
         delete window.__webui!.componentStyles;
+      }
+    });
+
+    test('validates buffered css:null resources and preserves resolved string CSS on fallback merge', () => {
+      const origBridge = window.__webuiRegisterComponentStyles;
+      window.__webuiRegisterComponentStyles = undefined;
+      delete window.__webui!.componentStyles;
+
+      try {
+        registerInitialTemplatesAndStyles({}, {
+          version: 1,
+          strategy: 'style',
+          resources: { 'card-a': { kind: 'style', css: null } },
+          closures: { 'card-a': ['card-a'] },
+        });
+        assert.equal(
+          (window.__webui!.componentStyles!.resources['card-a'] as { css: string | null }).css,
+          null,
+        );
+
+        // Merging a resolved string CSS upgrades the pending css:null entry.
+        registerTemplatesAndStyles({
+          componentStyles: {
+            version: 1,
+            strategy: 'style',
+            resources: { 'card-a': { kind: 'style', css: '.card-a{color:blue}' } },
+            closures: { 'card-a': ['card-a'] },
+          },
+        }, '', () => {});
+        assert.equal(
+          (window.__webui!.componentStyles!.resources['card-a'] as { css: string | null }).css,
+          '.card-a{color:blue}',
+        );
+
+        // A later css:null payload must not overwrite the already-resolved CSS string.
+        registerTemplatesAndStyles({
+          componentStyles: {
+            version: 1,
+            strategy: 'style',
+            resources: { 'card-a': { kind: 'style', css: null } },
+            closures: { 'card-a': ['card-a'] },
+          },
+        }, '', () => {});
+        assert.equal(
+          (window.__webui!.componentStyles!.resources['card-a'] as { css: string | null }).css,
+          '.card-a{color:blue}',
+        );
+      } finally {
+        window.__webuiRegisterComponentStyles = origBridge;
+        delete window.__webui!.componentStyles;
+      }
+    });
+
+    test('clearRouteContent captures inline styles before removing route children', () => {
+      const origCapture = window.__webuiCaptureStyles;
+      let capturedChildrenCount = -1;
+      const child = {
+        nodeType: 1,
+        localName: 'div',
+        nextSibling: null,
+        hasAttribute: () => false,
+        getAttribute: () => null,
+      };
+      const fakeRoute = {
+        firstChild: child as typeof child | null,
+        firstElementChild: child as typeof child | null,
+        children: [child],
+        removeChild(node: unknown) {
+          assert.equal(node, child);
+          fakeRoute.firstChild = null;
+          fakeRoute.firstElementChild = null;
+          fakeRoute.children = [];
+        },
+      };
+      const routeEl = fakeRoute as unknown as HTMLElement;
+
+      window.__webuiCaptureStyles = (nodes) => {
+        capturedChildrenCount = nodes.length;
+      };
+      try {
+        clearRouteContent(routeEl);
+        assert.equal(capturedChildrenCount, 1, 'capture must run while children are still attached');
+        assert.equal(fakeRoute.children.length, 0);
+      } finally {
+        window.__webuiCaptureStyles = origCapture;
       }
     });
 

@@ -2817,8 +2817,8 @@ impl WebUIHandler {
                 Some(Fragment::Route(route_frag)) => {
                     self.process_route(route_frag, best_route, context)?;
                 }
-                Some(Fragment::Outlet(_)) => {
-                    self.process_outlet(context)?;
+                Some(Fragment::Outlet(outlet)) => {
+                    self.process_outlet(outlet, context)?;
                 }
                 Some(Fragment::Boundary(_)) => {}
                 None => {}
@@ -2834,6 +2834,7 @@ impl WebUIHandler {
     /// elements directly at this position (no wrapper element).
     fn process_outlet<'protocol>(
         &self,
+        outlet: &webui_protocol::WebUiFragmentOutlet,
         context: &mut WebUIProcessContext<'protocol, '_, '_>,
     ) -> Result<()> {
         // Moved out so the matched child can render with the context pointing
@@ -2904,6 +2905,11 @@ impl WebUIHandler {
                 write_usize(context.writer, ri)?;
                 context.writer.write("\" active>")?;
 
+                let allow_buffered_style_source =
+                    outlet.streaming_style_source && matched_child.streaming_style_source;
+                let saved_buffered_style_scope = context.buffered_style_source_scope;
+                context.buffered_style_source_scope &= allow_buffered_style_source;
+
                 if !Self::component_owns_css_tree(comp, context.protocol) {
                     self.emit_component_style_closure(comp, StyleClosureInstall::Routed, context)?;
                 }
@@ -2927,9 +2933,13 @@ impl WebUIHandler {
                 self.process_component(
                     comp,
                     ComponentRenderTarget::UNRESOLVED,
-                    ComponentHostOrigin::HandlerGenerated,
+                    ComponentHostOrigin::HandlerGenerated {
+                        buffered_style_source: allow_buffered_style_source,
+                    },
                     context,
                 )?;
+
+                context.buffered_style_source_scope = saved_buffered_style_scope;
 
                 context.writer.write("</")?;
                 context.writer.write(comp)?;
@@ -3132,28 +3142,30 @@ impl WebUIHandler {
                     if install == StyleClosureInstall::Lazy {
                         context.writer.write("\" data-webui-lazy-style=\"")?;
                     }
-                    let emit_ws_style =
-                        if strategy == webui_protocol::CssStrategy::Style && !needs_escape {
-                            if let Some(streaming) = context.streaming.as_deref_mut() {
-                                install == StyleClosureInstall::Static
-                                    && !is_document_tree
-                                    && streaming.record_inline_style_source(
-                                        name,
-                                        context.style_resource_index,
-                                        context.inline_style_source_ineligible,
-                                    )
-                            } else {
-                                if install != StyleClosureInstall::Lazy
-                                    && context.plugin.is_some()
-                                    && (is_document_tree || context.buffered_style_source_scope)
-                                {
-                                    context.record_buffered_inline_style_source(name);
-                                }
-                                false
-                            }
+                    let emit_ws_style = if strategy == webui_protocol::CssStrategy::Style
+                        && !needs_escape
+                    {
+                        if let Some(streaming) = context.streaming.as_deref_mut() {
+                            install == StyleClosureInstall::Static
+                                && !is_document_tree
+                                && streaming.record_inline_style_source(
+                                    name,
+                                    context.style_resource_index,
+                                    context.inline_style_source_ineligible,
+                                )
                         } else {
+                            if install != StyleClosureInstall::Lazy
+                                && context.plugin.is_some()
+                                && ((is_document_tree && install == StyleClosureInstall::Static)
+                                    || context.buffered_style_source_scope)
+                            {
+                                context.record_buffered_inline_style_source(name);
+                            }
                             false
-                        };
+                        }
+                    } else {
+                        false
+                    };
                     if emit_ws_style {
                         context.writer.write("\" data-ws-style>")?;
                     } else {
@@ -3461,6 +3473,9 @@ impl WebUIHandler {
                 Cow::Borrowed(&route_frag.children),
             );
 
+            let saved_buffered_style_scope = context.buffered_style_source_scope;
+            context.buffered_style_source_scope &= route_frag.streaming_style_source;
+
             if !route_frag.content_fragment_id.is_empty() {
                 self.process_fragment_target(None, &route_frag.content_fragment_id, context)?;
             }
@@ -3485,7 +3500,9 @@ impl WebUIHandler {
                 self.process_component(
                     &route_frag.fragment_id,
                     ComponentRenderTarget::UNRESOLVED,
-                    ComponentHostOrigin::HandlerGenerated,
+                    ComponentHostOrigin::HandlerGenerated {
+                        buffered_style_source: route_frag.streaming_style_source,
+                    },
                     context,
                 )?;
 
@@ -3493,6 +3510,7 @@ impl WebUIHandler {
                 context.writer.write(&route_frag.fragment_id)?;
                 context.writer.write(">")?;
             }
+            context.buffered_style_source_scope = saved_buffered_style_scope;
             if let Some(saved) = saved_route_base {
                 context.route_base = saved;
             }

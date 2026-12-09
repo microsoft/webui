@@ -45,6 +45,19 @@ export function catalogFor(document: Document): DocumentCatalog {
 /** Return an existing catalog without allocating one. */
 export const existingCatalogFor = (document: Document): DocumentCatalog | undefined => catalogs.get(document);
 
+type InlineStyleHarvester = (
+  roots: Document | ArrayLike<Node | null>,
+  catalog: DocumentCatalog,
+  target?: { css: string | null },
+) => void;
+
+let inlineStyleHarvester: InlineStyleHarvester | undefined;
+
+/** Connect the DOM style harvester when the styles runtime is installed. */
+export function setInlineStyleHarvester(harvester: InlineStyleHarvester): void {
+  inlineStyleHarvester = harvester;
+}
+
 /** Populate a deferred inline style resource once harvested from an SSR `<style>` element. */
 export function resolveInlineStyle(catalog: DocumentCatalog, id: string, css: string): void {
   const resource = catalog.resources.get(id);
@@ -58,12 +71,17 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value !== '';
+}
+
 /** Compare prepared resources without allocating serialized copies. */
 export function sameComponentStyleResource(
   current: ComponentStyleResource,
   next: ComponentStyleResource,
 ): boolean {
   if (current === next) return true;
+  if (current.kind !== next.kind) return false;
   const currentMembers = current.members;
   const nextMembers = next.members;
   if (
@@ -72,7 +90,6 @@ export function sameComponentStyleResource(
   ) {
     return false;
   }
-  if (current.kind !== next.kind) return false;
   return current.kind === 'link'
     ? current.href === (next as typeof current).href
     : current.kind === 'style'
@@ -89,7 +106,7 @@ export function sameComponentStyleClosure(
     (current.length === next.length && current.every((id, index) => id === next[index]));
 }
 
-function fail(message: string): never {
+export function fail(message: string): never {
   throw new Error(`[WebUI] ${message}`);
 }
 
@@ -105,50 +122,47 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
     fail('componentStyles resources and closures must be objects.');
   }
 
-  const resources: Record<string, ComponentStyleResource> = {};
+  const resources: Record<string, ComponentStyleResource> = Object.create(null);
   for (const id in rawResources) {
+    if (!Object.hasOwn(rawResources, id)) continue;
     const resource = rawResources[id];
-    if (!id || !isObject(resource) || resource.kind !== strategy) {
-      fail(`Invalid component style resource "${id}".`);
+    let prepared: ComponentStyleResource | undefined;
+    if (id && isObject(resource) && resource.kind === strategy) {
+      const { href, css, specifier } = resource;
+      const hasCss = typeof css === 'string';
+      prepared =
+        strategy === 'link'
+          ? isNonEmptyString(href) ? { kind: strategy, href } : undefined
+          : strategy === 'style'
+            ? hasCss || css === null ? { kind: strategy, css } : undefined
+            : hasCss && isNonEmptyString(specifier)
+              ? { kind: strategy, specifier, css }
+              : undefined;
     }
-    let members: string[] | undefined;
-    const rawMembers = resource.members;
+    if (!prepared) fail(`Invalid component style resource "${id}".`);
+    const rawMembers = (resource as Record<string, unknown>).members;
     if (rawMembers !== undefined) {
       if (
         !Array.isArray(rawMembers) ||
         rawMembers.length < 2 ||
-        rawMembers.some(member => typeof member !== 'string' || !member) ||
+        rawMembers.some(member => !isNonEmptyString(member)) ||
         new Set(rawMembers).size !== rawMembers.length
       ) {
         fail(`Invalid component style resource members "${id}".`);
       }
-      members = [...rawMembers] as string[];
+      prepared.members = [...rawMembers] as string[];
     }
-    const { kind, href, css, specifier } = resource;
-    let prepared: ComponentStyleResource;
-    if (kind === 'link' && typeof href === 'string' && href) {
-      prepared = { kind, href };
-    } else if (kind === 'style' && (typeof css === 'string' || css === null)) {
-      prepared = { kind, css };
-    } else if (kind === 'module' && typeof css === 'string' && typeof specifier === 'string' && specifier) {
-      prepared = { kind, specifier, css };
-    } else {
-      fail(`Invalid component style resource "${id}".`);
-    }
-    if (members) prepared.members = members;
     resources[id] = prepared;
   }
 
-  const closures: Record<string, string[]> = {};
+  const closures: Record<string, string[]> = Object.create(null);
   for (const root in rawClosures) {
+    if (!Object.hasOwn(rawClosures, root)) continue;
     const closure = rawClosures[root];
-    if (!root || !Array.isArray(closure)) fail(`Invalid component style closure "${root}".`);
-    closures[root] = closure.map((id) => {
-      if (typeof id !== 'string' || !id) {
-        fail(`Invalid resource ID in component style closure "${root}".`);
-      }
-      return id;
-    });
+    if (!root || !Array.isArray(closure) || closure.some(id => !isNonEmptyString(id))) {
+      fail(`Invalid component style closure "${root}".`);
+    }
+    closures[root] = [...closure] as string[];
   }
   return { version: 1, strategy, resources, closures };
 }
@@ -163,22 +177,23 @@ export function validateComponentStylesRegistration(
   styles: ComponentStyles | undefined,
   document: Document = globalThis.document,
 ): void {
-  if (!styles) return;
-  const catalog = catalogFor(document);
-  checkConflicts(catalog.resources, styles.resources, sameComponentStyleResource, 'resource');
-  checkConflicts(catalog.closures, styles.closures, sameComponentStyleClosure, 'closure');
-}
-
-function checkConflicts<T>(
-  installed: ReadonlyMap<string, T>,
-  incoming: Record<string, T>,
-  same: (current: T, next: T) => boolean,
-  kind: string,
-): void {
-  for (const id in incoming) {
-    const current = installed.get(id);
-    if (current !== undefined && !same(current, incoming[id])) {
-      fail(`Conflicting component style ${kind} "${id}".`);
+  const catalog = styles && existingCatalogFor(document);
+  if (!catalog) return;
+  for (const id in styles.resources) {
+    const current = catalog.resources.get(id);
+    if (!current) continue;
+    const next = styles.resources[id];
+    if (current.kind === 'style' && current.css === null && next.kind === 'style' && next.css !== null) {
+      inlineStyleHarvester?.(document, catalog, current);
+    }
+    if (!sameComponentStyleResource(current, next)) {
+      fail(`Conflicting component style resource "${id}".`);
+    }
+  }
+  for (const id in styles.closures) {
+    const current = catalog.closures.get(id);
+    if (current && !sameComponentStyleClosure(current, styles.closures[id])) {
+      fail(`Conflicting component style closure "${id}".`);
     }
   }
 }

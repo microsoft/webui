@@ -7,6 +7,7 @@ import {
   captureInlineStylesBeforeRemove,
   COMPONENT_LAZY_OWNER,
   documentLinks,
+  harvestInlineStyles,
   installMountedComponentStyles,
 } from './element/styles.js';
 import {
@@ -23,7 +24,10 @@ import {
   templateMayContainAuthorStyles,
   templateMayContainLinkStyles,
 } from './element/link-styles.js';
-import { registerComponentStyleCatalog } from './element/style-catalog.js';
+import {
+  registerComponentStyleCatalog,
+  setInlineStyleHarvester,
+} from './element/style-catalog.js';
 
 const runtime: ComponentStyleRuntime = {
   // Fresh roots keep their first native link; roots with other author styles
@@ -51,11 +55,13 @@ function registerStyles(value: unknown, resident?: () => ReadonlyMap<string, HTM
 }
 
 export function installStylesRuntime(): void {
+  setInlineStyleHarvester(harvestInlineStyles);
   installComponentStyleRuntime(runtime);
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
     window.__webuiDocumentLinks = documentLinks;
+    window.__webuiCaptureStyles = captureInlineStylesBeforeRemove;
     installTemplateResourcePreparation(prepareRegisteredLinkStyles);
     window.__webuiRegisterComponentStyles = registerStyles;
   }

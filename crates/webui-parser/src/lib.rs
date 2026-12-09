@@ -3237,7 +3237,12 @@ impl HtmlParser {
                                     if let Some((start, _)) = markers {
                                         self.raw_buffer.push_str(start);
                                     }
-                                    self.add_fragment(WebUIFragment::outlet(), fragments);
+                                    self.add_fragment(
+                                        WebUIFragment::outlet_with_style_source(
+                                            self.current_style_source_eligible(),
+                                        ),
+                                        fragments,
+                                    );
                                     if let Some((_, end)) = markers {
                                         self.raw_buffer.push_str(end);
                                     }
@@ -4100,7 +4105,18 @@ impl HtmlParser {
         ops.push(ParseOp::RestoreBoundaryParentScope(
             self.boundary_parent_scope,
         ));
+        if is_html_text_only_scope(self.boundary_parent_scope) {
+            self.enter_opaque_style_source_scope(ops);
+        }
         self.boundary_parent_scope = Some("component host content");
+    }
+
+    #[inline]
+    fn current_style_source_eligible(&self) -> bool {
+        self.options.css_strategy == CssStrategy::Style
+            && !self.opaque_style_source_scope
+            && self.foster_context_depth == 0
+            && !is_html_text_only_scope(self.boundary_parent_scope)
     }
 
     fn enter_opaque_style_source_scope(&mut self, ops: &mut Vec<ParseOp<'_>>) {
@@ -4590,11 +4606,7 @@ impl HtmlParser {
         }
 
         let mut component = WebUIFragment::component(element.name());
-        if self.options.css_strategy == CssStrategy::Style
-            && !self.opaque_style_source_scope
-            && self.foster_context_depth == 0
-            && !is_html_text_only_scope(self.boundary_parent_scope)
-        {
+        if self.current_style_source_eligible() {
             if let Some(web_ui_fragment::Fragment::Component(component)) =
                 component.fragment.as_mut()
             {
@@ -5440,6 +5452,7 @@ impl HtmlParser {
         let mut route_fragment =
             route_parser::build_route_fragment(&attrs, component.clone(), children);
         route_fragment.content_fragment_id = content_fragment_id;
+        route_fragment.streaming_style_source = self.current_style_source_eligible();
         fragments.push(WebUIFragment::route_from(route_fragment));
 
         Ok(())
@@ -5816,6 +5829,7 @@ impl HtmlParser {
 
         let mut route = route_parser::build_route_fragment(&attrs, component, children);
         route.content_fragment_id = content_fragment_id;
+        route.streaming_style_source = self.current_style_source_eligible();
         Ok(route)
     }
 
@@ -11351,6 +11365,89 @@ mod tests {
             })
             .collect();
         assert_eq!(placements, [false, false, false, true]);
+    }
+
+    #[test]
+    fn streaming_style_sources_exclude_opaque_routes_outlets_and_noscript_slotted_children() {
+        let mut parser = HtmlParser::with_options(ParserOptions {
+            css_strategy: CssStrategy::Style,
+            ..Default::default()
+        });
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "test-card",
+                "<p>Card</p>",
+                None,
+                false,
+            ))
+            .unwrap();
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "slot-host",
+                "<div><slot></slot></div>",
+                None,
+                false,
+            ))
+            .unwrap();
+        parser
+            .parse(
+                "index.html",
+                concat!(
+                    "<body>",
+                    r#"<template id="inert"><route path="/a" component="test-card"></route><outlet></outlet></template>"#,
+                    r#"<route path="/b" component="test-card"></route><outlet></outlet>"#,
+                    "<noscript><slot-host><test-card></test-card></slot-host></noscript>",
+                    "<slot-host><test-card></test-card></slot-host>",
+                    "</body>",
+                ),
+            )
+            .unwrap();
+        let records = parser.into_fragment_records();
+        let entry = &records["index.html"].fragments;
+
+        let route_flags: Vec<_> = entry
+            .iter()
+            .filter_map(|fragment| match fragment.fragment.as_ref() {
+                Some(Fragment::Route(route)) => {
+                    Some((route.path.as_str(), route.streaming_style_source))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(route_flags, [("/a", false), ("/b", true)]);
+
+        let outlet_flags: Vec<_> = entry
+            .iter()
+            .filter_map(|fragment| match fragment.fragment.as_ref() {
+                Some(Fragment::Outlet(outlet)) => Some(outlet.streaming_style_source),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outlet_flags, [false, true]);
+
+        let components: Vec<_> = entry
+            .iter()
+            .filter_map(|fragment| match fragment.fragment.as_ref() {
+                Some(Fragment::Component(c)) => {
+                    Some((c.fragment_id.as_str(), c.streaming_style_source))
+                }
+                _ => None,
+            })
+            .collect();
+        // `<noscript><slot-host><test-card></test-card></slot-host></noscript>`
+        // followed by ordinary `<slot-host><test-card></test-card></slot-host>`.
+        assert_eq!(
+            components,
+            [
+                ("slot-host", false),
+                ("test-card", false),
+                ("slot-host", true),
+                ("test-card", true),
+            ],
+            "slotted component child inside <noscript> must inherit opaque style-source scope"
+        );
     }
 
     #[test]

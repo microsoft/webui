@@ -3,7 +3,6 @@
 
 import {
   adoptPreparedSheets,
-  adoptPromotedComponentLinks,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
@@ -12,11 +11,19 @@ import {
   isSettledNativeComponentLink,
   performanceNow,
   listenLink,
+  promotedComponentLinkSheet,
   supportsConstructableStylesheets,
 } from './link-styles.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
 import { resolveAsset } from '../asset-base.js';
-import { catalogFor, existingCatalogFor, resolveInlineStyle } from './style-catalog.js';
+import {
+  catalogFor,
+  existingCatalogFor,
+  fail,
+  registerComponentStyleCatalog,
+  resolveInlineStyle,
+  setInlineStyleHarvester,
+} from './style-catalog.js';
 import type { ComponentStyleResource, DocumentCatalog } from './style-catalog.js';
 export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
 
@@ -28,7 +35,6 @@ export {
   hasComponentStyleWork,
   hasRegisteredComponentStyleResource,
   prepareComponentStyles,
-  registerComponentStyles,
   registerPreparedComponentStyles,
   requireComponentStyles,
   sameComponentStyleClosure,
@@ -390,19 +396,37 @@ function appendLinkResource(
   return insertMarker(parent, link, id, 'link', before);
 }
 
-function harvestInlineStyles(roots: ArrayLike<Node | null>, catalog: DocumentCatalog): void {
+/**
+ * Scan element subtrees for SSR `<style data-webui-resource>` elements and
+ * populate pending `css: null` catalog entries. Roots are popped in LIFO
+ * order, so `[body, head]` scans `<head>` first and stops early when `target`
+ * resolves without traversing `<body>`.
+ */
+export function harvestInlineStyles(
+  roots: Document | ArrayLike<Node | null>,
+  catalog: DocumentCatalog,
+  target?: { css: string | null },
+): void {
+  if (!catalog.pendingInline) return;
+  const list = 'nodeType' in roots && roots.nodeType === 9
+    ? [roots.body, roots.head]
+    : roots as ArrayLike<Node | null>;
   const stack: ParentNode[] = [];
-  for (let i = 0; i < roots.length; i++) {
-    const r = roots[i];
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
     if (r?.nodeType === 1) stack.push(r as Element);
   }
-  for (let node: ParentNode | undefined; catalog.pendingInline && (node = stack.pop()); ) {
+  for (
+    let node: ParentNode | undefined;
+    catalog.pendingInline && (!target || target.css === null) && (node = stack.pop());
+  ) {
     const el = node as Element;
     if (el.localName === 'style') {
       const id = el.getAttribute('data-webui-resource');
       if (id !== null && el.getAttribute('data-webui-strategy') === 'style') {
         resolveInlineStyle(catalog, id, el.textContent ?? '');
       }
+      continue;
     }
     for (let c = node.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
     if (el.shadowRoot) stack.push(el.shadowRoot);
@@ -411,12 +435,19 @@ function harvestInlineStyles(roots: ArrayLike<Node | null>, catalog: DocumentCat
 
 /**
  * Capture any unresolved inline SSR `<style>` sources inside a subtree before
- * conditional/repeat teardown removes it from the document.
+ * conditional/repeat, route, or reconnect teardown removes it from the document.
  */
-export function captureInlineStylesBeforeRemove(nodes: readonly Node[]): void {
+export function captureInlineStylesBeforeRemove(nodes: ArrayLike<Node>): void {
   const first = nodes[0];
-  const catalog = first && existingCatalogFor(first.ownerDocument ?? first as Document);
-  if (catalog?.pendingInline) harvestInlineStyles(nodes, catalog);
+  if (!first || first.isConnected === false) return;
+  const catalog = existingCatalogFor(first.ownerDocument ?? first as Document);
+  if (catalog) harvestInlineStyles(nodes, catalog);
+}
+
+/** Validate and publish definitions and ordered closures for one owning Document. */
+export function registerComponentStyles(value: unknown, document?: Document): void {
+  setInlineStyleHarvester(harvestInlineStyles);
+  registerComponentStyleCatalog(value, document);
 }
 
 function resolveStyleCss(
@@ -425,9 +456,19 @@ function resolveStyleCss(
   resource: { kind: 'style'; css: string | null },
   owner: Document,
 ): string {
-  if (resource.css === null) harvestInlineStyles([owner.body, owner.head], catalog);
-  if (resource.css === null) throw new Error(`[WebUI] Missing component style resource "${id}".`);
+  if (resource.css === null) harvestInlineStyles(owner, catalog, resource);
+  if (resource.css === null) fail(`Missing component style resource "${id}".`);
   return resource.css;
+}
+
+function createNonced<K extends 'style' | 'script'>(
+  owner: Document,
+  tag: K,
+): HTMLElementTagNameMap[K] {
+  const el = owner.createElement(tag);
+  const nonce = readNonce(owner);
+  if (nonce) el.nonce = nonce;
+  return el;
 }
 
 /** Promote an inline style resource once into a per-Document shared CSSStyleSheet. */
@@ -436,11 +477,13 @@ function promoteInlineStyle(
   id: string,
   resource: Extract<ComponentStyleResource, { kind: 'style' }>,
   owner: Document,
+  flags: number,
 ): CSSStyleSheet | undefined {
+  if (flags & (COMPONENT_LINKS_EAGER | COMPONENT_LAZY_OWNER)) return;
   if (resource.sheet !== undefined) return resource.sheet || undefined;
-  if (!supportsConstructableStylesheets()) return undefined;
+  if (!supportsConstructableStylesheets()) return;
   const css = resolveStyleCss(catalog, id, resource, owner);
-  if (!/@import\b/i.test(css)) {
+  if (!/@(?:import\b|\\)/i.test(css)) {
     try {
       const sheet = new ((owner.defaultView as typeof globalThis | null)?.CSSStyleSheet ?? CSSStyleSheet)();
       sheet.replaceSync(css);
@@ -450,7 +493,7 @@ function promoteInlineStyle(
     }
   }
   resource.sheet = false;
-  return undefined;
+  return;
 }
 
 function appendResource(
@@ -466,9 +509,7 @@ function appendResource(
   if (resource.kind === 'link') {
     return appendLinkResource(document, parent, id, resolveAsset(resource.href, document, resource), before, staged);
   }
-  const style = document.createElement('style');
-  const nonce = readNonce(document);
-  if (nonce) style.nonce = nonce;
+  const style = createNonced(document, 'style');
   style.textContent = resolveStyleCss(catalog, id, resource, document);
   return insertMarker(parent, style, id, 'style', before);
 }
@@ -479,10 +520,8 @@ function installModuleImportMap(
   specifier: string,
   css: string,
 ): void {
-  const script = owner.createElement('script');
+  const script = createNonced(owner, 'script');
   script.type = 'importmap';
-  const nonce = readNonce(owner);
-  if (nonce) script.nonce = nonce;
   setImportMapContent(script, specifier, css, owner.defaultView);
   owner.head.appendChild(script);
 }
@@ -644,8 +683,8 @@ function adoptPromotedClosure(
   state: TargetStyleState,
   flags: number,
 ): boolean {
+  const owner = target.ownerDocument;
   let ids: string[] | undefined;
-  let hrefs: string[] | undefined;
   let sheets: CSSStyleSheet[] | undefined;
   let covered: Set<string> | undefined;
   for (let i = 0; i < closure.length; i++) {
@@ -653,15 +692,11 @@ function adoptPromotedClosure(
     if (hasCompactId(state.installed, id) || covered?.has(id)) continue;
     const resource = catalog.resources.get(id);
     if (!resource || resource.kind === 'module') continue;
-    if (resource.kind === 'link') {
-      if (sheets) return false;
-      (hrefs ??= []).push(resolveAsset(resource.href, target.ownerDocument, resource));
-    } else {
-      if (hrefs) return false;
-      const sheet = promoteInlineStyle(catalog, id, resource, target.ownerDocument);
-      if (!sheet) return false;
-      (sheets ??= []).push(sheet);
-    }
+    const sheet = resource.kind === 'link'
+      ? promotedComponentLinkSheet(owner, resolveAsset(resource.href, owner, resource))
+      : promoteInlineStyle(catalog, id, resource, owner, flags);
+    if (!sheet) return false;
+    (sheets ??= []).push(sheet);
     (ids ??= []).push(id);
     // Mirror element installation: a bundle's members count as installed for
     // the rest of this closure.
@@ -670,13 +705,9 @@ function adoptPromotedClosure(
     covered ??= new Set();
     for (let m = 0; m < members.length; m++) covered.add(members[m]);
   }
-  if (!ids) return false;
-  if (hrefs ? !adoptPromotedComponentLinks(target, hrefs, flags) : !adoptPreparedSheets(target, sheets!, flags)) {
-    return false;
-  }
+  if (!ids || !adoptPreparedSheets(target, sheets!, flags)) return false;
   for (let i = 0; i < ids.length; i++) {
-    const resource = catalog.resources.get(ids[i]);
-    if (resource) markResourceInstalled(state, ids[i], resource);
+    markResourceInstalled(state, ids[i], catalog.resources.get(ids[i]));
   }
   return true;
 }
@@ -864,7 +895,7 @@ function tryInstallFreshStyle(
 ): boolean {
   let unsettledLink: HTMLLinkElement | undefined;
   if (resource.kind === 'style') {
-    const sheet = promoteInlineStyle(catalog, id, resource, target.ownerDocument);
+    const sheet = promoteInlineStyle(catalog, id, resource, target.ownerDocument, flags);
     if (!sheet || !adoptPreparedSheets(target, [sheet], flags)) {
       appendResource(target, catalog, id, resource);
     }
@@ -932,9 +963,7 @@ function installStyles(
     const id = closure[i];
     if (hasCompactId(state.installed, id)) continue;
     const resource = catalog.resources.get(id);
-    if (!resource) {
-      throw new Error(`[WebUI] Missing component style resource "${id}" for closure "${rootId}".`);
-    }
+    if (!resource) fail(`Missing component style resource "${id}" for closure "${rootId}".`);
     if (resource.kind === 'module') {
       (modules ??= new Set()).add(id);
     } else {
@@ -947,12 +976,11 @@ function installStyles(
     const markers = onLazy
       ? undefined
       : directResourceMarkers(target, state, catalog);
+    const isShadowMount = !onLazy && host !== undefined && !isDocument(target);
     // Existing markers anchor native insertion order, so only an unmarked
     // root may replace its links with shared sheets.
     const adopted =
-      !onLazy &&
-      host !== undefined &&
-      !isDocument(target) &&
+      isShadowMount &&
       markers === undefined &&
       adoptPromotedClosure(target, catalog, closure, state, flags);
     if (!adopted) {
@@ -967,7 +995,7 @@ function installStyles(
         rootId,
         linkElements,
       );
-      if (host && !isDocument(target) && !onLazy) {
+      if (isShadowMount) {
         installComponentLinkStyles(host, target, linkElements, flags, linkStartedAt);
       }
     }

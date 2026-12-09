@@ -785,6 +785,7 @@ export class TemplateElement extends HTMLElement {
         if (isComponentStyleMarker(child)) retainedStyles.push(child);
         child = child.nextElementSibling;
       }
+      captureConnectedStyles(root.children);
       root.replaceChildren(...retainedStyles);
     } else if (shadow && !resetClientShadow) {
       // Shadow DOM SSR — declarative shadow root already has content
@@ -801,7 +802,10 @@ export class TemplateElement extends HTMLElement {
       // Existing children are slot content — they stay in light DOM
       // and project through the template's <slot>.
       freshShadow = shadow === null;
-      if (resetClientShadow) renderShadow.replaceChildren();
+      if (resetClientShadow) {
+        captureConnectedStyles(renderShadow.children);
+        renderShadow.replaceChildren();
+      }
       root = renderShadow;
     }
 
@@ -2456,8 +2460,12 @@ function appendStagedChildren(root: Node, stagingRoot: Node, host: TemplateEleme
   }
 }
 
-function removeInstanceNodes(nodes: readonly Node[]): void {
+function captureConnectedStyles(nodes: ArrayLike<Node>): void {
   componentStyleRuntime?.captureBeforeRemove?.(nodes);
+}
+
+function removeInstanceNodes(nodes: readonly Node[]): void {
+  captureConnectedStyles(nodes);
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     const previous = renderWork?.remove(node);

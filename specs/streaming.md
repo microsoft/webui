@@ -86,23 +86,33 @@ import map for newly available, unrendered components, after the JSON and
 before the hydration sentinel. The style catalog supplies definitions for
 future instances, including components already rendered.
 
-An inline (`Style` strategy) boundary may send `css: null` for a resource whose
-compiler-owned `<style data-ws-style>` was written in the same range. The
-style's `data-webui-resource` is the exact catalog key, which can identify an
-ordered bundle rather than a single component. Once a record delivers that
-definition, later SSR copies keep their CSS but do not carry the source marker.
+An inline (`Style` strategy) boundary or enclosing parent span may send
+`css: null` for a resource whose compiler-owned `<style data-ws-style>` was
+written in the same range. The style's `data-webui-resource` is the exact
+catalog key, which can identify an ordered bundle rather than a single
+component. Source ownership is coordinated across open spans and boundaries so
+each resource receives at most one `data-ws-style` marker per streaming
+response; once a record delivers that definition or another open range claims
+the marker, later SSR copies keep their CSS without `data-ws-style`.
 Only static ShadowRoot installations with compiler-proven HTML placement
 throughout their enclosing component scopes qualify. Generated hosts and
 shared named repeat bodies lack that proof. Styles from outside the current
 range, styles the browser cannot be guaranteed to see, and text changed by
 HTML escaping or normalization retain their full definitions.
 Before template registration, activation, or inventory publication, the
-coordinator resolves these promises with one bounded range-local walk and
-removes the source marker once it copies the text. Missing sources fail the
+coordinator resolves these promises with one bounded forward range-local walk
+and removes the source marker once it copies the text. Missing sources fail the
 stream with the unresolved keys; exhausting the scan budget is reported
 separately. The catalog retains only the CSS text and metadata, not the
 source nodes; removing the original SSR hosts does not affect later mounts.
-Other delivery paths continue to require full definitions.
+
+Buffered SSR (`#webui-data`) may likewise emit `css: null` for static `Style`
+resources already rendered in `<head>` or in compiler-proven live ShadowRoots
+within the document. The client harvests those inline `<style>` elements lazily
+(checking `<head>` before `<body>`), before removing conditional/repeat,
+route, or structural reconnect subtrees, and before validating a conflicting
+non-null registration. Standalone partial and component-asset payloads
+continue to carry full definitions.
 
 A range payload may use `stateRef` pointing to the **exact preceding range
 record** plus a top-level `stateDelta`, instead of a full `state`, only when
