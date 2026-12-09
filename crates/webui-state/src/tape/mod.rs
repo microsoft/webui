@@ -10,7 +10,11 @@
 
 mod parser;
 
+use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::BuildHasher;
+use std::sync::LazyLock;
 
 use thiserror::Error;
 
@@ -22,8 +26,19 @@ pub(crate) const MAX_TAPE_INPUT_LEN: usize = i32::MAX as usize;
 /// Objects with at most this many members use contiguous linear scan on `TapeMember`.
 pub(crate) const LINEAR_OBJECT_MAX: usize = 16;
 
+/// Maximum open-addressing probe distance before falling back to O(log N) binary search.
+pub(crate) const MAX_HASH_PROBES: usize = 32;
+
+/// Maximum input byte length used to estimate initial arena reservations.
+///
+/// Bounding upfront estimates prevents a single huge string payload (e.g. a 10 MB
+/// string value) from pre-allocating megabytes of unused node/member/object slots;
+/// genuinely large structured inputs grow geometrically as parsed.
+const INITIAL_RESERVE_INPUT_CAP: usize = 64 * 1024;
+
 /// Bit 31 of `TapeNode::raw_end_and_flags`: set when the node or a descendant
-/// contained formatting whitespace or duplicate keys.
+/// is not guaranteed byte-identical to `serde_json::to_string` (formatting
+/// whitespace, duplicate keys, non-canonical escapes/floats, or non-canonical key order).
 pub(crate) const NODE_NON_COMPACT: u32 = 1 << 31;
 pub(crate) const NODE_RAW_END_MASK: u32 = !NODE_NON_COMPACT;
 
@@ -31,11 +46,19 @@ pub(crate) const NODE_RAW_END_MASK: u32 = !NODE_NON_COMPACT;
 pub(crate) const KEY_ESCAPED_FLAG: u32 = 1 << 31;
 pub(crate) const KEY_LEN_MASK: u32 = !KEY_ESCAPED_FLAG;
 
+/// Bit 28 of `TapeObjectHeader::index_mask_and_flags`: binary-search `index_slots`
+/// (stores sorted member offsets while preserving insertion order in `members`).
+pub(crate) const OBJ_BINARY_SEARCH_SLOTS: u32 = 1 << 28;
+/// Bit 29 of `TapeObjectHeader::index_mask_and_flags`: binary-search `members` directly.
+pub(crate) const OBJ_BINARY_SEARCH_MEMBERS: u32 = 1 << 29;
 /// Bit 30 of `TapeObjectHeader::index_mask_and_flags`: object contains `"$webui"`.
 pub(crate) const OBJ_HAS_WEBUI_KEY: u32 = 1 << 30;
 /// Bit 31 of `TapeObjectHeader::index_mask_and_flags`: raw JSON had duplicate keys.
 pub(crate) const OBJ_HAS_RAW_DUPLICATES: u32 = 1 << 31;
-pub(crate) const OBJ_INDEX_MASK: u32 = !(OBJ_HAS_WEBUI_KEY | OBJ_HAS_RAW_DUPLICATES);
+pub(crate) const OBJ_INDEX_MASK: u32 = !(OBJ_BINARY_SEARCH_SLOTS
+    | OBJ_BINARY_SEARCH_MEMBERS
+    | OBJ_HAS_WEBUI_KEY
+    | OBJ_HAS_RAW_DUPLICATES);
 
 /// Sentinel for an empty slot in `TapeArena::index_slots`.
 pub(crate) const EMPTY_INDEX_SLOT: u32 = u32::MAX;
@@ -46,6 +69,58 @@ pub(crate) const EMPTY_INDEX_SLOT: u32 = u32::MAX;
 /// Covers large steady-state SSR payloads (~1 MiB JSON -> ~2-4 MiB flat tape)
 /// while releasing memory after multi-megabyte outlier requests.
 pub const MAX_RETAINED_TAPE_BYTES: usize = 8 * 1024 * 1024;
+
+thread_local! {
+    static THREAD_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
+}
+
+struct ThreadTapeGuard {
+    buf: JsonTapeBuf,
+}
+
+impl ThreadTapeGuard {
+    fn take() -> Self {
+        let buf = THREAD_TAPE_BUF.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        });
+        Self { buf }
+    }
+}
+
+impl Drop for ThreadTapeGuard {
+    fn drop(&mut self) {
+        self.buf.shrink_if_oversized();
+        let buf = std::mem::take(&mut self.buf);
+        if buf.retained_bytes() == 0 {
+            return;
+        }
+        THREAD_TAPE_BUF.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if buf.retained_bytes() > slot.retained_bytes() {
+                    *slot = buf;
+                }
+            }
+        });
+    }
+}
+
+/// Parse `input` using a re-entrancy-safe thread-local [`JsonTapeBuf`], run `f`
+/// with the borrowed [`JsonTape`], and enforce [`MAX_RETAINED_TAPE_BYTES`] on
+/// exit regardless of whether `f` returns an error or unwinds.
+///
+/// The thread-local `RefCell` is never held borrowed while `f` executes, so
+/// nested/re-entrant calls (e.g. a streaming callback invoking `render`) operate
+/// safely on an independent buffer without panicking.
+pub fn with_thread_local_tape<R>(
+    input: &str,
+    f: impl FnOnce(&JsonTape<'_>) -> R,
+) -> Result<R, TapeError> {
+    let mut guard = ThreadTapeGuard::take();
+    let tape = guard.buf.parse(input)?;
+    Ok(f(&tape))
+}
 
 /// Error returned when parsing JSON into a [`JsonTape`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -191,10 +266,11 @@ impl TapeArena {
     }
 
     pub(crate) fn reserve_for_input(&mut self, input_len: usize) {
-        let est_nodes = (input_len / 22).max(8);
-        let est_members = input_len / 24;
-        let est_children = input_len / 128;
-        let est_objects = input_len / 256;
+        let capped = input_len.min(INITIAL_RESERVE_INPUT_CAP);
+        let est_nodes = (capped / 22).max(8);
+        let est_members = capped / 24;
+        let est_children = capped / 128;
+        let est_objects = capped / 256;
         if self.nodes.capacity() < est_nodes {
             self.nodes.reserve(est_nodes - self.nodes.len());
         }
@@ -527,8 +603,9 @@ impl<'a> TapeObj<'a> {
         let start = header.members_start as usize;
         let len = header.len as usize;
         let members = self.tape.arena.members.get(start..start + len)?;
-        let mask = header.index_mask_and_flags & OBJ_INDEX_MASK;
-        if mask == 0 {
+        let flags = header.index_mask_and_flags;
+        let mask = flags & OBJ_INDEX_MASK;
+        if mask == 0 && (flags & (OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS)) == 0 {
             let input = self.tape.input;
             let unescaped = self.tape.arena.unescaped.as_str();
             let key_len = key.len();
@@ -551,7 +628,32 @@ impl<'a> TapeObj<'a> {
     ) -> Option<u32> {
         let input = self.tape.input;
         let unescaped = self.tape.arena.unescaped.as_str();
-        let mask = (header.index_mask_and_flags & OBJ_INDEX_MASK) as usize;
+        let flags = header.index_mask_and_flags;
+        if (flags & OBJ_BINARY_SEARCH_MEMBERS) != 0 {
+            let idx = members
+                .binary_search_by(|m| m.key_str(input, unescaped).cmp(key))
+                .ok()?;
+            return Some(members[idx].value_node);
+        }
+        if (flags & OBJ_BINARY_SEARCH_SLOTS) != 0 {
+            let index_start = header.index_start as usize;
+            let slots = self
+                .tape
+                .arena
+                .index_slots
+                .get(index_start..index_start + members.len())?;
+            let pos = slots
+                .binary_search_by(|&member_idx| {
+                    members
+                        .get(member_idx as usize)
+                        .map_or("", |m| m.key_str(input, unescaped))
+                        .cmp(key)
+                })
+                .ok()?;
+            return members.get(slots[pos] as usize).map(|m| m.value_node);
+        }
+
+        let mask = (flags & OBJ_INDEX_MASK) as usize;
         let index_start = header.index_start as usize;
         let slots = self
             .tape
@@ -559,7 +661,7 @@ impl<'a> TapeObj<'a> {
             .index_slots
             .get(index_start..index_start + mask + 1)?;
         let mut slot = (hash_key_bytes(key.as_bytes()) as usize) & mask;
-        loop {
+        for _ in 0..=MAX_HASH_PROBES {
             let entry = slots[slot];
             if entry == EMPTY_INDEX_SLOT {
                 return None;
@@ -571,6 +673,7 @@ impl<'a> TapeObj<'a> {
             }
             slot = (slot + 1) & mask;
         }
+        None
     }
 
     #[inline]
@@ -659,26 +762,16 @@ impl<'a> TapeObj<'a> {
     }
 }
 
-/// Fast non-cryptographic multiply-rotate hash for JSON object keys.
-///
-/// Used only inside [`TapeArena::index_slots`] for objects exceeding
-/// [`LINEAR_OBJECT_MAX`] members.
+/// Per-process randomized collision-resistant SipHash-1-3 key for large JSON objects.
+static OBJECT_HASH_STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// Collision-resistant keyed hash for JSON object keys exceeding [`LINEAR_OBJECT_MAX`].
 #[inline]
 pub(crate) fn hash_key_bytes(bytes: &[u8]) -> u32 {
-    const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-    let mut hash = 0u64;
-    let (chunks, tail) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(SEED);
-    }
-    if !tail.is_empty() {
-        let mut word = [0u8; 8];
-        word[..tail.len()].copy_from_slice(tail);
-        hash = (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(SEED);
-    }
+    let hash = OBJECT_HASH_STATE.hash_one(bytes);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "folding 64-bit hash into 32 bits for power-of-two table indexing"
+        reason = "folding 64-bit SipHash into 32 bits for power-of-two table indexing"
     )]
     {
         (hash ^ (hash >> 32)) as u32

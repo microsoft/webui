@@ -5,6 +5,7 @@ mod source;
 mod tape;
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use serde_json::Value;
 
@@ -12,7 +13,10 @@ pub use source::{
     float_equals_i64, float_equals_u64, StateArrayIter, StateArrayRef, StateKind, StateObject,
     StateObjectRef, StateRef, StateSeq, StateSource,
 };
-pub use tape::{JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError, MAX_RETAINED_TAPE_BYTES};
+pub use tape::{
+    with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
+    MAX_RETAINED_TAPE_BYTES,
+};
 #[cfg(feature = "derive")]
 pub use webui_state_derive::WebUIState;
 
@@ -20,6 +24,21 @@ pub use webui_state_derive::WebUIState;
 #[doc(hidden)]
 pub mod __derive {
     pub use webui_state_derive::{WebUIStateFacade, WebUIStateHandler};
+}
+
+/// Returns whether the active `serde_json::Map` preserves insertion order
+/// (`serde_json/preserve_order` enabled via Cargo feature unification) rather
+/// than sorting keys lexicographically.
+#[must_use]
+#[inline]
+pub fn serde_json_preserves_order() -> bool {
+    static PRESERVES: LazyLock<bool> = LazyLock::new(|| {
+        let mut map = serde_json::Map::new();
+        map.insert("b".to_string(), Value::Null);
+        map.insert("a".to_string(), Value::Null);
+        map.keys().next().is_some_and(|k| k == "b")
+    });
+    *PRESERVES
 }
 
 #[cfg(test)]
@@ -526,7 +545,7 @@ mod tests {
 
     #[test]
     fn tape_zero_copy_borrows_unescaped_strings_and_tracks_compact_spans() {
-        let compact = r#"{"user":{"name":"Alice","bio":"escaped\nline"},"items":[1,2,3]}"#;
+        let compact = r#"{"items":[1,2,3],"user":{"bio":"escaped\nline","name":"Alice"}}"#;
         let mut buf = JsonTapeBuf::new();
         let tape = buf.parse(compact).expect("parse compact");
 
@@ -552,6 +571,14 @@ mod tests {
         let root_obj = tape.root().as_object().expect("root object");
         assert_eq!(root_obj.get_compact_raw_json("items"), Some("[1,2,3]"));
         assert!(!root_obj.has_webui_key());
+
+        let unsorted = r#"{"user":{"name":"Alice","bio":"escaped\nline"},"items":[1,2,3]}"#;
+        let tape_unsorted = buf.parse(unsorted).expect("parse unsorted");
+        if serde_json_preserves_order() {
+            assert_eq!(tape_unsorted.root().compact_raw_json(), Some(unsorted));
+        } else {
+            assert_eq!(tape_unsorted.root().compact_raw_json(), None);
+        }
 
         let pretty = "{\n  \"user\": { \"name\": \"Alice\" }\n}";
         let tape_pretty = buf.parse(pretty).expect("parse pretty");
@@ -630,13 +657,140 @@ mod tests {
             assert!(buf.parse(bad).is_err(), "expected error for {bad:?}");
         }
 
-        let too_deep = format!("{}{}", "[".repeat(129), "]".repeat(129));
+        let too_deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert!(serde_json::from_str::<Value>(&too_deep).is_err());
         assert!(matches!(
             buf.parse(&too_deep),
-            Err(TapeError::NestingLimitExceeded { .. })
+            Err(TapeError::NestingLimitExceeded { limit: 127 })
         ));
-        let ok_deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        let ok_deep = format!("{}{}", "[".repeat(127), "]".repeat(127));
+        assert!(serde_json::from_str::<Value>(&ok_deep).is_ok());
         assert!(buf.parse(&ok_deep).is_ok());
+    }
+
+    #[test]
+    fn tape_compact_raw_json_requires_canonical_serde_json_output() {
+        let non_canonical_cases = [
+            (r#"{"a":1e2}"#, r#"{"a":100.0}"#),
+            (r#"{"a":-0}"#, r#"{"a":-0.0}"#),
+            (r#"{"a":1.50}"#, r#"{"a":1.5}"#),
+            (r#"{"a":"a\/b"}"#, r#"{"a":"a/b"}"#),
+            (r#"{"a":"\u0041"}"#, r#"{"a":"A"}"#),
+            (r#"{"\u0061":1}"#, r#"{"a":1}"#),
+            (r#"{"a":[1e2]}"#, r#"{"a":[100.0]}"#),
+            (r#"{"a":1,"a":2}"#, r#"{"a":2}"#),
+            (r#"{"a": 1}"#, r#"{"a":1}"#),
+            (r#"{"a":[ ]}"#, r#"{"a":[]}"#),
+        ];
+        let mut buf = JsonTapeBuf::new();
+        for (json, expected_canonical) in non_canonical_cases {
+            let tape = buf.parse(json).expect("valid JSON");
+            let obj = tape.as_state_ref().as_object().expect("root object");
+            assert!(
+                obj.compact_raw_json().is_none(),
+                "non-canonical JSON must not expose compact raw span: {json}"
+            );
+            assert_eq!(
+                serde_json::to_string(&tape.as_state_ref()).expect("tape serialize"),
+                expected_canonical,
+                "serialized tape output must match canonical serde_json for {json}"
+            );
+        }
+
+        // Canonical compact JSON retains the zero-copy raw span fast path.
+        let canonical = r#"{"a":12.5,"b":"hello\n\"world\"","c":[1,-2,true,null]}"#;
+        let tape = buf.parse(canonical).expect("valid canonical JSON");
+        assert_eq!(
+            tape.as_state_ref()
+                .as_object()
+                .and_then(StateObjectRef::compact_raw_json),
+            Some(canonical)
+        );
+    }
+
+    #[test]
+    fn tape_large_single_string_does_not_over_reserve_arena() {
+        let payload = format!("\"{}\"", "a".repeat(4 * 1024 * 1024));
+        let mut buf = JsonTapeBuf::new();
+        let tape = buf.parse(&payload).expect("parse huge string");
+        assert_eq!(
+            tape.as_state_ref().as_str().map(str::len),
+            Some(4 * 1024 * 1024)
+        );
+        assert!(
+            buf.retained_bytes() < 256 * 1024,
+            "single huge string should not reserve megabytes of unused tape arena (got {} bytes)",
+            buf.retained_bytes()
+        );
+    }
+
+    #[test]
+    fn tape_key_order_and_large_object_dedup_match_serde_json() {
+        // Unsorted large object with duplicate keys (> LINEAR_OBJECT_MAX).
+        let mut parts = Vec::with_capacity(64);
+        for i in (0..40usize).rev() {
+            parts.push(format!(r#""k_{i:02}":{i}"#));
+        }
+        parts.push(r#""k_05":500"#.to_string());
+        parts.push(r#""k_39":3900"#.to_string());
+        let json = format!("{{{}}}", parts.join(","));
+
+        let expected: Value = serde_json::from_str(&json).expect("serde_json parse");
+        let mut buf = JsonTapeBuf::new();
+        let tape = buf.parse(&json).expect("tape parse");
+
+        let expected_keys: Vec<&str> = expected
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut tape_keys = Vec::new();
+        tape.as_state_ref()
+            .as_object()
+            .expect("tape object")
+            .for_each_entry(&mut |k, _| tape_keys.push(k));
+
+        assert_eq!(tape_keys, expected_keys);
+        assert_eq!(tape.as_state_ref().to_value(), expected);
+        assert_eq!(
+            serde_json::to_string(&tape.as_state_ref()).expect("tape json"),
+            serde_json::to_string(&expected).expect("value json")
+        );
+        for (k, v) in expected.as_object().expect("object") {
+            assert_eq!(
+                tape.as_state_ref().get(k).map(StateRef::to_value).as_ref(),
+                Some(v)
+            );
+        }
+    }
+
+    #[test]
+    fn with_thread_local_tape_supports_reentrancy_and_shrinks_after_error() {
+        let huge = format!(
+            "[{}]",
+            std::iter::repeat_n("1", 400_000)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let outcome: Result<(), &'static str> = with_thread_local_tape(&huge, |outer| {
+            assert_eq!(
+                outer.as_state_ref().as_array().map(|a| a.len()),
+                Some(400_000)
+            );
+            let inner_val = with_thread_local_tape(r#"{"nested":"ok"}"#, |inner| {
+                inner
+                    .as_state_ref()
+                    .get("nested")
+                    .and_then(StateRef::as_str)
+                    .map(str::to_owned)
+            })
+            .expect("re-entrant parse should succeed");
+            assert_eq!(inner_val.as_deref(), Some("ok"));
+            Err("render error")
+        })
+        .expect("outer parse should succeed");
+        assert_eq!(outcome, Err("render error"));
     }
 
     #[test]

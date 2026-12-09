@@ -1094,12 +1094,6 @@ pub(crate) fn state_ref_to_usize(value: Option<StateRef<'_>>) -> Option<usize> {
     }
 }
 
-/// Extract a non-negative integer count/offset from a JSON value.
-#[cfg(test)]
-pub(crate) fn json_to_usize(value: Option<&Value>) -> Option<usize> {
-    state_ref_to_usize(value.map(webui_state::StateSource::as_state_ref))
-}
-
 pub(crate) fn format_usize(mut value: usize, buf: &mut [u8; 24]) -> &str {
     if value == 0 {
         buf[0] = b'0';

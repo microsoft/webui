@@ -150,22 +150,17 @@ pub trait HandlerPlugin: Send {
     /// Zero-copy [`webui_state::StateRef`] counterpart to
     /// [`HandlerPlugin::write_route_component_state`].
     ///
-    /// Plugins that read route component state should override this to avoid
-    /// materializing a `serde_json::Value` when rendering from a [`webui_state::JsonTape`]
-    /// or `#[derive(WebUIState)]` struct.
+    /// Return `Some(result)` when handled directly from `StateRef`; return
+    /// `None` (the default) to delegate to
+    /// [`HandlerPlugin::write_route_component_state`], allowing the handler to
+    /// borrow an underlying `&serde_json::Value` directly or materialize a
+    /// cached `Value` at most once per render.
     fn write_route_component_state_ref(
         &self,
-        state: webui_state::StateRef<'_>,
-        writer: &mut dyn ResponseWriter,
-    ) -> Result<()> {
-        if !self.reads_route_component_state() {
-            // Preserve the hook for plugins that emit state-independent
-            // attributes without materializing the full request state tree.
-            const EMPTY_STATE: serde_json::Value = serde_json::Value::Null;
-            return self.write_route_component_state(&EMPTY_STATE, writer);
-        }
-        let owned = state.to_value();
-        self.write_route_component_state(&owned, writer)
+        _state: webui_state::StateRef<'_>,
+        _writer: &mut dyn ResponseWriter,
+    ) -> Option<Result<()>> {
+        None
     }
 
     /// Emit component templates collected during SSR.  The default emits
@@ -251,6 +246,29 @@ pub trait HandlerPlugin: Send {
     ) -> Result<()> {
         Ok(())
     }
+}
+
+/// Dispatch route-component attribute emission for `plugin` without cloning
+/// `serde_json::Value` inputs and materializing non-JSON state at most once per render.
+pub(crate) fn dispatch_route_component_state(
+    plugin: &dyn HandlerPlugin,
+    state: (webui_state::StateRef<'_>, Option<&serde_json::Value>),
+    materialized_cache: &std::cell::OnceCell<serde_json::Value>,
+    writer: &mut dyn ResponseWriter,
+) -> Result<()> {
+    let (state_ref, root_json_value) = state;
+    if let Some(result) = plugin.write_route_component_state_ref(state_ref, writer) {
+        return result;
+    }
+    if !plugin.reads_route_component_state() {
+        const EMPTY_STATE: serde_json::Value = serde_json::Value::Null;
+        return plugin.write_route_component_state(&EMPTY_STATE, writer);
+    }
+    if let Some(borrowed) = root_json_value {
+        return plugin.write_route_component_state(borrowed, writer);
+    }
+    let owned = materialized_cache.get_or_init(|| state_ref.to_value());
+    plugin.write_route_component_state(owned, writer)
 }
 
 /// Default template emission: write each non-empty template verbatim.
@@ -474,12 +492,129 @@ mod tests {
         let plugin = StaticRouteAttrPlugin;
         let state = serde_json::json!({ "large": [1, 2, 3] });
         let mut writer = CaptureWriter(String::new());
-        plugin
-            .write_route_component_state_ref(
+        let cached = std::cell::OnceCell::new();
+        super::dispatch_route_component_state(
+            &plugin,
+            (
                 webui_state::StateSource::as_state_ref(&state),
-                &mut writer,
-            )
-            .expect("hook should succeed");
+                webui_state::StateSource::as_json_value(&state),
+            ),
+            &cached,
+            &mut writer,
+        )
+        .expect("hook should succeed");
         assert_eq!(writer.0, " data-static-route=\"1\"");
+        assert!(cached.get().is_none());
+    }
+
+    #[test]
+    fn legacy_route_state_plugin_borrows_json_value_and_caches_tape_materialization() {
+        struct LegacyReadingPlugin {
+            calls: std::cell::Cell<usize>,
+        }
+        impl HandlerPlugin for LegacyReadingPlugin {
+            fn push_scope(&mut self) {}
+            fn pop_scope(&mut self) {}
+            fn on_binding_start(
+                &mut self,
+                _: &str,
+                _: bool,
+                _: &mut dyn ResponseWriter,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn on_binding_end(
+                &mut self,
+                _: &str,
+                _: bool,
+                _: &mut dyn ResponseWriter,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn on_repeat_item_start(&mut self, _: usize, _: &mut dyn ResponseWriter) -> Result<()> {
+                Ok(())
+            }
+            fn on_repeat_item_end(&mut self, _: usize, _: &mut dyn ResponseWriter) -> Result<()> {
+                Ok(())
+            }
+            fn on_element_data(&mut self, _: &[u8], _: &mut dyn ResponseWriter) -> Result<()> {
+                Ok(())
+            }
+            fn write_route_component_state(
+                &self,
+                state: &serde_json::Value,
+                writer: &mut dyn ResponseWriter,
+            ) -> Result<()> {
+                self.calls.set(self.calls.get() + 1);
+                let title = state.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                writer.write(" data-title=\"")?;
+                writer.write(title)?;
+                writer.write("\"")
+            }
+        }
+
+        struct CaptureWriter(String);
+        impl ResponseWriter for CaptureWriter {
+            fn write(&mut self, content: &str) -> Result<()> {
+                self.0.push_str(content);
+                Ok(())
+            }
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let plugin = LegacyReadingPlugin {
+            calls: std::cell::Cell::new(0),
+        };
+        let value = serde_json::json!({ "title": "hello" });
+        let cached = std::cell::OnceCell::new();
+        let mut writer = CaptureWriter(String::new());
+        super::dispatch_route_component_state(
+            &plugin,
+            (
+                webui_state::StateSource::as_state_ref(&value),
+                webui_state::StateSource::as_json_value(&value),
+            ),
+            &cached,
+            &mut writer,
+        )
+        .expect("borrowed json value path should succeed");
+        assert_eq!(writer.0, " data-title=\"hello\"");
+        assert!(
+            cached.get().is_none(),
+            "serde_json::Value input should borrow directly without cloning into cache"
+        );
+
+        let mut tape_buf = webui_state::JsonTapeBuf::new();
+        let tape = tape_buf.parse(r#"{"title":"from-tape"}"#).expect("valid");
+        let tape_cache = std::cell::OnceCell::new();
+        let mut tape_writer = CaptureWriter(String::new());
+        super::dispatch_route_component_state(
+            &plugin,
+            (
+                webui_state::StateSource::as_state_ref(&tape),
+                webui_state::StateSource::as_json_value(&tape),
+            ),
+            &tape_cache,
+            &mut tape_writer,
+        )
+        .expect("first tape call should succeed");
+        let first_ptr = tape_cache.get().map(std::ptr::from_ref);
+        super::dispatch_route_component_state(
+            &plugin,
+            (
+                webui_state::StateSource::as_state_ref(&tape),
+                webui_state::StateSource::as_json_value(&tape),
+            ),
+            &tape_cache,
+            &mut tape_writer,
+        )
+        .expect("second tape call should reuse cached value");
+        assert_eq!(tape_cache.get().map(std::ptr::from_ref), first_ptr);
+        assert_eq!(
+            tape_writer.0,
+            " data-title=\"from-tape\" data-title=\"from-tape\""
+        );
     }
 }

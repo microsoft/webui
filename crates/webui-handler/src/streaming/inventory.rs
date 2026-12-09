@@ -410,6 +410,8 @@ mod tests {
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
             state: webui_state::StateSource::as_state_ref(&state),
+            root_json_value: Some(&state),
+            materialized_route_state: std::cell::OnceCell::new(),
             writer: &mut writer,
             local_vars: crate::ScopeMap::default(),
             local_borrowed_vars: crate::BorrowedScope::default(),

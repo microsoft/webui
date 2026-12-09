@@ -704,6 +704,8 @@ impl SessionCore {
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
             state: state_ref,
+            root_json_value: Some(state),
+            materialized_route_state: std::cell::OnceCell::new(),
             writer,
             local_vars: std::mem::take(&mut self.local_vars),
             local_borrowed_vars: super::super::BorrowedScope::default(),

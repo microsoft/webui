@@ -2668,7 +2668,6 @@ name = "microsoft-webui-state"
 version = "3.5.0"
 dependencies = [
  "criterion",
- "memchr",
  "microsoft-webui-state-derive",
  "microsoft-webui-test-utils",
  "serde",

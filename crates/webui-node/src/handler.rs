@@ -27,10 +27,12 @@
 //! protocol.renderStream(state, 'index.html', '/', (chunk) => process.stdout.write(chunk));
 //! ```
 
-use std::cell::RefCell;
+use std::ptr;
 use std::sync::Arc;
 
-use napi::bindgen_prelude::{Buffer, BufferSlice, Either, External, Function};
+use napi::bindgen_prelude::{
+    Buffer, Either, External, FromNapiValue, Function, TypeName, ValidateNapiValue,
+};
 use napi::Error as NapiError;
 use napi_derive::napi;
 use serde_json::Value;
@@ -38,52 +40,204 @@ use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError, JsonTapeBuf,
-    OwnedJsonTape, Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions, ResponseWriter,
-    SessionOptions, StateSource, StreamStep as HandlerStreamStep,
+    with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
+    HandlerError, OwnedJsonTape, Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions,
+    ResponseWriter, SessionOptions, StateSource, StreamStep as HandlerStreamStep,
     StreamingSession as HandlerStreamingSession, WebUIHandler,
 };
 use webui_protocol::WebUIProtocol;
 
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 
-thread_local! {
-    static STATE_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
+/// Borrowed or owned UTF-8 JSON input across N-API.
+///
+/// Unlike `napi::bindgen_prelude::BufferSlice`, this extractor verifies that a
+/// byte view is backed by an unshared `ArrayBuffer` (rejecting
+/// `SharedArrayBuffer`) *before* constructing any Rust `&[u8]` slice.
+pub enum StateJsonInput<'env> {
+    Owned(String),
+    Borrowed(&'env [u8]),
 }
 
-/// RAII guard that temporarily moves the cached `JsonTapeBuf` out of the
-/// thread-local `RefCell` instead of holding a `RefMut` borrow across rendering
-/// or JavaScript callbacks. Re-entrant calls (e.g., `onChunk` invoking `render`
-/// or `renderStream`) safely operate on an independent buffer without panicking.
-struct TapeBufGuard {
-    buf: JsonTapeBuf,
-}
+impl StateJsonInput<'_> {
+    fn as_utf8_str(&self) -> napi::Result<&str> {
+        match self {
+            Self::Owned(text) => Ok(text.as_str()),
+            Self::Borrowed(bytes) => std::str::from_utf8(bytes).map_err(|error| {
+                NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
+            }),
+        }
+    }
 
-impl TapeBufGuard {
-    fn take() -> Self {
-        let buf = STATE_TAPE_BUF.with(|cell| {
-            cell.try_borrow_mut()
-                .map(|mut slot| std::mem::take(&mut *slot))
-                .unwrap_or_default()
-        });
-        Self { buf }
+    fn into_owned_utf8(self) -> napi::Result<String> {
+        match self {
+            Self::Owned(text) => Ok(text),
+            Self::Borrowed(bytes) => {
+                std::str::from_utf8(bytes)
+                    .map(str::to_owned)
+                    .map_err(|error| {
+                        NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
+                    })
+            }
+        }
     }
 }
 
-impl Drop for TapeBufGuard {
-    fn drop(&mut self) {
-        self.buf.shrink_if_oversized();
-        let buf = std::mem::take(&mut self.buf);
-        if buf.retained_bytes() == 0 {
-            return;
+impl TypeName for StateJsonInput<'_> {
+    fn type_name() -> &'static str {
+        "string | Uint8Array"
+    }
+
+    fn value_type() -> napi::ValueType {
+        napi::ValueType::Unknown
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "N-API value inspection requires raw sys calls to reject SharedArrayBuffer before forming &[u8]"
+)]
+impl ValidateNapiValue for StateJsonInput<'_> {
+    unsafe fn validate(
+        env: napi::sys::napi_env,
+        napi_val: napi::sys::napi_value,
+    ) -> napi::Result<napi::sys::napi_value> {
+        let mut value_type = 0;
+        // SAFETY: `env` and `napi_val` are valid N-API handles supplied by the runtime.
+        let status = unsafe { napi::sys::napi_typeof(env, napi_val, &mut value_type) };
+        if status != napi::sys::Status::napi_ok {
+            return Err(NapiError::new(
+                napi::Status::from(status),
+                "Failed to inspect state JSON argument type",
+            ));
         }
-        STATE_TAPE_BUF.with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                if buf.retained_bytes() > slot.retained_bytes() {
-                    *slot = buf;
-                }
-            }
-        });
+        if value_type == napi::sys::ValueType::napi_string {
+            return Ok(ptr::null_mut());
+        }
+        let mut is_typedarray = false;
+        // SAFETY: `env` and `napi_val` are valid N-API handles.
+        let status = unsafe { napi::sys::napi_is_typedarray(env, napi_val, &mut is_typedarray) };
+        if status != napi::sys::Status::napi_ok {
+            return Err(NapiError::new(
+                napi::Status::from(status),
+                "Failed to inspect state JSON typed array argument",
+            ));
+        }
+        if !is_typedarray {
+            return Err(NapiError::new(
+                napi::Status::InvalidArg,
+                "Expected a JSON string, Buffer, or Uint8Array",
+            ));
+        }
+        Ok(ptr::null_mut())
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "N-API value extraction checks napi_is_arraybuffer before constructing a borrowed byte slice"
+)]
+impl<'env> FromNapiValue for StateJsonInput<'env> {
+    unsafe fn from_napi_value(
+        env: napi::sys::napi_env,
+        napi_val: napi::sys::napi_value,
+    ) -> napi::Result<Self> {
+        let mut value_type = 0;
+        // SAFETY: `env` and `napi_val` are valid N-API handles supplied by the runtime.
+        let status = unsafe { napi::sys::napi_typeof(env, napi_val, &mut value_type) };
+        if status != napi::sys::Status::napi_ok {
+            return Err(NapiError::new(
+                napi::Status::from(status),
+                "Failed to inspect state JSON argument type",
+            ));
+        }
+        if value_type == napi::sys::ValueType::napi_string {
+            // SAFETY: `napi_val` was just verified to be a JavaScript string.
+            let text = unsafe { String::from_napi_value(env, napi_val) }?;
+            return Ok(Self::Owned(text));
+        }
+
+        let mut is_typedarray = false;
+        // SAFETY: `env` and `napi_val` are valid N-API handles.
+        let status = unsafe { napi::sys::napi_is_typedarray(env, napi_val, &mut is_typedarray) };
+        if status != napi::sys::Status::napi_ok {
+            return Err(NapiError::new(
+                napi::Status::from(status),
+                "Failed to inspect state JSON typed array argument",
+            ));
+        }
+        if !is_typedarray {
+            return Err(NapiError::new(
+                napi::Status::InvalidArg,
+                "Expected a JSON string, Buffer, or Uint8Array",
+            ));
+        }
+
+        let mut typedarray_type = 0;
+        let mut length = 0usize;
+        let mut data = ptr::null_mut();
+        let mut arraybuffer = ptr::null_mut();
+        let mut byte_offset = 0usize;
+        // SAFETY: `napi_val` was just confirmed to be a JS TypedArray (including Node Buffer).
+        let status = unsafe {
+            napi::sys::napi_get_typedarray_info(
+                env,
+                napi_val,
+                &mut typedarray_type,
+                &mut length,
+                &mut data,
+                &mut arraybuffer,
+                &mut byte_offset,
+            )
+        };
+        if status != napi::sys::Status::napi_ok {
+            return Err(NapiError::new(
+                napi::Status::from(status),
+                "Failed to read TypedArray metadata",
+            ));
+        }
+        if typedarray_type != napi::bindgen_prelude::TypedArrayType::Uint8 as i32 {
+            return Err(NapiError::new(
+                napi::Status::InvalidArg,
+                "Expected a JSON string, Buffer, or Uint8Array",
+            ));
+        }
+
+        let mut is_arraybuffer = false;
+        // SAFETY: `arraybuffer` is the backing buffer returned by `napi_get_typedarray_info`.
+        let status =
+            unsafe { napi::sys::napi_is_arraybuffer(env, arraybuffer, &mut is_arraybuffer) };
+        if status != napi::sys::Status::napi_ok {
+            return Err(NapiError::new(
+                napi::Status::from(status),
+                "Failed to verify backing ArrayBuffer",
+            ));
+        }
+        if !is_arraybuffer {
+            return Err(NapiError::new(
+                napi::Status::InvalidArg,
+                "State JSON error: SharedArrayBuffer-backed buffers cannot be borrowed safely; copy into a non-shared Uint8Array or Buffer first",
+            ));
+        }
+
+        if length == 0 {
+            return Ok(Self::Borrowed(&[]));
+        }
+        if data.is_null() {
+            return Err(NapiError::new(
+                napi::Status::InvalidArg,
+                "State JSON error: detached or null TypedArray buffer",
+            ));
+        }
+
+        // SAFETY:
+        // - `data` is non-null, byte-aligned, and adjusted by `byte_offset` per the N-API contract.
+        // - `arraybuffer` was confirmed via `napi_is_arraybuffer` to be an unshared `ArrayBuffer`,
+        //   so no other thread can mutate it while this synchronous JS-thread call executes.
+        // - The slice lives only for `'env` (this synchronous N-API invocation), and `render_stream`
+        //   copies into Rust-owned storage before invoking any JS callback.
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
+        Ok(Self::Borrowed(bytes))
     }
 }
 
@@ -91,20 +245,8 @@ fn with_parsed_tape<R>(
     state_json: &str,
     f: impl FnOnce(&webui_handler::JsonTape<'_>) -> napi::Result<R>,
 ) -> napi::Result<R> {
-    let mut guard = TapeBufGuard::take();
-    match guard.buf.parse(state_json) {
-        Ok(tape) => f(&tape),
-        Err(error) => Err(NapiError::from_reason(format!("State JSON error: {error}"))),
-    }
-}
-
-fn borrow_utf8_input<'a>(input: &'a Either<String, BufferSlice<'a>>) -> napi::Result<&'a str> {
-    match input {
-        Either::A(text) => Ok(text.as_str()),
-        Either::B(bytes) => std::str::from_utf8(bytes.as_ref()).map_err(|error| {
-            NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
-        }),
-    }
+    with_thread_local_tape(state_json, f)
+        .map_err(|error| NapiError::from_reason(format!("State JSON error: {error}")))?
 }
 
 /// Inspect protocol bytes and return a JSON representation.
@@ -143,15 +285,15 @@ impl Protocol {
         })
     }
 
-    /// Render from an existing JSON string or zero-copy UTF-8 Buffer into a UTF-8 Node.js buffer.
+    /// Render from an existing JSON string or zero-copy UTF-8 Buffer/Uint8Array into a UTF-8 Node.js buffer.
     #[napi]
     pub fn render(
         &self,
-        state_json: Either<String, BufferSlice<'_>>,
+        state_json: StateJsonInput<'_>,
         entry: String,
         request_path: String,
     ) -> napi::Result<Buffer> {
-        let state_str = borrow_utf8_input(&state_json)?;
+        let state_str = state_json.as_utf8_str()?;
         let options = RenderOptions::new(&entry, &request_path);
         with_parsed_tape(state_str, |tape| self.render_buffer(tape, &options))
     }
@@ -163,12 +305,12 @@ impl Protocol {
     #[napi]
     pub fn prepare_state(
         &self,
-        state_json: Either<String, BufferSlice<'_>>,
+        state_json: StateJsonInput<'_>,
     ) -> napi::Result<External<OwnedJsonTape>> {
         let tape = match state_json {
-            Either::A(text) => OwnedJsonTape::from_string(text),
-            Either::B(bytes) => {
-                let text = std::str::from_utf8(bytes.as_ref()).map_err(|error| {
+            StateJsonInput::Owned(text) => OwnedJsonTape::from_string(text),
+            StateJsonInput::Borrowed(bytes) => {
+                let text = std::str::from_utf8(bytes).map_err(|error| {
                     NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
                 })?;
                 OwnedJsonTape::parse_str(text)
@@ -192,11 +334,11 @@ impl Protocol {
         self.render_buffer(&tape, &options)
     }
 
-    /// Stream an existing JSON string or UTF-8 Buffer in bounded chunks.
+    /// Stream an existing JSON string or UTF-8 Buffer/Uint8Array in bounded chunks.
     #[napi]
     pub fn render_stream(
         &self,
-        state_json: Either<String, BufferSlice<'_>>,
+        state_json: StateJsonInput<'_>,
         entry: String,
         request_path: String,
         on_chunk: Function<String>,
@@ -204,14 +346,7 @@ impl Protocol {
         // `on_chunk` runs arbitrary JavaScript while the tape borrows `state_str`.
         // Copy Buffer input into Rust-owned storage before parsing so callback
         // mutations to the caller's JS Buffer cannot alias or invalidate `&str`.
-        let owned_json = match state_json {
-            Either::A(text) => text,
-            Either::B(bytes) => std::str::from_utf8(bytes.as_ref())
-                .map(str::to_owned)
-                .map_err(|error| {
-                    NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
-                })?,
-        };
+        let owned_json = state_json.into_owned_utf8()?;
         let options = RenderOptions::new(&entry, &request_path);
         with_parsed_tape(&owned_json, |tape| {
             render_to_callback(&self.handler, &self.inner, tape, &options, &on_chunk)
@@ -222,12 +357,12 @@ impl Protocol {
     #[napi]
     pub fn render_partial(
         &self,
-        state_json: Either<String, BufferSlice<'_>>,
+        state_json: StateJsonInput<'_>,
         entry_id: String,
         request_path: String,
         inventory_hex: String,
     ) -> napi::Result<String> {
-        let state_str = borrow_utf8_input(&state_json)?;
+        let state_str = state_json.as_utf8_str()?;
         self.inner
             .render_partial_json(state_str, &entry_id, &request_path, &inventory_hex)
             .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
@@ -372,8 +507,8 @@ pub struct JsStreamStep {
 impl StreamingSession {
     /// Render until the first runtime boundary occurrence or terminal.
     #[napi]
-    pub fn start(&mut self, state_json: String) -> napi::Result<JsStreamStep> {
-        let state = parse_state_json(&state_json)?;
+    pub fn start(&mut self, state_json: StateJsonInput<'_>) -> napi::Result<JsStreamStep> {
+        let state = parse_state_json(state_json.as_utf8_str()?)?;
         self.inner
             .start(state)
             .and_then(stream_step)
@@ -388,10 +523,10 @@ impl StreamingSession {
     pub fn resume(
         &mut self,
         instance_id: u32,
-        state_json: String,
+        state_json: StateJsonInput<'_>,
         mode: Option<String>,
     ) -> napi::Result<JsStreamStep> {
-        let state = parse_state_json(&state_json)?;
+        let state = parse_state_json(state_json.as_utf8_str()?)?;
         let mode = parse_boundary_mode(mode.as_deref())?;
         self.inner
             .resume(BoundaryInstanceId::from_raw(instance_id), state, mode)
@@ -413,8 +548,12 @@ impl StreamingSession {
 
     /// Push a projected state patch to a committed updatable boundary.
     #[napi]
-    pub fn update(&mut self, instance_id: u32, patch_json: String) -> napi::Result<Buffer> {
-        let patch = parse_state_json(&patch_json)?;
+    pub fn update(
+        &mut self,
+        instance_id: u32,
+        patch_json: StateJsonInput<'_>,
+    ) -> napi::Result<Buffer> {
+        let patch = parse_state_json(patch_json.as_utf8_str()?)?;
         self.inner
             .update(BoundaryInstanceId::from_raw(instance_id), &patch)
             .map(Buffer::from)
@@ -646,7 +785,7 @@ mod tests {
         let bytes = build_protocol("<p>{{name}}</p>");
         let render = |plugin: &str| {
             Protocol::new(Buffer::from(bytes.clone()), Some(plugin.to_string()))?.render(
-                Either::A(r#"{"name":"WebUI"}"#.to_string()),
+                StateJsonInput::Owned(r#"{"name":"WebUI"}"#.to_string()),
                 "index.html".to_string(),
                 "/".to_string(),
             )
@@ -763,14 +902,14 @@ mod tests {
 
         let first = protocol
             .render(
-                Either::A(r#"{"name":"First"}"#.to_string()),
+                StateJsonInput::Owned(r#"{"name":"First"}"#.to_string()),
                 "index.html".to_string(),
                 "/".to_string(),
             )
             .expect("first render should succeed");
         let second = protocol
             .render(
-                Either::A(r#"{"name":"世界"}"#.to_string()),
+                StateJsonInput::Owned(r#"{"name":"世界"}"#.to_string()),
                 "index.html".to_string(),
                 "/".to_string(),
             )
@@ -797,7 +936,7 @@ mod tests {
         let state = r#"{"firstId":"alpha","firstLabel":"a","secondId":20,"secondLabel":"b"}"#;
 
         let first = session
-            .start(state.to_string())
+            .start(StateJsonInput::Borrowed(state.as_bytes()))
             .expect("start should discover first boundary");
         assert!(!first.done);
         assert!(!first.bytes.is_empty());
@@ -814,7 +953,7 @@ mod tests {
         let resumed = session
             .resume(
                 first_boundary.instance_id,
-                state.to_string(),
+                StateJsonInput::Owned(state.to_string()),
                 Some("final".to_string()),
             )
             .expect("resume should commit first boundary");
@@ -842,7 +981,11 @@ mod tests {
         ));
 
         let resumed = session
-            .resume(second_boundary.instance_id, state.to_string(), None)
+            .resume(
+                second_boundary.instance_id,
+                StateJsonInput::Owned(state.to_string()),
+                None,
+            )
             .expect("resume should commit second boundary");
         assert!(!resumed.done);
         assert!(resumed.boundary.is_none());
@@ -872,14 +1015,14 @@ mod tests {
             .stream_response("index.html".to_string(), "/".to_string(), None)
             .expect("session should open");
         let first = session
-            .start(r#"{"count":1}"#.to_string())
+            .start(StateJsonInput::Owned(r#"{"count":1}"#.to_string()))
             .expect("start should discover first boundary")
             .boundary
             .expect("first boundary should be returned");
         let resumed = session
             .resume(
                 first.instance_id,
-                r#"{"count":1}"#.to_string(),
+                StateJsonInput::Owned(r#"{"count":1}"#.to_string()),
                 Some("updatable".to_string()),
             )
             .expect("resume should commit updatable boundary");
@@ -887,7 +1030,10 @@ mod tests {
         assert!(resumed.boundary.is_none());
 
         let update = session
-            .update(first.instance_id, r#"{"count":2}"#.to_string())
+            .update(
+                first.instance_id,
+                StateJsonInput::Borrowed(br#"{"count":2}"#),
+            )
             .expect("update should render");
         assert!(!update.is_empty());
         let update_text = std::str::from_utf8(&update).expect("update should be UTF-8");
@@ -899,7 +1045,11 @@ mod tests {
             .boundary
             .expect("second boundary should be returned");
         let resumed = session
-            .resume(second.instance_id, "{}".to_string(), None)
+            .resume(
+                second.instance_id,
+                StateJsonInput::Owned("{}".to_string()),
+                None,
+            )
             .expect("second resume should commit boundary");
         assert!(!resumed.done);
         assert!(resumed.boundary.is_none());
@@ -928,7 +1078,7 @@ mod tests {
             .contains("start must be called before this operation"));
 
         let start = session
-            .start("{}".to_string())
+            .start(StateJsonInput::Owned("{}".to_string()))
             .expect("start should succeed");
         let before_resume = session
             .advance()
@@ -940,7 +1090,11 @@ mod tests {
 
         let boundary = start.boundary.expect("first boundary should be returned");
         session
-            .resume(boundary.instance_id, "{}".to_string(), None)
+            .resume(
+                boundary.instance_id,
+                StateJsonInput::Owned("{}".to_string()),
+                None,
+            )
             .expect("resume should still succeed after rejected advance");
         assert!(session.advance().expect("advance should complete").done);
     }
@@ -954,7 +1108,7 @@ mod tests {
             .expect("session should open");
 
         let step = session
-            .start("{}".to_string())
+            .start(StateJsonInput::Owned("{}".to_string()))
             .expect("boundary-free start should complete");
         assert!(step.done);
         assert!(step.boundary.is_none());

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { types } from "node:util";
 import { addonInstallHelp, loadBinding } from "./binding.js";
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -170,10 +171,14 @@ export interface PreparedState {
 }
 
 interface NativeStreamingSession {
-  start(stateJson: string): NativeStreamStep;
-  resume(instanceId: number, stateJson: string, mode?: BoundaryMode): NativeStreamStep;
+  start(stateJson: NativeStateJson): NativeStreamStep;
+  resume(
+    instanceId: number,
+    stateJson: NativeStateJson,
+    mode?: BoundaryMode,
+  ): NativeStreamStep;
   advance(): NativeStreamStep;
-  update(instanceId: number, patchJson: string): Buffer;
+  update(instanceId: number, patchJson: NativeStateJson): Buffer;
 }
 
 interface NativeBoundaryDescriptor {
@@ -197,7 +202,15 @@ function loadAddon(): NativeAddon {
 // ── Runtime protocol API ─────────────────────────────────────────────
 
 function encodeStateInput(state: object | string | Uint8Array): NativeStateJson {
-  if (typeof state === "string" || state instanceof Uint8Array) {
+  if (typeof state === "string") {
+    return state;
+  }
+  if (types.isUint8Array(state)) {
+    // Snapshot SharedArrayBuffer-backed views into unshared storage so the
+    // native addon never forms a Rust byte slice over shared memory.
+    if (types.isSharedArrayBuffer(state.buffer)) {
+      return Uint8Array.prototype.slice.call(state);
+    }
     return state;
   }
   return JSON.stringify(state);
@@ -351,17 +364,19 @@ export class StreamingSession {
   }
 
   /** Render until the first runtime boundary occurrence or terminal. */
-  start(state: object | string): StreamStep {
-    return toStreamStep(this.#native.start(toStateJson(state)));
+  start(state: object | string | Uint8Array): StreamStep {
+    return toStreamStep(this.#native.start(encodeStateInput(state)));
   }
 
   /** Commit the pending occurrence through its checkpoint, then stop. */
   resume(
     instanceId: number,
-    state: object | string,
+    state: object | string | Uint8Array,
     mode: BoundaryMode = "final",
   ): StreamStep {
-    return toStreamStep(this.#native.resume(instanceId, toStateJson(state), mode));
+    return toStreamStep(
+      this.#native.resume(instanceId, encodeStateInput(state), mode),
+    );
   }
 
   /** Write following parent bytes and discover the next boundary or terminal. */
@@ -370,8 +385,8 @@ export class StreamingSession {
   }
 
   /** Push a projected state patch to a committed `updatable` occurrence. */
-  update(instanceId: number, patch: object | string): Buffer {
-    return this.#native.update(instanceId, toStateJson(patch));
+  update(instanceId: number, patch: object | string | Uint8Array): Buffer {
+    return this.#native.update(instanceId, encodeStateInput(patch));
   }
 }
 
@@ -400,10 +415,6 @@ function toBoundaryDescriptor(
     descriptor.key = boundary.key;
   }
   return descriptor;
-}
-
-function toStateJson(state: object | string): string {
-  return typeof state === "string" ? state : JSON.stringify(state);
 }
 
 /** Inspect protocol bytes and return JSON representation. */

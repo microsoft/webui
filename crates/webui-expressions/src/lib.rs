@@ -1149,4 +1149,57 @@ mod tests {
             "a single-term predicate must resolve exactly one path"
         );
     }
+
+    #[test]
+    fn test_nested_container_equality_does_not_coerce_int_and_float() {
+        let json = r#"{
+            "arrInt": [1],
+            "arrFloat": [1.0],
+            "arrInt2": [1],
+            "objInt": {"a": 1},
+            "objFloat": {"a": 1.0},
+            "objInt2": {"a": 1},
+            "scalarInt": 1,
+            "scalarFloat": 1.0
+        }"#;
+        let value: Value = serde_json::from_str(json).expect("parse value");
+        let mut buf = webui_state::JsonTapeBuf::new();
+        let tape = buf.parse(json).expect("parse tape");
+
+        let cases = [
+            (
+                ConditionExpr::predicate("arrInt", ComparisonOperator::Equal, "arrFloat"),
+                false,
+            ),
+            (
+                ConditionExpr::predicate("arrInt", ComparisonOperator::Equal, "arrInt2"),
+                true,
+            ),
+            (
+                ConditionExpr::predicate("objInt", ComparisonOperator::Equal, "objFloat"),
+                false,
+            ),
+            (
+                ConditionExpr::predicate("objInt", ComparisonOperator::Equal, "objInt2"),
+                true,
+            ),
+            (
+                ConditionExpr::predicate("scalarInt", ComparisonOperator::Equal, "scalarFloat"),
+                true,
+            ),
+        ];
+
+        for (cond, expected) in cases {
+            assert_eq!(
+                evaluate(&cond, &value).expect("value eval"),
+                expected,
+                "serde_json::Value mismatch for {cond:?}"
+            );
+            assert_eq!(
+                evaluate_state(&cond, &tape).expect("tape eval"),
+                expected,
+                "JsonTape mismatch for {cond:?}"
+            );
+        }
+    }
 }

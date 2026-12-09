@@ -27,8 +27,8 @@ use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, JsonTapeBuf, Protocol,
-    RenderOptions, SessionOptions, StreamStep, StreamingSession, WebUIHandler,
+    with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
+    Protocol, RenderOptions, SessionOptions, StreamStep, StreamingSession, WebUIHandler,
 };
 
 mod render_capacity;
@@ -63,8 +63,6 @@ pub struct webui_render_options_t {
 thread_local! {
     /// Stores the last error message for the current thread.
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
-    /// Reusable flat JSON tape buffer for zero-BTreeMap FFI rendering.
-    static STATE_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
 }
 
 /// Record an error message so that `webui_last_error()` can return it.
@@ -562,37 +560,30 @@ unsafe fn render_decoded_protocol(
     } else {
         0
     };
-    STATE_TAPE_BUF.with(|cell| {
-        let mut tape_buf = cell.borrow_mut();
-        let outcome = match tape_buf.parse(data_str) {
-            Ok(tape) => {
-                let mut writer = StringResponseWriter::with_capacity(capacity);
-                match context.handler.render(
-                    &protocol_context.protocol,
-                    &tape,
-                    &options,
-                    &mut writer,
-                ) {
-                    Ok(_) => {
-                        protocol_context
-                            .render_capacity
-                            .record(writer.content.len());
-                        Some(writer.content)
-                    }
-                    Err(e) => {
-                        set_last_error(format!("render failed: {e}"));
-                        None
-                    }
-                }
+    match with_thread_local_tape(data_str, |tape| {
+        let mut writer = StringResponseWriter::with_capacity(capacity);
+        match context
+            .handler
+            .render(&protocol_context.protocol, tape, &options, &mut writer)
+        {
+            Ok(_) => {
+                protocol_context
+                    .render_capacity
+                    .record(writer.content.len());
+                Some(writer.content)
             }
             Err(e) => {
-                set_last_error(format!("failed to parse data JSON: {e}"));
+                set_last_error(format!("render failed: {e}"));
                 None
             }
-        };
-        tape_buf.shrink_if_oversized();
-        outcome
-    })
+        }
+    }) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            set_last_error(format!("failed to parse data JSON: {e}"));
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -53,14 +53,16 @@ extern crate self as webui;
 
 // Re-export core types from downstream crates
 pub use webui_handler::route_handler::{encode_inventory, get_needed_components, parse_inventory};
+#[doc(hidden)]
+pub use webui_handler::serde_json_preserves_order;
 pub use webui_handler::Result as HandlerResult;
 pub use webui_handler::WebUIStateFacade as WebUIState;
 pub use webui_handler::{
-    plugin::HandlerPlugin, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
-    FlushWriter, HandlerError, JsonTape, JsonTapeBuf, OwnedJsonTape, Protocol, RenderOptions,
-    ResponseWriter, SessionOptions, SpanInstanceId, StateArrayRef, StateKind, StateObject,
-    StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep, StreamingResponse,
-    StreamingSession, StreamingState, TapeError, WebUIHandler,
+    plugin::HandlerPlugin, with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId,
+    BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf, OwnedJsonTape,
+    Protocol, RenderOptions, ResponseWriter, SessionOptions, SpanInstanceId, StateArrayRef,
+    StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
+    StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
 pub use webui_parser::plugin::{ComponentTemplateArtifact, StateSurface};
 pub use webui_parser::CssStrategy;

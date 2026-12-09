@@ -20,7 +20,6 @@ default = ["derive"]
 derive = ["dep:microsoft-webui-state-derive"]
 
 [dependencies]
-memchr = { workspace = true }
 microsoft-webui-state-derive = { path = "../webui-state-derive", version = "3.5.0", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

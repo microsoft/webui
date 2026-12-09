@@ -237,4 +237,34 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn fast_route_component_state_key_order_matches_across_value_tape_and_derive() {
+        #[derive(crate::WebUIState)]
+        struct CollidingRouteState {
+            #[webui(rename = "myValue")]
+            my_value: &'static str,
+            #[webui(rename = "my-value")]
+            my_kebab: &'static str,
+        }
+
+        let json = r#"{"myValue":"camel","my-value":"kebab"}"#;
+        let value: Value = serde_json::from_str(json).expect("parse value");
+        let mut tape_buf = webui_state::JsonTapeBuf::new();
+        let tape = tape_buf.parse(json).expect("parse tape");
+        let derived = CollidingRouteState {
+            my_value: "camel",
+            my_kebab: "kebab",
+        };
+
+        let render_ref = |src: webui_state::StateRef<'_>| {
+            let mut writer = TestWriter::new();
+            write_route_component_state_ref(src, &mut writer).expect("write attrs");
+            writer.output
+        };
+
+        let expected = render_ref(value.as_state_ref());
+        assert_eq!(render_ref(tape.as_state_ref()), expected);
+        assert_eq!(render_ref(derived.as_state_ref()), expected);
+    }
 }

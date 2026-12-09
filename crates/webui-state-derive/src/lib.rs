@@ -11,7 +11,7 @@ use quote::quote;
 use syn::punctuated::Punctuated;
 use syn::{
     parse_macro_input, parse_quote, Attribute, Data, DeriveInput, Error, Expr, ExprLit, Fields,
-    GenericParam, Ident, Lit, Meta, Path, Token,
+    GenericArgument, GenericParam, Ident, Lit, Meta, Path, PathArguments, Token, Type,
 };
 
 /// Derive zero-copy `StateSource` and `StateObject` implementations for a struct.
@@ -229,6 +229,7 @@ fn parse_field_attrs(attrs: &[Attribute]) -> Result<FieldAttrs, Error> {
 struct ExposedField {
     ident: Ident,
     key: String,
+    ty: Type,
 }
 
 fn collect_fields(input: &DeriveInput, rename_all: RenameRule) -> Result<Vec<ExposedField>, Error> {
@@ -269,9 +270,67 @@ fn collect_fields(input: &DeriveInput, rename_all: RenameRule) -> Result<Vec<Exp
                 format!("duplicate WebUI state key `{key}` in `#[derive(WebUIState)]`"),
             ));
         }
-        exposed.push(ExposedField { ident, key });
+        exposed.push(ExposedField {
+            ident,
+            key,
+            ty: field.ty.clone(),
+        });
     }
     Ok(exposed)
+}
+
+/// Iteratively checks whether `root_ty` references any declared type parameter in `params`.
+fn type_mentions_any_param(root_ty: &Type, params: &HashSet<&Ident>) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    let mut stack: Vec<&Type> = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        match ty {
+            Type::Path(type_path) => {
+                if let Some(qself) = &type_path.qself {
+                    stack.push(&qself.ty);
+                } else if let Some(first) = type_path.path.segments.first() {
+                    if params.contains(&first.ident) {
+                        return true;
+                    }
+                }
+                push_path_type_args(&type_path.path, &mut stack);
+            }
+            Type::Reference(r) => stack.push(&r.elem),
+            Type::Slice(s) => stack.push(&s.elem),
+            Type::Array(a) => stack.push(&a.elem),
+            Type::Ptr(p) => stack.push(&p.elem),
+            Type::Group(g) => stack.push(&g.elem),
+            Type::Paren(p) => stack.push(&p.elem),
+            Type::Tuple(t) => stack.extend(t.elems.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn push_path_type_args<'a>(path: &'a Path, stack: &mut Vec<&'a Type>) {
+    for segment in &path.segments {
+        match &segment.arguments {
+            PathArguments::AngleBracketed(args) => {
+                for arg in &args.args {
+                    match arg {
+                        GenericArgument::Type(inner) => stack.push(inner),
+                        GenericArgument::AssocType(assoc) => stack.push(&assoc.ty),
+                        _ => {}
+                    }
+                }
+            }
+            PathArguments::Parenthesized(args) => {
+                stack.extend(args.inputs.iter());
+                if let syn::ReturnType::Type(_, ret) = &args.output {
+                    stack.push(ret);
+                }
+            }
+            PathArguments::None => {}
+        }
+    }
 }
 
 fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenStream2, Error> {
@@ -280,15 +339,36 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
     let crate_path = &container.crate_path;
     let struct_ident = &input.ident;
 
+    let type_params: HashSet<&Ident> = input
+        .generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            GenericParam::Type(tp) => Some(&tp.ident),
+            _ => None,
+        })
+        .collect();
+
     let mut generics = input.generics.clone();
-    for param in &mut generics.params {
-        if let GenericParam::Type(type_param) = param {
-            type_param
-                .bounds
-                .push(parse_quote!(#crate_path::StateSource));
+    if !type_params.is_empty() {
+        let where_clause = generics.make_where_clause();
+        for field in &fields {
+            if type_mentions_any_param(&field.ty, &type_params) {
+                let field_ty = &field.ty;
+                where_clause
+                    .predicates
+                    .push(parse_quote!(#field_ty: #crate_path::StateSource));
+            }
         }
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    let mut sorted_fields: Vec<&ExposedField> = fields.iter().collect();
+    sorted_fields.sort_by(|a, b| a.key.cmp(&b.key));
+    let is_already_sorted = fields
+        .iter()
+        .zip(sorted_fields.iter())
+        .all(|(a, b)| a.key == b.key);
 
     let field_count = fields.len();
     let get_arms = fields.iter().map(|field| {
@@ -298,20 +378,72 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
             #key => ::core::option::Option::Some(#crate_path::StateSource::as_state_ref(&self.#ident)),
         }
     });
-    let entry_arms = fields.iter().enumerate().map(|(index, field)| {
+    let entry_arms_decl = fields.iter().enumerate().map(|(index, field)| {
         let ident = &field.ident;
         let key = &field.key;
         quote! {
             #index => ::core::option::Option::Some((#key, #crate_path::StateSource::as_state_ref(&self.#ident))),
         }
     });
-    let visit_stmts = fields.iter().map(|field| {
+    let visit_stmts_decl = fields.iter().map(|field| {
         let ident = &field.ident;
         let key = &field.key;
         quote! {
             visitor(#key, #crate_path::StateSource::as_state_ref(&self.#ident));
         }
     });
+
+    let entry_body = if is_already_sorted {
+        quote! {
+            match index {
+                #(#entry_arms_decl)*
+                _ => ::core::option::Option::None,
+            }
+        }
+    } else {
+        let entry_arms_sorted = sorted_fields.iter().enumerate().map(|(index, field)| {
+            let ident = &field.ident;
+            let key = &field.key;
+            quote! {
+                #index => ::core::option::Option::Some((#key, #crate_path::StateSource::as_state_ref(&self.#ident))),
+            }
+        });
+        quote! {
+            if #crate_path::serde_json_preserves_order() {
+                match index {
+                    #(#entry_arms_decl)*
+                    _ => ::core::option::Option::None,
+                }
+            } else {
+                match index {
+                    #(#entry_arms_sorted)*
+                    _ => ::core::option::Option::None,
+                }
+            }
+        }
+    };
+
+    let visit_body = if is_already_sorted {
+        quote! {
+            #(#visit_stmts_decl)*
+        }
+    } else {
+        let visit_stmts_sorted = sorted_fields.iter().map(|field| {
+            let ident = &field.ident;
+            let key = &field.key;
+            quote! {
+                visitor(#key, #crate_path::StateSource::as_state_ref(&self.#ident));
+            }
+        });
+        quote! {
+            if #crate_path::serde_json_preserves_order() {
+                #(#visit_stmts_decl)*
+            } else {
+                #(#visit_stmts_sorted)*
+            }
+        }
+    };
+
     let key_literals: Vec<&str> = fields.iter().map(|f| f.key.as_str()).collect();
     let contains_body = if key_literals.is_empty() {
         quote! { let _ = key; false }
@@ -350,10 +482,7 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
 
             #[inline]
             fn state_entry_at(&self, index: usize) -> ::core::option::Option<(&str, #crate_path::StateRef<'_>)> {
-                match index {
-                    #(#entry_arms)*
-                    _ => ::core::option::Option::None,
-                }
+                #entry_body
             }
 
             fn state_for_each_entry<'__webui_state>(
@@ -363,7 +492,8 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
                     #crate_path::StateRef<'__webui_state>,
                 ),
             ) {
-                #(#visit_stmts)*
+                let _ = &visitor;
+                #visit_body
             }
         }
     })

@@ -5,12 +5,15 @@
 
 use super::{
     hash_key_bytes, TapeArena, TapeError, TapeKind, TapeMember, TapeNode, TapeObjectHeader,
-    EMPTY_INDEX_SLOT, KEY_ESCAPED_FLAG, LINEAR_OBJECT_MAX, MAX_TAPE_INPUT_LEN, NODE_NON_COMPACT,
-    OBJ_HAS_RAW_DUPLICATES, OBJ_HAS_WEBUI_KEY,
+    EMPTY_INDEX_SLOT, KEY_ESCAPED_FLAG, LINEAR_OBJECT_MAX, MAX_HASH_PROBES, MAX_TAPE_INPUT_LEN,
+    NODE_NON_COMPACT, OBJ_BINARY_SEARCH_MEMBERS, OBJ_BINARY_SEARCH_SLOTS, OBJ_HAS_RAW_DUPLICATES,
+    OBJ_HAS_WEBUI_KEY,
 };
+use crate::serde_json_preserves_order;
 
-/// Maximum JSON container nesting depth (matches `serde_json` default limit).
-const MAX_NESTING_DEPTH: usize = 128;
+/// Maximum JSON container nesting depth (matches `serde_json`'s default 127-container limit;
+/// the 128th opening container is rejected).
+const MAX_NESTING_DEPTH: usize = 127;
 
 /// Lookup table flagging bytes that terminate the fast unescaped string loop:
 /// ASCII control characters (`0x00..=0x1F`), `"` (`0x22`), and `\` (`0x5C`).
@@ -55,6 +58,11 @@ impl ParseScratch {
     }
 }
 
+enum AfterValue {
+    ExpectValue,
+    ClosedContainer(u32),
+}
+
 enum ParseFrame {
     Array {
         node_index: u32,
@@ -66,8 +74,10 @@ enum ParseFrame {
         header_index: u32,
         members_mark: usize,
         pending_key: Option<(u32, u32)>,
+        prev_key: Option<(u32, u32)>,
         seen_mask: u128,
         dup_mask: u128,
+        keys_sorted: bool,
         has_webui_key: bool,
         non_compact: bool,
     },
@@ -77,6 +87,7 @@ struct Parser<'a> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    preserve_order: bool,
     arena: &'a mut TapeArena,
     scratch: &'a mut ParseScratch,
 }
@@ -97,6 +108,7 @@ pub(crate) fn parse_into(
         input,
         bytes: input.as_bytes(),
         pos: 0,
+        preserve_order: serde_json_preserves_order(),
         arena,
         scratch,
     };
@@ -104,94 +116,89 @@ pub(crate) fn parse_into(
 }
 
 impl Parser<'_> {
+    /// Strictly iterative RFC 8259 parser loop (O(1) Rust call stack depth).
     fn parse_root(&mut self) -> Result<(), TapeError> {
         let _ = self.skip_ws();
-        let root_node = self.parse_value()?;
-        if root_node.is_none() {
-            self.finish_containers()?;
-        }
-        let _ = self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(trailing_characters(self.pos));
-        }
-        Ok(())
-    }
-
-    fn finish_containers(&mut self) -> Result<(), TapeError> {
         loop {
-            let ws = self.skip_ws();
-            let Some(byte) = self.bytes.get(self.pos).copied() else {
-                return Err(unexpected_eof(self.pos));
+            let Some(mut node) = self.parse_value_non_recursive()? else {
+                // Non-empty container opened (with first object key already parsed if object).
+                continue;
             };
-            let Some(frame) = self.scratch.frames.last_mut() else {
-                return Ok(());
-            };
-            if ws {
-                mark_frame_non_compact(frame);
-            }
-            match frame {
-                ParseFrame::Array { .. } => {
-                    if byte == b']' {
-                        self.pos += 1;
-                        let closed = self.close_array();
-                        if self.scratch.frames.is_empty() {
-                            return Ok(());
-                        }
-                        self.attach_closed_child(closed);
-                        continue;
+            // Attach completed value and iteratively unwind any closing containers.
+            loop {
+                if self.scratch.frames.is_empty() {
+                    let _ = self.skip_ws();
+                    if self.pos != self.bytes.len() {
+                        return Err(trailing_characters(self.pos));
                     }
-                    if byte != b',' {
-                        return Err(unexpected_token(self.pos, "expected ',' or ']' in array"));
-                    }
-                    self.pos += 1;
-                    let ws_after = self.skip_ws();
-                    if ws_after {
-                        if let Some(top) = self.scratch.frames.last_mut() {
-                            mark_frame_non_compact(top);
-                        }
-                    }
-                    if let Some(node) = self.parse_value()? {
-                        self.attach_value(node);
-                    }
+                    return Ok(());
                 }
-                ParseFrame::Object { .. } => {
-                    if byte == b'}' {
-                        self.pos += 1;
-                        let closed = self.close_object();
-                        if self.scratch.frames.is_empty() {
-                            return Ok(());
-                        }
-                        self.attach_closed_child(closed);
-                        continue;
-                    }
-                    if byte != b',' {
-                        return Err(unexpected_token(self.pos, "expected ',' or '}' in object"));
-                    }
-                    self.pos += 1;
-                    self.parse_object_member()?;
+                self.attach_value(node);
+                match self.advance_after_value()? {
+                    AfterValue::ExpectValue => break,
+                    AfterValue::ClosedContainer(closed) => node = closed,
                 }
             }
         }
     }
 
-    fn attach_closed_child(&mut self, child_node: u32) {
+    #[inline]
+    fn advance_after_value(&mut self) -> Result<AfterValue, TapeError> {
+        let ws = self.skip_ws();
+        let Some(byte) = self.bytes.get(self.pos).copied() else {
+            return Err(unexpected_eof(self.pos));
+        };
+        let Some(frame) = self.scratch.frames.last_mut() else {
+            return Err(unexpected_eof(self.pos));
+        };
+        if ws {
+            mark_frame_non_compact(frame);
+        }
+        match frame {
+            ParseFrame::Array { .. } => {
+                if byte == b']' {
+                    self.pos += 1;
+                    return Ok(AfterValue::ClosedContainer(self.close_array()));
+                }
+                if byte != b',' {
+                    return Err(unexpected_token(self.pos, "expected ',' or ']' in array"));
+                }
+                self.pos += 1;
+                if self.skip_ws() {
+                    if let Some(top) = self.scratch.frames.last_mut() {
+                        mark_frame_non_compact(top);
+                    }
+                }
+                Ok(AfterValue::ExpectValue)
+            }
+            ParseFrame::Object { .. } => {
+                if byte == b'}' {
+                    self.pos += 1;
+                    return Ok(AfterValue::ClosedContainer(self.close_object()));
+                }
+                if byte != b',' {
+                    return Err(unexpected_token(self.pos, "expected ',' or '}' in object"));
+                }
+                self.pos += 1;
+                self.parse_object_key_and_colon()?;
+                Ok(AfterValue::ExpectValue)
+            }
+        }
+    }
+
+    #[inline]
+    fn attach_value(&mut self, node_index: u32) {
         let child_non_compact = self
             .arena
             .nodes
-            .get(child_node as usize)
+            .get(node_index as usize)
             .is_some_and(|n| (n.raw_end_and_flags & NODE_NON_COMPACT) != 0);
-        if child_non_compact {
-            if let Some(parent) = self.scratch.frames.last_mut() {
-                mark_frame_non_compact(parent);
-            }
-        }
-        self.attach_value(child_node);
-    }
-
-    fn attach_value(&mut self, node_index: u32) {
         let Some(frame) = self.scratch.frames.last_mut() else {
             return;
         };
+        if child_non_compact {
+            mark_frame_non_compact(frame);
+        }
         match frame {
             ParseFrame::Array { .. } => {
                 self.scratch.children.push(node_index);
@@ -208,11 +215,12 @@ impl Parser<'_> {
         }
     }
 
-    /// Parse a single JSON value.
+    /// Parse a single JSON value without recursing into nested containers.
     ///
     /// Returns `Ok(Some(node_idx))` for scalars and empty containers (`[]`, `{}`),
     /// or `Ok(None)` when a non-empty container was opened and pushed onto `frames`.
-    fn parse_value(&mut self) -> Result<Option<u32>, TapeError> {
+    #[inline]
+    fn parse_value_non_recursive(&mut self) -> Result<Option<u32>, TapeError> {
         let start = self.pos;
         let Some(&byte) = self.bytes.get(start) else {
             return Err(unexpected_eof(start));
@@ -244,11 +252,6 @@ impl Parser<'_> {
             self.pos += 1;
             let flags = if ws { NODE_NON_COMPACT } else { 0 };
             self.arena.nodes[node_index as usize].raw_end_and_flags = to_u32(self.pos) | flags;
-            if ws {
-                if let Some(parent) = self.scratch.frames.last_mut() {
-                    mark_frame_non_compact(parent);
-                }
-            }
             return Ok(Some(node_index));
         }
         let children_mark = self.scratch.children.len();
@@ -257,9 +260,6 @@ impl Parser<'_> {
             children_mark,
             non_compact: ws,
         });
-        if let Some(first_elem) = self.parse_value()? {
-            self.attach_value(first_elem);
-        }
         Ok(None)
     }
 
@@ -286,11 +286,6 @@ impl Parser<'_> {
             self.pos += 1;
             let flags = if ws { NODE_NON_COMPACT } else { 0 };
             self.arena.nodes[node_index as usize].raw_end_and_flags = to_u32(self.pos) | flags;
-            if ws {
-                if let Some(parent) = self.scratch.frames.last_mut() {
-                    mark_frame_non_compact(parent);
-                }
-            }
             return Ok(Some(node_index));
         }
         let members_mark = self.scratch.members.len();
@@ -299,75 +294,76 @@ impl Parser<'_> {
             header_index,
             members_mark,
             pending_key: None,
+            prev_key: None,
             seen_mask: 0,
             dup_mask: 0,
+            keys_sorted: true,
             has_webui_key: false,
             non_compact: ws,
         });
-        self.parse_object_member()?;
+        self.parse_object_key_and_colon()?;
         Ok(None)
     }
 
-    fn parse_object_member(&mut self) -> Result<(), TapeError> {
-        loop {
-            let ws_key = self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b'"') {
-                return Err(unexpected_token(self.pos, "expected string key in object"));
-            }
-            let (key_start, key_len_and_flag) = self.parse_string_raw()?;
-            let ws_colon = self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return Err(unexpected_token(self.pos, "expected ':' after object key"));
-            }
-            self.pos += 1;
-            let ws_val = self.skip_ws();
-
-            let key_slice = key_slice_from_raw(
-                self.input,
-                &self.arena.unescaped,
-                key_start,
-                key_len_and_flag,
-            );
-            let key_bit = 1u128 << (quick_key_signature(key_slice.as_bytes()) & 127);
-            let is_webui = key_slice.len() == 6 && key_slice == "$webui";
-
-            if let Some(ParseFrame::Object {
-                pending_key,
-                seen_mask,
-                dup_mask,
-                has_webui_key,
-                non_compact,
-                ..
-            }) = self.scratch.frames.last_mut()
-            {
-                *dup_mask |= *seen_mask & key_bit;
-                *seen_mask |= key_bit;
-                *has_webui_key |= is_webui;
-                if ws_key || ws_colon || ws_val {
-                    *non_compact = true;
-                }
-                *pending_key = Some((key_start, key_len_and_flag));
-            }
-
-            let Some(val_node) = self.parse_value()? else {
-                // Nested non-empty container opened; let `finish_containers` resume after it closes.
-                return Ok(());
-            };
-            self.attach_value(val_node);
-
-            // Tight fast path for consecutive scalar members inside the same object.
-            let ws_after = self.skip_ws();
-            if ws_after {
-                if let Some(top) = self.scratch.frames.last_mut() {
-                    mark_frame_non_compact(top);
-                }
-            }
-            if self.bytes.get(self.pos) == Some(&b',') {
-                self.pos += 1;
-                continue;
-            }
-            return Ok(());
+    /// Parse `"key" :` for the top `ParseFrame::Object` without descending into its value.
+    #[inline]
+    fn parse_object_key_and_colon(&mut self) -> Result<(), TapeError> {
+        let ws_key = self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(unexpected_token(self.pos, "expected string key in object"));
         }
+        let (key_start, key_len_and_flag, key_canonical) = self.parse_string_raw()?;
+        let ws_colon = self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b':') {
+            return Err(unexpected_token(self.pos, "expected ':' after object key"));
+        }
+        self.pos += 1;
+        let ws_val = self.skip_ws();
+
+        let key_slice = key_slice_from_raw(
+            self.input,
+            &self.arena.unescaped,
+            key_start,
+            key_len_and_flag,
+        );
+        let key_bit = 1u128 << (quick_key_signature(key_slice.as_bytes()) & 127);
+        let is_webui = key_slice.len() == 6 && key_slice == "$webui";
+
+        if let Some(ParseFrame::Object {
+            pending_key,
+            prev_key,
+            seen_mask,
+            dup_mask,
+            keys_sorted,
+            has_webui_key,
+            non_compact,
+            ..
+        }) = self.scratch.frames.last_mut()
+        {
+            if !self.preserve_order && *keys_sorted {
+                if let Some((prev_start, prev_len_flag)) = *prev_key {
+                    let prev_slice = key_slice_from_raw(
+                        self.input,
+                        &self.arena.unescaped,
+                        prev_start,
+                        prev_len_flag,
+                    );
+                    if prev_slice > key_slice {
+                        *keys_sorted = false;
+                        *non_compact = true;
+                    }
+                }
+            }
+            *prev_key = Some((key_start, key_len_and_flag));
+            *dup_mask |= *seen_mask & key_bit;
+            *seen_mask |= key_bit;
+            *has_webui_key |= is_webui;
+            if ws_key || ws_colon || ws_val || !key_canonical {
+                *non_compact = true;
+            }
+            *pending_key = Some((key_start, key_len_and_flag));
+        }
+        Ok(())
     }
 
     fn close_array(&mut self) -> u32 {
@@ -398,6 +394,7 @@ impl Parser<'_> {
             header_index,
             members_mark,
             dup_mask,
+            keys_sorted,
             has_webui_key,
             mut non_compact,
             ..
@@ -407,18 +404,18 @@ impl Parser<'_> {
         };
         let raw_count = self.scratch.members.len() - members_mark;
         let members_start = to_u32(self.arena.members.len());
-        let (final_len, index_start, index_mask, had_duplicates) = if raw_count <= LINEAR_OBJECT_MAX
-        {
-            self.finalize_small_object(members_mark, dup_mask)
-        } else {
-            self.finalize_large_object(members_mark)
-        };
+        let (final_len, index_start, index_flags, had_duplicates) =
+            if raw_count <= LINEAR_OBJECT_MAX {
+                self.finalize_small_object(members_mark, dup_mask, keys_sorted)
+            } else {
+                self.finalize_large_object(members_mark, dup_mask, keys_sorted)
+            };
         self.scratch.members.truncate(members_mark);
 
-        if had_duplicates {
+        if had_duplicates || (!self.preserve_order && !keys_sorted) {
             non_compact = true;
         }
-        let mut header_flags = index_mask;
+        let mut header_flags = index_flags;
         if has_webui_key {
             header_flags |= OBJ_HAS_WEBUI_KEY;
         }
@@ -440,61 +437,130 @@ impl Parser<'_> {
         &mut self,
         members_mark: usize,
         dup_mask: u128,
+        keys_sorted: bool,
     ) -> (u32, u32, u32, bool) {
-        let slice = &self.scratch.members[members_mark..];
-        if dup_mask == 0 {
-            self.arena.members.extend_from_slice(slice);
-            return (to_u32(slice.len()), 0, 0, false);
-        }
-
         let start = self.arena.members.len();
         let mut had_duplicates = false;
         let input = self.input;
         let unescaped = self.arena.unescaped.as_str();
-        for &candidate in slice {
-            let cand_key = candidate.key_str(input, unescaped);
-            let bit = 1u128 << (quick_key_signature(cand_key.as_bytes()) & 127);
-            if (dup_mask & bit) != 0 {
-                let cand_len = candidate.key_len();
-                if let Some(existing) = self.arena.members[start..]
-                    .iter_mut()
-                    .find(|m| m.key_len() == cand_len && m.key_str(input, unescaped) == cand_key)
-                {
-                    existing.value_node = candidate.value_node;
-                    had_duplicates = true;
-                    continue;
+        let slice = &self.scratch.members[members_mark..];
+
+        if dup_mask == 0 {
+            self.arena.members.extend_from_slice(slice);
+        } else {
+            for &candidate in slice {
+                let cand_key = candidate.key_str(input, unescaped);
+                let bit = 1u128 << (quick_key_signature(cand_key.as_bytes()) & 127);
+                if (dup_mask & bit) != 0 {
+                    let cand_len = candidate.key_len();
+                    if let Some(existing) = self.arena.members[start..].iter_mut().find(|m| {
+                        m.key_len() == cand_len && m.key_str(input, unescaped) == cand_key
+                    }) {
+                        existing.value_node = candidate.value_node;
+                        had_duplicates = true;
+                        continue;
+                    }
                 }
+                self.arena.members.push(candidate);
             }
-            self.arena.members.push(candidate);
         }
+
+        if !self.preserve_order && !keys_sorted {
+            sort_small_members(&mut self.arena.members[start..], input, unescaped);
+        }
+
         let final_len = to_u32(self.arena.members.len() - start);
         (final_len, 0, 0, had_duplicates)
     }
 
-    fn finalize_large_object(&mut self, members_mark: usize) -> (u32, u32, u32, bool) {
-        let slice = &self.scratch.members[members_mark..];
-        let table_len = (slice.len().saturating_mul(2)).next_power_of_two();
+    fn finalize_large_object(
+        &mut self,
+        members_mark: usize,
+        dup_mask: u128,
+        keys_sorted: bool,
+    ) -> (u32, u32, u32, bool) {
+        if !self.preserve_order {
+            return self.finalize_large_object_sorted(members_mark, dup_mask, keys_sorted);
+        }
+        self.finalize_large_object_preserve_order(members_mark)
+    }
+
+    fn finalize_large_object_sorted(
+        &mut self,
+        members_mark: usize,
+        dup_mask: u128,
+        keys_sorted: bool,
+    ) -> (u32, u32, u32, bool) {
+        let members_start = self.arena.members.len();
+        let input = self.input;
+        let unescaped = self.arena.unescaped.as_str();
+        let mut had_duplicates = false;
+
+        if keys_sorted && dup_mask == 0 {
+            self.arena
+                .members
+                .extend_from_slice(&self.scratch.members[members_mark..]);
+        } else {
+            let slice = &mut self.scratch.members[members_mark..];
+            // Stable sort preserves input order for duplicate keys so the last occurrence wins.
+            slice.sort_by(|a, b| a.key_str(input, unescaped).cmp(b.key_str(input, unescaped)));
+            for &candidate in slice.iter() {
+                if let Some(last) = self.arena.members[members_start..].last_mut() {
+                    if last.key_len() == candidate.key_len()
+                        && last.key_str(input, unescaped) == candidate.key_str(input, unescaped)
+                    {
+                        last.value_node = candidate.value_node;
+                        had_duplicates = true;
+                        continue;
+                    }
+                }
+                self.arena.members.push(candidate);
+            }
+        }
+
+        let final_len = self.arena.members.len() - members_start;
+        if let Some((index_start, mask)) = self.try_build_hash_index(members_start, final_len) {
+            (to_u32(final_len), index_start, mask, had_duplicates)
+        } else {
+            (
+                to_u32(final_len),
+                0,
+                OBJ_BINARY_SEARCH_MEMBERS,
+                had_duplicates,
+            )
+        }
+    }
+
+    fn finalize_large_object_preserve_order(
+        &mut self,
+        members_mark: usize,
+    ) -> (u32, u32, u32, bool) {
+        let members_start = self.arena.members.len();
+        let raw_len = self.scratch.members.len() - members_mark;
+        let table_len = (raw_len.saturating_mul(2)).next_power_of_two();
         let mask = table_len - 1;
         let index_start = self.arena.index_slots.len();
         self.arena
             .index_slots
             .resize(index_start + table_len, EMPTY_INDEX_SLOT);
 
-        let members_start = self.arena.members.len();
         let mut had_duplicates = false;
+        let mut probe_overflow = false;
         let input = self.input;
         let unescaped = self.arena.unescaped.as_str();
-        let slots = &mut self.arena.index_slots[index_start..index_start + table_len];
 
-        for &candidate in slice {
+        for idx in members_mark..self.scratch.members.len() {
+            let candidate = self.scratch.members[idx];
             let cand_key = candidate.key_str(input, unescaped);
             let mut slot = (hash_key_bytes(cand_key.as_bytes()) as usize) & mask;
-            loop {
-                let entry = slots[slot];
+            let mut inserted = false;
+            for _ in 0..=MAX_HASH_PROBES {
+                let entry = self.arena.index_slots[index_start + slot];
                 if entry == EMPTY_INDEX_SLOT {
                     let local_idx = to_u32(self.arena.members.len() - members_start);
-                    slots[slot] = local_idx;
+                    self.arena.index_slots[index_start + slot] = local_idx;
                     self.arena.members.push(candidate);
+                    inserted = true;
                     break;
                 }
                 let existing = &mut self.arena.members[members_start + entry as usize];
@@ -503,14 +569,121 @@ impl Parser<'_> {
                 {
                     existing.value_node = candidate.value_node;
                     had_duplicates = true;
+                    inserted = true;
                     break;
                 }
                 slot = (slot + 1) & mask;
             }
+            if !inserted {
+                probe_overflow = true;
+                break;
+            }
         }
 
-        let final_len = to_u32(self.arena.members.len() - members_start);
-        (final_len, to_u32(index_start), to_u32(mask), had_duplicates)
+        if !probe_overflow {
+            let final_len = to_u32(self.arena.members.len() - members_start);
+            return (final_len, to_u32(index_start), to_u32(mask), had_duplicates);
+        }
+
+        // Roll back partial hash table and deduplicate in O(N log N) while preserving order.
+        self.arena.members.truncate(members_start);
+        self.arena.index_slots.truncate(index_start);
+        self.finalize_large_object_preserve_order_sorted_slots(members_mark)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finalize_large_object_preserve_order_sorted_slots(
+        &mut self,
+        members_mark: usize,
+    ) -> (u32, u32, u32, bool) {
+        let members_start = self.arena.members.len();
+        let input = self.input;
+        let unescaped = self.arena.unescaped.as_str();
+        let raw = &self.scratch.members[members_mark..];
+        let mut order: Vec<usize> = (0..raw.len()).collect();
+        order.sort_by(|&a, &b| {
+            raw[a]
+                .key_str(input, unescaped)
+                .cmp(raw[b].key_str(input, unescaped))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let mut deduped: Vec<(usize, TapeMember)> = Vec::with_capacity(raw.len());
+        let mut had_duplicates = false;
+        for pos in order {
+            let candidate = raw[pos];
+            if let Some((_, last_member)) = deduped.last_mut() {
+                if last_member.key_len() == candidate.key_len()
+                    && last_member.key_str(input, unescaped) == candidate.key_str(input, unescaped)
+                {
+                    last_member.value_node = candidate.value_node;
+                    had_duplicates = true;
+                    continue;
+                }
+            }
+            deduped.push((pos, candidate));
+        }
+
+        // Restore original first-occurrence insertion order in `arena.members`.
+        deduped.sort_unstable_by_key(|&(first_pos, _)| first_pos);
+        for (_, member) in &deduped {
+            self.arena.members.push(*member);
+        }
+
+        // Build sorted index slots for O(log N) lookup.
+        let final_len = deduped.len();
+        let index_start = self.arena.index_slots.len();
+        for i in 0..final_len {
+            self.arena.index_slots.push(to_u32(i));
+        }
+        let members = &self.arena.members[members_start..members_start + final_len];
+        self.arena.index_slots[index_start..index_start + final_len].sort_unstable_by(|&a, &b| {
+            members[a as usize]
+                .key_str(input, unescaped)
+                .cmp(members[b as usize].key_str(input, unescaped))
+        });
+
+        (
+            to_u32(final_len),
+            to_u32(index_start),
+            OBJ_BINARY_SEARCH_SLOTS,
+            had_duplicates,
+        )
+    }
+
+    fn try_build_hash_index(
+        &mut self,
+        members_start: usize,
+        final_len: usize,
+    ) -> Option<(u32, u32)> {
+        let table_len = (final_len.saturating_mul(2)).next_power_of_two();
+        let mask = table_len - 1;
+        let index_start = self.arena.index_slots.len();
+        self.arena
+            .index_slots
+            .resize(index_start + table_len, EMPTY_INDEX_SLOT);
+
+        let input = self.input;
+        let unescaped = self.arena.unescaped.as_str();
+        for local_idx in 0..final_len {
+            let key = self.arena.members[members_start + local_idx].key_str(input, unescaped);
+            let mut slot = (hash_key_bytes(key.as_bytes()) as usize) & mask;
+            let mut placed = false;
+            for _ in 0..=MAX_HASH_PROBES {
+                if self.arena.index_slots[index_start + slot] == EMPTY_INDEX_SLOT {
+                    self.arena.index_slots[index_start + slot] = to_u32(local_idx);
+                    placed = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if !placed {
+                self.arena.index_slots.truncate(index_start);
+                return None;
+            }
+        }
+        Some((to_u32(index_start), to_u32(mask)))
     }
 
     #[inline]
@@ -580,7 +753,7 @@ impl Parser<'_> {
     #[inline]
     fn parse_string_node(&mut self) -> Result<u32, TapeError> {
         let raw_start = self.pos;
-        let (start, len_and_flag) = self.parse_string_raw()?;
+        let (start, len_and_flag, canonical) = self.parse_string_raw()?;
         let raw_end = self.pos;
         let kind = if (len_and_flag & KEY_ESCAPED_FLAG) != 0 {
             TapeKind::EscapedStr {
@@ -590,26 +763,27 @@ impl Parser<'_> {
         } else {
             TapeKind::BorrowedStr
         };
+        let flags = if canonical { 0 } else { NODE_NON_COMPACT };
         Ok(self.push_node(TapeNode {
             raw_start: to_u32(raw_start),
-            raw_end_and_flags: to_u32(raw_end),
+            raw_end_and_flags: to_u32(raw_end) | flags,
             kind,
         }))
     }
 
     /// Parse a JSON string starting at `self.bytes[self.pos] == b'"'`.
     ///
-    /// Returns `(offset, len_and_flag)` pointing into `self.input` (zero-copy)
+    /// Returns `(offset, len_and_flag, is_canonical)` pointing into `self.input` (zero-copy)
     /// or into `self.arena.unescaped` (with [`KEY_ESCAPED_FLAG`] set).
     #[inline]
-    fn parse_string_raw(&mut self) -> Result<(u32, u32), TapeError> {
+    fn parse_string_raw(&mut self) -> Result<(u32, u32, bool), TapeError> {
         self.pos += 1;
         let content_start = self.pos;
         let stop = scan_plain_string(self.bytes, content_start);
         match self.bytes.get(stop).copied() {
             Some(b'"') => {
                 self.pos = stop + 1;
-                Ok((to_u32(content_start), to_u32(stop - content_start)))
+                Ok((to_u32(content_start), to_u32(stop - content_start), true))
             }
             Some(b'\\') => self.parse_escaped_string(content_start, stop),
             Some(_) => Err(control_char_error(stop)),
@@ -622,12 +796,13 @@ impl Parser<'_> {
         &mut self,
         content_start: usize,
         first_backslash: usize,
-    ) -> Result<(u32, u32), TapeError> {
+    ) -> Result<(u32, u32, bool), TapeError> {
         let out_start = self.arena.unescaped.len();
         self.arena
             .unescaped
             .push_str(&self.input[content_start..first_backslash]);
         let mut cursor = first_backslash;
+        let mut canonical = true;
         loop {
             cursor += 1; // skip '\\'
             let Some(&esc) = self.bytes.get(cursor) else {
@@ -643,6 +818,8 @@ impl Parser<'_> {
                     cursor += 1;
                 }
                 b'/' => {
+                    // `serde_json` serializes `/` without escaping, so `\/` is non-canonical.
+                    canonical = false;
                     self.arena.unescaped.push('/');
                     cursor += 1;
                 }
@@ -667,6 +844,8 @@ impl Parser<'_> {
                     cursor += 1;
                 }
                 b'u' => {
+                    // `\uXXXX` escapes (e.g. `\u0041`) are generally normalized by `serde_json`.
+                    canonical = false;
                     let (ch, next) = decode_unicode_escape(self.bytes, cursor)?;
                     self.arena.unescaped.push(ch);
                     cursor = next;
@@ -684,7 +863,7 @@ impl Parser<'_> {
                 Some(b'"') => {
                     self.pos = next_stop + 1;
                     let len = self.arena.unescaped.len() - out_start;
-                    return Ok((to_u32(out_start), to_u32(len) | KEY_ESCAPED_FLAG));
+                    return Ok((to_u32(out_start), to_u32(len) | KEY_ESCAPED_FLAG, canonical));
                 }
                 Some(b'\\') => {
                     cursor = next_stop;
@@ -779,9 +958,21 @@ impl Parser<'_> {
                 acc,
             },
         )?;
+        let flags = match kind {
+            TapeKind::Float(f) => {
+                let mut buf = [0u8; 48];
+                if crate::source::format_f64_stack(f, &mut buf) == Some(&self.input[start..cursor])
+                {
+                    0
+                } else {
+                    NODE_NON_COMPACT
+                }
+            }
+            _ => 0,
+        };
         Ok(self.push_node(TapeNode {
             raw_start: to_u32(start),
-            raw_end_and_flags: to_u32(cursor),
+            raw_end_and_flags: to_u32(cursor) | flags,
             kind,
         }))
     }
@@ -824,6 +1015,19 @@ fn classify_number(
         return Err(number_out_of_range(range.start));
     }
     Ok(TapeKind::Float(value))
+}
+
+fn sort_small_members(members: &mut [TapeMember], input: &str, unescaped: &str) {
+    for i in 1..members.len() {
+        let current = members[i];
+        let current_key = current.key_str(input, unescaped);
+        let mut j = i;
+        while j > 0 && members[j - 1].key_str(input, unescaped) > current_key {
+            members[j] = members[j - 1];
+            j -= 1;
+        }
+        members[j] = current;
+    }
 }
 
 #[inline]

@@ -49,7 +49,9 @@ pub(crate) enum StateRefRepr<'a> {
     Uint(u64),
     Float(f64),
     Str(&'a str),
+    /// Borrowed `serde_json::Value::Array`.
     JsonArray(&'a [Value]),
+    /// Borrowed `serde_json::Value::Object`.
     JsonObject(&'a Map<String, Value>),
     TapeArray(TapeSeq<'a>),
     TapeObject(TapeObj<'a>),
@@ -98,6 +100,14 @@ pub trait StateSource {
     /// Borrow this value as a zero-copy [`StateRef`].
     #[must_use]
     fn as_state_ref(&self) -> StateRef<'_>;
+
+    /// Borrow the underlying [`serde_json::Value`] directly when this source
+    /// already is a `serde_json::Value`, avoiding cloning for legacy `&Value` hooks.
+    #[must_use]
+    #[inline]
+    fn as_json_value(&self) -> Option<&Value> {
+        None
+    }
 }
 
 /// Trait implemented by map-like or struct-like state objects (`#[derive(WebUIState)]`).
@@ -514,7 +524,7 @@ fn format_i64_stack(value: i64, buf: &mut [u8; 48]) -> &str {
 
 #[cold]
 #[inline(never)]
-fn format_f64_stack(value: f64, buf: &mut [u8; 48]) -> Option<&str> {
+pub(crate) fn format_f64_stack(value: f64, buf: &mut [u8; 48]) -> Option<&str> {
     use std::fmt::Write as _;
 
     struct SliceFmt<'a> {
@@ -547,7 +557,7 @@ fn deep_equals<'l, 'r>(left: StateRef<'l>, right: StateRef<'r>) -> bool {
     let mut worklist: Vec<(StateRef<'l>, StateRef<'r>)> = Vec::with_capacity(8);
     worklist.push((left, right));
     while let Some((left, right)) = worklist.pop() {
-        if let Some(result) = shallow_equals(left, right) {
+        if let Some(result) = strict_shallow_equals(left, right) {
             if !result {
                 return false;
             }
@@ -560,7 +570,7 @@ fn deep_equals<'l, 'r>(left: StateRef<'l>, right: StateRef<'r>) -> bool {
                 }
                 for index in 0..a.len() {
                     match (a.get(index), b.get(index)) {
-                        (Some(lv), Some(rv)) => match shallow_equals(lv, rv) {
+                        (Some(lv), Some(rv)) => match strict_shallow_equals(lv, rv) {
                             Some(true) => {}
                             Some(false) => return false,
                             None => worklist.push((lv, rv)),
@@ -582,7 +592,7 @@ fn deep_equals<'l, 'r>(left: StateRef<'l>, right: StateRef<'r>) -> bool {
                         all_matched = false;
                         return;
                     };
-                    match shallow_equals(lv, rv) {
+                    match strict_shallow_equals(lv, rv) {
                         Some(true) => {}
                         Some(false) => all_matched = false,
                         None => worklist.push((lv, rv)),
@@ -728,8 +738,12 @@ fn drain_to_value_stack(mut stack: Vec<BuildFrame<'_>>) -> Value {
     completed.unwrap_or(Value::Null)
 }
 
+/// Structural equality used inside nested arrays and objects.
+///
+/// Matches `serde_json::Value::eq`: integers and floats do not coerce inside
+/// containers (`[1] != [1.0]`, `{"a": 1} != {"a": 1.0}`).
 #[inline]
-fn shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool> {
+fn strict_shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool> {
     match (left.0, right.0) {
         (StateRefRepr::Null, StateRefRepr::Null) => Some(true),
         (StateRefRepr::Bool(a), StateRefRepr::Bool(b)) => Some(a == b),
@@ -741,10 +755,6 @@ fn shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool> {
             Some(u64::try_from(a).is_ok_and(|u| u == b))
         }
         (StateRefRepr::Float(a), StateRefRepr::Float(b)) => Some(a == b),
-        (StateRefRepr::Float(f), StateRefRepr::Int(i))
-        | (StateRefRepr::Int(i), StateRefRepr::Float(f)) => Some(float_equals_i64(f, i)),
-        (StateRefRepr::Float(f), StateRefRepr::Uint(u))
-        | (StateRefRepr::Uint(u), StateRefRepr::Float(f)) => Some(float_equals_u64(f, u)),
         (
             StateRefRepr::JsonArray(_) | StateRefRepr::TapeArray(_) | StateRefRepr::DynArray(_),
             StateRefRepr::JsonArray(_) | StateRefRepr::TapeArray(_) | StateRefRepr::DynArray(_),
@@ -754,6 +764,17 @@ fn shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool> {
             StateRefRepr::JsonObject(_) | StateRefRepr::TapeObject(_) | StateRefRepr::DynObject(_),
         ) => None,
         _ => Some(false),
+    }
+}
+
+#[inline]
+fn shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool> {
+    match (left.0, right.0) {
+        (StateRefRepr::Float(f), StateRefRepr::Int(i))
+        | (StateRefRepr::Int(i), StateRefRepr::Float(f)) => Some(float_equals_i64(f, i)),
+        (StateRefRepr::Float(f), StateRefRepr::Uint(u))
+        | (StateRefRepr::Uint(u), StateRefRepr::Float(f)) => Some(float_equals_u64(f, u)),
+        _ => strict_shallow_equals(left, right),
     }
 }
 
@@ -1130,6 +1151,11 @@ impl StateSource for Value {
     fn as_state_ref(&self) -> StateRef<'_> {
         StateRef::from_json_value(self)
     }
+
+    #[inline]
+    fn as_json_value(&self) -> Option<&Value> {
+        Some(self)
+    }
 }
 
 impl StateSource for StateRef<'_> {
@@ -1240,12 +1266,22 @@ impl<T: StateSource + ?Sized> StateSource for &T {
     fn as_state_ref(&self) -> StateRef<'_> {
         (**self).as_state_ref()
     }
+
+    #[inline]
+    fn as_json_value(&self) -> Option<&Value> {
+        (**self).as_json_value()
+    }
 }
 
 impl<T: StateSource + ?Sized> StateSource for &mut T {
     #[inline]
     fn as_state_ref(&self) -> StateRef<'_> {
         (**self).as_state_ref()
+    }
+
+    #[inline]
+    fn as_json_value(&self) -> Option<&Value> {
+        (**self).as_json_value()
     }
 }
 
@@ -1254,6 +1290,11 @@ impl<T: StateSource + ?Sized> StateSource for Box<T> {
     fn as_state_ref(&self) -> StateRef<'_> {
         (**self).as_state_ref()
     }
+
+    #[inline]
+    fn as_json_value(&self) -> Option<&Value> {
+        (**self).as_json_value()
+    }
 }
 
 impl<T: StateSource + ?Sized> StateSource for Arc<T> {
@@ -1261,12 +1302,22 @@ impl<T: StateSource + ?Sized> StateSource for Arc<T> {
     fn as_state_ref(&self) -> StateRef<'_> {
         (**self).as_state_ref()
     }
+
+    #[inline]
+    fn as_json_value(&self) -> Option<&Value> {
+        (**self).as_json_value()
+    }
 }
 
 impl<T: StateSource + ?Sized> StateSource for Rc<T> {
     #[inline]
     fn as_state_ref(&self) -> StateRef<'_> {
         (**self).as_state_ref()
+    }
+
+    #[inline]
+    fn as_json_value(&self) -> Option<&Value> {
+        (**self).as_json_value()
     }
 }
 

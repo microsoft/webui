@@ -92,3 +92,43 @@ fn derive_webui_state_borrows_fields_and_supports_rename_skip_and_generics() {
     assert!(unit_obj.is_empty());
     assert_eq!(unit_obj.len(), 0);
 }
+
+struct NonStateMetadata(u32);
+
+#[derive(WebUIState)]
+struct WithSkippedGeneric<T, U> {
+    zeta: T,
+    alpha: &'static str,
+    #[webui(skip)]
+    _internal: U,
+}
+
+#[test]
+fn derive_webui_state_omits_bounds_on_skipped_generics_and_matches_serde_key_order() {
+    let state = WithSkippedGeneric {
+        zeta: 10u64,
+        alpha: "first",
+        _internal: NonStateMetadata(999),
+    };
+    assert_eq!(state._internal.0, 999);
+    assert_eq!(
+        find_state_by_dotted_path("zeta", &state).and_then(StateRef::as_u64),
+        Some(10)
+    );
+    assert_eq!(
+        find_state_by_dotted_path("alpha", &state).and_then(StateRef::as_str),
+        Some("first")
+    );
+
+    let obj = state.as_state_ref().as_object().expect("object");
+    let mut visited = Vec::new();
+    obj.for_each_entry(&mut |k, _| visited.push(k));
+    let expected = if webui_state::serde_json_preserves_order() {
+        vec!["zeta", "alpha"]
+    } else {
+        vec!["alpha", "zeta"]
+    };
+    assert_eq!(visited, expected);
+    assert_eq!(obj.entry_at(0).map(|(k, _)| k), Some(expected[0]));
+    assert_eq!(obj.entry_at(1).map(|(k, _)| k), Some(expected[1]));
+}

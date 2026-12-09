@@ -181,8 +181,8 @@ impl HandlerPlugin for FastV3HydrationPlugin {
         &self,
         state: webui_state::StateRef<'_>,
         writer: &mut dyn ResponseWriter,
-    ) -> Result<()> {
-        super::fast::write_route_component_state_ref(state, writer)
+    ) -> Option<Result<()>> {
+        Some(super::fast::write_route_component_state_ref(state, writer))
     }
 }
 

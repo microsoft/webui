@@ -93,8 +93,8 @@ impl HandlerPlugin for WebUIHydrationPlugin {
         &self,
         _state: webui_state::StateRef<'_>,
         _writer: &mut dyn ResponseWriter,
-    ) -> Result<()> {
-        Ok(())
+    ) -> Option<Result<()>> {
+        Some(Ok(()))
     }
 
     fn push_scope(&mut self) {}

@@ -8,6 +8,8 @@
 
 import { describe, test, before, after } from 'node:test';
 import { strict as assert } from 'node:assert';
+import { createRequire } from 'node:module';
+import vm from 'node:vm';
 import {
   build,
   prepareBuild,
@@ -16,6 +18,7 @@ import {
   inspect,
   Protocol,
 } from '@microsoft/webui';
+import { resolve as resolveNative } from '@microsoft/webui/platform.js';
 import type { BuildOptions } from '@microsoft/webui/build.js';
 import type {
   BoundaryDescriptor,
@@ -542,6 +545,53 @@ describe('renderStream', () => {
     assert.ok(nestedRenderHtml.includes('Hello, NestedRender!'));
     assert.ok(nestedStreamHtml.includes('Hello, NestedStream!'));
   });
+
+  test('supports cross-realm Uint8Array and safely handles SharedArrayBuffer views', () => {
+    const result = build({ appDir });
+    const protocol = new Protocol(result.protocol);
+    const json = JSON.stringify({ name: 'CrossRealm', items: ['a', 'b'], show: true });
+    const expected = protocol.render(json).toString('utf8');
+
+    // Cross-realm Uint8Array created in a separate node:vm context (`instanceof Uint8Array` is false).
+    const crossRealmBytes = vm.runInNewContext(
+      'new Uint8Array(source)',
+      { source: Buffer.from(json, 'utf8') },
+    ) as Uint8Array;
+    assert.equal(crossRealmBytes instanceof Uint8Array, false);
+    assert.equal(protocol.render(crossRealmBytes).toString('utf8'), expected);
+    const prepared = protocol.prepareState(crossRealmBytes);
+    assert.equal(protocol.renderPrepared(prepared).toString('utf8'), expected);
+
+    // SharedArrayBuffer-backed Uint8Array is snapshotted at the JS boundary so Protocol remains safe.
+    const utf8 = Buffer.from(json, 'utf8');
+    const sab = new SharedArrayBuffer(utf8.byteLength);
+    const sharedView = new Uint8Array(sab);
+    sharedView.set(utf8);
+    assert.equal(protocol.render(sharedView).toString('utf8'), expected);
+
+    // Direct calls to the native addon must reject SharedArrayBuffer before forming a Rust slice.
+    const addonPath = resolveNative('addon');
+    assert.ok(addonPath, 'expected resolved native addon path');
+    const require = createRequire(import.meta.url);
+    const nativeAddon = (
+      addonPath.endsWith('.node')
+        ? require(addonPath)
+        : (() => {
+            const mod: { exports: unknown } = { exports: {} };
+            process.dlopen(mod, addonPath);
+            return mod.exports;
+          })()
+    ) as {
+      Protocol: new (data: Buffer) => {
+        render: (state: unknown, entry: string, path: string) => Buffer;
+      };
+    };
+    const nativeProtocol = new nativeAddon.Protocol(result.protocol);
+    assert.throws(
+      () => nativeProtocol.render(sharedView, 'index.html', '/'),
+      /SharedArrayBuffer/,
+    );
+  });
 });
 
 describe('streamResponse', () => {
@@ -728,6 +778,53 @@ describe('streamResponse', () => {
     assert.equal(members.writeShell, undefined);
     assert.equal(members.writeBoundary, undefined);
     assert.equal(members.finish, undefined);
+  });
+
+  test('accepts UTF-8 Buffer and Uint8Array state inputs in start, resume, and update', () => {
+    const expectedSession = streamingProtocol().streamResponse(streamOptions);
+    const expectedStart = expectedSession.start({});
+    const expectedFirst = boundaryOf(expectedStart);
+    const expectedResume1 = expectedSession.resume(
+      expectedFirst.instanceId,
+      { firstLabel: 'alpha' },
+      'updatable',
+    );
+    const expectedUpdate = expectedSession.update(expectedFirst.instanceId, {
+      firstLabel: 'alpha-2',
+    });
+    const expectedAdv1 = expectedSession.advance();
+    const expectedSecond = boundaryOf(expectedAdv1);
+    const expectedResume2 = expectedSession.resume(expectedSecond.instanceId, {
+      secondLabel: 'beta',
+    });
+    const expectedDone = expectedSession.advance();
+
+    const byteSession = streamingProtocol().streamResponse(streamOptions);
+    const enc = (obj: object) => new TextEncoder().encode(JSON.stringify(obj));
+    const byteStart = byteSession.start(Buffer.from('{}', 'utf8'));
+    const byteFirst = boundaryOf(byteStart);
+    assert.equal(byteStart.bytes.toString('utf8'), expectedStart.bytes.toString('utf8'));
+    const byteResume1 = byteSession.resume(
+      byteFirst.instanceId,
+      enc({ firstLabel: 'alpha' }),
+      'updatable',
+    );
+    assert.equal(byteResume1.bytes.toString('utf8'), expectedResume1.bytes.toString('utf8'));
+    const byteUpdate = byteSession.update(
+      byteFirst.instanceId,
+      Buffer.from(JSON.stringify({ firstLabel: 'alpha-2' }), 'utf8'),
+    );
+    assert.equal(byteUpdate.toString('utf8'), expectedUpdate.toString('utf8'));
+    const byteAdv1 = byteSession.advance();
+    const byteSecond = boundaryOf(byteAdv1);
+    const byteResume2 = byteSession.resume(
+      byteSecond.instanceId,
+      enc({ secondLabel: 'beta' }),
+    );
+    assert.equal(byteResume2.bytes.toString('utf8'), expectedResume2.bytes.toString('utf8'));
+    const byteDone = byteSession.advance();
+    assert.equal(byteDone.done, true);
+    assert.equal(byteDone.bytes.toString('utf8'), expectedDone.bytes.toString('utf8'));
   });
 });
 

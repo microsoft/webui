@@ -39,9 +39,11 @@ pub use route_handler::Protocol;
 #[doc(hidden)]
 pub use webui_state::__derive::WebUIStateFacade;
 pub use webui_state::__derive::WebUIStateHandler as WebUIState;
+#[doc(hidden)]
+pub use webui_state::serde_json_preserves_order;
 pub use webui_state::{
-    JsonTape, JsonTapeBuf, OwnedJsonTape, StateArrayRef, StateKind, StateObject, StateObjectRef,
-    StateRef, StateSeq, StateSource, TapeError,
+    with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, StateArrayRef, StateKind,
+    StateObject, StateObjectRef, StateRef, StateSeq, StateSource, TapeError,
 };
 
 /// Minimal HTML escaper for the 6 XSS-critical characters
@@ -1153,6 +1155,13 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// an asset base prefixes them.
     pub(crate) component_asset_style_hrefs: &'protocol [String],
     pub(crate) state: StateRef<'state>,
+    /// Original root `&serde_json::Value` when the caller rendered directly
+    /// from a `serde_json::Value`, allowing legacy `&Value` plugin hooks to
+    /// borrow without cloning.
+    pub(crate) root_json_value: Option<&'state Value>,
+    /// Lazily materialized owned `Value` shared across nested routes when a
+    /// legacy `HandlerPlugin` only implements `write_route_component_state(&Value)`.
+    pub(crate) materialized_route_state: OnceCell<Value>,
     pub(crate) writer: &'output mut dyn ResponseWriter,
     pub(crate) local_vars: ScopeMap,
     /// Component-local values that still point into immutable request state.
@@ -1647,12 +1656,6 @@ impl ScalarBuffer {
             len: 0,
         }
     }
-
-    #[cfg(test)]
-    #[inline]
-    fn as_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.buf[..self.len]).ok()
-    }
 }
 
 impl fmt::Write for ScalarBuffer {
@@ -1890,6 +1893,15 @@ impl Serialize for StateWithoutReservedKey<'_> {
         let Some(obj) = self.value.as_object() else {
             return self.value.serialize(serializer);
         };
+        if let Some(map) = obj.as_json_map() {
+            let mut out = serializer.serialize_map(Some(map.len().saturating_sub(1)))?;
+            for (key, value) in map {
+                if key != STATE_INJECT_KEY {
+                    out.serialize_entry(key, value)?;
+                }
+            }
+            return out.end();
+        }
         let mut out = serializer.serialize_map(Some(obj.len().saturating_sub(1)))?;
         let mut error: Option<S::Error> = None;
         obj.for_each_entry(&mut |key, value| {
@@ -1925,49 +1937,15 @@ fn write_json_key_colon(
     }
 }
 
-fn serde_json_preserves_order() -> bool {
-    static PRESERVES: LazyLock<bool> = LazyLock::new(|| {
-        let mut map = serde_json::Map::new();
-        map.insert("b".to_string(), Value::Null);
-        map.insert("a".to_string(), Value::Null);
-        map.keys().next().is_some_and(|k| k == "b")
-    });
-    *PRESERVES
-}
-
 fn write_tape_full_object(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
     obj: StateObjectRef<'_>,
 ) -> Result<()> {
-    let sort_keys = !serde_json_preserves_order();
-    let needs_sort = sort_keys && !tape_top_level_keys_sorted(obj);
-    if !obj.has_webui_key() && !needs_sort {
+    if !obj.has_webui_key() {
         if let Some(raw) = obj.compact_raw_json() {
             return write_script_safe_json_str(writer, raw);
         }
-    }
-    if needs_sort {
-        let mut entries = Vec::with_capacity(obj.len());
-        obj.for_each_tape_entry(&mut |key, raw_opt, val| {
-            if key != STATE_INJECT_KEY {
-                entries.push((key, raw_opt, val));
-            }
-        });
-        entries.sort_unstable_by_key(|(key, _, _)| *key);
-        writer.write("{")?;
-        for (index, (key, raw_opt, val)) in entries.into_iter().enumerate() {
-            if index != 0 {
-                writer.write(",")?;
-            }
-            write_json_key_colon(writer, scratch, key)?;
-            if let Some(raw) = raw_opt {
-                write_script_safe_json_str(writer, raw)?;
-            } else {
-                write_script_safe_json(writer, scratch, &val)?;
-            }
-        }
-        return writer.write("}");
     }
     writer.write("{")?;
     let mut first = true;
@@ -1991,22 +1969,6 @@ fn write_tape_full_object(
     });
     result?;
     writer.write("}")
-}
-
-fn tape_top_level_keys_sorted(obj: StateObjectRef<'_>) -> bool {
-    let mut prev: Option<&str> = None;
-    let mut sorted = true;
-    obj.for_each_tape_entry(&mut |key, _, _| {
-        if sorted {
-            if let Some(last) = prev {
-                if last > key {
-                    sorted = false;
-                }
-            }
-            prev = Some(key);
-        }
-    });
-    sorted
 }
 
 fn write_tape_projected_object(
@@ -2051,6 +2013,16 @@ fn write_full_state(
     if let Some(obj) = state.as_object() {
         if obj.is_tape() {
             return write_tape_full_object(writer, scratch, obj);
+        }
+        if let Some(map) = obj.as_json_map() {
+            if map.contains_key(STATE_INJECT_KEY) {
+                return write_script_safe_json(
+                    writer,
+                    scratch,
+                    &StateWithoutReservedKey { value: state },
+                );
+            }
+            return write_script_safe_json(writer, scratch, map);
         }
         if obj.has_webui_key() {
             return write_script_safe_json(
@@ -3061,7 +3033,12 @@ impl WebUIHandler {
                 context.writer.write("<")?;
                 context.writer.write(comp)?;
                 if let Some(p) = &context.plugin {
-                    p.write_route_component_state_ref(context.state, context.writer)?;
+                    plugin::dispatch_route_component_state(
+                        p.as_ref(),
+                        (context.state, context.root_json_value),
+                        &context.materialized_route_state,
+                        context.writer,
+                    )?;
                 }
                 write_interaction_marker(comp, context)?;
                 prepare_generated_streaming_root(comp, context)?;
@@ -3591,7 +3568,12 @@ impl WebUIHandler {
                 context.writer.write("<")?;
                 context.writer.write(&route_frag.fragment_id)?;
                 if let Some(p) = &context.plugin {
-                    p.write_route_component_state_ref(context.state, context.writer)?;
+                    plugin::dispatch_route_component_state(
+                        p.as_ref(),
+                        (context.state, context.root_json_value),
+                        &context.materialized_route_state,
+                        context.writer,
+                    )?;
                 }
                 write_interaction_marker(&route_frag.fragment_id, context)?;
                 prepare_generated_streaming_root(&route_frag.fragment_id, context)?;
@@ -4814,16 +4796,22 @@ impl WebUIHandler {
         options: &RenderOptions<'a>,
         writer: &'a mut dyn ResponseWriter,
     ) -> Result<()> {
-        self.render_state(protocol, state.as_state_ref(), options, writer)
+        self.render_state(
+            protocol,
+            (state.as_state_ref(), state.as_json_value()),
+            options,
+            writer,
+        )
     }
 
     fn render_state<'a>(
         &self,
         protocol: &'a Protocol,
-        state: StateRef<'a>,
+        state: (StateRef<'a>, Option<&'a Value>),
         options: &RenderOptions<'a>,
         writer: &'a mut dyn ResponseWriter,
     ) -> Result<()> {
+        let (state, root_json_value) = state;
         protocol.ensure_style_metadata()?;
         let document = protocol.protocol();
         let render_fragments = protocol.render_fragments().resolve(document);
@@ -4868,6 +4856,8 @@ impl WebUIHandler {
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
             state,
+            root_json_value,
+            materialized_route_state: OnceCell::new(),
             writer,
             local_vars: ScopeMap::default(),
             local_borrowed_vars: BorrowedScope::default(),

@@ -1805,7 +1805,6 @@ dependencies = [
 name = "microsoft-webui-state"
 version = "3.5.0"
 dependencies = [
- "memchr",
  "microsoft-webui-state-derive",
  "serde",
  "serde_json",
