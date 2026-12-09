@@ -493,6 +493,279 @@ fn manifest_check_catches_bundler_aliased_eager_inclusion() {
     assert!(defeats[0].title().contains("app-shell::lazy:@0"));
 }
 
+#[test]
+fn multi_entry_manifest_and_sources_only_check_entries_reachable_from_current_page() {
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionComponent, ProjectionManifest,
+        ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+
+    let app = create_app(&[
+        (
+            "home.html",
+            r#"<!doctype html><html><body><home-shell></home-shell><script type="module" src="/home.js"></script></body></html>"#,
+        ),
+        (
+            "scriptless.html",
+            r#"<!doctype html><html><body><home-shell></home-shell></body></html>"#,
+        ),
+        // Unrelated page entry script in the same directory statically imports
+        // `<heavy-chart>`, which is lazy on `home.html` and must not warn there.
+        ("index.ts", "import './heavy-chart/heavy-chart';\n"),
+        ("home.ts", "import './home-shell/home-shell.js';\n"),
+        (
+            "home-shell/home-shell.html",
+            r#"<if condition="open" lazy><heavy-chart></heavy-chart></if>"#,
+        ),
+        (
+            "home-shell/home-shell.ts",
+            &webui_component("home-shell", "HomeShell", ""),
+        ),
+        ("heavy-chart/heavy-chart.html", "<canvas></canvas>"),
+        (
+            "heavy-chart/heavy-chart.ts",
+            &webui_component("heavy-chart", "HeavyChart", ""),
+        ),
+        ("dist/home.js", "// home entry"),
+        ("dist/home-shared.js", "// home shared"),
+        ("dist/admin.js", "// admin entry"),
+        ("dist/admin-shared.js", "// admin shared with heavy-chart"),
+    ]);
+
+    let make_manifest = |chart_outputs: Vec<String>| -> String {
+        let shell_bytes = fs::read(app.path().join("home-shell/home-shell.ts")).expect("shell");
+        let chart_bytes = fs::read(app.path().join("heavy-chart/heavy-chart.ts")).expect("chart");
+        let home_bytes = fs::read(app.path().join("dist/home.js")).expect("home");
+        let home_shared_bytes =
+            fs::read(app.path().join("dist/home-shared.js")).expect("home-shared");
+        let admin_bytes = fs::read(app.path().join("dist/admin.js")).expect("admin");
+        let admin_shared_bytes =
+            fs::read(app.path().join("dist/admin-shared.js")).expect("admin-shared");
+
+        let mut manifest = ProjectionManifest {
+            schema: SCHEMA_ID.to_string(),
+            producer: ProjectionProducer {
+                name: PRODUCER_NAME.to_string(),
+                version: "3.5.0".to_string(),
+            },
+            adapter: ProjectionAdapter {
+                name: "vite".to_string(),
+                bundler: "vite@8.0.0".to_string(),
+            },
+            root: ".".to_string(),
+            analysis_hash: format!("sha256:{}", "b".repeat(64)),
+            build_id: String::new(),
+            inputs: BTreeMap::from([
+                ("home-shell/home-shell.ts".to_string(), sha(&shell_bytes)),
+                ("heavy-chart/heavy-chart.ts".to_string(), sha(&chart_bytes)),
+            ]),
+            outputs: BTreeMap::from([
+                ("dist/home.js".to_string(), sha(&home_bytes)),
+                ("dist/home-shared.js".to_string(), sha(&home_shared_bytes)),
+                ("dist/admin.js".to_string(), sha(&admin_bytes)),
+                ("dist/admin-shared.js".to_string(), sha(&admin_shared_bytes)),
+            ]),
+            components: BTreeMap::from([
+                (
+                    "home-shell".to_string(),
+                    ProjectionComponent {
+                        module: "home-shell/home-shell.ts".to_string(),
+                        outputs: vec!["dist/home.js".to_string()],
+                        hydration_keys: vec!["active".to_string()],
+                        navigation_keys: vec!["active".to_string()],
+                    },
+                ),
+                (
+                    "heavy-chart".to_string(),
+                    ProjectionComponent {
+                        module: "heavy-chart/heavy-chart.ts".to_string(),
+                        outputs: chart_outputs,
+                        hydration_keys: vec!["active".to_string()],
+                        navigation_keys: vec!["active".to_string()],
+                    },
+                ),
+            ]),
+            entry_closures: BTreeMap::from([
+                (
+                    "dist/home.js".to_string(),
+                    vec!["dist/home-shared.js".to_string()],
+                ),
+                (
+                    "dist/admin.js".to_string(),
+                    vec!["dist/admin-shared.js".to_string()],
+                ),
+            ]),
+        };
+        manifest.build_id = manifest.compute_build_id();
+        serde_json::to_string(&manifest).expect("serialize manifest")
+    };
+
+    // 1. `<heavy-chart>` is only eager in `dist/admin-shared.js` (unrelated page):
+    //    building `home.html` must NOT emit a false-positive defeat warning.
+    let unrelated_manifest = make_manifest(vec!["dist/admin-shared.js".to_string()]);
+    let home_clean = prepare_build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        entry: "home.html".to_string(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("prepare home")
+    .finish(vec![ProjectionManifestSource::Inline {
+        manifest_path: app.path().join("projection.json"),
+        json: unrelated_manifest.clone(),
+    }])
+    .expect("finish home");
+    assert!(
+        defeat_warnings(&home_clean).is_empty(),
+        "unrelated entry closure must not warn on home.html: {:?}",
+        defeat_warnings(&home_clean)
+    );
+
+    // 2. A page with no `<script type="module">` tags must also not warn.
+    let scriptless_clean = prepare_build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        entry: "scriptless.html".to_string(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("prepare scriptless")
+    .finish(vec![ProjectionManifestSource::Inline {
+        manifest_path: app.path().join("projection.json"),
+        json: unrelated_manifest,
+    }])
+    .expect("finish scriptless");
+    assert!(
+        defeat_warnings(&scriptless_clean).is_empty(),
+        "page without entry scripts must not warn: {:?}",
+        defeat_warnings(&scriptless_clean)
+    );
+
+    // 3. When `<heavy-chart>` IS in `dist/home-shared.js` (this page's closure),
+    //    the warning MUST fire naming `dist/home-shared.js` and not `dist/admin-shared.js`.
+    let defeated_manifest = make_manifest(vec![
+        "dist/admin-shared.js".to_string(),
+        "dist/home-shared.js".to_string(),
+    ]);
+    let home_defeated = prepare_build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        entry: "home.html".to_string(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("prepare home defeated")
+    .finish(vec![ProjectionManifestSource::Inline {
+        manifest_path: app.path().join("projection.json"),
+        json: defeated_manifest,
+    }])
+    .expect("finish home defeated");
+    let defeats = defeat_warnings(&home_defeated);
+    assert_eq!(defeats.len(), 1, "{defeats:?}");
+    assert!(defeats[0].title().contains("dist/home-shared.js"));
+    assert!(!defeats[0].title().contains("dist/admin-shared.js"));
+}
+
+#[test]
+fn relative_component_module_overrides_resolve_extensionless_and_ts_mapped_files() {
+    let app = create_app(&[
+        ("index.html", "<app-shell></app-shell>"),
+        (
+            "app-shell/app-shell.html",
+            concat!(
+                r#"<if condition="open" lazy>"#,
+                "<emoji-picker></emoji-picker>",
+                "<attach-modal></attach-modal>",
+                "<index-panel></index-panel>",
+                "<query-panel></query-panel>",
+                "</if>",
+            ),
+        ),
+        (
+            "app-shell/app-shell.ts",
+            &webui_component("app-shell", "AppShell", ""),
+        ),
+        ("emoji-picker/emoji-picker.html", "<div>Emoji</div>"),
+        (
+            "custom/picker.ts",
+            &webui_component("emoji-picker", "EmojiPicker", ""),
+        ),
+        ("attach-modal/attach-modal.html", "<dialog></dialog>"),
+        (
+            "custom/modal.ts",
+            &webui_component("attach-modal", "AttachModal", ""),
+        ),
+        ("index-panel/index-panel.html", "<section></section>"),
+        (
+            "custom/index-panel/index.ts",
+            &webui_component("index-panel", "IndexPanel", ""),
+        ),
+        ("query-panel/query-panel.html", "<aside></aside>"),
+        (
+            "custom/query-panel.ts",
+            &webui_component("query-panel", "QueryPanel", ""),
+        ),
+    ]);
+
+    let result = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        modules_out: Some(app.path().join(".webui")),
+        component_modules: BTreeMap::from([
+            // Extensionless relative override -> resolves to `custom/picker.ts`
+            ("emoji-picker".to_string(), "../custom/picker".to_string()),
+            // TS `.js` specifier -> resolves to `custom/modal.ts`
+            ("attach-modal".to_string(), "../custom/modal.js".to_string()),
+            // Directory index override -> resolves to `custom/index-panel/index.ts`
+            (
+                "index-panel".to_string(),
+                "../custom/index-panel".to_string(),
+            ),
+            // Relative override with query string -> resolves to `custom/query-panel.ts`
+            (
+                "query-panel".to_string(),
+                "../custom/query-panel.ts?raw=1".to_string(),
+            ),
+        ]),
+        ..BuildOptions::default()
+    })
+    .expect("build");
+
+    let lazy_group = result
+        .chunk_groups
+        .iter()
+        .find(|g| g.name == "lazy-app-shell-0")
+        .unwrap_or_else(|| panic!("missing lazy-app-shell-0 in {:#?}", result.chunk_groups));
+    assert_eq!(lazy_group.kind, ChunkGroupKind::Lazy);
+
+    let file_of = |tag: &str| -> &str {
+        lazy_group
+            .components
+            .iter()
+            .find(|c| c.tag == tag)
+            .and_then(|c| c.file.as_deref())
+            .unwrap_or_else(|| panic!("missing resolved file for <{tag}> in {lazy_group:#?}"))
+    };
+    assert!(
+        file_of("emoji-picker").ends_with("/custom/picker.ts"),
+        "got {}",
+        file_of("emoji-picker")
+    );
+    assert!(
+        file_of("attach-modal").ends_with("/custom/modal.ts"),
+        "got {}",
+        file_of("attach-modal")
+    );
+    assert!(
+        file_of("index-panel").ends_with("/custom/index-panel/index.ts"),
+        "got {}",
+        file_of("index-panel")
+    );
+    assert!(
+        file_of("query-panel").ends_with("/custom/query-panel.ts"),
+        "got {}",
+        file_of("query-panel")
+    );
+}
+
 // ── Feature 2: Bundler-agnostic route/pack chunk-group manifest ────────────
 
 #[test]

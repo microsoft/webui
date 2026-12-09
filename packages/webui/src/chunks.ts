@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 
 /** Delivery boundary category for a derived component chunk group. */
@@ -82,6 +84,12 @@ export interface ChunkGroupingOptions {
    * `fallback`.
    */
   groupLazyPacks?: boolean;
+  /**
+   * Optional custom module resolver (for example, to mirror Vite `resolve.alias`
+   * or custom bundler plugins). Return a resolved file path or module ID, or
+   * `undefined` to use WebUI's built-in file and package `exports` resolution.
+   */
+  resolve?: (specifier: string, importerDir: string) => string | undefined | null;
   /**
    * Optional fallback `manualChunks` callback invoked only for modules not
    * owned by a WebUI component chunk group (such as `node_modules` packages).
@@ -218,28 +226,421 @@ function resolveChunkName(
   return `${prefix}${group.name}`;
 }
 
+interface ResolveContext {
+  modulesDir: string;
+  resolve?: (specifier: string, importerDir: string) => string | undefined | null;
+  pkgJsonCache: Map<string, Record<string, unknown> | null>;
+}
+
+const SCRIPT_EXTENSIONS = ["ts", "tsx", "mts", "js", "jsx", "mjs", "cts", "cjs"] as const;
+const PRIMARY_EXPORT_CONDITIONS = new Set([
+  "browser",
+  "module",
+  "import",
+  "development",
+  "production",
+  "default",
+]);
+const FALLBACK_EXPORT_CONDITIONS = new Set(["node", "require"]);
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExistingDir(dirPath: string): boolean {
+  try {
+    return statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function pushUnique(list: string[], value: string): void {
+  if (!list.includes(value)) {
+    list.push(value);
+  }
+}
+
+function pushFileAndRealpath(filePath: string, out: string[]): void {
+  pushUnique(out, normalizePath(filePath));
+  try {
+    pushUnique(out, normalizePath(realpathSync(filePath)));
+  } catch {
+    // Keep the lexical normalized path when realpath is unavailable.
+  }
+}
+
+function resolveFileOnDisk(targetPath: string, out: string[]): boolean {
+  if (isExistingFile(targetPath)) {
+    pushFileAndRealpath(targetPath, out);
+    return true;
+  }
+
+  const ext = path.extname(targetPath).toLowerCase();
+  const stem = ext ? targetPath.slice(0, -ext.length) : targetPath;
+  let tsFallbacks: readonly string[] = [];
+  if (ext === ".js") {
+    tsFallbacks = [".ts", ".tsx"];
+  } else if (ext === ".jsx") {
+    tsFallbacks = [".tsx"];
+  } else if (ext === ".mjs") {
+    tsFallbacks = [".mts"];
+  } else if (ext === ".cjs") {
+    tsFallbacks = [".cts"];
+  }
+  for (let i = 0; i < tsFallbacks.length; i++) {
+    const candidate = `${stem}${tsFallbacks[i]!}`;
+    if (isExistingFile(candidate)) {
+      pushFileAndRealpath(candidate, out);
+      return true;
+    }
+  }
+
+  if (
+    ext !== ".js"
+    && ext !== ".jsx"
+    && ext !== ".mjs"
+    && ext !== ".cjs"
+    && ext !== ".ts"
+    && ext !== ".tsx"
+    && ext !== ".mts"
+    && ext !== ".cts"
+  ) {
+    for (let i = 0; i < SCRIPT_EXTENSIONS.length; i++) {
+      const candidate = `${targetPath}.${SCRIPT_EXTENSIONS[i]!}`;
+      if (isExistingFile(candidate)) {
+        pushFileAndRealpath(candidate, out);
+        return true;
+      }
+    }
+    for (let i = 0; i < SCRIPT_EXTENSIONS.length; i++) {
+      const candidate = path.join(targetPath, `index.${SCRIPT_EXTENSIONS[i]!}`);
+      if (isExistingFile(candidate)) {
+        pushFileAndRealpath(candidate, out);
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function parsePackageSpecifier(specifier: string): { pkgName: string; subpath: string } | undefined {
+  if (!specifier || specifier.startsWith(".") || specifier.startsWith("/")) {
+    return undefined;
+  }
+  if (specifier.startsWith("@")) {
+    const firstSlash = specifier.indexOf("/");
+    if (firstSlash <= 1 || firstSlash === specifier.length - 1) {
+      return undefined;
+    }
+    const secondSlash = specifier.indexOf("/", firstSlash + 1);
+    if (secondSlash === -1) {
+      return { pkgName: specifier, subpath: "." };
+    }
+    return {
+      pkgName: specifier.slice(0, secondSlash),
+      subpath: `./${specifier.slice(secondSlash + 1)}`,
+    };
+  }
+  const firstSlash = specifier.indexOf("/");
+  if (firstSlash === -1) {
+    return { pkgName: specifier, subpath: "." };
+  }
+  return {
+    pkgName: specifier.slice(0, firstSlash),
+    subpath: `./${specifier.slice(firstSlash + 1)}`,
+  };
+}
+
+function readPackageJson(
+  pkgDir: string,
+  cache: Map<string, Record<string, unknown> | null>,
+): Record<string, unknown> | null {
+  const cached = cache.get(pkgDir);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const pkgJsonPath = path.join(pkgDir, "package.json");
+  let parsed: Record<string, unknown> | null = null;
+  if (isExistingFile(pkgJsonPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as unknown;
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+  cache.set(pkgDir, parsed);
+  return parsed;
+}
+
+interface ExportMatch {
+  entry: unknown;
+  wildcard?: string;
+  slashTail?: string;
+}
+
+function matchExportEntry(exportsField: unknown, subpath: string): ExportMatch | undefined {
+  if (exportsField === null || exportsField === undefined) {
+    return undefined;
+  }
+  if (typeof exportsField === "string" || Array.isArray(exportsField)) {
+    return subpath === "." ? { entry: exportsField } : undefined;
+  }
+  if (typeof exportsField !== "object") {
+    return undefined;
+  }
+
+  const record = exportsField as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 0) {
+    return undefined;
+  }
+
+  const isSubpathMap = keys[0]!.startsWith(".");
+  if (!isSubpathMap) {
+    return subpath === "." ? { entry: record } : undefined;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(record, subpath)) {
+    return { entry: record[subpath] };
+  }
+
+  let bestWildcard: ExportMatch | undefined;
+  let bestPrefixLen = -1;
+  let bestSuffixLen = -1;
+  let bestSlash: ExportMatch | undefined;
+  let bestSlashLen = -1;
+
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const star = key.indexOf("*");
+    if (star !== -1 && key.indexOf("*", star + 1) === -1) {
+      const prefix = key.slice(0, star);
+      const suffix = key.slice(star + 1);
+      if (
+        subpath.length >= prefix.length + suffix.length
+        && subpath.startsWith(prefix)
+        && subpath.endsWith(suffix)
+        && (prefix.length > bestPrefixLen
+          || (prefix.length === bestPrefixLen && suffix.length > bestSuffixLen))
+      ) {
+        bestPrefixLen = prefix.length;
+        bestSuffixLen = suffix.length;
+        bestWildcard = {
+          entry: record[key],
+          wildcard: subpath.slice(prefix.length, subpath.length - suffix.length),
+        };
+      }
+    } else if (key.endsWith("/") && subpath.startsWith(key) && key.length > bestSlashLen) {
+      bestSlashLen = key.length;
+      bestSlash = {
+        entry: record[key],
+        slashTail: subpath.slice(key.length),
+      };
+    }
+  }
+
+  return bestWildcard ?? bestSlash;
+}
+
+function collectExportTargets(match: ExportMatch, conditions: ReadonlySet<string>): string[] {
+  const targets: string[] = [];
+  const stack: unknown[] = [match.entry];
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node === null || node === undefined) {
+      continue;
+    }
+    if (typeof node === "string") {
+      let target = node;
+      if (match.wildcard !== undefined) {
+        target = target.replaceAll("*", match.wildcard);
+      } else if (match.slashTail !== undefined) {
+        target = `${target}${match.slashTail}`;
+      }
+      if (target.startsWith("./")) {
+        pushUnique(targets, target);
+      }
+    } else if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        stack.push(node[i]);
+      }
+    } else if (typeof node === "object") {
+      const record = node as Record<string, unknown>;
+      const keys = Object.keys(record);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const key = keys[i]!;
+        if (conditions.has(key)) {
+          stack.push(record[key]);
+        }
+      }
+    }
+  }
+
+  return targets;
+}
+
+function resolvePackageDir(
+  pkgDir: string,
+  subpath: string,
+  ctx: ResolveContext,
+  out: string[],
+): boolean {
+  const pkg = readPackageJson(pkgDir, ctx.pkgJsonCache);
+  let resolvedAny = false;
+
+  if (pkg !== null && Object.prototype.hasOwnProperty.call(pkg, "exports") && pkg.exports !== undefined) {
+    const match = matchExportEntry(pkg.exports, subpath);
+    if (!match) {
+      return false;
+    }
+    const primary = collectExportTargets(match, PRIMARY_EXPORT_CONDITIONS);
+    for (let i = 0; i < primary.length; i++) {
+      if (resolveFileOnDisk(path.resolve(pkgDir, primary[i]!), out)) {
+        resolvedAny = true;
+      }
+    }
+    if (!resolvedAny) {
+      const fallback = collectExportTargets(match, FALLBACK_EXPORT_CONDITIONS);
+      for (let i = 0; i < fallback.length; i++) {
+        if (resolveFileOnDisk(path.resolve(pkgDir, fallback[i]!), out)) {
+          resolvedAny = true;
+        }
+      }
+    }
+    return resolvedAny;
+  }
+
+  if (subpath === ".") {
+    const entryCandidates: string[] = [];
+    if (pkg !== null) {
+      if (typeof pkg.browser === "string") {
+        entryCandidates.push(pkg.browser);
+      }
+      if (typeof pkg.module === "string") {
+        entryCandidates.push(pkg.module);
+      }
+      if (typeof pkg.main === "string") {
+        entryCandidates.push(pkg.main);
+      }
+    }
+    entryCandidates.push("./index");
+    for (let i = 0; i < entryCandidates.length; i++) {
+      if (resolveFileOnDisk(path.resolve(pkgDir, entryCandidates[i]!), out)) {
+        resolvedAny = true;
+      }
+    }
+    return resolvedAny;
+  }
+
+  if (pkg !== null && pkg.browser !== null && typeof pkg.browser === "object" && !Array.isArray(pkg.browser)) {
+    const browserMap = pkg.browser as Record<string, unknown>;
+    const mapped = browserMap[subpath] ?? browserMap[`${subpath}.js`];
+    if (typeof mapped === "string") {
+      if (resolveFileOnDisk(path.resolve(pkgDir, mapped), out)) {
+        resolvedAny = true;
+      }
+    }
+  }
+
+  if (resolveFileOnDisk(path.resolve(pkgDir, subpath), out)) {
+    resolvedAny = true;
+  }
+  return resolvedAny;
+}
+
+function resolvePackageOnDisk(specifier: string, ctx: ResolveContext, out: string[]): boolean {
+  const clean = stripModuleQuery(specifier);
+  const parsed = parsePackageSpecifier(clean);
+  if (!parsed) {
+    return false;
+  }
+
+  const startDirs = [path.resolve(ctx.modulesDir)];
+  const cwd = path.resolve(process.cwd());
+  if (!startDirs.includes(cwd)) {
+    startDirs.push(cwd);
+  }
+
+  const visitedDirs = new Set<string>();
+  for (let s = 0; s < startDirs.length; s++) {
+    let dir = startDirs[s]!;
+    while (true) {
+      if (visitedDirs.has(dir)) {
+        break;
+      }
+      visitedDirs.add(dir);
+      const pkgDir = path.join(dir, "node_modules", parsed.pkgName);
+      if (isExistingDir(pkgDir)) {
+        return resolvePackageDir(pkgDir, parsed.subpath, ctx, out);
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) {
+        break;
+      }
+      dir = parent;
+    }
+  }
+
+  try {
+    const req = createRequire(path.join(path.resolve(ctx.modulesDir), "lazy.webui.js"));
+    const resolved = req.resolve(clean);
+    if (resolved) {
+      pushFileAndRealpath(resolved, out);
+      return true;
+    }
+  } catch {
+    // Package is not installed on disk; fall back to specifier matching.
+  }
+
+  return false;
+}
+
 function collectComponentKeys(
   component: ChunkGroupComponent,
-  modulesDir: string,
+  ctx: ResolveContext,
   pathsOut: string[],
   packagesOut: string[],
 ): void {
   if (component.file) {
-    pathsOut.push(normalizePath(component.file));
+    const cleanFile = stripModuleQuery(component.file);
+    if (!resolveFileOnDisk(cleanFile, pathsOut)) {
+      pushUnique(pathsOut, normalizePath(cleanFile));
+    }
   }
   if (component.module) {
+    if (ctx.resolve) {
+      const custom = ctx.resolve(component.module, ctx.modulesDir);
+      if (custom) {
+        const cleanCustom = stripModuleQuery(custom);
+        if (!resolveFileOnDisk(cleanCustom, pathsOut)) {
+          pushUnique(pathsOut, normalizePath(cleanCustom));
+        }
+      }
+    }
     if (isRelativeSpecifier(component.module)) {
-      const resolved = normalizePath(path.resolve(modulesDir, component.module));
-      if (!pathsOut.includes(resolved)) {
-        pathsOut.push(resolved);
+      const cleanRel = stripModuleQuery(component.module);
+      const target = path.resolve(ctx.modulesDir, cleanRel);
+      if (!resolveFileOnDisk(target, pathsOut)) {
+        pushUnique(pathsOut, normalizePath(target));
       }
     } else if (path.isAbsolute(component.module)) {
-      const normalized = normalizePath(component.module);
-      if (!pathsOut.includes(normalized)) {
-        pathsOut.push(normalized);
+      const cleanAbs = stripModuleQuery(component.module);
+      if (!resolveFileOnDisk(cleanAbs, pathsOut)) {
+        pushUnique(pathsOut, normalizePath(cleanAbs));
       }
     } else {
-      packagesOut.push(normalizePath(component.module));
+      resolvePackageOnDisk(component.module, ctx, pathsOut);
+      pushUnique(packagesOut, normalizePath(stripModuleQuery(component.module)));
     }
   }
 }
@@ -249,9 +650,13 @@ function indexGroups(
   options: ChunkGroupingOptions,
 ): IndexedGroups {
   const prefix = options.prefix ?? "webui-";
-  const modulesDir = options.modulesDir ?? process.cwd();
   const entryChunk = options.entryChunk ?? false;
   const groupLazyPacks = options.groupLazyPacks ?? true;
+  const ctx: ResolveContext = {
+    modulesDir: options.modulesDir ?? process.cwd(),
+    resolve: options.resolve,
+    pkgJsonCache: new Map(),
+  };
 
   const byPath = new Map<string, NormalizedEntry>();
   const byPackage = new Map<string, NormalizedEntry>();
@@ -265,7 +670,7 @@ function indexGroups(
     for (let j = 0; j < group.components.length; j++) {
       const paths: string[] = [];
       const packages: string[] = [];
-      collectComponentKeys(group.components[j]!, modulesDir, paths, packages);
+      collectComponentKeys(group.components[j]!, ctx, paths, packages);
       for (let k = 0; k < paths.length; k++) {
         byPath.set(paths[k]!, entry);
       }
@@ -364,10 +769,14 @@ export function createAdvancedChunks(
 ): AdvancedChunksConfig {
   const groups = extractGroups(input);
   const prefix = options.prefix ?? "webui-";
-  const modulesDir = options.modulesDir ?? process.cwd();
   const entryChunk = options.entryChunk ?? false;
   const groupLazyPacks = options.groupLazyPacks ?? true;
   const includeDependenciesRecursively = options.includeDependenciesRecursively ?? false;
+  const ctx: ResolveContext = {
+    modulesDir: options.modulesDir ?? process.cwd(),
+    resolve: options.resolve,
+    pkgJsonCache: new Map(),
+  };
 
   const rules: AdvancedChunkGroup[] = [];
   for (let i = 0; i < groups.length; i++) {
@@ -381,7 +790,7 @@ export function createAdvancedChunks(
     for (let j = 0; j < group.components.length; j++) {
       const paths: string[] = [];
       const packages: string[] = [];
-      collectComponentKeys(group.components[j]!, modulesDir, paths, packages);
+      collectComponentKeys(group.components[j]!, ctx, paths, packages);
       for (let k = 0; k < paths.length; k++) {
         pathSet.add(paths[k]!);
       }

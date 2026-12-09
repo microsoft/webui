@@ -303,6 +303,7 @@ Options shared by both helpers:
 | `modulesDir` | `process.cwd()` | Base directory for resolving relative `component.module` entries when `file` is omitted |
 | `entryChunk` | `false` | Keep `entry` components in the main entry chunk (`false`), emit `${prefix}entry` (`true`), or name a custom chunk |
 | `groupLazyPacks` | `true` | Coalesce co-loaded components within each `<if lazy>` pack into one isolated lazy chunk; `false` leaves lazy components ungrouped while still preventing `fallback` from absorbing them |
+| `resolve` | - | Optional `(specifier, importerDir) => string \| undefined \| null` hook for custom bundler aliases when built-in file and `package.json` `exports` resolution does not apply |
 | `fallback` | - | (`createManualChunks` only) Fallback callback invoked only for non-WebUI modules such as `node_modules` |
 | `includeDependenciesRecursively` | `false` | (`createAdvancedChunks` only) Passed to Rolldown group rules; defaults to `false` so route groups never pull in lazy or cross-route modules |
 

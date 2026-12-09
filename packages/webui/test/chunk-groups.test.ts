@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -328,4 +328,119 @@ test("chunk helpers normalize Windows paths, query suffixes, virtual IDs, and pa
   const vendorRule = advanced.groups.find((g) => g.name === "lazy-chats-0")!;
   assert.equal(vendorRule.test("/app/node_modules/@contoso/ui/picker.js"), true);
   assert.equal(vendorRule.test("\0virtual:vite-helper"), false);
+});
+
+test("chunk helpers resolve extensionless relative overrides, package exports, symlinks, and custom aliases", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "webui-chunk-resolve-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  writeFiles(dir, {
+    "src/index.html": "<app-shell></app-shell>",
+    "src/app-shell/app-shell.html":
+      '<if condition="open" lazy><local-picker></local-picker><local-modal></local-modal><vendor-picker></vendor-picker><vendor-widget></vendor-widget><aliased-panel></aliased-panel></if>',
+    "src/app-shell/app-shell.ts": componentSource("app-shell", "AppShell"),
+    "src/local-picker/local-picker.html": "<div>Local picker</div>",
+    "src/custom/picker.ts": componentSource("local-picker", "LocalPicker"),
+    "src/local-modal/local-modal.html": "<dialog></dialog>",
+    "src/custom/modal.ts": componentSource("local-modal", "LocalModal"),
+    "src/vendor-picker/vendor-picker.html": "<div>Vendor picker</div>",
+    "src/vendor-widget/vendor-widget.html": "<div>Vendor widget</div>",
+    "src/aliased-panel/aliased-panel.html": "<div>Aliased</div>",
+    "src/aliased/real-panel.ts": componentSource("aliased-panel", "AliasedPanel"),
+    // Real package using conditional & wildcard `exports` mapping to `dist/*`.
+    "packages/vendor-ui/package.json": JSON.stringify({
+      name: "@vendor/ui",
+      type: "module",
+      exports: {
+        ".": { import: "./dist/index.mjs" },
+        "./picker": {
+          types: "./dist/picker.d.ts",
+          import: "./dist/picker.js",
+          default: "./dist/picker.cjs",
+        },
+        "./widgets/*": {
+          browser: "./dist/widgets/*.browser.js",
+          import: "./dist/widgets/*.js",
+        },
+      },
+    }),
+    "packages/vendor-ui/dist/index.mjs": "export const root = true;\n",
+    "packages/vendor-ui/dist/picker.d.ts": "export declare class VendorPicker {}\n",
+    "packages/vendor-ui/dist/picker.js": "export class VendorPicker {}\n",
+    "packages/vendor-ui/dist/widgets/date.browser.js": "export class DateWidget {}\n",
+  });
+
+  // Link packages/vendor-ui into node_modules/@vendor/ui to exercise symlink + realpath matching.
+  const vendorScope = path.join(dir, "node_modules", "@vendor");
+  mkdirSync(vendorScope, { recursive: true });
+  const pkgRealDir = path.join(dir, "packages", "vendor-ui");
+  const pkgLinkDir = path.join(vendorScope, "ui");
+  symlinkSync(pkgRealDir, pkgLinkDir, process.platform === "win32" ? "junction" : "dir");
+
+  const modulesOut = path.join(dir, ".webui");
+  const prepared = prepareBuild({
+    appDir: path.join(dir, "src"),
+    plugin: "webui",
+    modulesOut,
+    componentModules: {
+      "local-picker": "../src/custom/picker",
+      "local-modal": "../src/custom/modal.js",
+      "vendor-picker": "@vendor/ui/picker",
+      "vendor-widget": "@vendor/ui/widgets/date",
+      "aliased-panel": "#ui/aliased-panel",
+    },
+  });
+  const groups = prepared.chunkGroups;
+  prepared.finish();
+
+  const customPickerPath = realpathSync(path.join(dir, "src/custom/picker.ts"));
+  const customModalPath = realpathSync(path.join(dir, "src/custom/modal.ts"));
+  const aliasedPanelPath = realpathSync(path.join(dir, "src/aliased/real-panel.ts"));
+  const vendorPickerSymlinkPath = path.join(pkgLinkDir, "dist/picker.js");
+  const vendorPickerRealPath = realpathSync(path.join(pkgRealDir, "dist/picker.js"));
+  const vendorWidgetRealPath = realpathSync(path.join(pkgRealDir, "dist/widgets/date.browser.js"));
+
+  const customResolver = (specifier: string) =>
+    specifier === "#ui/aliased-panel" ? aliasedPanelPath : undefined;
+
+  // Test both directly from `prepared.chunkGroups` AND with `file` stripped (metafile/override case).
+  const strippedGroups: ChunkGroup[] = groups.map((group) => ({
+    ...group,
+    components: group.components.map(({ tag, module }) => ({ tag, module })),
+  }));
+
+  for (const input of [groups, strippedGroups]) {
+    const manualChunks = createManualChunks(input, {
+      modulesDir: modulesOut,
+      resolve: customResolver,
+      fallback: () => "eager-vendor",
+    });
+
+    // None of these lazy overrides may fall through to `eager-vendor`!
+    assert.equal(manualChunks(customPickerPath), "webui-lazy-app-shell-0");
+    assert.equal(manualChunks(customModalPath), "webui-lazy-app-shell-0");
+    assert.equal(manualChunks(vendorPickerSymlinkPath), "webui-lazy-app-shell-0");
+    assert.equal(manualChunks(vendorPickerRealPath), "webui-lazy-app-shell-0");
+    assert.equal(manualChunks(vendorWidgetRealPath), "webui-lazy-app-shell-0");
+    assert.equal(manualChunks(aliasedPanelPath), "webui-lazy-app-shell-0");
+    // Unrelated package file still falls through to fallback.
+    assert.equal(
+      manualChunks(path.join(dir, "node_modules/@other/lib/index.js")),
+      "eager-vendor",
+    );
+
+    const advanced = createAdvancedChunks(input, {
+      modulesDir: modulesOut,
+      resolve: customResolver,
+    });
+    const lazyRule = advanced.groups.find((g) => g.name === "webui-lazy-app-shell-0")!;
+    assert.ok(lazyRule);
+    assert.equal(lazyRule.test(customPickerPath), true);
+    assert.equal(lazyRule.test(customModalPath), true);
+    assert.equal(lazyRule.test(vendorPickerSymlinkPath), true);
+    assert.equal(lazyRule.test(vendorPickerRealPath), true);
+    assert.equal(lazyRule.test(vendorWidgetRealPath), true);
+    assert.equal(lazyRule.test(aliasedPanelPath), true);
+    assert.equal(lazyRule.test(path.join(dir, "node_modules/@other/lib/index.js")), false);
+  }
 });

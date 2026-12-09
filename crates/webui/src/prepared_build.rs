@@ -231,10 +231,13 @@ fn apply_projection(
     raw.protocol.module_preloads = preloads.hrefs;
     raw.warnings.append(&mut preloads.warnings);
     lazy_defeats::detect_manifest_defeats(
-        &raw.protocol,
-        &options.entry,
-        lazy_pack_files,
-        &merged,
+        &lazy_defeats::ManifestDefeatInput {
+            protocol: &raw.protocol,
+            entry: &options.entry,
+            module_entry_srcs: &raw.module_entry_srcs,
+            packs: lazy_pack_files,
+            snapshot: &merged,
+        },
         &mut raw.warnings,
     );
     Ok(())

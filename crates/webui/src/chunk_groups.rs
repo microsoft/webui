@@ -245,15 +245,9 @@ fn resolve_one_component(
 ) -> Option<ChunkGroupComponent> {
     if let Some(specifier) = override_specifier {
         let file = if specifier.starts_with("./") || specifier.starts_with("../") {
-            let candidate = modules_dir.join(specifier);
-            std::fs::canonicalize(&candidate)
-                .ok()
-                .map(|p| portable_path(&p))
-                .or_else(|| {
-                    std::path::absolute(&candidate)
-                        .ok()
-                        .map(|p| portable_path(&p))
-                })
+            let clean = specifier.split(['?', '#']).next().unwrap_or(specifier);
+            crate::lazy_defeats::resolve_relative_module(modules_dir, clean)
+                .map(|resolved| portable_path(&resolved))
         } else {
             None
         };
