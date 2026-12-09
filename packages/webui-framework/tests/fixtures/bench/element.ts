@@ -185,8 +185,14 @@ export class TestBenchLargeRepeat extends WebUIElement {
     this.header = 'warm';
     this[FLUSH_UPDATES]();
 
-    const insertSiblingStart = performance.now();
+    let insertPlusSiblingMs = 0;
     for (let i = 0; i < iterations; i++) {
+      if (i > 0) {
+        // Restore the 1,000-row base outside the timed interval so every
+        // iteration measures pure single-row insertion rather than removal + insertion.
+        this.items = base;
+        this[FLUSH_UPDATES]();
+      }
       const next = base.slice();
       next.push({
         id: baseCount + i,
@@ -197,12 +203,13 @@ export class TestBenchLargeRepeat extends WebUIElement {
         count: baseCount + i,
         status: 'active',
       });
+      const iterStart = performance.now();
       this.items = next;
       this[FLUSH_UPDATES]();
       this.header = `tick-${i}`;
       this[FLUSH_UPDATES]();
+      insertPlusSiblingMs += performance.now() - iterStart;
     }
-    const insertPlusSiblingMs = performance.now() - insertSiblingStart;
 
     const result = {
       baseCount,

@@ -130,5 +130,7 @@ test.describe('bench fixture', () => {
     expect(result.mountMs).toBeGreaterThan(0);
     expect(result.insertPlusSiblingMs).toBeGreaterThan(0);
     await expect(page.locator('test-bench-large-repeat .header')).toHaveText('tick-49');
+    await expect(page.locator('test-bench-large-repeat .row')).toHaveCount(1_001);
+    await expect(page.locator('test-bench-large-repeat .row').last()).toHaveAttribute('data-id', '1049');
   });
 });
