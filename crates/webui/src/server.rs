@@ -128,9 +128,22 @@ impl AcceptWeights {
 }
 
 fn split_unquoted_once(input: &str, delim: u8) -> (&str, Option<&str>) {
-    let mut in_quotes = false;
+    let bytes = input.as_bytes();
+    let Some(first) = memchr::memchr2(delim, b'"', bytes) else {
+        return (input, None);
+    };
+    if bytes[first] == delim {
+        return (&input[..first], Some(&input[first + 1..]));
+    }
+    split_unquoted_quoted(input, delim, first)
+}
+
+#[cold]
+#[inline(never)]
+fn split_unquoted_quoted(input: &str, delim: u8, quote_start: usize) -> (&str, Option<&str>) {
+    let mut in_quotes = true;
     let mut escaped = false;
-    for (index, &byte) in input.as_bytes().iter().enumerate() {
+    for (offset, &byte) in input.as_bytes()[quote_start + 1..].iter().enumerate() {
         if in_quotes {
             if escaped {
                 escaped = false;
@@ -142,6 +155,7 @@ fn split_unquoted_once(input: &str, delim: u8) -> (&str, Option<&str>) {
         } else if byte == b'"' {
             in_quotes = true;
         } else if byte == delim {
+            let index = quote_start + 1 + offset;
             return (&input[..index], Some(&input[index + 1..]));
         }
     }

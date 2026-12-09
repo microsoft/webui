@@ -92,13 +92,18 @@ export function partialContentType(
   let jsonQ = 0;
   let xNdjsonQ = 0;
 
+  const hasQuotes = header.indexOf('"') !== -1;
   let start = 0;
   while (start <= header.length) {
-    const comma = findUnquotedChar(header, 44, start, header.length); // ','
+    const comma = hasQuotes
+      ? findUnquotedChar(header, 44, start, header.length)
+      : header.indexOf(",", start);
     const end = comma === -1 ? header.length : comma;
-    const semi = findUnquotedChar(header, 59, start, end); // ';'
+    const semi = hasQuotes
+      ? findUnquotedChar(header, 59, start, end)
+      : indexOfInRange(header, ";", start, end);
     const mediaEnd = semi === -1 ? end : semi;
-    const q = semi === -1 ? 1 : parseAcceptQ(header, semi + 1, end);
+    const q = semi === -1 ? 1 : parseAcceptQ(header, semi + 1, end, hasQuotes);
 
     const media = header.slice(start, mediaEnd).trim().toLowerCase();
     if (media === "text/html") {
@@ -307,6 +312,9 @@ export function createImmutableCacheHeaders(
   options?: ImmutableAssetOptions,
 ): (res: HeaderWritableResponse, assetPath: string) => boolean {
   const resolvedRoot = options?.root ? path.resolve(options.root) : undefined;
+  const normalizedRootPrefix = resolvedRoot !== undefined
+    ? toRootPrefix(resolvedRoot)
+    : undefined;
   let trusted: Set<string> | undefined;
   if (options?.immutableAssets) {
     trusted = new Set<string>();
@@ -327,7 +335,11 @@ export function createImmutableCacheHeaders(
       return true;
     }
     if (trusted) {
-      const candidate = resolveTrustedCandidate(normalized, resolvedRoot, true);
+      const candidate = resolveTrustedCandidate(
+        normalized,
+        resolvedRoot,
+        normalizedRootPrefix,
+      );
       if (candidate !== null && trusted.has(candidate)) {
         res.setHeader("Cache-Control", IMMUTABLE_CACHE_CONTROL);
         return true;
@@ -370,6 +382,16 @@ function normalizeHeaderValue(
   return null;
 }
 
+function indexOfInRange(
+  text: string,
+  needle: string,
+  start: number,
+  end: number,
+): number {
+  const index = text.indexOf(needle, start);
+  return index === -1 || index >= end ? -1 : index;
+}
+
 function findUnquotedChar(
   text: string,
   targetCode: number,
@@ -397,12 +419,21 @@ function findUnquotedChar(
   return -1;
 }
 
-function parseAcceptQ(header: string, start: number, end: number): number {
+function parseAcceptQ(
+  header: string,
+  start: number,
+  end: number,
+  hasQuotes: boolean,
+): number {
   let cursor = start;
   while (cursor <= end) {
-    const semi = findUnquotedChar(header, 59, cursor, end); // ';'
+    const semi = hasQuotes
+      ? findUnquotedChar(header, 59, cursor, end)
+      : indexOfInRange(header, ";", cursor, end);
     const paramEnd = semi === -1 ? end : semi;
-    const eq = findUnquotedChar(header, 61, cursor, paramEnd); // '='
+    const eq = hasQuotes
+      ? findUnquotedChar(header, 61, cursor, paramEnd)
+      : indexOfInRange(header, "=", cursor, paramEnd);
     if (eq !== -1) {
       const key = header.slice(cursor, eq).trim().toLowerCase();
       if (key === "q") {
@@ -463,7 +494,7 @@ function hasNonIdentityEncoding(
 }
 
 function stripQueryAndValidate(assetPath: string): string | null {
-  if (!assetPath || assetPath.includes("\0")) return null;
+  if (!assetPath || assetPath.indexOf("\0") !== -1) return null;
 
   const queryIndex = assetPath.indexOf("?");
   const hashIndex = assetPath.indexOf("#");
@@ -472,16 +503,19 @@ function stripQueryAndValidate(assetPath: string): string | null {
   if (hashIndex !== -1 && hashIndex < end) end = hashIndex;
   if (end === 0) return null;
 
-  const clean = assetPath.slice(0, end).replaceAll("\\", "/");
-  let start = 0;
-  while (start <= clean.length) {
-    const slash = clean.indexOf("/", start);
-    const segEnd = slash === -1 ? clean.length : slash;
-    if (segEnd - start === 2 && clean.charCodeAt(start) === 46 && clean.charCodeAt(start + 1) === 46) {
-      return null;
+  const sliced = end === assetPath.length ? assetPath : assetPath.slice(0, end);
+  const clean = sliced.indexOf("\\") === -1 ? sliced : sliced.replaceAll("\\", "/");
+  if (clean.indexOf("..") !== -1) {
+    let start = 0;
+    while (start <= clean.length) {
+      const slash = clean.indexOf("/", start);
+      const segEnd = slash === -1 ? clean.length : slash;
+      if (segEnd - start === 2 && clean.charCodeAt(start) === 46 && clean.charCodeAt(start + 1) === 46) {
+        return null;
+      }
+      if (slash === -1) break;
+      start = slash + 1;
     }
-    if (slash === -1) break;
-    start = slash + 1;
   }
   return clean;
 }
@@ -541,17 +575,34 @@ function normalizeTrustedAssetEntry(entry: string): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function toRootPrefix(resolvedRoot: string): string {
+  const normalized = resolvedRoot.indexOf("\\") === -1
+    ? resolvedRoot
+    : resolvedRoot.replaceAll("\\", "/");
+  return normalized.endsWith("/") ? normalized : `${normalized}/`;
+}
+
 function resolveTrustedCandidate(
   clean: string,
   root: string | undefined,
-  rootAlreadyResolved = false,
+  normalizedRootPrefix?: string,
 ): string | null {
   if (root !== undefined) {
-    const resolvedRoot = rootAlreadyResolved ? root : path.resolve(root);
+    const resolvedRoot = normalizedRootPrefix !== undefined ? root : path.resolve(root);
+    const prefix = normalizedRootPrefix ?? toRootPrefix(resolvedRoot);
+    if (
+      clean.startsWith(prefix) &&
+      clean.indexOf("/./", prefix.length - 1) === -1 &&
+      clean.indexOf("//", prefix.length - 1) === -1 &&
+      !clean.endsWith("/.")
+    ) {
+      const rel = clean.slice(prefix.length);
+      return rel.length > 0 ? rel : null;
+    }
     const resolvedAsset = path.resolve(clean);
     const rel = path.relative(resolvedRoot, resolvedAsset);
     if (!rel || path.isAbsolute(rel)) return null;
-    const normalizedRel = rel.replaceAll("\\", "/");
+    const normalizedRel = rel.indexOf("\\") === -1 ? rel : rel.replaceAll("\\", "/");
     if (normalizedRel === ".." || normalizedRel.startsWith("../")) return null;
     return normalizedRel;
   }

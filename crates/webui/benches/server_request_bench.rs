@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
-use webui::server::{serve_request, ServeRequest, ServeResponse};
+use webui::server::{negotiate_accept, serve_request, ServeRequest, ServeResponse};
 use webui::{Protocol, RenderOptions, WebUIHandler};
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_protocol::StateProjectionMode;
@@ -138,6 +138,35 @@ fn server_request_bench(c: &mut Criterion) {
             },
             BatchSize::LargeInput,
         );
+    });
+
+    c.bench_function("server_request/negotiate_accept_ndjson_buffered", |b| {
+        b.iter(|| {
+            black_box(negotiate_accept(
+                black_box(Some("application/x-ndjson, application/json")),
+                false,
+            ))
+        });
+    });
+
+    c.bench_function("server_request/negotiate_accept_browser_html", |b| {
+        b.iter(|| {
+            black_box(negotiate_accept(
+                black_box(Some(
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )),
+                false,
+            ))
+        });
+    });
+
+    c.bench_function("server_request/negotiate_accept_quoted_param", |b| {
+        b.iter(|| {
+            black_box(negotiate_accept(
+                black_box(Some(r#"application/json;profile="a,b";q=0, text/html"#)),
+                false,
+            ))
+        });
     });
 }
 
