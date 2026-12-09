@@ -296,6 +296,25 @@ const json = protocol.renderComponentTemplates(["settings-dialog"], inventoryHex
 const { templates, componentStyles, inventory } = JSON.parse(json);
 ```
 
+### HTTP partial, compression, and immutable cache helpers
+
+`@microsoft/webui` exports zero-dependency HTTP helpers that do not load the
+native addon:
+
+- `partialContentType(accept, { streaming? })` and `acceptsPartial(accept)` -
+  negotiate partial-navigation responses. Buffered single-record partials
+  default to `application/json` (even when `ndjson()` sends
+  `Accept: application/x-ndjson, application/json`) so standard compression
+  middleware compresses them automatically; `application/x-ndjson` is reserved
+  for `{ streaming: true }`.
+- `createCompressionFilter(fallback?)` and `isCompressibleContentType(type)` -
+  wrap Express `compression.filter` so streaming `application/x-ndjson`
+  responses are compressed alongside `mime-db`'s default compressible types.
+- `isImmutableAssetPath(assetPath)` and `setImmutableCacheHeaders(res, assetPath)` -
+  apply `Cache-Control: public, max-age=31536000, immutable` (`IMMUTABLE_CACHE_CONTROL`)
+  to `_webui/packs/` and hashed `cssFiles` (for example with
+  `express.static('dist/public', { setHeaders: setImmutableCacheHeaders })`).
+
 ## CLI
 
 The package also includes the `webui` CLI binary:

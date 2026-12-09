@@ -141,6 +141,13 @@ test("runtime and compiler imports load only their own native binaries", t => {
     const runtime = await import(${JSON.stringify(PACKAGE_ENTRY)});
     const compiler = await import(${JSON.stringify(BUILD_ENTRY)});
     assert.deepEqual(loaded, []);
+    assert.equal(runtime.partialContentType('application/x-ndjson, application/json'), 'application/json');
+    assert.equal(runtime.isImmutableAssetPath('/_webui/packs/app.0123456789abcdef.json'), true);
+    assert.equal(
+      runtime.createCompressionFilter()({}, { getHeader: (name) => (name === 'content-type' ? 'application/x-ndjson' : undefined) }),
+      true,
+    );
+    assert.deepEqual(loaded, []);
     assert.equal('build' in runtime, false);
     assert.equal('compileProjection' in runtime, false);
     assert.equal('Protocol' in compiler, false);

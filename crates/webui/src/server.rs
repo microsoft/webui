@@ -8,6 +8,8 @@
 //! - HTML SSR rendering via [`WebUIHandler`]
 //! - JSON partial responses for client-side navigation
 //! - Template inventory management
+//! - Zero-allocation HTTP `Accept` negotiation for buffered JSON vs streaming
+//!   NDJSON partials
 //!
 //! # Example
 //!
@@ -19,12 +21,13 @@
 //!
 //! let options = RenderOptions::new("index.html", "/email/thread-5")
 //!     .with_nonce("request-csp-nonce");
-//! let request = ServeRequest::new(options, false, "");
+//! let request = ServeRequest::from_accept(options, accept_header, inventory_header);
 //!
-//! match serve_request(&protocol, &handler, state, &request) {
-//!     Ok(ServeResponse::Html(html)) => { /* serve HTML */ }
-//!     Ok(ServeResponse::Json(json)) => { /* serve JSON */ }
-//!     Err(e) => { /* handle error */ }
+//! let response = serve_request(&protocol, &handler, state, &request)?;
+//! let content_type = response.content_type();
+//! match response {
+//!     ServeResponse::Html(html) => { /* serve HTML with content_type */ }
+//!     ServeResponse::Json(json) => { /* serve JSON with content_type */ }
 //! }
 //! ```
 
@@ -33,6 +36,111 @@ use webui_handler::route_handler;
 use webui_handler::RenderOptions;
 
 webui_handler::define_string_response_writer!(MemWriter, buf);
+
+/// Default `Content-Type` header value for full HTML SSR documents.
+pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
+
+/// `Content-Type` header value for single-record buffered partial responses.
+///
+/// Always prefer this over [`PARTIAL_NDJSON_CONTENT_TYPE`] for buffered
+/// single-record partials, even when the browser sent
+/// `Accept: application/x-ndjson, application/json`: `webui-delivery`'s
+/// `ndjson()` transport accepts `application/json` transparently, and standard
+/// HTTP compression middleware compresses `application/json` by default.
+pub const PARTIAL_JSON_CONTENT_TYPE: &str = "application/json";
+
+/// `Content-Type` header value reserved for multi-record streaming NDJSON
+/// partial responses.
+pub const PARTIAL_NDJSON_CONTENT_TYPE: &str = "application/x-ndjson";
+
+fn parse_accept_q(params: &str) -> f32 {
+    for raw_param in params.split(';') {
+        let Some((key, value)) = raw_param.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("q") {
+            return value
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|q| (0.0..=1.0).contains(q))
+                .unwrap_or(1.0);
+        }
+    }
+    1.0
+}
+
+fn accept_weights(accept: &str) -> (f32, f32, f32) {
+    let mut html_q = 0.0_f32;
+    let mut json_q = 0.0_f32;
+    let mut ndjson_q = 0.0_f32;
+
+    for raw_media in accept.split(',') {
+        let (media, params) = raw_media
+            .split_once(';')
+            .map_or((raw_media, ""), |(value, params)| (value, params));
+        let q = parse_accept_q(params);
+        if q <= 0.0 {
+            continue;
+        }
+
+        let media = media.trim();
+        if media.eq_ignore_ascii_case("text/html")
+            || media.eq_ignore_ascii_case("application/xhtml+xml")
+        {
+            html_q = html_q.max(q);
+        } else if media.eq_ignore_ascii_case("application/json") {
+            json_q = json_q.max(q);
+        } else if media.eq_ignore_ascii_case("application/x-ndjson")
+            || media.eq_ignore_ascii_case("application/ndjson")
+        {
+            ndjson_q = ndjson_q.max(q);
+        }
+    }
+
+    (html_q, json_q, ndjson_q)
+}
+
+/// Negotiate the partial-navigation `Content-Type` from an HTTP `Accept` header.
+///
+/// Returns `None` when the request does not explicitly accept a partial
+/// response (`application/json` or `application/x-ndjson`) or prefers HTML with
+/// a strictly higher `q` weight.
+///
+/// When `streaming` is `false` (the default for single-record buffered partials
+/// such as [`Protocol::render_partial`] and [`serve_request`]), this always
+/// returns `Some("application/json")`, even if the client sent
+/// `Accept: application/x-ndjson, application/json`. Returning
+/// `application/json` ensures standard compression middleware and proxies
+/// compress the response automatically, while remaining fully compatible with
+/// `webui-delivery`'s `ndjson()` and default JSON transports.
+///
+/// When `streaming` is `true` (for multi-record newline-delimited responses),
+/// this returns `Some("application/x-ndjson")` only if the client explicitly
+/// accepted NDJSON (`q > 0`), and falls back to `Some("application/json")` for
+/// JSON-only clients.
+#[must_use]
+pub fn partial_content_type(accept: Option<&str>, streaming: bool) -> Option<&'static str> {
+    let accept = accept?;
+    let (html_q, json_q, ndjson_q) = accept_weights(accept);
+    let partial_q = json_q.max(ndjson_q);
+    if partial_q <= 0.0 || html_q > partial_q {
+        return None;
+    }
+    if streaming && ndjson_q > 0.0 {
+        Some(PARTIAL_NDJSON_CONTENT_TYPE)
+    } else {
+        Some(PARTIAL_JSON_CONTENT_TYPE)
+    }
+}
+
+/// Return `true` when an HTTP `Accept` header requests a partial-navigation
+/// response (`application/json` or `application/x-ndjson`) over HTML.
+#[must_use]
+#[inline]
+pub fn accepts_partial(accept: Option<&str>) -> bool {
+    partial_content_type(accept, false).is_some()
+}
 
 /// A server request to be handled by [`serve_request`].
 pub struct ServeRequest<'a> {
@@ -60,6 +168,22 @@ impl<'a> ServeRequest<'a> {
             inventory_hex,
         }
     }
+
+    /// Create a server request by negotiating the incoming HTTP `Accept` header.
+    ///
+    /// Accepts both `application/json` and `application/x-ndjson` (such as
+    /// `webui-delivery`'s `ndjson()` header `application/x-ndjson, application/json`)
+    /// while returning [`ServeResponse::Json`] with [`PARTIAL_JSON_CONTENT_TYPE`]
+    /// for single-record buffered partials.
+    #[must_use]
+    #[inline]
+    pub fn from_accept(
+        render_options: RenderOptions<'a>,
+        accept: Option<&str>,
+        inventory_hex: &'a str,
+    ) -> Self {
+        Self::new(render_options, accepts_partial(accept), inventory_hex)
+    }
 }
 
 /// The response from [`serve_request`].
@@ -68,6 +192,22 @@ pub enum ServeResponse {
     Html(String),
     /// JSON partial for client-side navigation via `webui-delivery`.
     Json(String),
+}
+
+impl ServeResponse {
+    /// HTTP `Content-Type` header value for this response.
+    ///
+    /// Returns [`HTML_CONTENT_TYPE`] for full-document renders and
+    /// [`PARTIAL_JSON_CONTENT_TYPE`] (`"application/json"`) for single-record
+    /// buffered partials.
+    #[must_use]
+    #[inline]
+    pub const fn content_type(&self) -> &'static str {
+        match self {
+            Self::Html(_) => HTML_CONTENT_TYPE,
+            Self::Json(_) => PARTIAL_JSON_CONTENT_TYPE,
+        }
+    }
 }
 
 /// Handle a server request with automatic route handling.
@@ -394,5 +534,106 @@ mod tests {
             json["templates"].as_object().is_some_and(|a| a.len() == 1),
             "Style strategy should still return templates"
         );
+    }
+
+    #[test]
+    fn partial_content_type_defaults_buffered_partials_to_json() {
+        let ndjson_and_json = Some("application/x-ndjson, application/json");
+        assert_eq!(
+            partial_content_type(ndjson_and_json, false),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(ndjson_and_json, true),
+            Some(PARTIAL_NDJSON_CONTENT_TYPE)
+        );
+
+        // JSON-only clients never receive NDJSON, even if the handler supports streaming.
+        assert_eq!(
+            partial_content_type(Some("application/json"), false),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("application/json"), true),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("application/x-ndjson;q=0, application/json"), true),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+
+        // NDJSON-only Accept still gets application/json for buffered single-record partials,
+        // and application/x-ndjson when streaming.
+        assert_eq!(
+            partial_content_type(Some("application/x-ndjson"), false),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("application/x-ndjson"), true),
+            Some(PARTIAL_NDJSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("APPLICATION/X-NDJSON ; Q=0.5"), true),
+            Some(PARTIAL_NDJSON_CONTENT_TYPE)
+        );
+
+        // q-weights and non-partial headers
+        assert_eq!(
+            partial_content_type(Some("text/html;q=0.8, application/x-ndjson;q=0.9"), false),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("text/html;q=0.8, application/x-ndjson;q=0.9"), true),
+            Some(PARTIAL_NDJSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("text/html;q=1, application/x-ndjson;q=1"), false),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("text/html;q=0.9, application/x-ndjson;q=0.8"), false),
+            None
+        );
+        assert_eq!(
+            partial_content_type(
+                Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+                false,
+            ),
+            None
+        );
+        assert_eq!(partial_content_type(Some("*/*"), false), None);
+        assert_eq!(
+            partial_content_type(Some("application/x-ndjson;q=0"), false),
+            None
+        );
+        assert_eq!(partial_content_type(None, false), None);
+        assert!(accepts_partial(ndjson_and_json));
+        assert!(!accepts_partial(Some("text/html")));
+    }
+
+    #[test]
+    fn serve_request_from_accept_uses_json_content_type_for_ndjson_header() {
+        let protocol = full_document_protocol();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+
+        let partial_req = ServeRequest::from_accept(
+            RenderOptions::new("index.html", "/"),
+            Some("application/x-ndjson, application/json"),
+            "",
+        );
+        let partial_res = serve_request(&protocol, &handler, json!({}), &partial_req)
+            .expect("partial response should succeed");
+        assert_eq!(partial_res.content_type(), PARTIAL_JSON_CONTENT_TYPE);
+        assert!(matches!(partial_res, ServeResponse::Json(_)));
+
+        let html_req = ServeRequest::from_accept(
+            RenderOptions::new("index.html", "/"),
+            Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            "",
+        );
+        let html_res = serve_request(&protocol, &handler, json!({}), &html_req)
+            .expect("html response should succeed");
+        assert_eq!(html_res.content_type(), HTML_CONTENT_TYPE);
+        assert!(matches!(html_res, ServeResponse::Html(_)));
     }
 }

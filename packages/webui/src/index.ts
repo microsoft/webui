@@ -404,3 +404,21 @@ export function inspect(protocolData: Buffer): string {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
+
+export {
+  IMMUTABLE_CACHE_CONTROL,
+  PARTIAL_JSON_CONTENT_TYPE,
+  PARTIAL_NDJSON_CONTENT_TYPE,
+  acceptsPartial,
+  createCompressionFilter,
+  isCompressibleContentType,
+  isImmutableAssetPath,
+  partialContentType,
+  setImmutableCacheHeaders,
+} from "./http.js";
+export type {
+  HeaderReadableRequest,
+  HeaderReadableResponse,
+  HeaderWritableResponse,
+  PartialContentTypeOptions,
+} from "./http.js";

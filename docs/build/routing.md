@@ -772,14 +772,34 @@ that response by hand.
 
 | Header | Value | Purpose |
 |--------|-------|---------|
-| `Accept` | `application/x-ndjson, application/json` | Requests NDJSON streaming or JSON partial instead of HTML |
+| `Accept` | `application/json` (default) or `application/x-ndjson, application/json` (with `ndjson()`) | Requests a partial-navigation response instead of HTML |
 | `X-WebUI-Inventory` | Hex bitmask | Component template and style metadata the client already has - server skips re-sending it |
+
+<webui-blockquote appearance="warning" title="Avoid the application/x-ndjson compression trap" icon="⚠️">
+
+`application/x-ndjson` is not in `mime-db`'s default compressible list. Standard
+HTTP compression middleware such as Node/Express `compression()` silently serves
+`application/x-ndjson` responses **uncompressed**, inflating soft-navigation
+wire bytes by 2x to 4x on slower networks.
+
+- For single-record buffered partials (`protocol.renderPartial()`,
+  `Protocol::render_partial()`, or `webui::server::serve_request()`), always
+  return `Content-Type: application/json`, even when the client sends
+  `Accept: application/x-ndjson, application/json`. The `ndjson()` transport
+  accepts `application/json` transparently, and standard middleware compresses
+  `application/json` automatically.
+- Reserve `Content-Type: application/x-ndjson` for genuine multi-record
+  streaming partials (metadata first, deferred `states` records later), and
+  explicitly include `application/x-ndjson` in your compression filter.
+
+</webui-blockquote>
 
 ### Full HTML (initial load)
 
-Without `Accept: application/json`, return the full SSR'd page. The handler
-includes the route chain, template inventory, and CSS list needed for client
-bootstrap. The CSS list contains the matched route chain, not inactive siblings.
+When the request prefers HTML (no partial `Accept` header), return the full
+SSR'd page. The handler includes the route chain, template inventory, and CSS
+list needed for client bootstrap. The CSS list contains the matched route chain,
+not inactive siblings.
 
 ### Partial Navigation
 
@@ -789,7 +809,10 @@ client inventory header, and the state needed by the matched page.
 
 For Rust hosts writing directly to a response writer,
 `Protocol::prepare_partial()` returns a serializable response and `is_match()`
-for status handling. Keep credentials and private data out of render state.
+for status handling. Use `webui::server::partial_content_type(accept, streaming)`
+or `ServeRequest::from_accept()` so buffered single-record partials return
+`application/json` automatically. Keep credentials and private data out of
+render state.
 
 For repeated Rust requests, load one `Protocol`:
 
@@ -824,19 +847,45 @@ const partialJson = protocol.renderPartial(
 
 ### Express Example
 
+Use `partialContentType()`, `createCompressionFilter()`, and
+`setImmutableCacheHeaders()` from `@microsoft/webui` so buffered partials return
+`application/json`, streaming NDJSON partials are compressed, and
+content-addressed static assets (`_webui/packs/` and hashed `cssFiles`) get
+immutable caching:
+
 ```javascript
-import { Protocol } from '@microsoft/webui';
+import compression from 'compression';
+import express from 'express';
+import {
+  Protocol,
+  createCompressionFilter,
+  partialContentType,
+  setImmutableCacheHeaders,
+} from '@microsoft/webui';
 import { readFileSync } from 'node:fs';
 
+const app = express();
 const protocol = new Protocol(
   readFileSync('./dist/protocol.bin'),
   { plugin: 'webui' },
 );
 
+// Compress application/x-ndjson alongside standard mime-db compressible types.
+app.use(compression({
+  filter: createCompressionFilter(compression.filter),
+}));
+
+// Serve _webui/packs/*.json and hashed cssFiles (e.g. [name]-[hash].[ext])
+// with Cache-Control: public, max-age=31536000, immutable.
+app.use(express.static('./dist/public', {
+  setHeaders: setImmutableCacheHeaders,
+}));
+
 app.get('/users/:id', (req, res) => {
   const state = { name: getUser(req.params.id).name };
+  const contentType = partialContentType(req.headers.accept);
 
-  if (req.accepts('json')) {
+  if (contentType) {
     const inv = req.get('X-WebUI-Inventory') ?? '';
     const partialJson = protocol.renderPartial(
       state,
@@ -844,16 +893,45 @@ app.get('/users/:id', (req, res) => {
       req.path,
       inv,
     );
-    res.type('json').send(partialJson);
+    // Single-record buffered partials always return application/json so
+    // standard compression middleware compresses them automatically.
+    res.setHeader('Vary', 'Accept');
+    res.type(contentType).send(partialJson);
   } else {
     const html = protocol.render(state, {
       entry: 'index.html',
       requestPath: req.path,
     });
+    res.setHeader('Vary', 'Accept');
     res.type('html').send(html);
   }
 });
 ```
+
+### Compression and immutable static caching
+
+When a route streams genuine multi-record NDJSON partials (metadata record
+first, deferred `states` records later), pass `{ streaming: true }` to
+`partialContentType(req.headers.accept, { streaming: true })`. It selects
+`application/x-ndjson` only when the client accepted NDJSON and falls back to
+`application/json` for default JSON-only routers. Keep
+`createCompressionFilter(compression.filter)` enabled on Express `compression()`
+(or add `application/x-ndjson` to your reverse proxy's `gzip_types` /
+`brotli_types`) so streamed partials do not go out uncompressed.
+
+For static build assets, build Link-mode CSS with a content hash
+(`--asset-file-name-template "[name]-[hash].[ext]"` or
+`cssFileNameTemplate: "[name]-[hash].[ext]"`) and serve both `_webui/packs/`
+and hashed `cssFiles` with:
+
+```text
+Cache-Control: public, max-age=31536000, immutable
+```
+
+Unhashed CSS files (`[name].[ext]`) and unhashed entry scripts must revalidate
+instead of using `immutable`. See
+[Compression and static caching](/build/integrations/node#compression-and-static-caching)
+in the Node.js guide for Express and `node:http` examples.
 
 ## Security
 
