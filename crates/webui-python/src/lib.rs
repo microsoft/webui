@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,10 +17,14 @@ use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError, Protocol,
-    RenderCapacityHints, RenderOptions, SessionOptions, StreamStep as HandlerStreamStep,
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError, JsonTapeBuf,
+    Protocol, RenderCapacityHints, RenderOptions, SessionOptions, StreamStep as HandlerStreamStep,
     StreamingSession as HandlerStreamingSession, WebUIHandler,
 };
+
+thread_local! {
+    static STATE_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
+}
 
 // PyO3's exception macro uses `Result::expect` inside its one-time type initializer.
 #[allow(clippy::disallowed_methods)]
@@ -319,21 +324,32 @@ impl NativeRenderer {
         input: &JsonInput,
         options: &OwnedRenderOptions,
     ) -> Result<Vec<u8>, BindingError> {
-        let state = serde_json::from_slice::<Value>(input.as_bytes())
-            .map_err(|error| BindingError::state(format!("failed to parse state JSON: {error}")))?;
+        let state_str = input.as_str()?;
         let capacity = self
             .output_capacity_hints
             .load(&options.entry_id, &options.request_path);
-        let mut writer = BytesWriter::with_capacity(capacity);
-        self.handler
-            .render(&self.protocol, &state, &options.borrowed(), &mut writer)
-            .map_err(render_binding_error)?;
-        self.output_capacity_hints.store(
-            &options.entry_id,
-            &options.request_path,
-            writer.bytes.len(),
-        );
-        Ok(writer.bytes)
+        STATE_TAPE_BUF.with(|cell| {
+            let mut tape_buf = cell.borrow_mut();
+            let result = match tape_buf.parse(state_str) {
+                Ok(tape) => {
+                    let mut writer = BytesWriter::with_capacity(capacity);
+                    self.handler
+                        .render(&self.protocol, &tape, &options.borrowed(), &mut writer)
+                        .map_err(render_binding_error)?;
+                    self.output_capacity_hints.store(
+                        &options.entry_id,
+                        &options.request_path,
+                        writer.bytes.len(),
+                    );
+                    Ok(writer.bytes)
+                }
+                Err(error) => Err(BindingError::state(format!(
+                    "failed to parse state JSON: {error}"
+                ))),
+            };
+            tape_buf.shrink_if_oversized();
+            result
+        })
     }
 }
 

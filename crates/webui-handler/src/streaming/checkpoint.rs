@@ -550,7 +550,7 @@ impl WebUIHandler {
         boundary_id: usize,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        if !context.state.is_object() {
+        if context.state.as_object().is_none() {
             return Err(super::error::state_update_type_error());
         }
         // The plan is moved out for the duration of the write so the record can

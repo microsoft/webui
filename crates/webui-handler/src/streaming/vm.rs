@@ -1291,7 +1291,7 @@ impl ContinuationVm {
         context.writer.write("<")?;
         context.writer.write(&tag)?;
         if let Some(plugin) = context.plugin.as_ref() {
-            plugin.write_route_component_state(context.state, context.writer)?;
+            plugin.write_route_component_state_ref(context.state, context.writer)?;
         }
         write_interaction_marker(&tag, context)?;
         prepare_generated_streaming_root(&tag, context)?;

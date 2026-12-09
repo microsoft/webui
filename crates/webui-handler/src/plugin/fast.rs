@@ -7,10 +7,10 @@
 //! owns behavior shared by both versions and keeps the original `plugin::fast`
 //! public path available.
 
-use crate::{ResponseWriter, Result};
+use crate::{format_plain_json_scalar, ResponseWriter, Result, ScalarBuffer};
 use serde_json::Value;
-use std::borrow::Cow;
 use webui_protocol::attrs::camel_to_kebab;
+use webui_state::{StateKind, StateRef, StateSource};
 
 pub use super::fast_v2::FastV2HydrationPlugin;
 
@@ -28,29 +28,45 @@ pub(crate) fn write_route_component_state(
     state: &Value,
     writer: &mut dyn ResponseWriter,
 ) -> Result<()> {
-    let map = match state.as_object() {
-        Some(map) => map,
-        None => return Ok(()),
+    write_route_component_state_ref(state.as_state_ref(), writer)
+}
+
+pub(crate) fn write_route_component_state_ref(
+    state: StateRef<'_>,
+    writer: &mut dyn ResponseWriter,
+) -> Result<()> {
+    let Some(obj) = state.as_object() else {
+        return Ok(());
     };
 
-    for (key, value) in map {
-        let value = match value {
-            Value::String(value) => Cow::Borrowed(value.as_str()),
-            Value::Number(value) => Cow::Owned(value.to_string()),
-            Value::Bool(true) => Cow::Borrowed("true"),
-            Value::Bool(false) => Cow::Borrowed("false"),
-            _ => continue,
+    let mut result = Ok(());
+    obj.for_each_entry(&mut |key, value| {
+        if result.is_err() {
+            return;
+        }
+        let mut scalar = ScalarBuffer::new();
+        let text = match value.kind() {
+            StateKind::Str(s) => s,
+            StateKind::Int(_) | StateKind::Uint(_) | StateKind::Float(_) | StateKind::Bool(_) => {
+                let Some(formatted) = format_plain_json_scalar(&mut scalar, value) else {
+                    return;
+                };
+                formatted
+            }
+            _ => return,
         };
 
         let attr_name = camel_to_kebab(key);
-        writer.write(" ")?;
-        writer.write(&attr_name)?;
-        writer.write("=\"")?;
-        crate::route_renderer::write_escaped_state_attr(writer, value.as_ref())?;
-        writer.write("\"")?;
-    }
+        result = (|| {
+            writer.write(" ")?;
+            writer.write(&attr_name)?;
+            writer.write("=\"")?;
+            crate::route_renderer::write_escaped_state_attr(writer, text)?;
+            writer.write("\"")
+        })();
+    });
 
-    Ok(())
+    result
 }
 
 #[cfg(test)]

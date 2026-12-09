@@ -27,8 +27,8 @@ use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, Protocol, RenderOptions,
-    SessionOptions, StreamStep, StreamingSession, WebUIHandler,
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, JsonTapeBuf, Protocol,
+    RenderOptions, SessionOptions, StreamStep, StreamingSession, WebUIHandler,
 };
 
 mod render_capacity;
@@ -63,6 +63,8 @@ pub struct webui_render_options_t {
 thread_local! {
     /// Stores the last error message for the current thread.
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+    /// Reusable flat JSON tape buffer for zero-BTreeMap FFI rendering.
+    static STATE_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
 }
 
 /// Record an error message so that `webui_last_error()` can return it.
@@ -535,14 +537,6 @@ unsafe fn render_decoded_protocol(
         }
     };
 
-    let data: Value = match serde_json::from_str(data_str) {
-        Ok(d) => d,
-        Err(e) => {
-            set_last_error(format!("failed to parse data JSON: {e}"));
-            return None;
-        }
-    };
-
     // Render
     let mut options = RenderOptions::new(entry_str, path_str);
     let nonce = if raw_options.nonce.is_null() {
@@ -568,22 +562,37 @@ unsafe fn render_decoded_protocol(
     } else {
         0
     };
-    let mut writer = StringResponseWriter::with_capacity(capacity);
-    match context
-        .handler
-        .render(&protocol_context.protocol, &data, &options, &mut writer)
-    {
-        Ok(_) => {
-            protocol_context
-                .render_capacity
-                .record(writer.content.len());
-            Some(writer.content)
-        }
-        Err(e) => {
-            set_last_error(format!("render failed: {e}"));
-            None
-        }
-    }
+    STATE_TAPE_BUF.with(|cell| {
+        let mut tape_buf = cell.borrow_mut();
+        let outcome = match tape_buf.parse(data_str) {
+            Ok(tape) => {
+                let mut writer = StringResponseWriter::with_capacity(capacity);
+                match context.handler.render(
+                    &protocol_context.protocol,
+                    &tape,
+                    &options,
+                    &mut writer,
+                ) {
+                    Ok(_) => {
+                        protocol_context
+                            .render_capacity
+                            .record(writer.content.len());
+                        Some(writer.content)
+                    }
+                    Err(e) => {
+                        set_last_error(format!("render failed: {e}"));
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                set_last_error(format!("failed to parse data JSON: {e}"));
+                None
+            }
+        };
+        tape_buf.shrink_if_oversized();
+        outcome
+    })
 }
 
 // ---------------------------------------------------------------------------

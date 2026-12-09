@@ -3,7 +3,9 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use serde_json::json;
 use std::hint::black_box;
-use webui_state::find_value_by_dotted_path;
+use webui_state::{
+    find_state_by_dotted_path, find_value_by_dotted_path, JsonTapeBuf, OwnedJsonTape, WebUIState,
+};
 
 fn state_path_depth_bench(c: &mut Criterion) {
     let mut group = c.benchmark_group("state_path_depth");
@@ -231,6 +233,98 @@ fn state_loop_simulation_bench(c: &mut Criterion) {
     group.finish();
 }
 
+#[derive(WebUIState)]
+struct BenchProfile {
+    name: &'static str,
+}
+
+#[derive(WebUIState)]
+struct BenchUser {
+    profile: BenchProfile,
+}
+
+#[derive(WebUIState)]
+struct BenchRoot {
+    user: BenchUser,
+    items: Vec<i64>,
+}
+
+fn state_source_comparison_bench(c: &mut Criterion) {
+    let mut group = c.benchmark_group("state_source_comparison");
+
+    let json_str = r#"{"user":{"profile":{"name":"Alice"}},"items":[1,2,3,4,5,6,7,8,9,10]}"#;
+    let value: serde_json::Value = serde_json::from_str(json_str).expect("valid json");
+    let owned_tape = OwnedJsonTape::parse_str(json_str).expect("valid tape");
+    let tape = owned_tape.as_tape();
+    let typed = BenchRoot {
+        user: BenchUser {
+            profile: BenchProfile { name: "Alice" },
+        },
+        items: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    };
+
+    group.bench_function("depth3_value_owned", |b| {
+        b.iter(|| find_value_by_dotted_path(black_box("user.profile.name"), black_box(&value)));
+    });
+    group.bench_function("depth3_value_state_ref", |b| {
+        b.iter(|| find_state_by_dotted_path(black_box("user.profile.name"), black_box(&value)));
+    });
+    group.bench_function("depth3_tape_state_ref", |b| {
+        b.iter(|| find_state_by_dotted_path(black_box("user.profile.name"), black_box(&tape)));
+    });
+    group.bench_function("depth3_derived_struct", |b| {
+        b.iter(|| find_state_by_dotted_path(black_box("user.profile.name"), black_box(&typed)));
+    });
+
+    group.bench_function("length_value_state_ref", |b| {
+        b.iter(|| find_state_by_dotted_path(black_box("items.length"), black_box(&value)));
+    });
+    group.bench_function("length_tape_state_ref", |b| {
+        b.iter(|| find_state_by_dotted_path(black_box("items.length"), black_box(&tape)));
+    });
+    group.bench_function("length_derived_struct", |b| {
+        b.iter(|| find_state_by_dotted_path(black_box("items.length"), black_box(&typed)));
+    });
+
+    // Large JSON parse comparison (~70 KB, 100 contacts-like objects)
+    let large_items: Vec<serde_json::Value> = (0..100)
+        .map(|i| {
+            json!({
+                "id": i,
+                "firstName": "Sarah",
+                "lastName": "Chen",
+                "email": format!("sarah.chen.{i}@example.com"),
+                "phone": "+1 (555) 111-2222",
+                "company": "Contoso Ltd",
+                "group": "Work",
+                "favorite": i % 3 == 0,
+                "initials": "SC",
+                "avatarColor": "#4A90D9",
+                "notes": format!("Contact note for record {i}"),
+                "address": "100 Main St, Seattle, WA 98101"
+            })
+        })
+        .collect();
+    let large_json = serde_json::to_string(&json!({ "contacts": large_items })).expect("serialize");
+
+    group.bench_function("parse_100_records_serde_value", |b| {
+        b.iter(|| {
+            let v: serde_json::Value =
+                serde_json::from_str(black_box(&large_json)).expect("parse value");
+            black_box(v);
+        });
+    });
+    group.bench_function("parse_100_records_json_tape_reuse", |b| {
+        let mut buf = JsonTapeBuf::new();
+        b.iter(|| {
+            let t = buf.parse(black_box(&large_json)).expect("parse tape");
+            black_box(t);
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     state_path_depth_bench,
@@ -238,6 +332,7 @@ criterion_group!(
     state_length_property_bench,
     state_missing_paths_bench,
     state_large_object_bench,
-    state_loop_simulation_bench
+    state_loop_simulation_bench,
+    state_source_comparison_bench
 );
 criterion_main!(benches);

@@ -6,21 +6,26 @@
 use crate::error::WasmError;
 use js_sys::{Function, Object, Reflect, Uint8Array};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError,
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError, JsonTapeBuf,
     Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions, ResponseWriter,
-    SessionOptions, StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession,
-    WebUIHandler,
+    SessionOptions, StateSource, StreamStep as HandlerStreamStep,
+    StreamingSession as HandlerStreamingSession, WebUIHandler,
 };
 #[cfg(test)]
 use webui_protocol::WebUIProtocol;
 
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
+
+thread_local! {
+    static STATE_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
+}
 
 webui_handler::define_string_response_writer!(StringWriter, content);
 
@@ -142,9 +147,7 @@ impl Protocol {
     pub fn render(&self, state_json: &str, options: Option<Object>) -> Result<String, JsValue> {
         let options =
             parse_render_options(options).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let state =
-            parse_state_json(state_json).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        self.render_value(&state, &options)
+        self.render_json(state_json, &options)
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
@@ -158,9 +161,22 @@ impl Protocol {
     ) -> Result<(), JsValue> {
         let options =
             parse_render_options(options).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let state =
-            parse_state_json(state_json).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        render_protocol_to_callback_value(&self.handler, &self.inner, &state, &options, on_chunk)
+        STATE_TAPE_BUF
+            .with(|cell| {
+                let mut tape_buf = cell.borrow_mut();
+                let result = match tape_buf.parse(state_json) {
+                    Ok(tape) => render_protocol_to_callback_value(
+                        &self.handler,
+                        &self.inner,
+                        &tape,
+                        &options,
+                        on_chunk,
+                    ),
+                    Err(error) => Err(WasmError::State(error.to_string())),
+                };
+                tape_buf.shrink_if_oversized();
+                result
+            })
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
@@ -402,7 +418,6 @@ pub(crate) fn render_protocol_to_string(
     request_path: &str,
     plugin: Option<HandlerPluginKind>,
 ) -> Result<String, WasmError> {
-    let state = parse_state_json(state_json)?;
     let options = WasmRenderOptions {
         entry: entry.to_string(),
         request_path: request_path.to_string(),
@@ -412,17 +427,33 @@ pub(crate) fn render_protocol_to_string(
         handler: Arc::new(create_handler(plugin)),
         output_capacity_hints: RenderCapacityHints::new(),
     };
-    protocol.render_value(&state, &options)
+    protocol.render_json(state_json, &options)
 }
 
 fn parse_state_json(state_json: &str) -> Result<Value, WasmError> {
-    serde_json::from_str(state_json).map_err(WasmError::State)
+    serde_json::from_str(state_json).map_err(|error| WasmError::State(error.to_string()))
 }
 
 impl Protocol {
-    fn render_value(
+    fn render_json(
         &self,
-        state: &Value,
+        state_json: &str,
+        options: &WasmRenderOptions,
+    ) -> Result<String, WasmError> {
+        STATE_TAPE_BUF.with(|cell| {
+            let mut tape_buf = cell.borrow_mut();
+            let result = match tape_buf.parse(state_json) {
+                Ok(tape) => self.render_state(&tape, options),
+                Err(error) => Err(WasmError::State(error.to_string())),
+            };
+            tape_buf.shrink_if_oversized();
+            result
+        })
+    }
+
+    fn render_state<S: StateSource + ?Sized>(
+        &self,
+        state: &S,
         options: &WasmRenderOptions,
     ) -> Result<String, WasmError> {
         let capacity = self
@@ -444,10 +475,10 @@ impl Protocol {
     }
 }
 
-fn render_protocol_to_callback_value(
+fn render_protocol_to_callback_value<S: StateSource + ?Sized>(
     handler: &WebUIHandler,
     protocol: &HandlerProtocol,
-    state: &Value,
+    state: &S,
     options: &WasmRenderOptions,
     on_chunk: &Function,
 ) -> Result<(), WasmError> {

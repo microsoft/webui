@@ -147,6 +147,24 @@ pub trait HandlerPlugin: Send {
         Ok(())
     }
 
+    /// Zero-copy [`webui_state::StateRef`] counterpart to
+    /// [`HandlerPlugin::write_route_component_state`].
+    ///
+    /// Plugins that read route component state should override this to avoid
+    /// materializing a `serde_json::Value` when rendering from a [`webui_state::JsonTape`]
+    /// or `#[derive(WebUIState)]` struct.
+    fn write_route_component_state_ref(
+        &self,
+        state: webui_state::StateRef<'_>,
+        writer: &mut dyn ResponseWriter,
+    ) -> Result<()> {
+        if !self.reads_route_component_state() {
+            return Ok(());
+        }
+        let owned = state.to_value();
+        self.write_route_component_state(&owned, writer)
+    }
+
     /// Emit component templates collected during SSR.  The default emits
     /// each template as-is (suitable for FAST `<f-template>` tags).  The
     /// WebUI split-payload path uses [`HandlerPlugin::collect_template_payloads`]

@@ -691,7 +691,8 @@ impl SessionCore {
             ..
         } = call;
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
-        let state_inject = crate::StateInject::resolve(state)?;
+        let state_ref = webui_state::StateSource::as_state_ref(state);
+        let state_inject = crate::StateInject::resolve(state_ref)?;
         let progress = self.streaming.take().ok_or_else(missing_progress_error)?;
         let mut streaming =
             StreamingRenderState::from_progress(progress, protocol.component_reachability());
@@ -702,7 +703,7 @@ impl SessionCore {
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
-            state,
+            state: state_ref,
             writer,
             local_vars: std::mem::take(&mut self.local_vars),
             local_borrowed_vars: super::super::BorrowedScope::default(),

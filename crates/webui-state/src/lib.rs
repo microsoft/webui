@@ -1,27 +1,116 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-extern crate serde_json;
+mod source;
+mod tape;
 
 use std::borrow::Cow;
 
 use serde_json::Value;
 
-/// Objects with at most this many members are searched by direct comparison.
+pub use source::{
+    float_equals_i64, float_equals_u64, StateArrayIter, StateArrayRef, StateKind, StateObject,
+    StateObjectRef, StateRef, StateSeq, StateSource,
+};
+pub use tape::{JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError, MAX_RETAINED_TAPE_BYTES};
+#[cfg(feature = "derive")]
+pub use webui_state_derive::WebUIState;
+
+#[cfg(test)]
+use source::LINEAR_MEMBER_LOOKUP_MAX;
+use source::{json_object_member, StateRefRepr};
+
+/// Finds a value in any [`StateSource`] by dotted path, returning a zero-copy
+/// [`StateRef`] with zero heap allocations (including for synthetic `.length`).
+#[must_use]
+#[inline]
+pub fn find_state_by_dotted_path<'a, S: StateSource + ?Sized>(
+    path: &str,
+    state: &'a S,
+) -> Option<StateRef<'a>> {
+    find_in_state_ref(path, state.as_state_ref())
+}
+
+/// Finds a value starting from a [`StateRef`] by dotted path without allocating.
 ///
-/// State objects reached from templates are usually small records (list items,
-/// nested settings). Comparing a handful of keys is cheaper than hashing the
-/// lookup key, which is what an order-preserving `serde_json::Map` does.
-const LINEAR_MEMBER_LOOKUP_MAX: usize = 8;
+/// Dispatches once on the backing container representation so `serde_json::Value`
+/// paths stay on `&Value` (8 bytes) and `JsonTape` paths stay on `u32` node indices
+/// (4 bytes) across all path segments, converting to `StateRef` only once at the leaf.
+#[must_use]
+#[inline]
+pub fn find_in_state_ref<'a>(path: &str, current: StateRef<'a>) -> Option<StateRef<'a>> {
+    match current.0 {
+        StateRefRepr::JsonObject(map) => find_in_json_map(path, map),
+        StateRefRepr::TapeObject(obj) => obj.lookup_dotted_path(path),
+        StateRefRepr::DynObject(obj) => find_in_dyn_object(path, obj),
+        StateRefRepr::JsonArray(arr) => {
+            (path.split('.').next() == Some("length")).then(|| StateRef::uint(arr.len() as u64))
+        }
+        StateRefRepr::TapeArray(arr) => {
+            (path.split('.').next() == Some("length")).then(|| StateRef::uint(arr.len() as u64))
+        }
+        StateRefRepr::DynArray(arr) => (path.split('.').next() == Some("length"))
+            .then(|| StateRef::uint(arr.state_len() as u64)),
+        StateRefRepr::Str(s) => {
+            (path.split('.').next() == Some("length")).then(|| StateRef::uint(s.len() as u64))
+        }
+        _ => None,
+    }
+}
 
 #[inline]
-fn object_member<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
-    if map.len() <= LINEAR_MEMBER_LOOKUP_MAX {
-        return map
-            .iter()
-            .find_map(|(name, value)| (name == key).then_some(value));
+fn find_in_json_map<'a>(
+    path: &str,
+    map: &'a serde_json::Map<String, Value>,
+) -> Option<StateRef<'a>> {
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut current: &Value = json_object_member(map, first)?;
+    for part in parts {
+        match current {
+            Value::Object(inner) => {
+                current = json_object_member(inner, part)?;
+            }
+            Value::Array(arr) if part == "length" => {
+                return Some(StateRef::uint(arr.len() as u64));
+            }
+            Value::String(s) if part == "length" => {
+                return Some(StateRef::uint(s.len() as u64));
+            }
+            _ => return None,
+        }
     }
-    map.get(key)
+    Some(StateRef::from_json_value(current))
+}
+
+#[inline]
+fn find_in_dyn_object<'a>(path: &str, obj: &'a dyn StateObject) -> Option<StateRef<'a>> {
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut current = obj.state_get(first)?;
+    for part in parts {
+        match current.0 {
+            StateRefRepr::DynObject(inner) => current = inner.state_get(part)?,
+            StateRefRepr::JsonObject(map) => {
+                current = StateRef::from_json_value(json_object_member(map, part)?);
+            }
+            StateRefRepr::TapeObject(tape_obj) => current = tape_obj.get(part)?,
+            StateRefRepr::DynArray(arr) if part == "length" => {
+                return Some(StateRef::uint(arr.state_len() as u64));
+            }
+            StateRefRepr::JsonArray(arr) if part == "length" => {
+                return Some(StateRef::uint(arr.len() as u64));
+            }
+            StateRefRepr::TapeArray(arr) if part == "length" => {
+                return Some(StateRef::uint(arr.len() as u64));
+            }
+            StateRefRepr::Str(s) if part == "length" => {
+                return Some(StateRef::uint(s.len() as u64));
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
 }
 
 /// Finds a value in a JSON object by dotted path and returns a borrowed value when possible.
@@ -36,7 +125,7 @@ pub fn find_value_by_dotted_path_ref<'a>(path: &str, state: &'a Value) -> Option
     for part in path.split('.') {
         match current_value {
             Value::Object(map) => {
-                current_value = object_member(map, part)?;
+                current_value = json_object_member(map, part)?;
             }
             Value::Array(arr) if part == "length" => {
                 return Some(Cow::Owned(Value::Number(serde_json::Number::from(
@@ -374,5 +463,224 @@ mod tests {
 
         assert!(matches!(value, std::borrow::Cow::Owned(_)));
         assert_eq!(value.as_ref(), &Value::Number(serde_json::Number::from(3)));
+    }
+
+    #[test]
+    fn state_ref_is_compact_and_copy() {
+        assert_eq!(std::mem::size_of::<StateRef<'_>>(), 24);
+        assert_eq!(std::mem::size_of::<Option<StateRef<'_>>>(), 24);
+    }
+
+    #[test]
+    fn tape_matches_serde_json_on_numbers_strings_and_escapes() {
+        let inputs = [
+            "null",
+            "true",
+            "false",
+            "0",
+            "-0",
+            "42",
+            "-42",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "18446744073709551615",
+            "18446744073709551616",
+            "1.25",
+            "-0.5e-3",
+            "1e20",
+            r#""plain ascii string longer than eight bytes!""#,
+            r#""hello\n\"world\"\\\/\b\f\r\t\u0041\ud83d\ude42""#,
+            r#"{"a":1,"b":[true,false,null,"x",{"nested":"ok"}]}"#,
+            r#"{"emoji":"A\ud83d\ude42"}"#,
+        ];
+        let mut buf = JsonTapeBuf::new();
+        for json in inputs {
+            let expected: Value = serde_json::from_str(json).expect("valid serde_json fixture");
+            let tape = buf.parse(json).expect("valid tape fixture");
+            assert!(
+                tape.root().json_equals(expected.as_state_ref()),
+                "json_equals mismatch for {json}"
+            );
+            assert!(
+                tape.root()
+                    .to_value()
+                    .as_state_ref()
+                    .json_equals(expected.as_state_ref()),
+                "to_value mismatch for {json}"
+            );
+            let reparsed: Value =
+                serde_json::from_str(&serde_json::to_string(&tape.root()).expect("serialize tape"))
+                    .expect("reparse serialized tape");
+            assert!(
+                reparsed.as_state_ref().json_equals(expected.as_state_ref()),
+                "serialization round-trip mismatch for {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn tape_zero_copy_borrows_unescaped_strings_and_tracks_compact_spans() {
+        let compact = r#"{"user":{"name":"Alice","bio":"escaped\nline"},"items":[1,2,3]}"#;
+        let mut buf = JsonTapeBuf::new();
+        let tape = buf.parse(compact).expect("parse compact");
+
+        let name = find_state_by_dotted_path("user.name", &tape)
+            .and_then(StateRef::as_str)
+            .expect("name");
+        assert_eq!(name, "Alice");
+        // Verify pointer borrows straight out of `compact`.
+        let base = compact.as_ptr() as usize;
+        let end = base + compact.len();
+        let ptr = name.as_ptr() as usize;
+        assert!(
+            ptr >= base && ptr < end,
+            "unescaped string must borrow input"
+        );
+
+        let bio = find_state_by_dotted_path("user.bio", &tape)
+            .and_then(StateRef::as_str)
+            .expect("bio");
+        assert_eq!(bio, "escaped\nline");
+
+        assert_eq!(tape.root().compact_raw_json(), Some(compact));
+        let root_obj = tape.root().as_object().expect("root object");
+        assert_eq!(root_obj.get_compact_raw_json("items"), Some("[1,2,3]"));
+        assert!(!root_obj.has_webui_key());
+
+        let pretty = "{\n  \"user\": { \"name\": \"Alice\" }\n}";
+        let tape_pretty = buf.parse(pretty).expect("parse pretty");
+        assert_eq!(tape_pretty.root().compact_raw_json(), None);
+        assert_eq!(
+            find_state_by_dotted_path("user.name", &tape_pretty).and_then(StateRef::as_str),
+            Some("Alice")
+        );
+    }
+
+    #[test]
+    fn tape_handles_duplicate_keys_last_wins_for_small_and_large_objects() {
+        let mut buf = JsonTapeBuf::new();
+
+        // Small object (linear scan)
+        let small = r#"{"a":1,"b":2,"a":3,"$webui":{"headEnd":"<!--x-->"}}"#;
+        let tape = buf.parse(small).expect("parse small dup");
+        let obj = tape.root().as_object().expect("obj");
+        assert_eq!(obj.len(), 3);
+        assert!(obj.has_webui_key());
+        assert_eq!(obj.compact_raw_json(), None);
+        assert_eq!(obj.get("a").and_then(StateRef::as_u64), Some(3));
+        assert_eq!(obj.get("b").and_then(StateRef::as_u64), Some(2));
+
+        // Large object (indexed hash table > 16 members)
+        let mut entries = Vec::new();
+        for i in 0..40 {
+            entries.push(format!(r#""key_{i}":{i}"#));
+        }
+        entries.push(r#""key_5":500"#.to_string());
+        entries.push(r#""key_39":3900"#.to_string());
+        let large = format!("{{{}}}", entries.join(","));
+        let tape_large = buf.parse(&large).expect("parse large dup");
+        let obj_large = tape_large.root().as_object().expect("large obj");
+        assert_eq!(obj_large.len(), 40);
+        assert_eq!(obj_large.compact_raw_json(), None);
+        assert_eq!(obj_large.get("key_5").and_then(StateRef::as_u64), Some(500));
+        assert_eq!(
+            obj_large.get("key_39").and_then(StateRef::as_u64),
+            Some(3900)
+        );
+        assert_eq!(obj_large.get("key_20").and_then(StateRef::as_u64), Some(20));
+        assert!(obj_large.get("missing").is_none());
+    }
+
+    #[test]
+    fn tape_rejects_malformed_json_and_deep_nesting() {
+        let invalid = [
+            "",
+            "   ",
+            "{",
+            "[1,]",
+            r#"{"a":1,}"#,
+            r#"{"a" 1}"#,
+            "[1 2]",
+            "01",
+            "-01",
+            "1.",
+            "1e",
+            "1e+",
+            "1e309",
+            "-1e309",
+            "\"unterminated",
+            "\"bad\nnewline\"",
+            "\"bad\\x20\"",
+            "\"\\uD800\"",
+            "\"\\uDC00\"",
+            "\"\\uD800\\u0041\"",
+            "{} trailing",
+            "tru",
+            "fals",
+            "nul",
+        ];
+        let mut buf = JsonTapeBuf::new();
+        for bad in invalid {
+            assert!(buf.parse(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        let too_deep = format!("{}{}", "[".repeat(129), "]".repeat(129));
+        assert!(matches!(
+            buf.parse(&too_deep),
+            Err(TapeError::NestingLimitExceeded { .. })
+        ));
+        let ok_deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert!(buf.parse(&ok_deep).is_ok());
+    }
+
+    #[test]
+    fn tape_utf8_string_length_and_array_length_match_value() {
+        let json = r#"{"text":"A🙂","items":[10,20,30]}"#;
+        let mut buf = JsonTapeBuf::new();
+        let tape = buf.parse(json).expect("parse");
+        assert_eq!(
+            find_state_by_dotted_path("text.length", &tape).and_then(StateRef::as_u64),
+            Some(5)
+        );
+        assert_eq!(
+            find_state_by_dotted_path("items.length", &tape).and_then(StateRef::as_u64),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn owned_tape_and_buf_shrink_if_oversized() {
+        let json = r#"{"title":"Cached","count":7}"#;
+        let owned = OwnedJsonTape::from_string(json.to_string()).expect("owned");
+        let tape = owned.as_tape();
+        assert_eq!(
+            find_state_by_dotted_path("title", &tape).and_then(StateRef::as_str),
+            Some("Cached")
+        );
+        assert!(owned.heap_bytes() >= json.len());
+
+        let mut buf = JsonTapeBuf::new();
+        let huge = format!(
+            "[{}]",
+            std::iter::repeat_n("1", 400_000)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let _ = buf.parse(&huge).expect("parse huge");
+        assert!(buf.retained_bytes() > MAX_RETAINED_TAPE_BYTES);
+        buf.shrink_if_oversized();
+        assert_eq!(buf.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn state_ref_numeric_equality_preserves_int_float_precision() {
+        let exact_2_53_plus_1: u64 = 9_007_199_254_740_993;
+        let float_2_53: f64 = 9_007_199_254_740_992.0;
+        assert!(!StateRef::uint(exact_2_53_plus_1).json_equals(StateRef::float(float_2_53)));
+        assert!(StateRef::uint(9_007_199_254_740_992).json_equals(StateRef::float(float_2_53)));
+        assert!(StateRef::int(42).json_equals(StateRef::float(42.0)));
+        assert!(StateRef::uint(0).json_equals(StateRef::float(-0.0)));
+        assert!(!StateRef::int(-1).json_equals(StateRef::uint(1)));
+        assert!(!StateRef::uint(u64::MAX).json_equals(StateRef::float(18446744073709551616.0)));
     }
 }

@@ -194,7 +194,9 @@ Compiler APIs from `@microsoft/webui/build.js`:
 |-------|------|---------|-------------|
 | `entry` | `string` | `"index.html"` | Fragment ID to start rendering from |
 | `requestPath` | `string` | `"/"` | URL path to match routes against |
-`state` accepts either an object (auto-serialized) or a pre-stringified JSON string.
+`state` accepts a JavaScript object (auto-serialized), a pre-stringified JSON
+string, or a UTF-8 `Buffer` / `Uint8Array` (borrowed zero-copy across N-API into
+a flat JSON tape).
 
 ### ProtocolOptions
 

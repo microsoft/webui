@@ -27,9 +27,10 @@
 //! protocol.renderStream(state, 'index.html', '/', (chunk) => process.stdout.write(chunk));
 //! ```
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
-use napi::bindgen_prelude::{Buffer, Either, External, Function};
+use napi::bindgen_prelude::{Buffer, BufferSlice, Either, External, Function};
 use napi::Error as NapiError;
 use napi_derive::napi;
 use serde_json::Value;
@@ -37,14 +38,42 @@ use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError,
-    Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions, ResponseWriter,
-    SessionOptions, StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession,
-    WebUIHandler,
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError, JsonTapeBuf,
+    OwnedJsonTape, Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions, ResponseWriter,
+    SessionOptions, StateSource, StreamStep as HandlerStreamStep,
+    StreamingSession as HandlerStreamingSession, WebUIHandler,
 };
 use webui_protocol::WebUIProtocol;
 
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
+
+thread_local! {
+    static STATE_TAPE_BUF: RefCell<JsonTapeBuf> = const { RefCell::new(JsonTapeBuf::new()) };
+}
+
+fn with_parsed_tape<R>(
+    state_json: &str,
+    f: impl FnOnce(&webui_handler::JsonTape<'_>) -> napi::Result<R>,
+) -> napi::Result<R> {
+    STATE_TAPE_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let result = match buf.parse(state_json) {
+            Ok(tape) => f(&tape),
+            Err(error) => Err(NapiError::from_reason(format!("State JSON error: {error}"))),
+        };
+        buf.shrink_if_oversized();
+        result
+    })
+}
+
+fn borrow_utf8_input<'a>(input: &'a Either<String, BufferSlice<'a>>) -> napi::Result<&'a str> {
+    match input {
+        Either::A(text) => Ok(text.as_str()),
+        Either::B(bytes) => std::str::from_utf8(bytes.as_ref()).map_err(|error| {
+            NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
+        }),
+    }
+}
 
 /// Inspect protocol bytes and return a JSON representation.
 #[napi]
@@ -82,69 +111,83 @@ impl Protocol {
         })
     }
 
-    /// Render from an existing JSON string into a UTF-8 Node.js buffer.
+    /// Render from an existing JSON string or zero-copy UTF-8 Buffer into a UTF-8 Node.js buffer.
     #[napi]
     pub fn render(
         &self,
-        state_json: String,
+        state_json: Either<String, BufferSlice<'_>>,
         entry: String,
         request_path: String,
     ) -> napi::Result<Buffer> {
-        let state = parse_state_json(&state_json)?;
+        let state_str = borrow_utf8_input(&state_json)?;
         let options = RenderOptions::new(&entry, &request_path);
-        self.render_buffer(&state, &options)
+        with_parsed_tape(state_str, |tape| self.render_buffer(tape, &options))
     }
 
-    /// Parse and retain an immutable, process-local state snapshot.
+    /// Parse and retain an immutable, process-local flat JSON tape snapshot.
     ///
-    /// The returned N-API external owns the parsed state until its JavaScript
+    /// The returned N-API external owns the compact tape until its JavaScript
     /// handle is garbage-collected.
     #[napi]
-    pub fn prepare_state(&self, state_json: String) -> napi::Result<External<Value>> {
-        let size_hint = state_json.len().saturating_mul(2);
-        Ok(External::new_with_size_hint(
-            parse_state_json(&state_json)?,
-            size_hint,
-        ))
+    pub fn prepare_state(
+        &self,
+        state_json: Either<String, BufferSlice<'_>>,
+    ) -> napi::Result<External<OwnedJsonTape>> {
+        let tape = match state_json {
+            Either::A(text) => OwnedJsonTape::from_string(text),
+            Either::B(bytes) => {
+                let text = std::str::from_utf8(bytes.as_ref()).map_err(|error| {
+                    NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
+                })?;
+                OwnedJsonTape::parse_str(text)
+            }
+        }
+        .map_err(|error| NapiError::from_reason(format!("State JSON error: {error}")))?;
+        let size_hint = tape.heap_bytes();
+        Ok(External::new_with_size_hint(tape, size_hint))
     }
 
     /// Render an immutable state snapshot prepared by this process.
     #[napi]
     pub fn render_prepared(
         &self,
-        state: &External<Value>,
+        state: &External<OwnedJsonTape>,
         entry: String,
         request_path: String,
     ) -> napi::Result<Buffer> {
         let options = RenderOptions::new(&entry, &request_path);
-        self.render_buffer(state.as_ref(), &options)
+        let tape = state.as_tape();
+        self.render_buffer(&tape, &options)
     }
 
-    /// Stream an existing JSON string in bounded chunks.
+    /// Stream an existing JSON string or UTF-8 Buffer in bounded chunks.
     #[napi]
     pub fn render_stream(
         &self,
-        state_json: String,
+        state_json: Either<String, BufferSlice<'_>>,
         entry: String,
         request_path: String,
         on_chunk: Function<String>,
     ) -> napi::Result<()> {
-        let state = parse_state_json(&state_json)?;
+        let state_str = borrow_utf8_input(&state_json)?;
         let options = RenderOptions::new(&entry, &request_path);
-        render_to_callback(&self.handler, &self.inner, &state, &options, &on_chunk)
+        with_parsed_tape(state_str, |tape| {
+            render_to_callback(&self.handler, &self.inner, tape, &options, &on_chunk)
+        })
     }
 
     /// Produce a complete partial-navigation response.
     #[napi]
     pub fn render_partial(
         &self,
-        state_json: String,
+        state_json: Either<String, BufferSlice<'_>>,
         entry_id: String,
         request_path: String,
         inventory_hex: String,
     ) -> napi::Result<String> {
+        let state_str = borrow_utf8_input(&state_json)?;
         self.inner
-            .render_partial_json(&state_json, &entry_id, &request_path, &inventory_hex)
+            .render_partial_json(state_str, &entry_id, &request_path, &inventory_hex)
             .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
     }
 
@@ -200,7 +243,11 @@ impl Protocol {
 }
 
 impl Protocol {
-    fn render_buffer(&self, state: &Value, options: &RenderOptions<'_>) -> napi::Result<Buffer> {
+    fn render_buffer<S: StateSource + ?Sized>(
+        &self,
+        state: &S,
+        options: &RenderOptions<'_>,
+    ) -> napi::Result<Buffer> {
         let capacity = self
             .output_capacity_hints
             .load(options.entry_id, options.request_path);
@@ -412,10 +459,10 @@ fn unknown_plugin(plugin: &str) -> NapiError {
 
 webui_handler::define_string_response_writer!(BufferedWriter, output);
 
-fn render_to_string(
+fn render_to_string<S: StateSource + ?Sized>(
     handler: &WebUIHandler,
     protocol: &HandlerProtocol,
-    state: &Value,
+    state: &S,
     options: &RenderOptions<'_>,
     capacity: usize,
 ) -> napi::Result<String> {
@@ -510,10 +557,10 @@ fn callback_writer_error() -> HandlerError {
     HandlerError::Writer("Node chunk callback failed".to_owned())
 }
 
-fn render_to_callback(
+fn render_to_callback<S: StateSource + ?Sized>(
     handler: &WebUIHandler,
     protocol: &HandlerProtocol,
-    state: &Value,
+    state: &S,
     options: &RenderOptions<'_>,
     on_chunk: &Function<String>,
 ) -> napi::Result<()> {
@@ -557,7 +604,7 @@ mod tests {
         let bytes = build_protocol("<p>{{name}}</p>");
         let render = |plugin: &str| {
             Protocol::new(Buffer::from(bytes.clone()), Some(plugin.to_string()))?.render(
-                r#"{"name":"WebUI"}"#.to_string(),
+                Either::A(r#"{"name":"WebUI"}"#.to_string()),
                 "index.html".to_string(),
                 "/".to_string(),
             )
@@ -674,14 +721,14 @@ mod tests {
 
         let first = protocol
             .render(
-                r#"{"name":"First"}"#.to_string(),
+                Either::A(r#"{"name":"First"}"#.to_string()),
                 "index.html".to_string(),
                 "/".to_string(),
             )
             .expect("first render should succeed");
         let second = protocol
             .render(
-                r#"{"name":"世界"}"#.to_string(),
+                Either::A(r#"{"name":"世界"}"#.to_string()),
                 "index.html".to_string(),
                 "/".to_string(),
             )

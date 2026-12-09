@@ -398,6 +398,32 @@ describe('render', () => {
     assert.ok(jsonHtml.includes('Hello, JSON!'));
   });
 
+  test('accepts zero-copy UTF-8 Buffer state across render, prepareState, renderStream, and renderPartial', () => {
+    const result = build({ appDir, plugin: 'webui' });
+    const protocol = new Protocol(result.protocol, { plugin: 'webui' });
+    const source = { name: 'BufferUser', items: ['one', 'two'], show: true };
+    const jsonString = JSON.stringify(source);
+    const jsonBuffer = Buffer.from(jsonString, 'utf8');
+
+    const expected = protocol.render(jsonString);
+    const fromBuffer = protocol.render(jsonBuffer);
+    assert.deepEqual(fromBuffer, expected);
+
+    const preparedFromBuffer = protocol.prepareState(jsonBuffer);
+    assert.deepEqual(protocol.renderPrepared(preparedFromBuffer), expected);
+
+    const streamChunks: string[] = [];
+    protocol.renderStream(jsonBuffer, (chunk) => {
+      streamChunks.push(chunk);
+    });
+    assert.equal(streamChunks.join(''), expected.toString('utf8'));
+
+    assert.equal(
+      protocol.renderPartial(jsonBuffer, 'index.html', '/', ''),
+      protocol.renderPartial(jsonString, 'index.html', '/', ''),
+    );
+  });
+
   test('renders an immutable prepared state repeatedly', () => {
     const result = build({ appDir });
     const protocol = new Protocol(result.protocol);

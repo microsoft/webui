@@ -126,12 +126,14 @@ interface NativeAddon {
   inspect(protocolData: Buffer): string;
 }
 
+type NativeStateJson = string | Uint8Array;
+
 interface NativeProtocol {
-  render(stateJson: string, entry: string, requestPath: string): Buffer;
-  prepareState(stateJson: string): PreparedState;
+  render(stateJson: NativeStateJson, entry: string, requestPath: string): Buffer;
+  prepareState(stateJson: NativeStateJson): PreparedState;
   renderPrepared(state: PreparedState, entry: string, requestPath: string): Buffer;
   renderStream(
-    stateJson: string,
+    stateJson: NativeStateJson,
     entry: string,
     requestPath: string,
     onChunk: (html: string) => void,
@@ -145,7 +147,12 @@ interface NativeProtocol {
       bodyInject?: string;
     },
   ): NativeStreamingSession;
-  renderPartial(stateJson: string, entryId: string, requestPath: string, inventoryHex: string): string;
+  renderPartial(
+    stateJson: NativeStateJson,
+    entryId: string,
+    requestPath: string,
+    inventoryHex: string,
+  ): string;
   renderComponentTemplates(componentTags: string[], inventoryHex: string): string;
   tokens(): string[];
 }
@@ -189,6 +196,13 @@ function loadAddon(): NativeAddon {
 
 // ── Runtime protocol API ─────────────────────────────────────────────
 
+function encodeStateInput(state: object | string | Uint8Array): NativeStateJson {
+  if (typeof state === "string" || state instanceof Uint8Array) {
+    return state;
+  }
+  return JSON.stringify(state);
+}
+
 /**
  * A decoded protocol with reusable indices for all runtime operations.
  *
@@ -209,10 +223,9 @@ export class Protocol {
   }
 
   /** Render a complete HTML response as a UTF-8 Node.js buffer. */
-  render(state: object | string, options?: RenderOptions): Buffer {
-    const stateJson = typeof state === "string" ? state : JSON.stringify(state);
+  render(state: object | string | Uint8Array, options?: RenderOptions): Buffer {
     return this.#native.render(
-      stateJson,
+      encodeStateInput(state),
       options?.entry ?? "index.html",
       options?.requestPath ?? "/",
     );
@@ -224,10 +237,8 @@ export class Protocol {
    * The returned snapshot is immutable and does not observe later mutations to
    * the source object. Prepare a new snapshot when request state changes.
    */
-  prepareState(state: object | string): PreparedState {
-    return this.#native.prepareState(
-      typeof state === "string" ? state : JSON.stringify(state),
-    );
+  prepareState(state: object | string | Uint8Array): PreparedState {
+    return this.#native.prepareState(encodeStateInput(state));
   }
 
   /** Render a prepared state snapshot without serializing or parsing it again. */
@@ -241,13 +252,12 @@ export class Protocol {
 
   /** Stream a complete HTML response in chunks around 16 KiB. */
   renderStream(
-    state: object | string,
+    state: object | string | Uint8Array,
     onChunk: (html: string) => void,
     options?: RenderOptions,
   ): void {
-    const stateJson = typeof state === "string" ? state : JSON.stringify(state);
     this.#native.renderStream(
-      stateJson,
+      encodeStateInput(state),
       options?.entry ?? "index.html",
       options?.requestPath ?? "/",
       onChunk,
@@ -256,13 +266,17 @@ export class Protocol {
 
   /** Produce a complete JSON partial-navigation response. */
   renderPartial(
-    state: object | string,
+    state: object | string | Uint8Array,
     entryId: string,
     requestPath: string,
     inventoryHex: string,
   ): string {
-    const stateJson = typeof state === "string" ? state : JSON.stringify(state);
-    return this.#native.renderPartial(stateJson, entryId, requestPath, inventoryHex);
+    return this.#native.renderPartial(
+      encodeStateInput(state),
+      entryId,
+      requestPath,
+      inventoryHex,
+    );
   }
 
   /** Render component templates and styles for on-demand loading. */

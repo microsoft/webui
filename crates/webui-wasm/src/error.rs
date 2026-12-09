@@ -44,7 +44,7 @@ pub(crate) enum WasmError {
     /// State JSON could not be decoded.
     #[cfg(feature = "handler")]
     #[error("State JSON error: {0}")]
-    State(serde_json::Error),
+    State(String),
 
     /// Rendering failed.
     #[cfg(feature = "handler")]

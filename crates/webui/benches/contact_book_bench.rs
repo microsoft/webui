@@ -14,7 +14,10 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use webui::server::{serve_request, ServeRequest, ServeResponse};
-use webui::{build, BuildOptions, CssStrategy, ResponseWriter, WebUIHandler};
+use webui::{
+    build, BuildOptions, CssStrategy, JsonTapeBuf, OwnedJsonTape, ResponseWriter, StateSource,
+    WebUIHandler, WebUIState,
+};
 use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{Protocol, RenderOptions};
@@ -267,6 +270,101 @@ fn build_contact_state(contact_count: usize) -> Value {
     })
 }
 
+#[derive(Clone, WebUIState)]
+#[webui(crate = "webui", rename_all = "camelCase")]
+struct TypedContact {
+    address: String,
+    avatar_color: &'static str,
+    company: &'static str,
+    email: String,
+    favorite: bool,
+    first_name: &'static str,
+    group: &'static str,
+    id: String,
+    initials: String,
+    last_name: &'static str,
+    notes: String,
+    phone: String,
+}
+
+#[derive(WebUIState)]
+#[webui(crate = "webui", rename_all = "camelCase")]
+struct TypedContactBookState {
+    active_group: &'static str,
+    contacts: Vec<TypedContact>,
+    favorite_contacts: Vec<TypedContact>,
+    filtered_contacts: Vec<TypedContact>,
+    groups: &'static [&'static str],
+    page: &'static str,
+    recent_contacts: Vec<TypedContact>,
+    search_query: &'static str,
+    selected_contact: Option<TypedContact>,
+    total_contacts: usize,
+    total_favorites: usize,
+    total_groups: usize,
+}
+
+fn generate_typed_contact(idx: usize) -> TypedContact {
+    let first = FIRST_NAMES[idx % FIRST_NAMES.len()];
+    let last = LAST_NAMES[idx % LAST_NAMES.len()];
+    let initials = format!("{}{}", &first[..1], &last.chars().next().unwrap_or('?'));
+    let company = COMPANIES[idx % COMPANIES.len()];
+    let group = GROUPS[idx % GROUPS.len()];
+    let color = AVATAR_COLORS[idx % AVATAR_COLORS.len()];
+    let city = CITIES[idx % CITIES.len()];
+    let favorite = idx.is_multiple_of(3);
+
+    TypedContact {
+        address: format!("{} {} St, {}", (idx + 1) * 100, first, city),
+        avatar_color: color,
+        company,
+        email: format!(
+            "{}.{}@example.com",
+            first.to_lowercase(),
+            last.to_lowercase()
+        ),
+        favorite,
+        first_name: first,
+        group,
+        id: (idx + 1).to_string(),
+        initials,
+        last_name: last,
+        notes: if idx.is_multiple_of(2) {
+            format!("Contact note for {} {}", first, last)
+        } else {
+            String::new()
+        },
+        phone: format!(
+            "+1 (555) {:03}-{:04}",
+            (idx * 111) % 1000,
+            (idx * 1234) % 10000
+        ),
+    }
+}
+
+fn build_typed_contact_state(contact_count: usize) -> TypedContactBookState {
+    let contacts: Vec<TypedContact> = (0..contact_count).map(generate_typed_contact).collect();
+    let favorites: Vec<TypedContact> = contacts.iter().filter(|c| c.favorite).cloned().collect();
+    let favorite_count = favorites.len();
+    let recent_count = std::cmp::min(MAX_RECENT_CONTACTS, contact_count);
+    let recent: Vec<TypedContact> = contacts[contact_count.saturating_sub(recent_count)..].to_vec();
+
+    TypedContactBookState {
+        active_group: "all",
+        filtered_contacts: contacts.clone(),
+        contacts,
+        favorite_contacts: favorites,
+        groups: GROUPS,
+        page: "contacts",
+        recent_contacts: recent,
+        search_query: "",
+        selected_contact: None,
+        total_contacts: contact_count,
+        total_favorites: favorite_count,
+        total_groups: GROUPS.len(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Build protocol from the contact-book-manager example app
 // ---------------------------------------------------------------------------
@@ -316,18 +414,34 @@ struct BenchFixture {
     protocol: Protocol,
     protocol_bytes: Vec<u8>,
     states: Vec<(usize, Value)>,
+    typed_states: Vec<(usize, TypedContactBookState)>,
+    json_states: Vec<(usize, String, OwnedJsonTape)>,
 }
 
 fn setup() -> BenchFixture {
     let (protocol, protocol_bytes) = build_contact_book_protocol();
-    let states = CONTACT_COUNTS
+    let states: Vec<(usize, Value)> = CONTACT_COUNTS
         .iter()
         .map(|&n| (n, build_contact_state(n)))
+        .collect();
+    let typed_states = CONTACT_COUNTS
+        .iter()
+        .map(|&n| (n, build_typed_contact_state(n)))
+        .collect();
+    let json_states = states
+        .iter()
+        .map(|(n, value)| {
+            let raw = serde_json::to_string(value).expect("serialize contact state");
+            let tape = OwnedJsonTape::parse_str(&raw).expect("parse contact state into tape");
+            (*n, raw, tape)
+        })
         .collect();
     BenchFixture {
         protocol,
         protocol_bytes,
         states,
+        typed_states,
+        json_states,
     }
 }
 
@@ -475,6 +589,131 @@ fn server_request_bench(c: &mut Criterion) {
     group.finish();
 }
 
+fn state_source_comparison_bench(c: &mut Criterion) {
+    let fixture = setup();
+    let mut group = c.benchmark_group("contact_book_state_sources");
+    group.measurement_time(Duration::from_secs(5));
+
+    let handler = RenderPlugin::WebUI.handler();
+    let options = RenderOptions::new("index.html", REQUEST_PATH);
+
+    for idx in 0..fixture.states.len() {
+        let (count, value_state) = &fixture.states[idx];
+        let (_, typed_state) = &fixture.typed_states[idx];
+        let (_, raw_json, owned_tape) = &fixture.json_states[idx];
+
+        let mut warmup =
+            BenchWriter::new(count * BYTES_PER_CONTACT_WITH_PLUGIN + BASE_HTML_BYTES_WITH_PLUGIN);
+        handler
+            .render(&fixture.protocol, value_state, &options, &mut warmup)
+            .expect("value warmup");
+        group.throughput(Throughput::Bytes(warmup.len() as u64));
+
+        group.bench_with_input(
+            BenchmarkId::new("render_webui_typed", count),
+            typed_state,
+            |b, state| {
+                let mut w = BenchWriter::new(warmup.len() + WRITER_HEADROOM);
+                b.iter(|| {
+                    w.clear();
+                    handler
+                        .render(
+                            black_box(&fixture.protocol),
+                            black_box(state),
+                            &options,
+                            &mut w,
+                        )
+                        .expect("typed render failed");
+                });
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("render_webui_tape", count),
+            owned_tape,
+            |b, owned| {
+                let mut w = BenchWriter::new(warmup.len() + WRITER_HEADROOM);
+                b.iter(|| {
+                    w.clear();
+                    let tape = owned.as_tape();
+                    handler
+                        .render(
+                            black_box(&fixture.protocol),
+                            black_box(&tape),
+                            &options,
+                            &mut w,
+                        )
+                        .expect("tape render failed");
+                });
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("parse_and_render_value", count),
+            raw_json,
+            |b, raw| {
+                let mut w = BenchWriter::new(warmup.len() + WRITER_HEADROOM);
+                b.iter(|| {
+                    w.clear();
+                    let parsed: Value =
+                        serde_json::from_str(black_box(raw)).expect("serde_json parse failed");
+                    handler
+                        .render(black_box(&fixture.protocol), &parsed, &options, &mut w)
+                        .expect("value render failed");
+                });
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("parse_and_render_tape", count),
+            raw_json,
+            |b, raw| {
+                let mut w = BenchWriter::new(warmup.len() + WRITER_HEADROOM);
+                let mut tape_buf = JsonTapeBuf::new();
+                b.iter(|| {
+                    w.clear();
+                    let tape = tape_buf.parse(black_box(raw)).expect("tape parse failed");
+                    handler
+                        .render(black_box(&fixture.protocol), &tape, &options, &mut w)
+                        .expect("tape render failed");
+                });
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("build_and_render_value", count),
+            count,
+            |b, &n| {
+                let mut w = BenchWriter::new(warmup.len() + WRITER_HEADROOM);
+                b.iter(|| {
+                    w.clear();
+                    let state = build_contact_state(black_box(n));
+                    handler
+                        .render(black_box(&fixture.protocol), &state, &options, &mut w)
+                        .expect("build+render value failed");
+                });
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("build_and_render_typed", count),
+            count,
+            |b, &n| {
+                let mut w = BenchWriter::new(warmup.len() + WRITER_HEADROOM);
+                b.iter(|| {
+                    w.clear();
+                    let state = build_typed_contact_state(black_box(n));
+                    handler
+                        .render(black_box(&fixture.protocol), &state, &options, &mut w)
+                        .expect("build+render typed failed");
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 // ---------------------------------------------------------------------------
 // Criterion harness
 // ---------------------------------------------------------------------------
@@ -486,6 +725,7 @@ criterion_group!(
     handler_rendering_native_bench,
     handler_rendering_with_plugin_bench,
     server_request_bench,
+    state_source_comparison_bench,
 );
 
 // ---------------------------------------------------------------------------
@@ -581,10 +821,10 @@ fn collect_parse_samples(name: &str, bytes: &[u8]) -> SummaryRow {
     }
 }
 
-fn collect_render_samples(
+fn collect_render_samples<S: StateSource + ?Sized>(
     name: &str,
     protocol: &Protocol,
-    state: &Value,
+    state: &S,
     plugin: RenderPlugin,
 ) -> SummaryRow {
     // Warm up — also measures output size
@@ -692,6 +932,35 @@ fn run_summary_pass(fixture: &BenchFixture) {
         }
     }
 
+    for (prefix, plugin) in [
+        ("RenderTyped", RenderPlugin::None),
+        ("RenderWebUITyped", RenderPlugin::WebUI),
+    ] {
+        for (count, state) in &fixture.typed_states {
+            rows.push(collect_render_samples(
+                &format!("{prefix}/{count}"),
+                &fixture.protocol,
+                state,
+                plugin,
+            ));
+        }
+    }
+
+    for (prefix, plugin) in [
+        ("RenderTape", RenderPlugin::None),
+        ("RenderWebUITape", RenderPlugin::WebUI),
+    ] {
+        for (count, _, owned) in &fixture.json_states {
+            let tape = owned.as_tape();
+            rows.push(collect_render_samples(
+                &format!("{prefix}/{count}"),
+                &fixture.protocol,
+                &tape,
+                plugin,
+            ));
+        }
+    }
+
     print_summary(&rows);
 }
 
@@ -705,18 +974,61 @@ fn run_summary_pass(fixture: &BenchFixture) {
 /// reporting meaningless scaling numbers.
 fn validate_output_scales_with_contacts(fixture: &BenchFixture) {
     let handler = WebUIHandler::new();
+    let webui_handler = RenderPlugin::WebUI.handler();
+    let options = RenderOptions::new("index.html", REQUEST_PATH);
     let mut previous_bytes = 0;
 
-    for (count, state) in &fixture.states {
-        let mut writer = BenchWriter::new(count * BYTES_PER_CONTACT + BASE_HTML_BYTES);
+    for idx in 0..fixture.states.len() {
+        let (count, state) = &fixture.states[idx];
+        let (_, typed_state) = &fixture.typed_states[idx];
+        let (_, _, owned_tape) = &fixture.json_states[idx];
+        let tape = owned_tape.as_tape();
+
+        let cap = count * BYTES_PER_CONTACT + BASE_HTML_BYTES;
+        let mut writer = BenchWriter::new(cap);
         handler
-            .render(
-                &fixture.protocol,
-                state,
-                &RenderOptions::new("index.html", REQUEST_PATH),
-                &mut writer,
-            )
+            .render(&fixture.protocol, state, &options, &mut writer)
             .unwrap_or_else(|e| panic!("validation render failed for {count} contacts: {e}"));
+
+        let mut typed_writer = BenchWriter::new(cap);
+        handler
+            .render(&fixture.protocol, typed_state, &options, &mut typed_writer)
+            .unwrap_or_else(|e| panic!("typed validation render failed for {count} contacts: {e}"));
+        assert_eq!(
+            typed_writer.output, writer.output,
+            "typed StateSource HTML diverged from Value at {count} contacts"
+        );
+
+        let mut tape_writer = BenchWriter::new(cap);
+        handler
+            .render(&fixture.protocol, &tape, &options, &mut tape_writer)
+            .unwrap_or_else(|e| panic!("tape validation render failed for {count} contacts: {e}"));
+        assert_eq!(
+            tape_writer.output, writer.output,
+            "JsonTape HTML diverged from Value at {count} contacts"
+        );
+
+        let webui_cap = count * BYTES_PER_CONTACT_WITH_PLUGIN + BASE_HTML_BYTES_WITH_PLUGIN;
+        let mut webui_value = BenchWriter::new(webui_cap);
+        webui_handler
+            .render(&fixture.protocol, state, &options, &mut webui_value)
+            .unwrap_or_else(|e| panic!("webui value render failed for {count} contacts: {e}"));
+        let mut webui_typed = BenchWriter::new(webui_cap);
+        webui_handler
+            .render(&fixture.protocol, typed_state, &options, &mut webui_typed)
+            .unwrap_or_else(|e| panic!("webui typed render failed for {count} contacts: {e}"));
+        assert_eq!(
+            webui_typed.output, webui_value.output,
+            "typed StateSource WebUI HTML/#webui-data diverged from Value at {count} contacts"
+        );
+        let mut webui_tape = BenchWriter::new(webui_cap);
+        webui_handler
+            .render(&fixture.protocol, &tape, &options, &mut webui_tape)
+            .unwrap_or_else(|e| panic!("webui tape render failed for {count} contacts: {e}"));
+        assert_eq!(
+            webui_tape.output, webui_value.output,
+            "JsonTape WebUI HTML/#webui-data diverged from Value at {count} contacts"
+        );
 
         assert!(
             writer.len() > previous_bytes,
