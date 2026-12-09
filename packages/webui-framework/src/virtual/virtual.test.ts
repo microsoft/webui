@@ -165,10 +165,10 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
         dom.detectAuthoredAriaPosMask({
           h: '<li class="row"><span></span></li>',
           a: [
-            ['aria-setsize', 0, 'item.nestedSize'],
-            ['aria-posinset', 0, 'item.nestedPos'],
-            ['aria-colindex', 0, 'item.nestedCol'],
-            ['aria-rowindex', 0, 'item.nestedRow'],
+            ['aria-setsize', 0, 0],
+            ['aria-posinset', 0, 1],
+            ['aria-colindex', 0, 2],
+            ['aria-rowindex', 0, 3],
           ],
           ag: [[2, 0, 4]],
         }),
@@ -206,9 +206,9 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
       const mixedMask = dom.detectAuthoredAriaPosMask({
         h: '<li class="row"><span></span></li>',
         a: [
-          ['aria-setsize', 0, 'item.size'],
-          ['aria-posinset', 0, 'item.nestedPos'],
-          ['aria-colindex', 0, 'item.nestedCol'],
+          ['aria-setsize', 0, 0],
+          ['aria-posinset', 0, 1],
+          ['aria-colindex', 0, 2],
         ],
         ag: [
           [1, 0, 1],
@@ -221,7 +221,7 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
       assert.equal(
         dom.detectAuthoredAriaPosMask({
           h: '<div role="gridcell"></div>',
-          a: [['ariaColIndex', 1, 'cell.col']],
+          a: [['ariaColIndex', 1, 0]],
           ag: [[1, 0, 1]],
         }),
         4,
@@ -236,7 +236,7 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
       } as unknown as Element;
       const nestedMask = dom.detectAuthoredAriaPosMask({
         h: '<li class="row">aria-posinset <span aria-setsize="3" aria-posinset="1"></span></li>',
-        a: [['aria-posinset', 0, 'item.inner']],
+        a: [['aria-posinset', 0, 0]],
         ag: [[2, 0, 1]],
       });
       dom.setRowAriaPosition(rowEl, 9, 100, true, nestedMask);
@@ -253,15 +253,15 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
       const branchMeta = {
         h: '',
         c: [
-          [[[0], ['row.isCustom']], 10, [0, 0]],
-          [[[0], ['row.isPlain']], 11, [0, 0, 1]],
+          [[[0], [0]], 10, [0, 0]],
+          [[[0], [1]], 11, [0, 0, 1]],
         ] as unknown as NonNullable<import('../template-types.js').TemplateBlockMeta['c']>,
       };
       const blockMask = dom.detectAuthoredAriaPosMask(branchMeta, true);
       assert.equal(blockMask, -1);
 
       const blocks = new Map<number, import('../template-types.js').TemplateBlockMeta>([
-        [10, { h: '<li class="custom"></li>', a: [['aria-posinset', 0, 'row.pos']], ag: [[1, 0, 1]] }],
+        [10, { h: '<li class="custom"></li>', a: [['aria-posinset', 0, 2]], ag: [[1, 0, 1]] }],
         [11, { h: '<li class="plain">aria-posinset <span aria-posinset="1"></span></li>' }],
       ]);
       const fakeHost = {

@@ -15,10 +15,8 @@ import type {
   ScopeFrame,
   TemplateInstance,
 } from '../element/types.js';
-import { evaluateCondition } from '../template-conditions.js';
-import { TemplateElement } from '../template-element.js';
+import { evalCondition, TemplateElement } from '../template-element.js';
 import type {
-  PathRef,
   PathSpec,
   TemplateBlockMeta,
   VirtualFocusRecoveredDetail,
@@ -771,13 +769,13 @@ function mkScope(s: VState, value: unknown, known = true): ScopeFrame {
 function findSticky(s: VState, before: number): number {
   const lim = min(before, s.it.length);
   if (lim <= s.sb && s.si < lim) return (s.sb = lim, s.si);
-  const resolver = s.h.$conditionResolver();
+  const paths = (s.b.owner.fragment ?? s.h.$meta)?.p;
   const probe = mkScope(s, undefined);
   const stop = lim > s.sb ? s.sb : 0;
   let hit = stop ? s.si : -1;
   for (let i = lim - 1; i >= stop; i--) {
     probe.value = s.it[i];
-    if (evaluateCondition(s.p.sk!, resolver, probe)) { hit = i; break; }
+    if (evalCondition(s.h as unknown as TemplateElement, s.p.sk!, probe, paths)) { hit = i; break; }
   }
   return (s.sb = lim, s.si = hit);
 }
@@ -1296,7 +1294,7 @@ function installVirtualRuntime(): void {
         continue;
       }
       const [collectionRef, itemVar, blockIndex, , keyPathRef] = repeats[i];
-      const collection = typeof collectionRef === 'number' ? paths![collectionRef] : collectionRef;
+      const collection = paths![collectionRef];
       const marker = markers?.[i] ?? null;
       const bm = this.$block(blockIndex, instance.fragment);
       const anchor = marker?.start ?? this.ownerDocument.createComment('');
@@ -1307,9 +1305,7 @@ function installVirtualRuntime(): void {
         fixed: (plan.fl & FLAG_PURE_FLAT_ROW) !== 0,
       };
       if (keyPathRef !== undefined) {
-        binding.keyState = createRepeatKeyState(
-          typeof keyPathRef === 'number' ? paths![keyPathRef] : keyPathRef,
-        );
+        binding.keyState = createRepeatKeyState(paths![keyPathRef]);
       }
       instance.repeats[i] = binding;
 

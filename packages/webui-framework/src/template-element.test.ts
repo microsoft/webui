@@ -132,10 +132,12 @@ interface PendingParentStateConsumer {
   $applyPendingParentState(replayAfterHydration: boolean): void;
 }
 
-test('condition resolvers retain their owner and nested repeat scope', () => {
+test('condition resolvers retain their owner and nested repeat scope', async () => {
+  const { evalCondition } = await import('./template-element.js');
   const first = Object.assign(new TemplateElement(), { label: 'first' });
   const second = Object.assign(new TemplateElement(), { label: 'second' });
   const resolve = first['$conditionResolver']();
+  const paths = ['label', ['child', 'label'], ['parent', 'label']];
   const scope = {
     name: 'child',
     value: { label: 'nested' },
@@ -143,10 +145,10 @@ test('condition resolvers retain their owner and nested repeat scope', () => {
   };
   assert.equal(first['$conditionResolver'](), resolve);
   assert.notEqual(second['$conditionResolver'](), resolve);
-  assert.equal(resolve('label'), 'first');
-  assert.equal(resolve('child.label', scope), 'nested');
-  assert.equal(resolve('parent.label', scope), 'outer');
-  assert.equal(second['$conditionResolver']()('label'), 'second');
+  assert.equal(evalCondition(first, [[3, 0, 'first'], [0]], undefined, paths), true);
+  assert.equal(evalCondition(first, [[3, 0, 'nested'], [1]], scope, paths), true);
+  assert.equal(evalCondition(first, [[3, 0, 'outer'], [2]], scope, paths), true);
+  assert.equal(evalCondition(second, [[3, 0, 'second'], [0]], undefined, paths), true);
 });
 
 test('scope resolution distinguishes complete names from prefixes and retains readiness', () => {
@@ -339,10 +341,12 @@ test('parent render flush keeps partial-path checks strict for synchronously act
       l: [3, 0],
       tr: ['label', 'strings'],
       a: [
-        ['model', 1, 'strings.suffix'],
-        ['closeLabel', 1, 'strings.close'],
+        ['model', 1, 0],
+        ['closeLabel', 1, 1],
       ],
       ag: [[1, 0, 2]],
+      dp: { strings: [0, 1] },
+      p: [['strings', 'suffix'], ['strings', 'close']],
     },
   });
 
@@ -583,10 +587,10 @@ test('body-only writes can reach a text-only conditional with an empty SSR range
     v: 8,
     h: '',
     c: [
-      [[() => true, ['show']], 0, [0, 0]],
-      [[() => false, ['hidden']], 1, [0, 0]],
-      [[() => false, ['hidden']], 2, [0, 0]],
-      [[() => false, ['hidden']], 3, [0, 0]],
+      [[() => true, [4]], 0, [0, 0]],
+      [[() => false, [5]], 1, [0, 0]],
+      [[() => false, [5]], 2, [0, 0]],
+      [[() => false, [5]], 3, [0, 0]],
     ],
     dp: {
       show: [0],
@@ -596,7 +600,7 @@ test('body-only writes can reach a text-only conditional with an empty SSR range
       probe: [-3],
       staticBody: [-4],
     },
-    p: ['details', 'unmounted', 'probe', 'staticBody'],
+    p: ['details', 'unmounted', 'probe', 'staticBody', 'show', 'hidden'],
     b: [
       { h: '', tx: [[[0, 0], [0, 0]]], dp: { details: [0] } },
       { h: '', tx: [[[0, 0], [1]]], dp: { unmounted: [0] } },
@@ -657,10 +661,10 @@ test('provisional body paths do not imply a conditional presence mismatch', asyn
     h: '',
     c: [
       [[() => true, []], 0, [0, 0]],
-      [[() => true, ['show.enabled']], 1, [0, 0]],
+      [[() => true, [1]], 1, [0, 0]],
     ],
     dp: { details: [-1], show: [1] },
-    p: ['details'],
+    p: ['details', ['show', 'enabled']],
     b: [
       { h: '', tx: [[[0, 0], [0]]], dp: { details: [0] } },
       { h: '<span></span>' },
@@ -676,7 +680,7 @@ test('provisional body paths do not imply a conditional presence mismatch', asyn
   });
   const warnings: string[] = [];
   t.mock.method(console, 'warn', (message: string) => { warnings.push(message); });
-  const ctx = { resolver: () => '', resolveValue: () => '', resolveParts: () => '', ownerMeta: meta };
+  const ctx = { resolveValue: () => '', resolveParts: () => '', ownerMeta: meta };
   reportHydrationMismatch('test-empty-ssr-body', new Set(['details']), root, ctx);
   assert.deepEqual(warnings, [], 'an empty body write cannot prove a presence mismatch');
   assert.equal(root.conds[0].instance, undefined, 'diagnostics must not reconcile the view');

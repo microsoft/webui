@@ -99,7 +99,7 @@ test('derived attribute names do not change resource cache identity', () => with
 }));
 
 test('identical condition plans reuse metadata, but changed conditions conflict', () => withCache(() => {
-  const template = (plan: readonly number[]): TemplateMeta => ({ v: 8, h: '', c: [[[plan, ['ready']], 0, [0, 0]]] });
+  const template = (plan: readonly number[]): TemplateMeta => ({ v: 8, h: '', c: [[[plan, [0]], 0, [0, 0]]], p: ['ready'] });
   const original = template([0]);
   registerTemplateData({ 'x-card': original });
   collectTemplates();

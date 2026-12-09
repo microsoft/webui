@@ -5,15 +5,16 @@ import { observable, WebUIElement } from '../src/index.js';
 import { startRuntime } from '../src/runtime.js';
 import { evaluateCondition, isConditionTruthy } from '../src/template-conditions.js';
 import { registerTemplateData } from '../src/template-registry.js';
-import { TEMPLATE_META_VERSION, type CompiledConditionFn, type PathRef, type PathSpec, type PlannedCondition } from '../src/template-types.js';
+import { TEMPLATE_META_VERSION, type CompiledConditionFn, type PlannedCondition } from '../src/template-types.js';
 
+const pathTable = ['busy', 'count'] as const;
 const cases: Record<string, readonly [PlannedCondition, CompiledConditionFn, boolean]> = {
-  truthy: [[[0], ['count']], (resolve, scope, truthy) => truthy(resolve('count', scope)), true],
-  negated: [[[1], ['count']], (resolve, scope, truthy) => !truthy(resolve('count', scope)), false],
-  comparison: [[[1, 0, 0], ['count']], (resolve, scope) => (resolve('count', scope) as number) > 0, true],
+  truthy: [[[0], [1]], (resolve, scope, truthy) => truthy(resolve(1, scope)), true],
+  negated: [[[1], [1]], (resolve, scope, truthy) => !truthy(resolve(1, scope)), false],
+  comparison: [[[1, 0, 0], [1]], (resolve, scope) => (resolve(1, scope) as number) > 0, true],
   compound: [
-    [[0, 0, false, -1, -2, 1, 1, 0, 0, -1], ['busy', 'count']],
-    (resolve, scope, truthy) => (resolve('count', scope) as number) > 0 && !truthy(resolve('busy', scope)),
+    [[0, 0, false, -1, -2, 1, 1, 0, 0, -1], [0, 1]],
+    (resolve, scope, truthy) => (resolve(1, scope) as number) > 0 && !truthy(resolve(0, scope)),
     true,
   ],
 };
@@ -23,7 +24,7 @@ if (!name || !Object.hasOwn(cases, name)) throw new Error('Missing benchmark cas
 const [plan, direct, positive] = cases[name];
 const scope = [{ count: 0, busy: false }, { count: 1, busy: false }];
 type State = typeof scope[number];
-const resolve = (path: PathRef | PathSpec, state?: unknown): unknown => (state as State)[path as keyof State];
+const resolve = (idx: number, state?: unknown): unknown => (state as State)[pathTable[idx]];
 const compiled = [direct] as const;
 
 for (let i = 0; i < scope.length; i++) {
@@ -44,6 +45,7 @@ registerTemplateData({
   'condition-bench': {
     v: TEMPLATE_META_VERSION, sd: 1, h: '', c: [[plan, 0, [0, 0]]],
     dp: { count: [0], busy: [0] },
+    p: ['busy', 'count'],
     b: [{ h: '<span id="active"></span>' }], tr: ['count', 'busy'],
   },
 });

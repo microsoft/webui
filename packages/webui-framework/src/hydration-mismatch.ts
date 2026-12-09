@@ -52,8 +52,6 @@ import {
  * reaches into private state.
  */
 export interface MismatchContext {
-  /** Resolve condition operands against the live component and repeat scope. */
-  resolver: (path: PathRef | PathSpec, scope?: unknown) => unknown;
   /** Resolve a template-part list (`data-x="{{a}}-{{b}}"`) to its string value. */
   resolveParts: (
     parts: CompiledAttrPart[],
@@ -66,10 +64,6 @@ export interface MismatchContext {
   ownerMeta?: TemplateMeta;
 }
 
-function resolveRef(ref: PathRef, paths: readonly PathSpec[] | undefined): PathSpec {
-  return typeof ref === 'number' ? paths![ref] : ref;
-}
-
 function evalMismatchCond(
   condition: import('./template.js').CompiledCondition,
   scope: ScopeFrame | undefined,
@@ -78,7 +72,7 @@ function evalMismatchCond(
 ): boolean {
   return evaluateCondition(
     condition,
-    (ref, s) => ctx.resolver(typeof ref === 'number' ? paths![ref] : ref, s),
+    (ref, s) => ctx.resolveValue(paths![ref], s as ScopeFrame | undefined),
     scope,
   );
 }
@@ -208,7 +202,7 @@ export function attrDiffersFromDom(
         (name === 'value' || name === 'checked' || name === 'selected')
         && hasNativeLiveProperty(el, name)
       ) return false;
-      const v = ctx.resolveValue(resolveRef(operand as PathRef, paths), scope);
+      const v = ctx.resolveValue(paths![operand as PathRef], scope);
       return (el.getAttribute(name) ?? '') !== (v == null ? '' : String(v));
     }
   }

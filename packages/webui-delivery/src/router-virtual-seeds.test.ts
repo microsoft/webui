@@ -279,7 +279,9 @@ describe('WebUIRouter initial virtualSeeds cleanup with deferred end-anchored ho
         v: 8,
         h: '<div></div>',
         l: [0],
-        r: [['chatMessages', 'msg', 0, undefined, 'id']],
+        r: [[0, 'msg', 0, undefined, 1]],
+        dp: { chatMessages: [0] },
+        p: ['chatMessages', 'id'],
         vp: [{ r: 0, m: 0, rs: 40, ck: 0, an: 1, sr: 0, fl: 0 }],
       };
       registerTemplateData({ [tag]: hostMeta as never });
@@ -289,8 +291,8 @@ describe('WebUIRouter initial virtualSeeds cleanup with deferred end-anchored ho
       g.getComputedStyle = () => ({ overflowY: 'auto', overflowX: 'visible', scrollBehavior: 'auto', fontSize: '16px' });
       try {
         const runner = Object.assign(Object.create(WebUIElement.prototype), deferredHost, {
+          $meta: hostMeta,
           $block: () => blockMeta,
-          $wireAttrs() {},
           $finalize() {},
           $hydrate(root: unknown, meta: unknown, scope: Record<string, unknown>, start: TestNode, end: TestNode | null) {
             if (meta === blockMeta) return deferredHost.$hydrate(root, meta, scope, start);

@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use webui_protocol::{ConditionExpr, VirtualAnchor, VirtualContainerKind, VirtualMode};
 
 use super::{
-    condition_plan, emit_js_event_args, emit_js_string, parse_marker_index, EventArg,
-    FragmentElement, FragmentNode,
+    condition_plan, emit_js_event_args, emit_js_string, parse_marker_index, reactive_plan,
+    EventArg, FragmentElement, FragmentNode,
 };
 use crate::virtual_repeat::{
     invalid_host_container_error, is_unsupported_virtual_parent,
@@ -385,7 +385,11 @@ fn resolve_plan_context(
 }
 
 /// Emit `,"vp":[...]` into `out` when `plans` is non-empty.
-pub(super) fn emit_virtual_plans_json(plans: &[CompiledVirtualPlan], out: &mut String) {
+pub(super) fn emit_virtual_plans_json(
+    plans: &[CompiledVirtualPlan],
+    paths_table: &mut reactive_plan::PathTable,
+    out: &mut String,
+) {
     if plans.is_empty() {
         return;
     }
@@ -394,12 +398,16 @@ pub(super) fn emit_virtual_plans_json(plans: &[CompiledVirtualPlan], out: &mut S
         if idx > 0 {
             out.push(',');
         }
-        emit_single_plan(plan, out);
+        emit_single_plan(plan, paths_table, out);
     }
     out.push(']');
 }
 
-fn emit_single_plan(plan: &CompiledVirtualPlan, out: &mut String) {
+fn emit_single_plan(
+    plan: &CompiledVirtualPlan,
+    paths_table: &mut reactive_plan::PathTable,
+    out: &mut String,
+) {
     let _ = write!(
         out,
         "{{\"v\":{VIRTUAL_PLAN_VERSION},\"r\":{},\"m\":{},\"rs\":",
@@ -471,7 +479,7 @@ fn emit_single_plan(plan: &CompiledVirtualPlan, out: &mut String) {
     }
     if let Some(sk) = &plan.sticky_condition {
         out.push_str(",\"sk\":");
-        condition_plan::emit(sk, out);
+        condition_plan::emit(sk, paths_table, out);
     }
     out.push('}');
 }

@@ -72,18 +72,27 @@ function pack(owner: string, ordinal = 0): string {
   return `_webui/packs/${owner}.${ordinal}.json`;
 }
 
-function condition(id: string, trigger: LazyTrigger, paths: string[] = ['open']): CompiledConditionalMeta {
+function condition(id: string, trigger: LazyTrigger, paths: number[] = [0]): CompiledConditionalMeta {
   return [[[0], paths], id, [0, 0], trigger];
 }
 
 /** A component template with lazy regions in its root block. */
 function owner(tag: string, regions: [ordinal: number, trigger: LazyTrigger, paths?: string[]][]): TemplateMeta {
   const lp: Record<string, string> = {};
+  const p: string[] = [];
+  const intern = (path: string): number => {
+    const idx = p.indexOf(path);
+    if (idx >= 0) return idx;
+    p.push(path);
+    return p.length - 1;
+  };
   for (const [ordinal] of regions) lp[region(tag, ordinal)] = pack(tag, ordinal);
   return {
     v: 8,
     h: '',
-    c: regions.map(([ordinal, trigger, paths]) => condition(region(tag, ordinal), trigger, paths)),
+    c: regions.map(([ordinal, trigger, paths = ['open']]) =>
+      condition(region(tag, ordinal), trigger, paths.map(intern))),
+    p,
     lp,
   };
 }

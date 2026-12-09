@@ -15,7 +15,6 @@ import type {
   TemplateInstance,
 } from '../element/types.js';
 import type {
-  PathRef,
   PathSpec,
   TemplateBlockMeta,
   TemplateBlockReference,
@@ -108,9 +107,7 @@ export interface VirtualHostElement extends HTMLElement {
   ): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
   $primeSSRStateForDeferral(): void;
-  $conditionResolver(): (path: PathRef | PathSpec, scope?: unknown) => unknown;
   $observableNames(): Set<string>;
-  $usesTemplateState(root: string): boolean;
   $scrollToIndex(index: number, options?: VirtualScrollToOptions): Promise<boolean>;
   $scrollToKey(key: RepeatKey, options?: VirtualScrollToOptions): Promise<boolean>;
 }

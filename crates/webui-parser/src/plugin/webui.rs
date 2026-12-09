@@ -17,16 +17,19 @@
 //! patches direct node references — **no template string parsing, no regex,
 //! no DOM scanning** on the client-created path.
 //!
-//! # Metadata object format
+//! # Metadata object format (v8)
 //!
-//! ```js
+//! ```json
 //! {
+//!   "v": 8,
 //!   "h": "<button class=\"item\"><span></span></button>",
-//!   "tx": [[[[0, 0], 0], [["title"]]]],
-//!   "a": [["title", 0, "title"]],
-//!   "ag": [[[0], 0, 1]],
-//!   "c": [[[0, ["state"]], 0, [[0], 1]]],
-//!   "eg": [["click", [["onClick", [], [0]]]]],
+//!   "tx": [[[2, 0], [0]]],
+//!   "a": [["title", 0, 0]],
+//!   "ag": [[1, 0, 1]],
+//!   "c": [[[[0], [1]], 0, [1, 1]]],
+//!   "dp": { "title": [0, 1], "state": [2] },
+//!   "p": ["title", "state"],
+//!   "eg": [["click", [["onClick", [], 1]]]],
 //!   "b": [{ "h": "<span class=\"check\">✓</span>" }],
 //!   "re": [["submit", "onSubmit", [["e"]]]]
 //! }
@@ -1348,8 +1351,8 @@ fn meta_has_child_elements(meta: &TemplateMeta) -> bool {
 
 struct SectionEmitCtx<'a> {
     references: Option<&'a lazy_templates::Plan>,
-    deps: Option<&'a reactive_plan::SectionDepMap>,
-    paths: Option<&'a mut reactive_plan::PathTable>,
+    deps: &'a reactive_plan::SectionDepMap,
+    paths: &'a mut reactive_plan::PathTable,
 }
 
 fn emit_compiled_template_payload(
@@ -1370,8 +1373,8 @@ fn emit_compiled_template_payload(
         &mut out,
         SectionEmitCtx {
             references: lazy_plan.as_ref(),
-            deps: Some(dep_plan.root()),
-            paths: Some(&mut path_table),
+            deps: dep_plan.root(),
+            paths: &mut path_table,
         },
     );
 
@@ -1466,8 +1469,8 @@ fn emit_compiled_template_payload(
                 &mut out,
                 SectionEmitCtx {
                     references: lazy_plan.as_ref(),
-                    deps: Some(dep_plan.block(i)),
-                    paths: Some(&mut path_table),
+                    deps: dep_plan.block(i),
+                    paths: &mut path_table,
                 },
             );
             out.push('}');
@@ -1620,18 +1623,14 @@ fn collect_event_groups(events: &[EventBinding]) -> Vec<EventGroup<'_>> {
     groups
 }
 
-fn emit_path_ref(path: &str, paths_table: Option<&mut reactive_plan::PathTable>, out: &mut String) {
-    if let Some(table) = paths_table {
-        let idx = table.intern(path);
-        let _ = write!(out, "{idx}");
-    } else {
-        emit_js_string(path, out);
-    }
+fn emit_path_ref(path: &str, paths_table: &mut reactive_plan::PathTable, out: &mut String) {
+    let idx = paths_table.intern(path);
+    let _ = write!(out, "{idx}");
 }
 
 fn emit_json_attr_binding(
     binding: &CompiledAttrBinding,
-    paths_table: Option<&mut reactive_plan::PathTable>,
+    paths_table: &mut reactive_plan::PathTable,
     out: &mut String,
 ) {
     out.push('[');
@@ -1649,7 +1648,7 @@ fn emit_json_attr_binding(
         CompiledAttrBinding::Boolean { name, condition } => {
             emit_js_string(name, out);
             out.push_str(",2,");
-            condition_plan::emit_with_paths(condition, paths_table, out);
+            condition_plan::emit(condition, paths_table, out);
         }
         CompiledAttrBinding::Template { name, parts } => {
             emit_js_string(name, out);
@@ -1668,7 +1667,7 @@ fn emit_json_attr_binding(
         } => {
             emit_js_string(name, out);
             out.push_str(if *prime { ",6," } else { ",5," });
-            condition_plan::emit_with_paths(condition, paths_table, out);
+            condition_plan::emit(condition, paths_table, out);
         }
     }
     out.push(']');
@@ -1921,7 +1920,7 @@ fn emit_js_slot(slot: &SlotLocator, out: &mut String) {
 
 fn emit_js_text_parts(
     parts: &[CompiledAttrPart],
-    mut paths_table: Option<&mut reactive_plan::PathTable>,
+    paths_table: &mut reactive_plan::PathTable,
     out: &mut String,
 ) {
     out.push('[');
@@ -1931,16 +1930,7 @@ fn emit_js_text_parts(
         }
         match part {
             CompiledAttrPart::Static(value) => emit_js_string(value, out),
-            CompiledAttrPart::Dynamic(path) => {
-                if let Some(table) = paths_table.as_deref_mut() {
-                    let idx = table.intern(path);
-                    let _ = write!(out, "{idx}");
-                } else {
-                    out.push('[');
-                    emit_js_string(path, out);
-                    out.push(']');
-                }
-            }
+            CompiledAttrPart::Dynamic(path) => emit_path_ref(path, paths_table, out),
         }
     }
     out.push(']');
@@ -1990,7 +1980,7 @@ fn invalid_lazy_trigger(
 fn emit_json_template_section(
     meta: &TemplateSectionMeta,
     out: &mut String,
-    mut ctx: SectionEmitCtx<'_>,
+    ctx: SectionEmitCtx<'_>,
 ) {
     out.push_str("\"h\":");
     emit_js_string(&meta.html, out);
@@ -2017,7 +2007,7 @@ fn emit_json_template_section(
             out.push('[');
             emit_js_slot(slot, out);
             out.push(',');
-            emit_js_text_parts(parts, ctx.paths.as_deref_mut(), out);
+            emit_js_text_parts(parts, ctx.paths, out);
             let successor = meta.ssr_layout.text_successor(i);
             if *raw {
                 out.push_str(",1");
@@ -2038,7 +2028,7 @@ fn emit_json_template_section(
             if i > 0 {
                 out.push(',');
             }
-            emit_json_attr_binding(binding, ctx.paths.as_deref_mut(), out);
+            emit_json_attr_binding(binding, ctx.paths, out);
         }
         out.push(']');
     }
@@ -2072,7 +2062,7 @@ fn emit_json_template_section(
                 out.push(',');
             }
             out.push('[');
-            condition_plan::emit_with_paths(cond, ctx.paths.as_deref_mut(), out);
+            condition_plan::emit(cond, ctx.paths, out);
             out.push(',');
             emit_block_reference(*block_index, ctx.references, out);
             out.push(',');
@@ -2097,7 +2087,7 @@ fn emit_json_template_section(
                 out.push(',');
             }
             out.push('[');
-            emit_path_ref(&repeat.collection, ctx.paths.as_deref_mut(), out);
+            emit_path_ref(&repeat.collection, ctx.paths, out);
             out.push(',');
             emit_js_string(&repeat.item_var, out);
             out.push(',');
@@ -2106,22 +2096,20 @@ fn emit_json_template_section(
             emit_js_slot(slot, out);
             if let Some(key_path) = &repeat.key_path {
                 out.push(',');
-                emit_path_ref(key_path, ctx.paths.as_deref_mut(), out);
+                emit_path_ref(key_path, ctx.paths, out);
             }
             out.push(']');
         }
         out.push(']');
     }
 
-    emit_virtual_plans_json(&meta.virtual_plans, out);
+    emit_virtual_plans_json(&meta.virtual_plans, ctx.paths, out);
 
     if !meta.events.is_empty() {
         emit_js_event_groups(&meta.events, &meta.event_targets, out);
     }
 
-    if let Some(deps) = ctx.deps {
-        deps.emit(out);
-    }
+    ctx.deps.emit(out);
 }
 
 /// Compile a template body into a [`TemplateMeta`] struct.
@@ -4682,8 +4670,9 @@ mod tests {
     fn boolean_literal_conditions_have_no_state_dependencies() {
         for value in ["true", "false"] {
             let condition = ConditionExpr::identifier(value);
+            let mut path_table = reactive_plan::PathTable::default();
             let mut output = String::new();
-            condition_plan::emit(&condition, &mut output);
+            condition_plan::emit(&condition, &mut path_table, &mut output);
             assert_eq!(output, format!("[[7,0,{value}],[]]"));
         }
     }

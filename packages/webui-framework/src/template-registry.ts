@@ -38,8 +38,6 @@ export type {
   CompiledEventGroupMeta,
   PathRef,
   PathSpec,
-  SerializedCompiledCondition,
-  TemplateCondition,
   CompiledTextRunMeta,
   TemplateBlockMeta,
   TemplateBlockReference,

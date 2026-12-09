@@ -116,15 +116,17 @@ impl Plan {
             return None;
         }
         let mut key = String::with_capacity(section.html.len() + 128);
+        let mut path_table = reactive_plan::PathTable::default();
         emit_json_template_section(
             section,
             &mut key,
             SectionEmitCtx {
                 references: None,
-                deps: Some(deps),
-                paths: None,
+                deps,
+                paths: &mut path_table,
             },
         );
+        path_table.emit(&mut key);
         Some(key)
     }
 
@@ -160,8 +162,8 @@ impl Plan {
                 &mut json,
                 SectionEmitCtx {
                     references: Some(self),
-                    deps: Some(dep_plan.block(index)),
-                    paths: Some(&mut path_table),
+                    deps: dep_plan.block(index),
+                    paths: &mut path_table,
                 },
             );
             json.push_str(",\"f\":");
@@ -183,8 +185,8 @@ impl Plan {
                         &mut json,
                         SectionEmitCtx {
                             references: Some(self),
-                            deps: Some(dep_plan.block(*local_index)),
-                            paths: Some(&mut path_table),
+                            deps: dep_plan.block(*local_index),
+                            paths: &mut path_table,
                         },
                     );
                     json.push('}');

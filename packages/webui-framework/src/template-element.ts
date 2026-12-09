@@ -338,10 +338,6 @@ export function evalCondition(
   }
 }
 
-function resolvePathRef(ref: PathRef | PathSpec, paths: readonly PathSpec[] | undefined): PathSpec {
-  return typeof ref === 'number' ? paths![ref] : ref;
-}
-
 function handleStyleGuard(host: HTMLElement, state: number, error?: Error): void {
   if (!state) { queueRenderWork(host, STYLE_WORK); return; }
   const observed = observingRender;
@@ -558,7 +554,7 @@ export class TemplateElement extends HTMLElement {
   declare private $guardUnknownState: boolean | undefined;
   /** Allocated only for components that evaluate a runtime condition. */
   declare private $rv:
-    | ((path: PathRef | PathSpec, scope?: unknown) => unknown)
+    | ((path: PathRef, scope?: unknown) => unknown)
     | undefined;
   /** Template roots that map to non-observable authored members (computed getters).
    *  `undefined` = not yet checked, `null` = none (common case, zero allocations). */
@@ -1282,12 +1278,12 @@ export class TemplateElement extends HTMLElement {
         const queued = queueAnchor(slotMeta);
         if (!queued) continue;
         instance.repeats[repeatCount++] = {
-          collection: resolvePathRef(collectionRef, paths),
+          collection: paths![collectionRef],
           itemVar, blockIndex,
           container: queued.parent as ParentNode & Node, start: queued.node as Comment,
           scope, owner: instance, instances: [],
           keyState: keyPathRef !== undefined
-            ? createRepeatKeyState(resolvePathRef(keyPathRef, paths))
+            ? createRepeatKeyState(paths![keyPathRef])
             : undefined,
           fixed: !hasRootStructuralSlot(this.$block(blockIndex, instance.fragment)),
         };
@@ -1369,7 +1365,7 @@ export class TemplateElement extends HTMLElement {
           if (!rawRange) continue;
           targets[i] = rawRange[0];
           const rawState: RawTextState = { end: rawRange[1] };
-          if ((!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope, true)) {
+          if ((!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)) {
             rawState.value = resolveParts(this, parts, paths, scope);
           }
           (instance.raws ??= bindingArray(meta.tx.length))[i] = rawState;
@@ -1448,7 +1444,7 @@ export class TemplateElement extends HTMLElement {
     const repMarkers = ssrIndex.repeats.length === repeats.length ? ssrIndex.repeats : null;
     for (let i = 0; i < repeats.length; i++) {
       const [collectionRef, itemVar, blockIndex, slotMeta, keyPathRef] = repeats[i];
-      const collection = resolvePathRef(collectionRef, paths);
+      const collection = paths![collectionRef];
       const marker = repMarkers ? repMarkers[i] : null;
       const blockMeta = this.$block(blockIndex, instance.fragment);
       const anchor = marker ? marker.start : hydrateAnchor(this.ownerDocument, context, slotMeta);
@@ -1483,7 +1479,7 @@ export class TemplateElement extends HTMLElement {
       const count = blockMeta && parent ? itemMarkers.length : 0;
       const instances = new Array<TemplateInstance>(count);
       const keyState = keyPathRef !== undefined
-        ? createRepeatKeyState(resolvePathRef(keyPathRef, paths))
+        ? createRepeatKeyState(paths![keyPathRef])
         : undefined;
       const binding: RepeatBinding = {
         collection, itemVar, blockIndex,
@@ -1646,10 +1642,10 @@ export class TemplateElement extends HTMLElement {
       : dotWalk(value, path, 1);
   }
 
-  private $conditionResolver(): (path: PathRef | PathSpec, scope?: unknown) => unknown {
+  private $conditionResolver(): (path: PathRef, scope?: unknown) => unknown {
     // Compiled conditions forward their binding's scope as an opaque value.
     return this.$rv ??= (path, scope) =>
-      this.$resolveValue(resolvePathRef(path, activePaths), scope as ScopeFrame | undefined);
+      this.$resolveValue(activePaths![path], scope as ScopeFrame | undefined);
   }
 
   /** Return whether a binding path's scope or component value is available. */
@@ -1960,7 +1956,6 @@ function checkHydrationMismatch(host: TemplateElement): void {
     const root = host['$root'];
     if (!writes || writes.size === 0 || !root) return;
     const ctx: MismatchContext = {
-      resolver: host['$conditionResolver'](),
       resolveParts: (parts, paths, scope) => resolveParts(host, parts, paths, scope),
       resolveValue: (path, scope) => host.$resolveValue(path, scope),
       ownerMeta: host['$meta'],
@@ -2450,7 +2445,7 @@ function patchTextAt(
   const entry = instance.meta.tx![index];
   const parts = entry[1];
   const scope = instance.scope;
-  if (requireKnown && !pathsAreKnown(host, parts, paths, scope, true)) return;
+  if (requireKnown && !pathsAreKnown(host, parts, paths, scope)) return;
   const val = resolveParts(host, parts, paths, scope);
   if (entry[2] === 1) {
     const rawState = instance.raws?.[index];
@@ -2478,14 +2473,14 @@ function patchAttrAt(
   const isTpl = kind === ATTR_KIND_TEMPLATE;
   if (requireKnown && !(
     isCond || isTpl
-      ? pathsAreKnown(host, isCond ? (operand as CompiledCondition)[1] : operand as CompiledAttrPart[], paths, scope, isTpl)
-      : host.$hasStateRoot(resolvePathRef(operand as PathRef, paths), scope)
+      ? pathsAreKnown(host, isCond ? (operand as CompiledCondition)[1] : operand as CompiledAttrPart[], paths, scope)
+      : host.$hasStateRoot(paths![operand as PathRef], scope)
   )) return;
   const value = isCond
     ? evalCondition(host, operand as CompiledCondition, scope, paths)
     : isTpl
       ? resolveParts(host, operand as CompiledAttrPart[], paths, scope)
-      : host.$resolveValue(resolvePathRef(operand as PathRef, paths), scope);
+      : host.$resolveValue(paths![operand as PathRef], scope);
   if (kind === ATTR_KIND_COMPLEX) {
     writeComplexProperty(el, name, value, replay);
     return;
@@ -2507,15 +2502,12 @@ function patchAttrAt(
 
 function pathsAreKnown(
   host: TemplateElement,
-  list: readonly (string | number)[],
+  list: readonly CompiledAttrPart[],
   paths: readonly PathSpec[] | undefined,
   scope?: ScopeFrame,
-  parts?: boolean,
 ): boolean {
   for (const item of list) {
-    if ((typeof item !== 'string' || !parts) && !host.$hasStateRoot(resolvePathRef(item, paths), scope)) {
-      return false;
-    }
+    if (typeof item === 'number' && !host.$hasStateRoot(paths![item], scope)) return false;
   }
   return true;
 }

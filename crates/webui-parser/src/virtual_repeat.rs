@@ -1445,8 +1445,9 @@ mod tests {
         assert!(sticky_meta.contains("data-wv-sticky"), "{sticky_meta}");
         assert!(!sticky_meta.contains("virtual-sticky"), "{sticky_meta}");
         assert!(sticky_meta.contains(r#""fl":4"#), "{sticky_meta}");
+        assert!(sticky_meta.contains(r#""sk":[[0],[2]]"#), "{sticky_meta}");
         assert!(
-            sticky_meta.contains(r#""sk":[[0],["row.isHeader"]]"#),
+            sticky_meta.contains(r#"["row","isHeader"]"#),
             "{sticky_meta}"
         );
     }

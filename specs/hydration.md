@@ -489,7 +489,7 @@ capability boundaries, and partial-stream ownership.
 
 ### Condition references
 
-Template metadata version `8` stores conditions as `[plan, paths]`, where each entry in `paths` is an integer index into the owning template's `p` path table (local/inline string paths remain supported by unit tests and `VirtualPlanV1` scroll-key conditions). Boolean literals
+Template metadata version `8` stores conditions as `[plan, paths]`, where each entry in `paths` is an integer index into the owning template's `p` path table (including `VirtualPlanV1.sk` sticky conditions). Boolean literals
 (`true` and `false`) do not contribute hydration roots. `[0]` tests the
 truthiness of the first path and `[1]` negates it. A single non-negated comparison
 or constant uses `[op, leftSlot, argument]`. The general form uses flat, five-value

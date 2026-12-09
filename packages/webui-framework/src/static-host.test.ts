@@ -290,9 +290,9 @@ describe('dormant template host runtime', () => {
   test('keeps behavior-bearing empty templates on TemplateElement', () => {
     const cases: Array<[string, Partial<TemplateMeta>]> = [
       ['text', { tx: [[[0, 0], [0]]], p: ['message'], dp: { message: [0] } }],
-      ['attribute', { a: [['title', 1, 'title']] }],
+      ['attribute', { a: [['title', 1, 0]], p: ['title'], dp: { title: [0] } }],
       ['conditional', { c: [[[() => true, []], 0, [0, 0]]] }],
-      ['repeat', { r: [['items', 'item', 0, [0, 0]]] }],
+      ['repeat', { r: [[0, 'item', 0, [0, 0]]], p: ['items'], dp: { items: [0] } }],
       ['element event', { eg: [['click', [['handle', [], 0]]]] }],
       ['block', { b: [{ h: '' }] }],
       ['root event', { re: [['click', 'handle', []]] }],

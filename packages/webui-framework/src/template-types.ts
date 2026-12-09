@@ -16,8 +16,8 @@
  */
 export type PathSpec = string | readonly string[];
 
-/** Integer index into the owning `TemplateMeta.p`, or a direct string path. */
-export type PathRef = number | string;
+/** Integer index into the owning `TemplateMeta.p` path-segment table. */
+export type PathRef = number;
 
 /**
  * Static dependency entry for one root key inside a compiled section.
@@ -74,15 +74,13 @@ export type CompiledAttrGroupMeta = [
  * paths. Explicit JavaScript registrations may supply function values instead.
  */
 export type CompiledConditionFn = (
-  v: (path: PathRef | PathSpec, s?: unknown) => unknown,
+  v: (path: PathRef, s?: unknown) => unknown,
   s: unknown,
   t: (value: unknown) => boolean,
 ) => boolean;
 export type ConditionPlan = readonly (number | string | boolean)[];
 export type PlannedCondition = [plan: ConditionPlan, paths: readonly PathRef[]];
-export type SerializedCompiledCondition = PlannedCondition;
 export type CompiledCondition = [fn: CompiledConditionFn, paths: readonly PathRef[]] | PlannedCondition;
-export type TemplateCondition = CompiledCondition;
 /** Local block index or an independently delivered template-fragment identity. */
 export type TemplateBlockReference = number | string;
 /**
@@ -91,7 +89,7 @@ export type TemplateBlockReference = number | string;
  */
 export type LazyTrigger = 1 | 2 | 3 | 4;
 export type CompiledConditionalMeta = [
-  condition: TemplateCondition,
+  condition: CompiledCondition,
   blockIndex: TemplateBlockReference,
   slot: TemplateSlot,
   /** Present only on lazy regions, whose `blockIndex` is the region identity. */
@@ -101,10 +99,10 @@ export type CompiledConditionalMeta = [
 export type CompiledAttrMeta =
   | [name: string, kind: 0, value: PathRef]
   | [name: string, kind: 1, value: PathRef]
-  | [name: string, kind: 2, condition: TemplateCondition]
+  | [name: string, kind: 2, condition: CompiledCondition]
   | [name: string, kind: 3, parts: CompiledAttrPart[]]
   | [name: string, kind: 4, value: PathRef]
-  | [name: string, kind: 5 | 6, condition: TemplateCondition];
+  | [name: string, kind: 5 | 6, condition: CompiledCondition];
 
 export type CompiledRepeatMeta = [
   collection: PathRef,

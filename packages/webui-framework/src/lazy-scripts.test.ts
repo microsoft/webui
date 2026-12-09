@@ -441,7 +441,7 @@ test('an owner host hears intent that the shadow tree around it keeps from the d
   // that tree's host. An owner nested in the tree is on the path when the move enters it.
   const id = 'tree-owner::lazy:@0';
   const url = '_webui/packs/tree-owner.0000.json';
-  const meta: TemplateMeta = { v: 8, h: '', c: [[[[0], ['open']], id, [0, 0], 1]], lp: { [id]: url } };
+  const meta: TemplateMeta = { v: 8, h: '', c: [[[[0], [0]], id, [0, 0], 1]], p: ['open'], lp: { [id]: url } };
   const owner = ownerHost('tree-owner');
   const sibling = ownerHost('tree-sibling');
   sibling.$mount({ v: 8, h: '' });
@@ -466,8 +466,8 @@ test('an owner host hears intent that the shadow tree around it keeps from the d
 test('an owner host hears intent for a region that a block reveals after the owner mounted', () => {
   const id = 'reveal-owner::lazy:@0';
   const url = '_webui/packs/reveal-owner.0000.json';
-  const block: TemplateBlockMeta = { h: '', c: [[[[0], ['open']], id, [0, 0], 1]] };
-  const meta: TemplateMeta = { v: 8, h: '', b: [block], lp: { [id]: url } };
+  const block: TemplateBlockMeta = { h: '', c: [[[[0], [0]], id, [0, 0], 1]] };
+  const meta: TemplateMeta = { v: 8, h: '', b: [block], p: ['open'], lp: { [id]: url } };
   const owner = ownerHost('reveal-owner');
   owner.$mount(meta);
   assert.equal(getEventListeners(owner, 'pointerover').length, 0, 'the closed block arms nothing');
@@ -533,7 +533,8 @@ test('a speculative load before the window loads defers scripts that an activati
   const panel = deferredLoader('deferred-panel');
   registerGeneratedLazyScripts({ [id]: { 'deferred-panel': panel.load } });
   const host = shell({ [id]: url });
-  host.$meta!.c = [[[[0], ['open']], id, [0, 0], 4]];
+  host.$meta!.c = [[[[0], [0]], id, [0, 0], 4]];
+  host.$meta!.p = ['open'];
   page.readyState = 'interactive';
   try {
     requests.length = 0;
@@ -586,7 +587,8 @@ function captureStyles(prepared: () => Promise<void> | undefined = () => undefin
 /** A shell whose template holds one demand region with link stylesheets. */
 function styledShell(id: string, url: string): Shell {
   const host = shell({ [id]: url });
-  host.$meta!.c = [[[[0], ['open']], id, [0, 0], 4]];
+  host.$meta!.c = [[[[0], [0]], id, [0, 0], 4]];
+  host.$meta!.p = ['open'];
   host.$meta!.lc = { [id]: ['region.css'] };
   return host;
 }

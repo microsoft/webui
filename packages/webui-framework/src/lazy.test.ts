@@ -77,7 +77,7 @@ function pack(owner: string, extra: Record<string, unknown> = {}): Record<string
     styleInventory: '',
     required: [id],
     bits: { [id]: 1 },
-    templates: { [id]: { v: 8, f: id, o: owner, e: 1, h: '<p></p>', c: [[[[0], ['open']], -1, [0, 0]]], b: [{ h: '<i></i>' }] } },
+    templates: { [id]: { v: 8, f: id, o: owner, e: 1, h: '<p></p>', c: [[[[0], [0]], -1, [0, 0]]], p: ['open'], b: [{ h: '<i></i>' }] } },
     ...extra,
   };
 }
@@ -110,7 +110,7 @@ function holdResources(): { release(): void; restore(): void } {
 
 /** A compiled conditional entry for a lazy region with a prefetch trigger. */
 function lazyCondition(id: string, trigger: 1 | 2 | 3 | 4): CompiledConditionalMeta {
-  return [[[0], ['open']], id, [0, 0], trigger];
+  return [[[0], [0]], id, [0, 0], trigger];
 }
 
 /** A binding in a live owner instance unless `detached`. */
@@ -153,7 +153,7 @@ test('a pack loads once, uses compiled condition data without scripts, and merge
   await Promise.all([runtime.load(id, url), runtime.load(id, url)]);
   assert.deepEqual(requests, [{ url, priority: 'auto' }]);
   const template = registry()[id];
-  assert.equal(evaluateCondition(template.c![0][0] as CompiledCondition, path => path === 'open', undefined), true);
+  assert.equal(evaluateCondition(template.c![0][0] as CompiledCondition, idx => template.p![idx] === 'open', undefined), true);
   assert.equal(scripts.length, 0);
   assert.equal(browser.__webui.inventory, '12');
   await runtime.load(id, url);

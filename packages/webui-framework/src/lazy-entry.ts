@@ -68,7 +68,6 @@ interface Host extends HTMLElement {
   $toggleCond(binding: CondBinding, requireKnown?: boolean, cascade?: boolean): void;
   $meta?: TemplateMeta;
   $changeStructure(removedFrom?: TemplateInstance): void;
-  $conditionResolver(): (path: import('./template-types.js').PathSpec, scope?: unknown) => unknown;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
   $mount(...args: unknown[]): void;
   $prefetch(path?: string): void;

@@ -63,15 +63,16 @@ registerTemplateData({
     h: '<div class="cold"></div><div class="import"></div><div class="shared"></div>',
     sd: 1,
     r: [
-      ['coldItems', 'item', 0, [1, 0], 'item.id'],
-      ['importItems', 'item', 1, [2, 0], 'item.id'],
-      ['sharedItems', 'item', 2, [3, 0], 'item.id'],
+      [0, 'item', 0, [1, 0], 3],
+      [1, 'item', 1, [2, 0], 3],
+      [2, 'item', 2, [3, 0], 3],
     ],
     dp: { coldItems: [0], importItems: [1], sharedItems: [2] },
+    p: ['coldItems', 'importItems', 'sharedItems', 'id', ['item', 'id']],
     b: [
-      { h: '<test-cold-link-card tabindex="0"></test-cold-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
-      { h: '<test-import-link-card tabindex="0"></test-import-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
-      { h: '<test-shared-link-card tabindex="0"></test-shared-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
+      { h: '<test-cold-link-card tabindex="0"></test-cold-link-card>', a: [['data-id', 0, 4]], ag: [[1, 0, 1]] },
+      { h: '<test-import-link-card tabindex="0"></test-import-link-card>', a: [['data-id', 0, 4]], ag: [[1, 0, 1]] },
+      { h: '<test-shared-link-card tabindex="0"></test-shared-link-card>', a: [['data-id', 0, 4]], ag: [[1, 0, 1]] },
     ],
   },
 });
