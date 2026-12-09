@@ -254,7 +254,14 @@ test('prepared preload warms style and modulepreload Link headers at response ar
   globalThis.fetch = async () => new Response(JSON.stringify({ path: '/next', chain: [] }), {
     headers: {
       'content-type': 'application/json',
-      link: '</next.css>; rel=preload; as=style, </chunks/next.js>; rel=modulepreload, <javascript:alert(1)>; rel=preload; as=style',
+      link: [
+        '</next.css>; rel=preload; as=style',
+        '</chunks/next.js>; rel=modulepreload',
+        '<javascript:alert(1)>; rel=preload; as=style',
+        '<vbscript:msgbox(1)>; rel=preload; as=style',
+        '<data:text/css,body{}>; rel=preload; as=style',
+        '<blob:https://example.com/id>; rel=modulepreload',
+      ].join(', '),
     },
     status: 200,
   });

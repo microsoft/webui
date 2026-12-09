@@ -155,11 +155,26 @@ function parseLinkParams(
   return { rel, as };
 }
 
+function documentBaseUri(): string {
+  return typeof document.baseURI === 'string' && document.baseURI
+    ? document.baseURI
+    : location.href;
+}
+
+function assetBaseUrl(): string | URL {
+  const base = window.__webui?.assetBase
+    ?? document.querySelector?.<HTMLMetaElement>('meta[name=webui-asset-base]')?.content;
+  const docBase = documentBaseUri();
+  return base ? new URL(base, docBase) : docBase;
+}
+
 function isSafePreloadHref(href: string): boolean {
-  const lower = href.toLowerCase();
-  return !lower.startsWith('javascript:')
-    && !lower.startsWith('data:')
-    && !lower.startsWith('blob:');
+  try {
+    const { protocol } = new URL(href, assetBaseUrl());
+    return protocol === 'https:' || protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 function filterResidentStyleHrefs(hrefs: readonly string[]): string[] {
@@ -178,21 +193,15 @@ function filterResidentStyleHrefs(hrefs: readonly string[]): string[] {
 }
 
 export function resolveAssetUrl(href: string): string {
-  const base = window.__webui?.assetBase
-    ?? document.querySelector?.<HTMLMetaElement>('meta[name=webui-asset-base]')?.content;
-  const docBase = typeof document.baseURI === 'string' && document.baseURI
-    ? document.baseURI
-    : location.href;
-  return new URL(href, base ? new URL(base, docBase) : docBase).href;
+  return new URL(href, assetBaseUrl()).href;
 }
 
 function resolveSameOriginUrl(href: string): string | null {
   try {
-    const docBase = typeof document.baseURI === 'string' && document.baseURI
-      ? document.baseURI
-      : location.href;
-    const url = new URL(href, docBase);
-    return url.origin === location.origin ? url.href : null;
+    const url = new URL(href, documentBaseUri());
+    return (url.protocol === 'https:' || url.protocol === 'http:') && url.origin === location.origin
+      ? url.href
+      : null;
   } catch {
     return null;
   }
