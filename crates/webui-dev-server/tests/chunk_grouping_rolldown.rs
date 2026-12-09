@@ -190,7 +190,10 @@ fn create_multi_route_fixture() -> (TempDir, Vec<String>, Vec<String>, Vec<Strin
         "",
     );
 
-    // Lazy-only components (8 total across 3 lazy regions + 1 lazy-shared)
+    // Lazy-only components (8 total across 3 lazy regions + 1 lazy-shared).
+    // `emoji-picker` also imports the startup-shared `shared/runtime.ts` helper to
+    // verify `includeDependenciesRecursively: false` never pulls a startup helper
+    // into a named lazy chunk.
     for (tag, class_name) in [
         ("emoji-picker", "EmojiPicker"),
         ("emoji-grid", "EmojiGrid"),
@@ -201,7 +204,12 @@ fn create_multi_route_fixture() -> (TempDir, Vec<String>, Vec<String>, Vec<Strin
         ("export-progress", "ExportProgress"),
         ("lazy-tooltip", "LazyTooltip"),
     ] {
-        write_component(root, "lazy", tag, class_name, "<div>lazy</div>", "");
+        let helper = if tag == "emoji-picker" {
+            "import { register } from '../../shared/runtime.js'; export const k = register('emoji-picker');"
+        } else {
+            ""
+        };
+        write_component(root, "lazy", tag, class_name, "<div>lazy</div>", helper);
     }
 
     // Minimal local stub for `@microsoft/webui-framework/lazy.js` used by generated `lazy.webui.js`
@@ -534,13 +542,16 @@ async fn rolldown_chunk_grouping_cuts_route_chunks_and_isolates_lazy_regions() {
     );
 
     // 1. Massive reduction in cold JS chunk counts on every route and total build.
-    assert_eq!(before_total, 35, "expected 35 ungrouped chunks");
+    //    With `shared/runtime.ts` shared between startup (`app-shell`) and lazy
+    //    `emoji-picker`, default splitting emits 36 chunks (2 at startup), while
+    //    WebUI chunk grouping emits 10 chunks (1 at startup) with zero lazy leak.
+    assert_eq!(before_total, 36, "expected 36 ungrouped chunks");
     assert_eq!(after_total, 10, "expected 10 grouped chunks");
-    assert_eq!(before_startup.len(), 1);
+    assert_eq!(before_startup.len(), 2);
     assert_eq!(
         after_startup.len(),
         1,
-        "entry components must stay in index.js"
+        "entry components and shared startup helper must stay in index.js"
     );
 
     // Cold /chats: 13 individual component chunks -> route-chats + shared-0 (+ 1 shared rolldown-runtime).
@@ -618,7 +629,31 @@ async fn rolldown_chunk_grouping_cuts_route_chunks_and_isolates_lazy_regions() {
         }
     }
 
-    // 3. Lazy-shared (`lazy-tooltip`) sits in its own isolated `webui-lazy-shared-0` chunk.
+    // 3. Shared startup helper (`src/shared/runtime.ts`) imported by both `app-shell`
+    //    and lazy `emoji-picker` must stay out of `webui-lazy-*` so startup never
+    //    depends on any lazy chunk.
+    let runtime_norm = normalize_id(
+        &fs::canonicalize(root.join("src/shared/runtime.ts"))
+            .expect("canonical runtime")
+            .to_string_lossy(),
+    );
+    for chunk in after_chunks
+        .iter()
+        .filter(|c| c.filename.starts_with("webui-lazy-"))
+    {
+        assert!(
+            !chunk
+                .modules
+                .keys
+                .iter()
+                .any(|id| normalize_id(id.as_str()) == runtime_norm),
+            "LAZY MERGE LEAK: startup helper '{}' was pulled into lazy chunk '{}'",
+            runtime_norm,
+            chunk.filename
+        );
+    }
+
+    // 4. Lazy-shared (`lazy-tooltip`) sits in its own isolated `webui-lazy-shared-0` chunk.
     let lazy_chunk_names: Vec<&str> = after_chunks
         .iter()
         .filter(|c| c.filename.starts_with("webui-lazy-"))

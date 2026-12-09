@@ -86,10 +86,20 @@ export interface ChunkGroupingOptions {
   groupLazyPacks?: boolean;
   /**
    * Optional custom module resolver (for example, to mirror Vite `resolve.alias`
-   * or custom bundler plugins). Return a resolved file path or module ID, or
-   * `undefined` to use WebUI's built-in file and package `exports` resolution.
+   * or custom bundler plugins). Return a resolved file path or module ID to use
+   * as the authoritative identity for that component, or `undefined`/`null` to
+   * fall back to WebUI's built-in file and package `exports` resolution.
    */
   resolve?: (specifier: string, importerDir: string) => string | undefined | null;
+  /**
+   * Active `package.json` `exports` conditions used when resolving bare package
+   * specifiers on disk (default: `["browser", "module", "import", "default"]`).
+   *
+   * Match your bundler's active conditions (for example include `"development"`
+   * or `"production"` when resolving conditional package entries) so inactive
+   * branches are never claimed by a lazy chunk.
+   */
+  conditions?: readonly string[];
   /**
    * Optional fallback `manualChunks` callback invoked only for modules not
    * owned by a WebUI component chunk group (such as `node_modules` packages).
@@ -133,8 +143,9 @@ interface NormalizedEntry {
 
 interface IndexedGroups {
   byPath: Map<string, NormalizedEntry>;
-  byPackage: Map<string, NormalizedEntry>;
-  packageKeys: string[];
+  byExactPackage: Map<string, NormalizedEntry>;
+  bySuffixPackage: Map<string, NormalizedEntry>;
+  suffixPackageKeys: string[];
 }
 
 function extractGroups(input: ChunkGroupsInput): readonly ChunkGroup[] {
@@ -178,34 +189,89 @@ function normalizePath(raw: string): string {
   return value;
 }
 
-function stripModuleQuery(id: string): string {
-  let end = id.length;
-  const query = id.indexOf("?");
-  if (query !== -1 && query < end) {
-    end = query;
+const IDENTITY_PRESERVING_QUERY_FLAGS = new Set([
+  "commonjs-proxy",
+  "commonjs-es-import",
+  "commonjs-entry",
+  "commonjs-exports",
+  "commonjs-module",
+  "commonjs-require",
+  "commonjs-external",
+]);
+
+function isIdentityPreservingParam(param: string): boolean {
+  if (!param) {
+    return true;
   }
-  const hash = id.indexOf("#");
-  if (hash !== -1 && hash < end) {
-    end = hash;
+  if (IDENTITY_PRESERVING_QUERY_FLAGS.has(param)) {
+    return true;
   }
-  return end === id.length ? id : id.slice(0, end);
+  // Vite dev cache-busting query params (`?v=<hash>`, `?t=<timestamp>`).
+  if (
+    (param.startsWith("v=") && param.length > 2)
+    || (param.startsWith("t=") && param.length > 2)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function stripLeadingVerbatim(id: string): string {
+  if (id.startsWith("\\\\?\\UNC\\")) {
+    return `//${id.slice("\\\\?\\UNC\\".length)}`;
+  }
+  if (id.startsWith("\\\\?\\")) {
+    return id.slice("\\\\?\\".length);
+  }
+  return id;
+}
+
+/**
+ * Split a specifier or bundler module ID into its base path/specifier and any
+ * identity-bearing query suffix (`?raw`, `?url`, etc.).
+ *
+ * Preserves a leading `#` (Node.js subpath imports / `#alias` specifiers) and
+ * strips only fragment suffixes (`#...` at index >= 1) plus bundler query
+ * parameters known not to change module identity.
+ */
+function splitPreservedQuery(raw: string): { base: string; query: string } {
+  let value = stripLeadingVerbatim(raw);
+  const hash = value.indexOf("#", 1);
+  if (hash !== -1) {
+    value = value.slice(0, hash);
+  }
+  const queryIndex = value.indexOf("?");
+  if (queryIndex === -1) {
+    return { base: value, query: "" };
+  }
+  const base = value.slice(0, queryIndex);
+  const rawQuery = value.slice(queryIndex + 1);
+  if (!rawQuery) {
+    return { base, query: "" };
+  }
+  const parts = rawQuery.split("&");
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (!isIdentityPreservingParam(part)) {
+      kept.push(part);
+    }
+  }
+  return {
+    base,
+    query: kept.length > 0 ? `?${kept.join("&")}` : "",
+  };
 }
 
 function normalizeBundlerId(id: string): string | undefined {
   if (!id || id.charCodeAt(0) === 0) {
     return undefined;
   }
-  let value = id;
-  if (value.startsWith("\\\\?\\UNC\\")) {
-    value = `//${value.slice("\\\\?\\UNC\\".length)}`;
-  } else if (value.startsWith("\\\\?\\")) {
-    value = value.slice("\\\\?\\".length);
-  }
-  const stripped = stripModuleQuery(value);
-  if (!stripped) {
+  const { base, query } = splitPreservedQuery(id);
+  if (!base) {
     return undefined;
   }
-  return normalizePath(stripped);
+  return `${normalizePath(base)}${query}`;
 }
 
 function resolveChunkName(
@@ -229,19 +295,17 @@ function resolveChunkName(
 interface ResolveContext {
   modulesDir: string;
   resolve?: (specifier: string, importerDir: string) => string | undefined | null;
+  conditions: ReadonlySet<string>;
   pkgJsonCache: Map<string, Record<string, unknown> | null>;
 }
 
 const SCRIPT_EXTENSIONS = ["ts", "tsx", "mts", "js", "jsx", "mjs", "cts", "cjs"] as const;
-const PRIMARY_EXPORT_CONDITIONS = new Set([
+const DEFAULT_EXPORT_CONDITIONS: readonly string[] = [
   "browser",
   "module",
   "import",
-  "development",
-  "production",
   "default",
-]);
-const FALLBACK_EXPORT_CONDITIONS = new Set(["node", "require"]);
+];
 
 function isExistingFile(filePath: string): boolean {
   try {
@@ -265,18 +329,18 @@ function pushUnique(list: string[], value: string): void {
   }
 }
 
-function pushFileAndRealpath(filePath: string, out: string[]): void {
-  pushUnique(out, normalizePath(filePath));
+function pushFileAndRealpath(filePath: string, query: string, out: string[]): void {
+  pushUnique(out, `${normalizePath(filePath)}${query}`);
   try {
-    pushUnique(out, normalizePath(realpathSync(filePath)));
+    pushUnique(out, `${normalizePath(realpathSync(filePath))}${query}`);
   } catch {
     // Keep the lexical normalized path when realpath is unavailable.
   }
 }
 
-function resolveFileOnDisk(targetPath: string, out: string[]): boolean {
+function resolveFileOnDisk(targetPath: string, query: string, out: string[]): boolean {
   if (isExistingFile(targetPath)) {
-    pushFileAndRealpath(targetPath, out);
+    pushFileAndRealpath(targetPath, query, out);
     return true;
   }
 
@@ -295,7 +359,7 @@ function resolveFileOnDisk(targetPath: string, out: string[]): boolean {
   for (let i = 0; i < tsFallbacks.length; i++) {
     const candidate = `${stem}${tsFallbacks[i]!}`;
     if (isExistingFile(candidate)) {
-      pushFileAndRealpath(candidate, out);
+      pushFileAndRealpath(candidate, query, out);
       return true;
     }
   }
@@ -313,14 +377,14 @@ function resolveFileOnDisk(targetPath: string, out: string[]): boolean {
     for (let i = 0; i < SCRIPT_EXTENSIONS.length; i++) {
       const candidate = `${targetPath}.${SCRIPT_EXTENSIONS[i]!}`;
       if (isExistingFile(candidate)) {
-        pushFileAndRealpath(candidate, out);
+        pushFileAndRealpath(candidate, query, out);
         return true;
       }
     }
     for (let i = 0; i < SCRIPT_EXTENSIONS.length; i++) {
       const candidate = path.join(targetPath, `index.${SCRIPT_EXTENSIONS[i]!}`);
       if (isExistingFile(candidate)) {
-        pushFileAndRealpath(candidate, out);
+        pushFileAndRealpath(candidate, query, out);
         return true;
       }
     }
@@ -451,8 +515,19 @@ function matchExportEntry(exportsField: unknown, subpath: string): ExportMatch |
   return bestWildcard ?? bestSlash;
 }
 
-function collectExportTargets(match: ExportMatch, conditions: ReadonlySet<string>): string[] {
-  const targets: string[] = [];
+/**
+ * Resolve a matched `package.json` `exports` entry following standard
+ * conditional-exports precedence: walk condition keys in declaration order and
+ * return the first active branch whose target exists on disk so inactive
+ * branches (such as `development` during a production build) are never claimed.
+ */
+function resolveExportEntry(
+  match: ExportMatch,
+  pkgDir: string,
+  query: string,
+  conditions: ReadonlySet<string>,
+  out: string[],
+): boolean {
   const stack: unknown[] = [match.entry];
 
   while (stack.length > 0) {
@@ -467,8 +542,8 @@ function collectExportTargets(match: ExportMatch, conditions: ReadonlySet<string
       } else if (match.slashTail !== undefined) {
         target = `${target}${match.slashTail}`;
       }
-      if (target.startsWith("./")) {
-        pushUnique(targets, target);
+      if (target.startsWith("./") && resolveFileOnDisk(path.resolve(pkgDir, target), query, out)) {
+        return true;
       }
     } else if (Array.isArray(node)) {
       for (let i = node.length - 1; i >= 0; i--) {
@@ -486,38 +561,24 @@ function collectExportTargets(match: ExportMatch, conditions: ReadonlySet<string
     }
   }
 
-  return targets;
+  return false;
 }
 
 function resolvePackageDir(
   pkgDir: string,
   subpath: string,
+  query: string,
   ctx: ResolveContext,
   out: string[],
 ): boolean {
   const pkg = readPackageJson(pkgDir, ctx.pkgJsonCache);
-  let resolvedAny = false;
 
   if (pkg !== null && Object.prototype.hasOwnProperty.call(pkg, "exports") && pkg.exports !== undefined) {
     const match = matchExportEntry(pkg.exports, subpath);
     if (!match) {
       return false;
     }
-    const primary = collectExportTargets(match, PRIMARY_EXPORT_CONDITIONS);
-    for (let i = 0; i < primary.length; i++) {
-      if (resolveFileOnDisk(path.resolve(pkgDir, primary[i]!), out)) {
-        resolvedAny = true;
-      }
-    }
-    if (!resolvedAny) {
-      const fallback = collectExportTargets(match, FALLBACK_EXPORT_CONDITIONS);
-      for (let i = 0; i < fallback.length; i++) {
-        if (resolveFileOnDisk(path.resolve(pkgDir, fallback[i]!), out)) {
-          resolvedAny = true;
-        }
-      }
-    }
-    return resolvedAny;
+    return resolveExportEntry(match, pkgDir, query, ctx.conditions, out);
   }
 
   if (subpath === ".") {
@@ -535,32 +596,31 @@ function resolvePackageDir(
     }
     entryCandidates.push("./index");
     for (let i = 0; i < entryCandidates.length; i++) {
-      if (resolveFileOnDisk(path.resolve(pkgDir, entryCandidates[i]!), out)) {
-        resolvedAny = true;
+      if (resolveFileOnDisk(path.resolve(pkgDir, entryCandidates[i]!), query, out)) {
+        return true;
       }
     }
-    return resolvedAny;
+    return false;
   }
 
   if (pkg !== null && pkg.browser !== null && typeof pkg.browser === "object" && !Array.isArray(pkg.browser)) {
     const browserMap = pkg.browser as Record<string, unknown>;
     const mapped = browserMap[subpath] ?? browserMap[`${subpath}.js`];
-    if (typeof mapped === "string") {
-      if (resolveFileOnDisk(path.resolve(pkgDir, mapped), out)) {
-        resolvedAny = true;
-      }
+    if (typeof mapped === "string" && resolveFileOnDisk(path.resolve(pkgDir, mapped), query, out)) {
+      return true;
     }
   }
 
-  if (resolveFileOnDisk(path.resolve(pkgDir, subpath), out)) {
-    resolvedAny = true;
-  }
-  return resolvedAny;
+  return resolveFileOnDisk(path.resolve(pkgDir, subpath), query, out);
 }
 
-function resolvePackageOnDisk(specifier: string, ctx: ResolveContext, out: string[]): boolean {
-  const clean = stripModuleQuery(specifier);
-  const parsed = parsePackageSpecifier(clean);
+function resolvePackageOnDisk(
+  baseSpecifier: string,
+  query: string,
+  ctx: ResolveContext,
+  out: string[],
+): boolean {
+  const parsed = parsePackageSpecifier(baseSpecifier);
   if (!parsed) {
     return false;
   }
@@ -581,7 +641,7 @@ function resolvePackageOnDisk(specifier: string, ctx: ResolveContext, out: strin
       visitedDirs.add(dir);
       const pkgDir = path.join(dir, "node_modules", parsed.pkgName);
       if (isExistingDir(pkgDir)) {
-        return resolvePackageDir(pkgDir, parsed.subpath, ctx, out);
+        return resolvePackageDir(pkgDir, parsed.subpath, query, ctx, out);
       }
       const parent = path.dirname(dir);
       if (parent === dir) {
@@ -593,9 +653,9 @@ function resolvePackageOnDisk(specifier: string, ctx: ResolveContext, out: strin
 
   try {
     const req = createRequire(path.join(path.resolve(ctx.modulesDir), "lazy.webui.js"));
-    const resolved = req.resolve(clean);
+    const resolved = req.resolve(baseSpecifier);
     if (resolved) {
-      pushFileAndRealpath(resolved, out);
+      pushFileAndRealpath(resolved, query, out);
       return true;
     }
   } catch {
@@ -605,55 +665,109 @@ function resolvePackageOnDisk(specifier: string, ctx: ResolveContext, out: strin
   return false;
 }
 
+interface ClaimedComponentKeys {
+  paths: string[];
+  exactPackages: string[];
+  suffixPackages: string[];
+}
+
 function collectComponentKeys(
   component: ChunkGroupComponent,
   ctx: ResolveContext,
-  pathsOut: string[],
-  packagesOut: string[],
-): void {
-  if (component.file) {
-    const cleanFile = stripModuleQuery(component.file);
-    if (!resolveFileOnDisk(cleanFile, pathsOut)) {
-      pushUnique(pathsOut, normalizePath(cleanFile));
+): ClaimedComponentKeys {
+  const paths: string[] = [];
+  const exactPackages: string[] = [];
+  const suffixPackages: string[] = [];
+
+  // When a custom resolver returns a result, treat it as authoritative and do
+  // not also claim the unaliased `component.file` or built-in disk candidates.
+  if (ctx.resolve && component.module) {
+    const custom = ctx.resolve(component.module, ctx.modulesDir);
+    if (custom) {
+      const { base, query } = splitPreservedQuery(custom);
+      if (base) {
+        if (!resolveFileOnDisk(base, query, paths)) {
+          pushUnique(paths, `${normalizePath(base)}${query}`);
+        }
+      }
+      return { paths, exactPackages, suffixPackages };
     }
   }
+
+  if (component.file) {
+    const { base, query } = splitPreservedQuery(component.file);
+    if (base && !resolveFileOnDisk(base, query, paths)) {
+      pushUnique(paths, `${normalizePath(base)}${query}`);
+    }
+  }
+
   if (component.module) {
-    if (ctx.resolve) {
-      const custom = ctx.resolve(component.module, ctx.modulesDir);
-      if (custom) {
-        const cleanCustom = stripModuleQuery(custom);
-        if (!resolveFileOnDisk(cleanCustom, pathsOut)) {
-          pushUnique(pathsOut, normalizePath(cleanCustom));
+    const { base, query } = splitPreservedQuery(component.module);
+    if (base) {
+      if (isRelativeSpecifier(base)) {
+        const target = path.resolve(ctx.modulesDir, base);
+        if (!resolveFileOnDisk(target, query, paths)) {
+          pushUnique(paths, `${normalizePath(target)}${query}`);
+        }
+      } else if (path.isAbsolute(base)) {
+        if (!resolveFileOnDisk(base, query, paths)) {
+          pushUnique(paths, `${normalizePath(base)}${query}`);
+        }
+      } else {
+        const resolvedOnDisk = resolvePackageOnDisk(base, query, ctx, paths);
+        const normalizedSpec = `${normalizePath(base)}${query}`;
+        pushUnique(exactPackages, normalizedSpec);
+        // Only fall back to `/node_modules/<specifier>` suffix matching when
+        // the package is not installed on disk (e.g. synthetic/offline configs).
+        // Once resolved on disk, match its exact resolved file identities so
+        // nested duplicate copies under other packages are never claimed.
+        if (!resolvedOnDisk && !base.startsWith("#")) {
+          pushUnique(suffixPackages, normalizedSpec);
         }
       }
     }
-    if (isRelativeSpecifier(component.module)) {
-      const cleanRel = stripModuleQuery(component.module);
-      const target = path.resolve(ctx.modulesDir, cleanRel);
-      if (!resolveFileOnDisk(target, pathsOut)) {
-        pushUnique(pathsOut, normalizePath(target));
-      }
-    } else if (path.isAbsolute(component.module)) {
-      const cleanAbs = stripModuleQuery(component.module);
-      if (!resolveFileOnDisk(cleanAbs, pathsOut)) {
-        pushUnique(pathsOut, normalizePath(cleanAbs));
-      }
-    } else {
-      resolvePackageOnDisk(component.module, ctx, pathsOut);
-      pushUnique(packagesOut, normalizePath(stripModuleQuery(component.module)));
-    }
   }
-}
 
-interface ClaimedComponentKeys {
-  paths: string[];
-  packages: string[];
+  return { paths, exactPackages, suffixPackages };
 }
 
 interface ResolvedGroups {
   perGroup: ClaimedComponentKeys[][];
   conflictedPaths: Set<string>;
-  conflictedPackages: Set<string>;
+  conflictedExactPackages: Set<string>;
+  conflictedSuffixPackages: Set<string>;
+}
+
+function recordOwnership(
+  keys: readonly string[],
+  groupIndex: number,
+  ownerMap: Map<string, number>,
+  conflicts: Set<string>,
+): void {
+  for (let k = 0; k < keys.length; k++) {
+    const key = keys[k]!;
+    const owner = ownerMap.get(key);
+    if (owner === undefined) {
+      ownerMap.set(key, groupIndex);
+    } else if (owner !== groupIndex) {
+      conflicts.add(key);
+    }
+  }
+}
+
+function hasAnyConflict(keys: readonly string[], conflicts: ReadonlySet<string>): boolean {
+  for (let k = 0; k < keys.length; k++) {
+    if (conflicts.has(keys[k]!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function addAll(keys: readonly string[], target: Set<string>): void {
+  for (let k = 0; k < keys.length; k++) {
+    target.add(keys[k]!);
+  }
 }
 
 function resolveGroups(
@@ -662,85 +776,73 @@ function resolveGroups(
 ): ResolvedGroups {
   const perGroup: ClaimedComponentKeys[][] = new Array(groups.length);
   const pathOwner = new Map<string, number>();
-  const packageOwner = new Map<string, number>();
+  const exactPackageOwner = new Map<string, number>();
+  const suffixPackageOwner = new Map<string, number>();
   const conflictedPaths = new Set<string>();
-  const conflictedPackages = new Set<string>();
+  const conflictedExactPackages = new Set<string>();
+  const conflictedSuffixPackages = new Set<string>();
 
   for (let i = 0; i < groups.length; i++) {
     const group = groups[i]!;
     const compKeys: ClaimedComponentKeys[] = new Array(group.components.length);
     for (let j = 0; j < group.components.length; j++) {
-      const paths: string[] = [];
-      const packages: string[] = [];
-      collectComponentKeys(group.components[j]!, ctx, paths, packages);
-      compKeys[j] = { paths, packages };
-
-      for (let k = 0; k < paths.length; k++) {
-        const key = paths[k]!;
-        const owner = pathOwner.get(key);
-        if (owner === undefined) {
-          pathOwner.set(key, i);
-        } else if (owner !== i) {
-          conflictedPaths.add(key);
-        }
-      }
-      for (let k = 0; k < packages.length; k++) {
-        const key = packages[k]!;
-        const owner = packageOwner.get(key);
-        if (owner === undefined) {
-          packageOwner.set(key, i);
-        } else if (owner !== i) {
-          conflictedPackages.add(key);
-        }
-      }
+      const claimed = collectComponentKeys(group.components[j]!, ctx);
+      compKeys[j] = claimed;
+      recordOwnership(claimed.paths, i, pathOwner, conflictedPaths);
+      recordOwnership(claimed.exactPackages, i, exactPackageOwner, conflictedExactPackages);
+      recordOwnership(claimed.suffixPackages, i, suffixPackageOwner, conflictedSuffixPackages);
     }
     perGroup[i] = compKeys;
   }
 
   // If any resolved path or specifier of a component conflicts across groups
   // (for example, an entry tag and a lazy tag sharing one facade file or two
-  // package exports mapping to the same dist module), mark every alias of that
+  // package exports mapping to the same dist file), mark every alias of that
   // component conflicted so it falls back to normal bundler placement rather
   // than pulling unrelated siblings from a lazy or route chunk.
-  if (conflictedPaths.size > 0 || conflictedPackages.size > 0) {
+  if (
+    conflictedPaths.size > 0
+    || conflictedExactPackages.size > 0
+    || conflictedSuffixPackages.size > 0
+  ) {
     for (let i = 0; i < perGroup.length; i++) {
       const compKeys = perGroup[i]!;
       for (let j = 0; j < compKeys.length; j++) {
         const item = compKeys[j]!;
-        let hasConflict = false;
-        for (let k = 0; k < item.paths.length; k++) {
-          if (conflictedPaths.has(item.paths[k]!)) {
-            hasConflict = true;
-            break;
-          }
-        }
-        if (!hasConflict) {
-          for (let k = 0; k < item.packages.length; k++) {
-            if (conflictedPackages.has(item.packages[k]!)) {
-              hasConflict = true;
-              break;
-            }
-          }
-        }
-        if (hasConflict) {
-          for (let k = 0; k < item.paths.length; k++) {
-            conflictedPaths.add(item.paths[k]!);
-          }
-          for (let k = 0; k < item.packages.length; k++) {
-            conflictedPackages.add(item.packages[k]!);
-          }
+        if (
+          hasAnyConflict(item.paths, conflictedPaths)
+          || hasAnyConflict(item.exactPackages, conflictedExactPackages)
+          || hasAnyConflict(item.suffixPackages, conflictedSuffixPackages)
+        ) {
+          addAll(item.paths, conflictedPaths);
+          addAll(item.exactPackages, conflictedExactPackages);
+          addAll(item.suffixPackages, conflictedSuffixPackages);
         }
       }
     }
   }
 
-  return { perGroup, conflictedPaths, conflictedPackages };
+  return {
+    perGroup,
+    conflictedPaths,
+    conflictedExactPackages,
+    conflictedSuffixPackages,
+  };
 }
 
 const CONFLICTED_ENTRY: NormalizedEntry = {
   chunkName: undefined,
   groupKind: "shared",
 };
+
+function makeResolveContext(options: ChunkGroupingOptions): ResolveContext {
+  return {
+    modulesDir: options.modulesDir ?? process.cwd(),
+    resolve: options.resolve,
+    conditions: new Set(options.conditions ?? DEFAULT_EXPORT_CONDITIONS),
+    pkgJsonCache: new Map(),
+  };
+}
 
 function indexGroups(
   groups: readonly ChunkGroup[],
@@ -749,15 +851,12 @@ function indexGroups(
   const prefix = options.prefix ?? "webui-";
   const entryChunk = options.entryChunk ?? false;
   const groupLazyPacks = options.groupLazyPacks ?? true;
-  const ctx: ResolveContext = {
-    modulesDir: options.modulesDir ?? process.cwd(),
-    resolve: options.resolve,
-    pkgJsonCache: new Map(),
-  };
+  const ctx = makeResolveContext(options);
 
   const resolved = resolveGroups(groups, ctx);
   const byPath = new Map<string, NormalizedEntry>();
-  const byPackage = new Map<string, NormalizedEntry>();
+  const byExactPackage = new Map<string, NormalizedEntry>();
+  const bySuffixPackage = new Map<string, NormalizedEntry>();
 
   for (let i = 0; i < groups.length; i++) {
     const group = groups[i]!;
@@ -767,31 +866,44 @@ function indexGroups(
     };
     const compKeys = resolved.perGroup[i]!;
     for (let j = 0; j < compKeys.length; j++) {
-      const { paths, packages } = compKeys[j]!;
+      const { paths, exactPackages, suffixPackages } = compKeys[j]!;
       for (let k = 0; k < paths.length; k++) {
         const key = paths[k]!;
         byPath.set(key, resolved.conflictedPaths.has(key) ? CONFLICTED_ENTRY : entry);
       }
-      for (let k = 0; k < packages.length; k++) {
-        const key = packages[k]!;
-        byPackage.set(key, resolved.conflictedPackages.has(key) ? CONFLICTED_ENTRY : entry);
+      for (let k = 0; k < exactPackages.length; k++) {
+        const key = exactPackages[k]!;
+        byExactPackage.set(
+          key,
+          resolved.conflictedExactPackages.has(key) ? CONFLICTED_ENTRY : entry,
+        );
+      }
+      for (let k = 0; k < suffixPackages.length; k++) {
+        const key = suffixPackages[k]!;
+        bySuffixPackage.set(
+          key,
+          resolved.conflictedSuffixPackages.has(key) ? CONFLICTED_ENTRY : entry,
+        );
       }
     }
   }
 
   return {
     byPath,
-    byPackage,
-    packageKeys: Array.from(byPackage.keys()),
+    byExactPackage,
+    bySuffixPackage,
+    suffixPackageKeys: Array.from(bySuffixPackage.keys()),
   };
 }
 
-function matchPackageSpec(normalizedId: string, specifier: string): boolean {
-  if (normalizedId === specifier) {
-    return true;
-  }
+function matchUnresolvedPackageSuffix(normalizedId: string, specifier: string): boolean {
   const marker = `/node_modules/${specifier}`;
-  return normalizedId.endsWith(marker);
+  if (!normalizedId.endsWith(marker)) {
+    return false;
+  }
+  // Reject nested copies like `/app/node_modules/other/node_modules/@pkg/sub.js`.
+  const prefix = normalizedId.slice(0, normalizedId.length - marker.length);
+  return !prefix.includes("/node_modules/");
 }
 
 /**
@@ -801,6 +913,10 @@ function matchPackageSpec(normalizedId: string, specifier: string): boolean {
  * Co-loaded components of each `<route>` coalesce into one chunk, shared
  * multi-route components coalesce by exact consumer set, and `<if lazy>`
  * pack components stay strictly isolated in per-pack lazy chunks.
+ *
+ * When configuring Rollup 4.35+ or Vite (Rollup), also set
+ * `output.onlyExplicitManualChunks: true` alongside `manualChunks` so Rollup
+ * does not implicitly merge a startup-shared helper into a named lazy chunk.
  */
 export function createManualChunks(
   input: ChunkGroupsInput,
@@ -819,19 +935,20 @@ export function createManualChunks(
     const byPath = indexed.byPath.get(normalized);
     if (byPath !== undefined) {
       // Return directly (even when undefined) so fallback rules can never pull
-      // entry or lazy-only WebUI components into an unrelated chunk.
+      // entry, conflicted, or lazy-only WebUI components into an unrelated chunk.
       return byPath.chunkName;
     }
 
-    if (indexed.packageKeys.length > 0) {
-      const exact = indexed.byPackage.get(normalized);
-      if (exact !== undefined) {
-        return exact.chunkName;
-      }
-      for (let i = 0; i < indexed.packageKeys.length; i++) {
-        const key = indexed.packageKeys[i]!;
-        if (matchPackageSpec(normalized, key)) {
-          return indexed.byPackage.get(key)?.chunkName;
+    const exact = indexed.byExactPackage.get(normalized);
+    if (exact !== undefined) {
+      return exact.chunkName;
+    }
+
+    if (indexed.suffixPackageKeys.length > 0) {
+      for (let i = 0; i < indexed.suffixPackageKeys.length; i++) {
+        const key = indexed.suffixPackageKeys[i]!;
+        if (matchUnresolvedPackageSuffix(normalized, key)) {
+          return indexed.bySuffixPackage.get(key)?.chunkName;
         }
       }
     }
@@ -871,11 +988,7 @@ export function createAdvancedChunks(
   const entryChunk = options.entryChunk ?? false;
   const groupLazyPacks = options.groupLazyPacks ?? true;
   const includeDependenciesRecursively = options.includeDependenciesRecursively ?? false;
-  const ctx: ResolveContext = {
-    modulesDir: options.modulesDir ?? process.cwd(),
-    resolve: options.resolve,
-    pkgJsonCache: new Map(),
-  };
+  const ctx = makeResolveContext(options);
 
   const resolved = resolveGroups(groups, ctx);
   const rules: AdvancedChunkGroup[] = [];
@@ -886,24 +999,31 @@ export function createAdvancedChunks(
       continue;
     }
     const pathSet = new Set<string>();
-    const packageList: string[] = [];
+    const exactPackageSet = new Set<string>();
+    const suffixPackageList: string[] = [];
     const compKeys = resolved.perGroup[i]!;
     for (let j = 0; j < compKeys.length; j++) {
-      const { paths, packages } = compKeys[j]!;
+      const { paths, exactPackages, suffixPackages } = compKeys[j]!;
       for (let k = 0; k < paths.length; k++) {
         const key = paths[k]!;
         if (!resolved.conflictedPaths.has(key)) {
           pathSet.add(key);
         }
       }
-      for (let k = 0; k < packages.length; k++) {
-        const key = packages[k]!;
-        if (!resolved.conflictedPackages.has(key) && !packageList.includes(key)) {
-          packageList.push(key);
+      for (let k = 0; k < exactPackages.length; k++) {
+        const key = exactPackages[k]!;
+        if (!resolved.conflictedExactPackages.has(key)) {
+          exactPackageSet.add(key);
+        }
+      }
+      for (let k = 0; k < suffixPackages.length; k++) {
+        const key = suffixPackages[k]!;
+        if (!resolved.conflictedSuffixPackages.has(key) && !suffixPackageList.includes(key)) {
+          suffixPackageList.push(key);
         }
       }
     }
-    if (pathSet.size === 0 && packageList.length === 0) {
+    if (pathSet.size === 0 && exactPackageSet.size === 0 && suffixPackageList.length === 0) {
       continue;
     }
 
@@ -912,11 +1032,11 @@ export function createAdvancedChunks(
       if (!normalized) {
         return false;
       }
-      if (pathSet.has(normalized)) {
+      if (pathSet.has(normalized) || exactPackageSet.has(normalized)) {
         return true;
       }
-      for (let p = 0; p < packageList.length; p++) {
-        if (matchPackageSpec(normalized, packageList[p]!)) {
+      for (let p = 0; p < suffixPackageList.length; p++) {
+        if (matchUnresolvedPackageSuffix(normalized, suffixPackageList[p]!)) {
           return true;
         }
       }

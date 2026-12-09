@@ -760,10 +760,517 @@ fn relative_component_module_overrides_resolve_extensionless_and_ts_mapped_files
         file_of("index-panel")
     );
     assert!(
-        file_of("query-panel").ends_with("/custom/query-panel.ts"),
+        file_of("query-panel").ends_with("/custom/query-panel.ts?raw=1"),
         "got {}",
         file_of("query-panel")
     );
+}
+
+#[test]
+fn route_pending_and_error_boundary_components_are_excluded_from_route_chunks() {
+    let app = create_app(&[
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><body><app-shell></app-shell>",
+                r#"<route path="/chats" component="chats-page" pending="chats-skeleton" error="chats-error" exact />"#,
+                "</body></html>",
+            ),
+        ),
+        ("app-shell/app-shell.html", "<outlet />"),
+        (
+            "app-shell/app-shell.ts",
+            &webui_component("app-shell", "AppShell", ""),
+        ),
+        (
+            "chats-page/chats-page.html",
+            "<chat-row></chat-row><shared-spinner></shared-spinner>",
+        ),
+        (
+            "chats-page/chats-page.ts",
+            &webui_component("chats-page", "ChatsPage", ""),
+        ),
+        ("chat-row/chat-row.html", "<div>Row</div>"),
+        (
+            "chat-row/chat-row.ts",
+            &webui_component("chat-row", "ChatRow", ""),
+        ),
+        (
+            "chats-skeleton/chats-skeleton.html",
+            "<shared-spinner></shared-spinner>",
+        ),
+        (
+            "chats-skeleton/chats-skeleton.ts",
+            &webui_component("chats-skeleton", "ChatsSkeleton", ""),
+        ),
+        ("chats-error/chats-error.html", "<p>Error</p>"),
+        (
+            "chats-error/chats-error.ts",
+            &webui_component("chats-error", "ChatsError", ""),
+        ),
+        ("shared-spinner/shared-spinner.html", "<span>...</span>"),
+        (
+            "shared-spinner/shared-spinner.ts",
+            &webui_component("shared-spinner", "SharedSpinner", ""),
+        ),
+    ]);
+
+    let result = build_app(app.path());
+    let chats_group = result
+        .chunk_groups
+        .iter()
+        .find(|g| g.name == "route-chats")
+        .expect("route-chats group");
+    let chats_tags: Vec<&str> = chats_group
+        .components
+        .iter()
+        .map(|c| c.tag.as_str())
+        .collect();
+    assert_eq!(chats_tags, ["chat-row", "chats-page"]);
+
+    // Boundary components and helpers shared with boundaries must not appear in
+    // any route or lazy chunk group.
+    for group in &result.chunk_groups {
+        for comp in &group.components {
+            assert!(
+                !matches!(
+                    comp.tag.as_str(),
+                    "chats-skeleton" | "chats-error" | "shared-spinner"
+                ),
+                "boundary component <{}> leaked into chunk group '{}'",
+                comp.tag,
+                group.name
+            );
+        }
+    }
+}
+
+#[test]
+fn merged_manifests_with_identical_relative_output_keys_under_different_roots_do_not_false_warn() {
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionComponent, ProjectionManifest,
+        ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+
+    let app = create_app(&[
+        (
+            "index.html",
+            r#"<!doctype html><html><body><app-shell></app-shell><script type="module" src="/index.js"></script></body></html>"#,
+        ),
+        (
+            "app-shell/app-shell.html",
+            r#"<if condition="open" lazy><lazy-widget></lazy-widget></if>"#,
+        ),
+        (
+            "app-shell/app-shell.ts",
+            &webui_component("app-shell", "AppShell", ""),
+        ),
+        ("lazy-widget/lazy-widget.html", "<div>Widget</div>"),
+        (
+            "lazy-widget/lazy-widget.ts",
+            &webui_component("lazy-widget", "LazyWidget", ""),
+        ),
+    ]);
+
+    // Manifest 1 (root A): owns `app-shell`, entry `dist/index.js` -> `dist/shared.js`.
+    let root_a = TempDir::new().expect("root_a");
+    fs::create_dir_all(root_a.path().join("src")).expect("mkdir");
+    fs::create_dir_all(root_a.path().join("dist")).expect("mkdir");
+    let shell_src = b"export const shell = 1;";
+    let idx_out = b"import './shared.js';";
+    let shared_a_out = b"export const a = 1;";
+    fs::write(root_a.path().join("src/app-shell.ts"), shell_src).expect("write");
+    fs::write(root_a.path().join("dist/index.js"), idx_out).expect("write");
+    fs::write(root_a.path().join("dist/shared.js"), shared_a_out).expect("write");
+    let mut manifest_a = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.0".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "vite".to_string(),
+            bundler: "vite@8.0.0".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: format!("sha256:{}", "c".repeat(64)),
+        build_id: String::new(),
+        inputs: BTreeMap::from([("src/app-shell.ts".to_string(), sha(shell_src))]),
+        outputs: BTreeMap::from([
+            ("dist/index.js".to_string(), sha(idx_out)),
+            ("dist/shared.js".to_string(), sha(shared_a_out)),
+        ]),
+        components: BTreeMap::from([(
+            "app-shell".to_string(),
+            ProjectionComponent {
+                module: "src/app-shell.ts".to_string(),
+                outputs: vec!["dist/index.js".to_string()],
+                hydration_keys: vec!["active".to_string()],
+                navigation_keys: vec!["active".to_string()],
+            },
+        )]),
+        entry_closures: BTreeMap::from([(
+            "dist/index.js".to_string(),
+            vec!["dist/shared.js".to_string()],
+        )]),
+    };
+    manifest_a.build_id = manifest_a.compute_build_id();
+
+    // Manifest 2 (root B): owns `lazy-widget` in its OWN `dist/shared.js` (a
+    // completely different physical file from root A's `dist/shared.js`).
+    let root_b = TempDir::new().expect("root_b");
+    fs::create_dir_all(root_b.path().join("src")).expect("mkdir");
+    fs::create_dir_all(root_b.path().join("dist")).expect("mkdir");
+    let widget_src = b"export const widget = 2;";
+    let shared_b_out = b"export const b = 2;";
+    fs::write(root_b.path().join("src/lazy-widget.ts"), widget_src).expect("write");
+    fs::write(root_b.path().join("dist/shared.js"), shared_b_out).expect("write");
+    let mut manifest_b = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.0".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "vite".to_string(),
+            bundler: "vite@8.0.0".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: format!("sha256:{}", "d".repeat(64)),
+        build_id: String::new(),
+        inputs: BTreeMap::from([("src/lazy-widget.ts".to_string(), sha(widget_src))]),
+        outputs: BTreeMap::from([("dist/shared.js".to_string(), sha(shared_b_out))]),
+        components: BTreeMap::from([(
+            "lazy-widget".to_string(),
+            ProjectionComponent {
+                module: "src/lazy-widget.ts".to_string(),
+                outputs: vec!["dist/shared.js".to_string()],
+                hydration_keys: vec!["active".to_string()],
+                navigation_keys: vec!["active".to_string()],
+            },
+        )]),
+        entry_closures: BTreeMap::new(),
+    };
+    manifest_b.build_id = manifest_b.compute_build_id();
+
+    let result = prepare_build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("prepare")
+    .finish(vec![
+        ProjectionManifestSource::Inline {
+            manifest_path: root_a.path().join("projection.json"),
+            json: serde_json::to_string(&manifest_a).expect("json a"),
+        },
+        ProjectionManifestSource::Inline {
+            manifest_path: root_b.path().join("projection.json"),
+            json: serde_json::to_string(&manifest_b).expect("json b"),
+        },
+    ])
+    .expect("finish");
+
+    assert!(
+        defeat_warnings(&result).is_empty(),
+        "independent roots reusing relative key dist/shared.js must not trigger false warning: {:?}",
+        defeat_warnings(&result)
+    );
+}
+
+#[test]
+fn effective_component_module_overrides_replace_unused_siblings_for_defeat_detection() {
+    let app = create_app(&[
+        ("index.html", "<app-shell></app-shell>"),
+        (
+            "app-shell/app-shell.html",
+            r#"<if condition="open" lazy><outer-dialog></outer-dialog><unused-lazy></unused-lazy></if>"#,
+        ),
+        // Unused sibling of `app-shell` imports `unused-lazy` (must NOT warn once overridden).
+        (
+            "app-shell/app-shell.ts",
+            &webui_component(
+                "app-shell",
+                "AppShellUnused",
+                "import '../custom/unused-lazy';",
+            ),
+        ),
+        // Active override of `app-shell` imports the active override of `outer-dialog` (MUST warn)
+        // AND imports the unused sibling of `unused-lazy` (must NOT warn).
+        (
+            "custom/app-shell-override.ts",
+            &webui_component(
+                "app-shell",
+                "AppShellOverride",
+                "import './outer-dialog-override';\nimport '../unused-lazy/unused-lazy';",
+            ),
+        ),
+        (
+            "outer-dialog/outer-dialog.html",
+            r#"<if condition="inner" lazy><inner-panel></inner-panel></if>"#,
+        ),
+        // Unused sibling of `outer-dialog` (clean).
+        (
+            "outer-dialog/outer-dialog.ts",
+            &webui_component("outer-dialog", "OuterDialogUnused", ""),
+        ),
+        // Active override of `outer-dialog` statically imports `inner-panel` (MUST warn).
+        (
+            "custom/outer-dialog-override.ts",
+            &webui_component(
+                "outer-dialog",
+                "OuterDialogOverride",
+                "import '../inner-panel/inner-panel';",
+            ),
+        ),
+        ("inner-panel/inner-panel.html", "<div>Inner</div>"),
+        (
+            "inner-panel/inner-panel.ts",
+            &webui_component("inner-panel", "InnerPanel", ""),
+        ),
+        ("unused-lazy/unused-lazy.html", "<div>Unused</div>"),
+        (
+            "unused-lazy/unused-lazy.ts",
+            &webui_component("unused-lazy", "UnusedLazySibling", ""),
+        ),
+        (
+            "custom/unused-lazy.ts",
+            &webui_component("unused-lazy", "UnusedLazyOverride", ""),
+        ),
+    ]);
+
+    let result = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        modules_out: Some(app.path().join(".webui")),
+        component_modules: BTreeMap::from([
+            (
+                "app-shell".to_string(),
+                "../custom/app-shell-override".to_string(),
+            ),
+            (
+                "outer-dialog".to_string(),
+                "../custom/outer-dialog-override".to_string(),
+            ),
+            (
+                "unused-lazy".to_string(),
+                "../custom/unused-lazy".to_string(),
+            ),
+        ]),
+        ..BuildOptions::default()
+    })
+    .expect("build");
+
+    let defeats = defeat_warnings(&result);
+    assert_eq!(
+        defeats.len(),
+        2,
+        "expected 2 override defeats: {defeats:#?}"
+    );
+    assert!(defeats.iter().any(|w| {
+        w.component_name() == Some("custom/app-shell-override.ts")
+            && w.title().contains("<outer-dialog>")
+    }));
+    assert!(defeats.iter().any(|w| {
+        w.component_name() == Some("custom/outer-dialog-override.ts")
+            && w.title().contains("<inner-panel>")
+    }));
+    assert!(!defeats.iter().any(|w| w.title().contains("<unused-lazy>")));
+}
+
+#[test]
+fn scriptless_index_html_ignores_unrelated_index_ts_and_skips_non_script_assets() {
+    let app = create_app(&[
+        // No `<script type="module">` tag in `index.html`: unrelated `index.ts`
+        // must NOT be treated as an active page entry!
+        (
+            "index.html",
+            "<!doctype html><html><body><app-shell></app-shell></body></html>",
+        ),
+        ("index.ts", "import './emoji-picker/emoji-picker';\n"),
+        (
+            "app-shell/app-shell.html",
+            r#"<if condition="open" lazy><emoji-picker></emoji-picker></if>"#,
+        ),
+        // Imports non-script assets (.css and .json) whose contents resemble an import;
+        // non-script assets must not be queued or parsed as TypeScript.
+        (
+            "app-shell/app-shell.ts",
+            &webui_component(
+                "app-shell",
+                "AppShell",
+                "import './styles.css';\nimport data from './data.json';\nexport { data };",
+            ),
+        ),
+        (
+            "app-shell/styles.css",
+            "/* import '../emoji-picker/emoji-picker'; */\n.shell { color: red; }\n",
+        ),
+        (
+            "app-shell/data.json",
+            r#"{ "note": "import '../emoji-picker/emoji-picker';" }"#,
+        ),
+        ("emoji-picker/emoji-picker.html", "<div>Emoji</div>"),
+        (
+            "emoji-picker/emoji-picker.ts",
+            &webui_component("emoji-picker", "EmojiPicker", ""),
+        ),
+    ]);
+
+    let result = build_app(app.path());
+    assert!(
+        defeat_warnings(&result).is_empty(),
+        "scriptless index.html and non-script assets must not warn: {:?}",
+        defeat_warnings(&result)
+    );
+}
+
+#[test]
+fn low_priority_module_scripts_are_checked_for_defeats_without_entering_module_preloads() {
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionComponent, ProjectionManifest,
+        ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+
+    let app = create_app(&[
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head>",
+                r#"<script type="module" src="/critical.js"></script>"#,
+                r#"<script type="module" src="/low-entry.js" fetchpriority="low"></script>"#,
+                "</head><body><app-shell></app-shell></body></html>",
+            ),
+        ),
+        ("critical.ts", "import './app-shell/app-shell.js';\n"),
+        // Source-level defeat in a fetchpriority="low" entry script.
+        ("low-entry.ts", "import './emoji-picker/emoji-picker';\n"),
+        (
+            "app-shell/app-shell.html",
+            r#"<if condition="open" lazy><emoji-picker></emoji-picker><manifest-panel></manifest-panel></if>"#,
+        ),
+        (
+            "app-shell/app-shell.ts",
+            &webui_component("app-shell", "AppShell", ""),
+        ),
+        ("emoji-picker/emoji-picker.html", "<div>Emoji</div>"),
+        (
+            "emoji-picker/emoji-picker.ts",
+            &webui_component("emoji-picker", "EmojiPicker", ""),
+        ),
+        ("manifest-panel/manifest-panel.html", "<div>Panel</div>"),
+        (
+            "manifest-panel/manifest-panel.ts",
+            &webui_component("manifest-panel", "ManifestPanel", ""),
+        ),
+        ("dist/critical.js", "// critical entry"),
+        ("dist/critical-chunk.js", "// critical chunk"),
+        ("dist/low-entry.js", "// low-priority entry"),
+        ("dist/low-chunk.js", "// low-priority shared chunk"),
+    ]);
+
+    let shell_b = fs::read(app.path().join("app-shell/app-shell.ts")).expect("read");
+    let emoji_b = fs::read(app.path().join("emoji-picker/emoji-picker.ts")).expect("read");
+    let panel_b = fs::read(app.path().join("manifest-panel/manifest-panel.ts")).expect("read");
+    let crit_b = fs::read(app.path().join("dist/critical.js")).expect("read");
+    let crit_chunk_b = fs::read(app.path().join("dist/critical-chunk.js")).expect("read");
+    let low_b = fs::read(app.path().join("dist/low-entry.js")).expect("read");
+    let low_chunk_b = fs::read(app.path().join("dist/low-chunk.js")).expect("read");
+
+    let mut manifest = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.0".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "vite".to_string(),
+            bundler: "vite@8.0.0".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: format!("sha256:{}", "e".repeat(64)),
+        build_id: String::new(),
+        inputs: BTreeMap::from([
+            ("app-shell/app-shell.ts".to_string(), sha(&shell_b)),
+            ("emoji-picker/emoji-picker.ts".to_string(), sha(&emoji_b)),
+            (
+                "manifest-panel/manifest-panel.ts".to_string(),
+                sha(&panel_b),
+            ),
+        ]),
+        outputs: BTreeMap::from([
+            ("dist/critical.js".to_string(), sha(&crit_b)),
+            ("dist/critical-chunk.js".to_string(), sha(&crit_chunk_b)),
+            ("dist/low-entry.js".to_string(), sha(&low_b)),
+            ("dist/low-chunk.js".to_string(), sha(&low_chunk_b)),
+        ]),
+        components: BTreeMap::from([
+            (
+                "app-shell".to_string(),
+                ProjectionComponent {
+                    module: "app-shell/app-shell.ts".to_string(),
+                    outputs: vec!["dist/critical.js".to_string()],
+                    hydration_keys: vec!["active".to_string()],
+                    navigation_keys: vec!["active".to_string()],
+                },
+            ),
+            (
+                "emoji-picker".to_string(),
+                ProjectionComponent {
+                    module: "emoji-picker/emoji-picker.ts".to_string(),
+                    outputs: vec!["dist/low-entry.js".to_string()],
+                    hydration_keys: vec!["active".to_string()],
+                    navigation_keys: vec!["active".to_string()],
+                },
+            ),
+            (
+                "manifest-panel".to_string(),
+                ProjectionComponent {
+                    module: "manifest-panel/manifest-panel.ts".to_string(),
+                    outputs: vec!["dist/low-chunk.js".to_string()],
+                    hydration_keys: vec!["active".to_string()],
+                    navigation_keys: vec!["active".to_string()],
+                },
+            ),
+        ]),
+        entry_closures: BTreeMap::from([
+            (
+                "dist/critical.js".to_string(),
+                vec!["dist/critical-chunk.js".to_string()],
+            ),
+            (
+                "dist/low-entry.js".to_string(),
+                vec!["dist/low-chunk.js".to_string()],
+            ),
+        ]),
+    };
+    manifest.build_id = manifest.compute_build_id();
+
+    let result = prepare_build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("prepare")
+    .finish(vec![ProjectionManifestSource::Inline {
+        manifest_path: app.path().join("projection.json"),
+        json: serde_json::to_string(&manifest).expect("json"),
+    }])
+    .expect("finish");
+
+    // Preload hints must STILL exclude `low-chunk.js`!
+    assert_eq!(result.protocol.module_preloads, ["/critical-chunk.js"]);
+
+    // Defeat detection MUST catch both the source defeat (`emoji-picker` in `low-entry.ts`)
+    // and the manifest defeat (`manifest-panel` in `dist/low-chunk.js`).
+    let defeats = defeat_warnings(&result);
+    assert_eq!(defeats.len(), 2, "{defeats:#?}");
+    assert!(defeats.iter().any(|w| {
+        w.component_name() == Some("low-entry.ts") && w.title().contains("<emoji-picker>")
+    }));
+    assert!(defeats.iter().any(|w| {
+        w.title().contains("<manifest-panel>") && w.title().contains("dist/low-chunk.js")
+    }));
 }
 
 // ── Feature 2: Bundler-agnostic route/pack chunk-group manifest ────────────

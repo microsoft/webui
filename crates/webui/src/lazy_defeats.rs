@@ -87,14 +87,6 @@ pub(crate) fn detect_source_defeats(input: &SourceDefeatInput<'_>, warnings: &mu
         return;
     }
 
-    let eager_roots = collect_eager_roots(
-        input,
-        &eager_components,
-        &canonical_app,
-        &targets.all_lazy_paths,
-        generated_lazy_path.as_deref(),
-    );
-
     let mut state = NestedScanState {
         canonical_app: &canonical_app,
         canonical_modules: &canonical_modules,
@@ -102,6 +94,9 @@ pub(crate) fn detect_source_defeats(input: &SourceDefeatInput<'_>, warnings: &mu
         cache: ScanCache::new(generated_lazy_path),
         reported: HashSet::new(),
     };
+
+    let eager_roots =
+        collect_eager_roots(input, &eager_components, &targets.all_lazy_paths, &state);
 
     if !eager_roots.is_empty() {
         let scan = walk_static_graph(&eager_roots, &targets, &mut state.scanner, &mut state.cache);
@@ -182,8 +177,8 @@ pub(crate) fn detect_manifest_defeats(
         let mut matched_outputs: Vec<&str> = component
             .outputs
             .iter()
-            .map(String::as_str)
-            .filter(|output| eager_outputs.contains(output))
+            .filter(|output| eager_outputs.contains(output.identity.as_path()))
+            .map(|output| output.key.as_str())
             .collect();
         if matched_outputs.is_empty() {
             continue;
@@ -207,12 +202,16 @@ fn extract_warned_tag(title: &str) -> Option<&str> {
     Some(tag)
 }
 
-/// Collect output keys belonging to the entry closures loaded by this page's
-/// `<script type="module" src>` elements.
+/// Collect canonical physical output identities belonging to the entry closures
+/// loaded by this page's `<script type="module" src>` elements.
+///
+/// Comparing canonical `PathBuf` identities rather than relative manifest keys
+/// avoids false positives when merged projection manifests from independent
+/// roots reuse identical relative paths such as `dist/shared.js`.
 fn page_eager_outputs<'a>(
     entry_closures: &'a BTreeMap<PathBuf, crate::projection::EntryClosure>,
     module_entry_srcs: &[String],
-) -> HashSet<&'a str> {
+) -> HashSet<&'a Path> {
     let mut eager_outputs = HashSet::new();
     for src in module_entry_srcs {
         if src.contains("//") || src.contains(':') {
@@ -234,9 +233,9 @@ fn page_eager_outputs<'a>(
         if src_file.is_empty() {
             continue;
         }
-        let mut by_basename: Vec<&crate::projection::EntryClosure> = entry_closures
-            .values()
-            .filter(|closure| {
+        let mut by_basename: Vec<(&PathBuf, &crate::projection::EntryClosure)> = entry_closures
+            .iter()
+            .filter(|(_, closure)| {
                 let entry_file = match closure.entry_key.rfind('/') {
                     Some(index) => &closure.entry_key[index + 1..],
                     None => closure.entry_key.as_str(),
@@ -251,7 +250,7 @@ fn page_eager_outputs<'a>(
                 let suffix = format!("/{clean}");
                 let mut exact: Vec<_> = by_basename
                     .into_iter()
-                    .filter(|closure| {
+                    .filter(|(_, closure)| {
                         closure.entry_key == clean || closure.entry_key.ends_with(&suffix)
                     })
                     .collect();
@@ -263,10 +262,10 @@ fn page_eager_outputs<'a>(
             }
             _ => None,
         };
-        if let Some(closure) = matched {
-            eager_outputs.insert(closure.entry_key.as_str());
+        if let Some((entry_identity, closure)) = matched {
+            eager_outputs.insert(entry_identity.as_path());
             for member in &closure.members {
-                eager_outputs.insert(member.key.as_str());
+                eager_outputs.insert(member.identity.as_path());
             }
         }
     }
@@ -406,6 +405,41 @@ fn lazy_only_scripted_regions<'a>(
     map
 }
 
+enum EffectiveModule<'a> {
+    Local(PathBuf),
+    External(&'a str),
+}
+
+/// Resolve the effective implementation module for `tag`: an explicit
+/// `component_modules` override wins over any discovered sibling script.
+fn effective_component_module<'a>(
+    tag: &str,
+    component_scripts: &ComponentScripts,
+    component_modules: &'a BTreeMap<String, String>,
+    modules_dir: &Path,
+) -> Option<EffectiveModule<'a>> {
+    if let Some(specifier) = component_modules.get(tag) {
+        if specifier.starts_with("./") || specifier.starts_with("../") {
+            let clean = strip_query_and_fragment(specifier);
+            return resolve_relative_module(modules_dir, clean).map(EffectiveModule::Local);
+        }
+        return Some(EffectiveModule::External(specifier.as_str()));
+    }
+    let path = component_scripts.get(tag)?.as_deref()?;
+    canonical_file(path).map(EffectiveModule::Local)
+}
+
+fn strip_query_and_fragment(specifier: &str) -> &str {
+    let mut end = specifier.len();
+    if let Some(query) = specifier.find('?') {
+        end = end.min(query);
+    }
+    if let Some(fragment) = specifier.get(1..).and_then(|rest| rest.find('#')) {
+        end = end.min(fragment + 1);
+    }
+    &specifier[..end]
+}
+
 struct LazyTargets<'a> {
     by_path: HashMap<PathBuf, Vec<&'a str>>,
     by_specifier: HashMap<&'a str, Vec<&'a str>>,
@@ -424,27 +458,22 @@ impl<'a> LazyTargets<'a> {
         let mut all_lazy_paths = HashSet::new();
 
         for &tag in lazy_regions.keys() {
-            if let Some(specifier) = component_modules.get(tag) {
-                if is_relative_specifier(specifier) {
-                    if let Some(resolved) = resolve_relative_module(modules_dir, specifier) {
-                        all_lazy_paths.insert(resolved.clone());
-                        by_path.entry(resolved).or_default().push(tag);
-                    }
-                } else {
-                    by_specifier
-                        .entry(specifier.as_str())
-                        .or_default()
-                        .push(tag);
-                }
-            }
-            if let Some(Some(path)) = component_scripts.get(tag) {
-                if let Some(canonical) = canonical_file(path) {
-                    all_lazy_paths.insert(canonical.clone());
-                    let entry = by_path.entry(canonical).or_default();
+            match effective_component_module(tag, component_scripts, component_modules, modules_dir)
+            {
+                Some(EffectiveModule::Local(resolved)) => {
+                    all_lazy_paths.insert(resolved.clone());
+                    let entry = by_path.entry(resolved).or_default();
                     if !entry.contains(&tag) {
                         entry.push(tag);
                     }
                 }
+                Some(EffectiveModule::External(specifier)) => {
+                    let entry = by_specifier.entry(specifier).or_default();
+                    if !entry.contains(&tag) {
+                        entry.push(tag);
+                    }
+                }
+                None => {}
             }
         }
         Self {
@@ -462,52 +491,64 @@ impl<'a> LazyTargets<'a> {
 fn collect_eager_roots(
     input: &SourceDefeatInput<'_>,
     eager_components: &HashSet<&str>,
-    canonical_app: &Path,
     lazy_paths: &HashSet<PathBuf>,
-    generated_lazy: Option<&Path>,
+    state: &NestedScanState<'_>,
 ) -> Vec<PathBuf> {
     let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
+    let generated_lazy = state.cache.generated_lazy.as_deref();
 
     for &tag in eager_components {
-        if let Some(Some(path)) = input.component_scripts.get(tag) {
-            if let Some(canonical) = canonical_file(path) {
-                if !lazy_paths.contains(&canonical) && generated_lazy != Some(canonical.as_path()) {
-                    roots.insert(canonical);
+        if let Some(EffectiveModule::Local(canonical)) = effective_component_module(
+            tag,
+            input.component_scripts,
+            input.component_modules,
+            state.canonical_modules,
+        ) {
+            if !lazy_paths.contains(&canonical) && generated_lazy != Some(canonical.as_path()) {
+                roots.insert(canonical);
+            }
+        }
+    }
+
+    if !input.module_entry_srcs.is_empty() {
+        let mut resolved_from_html = false;
+        for src in input.module_entry_srcs {
+            if let Some(resolved) = resolve_entry_script(state.canonical_app, src) {
+                resolved_from_html = true;
+                if !lazy_paths.contains(&resolved) && generated_lazy != Some(resolved.as_path()) {
+                    roots.insert(resolved);
                 }
             }
         }
-    }
 
-    let mut resolved_from_html = false;
-    for src in input.module_entry_srcs {
-        if let Some(resolved) = resolve_entry_script(canonical_app, src) {
-            resolved_from_html = true;
-            if !lazy_paths.contains(&resolved) && generated_lazy != Some(resolved.as_path()) {
-                roots.insert(resolved);
+        // Only fall back to conventional entry filenames when the HTML page
+        // explicitly declares a `<script type="module" src>` whose bundled
+        // output name did not directly match a source file in `app_dir`.
+        // Pages with no HTML module scripts never trigger this fallback.
+        if !resolved_from_html {
+            let entry_stem = Path::new(input.entry)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("index");
+            if entry_stem.eq_ignore_ascii_case("index") {
+                for stem in CONVENTIONAL_ENTRIES {
+                    insert_stem_entries(
+                        state.canonical_app,
+                        stem,
+                        lazy_paths,
+                        generated_lazy,
+                        &mut roots,
+                    );
+                }
+            } else {
+                insert_stem_entries(
+                    state.canonical_app,
+                    entry_stem,
+                    lazy_paths,
+                    generated_lazy,
+                    &mut roots,
+                );
             }
-        }
-    }
-
-    // Only fall back to conventional entry filenames when the HTML page did
-    // not resolve an explicit `<script type="module" src>` entry; otherwise a
-    // multi-entry app's `home.html` could accidentally pull in `index.ts`.
-    if !resolved_from_html {
-        let entry_stem = Path::new(input.entry)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("index");
-        if entry_stem.eq_ignore_ascii_case("index") {
-            for stem in CONVENTIONAL_ENTRIES {
-                insert_stem_entries(canonical_app, stem, lazy_paths, generated_lazy, &mut roots);
-            }
-        } else {
-            insert_stem_entries(
-                canonical_app,
-                entry_stem,
-                lazy_paths,
-                generated_lazy,
-                &mut roots,
-            );
         }
     }
 
@@ -675,6 +716,7 @@ fn walk_static_graph<'a>(
             if targets.all_lazy_paths.contains(&resolved)
                 || cache.generated_lazy.as_deref() == Some(resolved.as_path())
                 || is_inside_node_modules(&resolved)
+                || !is_script_file(&resolved)
             {
                 continue;
             }
@@ -768,10 +810,12 @@ fn detect_nested_lazy_defeats<'a>(
         }
     }
     for (owner, owner_packs) in nested_by_owner {
-        let Some(Some(owner_script)) = input.component_scripts.get(owner) else {
-            continue;
-        };
-        let Some(canonical_owner) = canonical_file(owner_script) else {
+        let Some(EffectiveModule::Local(canonical_owner)) = effective_component_module(
+            owner,
+            input.component_scripts,
+            input.component_modules,
+            state.canonical_modules,
+        ) else {
             continue;
         };
         let owner_eager = component_non_lazy_closure(input.protocol, owner);
@@ -936,6 +980,16 @@ fn canonical_file(path: &Path) -> Option<PathBuf> {
 fn is_inside_node_modules(path: &Path) -> bool {
     path.components()
         .any(|component| matches!(component, Component::Normal(name) if name == "node_modules"))
+}
+
+fn is_script_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            SCRIPT_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
 }
 
 fn display_relative(root: &Path, path: &Path) -> String {

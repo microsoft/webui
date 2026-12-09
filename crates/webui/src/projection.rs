@@ -48,7 +48,7 @@ const HASH_BUFFER_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ComponentEntry {
     pub module: String,
-    pub outputs: Vec<String>,
+    pub outputs: Vec<EntryClosureMember>,
     pub hydration_keys: Vec<String>,
     pub navigation_keys: Vec<String>,
 }
@@ -205,14 +205,25 @@ fn load_fragment_bytes(path: &Path, bytes: &[u8]) -> Result<ProjectionSnapshot, 
 
     let mut artifacts = inputs.identities;
     merge_artifacts(&mut artifacts, outputs.identities)?;
+    let output_paths = outputs.physical_paths;
     let runtime_components = components
         .into_iter()
         .map(|(tag, entry)| {
+            let qualified_outputs = entry
+                .outputs
+                .into_iter()
+                .filter_map(|key| {
+                    output_paths.get(&key).map(|identity| EntryClosureMember {
+                        key,
+                        identity: identity.clone(),
+                    })
+                })
+                .collect();
             (
                 tag,
                 ComponentEntry {
                     module: entry.module,
-                    outputs: entry.outputs,
+                    outputs: qualified_outputs,
                     hydration_keys: entry.hydration_keys,
                     navigation_keys: entry.navigation_keys,
                 },
@@ -1094,7 +1105,10 @@ mod tests {
             "demo-card".to_string(),
             ComponentEntry {
                 module: "demo-card.ts".to_string(),
-                outputs: vec!["dist/index.js".to_string()],
+                outputs: vec![EntryClosureMember {
+                    key: "dist/index.js".to_string(),
+                    identity: PathBuf::from("dist/index.js"),
+                }],
                 hydration_keys: vec!["client".to_string()],
                 navigation_keys: vec!["client".to_string()],
             },

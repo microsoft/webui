@@ -164,11 +164,23 @@ pub(crate) fn derive_chunk_groups(input: &ChunkGroupInput<'_>) -> Vec<ChunkGroup
         .filter(|tag| resolved_modules.contains_key(*tag))
         .collect();
 
-    let route_roots = collect_route_roots(input.protocol, input.entry, &resolved_modules);
+    let (route_roots, boundary_tags) =
+        collect_route_roots(input.protocol, input.entry, &resolved_modules);
     let consumers = build_consumers(&route_roots, input.packs);
 
+    // Exclude both startup components and route pending/error boundary closures
+    // from route/lazy coalescing so boundary UI (which must be available before
+    // route loading succeeds or when it fails) never pulls the destination route
+    // chunk into startup.
+    let mut excluded_tags = entry_tags.clone();
+    for tag in &boundary_tags {
+        if let Some((key, _)) = resolved_modules.get_key_value(tag.as_str()) {
+            excluded_tags.insert(key.as_str());
+        }
+    }
+
     let non_entry_tags: Vec<&str> =
-        collect_non_entry_tags(&route_roots, input.packs, &entry_tags, &resolved_modules);
+        collect_non_entry_tags(&route_roots, input.packs, &excluded_tags, &resolved_modules);
 
     let mut groups: Vec<ChunkGroup> = Vec::new();
     let mut used_names: HashSet<String> = HashSet::new();
@@ -245,9 +257,14 @@ fn resolve_one_component(
 ) -> Option<ChunkGroupComponent> {
     if let Some(specifier) = override_specifier {
         let file = if specifier.starts_with("./") || specifier.starts_with("../") {
-            let clean = specifier.split(['?', '#']).next().unwrap_or(specifier);
-            crate::lazy_defeats::resolve_relative_module(modules_dir, clean)
-                .map(|resolved| portable_path(&resolved))
+            let (clean, query) = split_specifier_query(specifier);
+            crate::lazy_defeats::resolve_relative_module(modules_dir, clean).map(|resolved| {
+                let mut portable = portable_path(&resolved);
+                if let Some(query) = query {
+                    portable.push_str(query);
+                }
+                portable
+            })
         } else {
             None
         };
@@ -271,15 +288,31 @@ fn resolve_one_component(
     })
 }
 
+/// Split a relative module specifier into its path portion and optional `?query`
+/// (stripping any `#fragment` suffix after the first character).
+fn split_specifier_query(specifier: &str) -> (&str, Option<&str>) {
+    let without_fragment = match specifier.get(1..).and_then(|rest| rest.find('#')) {
+        Some(idx) => &specifier[..idx + 1],
+        None => specifier,
+    };
+    match without_fragment.find('?') {
+        Some(q) => (&without_fragment[..q], Some(&without_fragment[q..])),
+        None => (without_fragment, None),
+    }
+}
+
 /// Iteratively collect every `<route>` reachable from `entry` (and nested
-/// inside route components) together with its non-lazy scripted components.
+/// inside route components) together with its non-lazy scripted components,
+/// plus the set of scripted components reachable from route `pending`/`error`
+/// boundaries (which must remain outside destination route chunks).
 fn collect_route_roots(
     protocol: &WebUIProtocol,
     entry: &str,
     scripted: &BTreeMap<String, ChunkGroupComponent>,
-) -> Vec<RouteRoot> {
+) -> (Vec<RouteRoot>, BTreeSet<String>) {
     let mut routes: Vec<RouteRoot> = Vec::new();
     let mut seen_routes: HashSet<(String, String)> = HashSet::new();
+    let mut boundary_tags: BTreeSet<String> = BTreeSet::new();
 
     // Queue entries: (parent_path, route_node)
     let mut pending_routes: Vec<(String, &WebUIFragmentRoute)> = Vec::new();
@@ -298,6 +331,15 @@ fn collect_route_roots(
             fragment_id: route.fragment_id.clone(),
             components,
         });
+
+        for boundary in [
+            route.pending_component.as_str(),
+            route.error_component.as_str(),
+        ] {
+            if !boundary.is_empty() {
+                collect_non_lazy_closure(protocol, &[boundary], scripted, &mut boundary_tags);
+            }
+        }
 
         for child in &route.children {
             pending_routes.push((full_path.clone(), child));
@@ -325,7 +367,7 @@ fn collect_route_roots(
             .cmp(&right.full_path)
             .then_with(|| left.fragment_id.cmp(&right.fragment_id))
     });
-    routes
+    (routes, boundary_tags)
 }
 
 /// Find direct `<route>` declarations inside `root` without crossing `<if lazy>`
@@ -365,30 +407,42 @@ fn collect_fragment_routes<'a>(
 }
 
 /// Scripted components reachable from a route level without crossing child
-/// `<route>`s or `<if lazy>` boundaries.
+/// `<route>`s or `<if lazy>` boundaries. Route `pending` and `error` boundary
+/// components are deliberately excluded so importing them ahead of navigation
+/// does not load the destination route's chunk eagerly.
 fn collect_route_non_lazy_components(
     protocol: &WebUIProtocol,
     route: &WebUIFragmentRoute,
     scripted: &BTreeMap<String, ChunkGroupComponent>,
 ) -> BTreeSet<String> {
     let mut components = BTreeSet::new();
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut pending: Vec<&str> = Vec::new();
-
-    for candidate in [
-        route.fragment_id.as_str(),
-        route.pending_component.as_str(),
-        route.error_component.as_str(),
-    ] {
-        if !candidate.is_empty() {
-            if scripted.contains_key(candidate) {
-                components.insert(candidate.to_owned());
-            }
-            pending.push(candidate);
-        }
+    let mut roots: Vec<&str> = Vec::with_capacity(2);
+    if !route.fragment_id.is_empty() {
+        roots.push(route.fragment_id.as_str());
     }
     if !route.content_fragment_id.is_empty() {
-        pending.push(route.content_fragment_id.as_str());
+        roots.push(route.content_fragment_id.as_str());
+    }
+    collect_non_lazy_closure(protocol, &roots, scripted, &mut components);
+    components
+}
+
+fn collect_non_lazy_closure(
+    protocol: &WebUIProtocol,
+    roots: &[&str],
+    scripted: &BTreeMap<String, ChunkGroupComponent>,
+    components: &mut BTreeSet<String>,
+) {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&str> = Vec::with_capacity(roots.len());
+
+    for &root in roots {
+        if !root.is_empty() {
+            if scripted.contains_key(root) {
+                components.insert(root.to_owned());
+            }
+            pending.push(root);
+        }
     }
 
     while let Some(id) = pending.pop() {
@@ -417,8 +471,6 @@ fn collect_route_non_lazy_components(
             }
         }
     }
-
-    components
 }
 
 fn build_consumers(route_roots: &[RouteRoot], packs: &[LazyPackFile]) -> Vec<Consumer> {

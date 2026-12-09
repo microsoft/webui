@@ -277,11 +277,17 @@ const prepared = prepareBuild({
 });
 prepared.writeModules();
 
-// vite.config.ts / programmatic vite build:
+// vite.config.ts / programmatic vite build (Rollup 4.35+):
 export const rollupOutput = {
+  onlyExplicitManualChunks: true,
   manualChunks: createManualChunks(prepared.chunkGroups),
 };
 ```
+
+> **Rollup note:** Set `onlyExplicitManualChunks: true` alongside
+> `manualChunks` so Rollup does not implicitly pull a helper shared between
+> startup and a `<if lazy>` pack into the named lazy chunk. (`createAdvancedChunks`
+> defaults `includeDependenciesRecursively` to `false` for Rolldown / Vite 8.)
 
 ```typescript
 // Rolldown / Vite 8 (zero-addon import consuming `webui build --metafile`)
@@ -303,7 +309,8 @@ Options shared by both helpers:
 | `modulesDir` | `process.cwd()` | Base directory for resolving relative `component.module` entries when `file` is omitted |
 | `entryChunk` | `false` | Keep `entry` components in the main entry chunk (`false`), emit `${prefix}entry` (`true`), or name a custom chunk |
 | `groupLazyPacks` | `true` | Coalesce co-loaded components within each `<if lazy>` pack into one isolated lazy chunk; `false` leaves lazy components ungrouped while still preventing `fallback` from absorbing them |
-| `resolve` | - | Optional `(specifier, importerDir) => string \| undefined \| null` hook for custom bundler aliases when built-in file and `package.json` `exports` resolution does not apply |
+| `resolve` | - | Optional `(specifier, importerDir) => string \| undefined \| null` hook for custom bundler aliases; a returned ID is authoritative and skips built-in file/package resolution |
+| `conditions` | `["browser", "module", "import", "default"]` | Active `package.json` `exports` conditions used when resolving package specifiers on disk; only the first matching branch is claimed |
 | `fallback` | - | (`createManualChunks` only) Fallback callback invoked only for non-WebUI modules such as `node_modules` |
 | `includeDependenciesRecursively` | `false` | (`createAdvancedChunks` only) Passed to Rolldown group rules; defaults to `false` so route groups never pull in lazy or cross-route modules |
 

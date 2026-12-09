@@ -160,8 +160,12 @@ crossing `<if lazy>` boundaries:
 ```js
 import { createManualChunks, createAdvancedChunks } from "@microsoft/webui/chunks.js";
 
-// Vite / Rollup:
-const rollupOutput = { manualChunks: createManualChunks(prepared.chunkGroups) };
+// Vite / Rollup (set onlyExplicitManualChunks: true so shared startup helpers
+// are not implicitly pulled into named lazy chunks):
+const rollupOutput = {
+  onlyExplicitManualChunks: true,
+  manualChunks: createManualChunks(prepared.chunkGroups),
+};
 
 // Rolldown / Vite 8:
 const rolldownOutput = { codeSplitting: createAdvancedChunks(prepared.chunkGroups) };

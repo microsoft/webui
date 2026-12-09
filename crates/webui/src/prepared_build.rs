@@ -63,7 +63,7 @@ pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError>
             packs: &lazy_pack_files,
             component_scripts: &raw.component_scripts,
             component_modules: &options.component_modules,
-            module_entry_srcs: &raw.module_entry_srcs,
+            module_entry_srcs: &raw.all_module_entry_srcs,
         },
         &mut raw.warnings,
     );
@@ -234,7 +234,7 @@ fn apply_projection(
         &lazy_defeats::ManifestDefeatInput {
             protocol: &raw.protocol,
             entry: &options.entry,
-            module_entry_srcs: &raw.module_entry_srcs,
+            module_entry_srcs: &raw.all_module_entry_srcs,
             packs: lazy_pack_files,
             snapshot: &merged,
         },

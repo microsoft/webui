@@ -593,6 +593,7 @@ struct RawBuildOutput {
     component_count: usize,
     token_count: usize,
     module_entry_srcs: Vec<String>,
+    all_module_entry_srcs: Vec<String>,
 }
 
 /// Internal build logic shared by `build()` and `build_to_disk()`.
@@ -716,6 +717,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     // Read before synthetic asset roots parse because module entry sources are
     // entry-local. Boundary declarations live in the fragment graph itself.
     let module_entry_srcs = parser.module_entry_srcs().to_vec();
+    let all_module_entry_srcs = parser.all_module_entry_srcs().to_vec();
 
     let synthetic_asset_fragments =
         parse_component_asset_roots(&mut parser, &options.component_asset_roots)?;
@@ -941,6 +943,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         component_count,
         token_count,
         module_entry_srcs,
+        all_module_entry_srcs,
     })
 }
 

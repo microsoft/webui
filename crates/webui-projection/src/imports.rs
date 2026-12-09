@@ -148,6 +148,8 @@ struct LineCursor<'a> {
     pos: usize,
     line: usize,
     line_start: usize,
+    column: usize,
+    cached_snippet: Option<(usize, String)>,
 }
 
 impl<'a> LineCursor<'a> {
@@ -158,6 +160,8 @@ impl<'a> LineCursor<'a> {
             pos: 0,
             line: 1,
             line_start: 0,
+            column: 1,
+            cached_snippet: None,
         }
     }
 
@@ -167,40 +171,64 @@ impl<'a> LineCursor<'a> {
             self.pos = 0;
             self.line = 1;
             self.line_start = 0;
+            self.column = 1;
+            self.cached_snippet = None;
         }
         while self.pos < clamped {
-            if self.bytes[self.pos] == b'\n' {
+            let byte = self.bytes[self.pos];
+            if byte == b'\n' {
                 self.line += 1;
                 self.line_start = self.pos + 1;
+                self.column = 1;
+            } else if (byte & 0xC0) != 0x80 {
+                // Count UTF-8 lead bytes so column advances in O(1) amortized.
+                self.column += 1;
             }
             self.pos += 1;
         }
-        let line_prefix = self.source.get(self.line_start..clamped).unwrap_or("");
-        let column = line_prefix.chars().count() + 1;
-
-        let mut line_end = clamped;
-        while line_end < self.bytes.len() && self.bytes[line_end] != b'\n' {
-            line_end += 1;
-        }
-        let raw_line = self
-            .source
-            .get(self.line_start..line_end)
-            .unwrap_or("")
-            .trim();
-        let snippet = truncate_chars(raw_line, MAX_SNIPPET_CHARS);
-        (self.line, column, snippet)
+        let snippet = match &self.cached_snippet {
+            Some((cached_line, text)) if *cached_line == self.line => text.clone(),
+            _ => {
+                let text = extract_line_snippet(self.source, self.line_start, MAX_SNIPPET_CHARS);
+                self.cached_snippet = Some((self.line, text.clone()));
+                text
+            }
+        };
+        (self.line, self.column, snippet)
     }
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        let mut out = String::with_capacity(prefix.len() + 3);
-        out.push_str(&prefix);
-        out.push_str("...");
-        out
+/// Extract a trimmed, bounded snippet starting at `line_start` without scanning
+/// past `max_chars` non-whitespace characters on arbitrarily long lines.
+fn extract_line_snippet(source: &str, line_start: usize, max_chars: usize) -> String {
+    let tail = source.get(line_start..).unwrap_or("");
+    let mut chars = tail.chars().peekable();
+    // Skip leading horizontal whitespace on the current line.
+    while let Some(&ch) = chars.peek() {
+        if ch == '\n' || ch == '\r' || !ch.is_whitespace() {
+            break;
+        }
+        chars.next();
+    }
+
+    let mut prefix = String::new();
+    let mut truncated = false;
+    for (count, ch) in chars.enumerate() {
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        if count == max_chars {
+            truncated = true;
+            break;
+        }
+        prefix.push(ch);
+    }
+
+    if truncated {
+        prefix.push_str("...");
+        prefix
     } else {
+        prefix.truncate(prefix.trim_end().len());
         prefix
     }
 }
@@ -270,5 +298,25 @@ async function loadLater() {
         assert_eq!(second[0].specifier, "./two.js");
         assert_eq!(second[0].line, 1);
         assert_eq!(second[0].column, 3);
+    }
+
+    #[test]
+    fn scans_many_single_line_imports_with_exact_utf8_columns_and_cached_snippet() {
+        let mut source = String::from("/* é */ ");
+        let mut expected_cols = Vec::with_capacity(1_000);
+        for i in 0..1_000 {
+            expected_cols.push(source.chars().count() + 1);
+            source.push_str(&format!("import './m{i}';"));
+        }
+        let mut scanner = StaticImportScanner::new();
+        let imports = scanner.scan(Path::new("minified.js"), &source);
+        assert_eq!(imports.len(), 1_000);
+        for (i, imp) in imports.iter().enumerate() {
+            assert_eq!(imp.line, 1);
+            assert_eq!(imp.column, expected_cols[i]);
+            assert_eq!(imp.specifier, format!("./m{i}"));
+            assert!(imp.snippet.ends_with("..."));
+            assert_eq!(imp.snippet, imports[0].snippet);
+        }
     }
 }

@@ -565,3 +565,157 @@ test("conflicting group claims on a shared facade file leave the shared file to 
   assert.equal(pkgLazyRule.test("@vendor/shared/lazy"), false);
   assert.equal(pkgLazyRule.test(lazyOnlyPanelPath), true);
 });
+
+test("chunk helpers preserve leading # aliases, identity-changing queries, active export conditions, authoritative custom resolve, and exact package copies", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "webui-chunk-precision-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  writeFiles(dir, {
+    "src/picker.ts": "export class Picker {}\n",
+    "src/replaced-picker.ts": "export class ReplacedPicker {}\n",
+    "src/shell-alias.ts": "export class ShellAlias {}\n",
+    "src/dialog-alias.ts": "export class DialogAlias {}\n",
+    // Conditional exports package with distinct development vs production/default entries.
+    "node_modules/@vendor/cond/package.json": JSON.stringify({
+      name: "@vendor/cond",
+      type: "module",
+      exports: {
+        "./picker": {
+          development: "./dist/picker.dev.js",
+          production: "./dist/picker.prod.js",
+          default: "./dist/picker.default.js",
+        },
+      },
+    }),
+    "node_modules/@vendor/cond/dist/picker.dev.js": "export const mode = 'dev';\n",
+    "node_modules/@vendor/cond/dist/picker.prod.js": "export const mode = 'prod';\n",
+    "node_modules/@vendor/cond/dist/picker.default.js": "export const mode = 'default';\n",
+    // Separate nested copy of `@vendor/cond` inside another dependency.
+    "node_modules/other/node_modules/@vendor/cond/dist/picker.default.js":
+      "export const copy = 'nested';\n",
+    "node_modules/other/node_modules/@vendor/cond/picker":
+      "export const copy = 'nested-raw';\n",
+  });
+
+  const modulesDir = path.join(dir, ".webui");
+  mkdirSync(modulesDir, { recursive: true });
+  const pickerFile = realpathSync(path.join(dir, "src/picker.ts"));
+  const replacedPickerFile = realpathSync(path.join(dir, "src/replaced-picker.ts"));
+  const devEntry = realpathSync(path.join(dir, "node_modules/@vendor/cond/dist/picker.dev.js"));
+  const prodEntry = realpathSync(path.join(dir, "node_modules/@vendor/cond/dist/picker.prod.js"));
+  const defaultEntry = realpathSync(
+    path.join(dir, "node_modules/@vendor/cond/dist/picker.default.js"),
+  );
+  const nestedCopy = realpathSync(
+    path.join(dir, "node_modules/other/node_modules/@vendor/cond/dist/picker.default.js"),
+  );
+
+  // 1. Leading `#` subpath imports in different groups must NOT collapse to `""` and conflict.
+  const hashGroups: ChunkGroup[] = [
+    {
+      name: "entry",
+      kind: "entry",
+      consumers: ["entry:index.html"],
+      components: [{ tag: "ui-shell", module: "#ui/shell" }],
+    },
+    {
+      name: "lazy-app-0",
+      kind: "lazy",
+      consumers: ["lazy:app::lazy:@0"],
+      regions: ["app::lazy:@0"],
+      components: [{ tag: "ui-dialog", module: "#ui/dialog" }],
+    },
+  ];
+  const hashManual = createManualChunks(hashGroups, { modulesDir });
+  assert.equal(hashManual("#ui/shell"), undefined);
+  assert.equal(hashManual("#ui/dialog"), "webui-lazy-app-0");
+  const hashAdv = createAdvancedChunks(hashGroups, { modulesDir });
+  const hashLazyRule = hashAdv.groups.find((g) => g.name === "webui-lazy-app-0")!;
+  assert.ok(hashLazyRule);
+  assert.equal(hashLazyRule.test("#ui/dialog"), true);
+  assert.equal(hashLazyRule.test("#ui/shell"), false);
+
+  // 2. Identity-changing queries (`?raw`, `?url`) must NOT match plain component modules,
+  //    while identity-preserving cache-busters (`?v=123`) and Rollup CJS suffixes still match.
+  const queryGroups: ChunkGroup[] = [
+    {
+      name: "lazy-app-0",
+      kind: "lazy",
+      consumers: ["lazy:app::lazy:@0"],
+      regions: ["app::lazy:@0"],
+      components: [{ tag: "local-picker", module: "../src/picker.ts", file: pickerFile }],
+    },
+  ];
+  const queryManual = createManualChunks(queryGroups, { modulesDir });
+  assert.equal(queryManual(pickerFile), "webui-lazy-app-0");
+  assert.equal(queryManual(`${pickerFile}?v=abc123`), "webui-lazy-app-0");
+  assert.equal(queryManual(`${pickerFile}?commonjs-proxy`), "webui-lazy-app-0");
+  assert.equal(queryManual(`${pickerFile}?raw`), undefined);
+  assert.equal(queryManual(`${pickerFile}?url`), undefined);
+  assert.equal(queryManual(`${pickerFile}?raw&v=abc123`), undefined);
+
+  const queryAdv = createAdvancedChunks(queryGroups, { modulesDir });
+  const queryRule = queryAdv.groups[0]!;
+  assert.equal(queryRule.test(pickerFile), true);
+  assert.equal(queryRule.test(`${pickerFile}?v=abc123`), true);
+  assert.equal(queryRule.test(`${pickerFile}?raw`), false);
+  assert.equal(queryRule.test(`${pickerFile}?url`), false);
+
+  // 3. Active export conditions: default conditions (`browser`, `module`, `import`, `default`)
+  //    claim ONLY `picker.default.js` (NOT `picker.dev.js`, `picker.prod.js`, or nested copy).
+  const condGroups: ChunkGroup[] = [
+    {
+      name: "lazy-cond-0",
+      kind: "lazy",
+      consumers: ["lazy:cond::lazy:@0"],
+      regions: ["cond::lazy:@0"],
+      components: [{ tag: "cond-picker", module: "@vendor/cond/picker" }],
+    },
+  ];
+  const defaultCondManual = createManualChunks(condGroups, { modulesDir });
+  assert.equal(defaultCondManual(defaultEntry), "webui-lazy-cond-0");
+  assert.equal(defaultCondManual(devEntry), undefined);
+  assert.equal(defaultCondManual(prodEntry), undefined);
+  // Nested duplicate copy under another package must NEVER match once resolved on disk.
+  assert.equal(defaultCondManual(nestedCopy), undefined);
+  assert.equal(
+    defaultCondManual(path.join(dir, "node_modules/other/node_modules/@vendor/cond/picker")),
+    undefined,
+  );
+
+  // Explicit `development` condition claims ONLY `picker.dev.js`.
+  const devCondManual = createManualChunks(condGroups, {
+    modulesDir,
+    conditions: ["browser", "development", "import", "default"],
+  });
+  assert.equal(devCondManual(devEntry), "webui-lazy-cond-0");
+  assert.equal(devCondManual(prodEntry), undefined);
+  assert.equal(devCondManual(defaultEntry), undefined);
+
+  // Explicit `production` condition claims ONLY `picker.prod.js`.
+  const prodCondAdv = createAdvancedChunks(condGroups, {
+    modulesDir,
+    conditions: ["browser", "production", "import", "default"],
+  });
+  const prodRule = prodCondAdv.groups[0]!;
+  assert.equal(prodRule.test(prodEntry), true);
+  assert.equal(prodRule.test(devEntry), false);
+  assert.equal(prodRule.test(defaultEntry), false);
+  assert.equal(prodRule.test(nestedCopy), false);
+
+  // 4. Authoritative custom `resolve`: returning a replacement path claims ONLY
+  //    the replacement and does NOT also claim the original `component.file`.
+  const authManual = createManualChunks(queryGroups, {
+    modulesDir,
+    resolve: (spec) => (spec === "../src/picker.ts" ? replacedPickerFile : undefined),
+  });
+  assert.equal(authManual(replacedPickerFile), "webui-lazy-app-0");
+  assert.equal(authManual(pickerFile), undefined);
+
+  const authAdv = createAdvancedChunks(queryGroups, {
+    modulesDir,
+    resolve: (spec) => (spec === "../src/picker.ts" ? replacedPickerFile : undefined),
+  });
+  assert.equal(authAdv.groups[0]!.test(replacedPickerFile), true);
+  assert.equal(authAdv.groups[0]!.test(pickerFile), false);
+});

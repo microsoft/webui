@@ -960,6 +960,12 @@ pub struct HtmlParser {
     /// preloading it would undo the deferral the author asked for.
     /// Explicit `fetchpriority="low"` modules are excluded for the same reason.
     module_entry_srcs: Vec<String>,
+    /// Static `<script type="module" src="...">` URLs outside `<boundary>`,
+    /// including `fetchpriority="low"` modules. Used by build-time analysis
+    /// (such as `<if lazy>` static-import defeat checks) that must inspect
+    /// every module entry the browser executes, without promoting low-priority
+    /// scripts to `<link rel="modulepreload">`.
+    all_module_entry_srcs: Vec<String>,
 }
 
 struct BuiltComponentTemplate {
@@ -1971,6 +1977,7 @@ impl HtmlParser {
             boundary_parent_scope: None,
             opaque_style_source_scope: false,
             module_entry_srcs: Vec::new(),
+            all_module_entry_srcs: Vec::new(),
         }
     }
 
@@ -2667,6 +2674,17 @@ impl HtmlParser {
         &self.module_entry_srcs
     }
 
+    /// Static `<script type="module" src="...">` URLs outside `<boundary>`,
+    /// including `fetchpriority="low"` scripts.
+    ///
+    /// Unlike [`Self::module_entry_srcs`], this retains low-priority entries
+    /// that the browser still executes so build-time analyses can inspect them
+    /// without altering `<link rel="modulepreload">` hints.
+    #[must_use]
+    pub fn all_module_entry_srcs(&self) -> &[String] {
+        &self.all_module_entry_srcs
+    }
+
     /// Iterate component tags and whether each effectively uses Shadow DOM.
     ///
     /// This remains available independently of parser plugins so protocol
@@ -2906,6 +2924,7 @@ impl HtmlParser {
         let is_token_root = self.in_progress_fragments.is_empty();
         if is_token_root {
             self.module_entry_srcs.clear();
+            self.all_module_entry_srcs.clear();
         }
         self.boundary_names_by_owner.remove(&fragment_key);
         // Save the caller's fragment id and restore it before returning. A
@@ -3517,19 +3536,13 @@ impl HtmlParser {
     /// thing to author — they just carry no preload information.
     ///
     /// The caller has already excluded scripts inside a `<boundary>`.
+    #[cold]
+    #[inline(never)]
     fn record_module_entry(&mut self, element: &Element<'_>) {
         let Some(src) = element.attr("src") else {
             return;
         };
         if src.is_empty() || src.contains("{{") {
-            return;
-        }
-        if element
-            .attrs()
-            .find(|attr| attr.name.eq_ignore_ascii_case("fetchpriority"))
-            .and_then(|attr| attr.value)
-            .is_some_and(|priority| priority.eq_ignore_ascii_case("low"))
-        {
             return;
         }
         if !element
@@ -3540,6 +3553,17 @@ impl HtmlParser {
         }
         // Document order is meaningful and duplicates are near-impossible, so
         // this stays a `Vec` scan rather than paying for a set.
+        if !self.all_module_entry_srcs.iter().any(|seen| seen == src) {
+            self.all_module_entry_srcs.push(src.to_string());
+        }
+        if element
+            .attrs()
+            .find(|attr| attr.name.eq_ignore_ascii_case("fetchpriority"))
+            .and_then(|attr| attr.value)
+            .is_some_and(|priority| priority.eq_ignore_ascii_case("low"))
+        {
+            return;
+        }
         if self.module_entry_srcs.iter().any(|seen| seen == src) {
             return;
         }
@@ -10592,6 +10616,18 @@ mod tests {
             parser.module_entry_srcs(),
             ["/streaming.js", "/critical.js", "/ordinary.js"],
             "low-priority application chunks must not be pulled into head preloads"
+        );
+        assert_eq!(
+            parser.all_module_entry_srcs(),
+            [
+                "/streaming.js",
+                "/low-head.js",
+                "/application.js",
+                "/low-cased.js",
+                "/critical.js",
+                "/ordinary.js"
+            ],
+            "all_module_entry_srcs retains low-priority module entries for build-time analysis"
         );
         let records = parser.into_fragment_records();
         let raw = records["index.html"]
