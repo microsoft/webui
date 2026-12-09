@@ -75,6 +75,7 @@ export function warmFromLinkHeader(
   const header = response.headers?.get?.('link');
   if (!header) return;
 
+  const responseBase = response.url || documentBaseUri();
   const styleHrefs: string[] = [];
   const moduleHrefs: string[] = [];
   let pos = 0;
@@ -97,14 +98,17 @@ export function warmFromLinkHeader(
       end++;
     }
 
-    if (href && isSafePreloadHref(href)) {
-      const { rel, as } = parseLinkParams(header, gt + 1, end);
-      if (rel === 'preload' && as === 'style') {
-        styleHrefs.push(href);
-        hints++;
-      } else if (rel === 'modulepreload') {
-        moduleHrefs.push(href);
-        hints++;
+    if (href) {
+      const target = resolveLinkTarget(href, responseBase);
+      if (target) {
+        const { rel, as } = parseLinkParams(header, gt + 1, end);
+        if (rel === 'preload' && as === 'style') {
+          styleHrefs.push(target.href);
+          hints++;
+        } else if (rel === 'modulepreload' && target.origin === location.origin) {
+          moduleHrefs.push(target.href);
+          hints++;
+        }
       }
     }
     pos = end + 1;
@@ -112,11 +116,18 @@ export function warmFromLinkHeader(
 
   if (styleHrefs.length > 0) {
     const filtered = filterResidentStyleHrefs(styleHrefs);
-    if (filtered.length > 0) window.__webuiPreloadStyles?.(filtered, 'low');
+    if (filtered.length > 0) {
+      if (window.__webuiPreloadStyles) {
+        window.__webuiPreloadStyles(filtered, 'low');
+      } else {
+        for (let i = 0; i < filtered.length; i++) {
+          appendWarmLink('style', filtered[i], warmLinks, releaseWarmLink);
+        }
+      }
+    }
   }
   for (let i = 0; i < moduleHrefs.length; i++) {
-    const resolved = resolveSameOriginUrl(moduleHrefs[i]);
-    if (resolved) appendWarmLink('module', resolved, warmLinks, releaseWarmLink);
+    appendWarmLink('module', moduleHrefs[i], warmLinks, releaseWarmLink);
   }
 }
 
@@ -168,12 +179,12 @@ function assetBaseUrl(): string | URL {
   return base ? new URL(base, docBase) : docBase;
 }
 
-function isSafePreloadHref(href: string): boolean {
+function resolveLinkTarget(href: string, base: string): URL | null {
   try {
-    const { protocol } = new URL(href, assetBaseUrl());
-    return protocol === 'https:' || protocol === 'http:';
+    const url = new URL(href, base);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -186,8 +197,7 @@ function filterResidentStyleHrefs(hrefs: readonly string[]): string[] {
   for (const link of docLinks.byId.values()) resident.add(link.href);
   const filtered: string[] = [];
   for (let i = 0; i < hrefs.length; i++) {
-    const resolved = resolveAssetUrl(hrefs[i]);
-    if (!resident.has(resolved)) filtered.push(hrefs[i]);
+    if (!resident.has(hrefs[i])) filtered.push(hrefs[i]);
   }
   return filtered;
 }
@@ -196,19 +206,8 @@ export function resolveAssetUrl(href: string): string {
   return new URL(href, assetBaseUrl()).href;
 }
 
-function resolveSameOriginUrl(href: string): string | null {
-  try {
-    const url = new URL(href, documentBaseUri());
-    return (url.protocol === 'https:' || url.protocol === 'http:') && url.origin === location.origin
-      ? url.href
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 export function appendWarmLink(
-  kind: 'fetch' | 'module',
+  kind: 'fetch' | 'module' | 'style',
   resolvedHref: string,
   warmLinks: Map<string, TrackedWarmLink>,
   releaseWarmLink: (key: string) => void,
@@ -219,7 +218,9 @@ export function appendWarmLink(
   if (typeof document.head.querySelectorAll === 'function') {
     const selector = kind === 'module'
       ? 'link[rel="modulepreload"]'
-      : 'link[rel="preload"][as="fetch"]';
+      : kind === 'style'
+        ? 'link[rel="preload"][as="style"]'
+        : 'link[rel="preload"][as="fetch"]';
     const existing = document.head.querySelectorAll<HTMLLinkElement>(selector);
     for (let i = 0; i < existing.length; i++) {
       if (existing[i].href === resolvedHref) return;
@@ -232,8 +233,8 @@ export function appendWarmLink(
     if (nonce) link.nonce = nonce;
   } else {
     link.rel = 'preload';
-    link.as = 'fetch';
-    link.crossOrigin = 'anonymous';
+    link.as = kind;
+    if (kind === 'fetch') link.crossOrigin = 'anonymous';
   }
   link.href = resolvedHref;
   link.fetchPriority = 'low';

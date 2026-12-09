@@ -474,8 +474,14 @@ impl Protocol {
             inventory_hex,
             &mut index,
         )?;
-        let asset_base =
-            (!self.protocol().asset_base.is_empty()).then(|| self.protocol().asset_base.clone());
+        let asset_base = match crate::StateInject::resolve(&state) {
+            Ok(inject) => PartialAssetBase::Effective(
+                inject
+                    .effective_asset_base(self.protocol())
+                    .map(str::to_owned),
+            ),
+            Err(_) => PartialAssetBase::InvalidRequestOverride,
+        };
         let state = select_owned_state(state, &state_selection)?;
         let response = PartialResponseWithState::new(response, state)?;
         Ok(PartialNavigation {
@@ -3459,6 +3465,14 @@ fn render_partial_indexed_with_state<'a>(
 /// Maximum number of HTTP `Link` preload hints emitted on a partial response.
 const MAX_PARTIAL_PRELOAD_HINTS: usize = 16;
 
+/// Asset base resolved for a prepared partial navigation.
+enum PartialAssetBase {
+    /// Request-effective base (validated `$webui.assetBase` override, else build default).
+    Effective(Option<String>),
+    /// Request supplied an invalid `$webui.assetBase`; omit preload `Link` hints.
+    InvalidRequestOverride,
+}
+
 /// A serializable navigation response with projected state and route-match status.
 ///
 /// Returned by [`Protocol::prepare_partial`]. Its JSON representation preserves
@@ -3471,7 +3485,7 @@ pub struct PartialNavigation {
     #[serde(skip)]
     matched: bool,
     #[serde(skip)]
-    asset_base: Option<String>,
+    asset_base: PartialAssetBase,
 }
 
 impl PartialNavigation {
@@ -3481,10 +3495,14 @@ impl PartialNavigation {
         self.matched
     }
 
-    /// Configured build-time asset base for this protocol, if any.
+    /// Effective asset base for this response (`$webui.assetBase` override, else
+    /// the protocol's build default), or `None` when unset or invalid.
     #[must_use]
     pub fn asset_base(&self) -> Option<&str> {
-        self.asset_base.as_deref()
+        match &self.asset_base {
+            PartialAssetBase::Effective(base) => base.as_deref(),
+            PartialAssetBase::InvalidRequestOverride => None,
+        }
     }
 
     /// Build a bounded HTTP `Link` header value (`<href>; rel=preload; as=style`)
@@ -3492,11 +3510,16 @@ impl PartialNavigation {
     ///
     /// Returns `None` when the partial carries no Link stylesheets (for example
     /// under `style`/`module` CSS or when the client's inventory already covers
-    /// all route styles). When `asset_base` is supplied (or the protocol has a
-    /// configured asset base), base-relative hrefs are prefixed accordingly.
+    /// all route styles), or when the request supplied an invalid `$webui.assetBase`.
+    /// When `asset_base` is supplied (or an effective asset base was resolved
+    /// from the request/protocol), base-relative hrefs are prefixed accordingly.
     /// Unsafe hrefs are skipped and output is capped at 16 hints.
     #[must_use]
     pub fn preload_link_header(&self, asset_base: Option<&str>) -> Option<String> {
+        let effective = match &self.asset_base {
+            PartialAssetBase::Effective(base) => base.as_deref(),
+            PartialAssetBase::InvalidRequestOverride => return None,
+        };
         let styles = self.response.response.get("componentStyles")?.as_object()?;
         if styles.get("strategy")?.as_str() != Some("link") {
             return None;
@@ -3507,7 +3530,7 @@ impl PartialNavigation {
         }
         let base = asset_base
             .filter(|value| !value.is_empty())
-            .or(self.asset_base.as_deref())
+            .or(effective)
             .filter(|value| is_safe_link_header_uri(value));
         let mut header = String::new();
         let mut count = 0usize;
@@ -6745,6 +6768,37 @@ mod tests {
                 .as_deref(),
             Some("<https://cdn.example.com/v2/items-page.css>; rel=preload; as=style")
         );
+
+        // Request-level `$webui.assetBase` overrides the protocol build-time base.
+        let request_override = protocol
+            .prepare_partial(
+                serde_json::json!({"$webui": {"assetBase": "https://cdn.example.com/req/"}}),
+                "index.html",
+                "/items",
+                "",
+            )
+            .unwrap();
+        assert_eq!(
+            request_override.asset_base(),
+            Some("https://cdn.example.com/req/")
+        );
+        assert_eq!(
+            request_override.preload_link_header(None).as_deref(),
+            Some("<https://cdn.example.com/req/items-page.css>; rel=preload; as=style")
+        );
+
+        // An invalid `$webui.assetBase` omits preload hints instead of falling back to a stale base.
+        let invalid_override = protocol
+            .prepare_partial(
+                serde_json::json!({"$webui": {"assetBase": "javascript:alert(1)"}}),
+                "index.html",
+                "/items",
+                "",
+            )
+            .unwrap();
+        assert_eq!(invalid_override.asset_base(), None);
+        assert_eq!(invalid_override.preload_link_header(None), None);
+        assert_eq!(invalid_override.preload_link_header(Some("/static/")), None);
 
         let cold_json = serde_json::to_value(&cold).unwrap();
         let inv = cold_json["inventory"].as_str().unwrap();

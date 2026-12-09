@@ -142,7 +142,11 @@ element.$prefetch = function (this: Host, path?: string): void {
 };
 
 installRenderTaskRetry(retryFailed);
-if (typeof window !== 'undefined') window.__webuiPrefetchLazy = warmTemplatePacks;
+if (typeof window !== 'undefined') {
+  window.__webuiPrefetchLazy = (template) => {
+    if (template && typeof template === 'object') warmTemplatePacks(template as TemplateMeta);
+  };
+}
 installLazyResolver(resolve, (meta, instance) => {
   // A region body rendered by the server hydrates with its templates but not
   // its scripts, so they load now at activation priority.

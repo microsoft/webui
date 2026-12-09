@@ -271,13 +271,98 @@ test('prepared preload warms style and modulepreload Link headers at response ar
     focusIn?.(focusEvent('/next'));
     const raw = await prepared.take('/next', '0a');
     assert.ok(raw);
-    assert.deepEqual(preloadedStyles, [[['/next.css'], 'low']]);
+    assert.deepEqual(preloadedStyles, [[[`${location.origin}/next.css`], 'low']]);
     assert.equal(appendedLinks.length, 1);
     assert.equal(appendedLinks[0].rel, 'modulepreload');
     assert.ok(appendedLinks[0].href.endsWith('/chunks/next.js'));
     assert.equal(appendedLinks[0].nonce, 'csp-42');
     assert.equal(appendedLinks[0].fetchPriority, 'low');
     prepared.destroy();
+  } finally {
+    window.__webuiPreloadStyles = origPreloadStyles;
+    (document as unknown as { createElement: typeof origCreateElement }).createElement = origCreateElement;
+    Object.defineProperty(document, 'head', { value: origHead, configurable: true });
+  }
+});
+
+test('Link header resolves relative assetBase hrefs against response URL without double-prefixing', async () => {
+  const preloadedStyles: Array<[readonly string[], RequestPriority | undefined]> = [];
+  const origPreloadStyles = window.__webuiPreloadStyles;
+  window.__webui = { inventory: '0a', assetBase: 'static/' };
+  window.__webuiPreloadStyles = (hrefs, priority) => {
+    preloadedStyles.push([hrefs, priority]);
+    return undefined;
+  };
+  globalThis.fetch = async () => {
+    const resp = new Response(JSON.stringify({ path: '/next', chain: [] }), {
+      headers: {
+        'content-type': 'application/json',
+        link: '<static/page.css>; rel=preload; as=style',
+      },
+      status: 200,
+    });
+    Object.defineProperty(resp, 'url', { value: `${location.origin}/next` });
+    return resp;
+  };
+
+  try {
+    const prepared = prepareRoutePreload();
+    focusIn?.(focusEvent('/next'));
+    const raw = await prepared.take('/next', '0a');
+    assert.ok(raw);
+    assert.deepEqual(preloadedStyles, [[[`${location.origin}/static/page.css`], 'low']]);
+    prepared.destroy();
+  } finally {
+    window.__webuiPreloadStyles = origPreloadStyles;
+  }
+});
+
+test('pre-hydration prepare() warms style Link headers via <link rel="preload" as="style"> when runtime is not installed yet', async () => {
+  const appendedLinks: Array<{ rel: string; as?: string; href: string; fetchPriority?: string; removed?: boolean }> = [];
+  const origPreloadStyles = window.__webuiPreloadStyles;
+  const origHead = document.head;
+  const origCreateElement = document.createElement;
+  window.__webuiPreloadStyles = undefined;
+  (document as unknown as { createElement: (tag: string) => unknown }).createElement = () => {
+    const el = {
+      rel: '',
+      as: '',
+      href: '',
+      fetchPriority: '',
+      removed: false,
+      remove() { el.removed = true; },
+    };
+    return el;
+  };
+  Object.defineProperty(document, 'head', {
+    value: {
+      querySelectorAll: () => [],
+      appendChild(el: { rel: string; as?: string; href: string; fetchPriority?: string; removed?: boolean }) {
+        appendedLinks.push(el);
+      },
+    },
+    configurable: true,
+  });
+  globalThis.fetch = async () => new Response(JSON.stringify({ path: '/next', chain: [] }), {
+    headers: {
+      'content-type': 'application/json',
+      link: '</next.css>; rel=preload; as=style',
+    },
+    status: 200,
+  });
+
+  try {
+    const prepared = prepareRoutePreload();
+    focusIn?.(focusEvent('/next'));
+    const raw = await prepared.take('/next', '0a');
+    assert.ok(raw);
+    assert.equal(appendedLinks.length, 1);
+    assert.equal(appendedLinks[0].rel, 'preload');
+    assert.equal(appendedLinks[0].as, 'style');
+    assert.equal(appendedLinks[0].href, `${location.origin}/next.css`);
+    assert.equal(appendedLinks[0].fetchPriority, 'low');
+    prepared.destroy();
+    assert.equal(appendedLinks[0].removed, true, 'destroy should release pre-hydration warm link');
   } finally {
     window.__webuiPreloadStyles = origPreloadStyles;
     (document as unknown as { createElement: typeof origCreateElement }).createElement = origCreateElement;
