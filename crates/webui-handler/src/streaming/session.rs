@@ -743,6 +743,8 @@ impl SessionCore {
             json_scratch: std::mem::take(&mut self.json_scratch),
             scope_pool: std::mem::take(&mut self.scope_pool),
             document_style_resources: std::mem::take(&mut self.document_style_resources),
+            buffered_style_source_scope: false,
+            buffered_inline_style_sources: Vec::new(),
             shadow_style_roots: std::mem::take(&mut self.shadow_style_roots),
             borrowed_scope_pool: Vec::new(),
             virtual_ssr: std::mem::take(&mut self.virtual_ssr),

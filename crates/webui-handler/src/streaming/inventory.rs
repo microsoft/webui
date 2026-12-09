@@ -447,6 +447,8 @@ mod tests {
             json_scratch: Vec::new(),
             scope_pool: Vec::new(),
             document_style_resources: HashSet::new(),
+            buffered_style_source_scope: false,
+            buffered_inline_style_sources: Vec::new(),
             shadow_style_roots: Vec::new(),
             borrowed_scope_pool: Vec::new(),
             virtual_ssr: crate::virtual_ssr::VirtualSsrState::default(),

@@ -739,7 +739,7 @@ impl ContinuationVm {
                 }
             }
         }
-        handler.process_signal(signal, context)
+        self.render_boundary_free(context, |context| handler.process_signal(signal, context))
     }
 
     fn begin_component<'data>(

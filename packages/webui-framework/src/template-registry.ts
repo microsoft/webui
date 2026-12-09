@@ -354,7 +354,106 @@ function loadWebUIDataBlock(): void {
   }
   el?.remove();
   webuiDataLoaded = true;
-  if (componentStyles !== undefined) registerComponentStyleCatalog(componentStyles);
+  if (componentStyles !== undefined) {
+    if (componentStyles.strategy === 'style' && componentStyles.resources) {
+      resolveInlineStyleSources(
+        componentStyles.resources as Record<string, { kind?: string; css?: string | null } | undefined>,
+      );
+    }
+    registerComponentStyleCatalog(componentStyles);
+  }
+}
+
+/**
+ * Resolve `css: null` entries in a `strategy: 'style'` catalog from `<style data-ws-style>`
+ * nodes emitted in the SSR HTML. When `limit` is non-zero (streaming), scans only the
+ * `[start, end)` range within `root`; otherwise scans `document.head` and `document.body`.
+ *
+ * @internal
+ */
+export function resolveInlineStyleSources(
+  resources: Record<string, { kind?: string; css?: string | null } | undefined>,
+  start?: Node | null,
+  end?: Node | null,
+  root?: Node | null,
+  limit = 0,
+): void {
+  let missing = 0;
+  const ids = Object.keys(resources);
+  for (let i = 0; i < ids.length; i++) {
+    const r = resources[ids[i]];
+    if (r?.kind === 'style' && r.css === null) missing++;
+  }
+  if (!missing) return;
+
+  const claim = (node: Node): boolean => {
+    if (node.nodeName !== 'STYLE') return false;
+    const style = node as HTMLStyleElement;
+    if (!style.hasAttribute('data-ws-style')) return false;
+    const r = resources[style.getAttribute('data-webui-resource') ?? ''];
+    if (r?.kind !== 'style' || r.css !== null) return false;
+    const css = style.textContent;
+    if (!css) return false;
+    r.css = css;
+    style.removeAttribute('data-ws-style');
+    return --missing === 0;
+  };
+
+  if (!limit) {
+    for (let n = document.head?.firstChild ?? null; n; n = n.nextSibling) {
+      if (claim(n)) return;
+    }
+    root = document.body;
+    start = root?.firstChild ?? null;
+    end = null;
+  }
+
+  if (root && (!limit || end)) {
+    let node = start ?? null;
+    let visited = 0;
+    while (node && node !== end) {
+      if (limit && ++visited > limit) {
+        throw new Error(
+          `[WebUI] Inline component stylesheet scan exceeded ${limit} nodes in streaming checkpoint`,
+        );
+      }
+      if (claim(node)) return;
+      const shadowFirst = node.nodeType === 1 ? (node as Element).shadowRoot?.firstChild : null;
+      const next = shadowFirst ?? node.firstChild;
+      if (next) {
+        node = next;
+        continue;
+      }
+      let cur: Node | null = node;
+      while (cur && cur !== root) {
+        if (cur.nodeType === 11) {
+          const host: Element | null = (cur as ShadowRoot).host ?? null;
+          if (host) {
+            if (host.firstChild) {
+              cur = host.firstChild;
+              break;
+            }
+            cur = host;
+            continue;
+          }
+        }
+        if (cur.nextSibling) {
+          cur = cur.nextSibling;
+          break;
+        }
+        cur = cur.parentNode;
+      }
+      node = cur === root ? null : cur;
+    }
+  }
+
+  const unresolved = ids.filter(id => {
+    const r = resources[id];
+    return r?.kind === 'style' && r.css === null;
+  });
+  throw new Error(
+    `[WebUI] Missing inline component stylesheet${limit ? ' in streaming checkpoint' : ''}: ${unresolved.join(', ')}`,
+  );
 }
 
 /**

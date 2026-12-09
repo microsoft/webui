@@ -5,7 +5,7 @@
 
 use crate::hydration_reads::SnapshotInput;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use webui_protocol::WebUIProtocol;
 
 use super::root::{ComponentHostOrigin, PendingStreamingRoot};
@@ -23,6 +23,7 @@ pub(crate) struct RecordCapture {
     pub(super) walk_roots: Vec<(u32, Option<Box<str>>)>,
     pub(super) seen: Vec<u8>,
     pub(super) needs_expansion: bool,
+    pub(super) inline_style_sources: Vec<u32>,
 }
 
 impl RecordCapture {
@@ -32,6 +33,7 @@ impl RecordCapture {
             walk_roots: Vec::new(),
             seen: vec![0; component_count.div_ceil(8)],
             needs_expansion: false,
+            inline_style_sources: Vec::new(),
         }
     }
 
@@ -40,6 +42,7 @@ impl RecordCapture {
         self.walk_roots.clear();
         self.seen.fill(0);
         self.needs_expansion = false;
+        self.inline_style_sources.clear();
     }
 }
 
@@ -78,9 +81,10 @@ pub(crate) struct StreamingRenderState<'data> {
     /// template or closure is emitted.
     pub(super) style_resource_inventory: Vec<u8>,
     style_source_scope: bool,
-    // Borrowed from this resume's installed ShadowRoot styles. A boundary
-    // resumes and commits in one call, so the set never crosses a host step.
-    pub(super) inline_style_sources: Option<HashSet<&'data str>>,
+    /// Style resource indices emitted with `data-ws-style` in the active
+    /// boundary or span. Indexed by `style_resource_index` so open spans can
+    /// retain them across host steps with zero borrowing or HashSet allocation.
+    pub(super) inline_style_sources: Vec<u32>,
     /// Unique component indexes rendered since the previous checkpoint, in
     /// render order. Storing the startup-built index rather than the tag string
     /// keeps capture allocation-free, lets every consumer skip the
@@ -135,6 +139,7 @@ pub(crate) struct StreamingProgress {
     pub(super) template_inventory: Vec<u8>,
     pub(super) style_resource_inventory: Vec<u8>,
     style_source_scope: bool,
+    pub(super) inline_style_sources: Vec<u32>,
     pub(super) checkpoint_tags: Vec<u32>,
     pub(super) checkpoint_walk_roots: Vec<(u32, Option<Box<str>>)>,
     pub(super) checkpoint_seen: Vec<u8>,
@@ -176,6 +181,7 @@ impl StreamingProgress {
             template_inventory: vec![0; inventory_bytes],
             style_resource_inventory: vec![0; style_inventory_bytes],
             style_source_scope: true,
+            inline_style_sources: Vec::new(),
             checkpoint_tags: Vec::new(),
             checkpoint_walk_roots: Vec::new(),
             checkpoint_seen: vec![0; inventory_bytes],
@@ -223,7 +229,7 @@ impl<'data> StreamingRenderState<'data> {
             template_inventory: progress.template_inventory,
             style_resource_inventory: progress.style_resource_inventory,
             style_source_scope: progress.style_source_scope,
-            inline_style_sources: None,
+            inline_style_sources: progress.inline_style_sources,
             checkpoint_tags: progress.checkpoint_tags,
             checkpoint_walk_roots: progress.checkpoint_walk_roots,
             checkpoint_seen: progress.checkpoint_seen,
@@ -258,6 +264,7 @@ impl<'data> StreamingRenderState<'data> {
             template_inventory: self.template_inventory,
             style_resource_inventory: self.style_resource_inventory,
             style_source_scope: self.style_source_scope,
+            inline_style_sources: self.inline_style_sources,
             checkpoint_tags: self.checkpoint_tags,
             checkpoint_walk_roots: self.checkpoint_walk_roots,
             checkpoint_seen: self.checkpoint_seen,
@@ -276,6 +283,10 @@ impl<'data> StreamingRenderState<'data> {
             &mut self.checkpoint_needs_expansion,
             &mut capture.needs_expansion,
         );
+        std::mem::swap(
+            &mut self.inline_style_sources,
+            &mut capture.inline_style_sources,
+        );
     }
 
     #[inline]
@@ -289,7 +300,9 @@ impl<'data> StreamingRenderState<'data> {
     #[inline]
     #[must_use]
     pub(crate) fn suppress_active_inline_style_sources(&mut self) -> bool {
-        if self.style_source_scope && self.active_boundary.is_some() {
+        if self.style_source_scope
+            && (self.active_boundary.is_some() || self.current_span.is_some())
+        {
             self.style_source_scope = false;
             return true;
         }
@@ -304,24 +317,29 @@ impl<'data> StreamingRenderState<'data> {
     #[inline]
     pub(crate) fn record_inline_style_source(
         &mut self,
-        resource: &'data str,
+        resource: &str,
         resource_index: &HashMap<String, u32>,
     ) -> bool {
-        if self.active_boundary.is_none() || !self.style_source_scope {
-            return false;
-        }
-        // A definition already delivered by an earlier record won't be in
-        // this delta. The first record has no such definitions to check.
-        if self.bootstrap_sent
-            && resource_index.get(resource).is_some_and(|&index| {
-                route_handler::has_component(&self.style_resource_inventory, index)
-            })
+        if (self.active_boundary.is_none() && self.current_span.is_none())
+            || !self.style_source_scope
         {
             return false;
         }
-        self.inline_style_sources
-            .get_or_insert_with(HashSet::new)
-            .insert(resource)
+        let Some(&index) = resource_index.get(resource) else {
+            return false;
+        };
+        // A definition already delivered by an earlier record won't be in
+        // this delta. The first record has no such definitions to check.
+        if self.bootstrap_sent
+            && route_handler::has_component(&self.style_resource_inventory, index)
+        {
+            return false;
+        }
+        if self.inline_style_sources.contains(&index) {
+            return false;
+        }
+        self.inline_style_sources.push(index);
+        true
     }
 }
 

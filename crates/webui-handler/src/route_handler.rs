@@ -653,6 +653,42 @@ pub(crate) fn collect_component_styles<'a>(
     collect_component_styles_inner(protocol, roots, None)
 }
 
+pub(crate) fn refer_component_styles_to_inline_sources(
+    component_styles: &mut Value,
+    sources: &[u32],
+    style_resource_index: &HashMap<String, u32>,
+) {
+    if sources.is_empty()
+        || component_styles.get("strategy").and_then(Value::as_str) != Some("style")
+    {
+        return;
+    }
+    let Some(resources) = component_styles
+        .get_mut("resources")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for (name, entry) in resources {
+        if !style_resource_index
+            .get(name)
+            .is_some_and(|index| sources.contains(index))
+        {
+            continue;
+        }
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        if obj
+            .get("css")
+            .and_then(Value::as_str)
+            .is_some_and(|css| memchr2(b'\r', 0, css.as_bytes()).is_none())
+        {
+            obj.insert("css".to_string(), Value::Null);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StyleInventoryView<'a> {
     bits: &'a [u8],
@@ -728,15 +764,23 @@ impl<'a> BorrowedComponentStyleDelta<'a> {
         self.resources.is_empty() && self.closures.is_empty()
     }
 
-    pub(crate) fn refer_to_inline_sources(&mut self, sources: &HashSet<&str>) {
-        if self.strategy != CssStrategy::Style {
+    pub(crate) fn refer_to_inline_sources(
+        &mut self,
+        sources: &[u32],
+        style_resource_index: &HashMap<String, u32>,
+    ) {
+        if self.strategy != CssStrategy::Style || sources.is_empty() {
             return;
         }
         for resource in &mut self.resources {
             if let Some(css) = resource.resource {
                 // HTML preprocesses CR and replaces NUL in raw text. Also
                 // keep the original catalog text for such a stylesheet.
-                if sources.contains(resource.name) && memchr2(b'\r', 0, css.as_bytes()).is_none() {
+                if style_resource_index
+                    .get(resource.name)
+                    .is_some_and(|index| sources.contains(index))
+                    && memchr2(b'\r', 0, css.as_bytes()).is_none()
+                {
                     resource.resource = None;
                 }
             }
@@ -5948,7 +5992,8 @@ mod tests {
         )
         .unwrap();
         let inventory = borrowed_style_inventory(&streamed, &style_index).unwrap();
-        streamed.refer_to_inline_sources(&HashSet::from(["_chunk-a-card-2"]));
+        let chunk_idx = style_index["_chunk-a-card-2"];
+        streamed.refer_to_inline_sources(&[chunk_idx], &style_index);
         let payload = serde_json::to_value(&streamed).unwrap();
         assert_eq!(
             payload["resources"],
@@ -5979,7 +6024,8 @@ mod tests {
                 closures: Vec::new(),
                 ordered: Vec::new(),
             };
-            delta.refer_to_inline_sources(&HashSet::from(["test-card"]));
+            let style_index = HashMap::from([("test-card".to_string(), 0)]);
+            delta.refer_to_inline_sources(&[0], &style_index);
             let payload = serde_json::to_value(delta).unwrap();
             assert_eq!(payload["resources"]["test-card"]["css"], css);
         }

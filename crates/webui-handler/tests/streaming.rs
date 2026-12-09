@@ -1571,6 +1571,293 @@ fn borrowed_disconnect_poisons_the_response() {
 }
 
 #[test]
+fn buffered_style_strategy_references_inline_style_sources() {
+    const LIVE_CSS: &str = ":host{display:block}.probe{color:rgb(31,41,59)}";
+    const HIDDEN_CSS: &str = ":host{display:block}.probe{color:rgb(70,80,90)}";
+    const ESCAPED_CSS: &str = ".x::after{content:\"</STYLE>\"}";
+
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        ..Default::default()
+    });
+    let components = [
+        ("live-card", "<span class=\"probe\">ok</span>", LIVE_CSS),
+        (
+            "hidden-card",
+            "<span class=\"probe\">hidden</span>",
+            HIDDEN_CSS,
+        ),
+        ("escaped-card", "<span class=\"x\">esc</span>", ESCAPED_CSS),
+    ];
+    for (tag, template, css) in components {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .unwrap();
+    }
+    let entry = document(concat!(
+        "<live-card></live-card><live-card></live-card>",
+        "<escaped-card></escaped-card>",
+        "<if condition=\"showHidden\"><hidden-card></hidden-card></if>",
+    ));
+    parser.parse("index.html", &entry).unwrap();
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.set_css_strategy(CssStrategy::Style);
+    for (tag, _, css) in components {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                css: css.to_string(),
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    protocol.populate_style_closures(&["index.html"]);
+    protocol.initial_state_strategy = InitialStateStrategy::Full as i32;
+    protocol.build_id = "buffered-inline-style-test".into();
+
+    let protocol = Protocol::new(protocol);
+    let handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut writer = StringWriter::default();
+    handler
+        .render(
+            &protocol,
+            &test_json!({ "showHidden": false }),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+    let html = writer.output;
+
+    // First Shadow DOM live-card style carries data-ws-style; second copy does not.
+    let live_style = r#"<style data-webui-resource="live-card" data-webui-strategy="style""#;
+    assert_eq!(html.matches(live_style).count(), 2, "{html}");
+    assert!(
+        html.split_once(live_style)
+            .unwrap()
+            .1
+            .starts_with(" data-ws-style>"),
+        "expected first live-card style to carry data-ws-style: {html}"
+    );
+    // Exactly one inline source (live-card); escaped-card excluded.
+    assert_eq!(html.matches(" data-ws-style>").count(), 1, "{html}");
+
+    let (_, data_tail) = html
+        .split_once(r#"<script type="application/json" id="webui-data">"#)
+        .unwrap();
+    let (data_json, _) = data_tail.split_once("</script>").unwrap();
+    let data: serde_json::Value = serde_json::from_str(data_json).unwrap();
+    let resources = &data["componentStyles"]["resources"];
+    assert_eq!(
+        resources["live-card"],
+        test_json!({ "kind": "style", "css": null }),
+        "buffered SSR should not duplicate rendered Shadow DOM CSS in #webui-data"
+    );
+    assert_eq!(resources["hidden-card"]["css"], HIDDEN_CSS);
+    assert_eq!(resources["escaped-card"]["css"], ESCAPED_CSS);
+}
+
+#[test]
+fn buffered_light_dom_style_strategy_references_inline_style_sources() {
+    const LIGHT_CSS: &str = ".light-probe{color:rgb(10,20,30)}";
+    const HIDDEN_CSS: &str = ".hidden-probe{color:rgb(70,80,90)}";
+
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        dom_strategy: webui_parser::DomStrategy::Light,
+        ..Default::default()
+    });
+    let components = [
+        (
+            "light-card",
+            "<span class=\"light-probe\">light</span>",
+            LIGHT_CSS,
+        ),
+        (
+            "hidden-light",
+            "<span class=\"hidden-probe\">hidden</span>",
+            HIDDEN_CSS,
+        ),
+    ];
+    for (tag, template, css) in components {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .unwrap();
+    }
+    let entry = document(concat!(
+        "<light-card></light-card><light-card></light-card>",
+        "<if condition=\"showHidden\"><hidden-light></hidden-light></if>",
+    ));
+    parser.parse("index.html", &entry).unwrap();
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.set_css_strategy(CssStrategy::Style);
+    for (tag, _, css) in components {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                css: css.to_string(),
+                uses_shadow_dom: false,
+                ..Default::default()
+            },
+        );
+    }
+    protocol.populate_style_closures(&["index.html"]);
+    protocol.initial_state_strategy = InitialStateStrategy::Full as i32;
+    protocol.build_id = "buffered-light-inline-style-test".into();
+
+    let protocol = Protocol::new(protocol);
+    let handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut writer = StringWriter::default();
+    handler
+        .render(
+            &protocol,
+            &test_json!({ "showHidden": false }),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+    let html = writer.output;
+
+    assert!(
+        html.contains(
+            r#"<style data-webui-resource="light-card" data-webui-strategy="style" data-ws-style>"#
+        ),
+        "expected Light DOM head style to carry data-ws-style: {html}"
+    );
+    let (_, data_tail) = html
+        .split_once(r#"<script type="application/json" id="webui-data">"#)
+        .unwrap();
+    let (data_json, _) = data_tail.split_once("</script>").unwrap();
+    let data: serde_json::Value = serde_json::from_str(data_json).unwrap();
+    let resources = &data["componentStyles"]["resources"];
+    assert_eq!(
+        resources["light-card"],
+        test_json!({ "kind": "style", "css": null }),
+        "buffered Light DOM SSR should not duplicate rendered CSS in #webui-data"
+    );
+    assert!(
+        html.contains(
+            r#"<style data-webui-resource="hidden-light" data-webui-strategy="style" data-ws-style>"#
+        ),
+        "expected reachable Light DOM head style to carry data-ws-style: {html}"
+    );
+    assert_eq!(
+        resources["hidden-light"],
+        test_json!({ "kind": "style", "css": null }),
+        "Light DOM styles emitted in <head> should not be duplicated in #webui-data"
+    );
+}
+
+#[test]
+fn streaming_style_strategy_references_inline_style_sources_for_parent_spans() {
+    const PAGE_CSS: &str = ":host{display:block;color:rgb(10,20,30)}";
+    const CARD_CSS: &str = ":host{display:block}.probe{color:rgb(31,41,59)}";
+    const HIDDEN_CSS: &str = ":host{display:block}.probe{color:rgb(70,80,90)}";
+
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        ..Default::default()
+    });
+    let components = [
+        (
+            "audit-page",
+            concat!(
+                r#"<boundary name="first"><audit-card></audit-card></boundary>"#,
+                r#"<boundary name="second"><if condition="showHidden"><audit-hidden></audit-hidden></if></boundary>"#,
+            ),
+            PAGE_CSS,
+        ),
+        ("audit-card", "<span class=\"probe\">ok</span>", CARD_CSS),
+        (
+            "audit-hidden",
+            "<span class=\"probe\">hidden</span>",
+            HIDDEN_CSS,
+        ),
+    ];
+    for (tag, template, css) in components {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .unwrap();
+    }
+    let entry = document("<audit-page></audit-page>");
+    parser.parse("index.html", &entry).unwrap();
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.set_css_strategy(CssStrategy::Style);
+    for (tag, _, css) in components {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                css: css.to_string(),
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    protocol.populate_style_closures(&["index.html"]);
+    protocol.build_id = "streaming-span-inline-style-test".into();
+
+    let mut session = new_session(Arc::new(Protocol::new(protocol)), "/");
+    let state = test_json!({ "showHidden": false });
+    let mut streamed = String::new();
+    let mut step = session.start(&state).unwrap();
+    streamed.push_str(&String::from_utf8(step.bytes).unwrap());
+    while !step.done {
+        let b = step.boundary.unwrap();
+        let resumed = session
+            .resume(b.instance_id, &test_json!({}), BoundaryMode::Final)
+            .unwrap();
+        streamed.push_str(&String::from_utf8(resumed.bytes).unwrap());
+        if resumed.done {
+            break;
+        }
+        step = session.advance().unwrap();
+        streamed.push_str(&String::from_utf8(step.bytes).unwrap());
+    }
+
+    assert!(
+        streamed.contains(
+            r#"<style data-webui-resource="audit-page" data-webui-strategy="style" data-ws-style>"#
+        ),
+        "expected parent span style to carry data-ws-style: {streamed}"
+    );
+    assert!(
+        streamed.contains(
+            r#"<style data-webui-resource="audit-card" data-webui-strategy="style" data-ws-style>"#
+        ),
+        "expected boundary child style to carry data-ws-style: {streamed}"
+    );
+
+    // Extract boundary 0 and span 0 checkpoints.
+    let checkpoints: Vec<serde_json::Value> = streamed
+        .split(" data-webui-boundary>")
+        .skip(1)
+        .map(|part| {
+            let (json, _) = part.split_once("</script>").unwrap();
+            serde_json::from_str(json).unwrap()
+        })
+        .collect();
+    let boundary_0 = &checkpoints[0][3]["componentStyles"]["resources"];
+    assert_eq!(
+        boundary_0["audit-card"],
+        test_json!({ "kind": "style", "css": null })
+    );
+    let span_0 = &checkpoints[2][3]["componentStyles"]["resources"];
+    assert_eq!(
+        span_0["audit-page"],
+        test_json!({ "kind": "style", "css": null }),
+        "streaming span checkpoint should not duplicate parent span CSS"
+    );
+    assert_eq!(span_0["audit-hidden"]["css"], HIDDEN_CSS);
+}
+
+#[test]
 fn fixed_entry_plan_and_name_table_are_absent() {
     let route_handler = include_str!("../src/route_handler.rs");
     let streaming_module = include_str!("../src/streaming/mod.rs");

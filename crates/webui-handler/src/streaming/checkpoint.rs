@@ -326,9 +326,12 @@ impl WebUIHandler {
                 &context.style_chunk_index,
             )?
         };
-        if matches!(record, RangeRecord::Boundary { .. }) {
-            if let Some(sources) = streaming_state(context)?.inline_style_sources.take() {
-                component_styles.refer_to_inline_sources(&sources);
+        {
+            let style_resource_index = context.style_resource_index;
+            let sources = &mut streaming_state(context)?.inline_style_sources;
+            if !sources.is_empty() {
+                component_styles.refer_to_inline_sources(sources, style_resource_index);
+                sources.clear();
             }
         }
         for resource in component_styles.resource_names() {

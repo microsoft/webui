@@ -1,21 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { registerTemplateData } from './template-registry.js';
+import { registerTemplateData, resolveInlineStyleSources } from './template-registry.js';
 import { registerComponentStyleCatalog } from './element/style-catalog.js';
-import { MAX_MARKER_SCAN_NODES, nextWithinRoot } from './streaming-dom.js';
+import { MAX_MARKER_SCAN_NODES } from './streaming-dom.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
 import type {
   BoundaryBootstrap,
   SpanCompletionPayload,
-  StreamedComponentStyles,
 } from './streaming-protocol.js';
-
-function needsInlineSource(resource: StreamedComponentStyles['resources'][string] | undefined):
-  resource is Extract<StreamedComponentStyles['resources'][string], { kind: 'style' }> {
-  return resource?.kind === 'style' && resource.css === null;
-}
 
 /** Register template data and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
@@ -32,7 +26,13 @@ export function applyBoundaryBootstrap(
   }
   const styles = bootstrap.componentStyles;
   if (styles?.strategy === 'style' && styles.resources) {
-    resolveInlineStyles(styles.resources, range);
+    resolveInlineStyleSources(
+      styles.resources,
+      range?.start?.nextSibling,
+      range?.end,
+      range?.start?.parentNode,
+      MAX_MARKER_SCAN_NODES,
+    );
   }
   registerComponentStyleCatalog(styles);
   if (bootstrap.templates) registerTemplateData(bootstrap.templates);
@@ -76,48 +76,6 @@ export function applyBoundaryBootstrap(
     }
     runtime[key] = bootstrap[key];
   }
-}
-
-// Read each promised source only once, before template registration can
-// activate arbitrary roots. Stop at the last source or the range end.
-function resolveInlineStyles(
-  resources: StreamedComponentStyles['resources'],
-  range: HydrationRange | undefined,
-): void {
-  let missing = 0;
-  const ids = Object.keys(resources);
-  for (const id of ids) {
-    if (needsInlineSource(resources[id])) missing++;
-  }
-  if (!missing) return;
-
-  const root = range?.start?.parentNode;
-  const end = range?.end;
-  if (root && end) {
-    let node: Node | null | undefined = range.start?.nextSibling;
-    for (let visited = 0; node && node !== end && visited < MAX_MARKER_SCAN_NODES; visited++) {
-      if (node.nodeName === 'STYLE') {
-        const source = node as HTMLStyleElement;
-        if (source.hasAttribute('data-ws-style')) {
-          const resource = resources[source.getAttribute('data-webui-resource') ?? ''];
-          if (needsInlineSource(resource)) {
-            const css = source.textContent;
-            if (css) {
-              resource.css = css;
-              source.removeAttribute('data-ws-style');
-              if (--missing === 0) return;
-            }
-          }
-        }
-      }
-      node = nextWithinRoot(node, root);
-    }
-    if (node && node !== end) {
-      throw new Error(`[WebUI] Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes in streaming checkpoint`);
-    }
-  }
-  const unresolved = ids.filter(id => needsInlineSource(resources[id]));
-  throw new Error(`[WebUI] Missing inline component stylesheet in streaming checkpoint: ${unresolved.join(', ')}`);
 }
 
 /** Append the entries of one checkpoint's CSS or style delta not seen yet. */
