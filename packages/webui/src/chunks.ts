@@ -645,6 +645,103 @@ function collectComponentKeys(
   }
 }
 
+interface ClaimedComponentKeys {
+  paths: string[];
+  packages: string[];
+}
+
+interface ResolvedGroups {
+  perGroup: ClaimedComponentKeys[][];
+  conflictedPaths: Set<string>;
+  conflictedPackages: Set<string>;
+}
+
+function resolveGroups(
+  groups: readonly ChunkGroup[],
+  ctx: ResolveContext,
+): ResolvedGroups {
+  const perGroup: ClaimedComponentKeys[][] = new Array(groups.length);
+  const pathOwner = new Map<string, number>();
+  const packageOwner = new Map<string, number>();
+  const conflictedPaths = new Set<string>();
+  const conflictedPackages = new Set<string>();
+
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i]!;
+    const compKeys: ClaimedComponentKeys[] = new Array(group.components.length);
+    for (let j = 0; j < group.components.length; j++) {
+      const paths: string[] = [];
+      const packages: string[] = [];
+      collectComponentKeys(group.components[j]!, ctx, paths, packages);
+      compKeys[j] = { paths, packages };
+
+      for (let k = 0; k < paths.length; k++) {
+        const key = paths[k]!;
+        const owner = pathOwner.get(key);
+        if (owner === undefined) {
+          pathOwner.set(key, i);
+        } else if (owner !== i) {
+          conflictedPaths.add(key);
+        }
+      }
+      for (let k = 0; k < packages.length; k++) {
+        const key = packages[k]!;
+        const owner = packageOwner.get(key);
+        if (owner === undefined) {
+          packageOwner.set(key, i);
+        } else if (owner !== i) {
+          conflictedPackages.add(key);
+        }
+      }
+    }
+    perGroup[i] = compKeys;
+  }
+
+  // If any resolved path or specifier of a component conflicts across groups
+  // (for example, an entry tag and a lazy tag sharing one facade file or two
+  // package exports mapping to the same dist module), mark every alias of that
+  // component conflicted so it falls back to normal bundler placement rather
+  // than pulling unrelated siblings from a lazy or route chunk.
+  if (conflictedPaths.size > 0 || conflictedPackages.size > 0) {
+    for (let i = 0; i < perGroup.length; i++) {
+      const compKeys = perGroup[i]!;
+      for (let j = 0; j < compKeys.length; j++) {
+        const item = compKeys[j]!;
+        let hasConflict = false;
+        for (let k = 0; k < item.paths.length; k++) {
+          if (conflictedPaths.has(item.paths[k]!)) {
+            hasConflict = true;
+            break;
+          }
+        }
+        if (!hasConflict) {
+          for (let k = 0; k < item.packages.length; k++) {
+            if (conflictedPackages.has(item.packages[k]!)) {
+              hasConflict = true;
+              break;
+            }
+          }
+        }
+        if (hasConflict) {
+          for (let k = 0; k < item.paths.length; k++) {
+            conflictedPaths.add(item.paths[k]!);
+          }
+          for (let k = 0; k < item.packages.length; k++) {
+            conflictedPackages.add(item.packages[k]!);
+          }
+        }
+      }
+    }
+  }
+
+  return { perGroup, conflictedPaths, conflictedPackages };
+}
+
+const CONFLICTED_ENTRY: NormalizedEntry = {
+  chunkName: undefined,
+  groupKind: "shared",
+};
+
 function indexGroups(
   groups: readonly ChunkGroup[],
   options: ChunkGroupingOptions,
@@ -658,6 +755,7 @@ function indexGroups(
     pkgJsonCache: new Map(),
   };
 
+  const resolved = resolveGroups(groups, ctx);
   const byPath = new Map<string, NormalizedEntry>();
   const byPackage = new Map<string, NormalizedEntry>();
 
@@ -667,15 +765,16 @@ function indexGroups(
       chunkName: resolveChunkName(group, prefix, entryChunk, groupLazyPacks),
       groupKind: group.kind,
     };
-    for (let j = 0; j < group.components.length; j++) {
-      const paths: string[] = [];
-      const packages: string[] = [];
-      collectComponentKeys(group.components[j]!, ctx, paths, packages);
+    const compKeys = resolved.perGroup[i]!;
+    for (let j = 0; j < compKeys.length; j++) {
+      const { paths, packages } = compKeys[j]!;
       for (let k = 0; k < paths.length; k++) {
-        byPath.set(paths[k]!, entry);
+        const key = paths[k]!;
+        byPath.set(key, resolved.conflictedPaths.has(key) ? CONFLICTED_ENTRY : entry);
       }
       for (let k = 0; k < packages.length; k++) {
-        byPackage.set(packages[k]!, entry);
+        const key = packages[k]!;
+        byPackage.set(key, resolved.conflictedPackages.has(key) ? CONFLICTED_ENTRY : entry);
       }
     }
   }
@@ -778,6 +877,7 @@ export function createAdvancedChunks(
     pkgJsonCache: new Map(),
   };
 
+  const resolved = resolveGroups(groups, ctx);
   const rules: AdvancedChunkGroup[] = [];
   for (let i = 0; i < groups.length; i++) {
     const group = groups[i]!;
@@ -787,16 +887,19 @@ export function createAdvancedChunks(
     }
     const pathSet = new Set<string>();
     const packageList: string[] = [];
-    for (let j = 0; j < group.components.length; j++) {
-      const paths: string[] = [];
-      const packages: string[] = [];
-      collectComponentKeys(group.components[j]!, ctx, paths, packages);
+    const compKeys = resolved.perGroup[i]!;
+    for (let j = 0; j < compKeys.length; j++) {
+      const { paths, packages } = compKeys[j]!;
       for (let k = 0; k < paths.length; k++) {
-        pathSet.add(paths[k]!);
+        const key = paths[k]!;
+        if (!resolved.conflictedPaths.has(key)) {
+          pathSet.add(key);
+        }
       }
       for (let k = 0; k < packages.length; k++) {
-        if (!packageList.includes(packages[k]!)) {
-          packageList.push(packages[k]!);
+        const key = packages[k]!;
+        if (!resolved.conflictedPackages.has(key) && !packageList.includes(key)) {
+          packageList.push(key);
         }
       }
     }

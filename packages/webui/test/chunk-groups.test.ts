@@ -444,3 +444,124 @@ test("chunk helpers resolve extensionless relative overrides, package exports, s
     assert.equal(lazyRule.test(path.join(dir, "node_modules/@other/lib/index.js")), false);
   }
 });
+
+test("conflicting group claims on a shared facade file leave the shared file to normal bundler placement", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "webui-chunk-conflict-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  writeFiles(dir, {
+    "src/index.html": "<app-shell></app-shell>",
+    "src/app-shell/app-shell.html":
+      '<entry-badge></entry-badge><if condition="open" lazy><facade-dialog></facade-dialog><lazy-only-panel></lazy-only-panel><lazy-facade-a></lazy-facade-a><lazy-facade-b></lazy-facade-b></if>',
+    "src/app-shell/app-shell.ts": componentSource("app-shell", "AppShell"),
+    "src/entry-badge/entry-badge.html": "<span>Badge</span>",
+    "src/facade-dialog/facade-dialog.html": "<dialog></dialog>",
+    "src/lazy-only-panel/lazy-only-panel.html": "<div>Lazy only</div>",
+    "src/lazy-only-panel/lazy-only-panel.ts": componentSource("lazy-only-panel", "LazyOnlyPanel"),
+    "src/lazy-facade-a/lazy-facade-a.html": "<div>A</div>",
+    "src/lazy-facade-b/lazy-facade-b.html": "<div>B</div>",
+    // Shared facade defining both an entry tag (`entry-badge`) and a lazy tag (`facade-dialog`).
+    "src/shared-facade.ts": [
+      componentSource("entry-badge", "EntryBadge"),
+      componentSource("facade-dialog", "FacadeDialog"),
+    ].join("\n"),
+    // Lazy-only facade defining two tags in the SAME lazy group (not a conflict).
+    "src/lazy-facade.ts": [
+      componentSource("lazy-facade-a", "LazyFacadeA"),
+      componentSource("lazy-facade-b", "LazyFacadeB"),
+    ].join("\n"),
+    // Package whose two different export subpaths resolve to the same dist file.
+    "node_modules/@vendor/shared/package.json": JSON.stringify({
+      name: "@vendor/shared",
+      type: "module",
+      exports: {
+        "./entry": "./dist/bundle.js",
+        "./lazy": "./dist/bundle.js",
+      },
+    }),
+    "node_modules/@vendor/shared/dist/bundle.js": "export const shared = true;\n",
+  });
+
+  const modulesOut = path.join(dir, ".webui");
+  const prepared = prepareBuild({
+    appDir: path.join(dir, "src"),
+    plugin: "webui",
+    modulesOut,
+    componentModules: {
+      "entry-badge": "../src/shared-facade",
+      "facade-dialog": "../src/shared-facade",
+      "lazy-facade-a": "../src/lazy-facade",
+      "lazy-facade-b": "../src/lazy-facade",
+    },
+  });
+  const groups = prepared.chunkGroups;
+  prepared.finish();
+
+  const sharedFacadePath = realpathSync(path.join(dir, "src/shared-facade.ts"));
+  const lazyOnlyPanelPath = realpathSync(path.join(dir, "src/lazy-only-panel/lazy-only-panel.ts"));
+  const lazyFacadePath = realpathSync(path.join(dir, "src/lazy-facade.ts"));
+
+  const manualChunks = createManualChunks(groups, {
+    modulesDir: modulesOut,
+    fallback: () => "vendor-fallback",
+  });
+  // Shared entry+lazy facade must NOT be assigned to the lazy chunk (or fallback),
+  // so entry never pulls lazy-only siblings into startup.
+  assert.equal(manualChunks(sharedFacadePath), undefined);
+  // Lazy-only siblings and same-group facades stay grouped in the lazy chunk.
+  assert.equal(manualChunks(lazyOnlyPanelPath), "webui-lazy-app-shell-0");
+  assert.equal(manualChunks(lazyFacadePath), "webui-lazy-app-shell-0");
+
+  // Even with entryChunk: true, a cross-group conflict stays undefined (normal placement).
+  const manualWithEntryChunk = createManualChunks(groups, {
+    modulesDir: modulesOut,
+    entryChunk: true,
+    fallback: () => "vendor-fallback",
+  });
+  assert.equal(manualWithEntryChunk(sharedFacadePath), undefined);
+  assert.equal(manualWithEntryChunk(lazyOnlyPanelPath), "webui-lazy-app-shell-0");
+
+  // Rolldown / Vite 8 createAdvancedChunks must also exclude the shared facade from the lazy rule.
+  const advanced = createAdvancedChunks(groups, { modulesDir: modulesOut });
+  const lazyRule = advanced.groups.find((g) => g.name === "webui-lazy-app-shell-0")!;
+  assert.ok(lazyRule);
+  assert.equal(lazyRule.test(sharedFacadePath), false);
+  assert.equal(lazyRule.test(lazyOnlyPanelPath), true);
+  assert.equal(lazyRule.test(lazyFacadePath), true);
+
+  // Two distinct package specifiers resolving through `exports` to the same dist file
+  // must also be treated as conflicted across groups.
+  const pkgBundlePath = realpathSync(path.join(dir, "node_modules/@vendor/shared/dist/bundle.js"));
+  const syntheticPkgConflict: ChunkGroup[] = [
+    {
+      name: "entry",
+      kind: "entry",
+      consumers: ["entry:index.html"],
+      components: [{ tag: "entry-pkg", module: "@vendor/shared/entry" }],
+    },
+    {
+      name: "lazy-app-shell-0",
+      kind: "lazy",
+      consumers: ["lazy:app-shell::lazy:@0"],
+      regions: ["app-shell::lazy:@0"],
+      components: [
+        { tag: "lazy-pkg", module: "@vendor/shared/lazy" },
+        { tag: "lazy-only-panel", module: "../src/lazy-only-panel/lazy-only-panel.ts", file: lazyOnlyPanelPath },
+      ],
+    },
+  ];
+  const pkgManual = createManualChunks(syntheticPkgConflict, {
+    modulesDir: modulesOut,
+    fallback: () => "vendor-fallback",
+  });
+  assert.equal(pkgManual(pkgBundlePath), undefined);
+  assert.equal(pkgManual("@vendor/shared/lazy"), undefined);
+  assert.equal(pkgManual(lazyOnlyPanelPath), "webui-lazy-app-shell-0");
+
+  const pkgAdvanced = createAdvancedChunks(syntheticPkgConflict, { modulesDir: modulesOut });
+  const pkgLazyRule = pkgAdvanced.groups.find((g) => g.name === "webui-lazy-app-shell-0")!;
+  assert.ok(pkgLazyRule);
+  assert.equal(pkgLazyRule.test(pkgBundlePath), false);
+  assert.equal(pkgLazyRule.test("@vendor/shared/lazy"), false);
+  assert.equal(pkgLazyRule.test(lazyOnlyPanelPath), true);
+});
