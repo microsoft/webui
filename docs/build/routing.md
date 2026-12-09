@@ -848,10 +848,10 @@ const partialJson = protocol.renderPartial(
 ### Express Example
 
 Use `partialContentType()`, `createCompressionFilter()`, and
-`setImmutableCacheHeaders()` from `@microsoft/webui` so buffered partials return
-`application/json`, streaming NDJSON partials are compressed, and
-content-addressed static assets (`_webui/packs/` and hashed `cssFiles`) get
-immutable caching:
+`createImmutableCacheHeaders()` (or `setImmutableCacheHeaders()` for
+`_webui/packs/` and `[name].[hash].webui.[ext]` CSS) from `@microsoft/webui` so
+buffered partials return `application/json`, streaming NDJSON partials are
+compressed, and content-addressed static assets get immutable caching:
 
 ```javascript
 import compression from 'compression';
@@ -875,8 +875,10 @@ app.use(compression({
   filter: createCompressionFilter(compression.filter),
 }));
 
-// Serve _webui/packs/*.json and hashed cssFiles (e.g. [name]-[hash].[ext])
-// with Cache-Control: public, max-age=31536000, immutable.
+// Serve _webui/packs/*.json and [name].[hash].webui.[ext] CSS with
+// Cache-Control: public, max-age=31536000, immutable. For custom hashed CSS
+// templates like [name]-[hash].[ext], pass trusted build metadata via
+// createImmutableCacheHeaders({ root, immutableAssets }).
 app.use(express.static('./dist/public', {
   setHeaders: setImmutableCacheHeaders,
 }));
@@ -893,16 +895,19 @@ app.get('/users/:id', (req, res) => {
       req.path,
       inv,
     );
-    // Single-record buffered partials always return application/json so
-    // standard compression middleware compresses them automatically.
-    res.setHeader('Vary', 'Accept');
+    // Single-record buffered partials return application/json when accepted,
+    // and vary on X-WebUI-Inventory (or disable caching) so clients with
+    // different template inventories never share a cached partial.
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
     res.type(contentType).send(partialJson);
   } else {
     const html = protocol.render(state, {
       entry: 'index.html',
       requestPath: req.path,
     });
-    res.setHeader('Vary', 'Accept');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
     res.type('html').send(html);
   }
 });
@@ -913,16 +918,17 @@ app.get('/users/:id', (req, res) => {
 When a route streams genuine multi-record NDJSON partials (metadata record
 first, deferred `states` records later), pass `{ streaming: true }` to
 `partialContentType(req.headers.accept, { streaming: true })`. It selects
-`application/x-ndjson` only when the client accepted NDJSON and falls back to
-`application/json` for default JSON-only routers. Keep
+`application/x-ndjson` when accepted with the highest partial weight and falls
+back to `application/json` for default JSON-only routers. Keep
 `createCompressionFilter(compression.filter)` enabled on Express `compression()`
 (or add `application/x-ndjson` to your reverse proxy's `gzip_types` /
 `brotli_types`) so streamed partials do not go out uncompressed.
 
 For static build assets, build Link-mode CSS with a content hash
-(`--asset-file-name-template "[name]-[hash].[ext]"` or
-`cssFileNameTemplate: "[name]-[hash].[ext]"`) and serve both `_webui/packs/`
-and hashed `cssFiles` with:
+(`--asset-file-name-template "[name].[hash].webui.[ext]"` for zero-config
+`setImmutableCacheHeaders`, or `"[name]-[hash].[ext]"` with trusted build
+metadata passed to `createImmutableCacheHeaders({ root, immutableAssets })`)
+and serve both `_webui/packs/` and hashed `cssFiles` with:
 
 ```text
 Cache-Control: public, max-age=31536000, immutable

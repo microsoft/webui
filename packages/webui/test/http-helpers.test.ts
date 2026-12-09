@@ -19,6 +19,7 @@ import {
   Protocol,
   acceptsPartial,
   createCompressionFilter,
+  createImmutableCacheHeaders,
   isCompressibleContentType,
   isImmutableAssetPath,
   partialContentType,
@@ -98,20 +99,30 @@ async function fetchRaw(
 }
 
 describe("partialContentType and acceptsPartial", () => {
-  test("buffered partials always default to application/json even when client negotiates ndjson", () => {
+  test("buffered partials default to application/json when JSON is acceptable and never violate application/json;q=0", () => {
     const ndjsonAndJson = "application/x-ndjson, application/json";
     assert.equal(partialContentType(ndjsonAndJson), PARTIAL_JSON_CONTENT_TYPE);
     assert.equal(partialContentType(ndjsonAndJson, { streaming: false }), PARTIAL_JSON_CONTENT_TYPE);
-    assert.equal(partialContentType("application/x-ndjson"), PARTIAL_JSON_CONTENT_TYPE);
     assert.equal(partialContentType("application/json"), PARTIAL_JSON_CONTENT_TYPE);
     assert.equal(acceptsPartial(ndjsonAndJson), true);
-    assert.equal(acceptsPartial("application/x-ndjson"), true);
     assert.equal(acceptsPartial("application/json"), true);
+
+    // Explicit q=0 or omitted application/json must never return application/json for buffered partials
+    assert.equal(partialContentType("application/x-ndjson, application/json;q=0"), null);
+    assert.equal(partialContentType("application/x-ndjson, application/json;q=0.000"), null);
+    assert.equal(partialContentType("application/x-ndjson"), null);
+    assert.equal(acceptsPartial("application/x-ndjson, application/json;q=0"), false);
+    assert.equal(acceptsPartial("application/x-ndjson"), false);
+    assert.equal(acceptsPartial("application/x-ndjson, application/json;q=0", { streaming: true }), true);
   });
 
-  test("streaming partials return application/x-ndjson only when client explicitly accepts it", () => {
+  test("streaming partials return application/x-ndjson when accepted with highest partial weight", () => {
     assert.equal(
       partialContentType("application/x-ndjson, application/json", { streaming: true }),
+      PARTIAL_NDJSON_CONTENT_TYPE,
+    );
+    assert.equal(
+      partialContentType("application/x-ndjson, application/json;q=0", { streaming: true }),
       PARTIAL_NDJSON_CONTENT_TYPE,
     );
     assert.equal(
@@ -121,6 +132,11 @@ describe("partialContentType and acceptsPartial", () => {
     assert.equal(
       partialContentType("APPLICATION/X-NDJSON ; Q=0.5", { streaming: true }),
       PARTIAL_NDJSON_CONTENT_TYPE,
+    );
+    // Client prefers JSON over NDJSON -> honor q-weight
+    assert.equal(
+      partialContentType("application/x-ndjson;q=0.5, application/json;q=0.9", { streaming: true }),
+      PARTIAL_JSON_CONTENT_TYPE,
     );
     // JSON-only client (default jsonTransport) must stay on application/json
     assert.equal(
@@ -138,10 +154,14 @@ describe("partialContentType and acceptsPartial", () => {
       partialContentType("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
       null,
     );
-    assert.equal(partialContentType("text/html;q=0.9, application/x-ndjson;q=0.8"), null);
+    assert.equal(partialContentType("text/html;q=0.9, application/x-ndjson;q=0.8", { streaming: true }), null);
     assert.equal(
-      partialContentType("text/html;q=0.8, application/x-ndjson;q=0.9"),
+      partialContentType("text/html;q=0.8, application/x-ndjson;q=0.9, application/json;q=0.9"),
       PARTIAL_JSON_CONTENT_TYPE,
+    );
+    assert.equal(
+      partialContentType("text/html;q=0.8, application/x-ndjson;q=0.9, application/json;q=0.5"),
+      null,
     );
     assert.equal(
       partialContentType("text/html;q=0.8, application/x-ndjson;q=0.9", { streaming: true }),
@@ -156,7 +176,7 @@ describe("partialContentType and acceptsPartial", () => {
       PARTIAL_NDJSON_CONTENT_TYPE,
     );
     assert.equal(partialContentType("*/*"), null);
-    assert.equal(partialContentType("application/x-ndjson;q=0"), null);
+    assert.equal(partialContentType("application/x-ndjson;q=0", { streaming: true }), null);
     assert.equal(partialContentType("application/json;q=0"), null);
     assert.equal(partialContentType(undefined), null);
     assert.equal(partialContentType(""), null);
@@ -234,20 +254,17 @@ describe("createCompressionFilter and isCompressibleContentType", () => {
   });
 });
 
-describe("isImmutableAssetPath and setImmutableCacheHeaders", () => {
-  test("matches _webui/packs, hashed CSS, and hashed component asset chunks across URL and OS paths", () => {
+describe("isImmutableAssetPath, createImmutableCacheHeaders, and setImmutableCacheHeaders", () => {
+  test("matches compiler-owned immutable paths and rejects generic date/hex-looking CSS without trusted metadata", () => {
     const immutablePaths = [
       "/_webui/packs/app-shell.0123456789abcdef.json",
       "_webui/packs/app-shell.0123456789abcdef.json",
       "/static/_webui/packs/settings-drawer.fedcba9876543210.json",
       "D:\\srv\\dist\\public\\_webui\\packs\\app-shell.0123456789abcdef.json",
-      "/my-card-a1b2c3d4.css",
-      "/assets/bundle-0-9f8e7d6c.css",
-      "/assets/my-card.a1b2c3d4.css",
-      "/assets/my-card_a1b2c3d4.css",
-      "/a1b2c3d4.css",
-      "D:\\srv\\dist\\public\\my-card-a1b2c3d4.css",
-      "/my-card-a1b2c3d4.css?v=1",
+      "/my-card.a1b2c3d4.webui.css",
+      "/assets/bundle-0.9f8e7d6c.webui.css",
+      "D:\\srv\\dist\\public\\my-card.a1b2c3d4.webui.css",
+      "/my-card.a1b2c3d4.webui.css?v=1",
       "/components/lazy-panel.0123456789abcdef.webui.js",
       "D:\\srv\\dist\\components\\lazy-panel.0123456789abcdef.webui.js",
     ];
@@ -262,21 +279,29 @@ describe("isImmutableAssetPath and setImmutableCacheHeaders", () => {
       "/my-card.css",
       "/bundle-0.css",
       "/app-shell.css",
+      // Mutable date- or hex-looking CSS filenames must NOT be guessed as immutable
+      "/app-20241101.css",
+      "/release-20261209.css",
+      "/theme_deadbeef.css",
+      "/my-card-a1b2c3d4.css",
+      "/a1b2c3d4.css",
+      "/my-card.webui.css",
+      "/.a1b2c3d4.webui.css",
       "/lazy-panel.webui.js",
       "/_webui/packs/app-shell.json",
       "/_webui/packs/app-shell.nothex1234567890.json",
       "/_webui/packs/.0123456789abcdef.json",
       "/_webui/packs/../app-shell.0123456789abcdef.json",
-      "/assets/../my-card-a1b2c3d4.css",
+      "/assets/../my-card.a1b2c3d4.webui.css",
       "",
-      "/my-card-a1b2c3d4.css\0.png",
+      "/my-card.a1b2c3d4.webui.css\0.png",
     ];
     for (const candidate of mutablePaths) {
       assert.equal(isImmutableAssetPath(candidate), false, `expected non-immutable: ${candidate}`);
     }
   });
 
-  test("applies immutable Cache-Control to real build() _webui/packs and hashed cssFiles only", () => {
+  test("applies immutable Cache-Control to real build() _webui/packs, .webui.css, and trusted hashed cssFiles only", () => {
     const dir = mkdtempSync(join(tmpdir(), "webui-http-assets-"));
     try {
       writeFileSync(join(dir, "index.html"), "<!doctype html><html><body><app-shell></app-shell></body></html>");
@@ -288,16 +313,17 @@ describe("isImmutableAssetPath and setImmutableCacheHeaders", () => {
       writeFileSync(join(dir, "lazy-card.html"), "<article><p>{{body}}</p></article>");
       writeFileSync(join(dir, "lazy-card.css"), ":host { border: 1px solid #ccc; }");
 
-      const hashedBuild = build({
+      // 1. Namespaced WebUI template works out-of-the-box with setImmutableCacheHeaders
+      const namespacedBuild = build({
         appDir: dir,
         plugin: "webui",
         css: "link",
-        cssFileNameTemplate: "[name]-[hash].[ext]",
+        cssFileNameTemplate: "[name].[hash].webui.[ext]",
       });
-      assert.ok(hashedBuild.lazyPackFiles.length > 0);
-      assert.ok(hashedBuild.cssFiles.length >= 2);
+      assert.ok(namespacedBuild.lazyPackFiles.length > 0);
+      assert.ok(namespacedBuild.cssFiles.length >= 2);
 
-      for (const pack of hashedBuild.lazyPackFiles) {
+      for (const pack of namespacedBuild.lazyPackFiles) {
         const headers = new Map<string, string>();
         const applied = setImmutableCacheHeaders(
           { setHeader: (k, v) => headers.set(k, v) },
@@ -307,17 +333,80 @@ describe("isImmutableAssetPath and setImmutableCacheHeaders", () => {
         assert.equal(headers.get("Cache-Control"), IMMUTABLE_CACHE_CONTROL);
       }
 
-      for (let i = 0; i < hashedBuild.cssFiles.length; i += 2) {
-        const cssFileName = hashedBuild.cssFiles[i]!;
+      for (let i = 0; i < namespacedBuild.cssFiles.length; i += 2) {
+        const cssFileName = namespacedBuild.cssFiles[i]!;
         const headers = new Map<string, string>();
         const applied = setImmutableCacheHeaders(
           { setHeader: (k, v) => headers.set(k, v) },
           join(dir, "dist", cssFileName),
         );
-        assert.equal(applied, true, `hashed CSS should be immutable: ${cssFileName}`);
+        assert.equal(applied, true, `namespaced hashed CSS should be immutable: ${cssFileName}`);
         assert.equal(headers.get("Cache-Control"), IMMUTABLE_CACHE_CONTROL);
       }
 
+      // 2. Custom [name]-[hash].[ext] requires trusted build metadata (immutableAssets + root)
+      const customHashedBuild = build({
+        appDir: dir,
+        plugin: "webui",
+        css: "link",
+        cssFileNameTemplate: "[name]-[hash].[ext]",
+      });
+      const distDir = join(dir, "dist");
+      const trustedCssNames = customHashedBuild.cssFiles.filter((_, index) => index % 2 === 0);
+      assert.ok(trustedCssNames.length > 0);
+      const setHeadersWithMetadata = createImmutableCacheHeaders({
+        root: distDir,
+        immutableAssets: trustedCssNames,
+      });
+
+      for (const cssFileName of trustedCssNames) {
+        // Without trusted metadata, generic -<hash>.css is NOT guessed
+        assert.equal(isImmutableAssetPath(`/${cssFileName}`), false);
+        // With trusted URL metadata, exact match succeeds
+        assert.equal(
+          isImmutableAssetPath(`/${cssFileName}`, { immutableAssets: trustedCssNames }),
+          true,
+        );
+        // With root + express.static filePath, exact in-root match succeeds
+        const headers = new Map<string, string>();
+        assert.equal(
+          setHeadersWithMetadata(
+            { setHeader: (k, v) => headers.set(k, v) },
+            join(distDir, cssFileName),
+          ),
+          true,
+        );
+        assert.equal(headers.get("Cache-Control"), IMMUTABLE_CACHE_CONTROL);
+        // Same filename outside root or in a different subdir does NOT match
+        const outsideHeaders = new Map<string, string>();
+        assert.equal(
+          setHeadersWithMetadata(
+            { setHeader: (k, v) => outsideHeaders.set(k, v) },
+            join(dir, "other", cssFileName),
+          ),
+          false,
+        );
+        assert.equal(
+          setHeadersWithMetadata(
+            { setHeader: (k, v) => outsideHeaders.set(k, v) },
+            join(distDir, "vendor", cssFileName),
+          ),
+          false,
+        );
+      }
+
+      // Date-stamped mutable CSS file in the same root is never marked immutable
+      const mutableHeaders = new Map<string, string>();
+      assert.equal(
+        setHeadersWithMetadata(
+          { setHeader: (k, v) => mutableHeaders.set(k, v) },
+          join(distDir, "app-20241101.css"),
+        ),
+        false,
+      );
+      assert.equal(mutableHeaders.has("Cache-Control"), false);
+
+      // 3. Unhashed build CSS stays mutable
       const unhashedBuild = build({
         appDir: dir,
         plugin: "webui",
@@ -408,7 +497,8 @@ describe("end-to-end HTTP compression wire-byte verification", () => {
       filter: (req: IncomingMessage, res: ServerResponse) => boolean,
     ): void {
       res.setHeader("Content-Type", contentType);
-      res.setHeader("Vary", "Accept, Accept-Encoding");
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Vary", "Accept, X-WebUI-Inventory, Accept-Encoding");
       const raw = Buffer.from(payload, "utf8");
       const acceptsGzip = String(req.headers["accept-encoding"] ?? "").includes("gzip");
       if (acceptsGzip && filter(req, res)) {

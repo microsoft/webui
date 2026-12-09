@@ -103,39 +103,42 @@ fn accept_weights(accept: &str) -> (f32, f32, f32) {
 
 /// Negotiate the partial-navigation `Content-Type` from an HTTP `Accept` header.
 ///
-/// Returns `None` when the request does not explicitly accept a partial
-/// response (`application/json` or `application/x-ndjson`) or prefers HTML with
-/// a strictly higher `q` weight.
-///
 /// When `streaming` is `false` (the default for single-record buffered partials
-/// such as [`Protocol::render_partial`] and [`serve_request`]), this always
-/// returns `Some("application/json")`, even if the client sent
-/// `Accept: application/x-ndjson, application/json`. Returning
-/// `application/json` ensures standard compression middleware and proxies
-/// compress the response automatically, while remaining fully compatible with
-/// `webui-delivery`'s `ndjson()` and default JSON transports.
+/// such as [`Protocol::render_partial`] and [`serve_request`]), this returns
+/// `Some("application/json")` only when the client explicitly accepts
+/// `application/json` (`q > 0`) with weight at least as high as HTML — including
+/// `webui-delivery`'s `ndjson()` header `application/x-ndjson, application/json`.
+/// When `application/json` is omitted or forbidden (for example
+/// `Accept: application/x-ndjson, application/json;q=0`), this returns `None`
+/// instead of violating the client's `Accept` header.
 ///
 /// When `streaming` is `true` (for multi-record newline-delimited responses),
-/// this returns `Some("application/x-ndjson")` only if the client explicitly
-/// accepted NDJSON (`q > 0`), and falls back to `Some("application/json")` for
-/// JSON-only clients.
+/// this returns `Some("application/x-ndjson")` when the client accepts NDJSON
+/// with weight at least as high as both HTML and JSON, and falls back to
+/// `Some("application/json")` when JSON is acceptable with weight at least as
+/// high as HTML.
 #[must_use]
 pub fn partial_content_type(accept: Option<&str>, streaming: bool) -> Option<&'static str> {
     let accept = accept?;
     let (html_q, json_q, ndjson_q) = accept_weights(accept);
-    let partial_q = json_q.max(ndjson_q);
-    if partial_q <= 0.0 || html_q > partial_q {
+    if streaming {
+        if ndjson_q > 0.0 && ndjson_q >= html_q && ndjson_q >= json_q {
+            return Some(PARTIAL_NDJSON_CONTENT_TYPE);
+        }
+        if json_q > 0.0 && json_q >= html_q {
+            return Some(PARTIAL_JSON_CONTENT_TYPE);
+        }
         return None;
     }
-    if streaming && ndjson_q > 0.0 {
-        Some(PARTIAL_NDJSON_CONTENT_TYPE)
-    } else {
+    if json_q > 0.0 && json_q >= html_q {
         Some(PARTIAL_JSON_CONTENT_TYPE)
+    } else {
+        None
     }
 }
 
-/// Return `true` when an HTTP `Accept` header requests a partial-navigation
-/// response (`application/json` or `application/x-ndjson`) over HTML.
+/// Return `true` when an HTTP `Accept` header accepts a buffered JSON
+/// partial-navigation response (`application/json` with `q > 0`) over HTML.
 #[must_use]
 #[inline]
 pub fn accepts_partial(accept: Option<&str>) -> bool {
@@ -171,10 +174,10 @@ impl<'a> ServeRequest<'a> {
 
     /// Create a server request by negotiating the incoming HTTP `Accept` header.
     ///
-    /// Accepts both `application/json` and `application/x-ndjson` (such as
-    /// `webui-delivery`'s `ndjson()` header `application/x-ndjson, application/json`)
-    /// while returning [`ServeResponse::Json`] with [`PARTIAL_JSON_CONTENT_TYPE`]
-    /// for single-record buffered partials.
+    /// Selects [`ServeResponse::Json`] with [`PARTIAL_JSON_CONTENT_TYPE`]
+    /// whenever the client accepts `application/json` (`q > 0`) with weight at
+    /// least as high as HTML — including `webui-delivery`'s `ndjson()` header
+    /// `application/x-ndjson, application/json`.
     #[must_use]
     #[inline]
     pub fn from_accept(
@@ -562,11 +565,19 @@ mod tests {
             Some(PARTIAL_JSON_CONTENT_TYPE)
         );
 
-        // NDJSON-only Accept still gets application/json for buffered single-record partials,
-        // and application/x-ndjson when streaming.
+        // When application/json is forbidden or omitted, non-streaming never emits JSON;
+        // streaming selects application/x-ndjson.
+        assert_eq!(
+            partial_content_type(Some("application/x-ndjson, application/json;q=0"), false),
+            None
+        );
+        assert_eq!(
+            partial_content_type(Some("application/x-ndjson, application/json;q=0"), true),
+            Some(PARTIAL_NDJSON_CONTENT_TYPE)
+        );
         assert_eq!(
             partial_content_type(Some("application/x-ndjson"), false),
-            Some(PARTIAL_JSON_CONTENT_TYPE)
+            None
         );
         assert_eq!(
             partial_content_type(Some("application/x-ndjson"), true),
@@ -577,21 +588,41 @@ mod tests {
             Some(PARTIAL_NDJSON_CONTENT_TYPE)
         );
 
-        // q-weights and non-partial headers
+        // q-weights, client preference between NDJSON and JSON, and non-partial headers
         assert_eq!(
-            partial_content_type(Some("text/html;q=0.8, application/x-ndjson;q=0.9"), false),
+            partial_content_type(
+                Some("application/x-ndjson;q=0.5, application/json;q=0.9"),
+                true
+            ),
             Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(
+                Some("text/html;q=0.8, application/x-ndjson;q=0.9, application/json;q=0.9"),
+                false,
+            ),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(
+                Some("text/html;q=0.8, application/x-ndjson;q=0.9, application/json;q=0.5"),
+                false,
+            ),
+            None
         );
         assert_eq!(
             partial_content_type(Some("text/html;q=0.8, application/x-ndjson;q=0.9"), true),
             Some(PARTIAL_NDJSON_CONTENT_TYPE)
         );
         assert_eq!(
-            partial_content_type(Some("text/html;q=1, application/x-ndjson;q=1"), false),
+            partial_content_type(
+                Some("text/html;q=1, application/x-ndjson;q=1, application/json;q=1"),
+                false,
+            ),
             Some(PARTIAL_JSON_CONTENT_TYPE)
         );
         assert_eq!(
-            partial_content_type(Some("text/html;q=0.9, application/x-ndjson;q=0.8"), false),
+            partial_content_type(Some("text/html;q=0.9, application/x-ndjson;q=0.8"), true),
             None
         );
         assert_eq!(
@@ -603,11 +634,14 @@ mod tests {
         );
         assert_eq!(partial_content_type(Some("*/*"), false), None);
         assert_eq!(
-            partial_content_type(Some("application/x-ndjson;q=0"), false),
+            partial_content_type(Some("application/x-ndjson;q=0"), true),
             None
         );
         assert_eq!(partial_content_type(None, false), None);
         assert!(accepts_partial(ndjson_and_json));
+        assert!(!accepts_partial(Some(
+            "application/x-ndjson, application/json;q=0"
+        )));
         assert!(!accepts_partial(Some("text/html")));
     }
 

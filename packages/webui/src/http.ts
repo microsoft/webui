@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import path from "node:path";
+
 /** `Content-Type` for single-record buffered partial-navigation responses. */
 export const PARTIAL_JSON_CONTENT_TYPE = "application/json";
 
@@ -15,11 +17,29 @@ export interface PartialContentTypeOptions {
   /**
    * Set to `true` only when the response actually streams multiple
    * newline-delimited JSON records (for example metadata first, deferred state
-   * later). Defaults to `false`, which returns `"application/json"` so
-   * single-record buffered partials are compressed automatically by standard
-   * middleware while remaining compatible with `ndjson()`.
+   * later). Defaults to `false`, which selects `"application/json"` when the
+   * client accepts JSON (including `ndjson()`'s `Accept: application/x-ndjson,
+   * application/json`), so buffered partials are compressed automatically by
+   * standard middleware.
    */
   readonly streaming?: boolean;
+}
+
+/** Options for matching content-addressed immutable static assets. */
+export interface ImmutableAssetOptions {
+  /**
+   * Trusted build-emitted immutable asset paths or filenames (for example
+   * hashed CSS filenames emitted with `cssFileNameTemplate: "[name]-[hash].[ext]"`).
+   * Pass only content-hashed filenames produced by the build.
+   */
+  readonly immutableAssets?: Iterable<string>;
+  /**
+   * Optional static root directory (for example `"./dist/public"` when used
+   * with `express.static`). When set, filesystem paths are resolved relative to
+   * `root` before matching against `immutableAssets`, and paths outside `root`
+   * do not match `immutableAssets`.
+   */
+  readonly root?: string;
 }
 
 /** Minimal request shape accepted by {@link createCompressionFilter}. */
@@ -41,21 +61,19 @@ export interface HeaderWritableResponse {
  * Negotiate the `Content-Type` for a partial-navigation response from an HTTP
  * `Accept` header.
  *
- * Returns `null` when the request does not explicitly accept a partial response
- * (`application/json` or `application/x-ndjson`) or prefers HTML with a
- * strictly higher `q` weight.
- *
  * For single-record buffered partials (`streaming: false`, the default), this
- * always returns `"application/json"` — even when the client sent
- * `Accept: application/x-ndjson, application/json`. `webui-delivery`'s
- * `ndjson()` transport accepts `application/json` transparently, and standard
- * HTTP compression middleware (such as Express `compression()`) compresses
- * `application/json` by default.
+ * returns `"application/json"` only when the client explicitly accepts
+ * `application/json` (`q > 0`) with weight at least as high as HTML — including
+ * `webui-delivery`'s `ndjson()` header `application/x-ndjson, application/json`.
+ * When `application/json` is omitted or forbidden (for example
+ * `Accept: application/x-ndjson, application/json;q=0`), this returns `null`
+ * instead of violating the client's `Accept` header.
  *
  * Reserve `{ streaming: true }` for genuine multi-record NDJSON streams. When
- * `streaming` is `true`, this returns `"application/x-ndjson"` only if the
- * client explicitly accepted NDJSON (`q > 0`), and falls back to
- * `"application/json"` for JSON-only clients.
+ * `streaming` is `true`, this returns `"application/x-ndjson"` when the client
+ * accepts NDJSON with weight at least as high as both HTML and JSON, and falls
+ * back to `"application/json"` when the client accepts JSON with weight at
+ * least as high as HTML.
  */
 export function partialContentType(
   accept: string | string[] | undefined,
@@ -91,18 +109,32 @@ export function partialContentType(
     start = comma + 1;
   }
 
-  const partialQ = jsonQ > ndjsonQ ? jsonQ : ndjsonQ;
-  if (partialQ <= 0 || htmlQ > partialQ) return null;
-  if (options?.streaming && ndjsonQ > 0) return PARTIAL_NDJSON_CONTENT_TYPE;
-  return PARTIAL_JSON_CONTENT_TYPE;
+  if (options?.streaming) {
+    if (ndjsonQ > 0 && ndjsonQ >= htmlQ && ndjsonQ >= jsonQ) {
+      return PARTIAL_NDJSON_CONTENT_TYPE;
+    }
+    if (jsonQ > 0 && jsonQ >= htmlQ) {
+      return PARTIAL_JSON_CONTENT_TYPE;
+    }
+    return null;
+  }
+
+  if (jsonQ > 0 && jsonQ >= htmlQ) {
+    return PARTIAL_JSON_CONTENT_TYPE;
+  }
+  return null;
 }
 
 /**
- * Return `true` when an HTTP `Accept` header requests a partial-navigation
- * response (`application/json` or `application/x-ndjson`) over HTML.
+ * Return `true` when an HTTP `Accept` header accepts a partial-navigation
+ * response over HTML for the selected delivery mode (buffered JSON by default,
+ * or NDJSON/JSON when `{ streaming: true }`).
  */
-export function acceptsPartial(accept: string | string[] | undefined): boolean {
-  return partialContentType(accept) !== null;
+export function acceptsPartial(
+  accept: string | string[] | undefined,
+  options?: PartialContentTypeOptions,
+): boolean {
+  return partialContentType(accept, options) !== null;
 }
 
 /**
@@ -183,80 +215,115 @@ export function createCompressionFilter<
  * Return `true` when `assetPath` names a content-addressed WebUI static asset
  * that is safe to serve with `Cache-Control: public, max-age=31536000, immutable`.
  *
- * Matches:
+ * Always matches compiler-owned, unambiguously content-addressed WebUI paths:
  * - Lazy template packs under `_webui/packs/<name>.<16-hex>.json`
- * - Content-hashed stylesheets (`<name>-<hash>.css`, `<name>.<hash>.css`,
- *   `<name>_<hash>.css`, or `<hash>.css` with an 8-64 lowercase hex hash, such
- *   as `cssFileNameTemplate: "[name]-[hash].[ext]"`)
  * - Content-addressed component asset chunks under
  *   `components/<tag>.<16-hex>.webui.js`
+ * - WebUI-namespaced hashed stylesheets `<name>.<8-hex>.webui.css` (from
+ *   `cssFileNameTemplate: "[name].[hash].webui.[ext]"`)
  *
- * Accepts both URL paths and filesystem paths (such as the `filePath` argument
- * passed to `express.static`'s `setHeaders` callback on POSIX and Windows).
- * Unhashed files (for example `my-card.css`, `index.js`, or stable root
- * `<tag>.webui.js` entries) and paths containing `..` return `false`.
+ * Generic `.css` filenames with hex-looking suffixes (such as
+ * `app-20241101.css`) are intentionally NOT matched heuristically so mutable
+ * date- or version-stamped files cannot receive a one-year immutable header.
+ * For custom hashed CSS templates such as `"[name]-[hash].[ext]"`, pass the
+ * build-emitted filenames in `options.immutableAssets` (and `options.root`
+ * when matching filesystem paths from `express.static`), or pre-bind them once
+ * with {@link createImmutableCacheHeaders}.
+ *
+ * Accepts both URL paths and filesystem paths (POSIX and Windows). Unhashed
+ * files and paths containing `..` or NUL bytes return `false`.
  */
-export function isImmutableAssetPath(assetPath: string): boolean {
-  if (!assetPath || assetPath.includes("\0")) return false;
+export function isImmutableAssetPath(
+  assetPath: string,
+  options?: ImmutableAssetOptions,
+): boolean {
+  const normalized = stripQueryAndValidate(assetPath);
+  if (normalized === null) return false;
 
-  const queryIndex = assetPath.indexOf("?");
-  const hashIndex = assetPath.indexOf("#");
-  let end = assetPath.length;
-  if (queryIndex !== -1 && queryIndex < end) end = queryIndex;
-  if (hashIndex !== -1 && hashIndex < end) end = hashIndex;
-  if (end === 0) return false;
+  if (isBuiltInImmutablePath(normalized)) return true;
 
-  const clean = assetPath.slice(0, end).replaceAll("\\", "/");
-  const segments = clean.split("/");
-  for (let i = 0; i < segments.length; i++) {
-    if (segments[i] === "..") return false;
-  }
-
-  const fileName = segments[segments.length - 1];
-  if (!fileName) return false;
-
-  // Lazy template pack: .../_webui/packs/<owner>.<16-hex>.json
-  if (
-    segments.length >= 3 &&
-    segments[segments.length - 2] === "packs" &&
-    segments[segments.length - 3] === "_webui"
-  ) {
-    return isHashedPackFileName(fileName);
-  }
-
-  // Content-addressed component asset chunk: .../components/<tag>.<16-hex>.webui.js
-  if (
-    segments.length >= 2 &&
-    segments[segments.length - 2] === "components" &&
-    fileName.endsWith(".webui.js")
-  ) {
-    return isHashedDotFileName(fileName, ".webui.js", 16);
-  }
-
-  // Content-hashed CSS file from cssFileNameTemplate with [hash] (8 lowercase hex)
-  // or longer bundler hex hashes (up to 64 lowercase hex).
-  if (fileName.endsWith(".css")) {
-    return isHashedCssFileName(fileName);
+  if (options?.immutableAssets) {
+    const candidate = resolveTrustedCandidate(normalized, options.root);
+    if (candidate !== null) {
+      for (const entry of options.immutableAssets) {
+        const normalizedEntry = normalizeTrustedAssetEntry(entry);
+        if (normalizedEntry !== null && normalizedEntry === candidate) {
+          return true;
+        }
+      }
+    }
   }
 
   return false;
 }
 
 /**
- * Apply `Cache-Control: public, max-age=31536000, immutable` when `assetPath`
- * matches a content-addressed WebUI static asset ({@link isImmutableAssetPath}).
+ * Create a `setHeaders`-compatible callback that applies
+ * `Cache-Control: public, max-age=31536000, immutable` to WebUI's
+ * compiler-owned immutable assets (`_webui/packs/`, hashed `.webui.js` chunks,
+ * `.webui.css` files) and any trusted build-emitted filenames in
+ * `options.immutableAssets`.
  *
- * Plugs directly into `express.static` as `setHeaders`, or can be called from
- * a custom `node:http` static file handler:
+ * Pre-normalizes `immutableAssets` and `root` once at startup for O(1)
+ * per-request lookups:
  *
  * ```js
  * import express from "express";
- * import { setImmutableCacheHeaders } from "@microsoft/webui";
+ * import path from "node:path";
+ * import { createImmutableCacheHeaders } from "@microsoft/webui";
  *
- * app.use(express.static("dist/public", {
- *   setHeaders: setImmutableCacheHeaders,
+ * const publicDir = path.resolve("./dist/public");
+ * app.use(express.static(publicDir, {
+ *   setHeaders: createImmutableCacheHeaders({
+ *     root: publicDir,
+ *     immutableAssets: hashedCssFiles,
+ *   }),
  * }));
  * ```
+ */
+export function createImmutableCacheHeaders(
+  options?: ImmutableAssetOptions,
+): (res: HeaderWritableResponse, assetPath: string) => boolean {
+  const resolvedRoot = options?.root ? path.resolve(options.root) : undefined;
+  let trusted: Set<string> | undefined;
+  if (options?.immutableAssets) {
+    trusted = new Set<string>();
+    for (const entry of options.immutableAssets) {
+      const normalizedEntry = normalizeTrustedAssetEntry(entry);
+      if (normalizedEntry !== null) {
+        trusted.add(normalizedEntry);
+      }
+    }
+    if (trusted.size === 0) trusted = undefined;
+  }
+
+  return (res, assetPath) => {
+    const normalized = stripQueryAndValidate(assetPath);
+    if (normalized === null) return false;
+    if (isBuiltInImmutablePath(normalized)) {
+      res.setHeader("Cache-Control", IMMUTABLE_CACHE_CONTROL);
+      return true;
+    }
+    if (trusted) {
+      const candidate = resolveTrustedCandidate(normalized, resolvedRoot, true);
+      if (candidate !== null && trusted.has(candidate)) {
+        res.setHeader("Cache-Control", IMMUTABLE_CACHE_CONTROL);
+        return true;
+      }
+    }
+    return false;
+  };
+}
+
+/**
+ * Apply `Cache-Control: public, max-age=31536000, immutable` when `assetPath`
+ * matches a compiler-owned immutable WebUI static asset
+ * ({@link isImmutableAssetPath}).
+ *
+ * Plugs directly into `express.static` as `setHeaders`, or can be called from
+ * a custom `node:http` static file handler. To also cache custom-template
+ * hashed CSS files (such as `cssFileNameTemplate: "[name]-[hash].[ext]"`), use
+ * {@link createImmutableCacheHeaders} with trusted build metadata.
  *
  * Returns `true` when the immutable header was applied, or `false` when the
  * response headers were left unchanged.
@@ -356,6 +423,102 @@ function hasNonIdentityEncoding(
   return normalized.length > 0 && normalized !== "identity";
 }
 
+function stripQueryAndValidate(assetPath: string): string | null {
+  if (!assetPath || assetPath.includes("\0")) return null;
+
+  const queryIndex = assetPath.indexOf("?");
+  const hashIndex = assetPath.indexOf("#");
+  let end = assetPath.length;
+  if (queryIndex !== -1 && queryIndex < end) end = queryIndex;
+  if (hashIndex !== -1 && hashIndex < end) end = hashIndex;
+  if (end === 0) return null;
+
+  const clean = assetPath.slice(0, end).replaceAll("\\", "/");
+  let start = 0;
+  while (start <= clean.length) {
+    const slash = clean.indexOf("/", start);
+    const segEnd = slash === -1 ? clean.length : slash;
+    if (segEnd - start === 2 && clean.charCodeAt(start) === 46 && clean.charCodeAt(start + 1) === 46) {
+      return null;
+    }
+    if (slash === -1) break;
+    start = slash + 1;
+  }
+  return clean;
+}
+
+function isBuiltInImmutablePath(clean: string): boolean {
+  const lastSlash = clean.lastIndexOf("/");
+  const fileName = lastSlash === -1 ? clean : clean.slice(lastSlash + 1);
+  if (!fileName) return false;
+
+  // Lazy template pack: .../_webui/packs/<owner>.<16-hex>.json
+  if (fileName.endsWith(".json") && lastSlash !== -1) {
+    const parentSlash = clean.lastIndexOf("/", lastSlash - 1);
+    const parentDir = clean.slice(parentSlash + 1, lastSlash);
+    if (parentDir === "packs" && parentSlash !== -1) {
+      const grandSlash = clean.lastIndexOf("/", parentSlash - 1);
+      const grandDir = clean.slice(grandSlash + 1, parentSlash);
+      if (grandDir === "_webui") {
+        return isHashedDotFileName(fileName, ".json", 16);
+      }
+    }
+    return false;
+  }
+
+  // Content-addressed component asset chunk: .../components/<tag>.<16-hex>.webui.js
+  if (fileName.endsWith(".webui.js") && lastSlash !== -1) {
+    const parentSlash = clean.lastIndexOf("/", lastSlash - 1);
+    const parentDir = clean.slice(parentSlash + 1, lastSlash);
+    if (parentDir === "components") {
+      return isHashedDotFileName(fileName, ".webui.js", 16);
+    }
+    return false;
+  }
+
+  // WebUI-namespaced hashed stylesheet: <name>.<8-hex>.webui.css
+  // (from cssFileNameTemplate: "[name].[hash].webui.[ext]")
+  if (fileName.endsWith(".webui.css")) {
+    return isHashedDotFileName(fileName, ".webui.css", 8);
+  }
+
+  return false;
+}
+
+function normalizeTrustedAssetEntry(entry: string): string | null {
+  const clean = stripQueryAndValidate(entry);
+  if (clean === null) return null;
+  let start = 0;
+  while (start < clean.length) {
+    if (clean.charCodeAt(start) === 47) { // '/'
+      start++;
+    } else if (clean.startsWith("./", start)) {
+      start += 2;
+    } else {
+      break;
+    }
+  }
+  const trimmed = start === 0 ? clean : clean.slice(start);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function resolveTrustedCandidate(
+  clean: string,
+  root: string | undefined,
+  rootAlreadyResolved = false,
+): string | null {
+  if (root !== undefined) {
+    const resolvedRoot = rootAlreadyResolved ? root : path.resolve(root);
+    const resolvedAsset = path.resolve(clean);
+    const rel = path.relative(resolvedRoot, resolvedAsset);
+    if (!rel || path.isAbsolute(rel)) return null;
+    const normalizedRel = rel.replaceAll("\\", "/");
+    if (normalizedRel === ".." || normalizedRel.startsWith("../")) return null;
+    return normalizedRel;
+  }
+  return normalizeTrustedAssetEntry(clean);
+}
+
 function isLowerHex(text: string, start: number, end: number): boolean {
   if (end <= start) return false;
   for (let i = start; i < end; i++) {
@@ -377,30 +540,4 @@ function isHashedDotFileName(
   // Require at least one character before the separating dot.
   if (hashStart < 2 || fileName.charCodeAt(hashStart - 1) !== 46) return false;
   return isLowerHex(fileName, hashStart, stemEnd);
-}
-
-function isHashedPackFileName(fileName: string): boolean {
-  if (!fileName.endsWith(".json")) return false;
-  return isHashedDotFileName(fileName, ".json", 16);
-}
-
-function isHashedCssFileName(fileName: string): boolean {
-  const stemEnd = fileName.length - 4; // ".css"
-  if (stemEnd < 8) return false;
-  // Pure [hash].[ext] filename (e.g. a1b2c3d4.css)
-  if (stemEnd <= 64 && isLowerHex(fileName, 0, stemEnd)) return true;
-
-  // Separator-delimited hash suffix: [name]-[hash].css, [name].[hash].css, [name]_[hash].css
-  let sepIndex = -1;
-  for (let i = stemEnd - 1; i >= 1; i--) {
-    const ch = fileName.charCodeAt(i);
-    if (ch === 45 || ch === 46 || ch === 95) { // '-', '.', '_'
-      sepIndex = i;
-      break;
-    }
-  }
-  if (sepIndex < 1) return false;
-  const hashLen = stemEnd - (sepIndex + 1);
-  if (hashLen < 8 || hashLen > 64) return false;
-  return isLowerHex(fileName, sepIndex + 1, stemEnd);
 }

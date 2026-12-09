@@ -411,6 +411,7 @@ export {
   PARTIAL_NDJSON_CONTENT_TYPE,
   acceptsPartial,
   createCompressionFilter,
+  createImmutableCacheHeaders,
   isCompressibleContentType,
   isImmutableAssetPath,
   partialContentType,
@@ -420,5 +421,6 @@ export type {
   HeaderReadableRequest,
   HeaderReadableResponse,
   HeaderWritableResponse,
+  ImmutableAssetOptions,
   PartialContentTypeOptions,
 } from "./http.js";

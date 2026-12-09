@@ -1741,11 +1741,7 @@ fn spa_fallback_kind(req: &HttpRequest) -> SpaFallbackKind {
             if q > html_q {
                 html_q = q;
             }
-        } else if (media.eq_ignore_ascii_case("application/json")
-            || media.eq_ignore_ascii_case("application/x-ndjson")
-            || media.eq_ignore_ascii_case("application/ndjson"))
-            && q > json_q
-        {
+        } else if media.eq_ignore_ascii_case("application/json") && q > json_q {
             json_q = q;
         }
     }
@@ -2977,14 +2973,18 @@ mod tests {
                 "application/x-ndjson, application/json",
                 SpaFallbackKind::Json,
             ),
-            ("application/x-ndjson", SpaFallbackKind::Json),
+            (
+                "application/x-ndjson, application/json;q=0",
+                SpaFallbackKind::None,
+            ),
+            ("application/x-ndjson", SpaFallbackKind::None),
             ("application/x-ndjson;q=0", SpaFallbackKind::None),
             (
-                "text/html;q=0.8, application/x-ndjson;q=0.9",
+                "text/html;q=0.8, application/x-ndjson;q=0.9, application/json;q=0.9",
                 SpaFallbackKind::Json,
             ),
             (
-                "text/html;q=0.9, application/x-ndjson;q=0.8",
+                "text/html;q=0.9, application/x-ndjson;q=0.9, application/json;q=0.8",
                 SpaFallbackKind::Html,
             ),
             (
@@ -3462,31 +3462,44 @@ mod tests {
         )
         .await;
 
-        for accept in [
-            "application/x-ndjson, application/json",
-            "application/x-ndjson",
-        ] {
-            let response = actix_test::call_service(
-                &app,
-                actix_test::TestRequest::get()
-                    .uri("/")
-                    .insert_header(("accept", accept))
-                    .to_request(),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::OK, "{accept}");
-            assert_eq!(
-                response
-                    .headers()
-                    .get("content-type")
-                    .and_then(|value| value.to_str().ok()),
-                Some("application/json"),
-                "buffered partial for `{accept}` must return application/json"
-            );
-            let body: Value = serde_json::from_slice(&actix_test::read_body(response).await)
-                .expect("buffered partial should be valid JSON");
-            assert_eq!(body["state"], serde_json::json!({"name": "Ada"}));
-        }
+        let response = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/")
+                .insert_header(("accept", "application/x-ndjson, application/json"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "buffered partial for `application/x-ndjson, application/json` must return application/json"
+        );
+        let body: Value = serde_json::from_slice(&actix_test::read_body(response).await)
+            .expect("buffered partial should be valid JSON");
+        assert_eq!(body["state"], serde_json::json!({"name": "Ada"}));
+
+        // Explicitly forbidding application/json must not receive application/json.
+        let forbidden = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/")
+                .insert_header(("accept", "application/x-ndjson, application/json;q=0"))
+                .to_request(),
+        )
+        .await;
+        assert_ne!(
+            forbidden
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "forbidden application/json;q=0 must not receive application/json"
+        );
     }
 
     #[actix_web::test]
