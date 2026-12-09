@@ -498,7 +498,7 @@ function hydrateSpanCompletion(
 ): void {
   const invalid = prepareSpanCompletion(target, range);
   if (invalid) throw new Error(invalid);
-  applyBoundaryBootstrap(payload);
+  applyBoundaryBootstrap(payload, range);
   // `prepareSpanCompletion` already rejected a markerless range.
   activateRootsBetween(range.start!, range.end!, state);
   completeSpan(target);

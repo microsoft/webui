@@ -1177,6 +1177,9 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Computed once when [`Protocol`] loads so repeated component instances can
     /// write ordinary CSS without rescanning identical bytes on every request.
     pub(crate) style_resources_requiring_escape: &'protocol HashSet<String>,
+    /// Bitset of style resources that cannot be referenced via `css: null`
+    /// because their CSS contains `</style`, CR, or NUL.
+    pub(crate) inline_style_source_ineligible: &'protocol [u8],
     /// Prepared markup for static Shadow style hooks.
     pub(crate) prepared_shadow_styles: &'protocol [PreparedShadowStyle],
     /// Component tag → covering bundle chunk, built once per render.
@@ -1259,6 +1262,12 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Resources delivered into the Document CSS tree. The empty set does not
     /// allocate, and streaming retains it across checkpoints.
     pub(crate) document_style_resources: HashSet<String>,
+    /// Whether buffered SSR may record static inline `<style>` tags so
+    /// `#webui-data` can reference them with `css: null`.
+    pub(crate) buffered_style_source_scope: bool,
+    /// Bitset of style resource indices emitted inline during a buffered SSR
+    /// render. Indexed by `style_resource_index`; empty when unused.
+    pub(crate) buffered_inline_style_sources: Vec<u8>,
     /// Active Shadow roots and their route-activated resource indexes. The
     /// route vector allocates only when a matched Light route contributes CSS.
     pub(crate) shadow_style_roots: Vec<ShadowStyleRoot>,
@@ -1266,6 +1275,21 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     borrowed_scope_pool: Vec<BorrowedScope<'protocol, 'state>>,
     /// Per-render virtualized `<for>` seeds and nonce-scoped spacer CSS.
     pub(crate) virtual_ssr: virtual_ssr::VirtualSsrState,
+}
+
+impl WebUIProcessContext<'_, '_, '_> {
+    #[inline]
+    pub(crate) fn record_buffered_inline_style_source(&mut self, resource: &str) {
+        let Some(&index) = self.style_resource_index.get(resource) else {
+            return;
+        };
+        if route_handler::has_component(self.inline_style_source_ineligible, index)
+            || route_handler::has_component(&self.buffered_inline_style_sources, index)
+        {
+            return;
+        }
+        route_handler::set_component(&mut self.buffered_inline_style_sources, index);
+    }
 }
 
 /// Compiler-owned signal namespace. The leading `}}}` cannot be produced by
@@ -2337,10 +2361,10 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
     writer.write("}")
 }
 
-fn write_webui_data_block(
+fn write_webui_data_block<ComponentStyles: Serialize + ?Sized>(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
-    bootstrap: WebUiBootstrap<'_>,
+    bootstrap: WebUiBootstrap<'_, ComponentStyles>,
 ) -> Result<()> {
     writer.write("<script type=\"application/json\" id=\"webui-data\"")?;
     if let Some(nonce) = bootstrap.nonce {
@@ -3108,14 +3132,29 @@ impl WebUIHandler {
                     if install == StyleClosureInstall::Lazy {
                         context.writer.write("\" data-webui-lazy-style=\"")?;
                     }
-                    if strategy == webui_protocol::CssStrategy::Style
-                        && install == StyleClosureInstall::Static
-                        && !is_document_tree
-                        && !needs_escape
-                        && context.streaming.as_deref_mut().is_some_and(|streaming| {
-                            streaming.record_inline_style_source(name, context.style_resource_index)
-                        })
-                    {
+                    let emit_ws_style =
+                        if strategy == webui_protocol::CssStrategy::Style && !needs_escape {
+                            if let Some(streaming) = context.streaming.as_deref_mut() {
+                                install == StyleClosureInstall::Static
+                                    && !is_document_tree
+                                    && streaming.record_inline_style_source(
+                                        name,
+                                        context.style_resource_index,
+                                        context.inline_style_source_ineligible,
+                                    )
+                            } else {
+                                if install != StyleClosureInstall::Lazy
+                                    && context.plugin.is_some()
+                                    && (is_document_tree || context.buffered_style_source_scope)
+                                {
+                                    context.record_buffered_inline_style_source(name);
+                                }
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                    if emit_ws_style {
                         context.writer.write("\" data-ws-style>")?;
                     } else {
                         context.writer.write("\">")?;
@@ -3304,6 +3343,19 @@ impl WebUIHandler {
                     // This is the prepared style for the active CSS tree, not
                     // necessarily for the fragment containing this signal.
                     if root == style.tag.as_ref() {
+                        if context.css_strategy == webui_protocol::CssStrategy::Style
+                            && context.buffered_style_source_scope
+                            && style.inline_source_eligible
+                            && !route_handler::has_component(
+                                &context.buffered_inline_style_sources,
+                                style.style_resource_index,
+                            )
+                        {
+                            route_handler::set_component(
+                                &mut context.buffered_inline_style_sources,
+                                style.style_resource_index,
+                            );
+                        }
                         context.writer.write(&style.html)?;
                         active.static_closure_emitted = true;
                         return Ok(());
@@ -3482,6 +3534,14 @@ impl WebUIHandler {
                 }
                 return result;
             }
+        } else if !origin.allows_buffered_inline_style_sources()
+            && context.css_strategy == webui_protocol::CssStrategy::Style
+            && context.buffered_style_source_scope
+        {
+            context.buffered_style_source_scope = false;
+            let result = self.render_component_body(fragment_id, target, context);
+            context.buffered_style_source_scope = true;
+            return result;
         }
         self.render_component_body(fragment_id, target, context)
     }
@@ -4168,12 +4228,27 @@ impl WebUIHandler {
                         .map(String::as_str)
                         .filter(|id| route_handler::is_style_root(context.protocol, id)),
                 );
-                let component_styles =
-                    crate::route_handler::collect_component_styles(context.protocol, style_roots)?;
+                let mut component_styles =
+                    crate::route_handler::collect_borrowed_component_style_delta(
+                        context.protocol,
+                        style_roots,
+                        &[],
+                        context.style_resource_index,
+                        &context.style_chunk_index,
+                    )?;
+                if !context.buffered_inline_style_sources.is_empty() {
+                    component_styles.refer_to_inline_sources(
+                        &context.buffered_inline_style_sources,
+                        context.style_resource_index,
+                    );
+                }
                 let style_inventory = if context.protocol.build_id.is_empty() {
                     String::new()
                 } else {
-                    route_handler::style_inventory(&component_styles, context.style_resource_index)?
+                    route_handler::borrowed_style_inventory(
+                        &component_styles,
+                        context.style_resource_index,
+                    )?
                 };
                 write_webui_data_block(
                     context.writer,
@@ -4681,6 +4756,7 @@ impl WebUIHandler {
             component_index: protocol.component_index(),
             style_resource_index: protocol.style_resource_index(),
             style_resources_requiring_escape: protocol.style_resources_requiring_escape(),
+            inline_style_source_ineligible: protocol.inline_style_source_ineligible(),
             prepared_shadow_styles: protocol.prepared_shadow_styles(),
             style_chunk_index: protocol.protocol().style_chunk_index(),
             css_strategy: protocol.css_strategy(),
@@ -4694,6 +4770,8 @@ impl WebUIHandler {
             json_scratch: Vec::new(),
             scope_pool: Vec::new(),
             document_style_resources: HashSet::new(),
+            buffered_style_source_scope: self.plugin_factory.is_some(),
+            buffered_inline_style_sources: Vec::new(),
             shadow_style_roots: Vec::new(),
             borrowed_scope_pool: Vec::new(),
             virtual_ssr: virtual_ssr::VirtualSsrState::default(),

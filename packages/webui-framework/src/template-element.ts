@@ -2457,6 +2457,7 @@ function appendStagedChildren(root: Node, stagingRoot: Node, host: TemplateEleme
 }
 
 function removeInstanceNodes(nodes: readonly Node[]): void {
+  componentStyleRuntime?.captureBeforeRemove?.(nodes);
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     const previous = renderWork?.remove(node);
