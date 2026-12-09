@@ -22,8 +22,10 @@ const templates: Record<string, TemplateMeta> = {
     h: '<span></span>',
     l: [3, 1],
     tx: [
-      [[1, 0], [['label']]],
+      [[1, 0], [0]],
     ],
+    dp: { label: [0] },
+    p: ['label'],
     tr: ['label'],
     ta: ['label'],
     th: 1,

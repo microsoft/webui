@@ -17,16 +17,19 @@
 //! patches direct node references — **no template string parsing, no regex,
 //! no DOM scanning** on the client-created path.
 //!
-//! # Metadata object format
+//! # Metadata object format (v8)
 //!
-//! ```js
+//! ```json
 //! {
+//!   "v": 8,
 //!   "h": "<button class=\"item\"><span></span></button>",
-//!   "tx": [[[[0, 0], 0], [["title"]]]],
-//!   "a": [["title", 0, "title"]],
-//!   "ag": [[[0], 0, 1]],
-//!   "c": [[[0, ["state"]], 0, [[0], 1]]],
-//!   "eg": [["click", [["onClick", [], [0]]]]],
+//!   "tx": [[[2, 0], [0]]],
+//!   "a": [["title", 0, 0]],
+//!   "ag": [[1, 0, 1]],
+//!   "c": [[[[0], [1]], 0, [1, 1]]],
+//!   "dp": { "title": [0, 1], "state": [2] },
+//!   "p": ["title", "state"],
+//!   "eg": [["click", [["onClick", [], 1]]]],
 //!   "b": [{ "h": "<span class=\"check\">✓</span>" }],
 //!   "re": [["submit", "onSubmit", [["e"]]]]
 //! }
@@ -505,7 +508,7 @@ fn append_render_policy(template_json: &mut String, policy: &ComponentRenderPoli
 
 // ── Compiled template generation ───────────────────────────────────
 
-const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":7";
+const TEMPLATE_META_VERSION_FIELD: &str = ",\"v\":8";
 const TEXT_MARKER_PREFIX: &str = "<!--t:";
 const TEXT_MARKER_SUFFIX: &str = "-->";
 const MIN_TEXT_MARKER_DIGITS: usize = 1;
@@ -1346,6 +1349,12 @@ fn meta_has_child_elements(meta: &TemplateMeta) -> bool {
     !meta.root.child_uses.is_empty() || meta.blocks.iter().any(|block| !block.child_uses.is_empty())
 }
 
+struct SectionEmitCtx<'a> {
+    references: Option<&'a lazy_templates::Plan>,
+    deps: &'a reactive_plan::SectionDepMap,
+    paths: &'a mut reactive_plan::PathTable,
+}
+
 fn emit_compiled_template_payload(
     html_content: &str,
     meta: &TemplateMeta,
@@ -1353,15 +1362,21 @@ fn emit_compiled_template_payload(
     options: TemplatePayloadOptions,
     shadow: &ShadowRootEmitOptions<'_>,
 ) -> (String, Vec<super::LazyTemplateArtifact>) {
-    let lazy_plan = lazy_templates::Plan::new(options.owner, meta);
+    let dep_plan = reactive_plan::DepPlan::build(meta);
+    let lazy_plan = lazy_templates::Plan::new(options.owner, meta, &dep_plan);
+    let mut path_table = reactive_plan::PathTable::default();
     let mut out = String::with_capacity(512 + html_content.len());
     out.push('{');
 
-    emit_json_template_section(&meta.root, &mut out, lazy_plan.as_ref());
-    if let Some(root) = reactive_plan::single_root(&meta.root, browser_roots) {
-        out.push_str(",\"rp\":");
-        emit_js_string(root, &mut out);
-    }
+    emit_json_template_section(
+        &meta.root,
+        &mut out,
+        SectionEmitCtx {
+            references: lazy_plan.as_ref(),
+            deps: dep_plan.root(),
+            paths: &mut path_table,
+        },
+    );
 
     // sd: `1` for a plain open shadow root (zero-alloc shared constant on the
     // client), or a pre-compiled `ShadowRootInit` object ready to pass directly
@@ -1449,17 +1464,26 @@ fn emit_compiled_template_payload(
             }
             wrote = true;
             out.push('{');
-            emit_json_template_section(block, &mut out, lazy_plan.as_ref());
+            emit_json_template_section(
+                block,
+                &mut out,
+                SectionEmitCtx {
+                    references: lazy_plan.as_ref(),
+                    deps: dep_plan.block(i),
+                    paths: &mut path_table,
+                },
+            );
             out.push('}');
         }
         out.push(']');
     }
 
+    path_table.emit(&mut out);
     out.push_str(TEMPLATE_META_VERSION_FIELD);
     out.push('}');
     (
         out,
-        lazy_plan.map_or_else(Vec::new, |plan| plan.emit(options.owner, meta)),
+        lazy_plan.map_or_else(Vec::new, |plan| plan.emit(options.owner, meta, &dep_plan)),
     )
 }
 
@@ -1599,46 +1623,42 @@ fn collect_event_groups(events: &[EventBinding]) -> Vec<EventGroup<'_>> {
     groups
 }
 
-fn emit_json_attr_binding(binding: &CompiledAttrBinding, out: &mut String) {
+fn emit_path_ref(path: &str, paths_table: &mut reactive_plan::PathTable, out: &mut String) {
+    let idx = paths_table.intern(path);
+    let _ = write!(out, "{idx}");
+}
+
+fn emit_json_attr_binding(
+    binding: &CompiledAttrBinding,
+    paths_table: &mut reactive_plan::PathTable,
+    out: &mut String,
+) {
     out.push('[');
     match binding {
         CompiledAttrBinding::Simple { name, value } => {
             emit_js_string(name, out);
             out.push_str(",0,");
-            emit_js_string(value, out);
+            emit_path_ref(value, paths_table, out);
         }
         CompiledAttrBinding::Complex { name, value } => {
             emit_js_string(name, out);
             out.push_str(",1,");
-            emit_js_string(value, out);
+            emit_path_ref(value, paths_table, out);
         }
         CompiledAttrBinding::Boolean { name, condition } => {
             emit_js_string(name, out);
             out.push_str(",2,");
-            condition_plan::emit(condition, out);
+            condition_plan::emit(condition, paths_table, out);
         }
         CompiledAttrBinding::Template { name, parts } => {
             emit_js_string(name, out);
-            out.push_str(",3,[");
-            for (i, part) in parts.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                match part {
-                    CompiledAttrPart::Static(value) => emit_js_string(value, out),
-                    CompiledAttrPart::Dynamic(path) => {
-                        out.push('[');
-                        emit_js_string(path, out);
-                        out.push(']');
-                    }
-                }
-            }
-            out.push(']');
+            out.push_str(",3,");
+            emit_js_text_parts(parts, paths_table, out);
         }
         CompiledAttrBinding::NativeStringProp { name, value } => {
             emit_js_string(name, out);
             out.push_str(",4,");
-            emit_js_string(value, out);
+            emit_path_ref(value, paths_table, out);
         }
         CompiledAttrBinding::NativeBoolProp {
             name,
@@ -1647,7 +1667,7 @@ fn emit_json_attr_binding(binding: &CompiledAttrBinding, out: &mut String) {
         } => {
             emit_js_string(name, out);
             out.push_str(if *prime { ",6," } else { ",5," });
-            condition_plan::emit(condition, out);
+            condition_plan::emit(condition, paths_table, out);
         }
     }
     out.push(']');
@@ -1898,7 +1918,11 @@ fn emit_js_slot(slot: &SlotLocator, out: &mut String) {
     out.push(']');
 }
 
-fn emit_js_text_parts(parts: &[CompiledAttrPart], out: &mut String) {
+fn emit_js_text_parts(
+    parts: &[CompiledAttrPart],
+    paths_table: &mut reactive_plan::PathTable,
+    out: &mut String,
+) {
     out.push('[');
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
@@ -1906,11 +1930,7 @@ fn emit_js_text_parts(parts: &[CompiledAttrPart], out: &mut String) {
         }
         match part {
             CompiledAttrPart::Static(value) => emit_js_string(value, out),
-            CompiledAttrPart::Dynamic(path) => {
-                out.push('[');
-                emit_js_string(path, out);
-                out.push(']');
-            }
+            CompiledAttrPart::Dynamic(path) => emit_path_ref(path, paths_table, out),
         }
     }
     out.push(']');
@@ -1960,7 +1980,7 @@ fn invalid_lazy_trigger(
 fn emit_json_template_section(
     meta: &TemplateSectionMeta,
     out: &mut String,
-    references: Option<&lazy_templates::Plan>,
+    ctx: SectionEmitCtx<'_>,
 ) {
     out.push_str("\"h\":");
     emit_js_string(&meta.html, out);
@@ -1987,7 +2007,7 @@ fn emit_json_template_section(
             out.push('[');
             emit_js_slot(slot, out);
             out.push(',');
-            emit_js_text_parts(parts, out);
+            emit_js_text_parts(parts, ctx.paths, out);
             let successor = meta.ssr_layout.text_successor(i);
             if *raw {
                 out.push_str(",1");
@@ -2008,7 +2028,7 @@ fn emit_json_template_section(
             if i > 0 {
                 out.push(',');
             }
-            emit_json_attr_binding(binding, out);
+            emit_json_attr_binding(binding, ctx.paths, out);
         }
         out.push(']');
     }
@@ -2042,9 +2062,9 @@ fn emit_json_template_section(
                 out.push(',');
             }
             out.push('[');
-            condition_plan::emit(cond, out);
+            condition_plan::emit(cond, ctx.paths, out);
             out.push(',');
-            emit_block_reference(*block_index, references, out);
+            emit_block_reference(*block_index, ctx.references, out);
             out.push(',');
             emit_js_slot(slot, out);
             if let Some(trigger) = meta.lazy_trigger(i) {
@@ -2067,27 +2087,29 @@ fn emit_json_template_section(
                 out.push(',');
             }
             out.push('[');
-            emit_js_string(&repeat.collection, out);
+            emit_path_ref(&repeat.collection, ctx.paths, out);
             out.push(',');
             emit_js_string(&repeat.item_var, out);
             out.push(',');
-            emit_block_reference(repeat.block_index, references, out);
+            emit_block_reference(repeat.block_index, ctx.references, out);
             out.push(',');
             emit_js_slot(slot, out);
             if let Some(key_path) = &repeat.key_path {
                 out.push(',');
-                emit_js_string(key_path, out);
+                emit_path_ref(key_path, ctx.paths, out);
             }
             out.push(']');
         }
         out.push(']');
     }
 
-    emit_virtual_plans_json(&meta.virtual_plans, out);
+    emit_virtual_plans_json(&meta.virtual_plans, ctx.paths, out);
 
     if !meta.events.is_empty() {
         emit_js_event_groups(&meta.events, &meta.event_targets, out);
     }
+
+    ctx.deps.emit(out);
 }
 
 /// Compile a template body into a [`TemplateMeta`] struct.
@@ -4616,13 +4638,15 @@ mod tests {
     fn text_run_edges_survive_component_and_block_boundaries() {
         let text = "\n  {{label}}\n ";
         let metadata = generate_compiled_template("text-root", text);
-        assert!(metadata.contains(r#"["\n  ",["label"],"\n "]"#));
+        assert!(metadata.contains(r#"["\n  ",0,"\n "]"#), "{metadata}");
+        assert!(metadata.contains(r#""p":["label"]"#), "{metadata}");
         for source in [
             format!("<if condition=\"ready\">{text}</if>"),
             format!("<for each=\"item in items\">{text}</for>"),
         ] {
             let metadata = generate_compiled_template("text-block", &source);
-            assert!(metadata.contains(r#"["\n  ",["label"],"\n "]"#));
+            assert!(metadata.contains(r#"["\n  ",1,"\n "]"#), "{metadata}");
+            assert!(metadata.contains(r#""label"]"#), "{metadata}");
         }
     }
 
@@ -4630,23 +4654,25 @@ mod tests {
     fn text_parts_follow_html_source_newline_rules() {
         let button =
             generate_compiled_template("text-newlines", "<button>\r\n  {{label}}\r</button>");
-        assert!(button.contains(r#"["\n  ",["label"],"\n"]"#));
+        assert!(button.contains(r#"["\n  ",0,"\n"]"#), "{button}");
+        assert!(button.contains(r#""p":["label"]"#), "{button}");
         for tag in ["pre", "textarea", "listing"] {
             let source = format!("<{tag}>\r\n  {{{{label}}}}\r\n</{tag}>");
             let metadata = generate_compiled_template("text-newlines", &source);
-            assert!(metadata.contains(r#"["  ",["label"],"\n"]"#));
+            assert!(metadata.contains(r#"["  ",0,"\n"]"#), "{metadata}");
         }
         let entity =
             generate_compiled_template("text-newlines", "<span>&#13;{{label}}&#10;</span>");
-        assert!(entity.contains(r#"["\r",["label"],"\n"]"#));
+        assert!(entity.contains(r#"["\r",0,"\n"]"#), "{entity}");
     }
 
     #[test]
     fn boolean_literal_conditions_have_no_state_dependencies() {
         for value in ["true", "false"] {
             let condition = ConditionExpr::identifier(value);
+            let mut path_table = reactive_plan::PathTable::default();
             let mut output = String::new();
-            condition_plan::emit(&condition, &mut output);
+            condition_plan::emit(&condition, &mut path_table, &mut output);
             assert_eq!(output, format!("[[7,0,{value}],[]]"));
         }
     }
@@ -5079,7 +5105,7 @@ mod tests {
             regular.contains(r#""tr":["displayValue","title","dataURL"]"#),
             "{regular}"
         );
-        assert!(regular.contains(r#""v":7"#), "{regular}");
+        assert!(regular.contains(r#""v":8"#), "{regular}");
         assert!(!regular.contains(r#""ta":"#), "{regular}");
         let irregular = super::generate_compiled_template(
             "irregular-roots",
@@ -5089,7 +5115,7 @@ mod tests {
             irregular.contains(r#""ta":["display-value","readonly"]"#),
             "{irregular}"
         );
-        assert!(irregular.contains(r#""v":7"#), "{irregular}");
+        assert!(irregular.contains(r#""v":8"#), "{irregular}");
         Ok(())
     }
 
@@ -5105,10 +5131,19 @@ mod tests {
             ),
         );
         let json = payload.template_json;
-        assert!(json.contains(r#"[[0],["items"]]"#));
-        assert!(json.contains(r#"[[1],["actions.trailing"]]"#));
-        assert!(json.contains(r#"[[0,0,false,-2,-1,0,1,false,0,-1],["record","ready"]]"#));
-        assert!(json.contains(r#"[[0],["items.length"]]"#));
+        assert!(json.contains(r#"[[0],[0]]"#), "{json}");
+        assert!(json.contains(r#"[[0],[1]]"#), "{json}");
+        assert!(json.contains(r#"[[1],[2]]"#), "{json}");
+        assert!(
+            json.contains(r#"[[0,0,false,-2,-1,0,1,false,0,-1],[3,4]]"#),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                r#""p":[["items","length"],"items",["actions","trailing"],"record","ready"]"#
+            ),
+            "{json}"
+        );
     }
 
     #[test]
@@ -5123,7 +5158,8 @@ mod tests {
             ),
         );
         assert!(payload.template_json.contains(r#"[[7,0,true],[]]"#));
-        assert!(payload.template_json.contains(r#"[[1,0,0],["count"]]"#));
+        assert!(payload.template_json.contains(r#"[[1,0,0],[0]]"#));
+        assert!(payload.template_json.contains(r#""p":["count"]"#));
     }
 
     #[test]
@@ -5316,10 +5352,10 @@ mod tests {
                 .template_json
                 .as_str()
         };
-        assert!(metadata("x-parent").contains(r#""v":7"#));
+        assert!(metadata("x-parent").contains(r#""v":8"#));
         assert!(metadata("x-parent").contains(r#""d":["x-child","x-leaf"]"#));
         assert!(metadata("x-child").contains(r#""d":["x-grandchild"]"#));
-        assert!(metadata("x-leaf").contains(r#""v":7"#));
+        assert!(metadata("x-leaf").contains(r#""v":8"#));
         assert!(!metadata("x-leaf").contains(r#""d":"#));
     }
 
@@ -5433,8 +5469,8 @@ mod tests {
         let result = generate_compiled_template("my-comp", "<h1>{{title}}</h1>");
         assert_no_client_markers(&result);
         assert!(result.contains(r#""h":"<h1></h1>""#));
-        assert!(result.contains("\"title\""));
-        assert!(result.contains(r#","tx":[[[1,0],[["title"]]]]"#));
+        assert!(result.contains(r#""p":["title"]"#));
+        assert!(result.contains(r#","tx":[[[1,0],[0]]]"#));
         assert!(!result.contains("{{"));
     }
 
@@ -5458,20 +5494,24 @@ mod tests {
             r#"<button ?disabled="{{value.count > 2 && value.active}}">{{value.label}}</button>"#,
         ] {
             let result = generate_compiled_template("test-plan", template);
-            assert!(result.contains(r#","rp":"value""#), "{template}");
-            assert!(result.contains(r#","tr":["value"]"#), "{template}");
+            assert!(
+                result.contains(r#","dp":{"value":"#),
+                "{template}: {result}"
+            );
+            assert!(!result.contains(r#","rp":"#), "{template}: {result}");
+            assert!(
+                result.contains(r#","tr":["value"]"#),
+                "{template}: {result}"
+            );
         }
-        for template in [
-            "<span>{{first}} {{second}}</span>",
-            r#"<input ?disabled="{{true}}" value="{{value}}" />"#,
-            r#"<input ?disabled="{{!false}}" value="{{value}}" />"#,
-            r#"<if condition="value"><span>{{value}}</span></if>"#,
-            r#"<for each="item in value"><span>{{item}}</span></for>"#,
-            "<span>Static</span>",
-        ] {
-            let result = generate_compiled_template("test-plan", template);
-            assert!(!result.contains(r#","rp":"#), "{template}");
-        }
+        let static_result = generate_compiled_template("test-plan", "<span>Static</span>");
+        assert!(!static_result.contains(r#","dp":"#), "{static_result}");
+        let multi_result =
+            generate_compiled_template("test-plan", "<span>{{first}} {{second}}</span>");
+        assert!(
+            multi_result.contains(r#","dp":{"first":[0],"second":[0]}"#),
+            "{multi_result}"
+        );
     }
 
     #[test]
@@ -5520,9 +5560,10 @@ mod tests {
 
         assert_no_client_markers(&result);
         assert!(
-            result.contains(r#","tx":[[[1,0],[":root{",["tokens.light"],"}"]]]"#),
+            result.contains(r#","tx":[[[1,0],[":root{",0,"}"]]]"#),
             "raw CSS stays an ordinary text binding: {result}"
         );
+        assert!(result.contains(r#""p":[["tokens","light"]]"#), "{result}");
         assert!(!result.contains("/*"));
         assert!(!result.contains("*/"));
     }
@@ -5551,8 +5592,9 @@ mod tests {
         assert!(result.contains(
             r#""h":"<p></p><style>/*! @license <!--t:0--> */.x { color: red; }</style>""#
         ));
-        assert!(result.contains(r#","tx":[[[1,0],[["title"]]]]"#));
-        assert!(!result.contains(r#"[[[1],0],[["title"]]]"#));
+        assert!(result.contains(r#","tx":[[[1,0],[0]]]"#));
+        assert!(result.contains(r#""p":["title"]"#));
+        assert!(!result.contains(r#"[[[1],0],"#));
     }
 
     #[test]
@@ -5562,8 +5604,7 @@ mod tests {
             r#"<style>/*{{first}}*/📚/*! @license <!--t:0--> <my-component> *//*{{{second}}}*/</style><div>done</div>"#,
         );
 
-        assert!(result.contains(r#"["first"]"#));
-        assert!(result.contains(r#"["second"]"#));
+        assert!(result.contains(r#""p":["first","second"]"#), "{result}");
         assert!(result.contains("📚/*! @license <!--t:0--> <my-component> */"));
         assert!(!result.contains("</my-component>"));
         assert!(result.contains("</style><div>done</div>"));
@@ -5578,7 +5619,7 @@ mod tests {
 
         assert_no_client_markers(&result);
         assert!(!result.contains("ignored"));
-        assert!(result.contains(r#"["color"]"#));
+        assert!(result.contains(r#""p":["color"]"#));
         assert!(!result.contains(r#"[["kept"]]"#));
         assert!(result.contains("//! @license {{kept}}"));
     }
@@ -5591,7 +5632,8 @@ mod tests {
         );
         let result = payload.template_json;
         assert_no_client_markers(&result);
-        assert!(result.contains(r#""c":[[[[3,0,"done"],["state"]],0,[0,0]]]"#));
+        assert!(result.contains(r#""c":[[[[3,0,"done"],[0]],0,[0,0]]]"#));
+        assert!(result.contains(r#""p":["state"]"#));
         assert!(result.contains("<span>yes</span>"));
         assert!(!result.contains("<if"));
     }
@@ -5627,7 +5669,11 @@ mod tests {
             r#"<for each="item in items"><p class="row" key="{{item.id}}">{{item.name}}</p></for>"#,
         );
 
-        assert!(result.contains(r#""r":[["items","item",0,[0,0],"id"]]"#));
+        assert!(result.contains(r#""r":[[0,"item",0,[0,0],1]]"#), "{result}");
+        assert!(
+            result.contains(r#""p":["items","id",["item","name"]]"#),
+            "{result}"
+        );
         assert!(!result.contains("key="));
         assert!(!result.contains(r#""a":[["key","#));
     }
@@ -5639,7 +5685,8 @@ mod tests {
             r#"<for each="item in items"><if condition="item.visible"><span key="{{item.id}}">{{item.name}}</span></if></for>"#,
         );
 
-        assert!(result.contains(r#""r":[["items","item",0,[0,0],"id"]]"#));
+        assert!(result.contains(r#""r":[[0,"item",0,[0,0],1]]"#), "{result}");
+        assert!(result.contains(r#""p":["items","id","#), "{result}");
         assert!(!result.contains("key="));
     }
 
@@ -5682,8 +5729,12 @@ mod tests {
             r#"<for each="group in groups"><for each="item in group.items"><span key="{{item.id}}">{{item.name}}</span></for></for>"#,
         );
 
-        assert!(result.contains(r#""r":[["groups","group",0,[0,0]]]"#));
-        assert!(result.contains(r#""r":[["group.items","item",1,[0,0],"id"]]"#));
+        assert!(result.contains(r#""r":[[0,"group",0,[0,0]]]"#), "{result}");
+        assert!(result.contains(r#""r":[[1,"item",1,[0,0],2]]"#), "{result}");
+        assert!(
+            result.contains(r#""p":["groups",["group","items"],"id",["item","name"]]"#),
+            "{result}"
+        );
     }
 
     #[test]
@@ -5693,9 +5744,10 @@ mod tests {
             r#"<for each="group in groups"><for each="section in group.sections"><if condition="section.visible"><for each="item in section.items"><span key="{{item.id}}">{{item.name}}</span></for></if></for></for>"#,
         );
 
-        assert!(result.contains(r#"["groups","group",0,[0,0]]"#));
-        assert!(result.contains(r#"["group.sections","section",1,[0,0]]"#));
-        assert!(result.contains(r#"["section.items","item",3,[0,0],"id"]"#));
+        assert!(result.contains(r#"[0,"group",0,[0,0]]"#), "{result}");
+        assert!(result.contains(r#"[1,"section",1,[0,0]]"#), "{result}");
+        assert!(result.contains(r#"[3,"item",3,[0,0],4]"#), "{result}");
+        assert!(result.contains(r#""p":["groups",["group","sections"],["section","visible"],["section","items"],"id",["item","name"]]"#), "{result}");
         assert!(!result.contains("key="));
     }
 
@@ -5706,8 +5758,12 @@ mod tests {
             r#"<for each="item in items"><p data-key="{{item.id}}">{{item.name}}</p></for>"#,
         );
 
-        assert!(result.contains(r#""r":[["items","item",0,[0,0]]]"#));
-        assert!(result.contains(r#""a":[["data-key",0,"item.id"]]"#));
+        assert!(result.contains(r#""r":[[0,"item",0,[0,0]]]"#), "{result}");
+        assert!(result.contains(r#""a":[["data-key",0,2]]"#), "{result}");
+        assert!(
+            result.contains(r#""p":["items",["item","name"],["item","id"]]"#),
+            "{result}"
+        );
     }
 
     #[test]
@@ -5717,7 +5773,8 @@ mod tests {
             r#"<for each="item in items"><p key="{{item}}">{{item}}</p></for>"#,
         );
 
-        assert!(result.contains(r#""r":[["items","item",0,[0,0],""]]"#));
+        assert!(result.contains(r#""r":[[0,"item",0,[0,0],1]]"#), "{result}");
+        assert!(result.contains(r#""p":["items","","item"]"#), "{result}");
     }
 
     #[test]
@@ -5741,8 +5798,12 @@ mod tests {
             r#"<for each="item in items"><p key="{{item.id}}" data-key="{{item.label}}">{{item}}</p></for>"#,
         );
 
-        assert!(result.contains(r#""r":[["items","item",0,[0,0],"id"]]"#));
-        assert!(result.contains(r#""a":[["data-key",0,"item.label"]]"#));
+        assert!(result.contains(r#""r":[[0,"item",0,[0,0],1]]"#), "{result}");
+        assert!(result.contains(r#""a":[["data-key",0,3]]"#), "{result}");
+        assert!(
+            result.contains(r#""p":["items","id","item",["item","label"]]"#),
+            "{result}"
+        );
     }
 
     #[test]
@@ -5784,7 +5845,11 @@ mod tests {
             r#"<for each="item in items"><!-- row --><p key="{{item.id}}">{{item.name}}</p></for>"#,
         );
 
-        assert!(result.contains(r#""r":[["items","item",0,[0,0],"id"]]"#));
+        assert!(result.contains(r#""r":[[0,"item",0,[0,0],1]]"#), "{result}");
+        assert!(
+            result.contains(r#""p":["items","id",["item","name"]]"#),
+            "{result}"
+        );
         assert!(!result.contains("key="));
     }
 
@@ -5848,7 +5913,8 @@ mod tests {
         assert_no_client_markers(&result);
         assert!(result.contains(r#","a":["#));
         assert!(result.contains(r#","ag":[[1,0,1]]"#));
-        assert!(result.contains(r#"["title",0,"title"]"#));
+        assert!(result.contains(r#"["title",0,0]"#), "{result}");
+        assert!(result.contains(r#""p":["title"]"#), "{result}");
         assert!(!result.contains(r#"title=\"<!--t:"#));
     }
 
@@ -5864,17 +5930,29 @@ mod tests {
             ),
         );
         assert_no_client_markers(&result);
-        assert!(result.contains(r#"["value",4,"name"]"#), "got: {result}");
-        assert!(result.contains(r#"["checked",5,"#), "got: {result}");
-        assert!(result.contains(r#"["indeterminate",6,"#), "got: {result}");
-        assert!(result.contains(r#"["readOnly",5,"#), "got: {result}");
-        assert!(result.contains(r#"["value",4,"notes"]"#), "got: {result}");
-        assert!(result.contains(r#"["multiple",5,"#), "got: {result}");
-        assert!(result.contains(r#"["selected",5,"#), "got: {result}");
+        assert!(result.contains(r#"["value",4,0]"#), "got: {result}");
         assert!(
-            result.contains(r#"["checked",1,"externalChecked"]"#),
+            result.contains(r#"["checked",5,[[0],[1]]]"#),
             "got: {result}"
         );
+        assert!(
+            result.contains(r#"["indeterminate",6,[[0],[2]]]"#),
+            "got: {result}"
+        );
+        assert!(
+            result.contains(r#"["readOnly",5,[[0],[3]]]"#),
+            "got: {result}"
+        );
+        assert!(result.contains(r#"["value",4,4]"#), "got: {result}");
+        assert!(
+            result.contains(r#"["multiple",5,[[0],[5]]]"#),
+            "got: {result}"
+        );
+        assert!(
+            result.contains(r#"["selected",5,[[3,0,"a"],[6]]]"#),
+            "got: {result}"
+        );
+        assert!(result.contains(r#"["checked",1,7]"#), "got: {result}");
         for root in [
             "name",
             "done",
@@ -5901,8 +5979,9 @@ mod tests {
         assert_no_client_markers(&result);
         assert!(result.contains(r#","a":["#));
         assert!(result.contains(r#","ag":[[1,0,2]]"#));
-        assert!(result.contains(r#"["href",3,["/product/",["handle"]]]"#));
-        assert!(result.contains(r#"["class",3,["card ",["variant"]]]"#));
+        assert!(result.contains(r#"["href",3,["/product/",0]]"#), "{result}");
+        assert!(result.contains(r#"["class",3,["card ",1]]"#), "{result}");
+        assert!(result.contains(r#""p":["handle","variant"]"#), "{result}");
         assert!(!result.contains(r#"/product/<!--t:"#));
     }
 
@@ -5916,7 +5995,11 @@ mod tests {
         assert_no_client_markers(&result);
         assert!(result.contains(r#","a":["#));
         assert!(result.contains(r#","ag":[[1,0,1]]"#));
-        assert!(result.contains(r#"["data-active",2,[[3,0,"dashboard"],["page"]]]"#));
+        assert!(
+            result.contains(r#"["data-active",2,[[3,0,"dashboard"],[0]]]"#),
+            "{result}"
+        );
+        assert!(result.contains(r#""p":["page"]"#), "{result}");
     }
 
     #[test]
@@ -5928,7 +6011,8 @@ mod tests {
         assert_no_client_markers(&result);
         assert!(result.contains(r#","a":["#));
         assert!(result.contains(r#","ag":[[1,0,1]]"#));
-        assert!(result.contains(r#""config",1,"settings""#));
+        assert!(result.contains(r#""config",1,0"#), "{result}");
+        assert!(result.contains(r#""p":["settings"]"#), "{result}");
     }
 
     #[test]
@@ -5965,7 +6049,8 @@ mod tests {
         assert!(!result.contains("shadowrootmode"));
         assert_no_client_markers(&result);
         assert!(result.contains(r#","sd":1"#));
-        assert!(result.contains(r#","tx":[[[1,0],[["title"]]]]"#));
+        assert!(result.contains(r#","tx":[[[1,0],[0]]]"#));
+        assert!(result.contains(r#""p":["title"]"#));
     }
 
     #[test]
@@ -6048,9 +6133,14 @@ mod tests {
 
         assert_eq!(paired, self_closing);
         assert!(paired.contains(r#"<main><outlet></outlet></main></div>"#));
-        assert!(paired.contains(
-            r#""c":[[[[0],["showNestedAfter"]],0,[1,1]],[[[0],["showRootAfter"]],1,[0,1]]]"#,
-        ));
+        assert!(
+            paired.contains(r#""c":[[[[0],[0]],0,[1,1]],[[[0],[1]],1,[0,1]]]"#,),
+            "{paired}"
+        );
+        assert!(
+            paired.contains(r#""p":["showNestedAfter","showRootAfter"]"#),
+            "{paired}"
+        );
     }
 
     #[test]
@@ -6062,9 +6152,10 @@ mod tests {
 
         assert!(result.contains(r#""h":"<div><INPUT /></div>""#), "{result}");
         assert!(
-            result.contains(r#""c":[[[[0],["nested"]],0,[1,1]],[[[0],["root"]],1,[0,1]]]"#,),
+            result.contains(r#""c":[[[[0],[0]],0,[1,1]],[[[0],[1]],1,[0,1]]]"#,),
             "{result}"
         );
+        assert!(result.contains(r#""p":["nested","root"]"#), "{result}");
     }
 
     #[test]
@@ -6072,7 +6163,8 @@ mod tests {
         let result = generate_compiled_template("my-comp", r#"<span>📚 {{title}}</span>"#);
         assert!(result.contains("📚"));
         assert_no_client_markers(&result);
-        assert!(result.contains(r#","tx":[[[1,0],["📚 ",["title"]]]]"#));
+        assert!(result.contains(r#","tx":[[[1,0],["📚 ",0]]]"#));
+        assert!(result.contains(r#""p":["title"]"#));
     }
 
     #[test]
@@ -6083,7 +6175,14 @@ mod tests {
         );
         let result = payload.template_json;
         assert_no_client_markers(&result);
-        assert!(result.contains(r#"["active",2,[[11,0,1],["s.id","sectionId"]]]"#));
+        assert!(
+            result.contains(r#"["active",2,[[11,0,1],[2,3]]]"#),
+            "{result}"
+        );
+        assert!(
+            result.contains(r#""p":["sections",["s","name"],["s","id"],"sectionId"]"#),
+            "{result}"
+        );
         assert!(!result.contains("?active"));
     }
 
@@ -6265,12 +6364,16 @@ mod tests {
             "compiled block table expected"
         );
         assert!(
-            result.contains(r#"["items","item",0,[0,0]]"#),
-            "repeat block index expected"
+            result.contains(r#"[0,"item",0,[0,0]]"#),
+            "repeat block index expected: {result}"
         );
         assert!(
-            result.contains(r#"[[[0],["item.active"]],1,[0,0]]"#),
-            "nested conditional block index expected"
+            result.contains(r#"[[[0],[1]],1,[0,0]]"#),
+            "nested conditional block index expected: {result}"
+        );
+        assert!(
+            result.contains(r#""p":["items",["item","active"],["item","name"]]"#),
+            "{result}"
         );
         assert!(!result.contains("<if"), "nested if should be compiled");
         assert!(!result.contains("{{"), "nested bindings should be compiled");
@@ -6289,12 +6392,16 @@ mod tests {
             "compiled block table expected"
         );
         assert!(
-            result.contains(r#"[[[0],["showList"]],0,[0,0]]"#),
-            "conditional block index expected"
+            result.contains(r#"[[[0],[0]],0,[0,0]]"#),
+            "conditional block index expected: {result}"
         );
         assert!(
-            result.contains(r#"["items","item",1,[0,0]]"#),
-            "nested repeat block index expected"
+            result.contains(r#"[1,"item",1,[0,0]]"#),
+            "nested repeat block index expected: {result}"
+        );
+        assert!(
+            result.contains(r#""p":["showList","items",["item","name"]]"#),
+            "{result}"
         );
         assert!(!result.contains("<for"), "nested for should be compiled");
         assert!(!result.contains("{{"), "nested bindings should be compiled");
@@ -6313,12 +6420,16 @@ mod tests {
             "compiled block table expected"
         );
         assert!(
-            result.contains(r#"["groups","group",0,[0,0]]"#),
-            "outer repeat block index expected"
+            result.contains(r#"[0,"group",0,[0,0]]"#),
+            "outer repeat block index expected: {result}"
         );
         assert!(
-            result.contains(r#"["group.items","item",1,[1,0]]"#),
-            "inner repeat block index expected"
+            result.contains(r#"[1,"item",1,[1,0]]"#),
+            "inner repeat block index expected: {result}"
+        );
+        assert!(
+            result.contains(r#""p":["groups",["group","items"],["item","label"],["group","name"],["item","disabled"]]"#),
+            "{result}"
         );
         assert!(!result.contains("<for"), "nested for should be compiled");
         assert!(!result.contains("{{"), "nested bindings should be compiled");
@@ -6366,7 +6477,8 @@ mod tests {
             "implied tbody expected: {result}"
         );
         // table=1, tbody=2, tr=3, td=4, button=5
-        assert!(result.contains(r#""tx":[[[4,0],[["cell"]]]]"#), "{result}");
+        assert!(result.contains(r#""tx":[[[4,0],[0]]]"#), "{result}");
+        assert!(result.contains(r#""p":["cell"]"#), "{result}");
         assert!(
             result.contains(r#""eg":[["click",[["go",[],5]]]]"#),
             "{result}"
@@ -6387,11 +6499,9 @@ mod tests {
             "{result}"
         );
         // table=1, tbody=2, first tr=3, td=4, second tr=5, td=6, button=7
-        assert!(result.contains(r#""tx":[[[6,0],[["cell"]]]]"#), "{result}");
-        assert!(
-            result.contains(r#""c":[[[[0],["show"]],0,[2,1]]]"#),
-            "{result}"
-        );
+        assert!(result.contains(r#""tx":[[[6,0],[0]]]"#), "{result}");
+        assert!(result.contains(r#""c":[[[[0],[1]],0,[2,1]]]"#), "{result}");
+        assert!(result.contains(r#""p":["cell","show"]"#), "{result}");
         assert!(
             result.contains(r#""eg":[["click",[["go",[],7]]]]"#),
             "{result}"
@@ -6412,7 +6522,8 @@ mod tests {
             "{result}"
         );
         // table=1, colgroup=2, cols=3/4, tbody=5, tr=6, td=7, button=8
-        assert!(result.contains(r#""tx":[[[7,0],[["cell"]]]]"#), "{result}");
+        assert!(result.contains(r#""tx":[[[7,0],[0]]]"#), "{result}");
+        assert!(result.contains(r#""p":["cell"]"#), "{result}");
         assert!(
             result.contains(r#""eg":[["click",[["go",[],8]]]]"#),
             "{result}"
@@ -6430,8 +6541,9 @@ mod tests {
             result.contains(r#""h":"<table><colgroup><col /></colgroup></table>""#),
             "{result}"
         );
+        assert!(result.contains(r#""r":[[0,"row",0,[1,1]]]"#), "{result}");
         assert!(
-            result.contains(r#""r":[["rows","row",0,[1,1]]]"#),
+            result.contains(r#""p":["rows",["row","value"]]"#),
             "{result}"
         );
     }
@@ -6530,11 +6642,8 @@ mod tests {
             r#"<p>{{first}}</p><p>{{second}}</p><p>{{third}}</p>"#,
         );
         assert_no_client_markers(&result);
-        assert!(result
-            .contains(r#","tx":[[[1,0],[["first"]]],[[2,0],[["second"]]],[[3,0],[["third"]]]]"#));
-        assert!(result.contains("\"first\""));
-        assert!(result.contains("\"second\""));
-        assert!(result.contains("\"third\""));
+        assert!(result.contains(r#","tx":[[[1,0],[0]],[[2,0],[1]],[[3,0],[2]]]"#));
+        assert!(result.contains(r#""p":["first","second","third"]"#));
     }
 
     #[test]
@@ -6579,8 +6688,8 @@ mod tests {
         assert!(result.contains("\"click\""));
         assert!(result.contains("\"onClick\""));
         // text binding compiled
-        assert!(result.contains(r#","tx":[[[1,0],[["label"]]]]"#));
-        assert!(result.contains("\"label\""));
+        assert!(result.contains(r#","tx":[[[1,0],[0]]]"#));
+        assert!(result.contains(r#""p":["label"]"#));
     }
 
     #[test]
@@ -6609,10 +6718,11 @@ mod tests {
 
         assert!(
             result.contains(
-                r#","tx":[[[1,0],["Before "]],[[1,0,1],[["html"]],1],[[1,0,2],[" After ",["name"]]]]"#,
+                r#","tx":[[[1,0],["Before "]],[[1,0,1],[0],1],[[1,0,2],[" After ",1]]]"#,
             ),
             "raw HTML must own only its signal while adjacent text remains separate: {result}"
         );
+        assert!(result.contains(r#""p":["html","name"]"#), "{result}");
     }
 
     #[test]
@@ -6620,9 +6730,10 @@ mod tests {
         let result = generate_compiled_template("my-comp", r#"<div>{{{first}}}{{{second}}}</div>"#);
 
         assert!(
-            result.contains(r#","tx":[[[1,0],[["first"]],1],[[1,0,1],[["second"]],1]]"#,),
+            result.contains(r#","tx":[[[1,0],[0],1],[[1,0,1],[1],1]]"#,),
             "each raw binding needs one metadata entry and one marker range: {result}"
         );
+        assert!(result.contains(r#""p":["first","second"]"#), "{result}");
     }
 
     #[test]
@@ -6631,7 +6742,8 @@ mod tests {
 
         assert_no_client_markers(&result);
         assert!(result.contains(r#""h":"<p></p>""#));
-        assert!(result.contains(r#","tx":[[[1,0],["Hello ",["name"],"!"]]]"#));
+        assert!(result.contains(r#","tx":[[[1,0],["Hello ",0,"!"]]]"#));
+        assert!(result.contains(r#""p":["name"]"#));
     }
 
     #[test]
@@ -6646,10 +6758,12 @@ mod tests {
         );
         // The right-side literal should remain properly escaped in the AST payload.
         assert!(
-            payload
-                .template_json
-                .contains(r#"[[11,0,1],["name","&quot;test&quot;"]]"#),
-            "condition plan preserves the escaped operand"
+            payload.template_json.contains(r#"[[11,0,1],[0,1]]"#)
+                && payload
+                    .template_json
+                    .contains(r#""p":["name","&quot;test&quot;"]"#),
+            "condition plan preserves the escaped operand: {}",
+            payload.template_json
         );
         assert!(
             !payload.template_json.contains("function(v,s)"),

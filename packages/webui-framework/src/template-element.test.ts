@@ -4,7 +4,7 @@
 import { FLUSH_UPDATES, REQUEST_UPDATE } from './render-scheduler.js';
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
-import type { TemplateMeta } from './template.js';
+import type { TemplateBlockMeta, TemplateMeta } from './template.js';
 import { TEMPLATE_META_VERSION } from './template-types.js';
 import type { TemplateInstance } from './element/types.js';
 import { registerStreamingRootResume, resumeStreamingRoot } from './streaming-mode.js';
@@ -123,7 +123,7 @@ const STREAMING_BOUNDARY_ABANDON = Symbol.for('microsoft.webui.boundaryAbandon')
 /** Register template metadata for a tag exactly like `registerTemplateData()`. */
 function registerTemplate(tag: string): void {
   (window as unknown as { __webui: { templates: Record<string, unknown> } }).__webui.templates[tag] = {
-    v: 7,
+    v: 8,
     h: '<div></div>',
   };
 }
@@ -132,21 +132,28 @@ interface PendingParentStateConsumer {
   $applyPendingParentState(replayAfterHydration: boolean): void;
 }
 
-test('condition resolvers retain their owner and nested repeat scope', () => {
+test('condition evaluation retains owner, path table, and nested repeat scope across re-entrant calls', async () => {
+  const { evalCondition } = await import('./template-element.js');
   const first = Object.assign(new TemplateElement(), { label: 'first' });
   const second = Object.assign(new TemplateElement(), { label: 'second' });
-  const resolve = first['$conditionResolver']();
+  const paths = ['label', ['child', 'label'], ['parent', 'label']];
   const scope = {
     name: 'child',
     value: { label: 'nested' },
     parent: { name: 'parent', value: { label: 'outer' } },
   };
-  assert.equal(first['$conditionResolver'](), resolve);
-  assert.notEqual(second['$conditionResolver'](), resolve);
-  assert.equal(resolve('label'), 'first');
-  assert.equal(resolve('child.label', scope), 'nested');
-  assert.equal(resolve('parent.label', scope), 'outer');
-  assert.equal(second['$conditionResolver']()('label'), 'second');
+  assert.equal(evalCondition(first, [[3, 0, 'first'], [0]], undefined, paths), true);
+  assert.equal(evalCondition(first, [[3, 0, 'nested'], [1]], scope, paths), true);
+  assert.equal(evalCondition(first, [[3, 0, 'outer'], [2]], scope, paths), true);
+  assert.equal(evalCondition(second, [[3, 0, 'second'], [0]], undefined, paths), true);
+  // Re-entrant nested condition evaluation restores outer host & path table.
+  const nestedOk = evalCondition(
+    first,
+    [(resolve) => evalCondition(second, [[3, 0, 'second'], [0]], undefined, ['label']) && resolve(0) === 'first', [0]],
+    undefined,
+    paths,
+  );
+  assert.equal(nestedOk, true);
 });
 
 test('scope resolution distinguishes complete names from prefixes and retains readiness', () => {
@@ -250,24 +257,24 @@ test('targeted reactive flush updates when a partial root exists even if an opti
   // root presence is sufficient so genuinely absent optional leaves never freeze updates.
   let seenDuringFlush: boolean | undefined;
   let seenMissingRoot: boolean | undefined;
-  (host as unknown as {
-    $ready: boolean;
-    $root: Record<string, unknown>;
-    $guardUnknownState: boolean;
-    $pathIndex: Map<string, Record<string, unknown>>;
-    $updateInstance: () => void;
-  }).$ready = true;
-  (host as unknown as { $root: Record<string, unknown> }).$root = {
-    texts: [], attrs: [], conds: [], repeats: [],
+  const meta: TemplateMeta = {
+    v: 8, h: '', tx: [[[0, 0], [0]]], dp: { count: [0] }, p: ['count'], tr: ['strings', 'count'],
   };
-  (host as unknown as { $guardUnknownState: boolean }).$guardUnknownState = true;
-  (host as unknown as { $pathIndex: Map<string, Record<string, unknown>> }).$pathIndex = new Map([
-    ['count', { texts: [], attrs: [], conds: [], repeats: [] }],
-  ]);
-  (host as unknown as { $updateInstance: () => void }).$updateInstance = () => {
-    seenDuringFlush = host.$hasStateRoot('strings.suffix');
-    seenMissingRoot = host.$hasStateRoot('serverOnly');
-  };
+  const probe = { data: '' } as CharacterData;
+  Object.defineProperty(probe, 'data', {
+    get: () => '',
+    set() {
+      seenDuringFlush = host.$hasStateRoot('strings.suffix');
+      seenMissingRoot = host.$hasStateRoot('serverOnly');
+    },
+  });
+  Object.assign(host, {
+    count: '1',
+    $meta: meta,
+    $ready: true,
+    $guardUnknownState: true,
+    $root: { meta, container: null, nodes: [], targets: [probe], conds: [], repeats: [] },
+  });
   (host as unknown as Record<symbol, (p: string) => void>)[Symbol.for('microsoft.webui.requestUpdate')]('count');
   (host as unknown as Record<symbol, () => void>)[Symbol.for('microsoft.webui.flushUpdates')]();
   assert.equal(seenDuringFlush, true);
@@ -339,10 +346,12 @@ test('parent render flush keeps partial-path checks strict for synchronously act
       l: [3, 0],
       tr: ['label', 'strings'],
       a: [
-        ['model', 1, 'strings.suffix'],
-        ['closeLabel', 1, 'strings.close'],
+        ['model', 1, 0],
+        ['closeLabel', 1, 1],
       ],
       ag: [[1, 0, 2]],
+      dp: { strings: [0, 1] },
+      p: [['strings', 'suffix'], ['strings', 'close']],
     },
   });
 
@@ -381,20 +390,25 @@ test('parent render flush keeps partial-path checks strict for synchronously act
   assert.equal((child as unknown as { $deferredSSR: boolean }).$deferredSSR, true);
   child['$pb']({ strings: { close: 'Localized Close' } });
 
+  const parentMeta: TemplateMeta = {
+    v: 8, h: '<p></p>', a: [['label', 0, 0]], dp: { count: [0] }, p: ['count'], tr: ['strings', 'count'],
+  };
   const parent = new TemplateElement();
-  const parentRoot = {
-    texts: [],
-    attrs: [{ element: child as unknown as Element, name: 'label', kind: 0, path: 'count' }],
+  const parentRoot: TemplateInstance = {
+    meta: parentMeta,
+    container: null,
+    nodes: [],
+    targets: [child as unknown as Element],
     conds: [],
     repeats: [],
   };
   Object.assign(parent, {
     localName: parentTag,
     count: '1',
+    $meta: parentMeta,
     $ready: true,
     $hydrated: true,
     $root: parentRoot,
-    $pathIndex: new Map([['count', parentRoot]]),
   });
   parent['$applyInitialState']({ strings: { close: 'Parent Close' } });
 
@@ -413,21 +427,45 @@ test('parent render flush keeps partial-path checks strict for synchronously act
 
 for (const wildcard of [false, true]) {
   test(`an unindexed reactive write preserves batching with wildcard=${wildcard}`, async () => {
-    const element = new TemplateElement();
-    const targeted = ['derived'];
-    const computed = ['computed'];
-    const entry = (texts: string[]) => ({ texts, attrs: [], conds: [], repeats: [] });
     const applied: string[] = [];
     let fullRefreshes = 0;
-    const root = {};
+    const makeProbe = (label: string) => {
+      const node = { data: '' } as CharacterData;
+      Object.defineProperty(node, 'data', {
+        get: () => '',
+        set() { applied.push(label); },
+      });
+      return node;
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      tx: wildcard
+        ? [[[0, 0], [0]], [[0, 1], [1]]]
+        : [[[0, 0], [0]]],
+      dp: wildcard ? { derived: [0], computed: [1] } : { derived: [0] },
+      p: wildcard ? ['derived', 'computed'] : ['derived'],
+      tr: wildcard ? ['derived', 'computed'] : ['derived'],
+    };
+    const element = Object.assign(new TemplateElement(), {
+      derived: 'd',
+      ...(wildcard ? { computed: 'c' } : {}),
+    });
+    const root: TemplateInstance = {
+      meta,
+      container: null,
+      nodes: [],
+      targets: wildcard ? [makeProbe('derived'), makeProbe('computed')] : [makeProbe('derived')],
+      conds: [],
+      repeats: [],
+    };
     Object.defineProperties(element, {
+      $meta: { value: meta },
       $ready: { value: true },
       $root: { value: root },
-      $pathIndex: { value: new Map([['derived', entry(targeted)]]) },
-      $wildcardBindings: { value: wildcard ? entry(computed) : null },
-      $updateInstance: { value(bindings: { texts: string[] }) {
-        if (bindings === root) fullRefreshes++;
-        else applied.push(...bindings.texts);
+      $observableNames: { value: () => new Set(['derived', 'value']) },
+      $updateInstance: { value(inst: TemplateInstance) {
+        if (inst === root) fullRefreshes++;
       } },
     });
     element[REQUEST_UPDATE]('derived');
@@ -473,13 +511,12 @@ test('binding arrays reserve their compiled size instead of push-grown capacity'
       $wire(root: Node, meta: TemplateMeta): TemplateInstance;
     };
     const instance = host.$wire(root as unknown as Node, {
-      v: 7, h: '', c: [[[() => false, []], 0, [0, 0]]],
+      v: 8, h: '', c: [[[() => false, []], 0, [0, 0]]],
     });
     assert.deepEqual(allocations.get(instance.conds), [1]);
     assert.equal(instance.conds.length, 1);
     assert.equal(instance.conds[0].owner, instance);
-    assert.equal(instance.texts.length, 0);
-    assert.equal(instance.attrs.length, 0);
+    assert.equal(instance.targets.length, 0);
     assert.equal(instance.repeats.length, 0);
   } finally {
     globalThis.Array = originalArray;
@@ -488,137 +525,186 @@ test('binding arrays reserve their compiled size instead of push-grown capacity'
   }
 });
 
-test('path indexes share empty buckets without sharing populated binding arrays', () => {
-  const firstText = { node: {} as CharacterData, path: 'first' };
-  const secondText = { node: {} as CharacterData, parts: [['second'], ['second']] };
-  const thirdText = { node: {} as CharacterData, path: 'second' };
-  const localText = {
-    node: {} as CharacterData,
-    path: 'row.label',
-    scope: { name: 'row', value: { label: 'local' } },
+test('static dp maps dispatch multi-root updates directly without allocating instance path Maps', () => {
+  const meta: TemplateMeta = {
+    v: 8,
+    h: '',
+    tx: [[[0, 0], [0]], [[0, 1], [1]]],
+    a: [['title', 0, 0]],
+    dp: { first: [0, 2], second: [1] },
+    p: ['first', 'second'],
+    tr: ['first', 'second'],
   };
-  const binding = {
-    element: {} as Element, name: 'title', kind: 0, path: 'first',
-  };
-  const unownedText = { node: {} as CharacterData, path: 'unowned' };
-  const condition = { condition: [() => true, ['first', 'first']] };
-  const repeat = { collection: 'second', instances: [] };
-  function indexed() {
-    const host = new TemplateElement();
+  const make = (first: string, second: string) => {
+    const attrs: Record<string, string> = {};
+    const t0 = { data: '' } as CharacterData;
+    const t1 = { data: '' } as CharacterData;
+    const el = {
+      localName: 'div',
+      getAttribute: (n: string) => attrs[n] ?? null,
+      setAttribute: (n: string, v: string) => { attrs[n] = v; },
+      removeAttribute: (n: string) => { delete attrs[n]; },
+    } as unknown as Element;
+    const host = Object.assign(new TemplateElement(), { first, second });
     Object.defineProperties(host, {
-      $root: { value: {
-        texts: [firstText, secondText, thirdText, localText, unownedText],
-        attrs: [binding], conds: [condition], repeats: [repeat],
-      } },
+      $meta: { value: meta },
+      $ready: { value: true },
+      $root: { value: { meta, container: null, nodes: [], targets: [t0, t1, el], conds: [], repeats: [] } },
       $observableNames: { value: () => new Set(['first', 'second']) },
     });
-    host['$buildPathIndex']();
-    return host;
+    return { host, t0, t1, attrs };
+  };
+  const OriginalMap = globalThis.Map;
+  let mapAllocations = 0;
+  let a: ReturnType<typeof make>;
+  let b: ReturnType<typeof make>;
+  try {
+    globalThis.Map = new Proxy(OriginalMap, {
+      construct(target, args) {
+        mapAllocations++;
+        return Reflect.construct(target, args);
+      },
+    });
+    a = make('alpha', 'beta');
+    b = make('gamma', 'delta');
+    a.host[REQUEST_UPDATE]('first');
+    a.host[FLUSH_UPDATES]();
+    b.host[REQUEST_UPDATE]('second');
+    b.host[FLUSH_UPDATES]();
+    a.host.$changeStructure();
+    a.host.first = 'updated';
+    a.host[REQUEST_UPDATE]('first');
+    a.host[FLUSH_UPDATES]();
+  } finally {
+    globalThis.Map = OriginalMap;
   }
-  const first = indexed();
-  const second = indexed();
-  const index = first['$pathIndex']!;
-  const secondIndex = second['$pathIndex']!;
-  assert.ok(index instanceof Map);
-  assert.ok(secondIndex instanceof Map);
-  const a = index.get('first')!;
-  const b = index.get('second')!;
-  assert.deepEqual(a.texts, [firstText]);
-  assert.deepEqual(a.attrs, [binding]);
-  assert.deepEqual(b.texts, [secondText, thirdText], 'duplicate parts are indexed once');
-  assert.deepEqual(a.conds, [condition], 'duplicate condition paths are indexed once');
-  assert.deepEqual(b.repeats, [repeat]);
-  assert.equal(index.has('row'), false, 'local repeat paths never enter the host index');
-  assert.deepEqual(first['$wildcardBindings']!.texts, [unownedText]);
-  assert.equal(b.conds, b.attrs);
-  assert.equal(b.conds, a.repeats);
-  assert.equal(b.conds, first['$wildcardBindings']!.conds);
-  assert.equal(b.conds, secondIndex.get('second')!.attrs);
-  assert.notEqual(a.texts, secondIndex.get('first')!.texts);
-  assert.notEqual(a.attrs, secondIndex.get('first')!.attrs);
-  assert.equal(b.conds.length, 0, 'populating another bucket never mutates the shared empty array');
+  assert.equal(mapAllocations, 0, 'multi-root dp dispatch and $changeStructure allocate zero Maps');
+  assert.equal(a.t0.data, 'updated');
+  assert.equal(a.attrs.title, 'updated');
+  assert.equal(a.t1.data, '', 'untouched root binding is never visited');
+  assert.equal(b.t1.data, 'delta');
+  assert.equal(b.t0.data, '');
 });
 
 test('body-only writes can reach a text-only conditional with an empty SSR range', () => {
+  const toggled: number[] = [];
+  const meta: TemplateMeta = {
+    v: 8,
+    h: '',
+    c: [
+      [[() => true, [4]], 0, [0, 0]],
+      [[() => false, [5]], 1, [0, 0]],
+      [[() => false, [5]], 2, [0, 0]],
+      [[() => false, [5]], 3, [0, 0]],
+    ],
+    dp: {
+      show: [0],
+      hidden: [1, 2, 3],
+      details: [-1],
+      unmounted: [-2],
+      probe: [-3],
+      staticBody: [-4],
+    },
+    p: ['details', 'unmounted', 'probe', 'staticBody', 'show', 'hidden'],
+    b: [
+      { h: '', tx: [[[0, 0], [0, 0]]], dp: { details: [0] } },
+      { h: '', tx: [[[0, 0], [1]]], dp: { unmounted: [0] } },
+      { h: '', tx: [[[0, 0], [2]]], dp: { probe: [0] } },
+      { h: '<span></span>', tx: [[[1, 0], [3]]], dp: { staticBody: [0] } },
+    ],
+  };
   const root: TemplateInstance = {
-    container: null, nodes: [], texts: [], attrs: [], conds: [], repeats: [],
+    meta, container: null, nodes: [], targets: [], conds: [], repeats: [],
   };
   root.conds.push({
-    condition: [() => true, ['show']], blockIndex: 0,
-    anchor: null, owner: root, instance: undefined,
+    condition: meta.c![0][0], blockIndex: 0, anchor: null, owner: root, instance: undefined,
   }, {
-    condition: [() => false, ['hidden']], blockIndex: 1,
-    anchor: null, owner: root, instance: null,
+    condition: meta.c![1][0], blockIndex: 1, anchor: null, owner: root, instance: null,
   }, {
-    condition: [() => false, ['hidden']], blockIndex: 2,
-    anchor: null, owner: root, instance: undefined,
+    condition: meta.c![2][0], blockIndex: 2, anchor: null, owner: root, instance: undefined,
   }, {
-    condition: [() => false, ['hidden']], blockIndex: 3,
-    anchor: null, owner: root, instance: undefined,
+    condition: meta.c![3][0], blockIndex: 3, anchor: null, owner: root, instance: undefined,
   });
   const host = new TemplateElement();
+  const origToggle = TemplateElement.prototype['$toggleCond'];
   Object.defineProperties(host, {
     $root: { value: root },
+    $ready: { value: true },
     $observableNames: { value: () => new Set(['show', 'details', 'hidden', 'unmounted', 'probe', 'staticBody']) },
-    $meta: { value: {
-      v: 7, h: '', b: [
-        { h: '', tx: [[[0, 0], [['details'], ['details']]]] },
-        { h: '', tx: [[[0, 0], [['unmounted']]]] },
-        { h: '', tx: [[[0, 0], [['probe']]]] },
-        { h: '<span></span>', tx: [[[1, 0], [['staticBody']]]] },
-      ],
-    } satisfies TemplateMeta },
+    $meta: { value: meta },
+    $toggleCond: { value(c: TemplateInstance['conds'][number], rk?: boolean, cs?: boolean) {
+      toggled.push(c.blockIndex as number);
+      origToggle.call(host, c, rk, cs);
+    } },
   });
-  host['$buildPathIndex']();
-  assert.deepEqual(host['$pathBindings']('details')?.conds, [root.conds[0]]);
-  assert.equal(host['$pathBindings']('unmounted'), undefined);
-  assert.equal(host['$pathBindings']('staticBody'), undefined);
-  assert.deepEqual(host['$pathBindings']('probe')?.conds, [root.conds[2]]);
-  host['$toggleCond'](root.conds[2]);
+
+  host[REQUEST_UPDATE]('details');
+  host[FLUSH_UPDATES]();
+  assert.deepEqual(toggled, [0], 'empty SSR text-only cond reconciles on body write');
+
+  toggled.length = 0;
+  host[REQUEST_UPDATE]('unmounted');
+  host[REQUEST_UPDATE]('staticBody');
+  host[FLUSH_UPDATES]();
+  assert.deepEqual(toggled, [], 'known-null and non-empty-h conds ignore body-only writes');
+
+  host[REQUEST_UPDATE]('probe');
+  host[FLUSH_UPDATES]();
+  assert.deepEqual(toggled, [2]);
   assert.equal(root.conds[2].instance, null);
-  host['$buildPathIndex']();
-  assert.equal(host['$pathBindings']('probe'), undefined);
+
+  toggled.length = 0;
+  host[REQUEST_UPDATE]('probe');
+  host[FLUSH_UPDATES]();
+  assert.deepEqual(toggled, [], 'provisional tracking ends once reconciled to null');
 });
 
 test('provisional body paths do not imply a conditional presence mismatch', async (t) => {
   const { reportHydrationMismatch } = await import('./hydration-mismatch.js');
+  const meta: TemplateMeta = {
+    v: 8,
+    h: '',
+    c: [
+      [[() => true, []], 0, [0, 0]],
+      [[() => true, [1]], 1, [0, 0]],
+    ],
+    dp: { details: [-1], show: [1] },
+    p: ['details', ['show', 'enabled']],
+    b: [
+      { h: '', tx: [[[0, 0], [0]]], dp: { details: [0] } },
+      { h: '<span></span>' },
+    ],
+  };
   const root: TemplateInstance = {
-    container: null, nodes: [], texts: [], attrs: [], conds: [], repeats: [],
+    meta, container: null, nodes: [], targets: [], conds: [], repeats: [],
   };
   root.conds.push({
-    condition: [() => true, []], blockIndex: 0,
-    anchor: null, owner: root, instance: undefined,
+    condition: meta.c![0][0], blockIndex: 0, anchor: null, owner: root, instance: undefined,
   }, {
-    condition: [() => true, ['show.enabled']], blockIndex: 1,
-    anchor: null, owner: root, instance: undefined,
+    condition: meta.c![1][0], blockIndex: 1, anchor: null, owner: root, instance: undefined,
   });
-  const host = new TemplateElement();
-  Object.defineProperties(host, {
-    $root: { value: root },
-    $observableNames: { value: () => new Set(['details', 'show']) },
-    $meta: { value: {
-      v: 7, h: '', b: [
-        { h: '', tx: [[[0, 0], [['details']]]] },
-        { h: '<span></span>' },
-      ],
-    } satisfies TemplateMeta },
-  });
-  host['$buildPathIndex']();
-  assert.deepEqual(host['$pathBindings']('details')?.conds, [root.conds[0]]);
   const warnings: string[] = [];
   t.mock.method(console, 'warn', (message: string) => { warnings.push(message); });
-  const ctx = { resolver: () => '', resolveValue: () => '', resolveParts: () => '' };
-  reportHydrationMismatch('test-empty-ssr-body', new Set(['details']), host['$pathIndex']!, ctx);
+  const ctx = { resolveValue: () => '', resolveParts: () => '', ownerMeta: meta };
+  reportHydrationMismatch('test-empty-ssr-body', new Set(['details']), root, ctx);
   assert.deepEqual(warnings, [], 'an empty body write cannot prove a presence mismatch');
   assert.equal(root.conds[0].instance, undefined, 'diagnostics must not reconcile the view');
 
-  reportHydrationMismatch('test-ssr-presence', new Set(['show']), host['$pathIndex']!, ctx);
+  reportHydrationMismatch('test-ssr-presence', new Set(['show']), root, ctx);
   assert.equal(warnings.length, 1, 'writes to condition dependencies must still report missing content');
   assert.match(warnings[0], /"show"/);
   warnings.length = 0;
-  root.texts.push({ node: { data: 'server' } as Text, path: 'details' });
-  host['$buildPathIndex']();
-  reportHydrationMismatch('test-ssr-text', new Set(['details']), host['$pathIndex']!, ctx);
+  const textMeta: TemplateMeta = {
+    ...meta,
+    tx: [[[0, 0], [0]]],
+    dp: { details: [0, -1], show: [2] },
+  };
+  const rootWithText: TemplateInstance = {
+    ...root,
+    meta: textMeta,
+    targets: [{ data: 'server' } as Text],
+  };
+  reportHydrationMismatch('test-ssr-text', new Set(['details']), rootWithText, { ...ctx, ownerMeta: textMeta });
   assert.equal(warnings.length, 1, 'a provisional condition must not hide a real text mismatch');
 });
 
@@ -653,11 +739,11 @@ test('SSR text without a neighboring dynamic marker allocates no topology array'
       $hydrate(root: Node, meta: TemplateMeta): TemplateInstance;
     };
     const instance = host.$hydrate(root as unknown as Node, {
-      v: 7, h: '<p></p>', l: [3, 1],
+      v: 8, h: '<p></p>', l: [3, 1],
       tx: [[[1, 0], ['hello']]],
       c: [[[() => false, []], 0, [0, 1]]],
     });
-    assert.equal(instance.texts[0].node, text);
+    assert.equal(instance.targets[0], text);
     assert.equal(instance.conds.length, 1);
     assert.equal(allocations, 0);
   } finally {
@@ -676,7 +762,7 @@ test('registered constructors retain attribute names, not complete template meta
     },
   });
   const tag = 'collectible-template';
-  const metadata: TemplateMeta = { v: 7, h: '<span></span>', tr: ['displayValue', 'title'] };
+  const metadata: TemplateMeta = { v: 8, h: '<span></span>', tr: ['displayValue', 'title'] };
   window.__webui!.templates![tag] = metadata;
   class CollectibleTemplate extends TemplateElement {
     static readonly observedAttributes = ['title'];
@@ -702,7 +788,7 @@ test('registered constructors retain attribute names, not complete template meta
     assert.equal(element.templateMetadata(), undefined);
     assert.deepEqual(CollectibleTemplate.observedAttributes, ['title', 'display-value']);
 
-    const refreshed: TemplateMeta = { v: 7, h: metadata.h, tr: ['displayValue', 'title'] };
+    const refreshed: TemplateMeta = { v: 8, h: metadata.h, tr: ['displayValue', 'title'] };
     registerTemplateData({ [tag]: refreshed });
     const next = new CollectibleTemplate();
     Object.defineProperty(next, 'localName', { value: tag });
@@ -718,33 +804,47 @@ test('registered constructors retain attribute names, not complete template meta
 
 for (const wildcard of [false, true]) {
   test(`unmounted template state preserves unrelated SSR bindings (wildcard: ${wildcard})`, () => {
-    const element = new TemplateElement();
-    const rootTexts: unknown[] = [];
-    const wildcardTexts: unknown[] = [];
-    const updated: unknown[][] = [];
-    const bindings = (texts: unknown[]) => ({ texts, attrs: [], conds: [], repeats: [] });
+    const updated: string[] = [];
+    const probe = (label: string) => {
+      const node = { data: '' } as CharacterData;
+      Object.defineProperty(node, 'data', {
+        get: () => '',
+        set() { updated.push(label); },
+      });
+      return node;
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      tx: wildcard ? [[[0, 0], [0]]] : undefined,
+      dp: wildcard ? { computed: [0] } : undefined,
+      p: wildcard ? ['computed'] : undefined,
+      tr: wildcard ? ['deferredValue', 'computed'] : ['deferredValue'],
+    };
+    const element = Object.assign(new TemplateElement(), wildcard ? { computed: 'wc' } : {});
+    const root: TemplateInstance = {
+      meta, container: null, nodes: [], targets: wildcard ? [probe('wc')] : [], conds: [], repeats: [],
+    };
     Object.defineProperties(element, {
       $ready: { value: true },
-      $root: { value: bindings(rootTexts) },
-      $meta: { value: { h: '', tr: ['deferredValue'] } },
-      $pathIndex: { value: new Map() },
-      $wildcardBindings: { value: wildcard ? bindings(wildcardTexts) : null },
-      $updateInstance: { value({ texts }: { texts: unknown[] }) { updated.push(texts); } },
+      $root: { value: root },
+      $meta: { value: meta },
+      $updateInstance: { value() { updated.push('root'); } },
     });
 
     element.setState({ deferredValue: 'Loaded before the body mounts' });
     assert.equal(element.$resolveValue('deferredValue'), 'Loaded before the body mounts');
     assert.equal(updated.length, wildcard ? 1 : 0);
-    if (wildcard) assert.equal(updated[0], wildcardTexts);
+    if (wildcard) assert.equal(updated[0], 'wc');
 
     updated.length = 0;
     element[REQUEST_UPDATE]('untracked.path');
     element[FLUSH_UPDATES]();
     assert.equal(updated.length, wildcard ? 1 : 0, 'unindexed writes avoid a full update');
-    if (wildcard) assert.equal(updated[0], wildcardTexts);
+    if (wildcard) assert.equal(updated[0], 'wc');
     element[REQUEST_UPDATE]();
     assert.equal(updated.length, wildcard ? 2 : 1, 'an explicit full update still visits the root');
-    assert.equal(updated[updated.length - 1], rootTexts);
+    assert.equal(updated[updated.length - 1], 'root');
   });
 }
 
@@ -755,10 +855,11 @@ test('an observable without live bindings does not trigger a full template updat
   }
   const element = new DormantObservable();
   let updates = 0;
+  const meta: TemplateMeta = { v: 8, h: '' };
   Object.defineProperties(element, {
     $ready: { value: true },
-    $root: { value: { texts: [], attrs: [], conds: [], repeats: [] } },
-    $pathIndex: { value: new Map() },
+    $meta: { value: meta },
+    $root: { value: { meta, container: null, nodes: [], targets: [], conds: [], repeats: [] } },
     $updateInstance: { value() { updates++; } },
   });
   element[REQUEST_UPDATE]('deferredValue');
@@ -770,24 +871,30 @@ test('a rejected binding releases the flush gate and preserves re-entrant update
   const originalQueue = globalThis.queueMicrotask;
   const queued: VoidFunction[] = [];
   globalThis.queueMicrotask = callback => { queued.push(callback); };
-  const element = new TemplateElement();
-  const rejected: unknown[] = [];
-  const valid: unknown[] = [];
-  const entry = (texts: unknown[]) => ({ texts, attrs: [], conds: [], repeats: [] });
+  const meta: TemplateMeta = {
+    v: 8, h: '', tx: [[[0, 0], [0]], [[0, 1], [1]]], dp: { raw: [0], count: [1] }, p: ['raw', 'count'],
+  };
+  const element = Object.assign(new TemplateElement(), { raw: 'a', count: '1' });
   let updates = 0;
   const failure = new TypeError('TrustedHTML required');
+  const failingNode = { data: '' } as CharacterData;
+  Object.defineProperty(failingNode, 'data', {
+    get: () => '',
+    set() {
+      element[REQUEST_UPDATE]('count');
+      throw failure;
+    },
+  });
+  const okNode = { data: '' } as CharacterData;
+  Object.defineProperty(okNode, 'data', {
+    get: () => '',
+    set() { updates++; },
+  });
   Object.defineProperties(element, {
     $ready: { value: true },
-    $root: { value: {} },
-    $pathIndex: { value: new Map([['raw', entry(rejected)], ['count', entry(valid)]]) },
-    $updateInstance: { value({ texts }: { texts: unknown[] }) {
-      if (texts === rejected) {
-        element[REQUEST_UPDATE]('count');
-        throw failure;
-      }
-      assert.equal(texts, valid);
-      updates++;
-    } },
+    $meta: { value: meta },
+    $observableNames: { value: () => new Set(['raw', 'count']) },
+    $root: { value: { meta, container: null, nodes: [], targets: [failingNode, okNode], conds: [], repeats: [] } },
   });
   try {
     element[REQUEST_UPDATE]('raw');
@@ -808,17 +915,27 @@ test('a rejected binding releases the flush gate and preserves re-entrant update
 });
 
 test('single dirty paths allocate no collection and promotion preserves reentrant writes', () => {
-  const element = new TemplateElement();
   const applied: string[] = [];
+  const meta: TemplateMeta = {
+    v: 8, h: '', tx: [[[0, 0], [0]], [[0, 1], [1]]], dp: { first: [0], second: [1] }, p: ['first', 'second'],
+  };
+  const element = Object.assign(new TemplateElement(), { first: '1', second: '2' });
+  const makeNode = (name: string) => {
+    const node = { data: '' } as CharacterData;
+    Object.defineProperty(node, 'data', {
+      get: () => '',
+      set() {
+        applied.push(name);
+        if (applied.length === 1) element[REQUEST_UPDATE]('first');
+      },
+    });
+    return node;
+  };
   Object.defineProperties(element, {
     $ready: { value: true },
-    $root: { value: {} },
-    $pathIndex: { value: new Map(['first', 'second'].map(path =>
-      [path, { texts: [path], attrs: [], conds: [], repeats: [] }])) },
-    $updateInstance: { value({ texts: [path] }: { texts: string[] }) {
-      applied.push(path);
-      if (applied.length === 1) element[REQUEST_UPDATE]('first');
-    } },
+    $meta: { value: meta },
+    $observableNames: { value: () => new Set(['first', 'second']) },
+    $root: { value: { meta, container: null, nodes: [], targets: [makeNode('first'), makeNode('second')], conds: [], repeats: [] } },
   });
   element[REQUEST_UPDATE]('first');
   element[REQUEST_UPDATE]('first');
@@ -832,7 +949,7 @@ test('single dirty paths allocate no collection and promotion preserves reentran
 
 test('flat reactive plans are shared without allocating instance indexes', () => {
   const meta: TemplateMeta = {
-    v: 7, h: '', tx: [[[0, 0], [['value']]]], tr: ['value'], rp: 'value',
+    v: 8, h: '', tx: [[[0, 0], [0]]], dp: { value: [0] }, p: ['value'], tr: ['value'],
   };
   const make = (value: string) => {
     const element = Object.assign(new TemplateElement(), { value });
@@ -841,8 +958,7 @@ test('flat reactive plans are shared without allocating instance indexes', () =>
       $meta: { value: meta },
       $ready: { value: true },
       $root: { value: {
-        container: null, nodes: [node], texts: [{ node, parts: meta.tx![0][1] }],
-        attrs: [], conds: [], repeats: [],
+        meta, container: null, nodes: [node], targets: [node], conds: [], repeats: [],
       } },
       $observableNames: { value: () => new Set(['value']) },
     });
@@ -867,7 +983,6 @@ test('flat reactive plans are shared without allocating instance indexes', () =>
     globalThis.Map = OriginalMap;
   }
   assert.equal(allocations, 0);
-  assert.equal(first.element['$pathIndex'], second.element['$pathIndex']);
   assert.equal(first.node.data, 'first');
   assert.equal(second.node.data, 'second');
   second.element.value = 'changed';
@@ -877,40 +992,41 @@ test('flat reactive plans are shared without allocating instance indexes', () =>
   assert.equal(second.node.data, 'changed');
 });
 
-test('a compiled single-root plan preserves wildcard updates for an authored non-observable value', () => {
-  const element = Object.assign(new TemplateElement(), { computed: 'derived' });
+test('static dp plan preserves wildcard updates for an authored non-observable value', () => {
+  class ComputedHost extends TemplateElement {
+    get computed(): string { return 'derived'; }
+    protected override $observableNames(): Set<string> { return new Set(['trigger']); }
+  }
+  const element = new ComputedHost();
   const node = { data: '' } as CharacterData;
   const meta: TemplateMeta = {
-    v: 7, h: '', tx: [[[0, 0], [['computed']]]], tr: ['computed'], rp: 'computed',
+    v: 8, h: '', tx: [[[0, 0], [0]]], dp: { computed: [0] }, p: ['computed'], tr: ['computed'],
   };
   Object.defineProperties(element, {
     $meta: { value: meta },
     $ready: { value: true },
     $root: { value: {
-      container: null, nodes: [node], texts: [{ node, parts: meta.tx![0][1] }],
-      attrs: [], conds: [], repeats: [],
+      meta, container: null, nodes: [node], targets: [node], conds: [], repeats: [],
     } },
-    $observableNames: { value: () => new Set(['trigger']) },
   });
   element[REQUEST_UPDATE]('trigger');
   element[FLUSH_UPDATES]();
   assert.equal(node.data, 'derived');
-  assert.ok(element['$pathIndex'] instanceof Map);
-  assert.equal(element['$wildcardBindings']?.texts.length, 1);
 });
 
 test('a shared plan stops when a binding destroys its current root', () => {
   const element = Object.assign(new TemplateElement(), { value: 'changed' });
   const first = { data: '' } as CharacterData;
   const second = { data: '' } as CharacterData;
-  const parts: [string][] = [['value']];
+  const meta: TemplateMeta = {
+    v: 8, h: '', tx: [[[0, 0], [0]], [[0, 1], [0]]], dp: { value: [0, 1] }, p: ['value'], tr: ['value'],
+  };
   const root: TemplateInstance = {
-    container: null, nodes: [first, second],
-    texts: [{ node: first, parts }, { node: second, parts }],
-    attrs: [], conds: [], repeats: [],
+    meta, container: null, nodes: [first, second],
+    targets: [first, second], conds: [], repeats: [],
   };
   Object.defineProperties(element, {
-    $meta: { value: { v: 7, h: '', tx: [[[0, 0], parts], [[0, 1], parts]], tr: ['value'], rp: 'value' } },
+    $meta: { value: meta },
     $ready: { value: true },
     $root: { value: root, writable: true },
     $observableNames: { value: () => new Set(['value']) },
@@ -919,7 +1035,7 @@ test('a shared plan stops when a binding destroys its current root', () => {
     get: () => '',
     set() {
       element['$root'] = null;
-      root.texts.length = 0;
+      root.targets.length = 0;
     },
   });
   element[REQUEST_UPDATE]('value');
@@ -936,24 +1052,37 @@ for (const paths of [
     const originalQueue = globalThis.queueMicrotask;
     const queued: VoidFunction[] = [];
     globalThis.queueMicrotask = callback => { queued.push(callback); };
+    const allPaths = [...paths, 'reentrant'];
+    const dp: Record<string, number[]> = {};
+    const tx = allPaths.map((_, i) => [[0, i], [i]] as [[number, number], number[]]);
+    allPaths.forEach((p, i) => { dp[p] = [i]; });
+    const meta: TemplateMeta = { v: 8, h: '', tx, dp, p: allPaths };
     const element = new TemplateElement();
     const applied: string[] = [];
     const failures: string[] = [];
     const failure = new TypeError('TrustedHTML required');
+    const targets = allPaths.map(path => {
+      (element as unknown as Record<string, unknown>)[path] = path;
+      const node = { data: '' } as CharacterData;
+      Object.defineProperty(node, 'data', {
+        get: () => '',
+        set() {
+          if (path === 'raw' || path === 'otherRaw') {
+            failures.push(path);
+            element[REQUEST_UPDATE]('count');
+            element[REQUEST_UPDATE]('reentrant');
+            throw failure;
+          }
+          applied.push(path);
+        },
+      });
+      return node;
+    });
     Object.defineProperties(element, {
       $ready: { value: true },
-      $root: { value: {} },
-      $pathIndex: { value: new Map([...paths, 'reentrant'].map(path =>
-        [path, { texts: [path], attrs: [], conds: [], repeats: [] }])) },
-      $updateInstance: { value({ texts: [path] }: { texts: string[] }) {
-        if (path === 'raw' || path === 'otherRaw') {
-          failures.push(path);
-          element[REQUEST_UPDATE]('count');
-          element[REQUEST_UPDATE]('reentrant');
-          throw failure;
-        }
-        applied.push(path);
-      } },
+      $meta: { value: meta },
+      $observableNames: { value: () => new Set(allPaths) },
+      $root: { value: { meta, container: null, nodes: [], targets, conds: [], repeats: [] } },
     });
     try {
       for (const path of paths) element[REQUEST_UPDATE](path);
@@ -980,18 +1109,27 @@ test('a rejected binding does not drop a later path queued before the flush', ()
   const originalQueue = globalThis.queueMicrotask;
   const queued: VoidFunction[] = [];
   globalThis.queueMicrotask = callback => { queued.push(callback); };
-  const element = new TemplateElement();
+  const meta: TemplateMeta = {
+    v: 8, h: '', tx: [[[0, 0], [0]], [[0, 1], [1]]], dp: { raw: [0], count: [1] }, p: ['raw', 'count'],
+  };
+  const element = Object.assign(new TemplateElement(), { raw: 'a', count: '1' });
   const applied: string[] = [];
   const failure = new TypeError('TrustedHTML required');
+  const rawNode = { data: '' } as CharacterData;
+  Object.defineProperty(rawNode, 'data', {
+    get: () => '',
+    set() { throw failure; },
+  });
+  const countNode = { data: '' } as CharacterData;
+  Object.defineProperty(countNode, 'data', {
+    get: () => '',
+    set() { applied.push('count'); },
+  });
   Object.defineProperties(element, {
     $ready: { value: true },
-    $root: { value: {} },
-    $pathIndex: { value: new Map(['raw', 'count'].map(path =>
-      [path, { texts: [path], attrs: [], conds: [], repeats: [] }])) },
-    $updateInstance: { value({ texts: [path] }: { texts: string[] }) {
-      if (path === 'raw') throw failure;
-      applied.push(path);
-    } },
+    $meta: { value: meta },
+    $observableNames: { value: () => new Set(['raw', 'count']) },
+    $root: { value: { meta, container: null, nodes: [], targets: [rawNode, countNode], conds: [], repeats: [] } },
   });
   try {
     element[REQUEST_UPDATE]('raw');
@@ -1281,7 +1419,7 @@ describe('TemplateElement — streamed-host activation ownership', () => {
       setAttribute(name: string, value: string): void;
       [STREAMING_BOUNDARY_ACTIVATE](state?: Record<string, unknown>): number;
     };
-    raw.$meta = { v: 7, h: '<span></span>' };
+    raw.$meta = { v: 8, h: '<span></span>' };
     raw.setAttribute('data-ws', '');
 
     raw[STREAMING_BOUNDARY_ACTIVATE]({ detached: true });
@@ -1553,7 +1691,7 @@ describe('TemplateElement.define — ordinary (non-streaming) authored definitio
       // its partial navigation response resolves.
       registerTemplateData({
         [tag]: {
-          v: 7,
+          v: 8,
           h: '<div><span></span></div>',
           tr: ['title'],
           ta: ['title'],
@@ -1660,19 +1798,25 @@ describe('TemplateElement — hydration lifecycle exceptions', () => {
   });
 
   test('a reconnect update throw also balances hydration lifecycle', () => {
-    class ThrowingReconnectElement extends TemplateElement {
-      override $updateInstance(): void {
-        throw new Error('reconnect update failed');
-      }
-    }
+    const throwingNode = { data: '' } as CharacterData;
+    Object.defineProperty(throwingNode, 'data', {
+      get: () => '',
+      set() { throw new Error('reconnect update failed'); },
+    });
+    const meta: TemplateMeta = {
+      v: 8, h: '', tx: [[[0, 0], [0]]], dp: { count: [0] }, p: ['count'],
+    };
 
     __resetLifecycleForTests();
     dispatchedEvents.length = 0;
-    const el = new ThrowingReconnectElement();
+    const el = Object.assign(new TemplateElement(), { count: '1' });
     Object.assign(el, {
       tagName: 'test-throwing-reconnect-widget',
-      $hydrated: true, $ready: true, $root: {}, $pathIndex: 'count',
+      $meta: meta,
+      $hydrated: true, $ready: true,
+      $root: { meta, container: null, nodes: [], targets: [throwingNode], conds: [], repeats: [] },
     });
+    Object.defineProperty(el, '$observableNames', { value: () => new Set(['count']) });
     el[REQUEST_UPDATE]('count');
 
     assert.throws(() => el.connectedCallback(), /reconnect update failed/);
@@ -1696,7 +1840,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
 
   test('SSR complex-property seeding to an unhydrated deferred child does not block completion or wake dormant hosts', async () => {
     const tag = 'test-ssr-seed-deferred-child';
-    registerTemplateData({ [tag]: { v: 7, h: '', l: [0], tr: ['label'] } });
+    registerTemplateData({ [tag]: { v: 8, h: '', l: [0], tr: ['label'] } });
     let externalWrites = 0;
 
     class DeferredChild extends TemplateElement {
@@ -1738,7 +1882,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
 
   test('hydration unblocks render work before hydratedCallback runs and when hydratedCallback throws', async () => {
     const tag = 'test-unblock-before-hydrated-callback';
-    registerTemplateData({ [tag]: { v: 7, h: '', l: [0] } });
+    registerTemplateData({ [tag]: { v: 8, h: '', l: [0] } });
 
     let inCallback: Promise<void> | undefined;
     class ReadyInCallback extends TemplateElement {
@@ -1794,7 +1938,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
 
   test('deferred pending-parent application preserves pre-existing blockers and live deferred writes', async () => {
     const tag = 'test-deferred-pending-parent-blocker';
-    registerTemplateData({ [tag]: { v: 7, h: '', l: [0], tr: ['label'] } });
+    registerTemplateData({ [tag]: { v: 8, h: '', l: [0], tr: ['label'] } });
 
     class DeferredChild extends TemplateElement {
       protected override $observableNames(): Set<string> {
@@ -1854,13 +1998,15 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
     const childTag = 'test-reconnect-leak-child';
     const parentTag = 'test-reconnect-leak-parent';
     registerTemplateData({
-      [childTag]: { v: 7, h: '', l: [0], tr: ['payload'] },
+      [childTag]: { v: 8, h: '', l: [0], tr: ['payload'] },
       [parentTag]: {
-        v: 7,
+        v: 8,
         h: `<${childTag}></${childTag}>`,
         l: [2, 0],
-        a: [['payload', 1, 'payload']],
+        a: [['payload', 1, 0]],
         ag: [[1, 0, 1]],
+        dp: { payload: [0] },
+        p: ['payload'],
         tr: ['payload'],
       },
     });
@@ -1953,5 +2099,226 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
       undefined,
       '$destroy must clear queued pending parent state',
     );
+  });
+});
+
+describe('TemplateElement — WeakMap member cache and wide/nested dp descent', () => {
+  test('caches constructor prototype member names once per class while still detecting own fields', () => {
+    class BaseAuthored extends TemplateElement {
+      get inheritedGetter(): string { return 'base'; }
+    }
+    class ChildAuthored extends BaseAuthored {
+      ownField = 'field-val';
+      get childGetter(): string { return 'child'; }
+      childMethod(): string { return 'ok'; }
+    }
+
+    const first = new ChildAuthored();
+    const second = new ChildAuthored();
+    const origGetProto = Object.getPrototypeOf;
+    let protoWalks = 0;
+    try {
+      // Prime the cache once via first instance.
+      assert.equal(first.$resolveValue('inheritedGetter'), 'base');
+      assert.equal(first.$resolveValue('childGetter'), 'child');
+      assert.equal(first.$resolveValue('ownField'), 'field-val');
+      assert.equal(first.$resolveValue('templateOnly'), undefined);
+
+      Object.getPrototypeOf = (target: unknown) => {
+        protoWalks++;
+        return origGetProto(target);
+      };
+      // Repeated reads across multiple instances of the same class must not walk the prototype chain.
+      for (let i = 0; i < 20; i++) {
+        assert.equal(first.$resolveValue('inheritedGetter'), 'base');
+        assert.equal(second.$resolveValue('childGetter'), 'child');
+        assert.equal(second.$resolveValue('ownField'), 'field-val');
+        assert.equal(second.$resolveValue('templateOnly'), undefined);
+      }
+      assert.equal(protoWalks, 0, 'cached constructor member surface avoids per-read prototype walks');
+    } finally {
+      Object.getPrototypeOf = origGetProto;
+    }
+  });
+
+  test('negative dp child-descent slots support >32 child blocks in forward document order', () => {
+    const childCount = 40;
+    const childBlocks: TemplateBlockMeta[] = [];
+    const condSpecs: NonNullable<TemplateMeta['c']> = [];
+    const childDescentSlots: number[] = [];
+    const updatedOrder: number[] = [];
+
+    for (let i = 0; i < childCount; i++) {
+      childBlocks.push({ h: '', tx: [[[0, 0], [0]]], dp: { theme: [0] } });
+      condSpecs.push([[() => true, []], i, [0, 0]]);
+      // Reverse document order so LIFO stack pushes visit children in forward order 0..39.
+      childDescentSlots.push(-1 - (childCount - 1 - i));
+    }
+
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      c: condSpecs,
+      b: childBlocks,
+      p: ['theme'],
+      dp: { theme: childDescentSlots },
+      tr: ['theme'],
+    };
+
+    const root: TemplateInstance = {
+      meta, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    for (let i = 0; i < childCount; i++) {
+      const node = { data: '' } as CharacterData;
+      Object.defineProperty(node, 'data', {
+        get: () => '',
+        set(val: string) { updatedOrder.push(i); assert.equal(val, 'dark'); },
+      });
+      const childInst: TemplateInstance = {
+        meta: childBlocks[i], container: null, nodes: [node], targets: [node], conds: [], repeats: [],
+      };
+      root.conds.push({
+        condition: condSpecs[i][0], blockIndex: i, anchor: null, owner: root,
+        instance: i === 35 ? null : childInst,
+      });
+    }
+
+    const host = Object.assign(new TemplateElement(), { theme: 'dark' });
+    Object.defineProperties(host, {
+      $meta: { value: meta },
+      $ready: { value: true },
+      $root: { value: root },
+      $observableNames: { value: () => new Set(['theme']) },
+    });
+
+    host[REQUEST_UPDATE]('theme');
+    host[FLUSH_UPDATES]();
+
+    const expected = Array.from({ length: childCount }, (_, i) => i).filter(i => i !== 35);
+    assert.deepEqual(updatedOrder, expected, 'all active blocks including index >= 32 update in forward document order');
+  });
+
+  test('multi-wildcard merge deduplicates conditional toggle/descent and caches across rows and flushes', () => {
+    let condEvals = 0;
+    let leafWrites = 0;
+    const leafNode = { data: '' } as CharacterData;
+    Object.defineProperty(leafNode, 'data', {
+      get: () => '',
+      set() { leafWrites++; },
+    });
+
+    // Three nested conditionals where wildcard `a` toggles+descends (slot 1)
+    // and wildcard `b` only toggles (slot 0) or purely descends (slot -1).
+    // Without per-conditional merging, nested levels multiply visits exponentially (2^3 = 8x).
+    const leafBlock: TemplateBlockMeta = {
+      h: '', tx: [[[0, 0], [0, 1]]], dp: { a: [0], b: [0] },
+    };
+    const c2Block: TemplateBlockMeta = {
+      h: '', c: [[[() => { condEvals++; return true; }, []], 0, [0, 0]]],
+      // a toggles+descends (1), b purely descends (-1)
+      dp: { a: [1], b: [-1] },
+    };
+    const c1Block: TemplateBlockMeta = {
+      h: '', c: [[[() => { condEvals++; return true; }, []], 1, [0, 0]]],
+      // a toggles-only (0), b toggles+descends (1)
+      dp: { a: [0], b: [1] },
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      c: [[[() => { condEvals++; return true; }, []], 2, [0, 0]]],
+      // a toggles+descends (1), b toggles-only (0) and purely descends (-1)
+      dp: { a: [1], b: [0, -1] },
+      p: ['a', 'b'],
+      b: [leafBlock, c2Block, c1Block],
+    };
+
+    const leafInst: TemplateInstance = {
+      meta: leafBlock, container: null, nodes: [leafNode], targets: [leafNode], conds: [], repeats: [],
+    };
+    const c2Inst: TemplateInstance = {
+      meta: c2Block, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    c2Inst.conds.push({
+      condition: c2Block.c![0][0], blockIndex: 0, anchor: null, owner: c2Inst, instance: leafInst,
+    });
+    const c1Inst: TemplateInstance = {
+      meta: c1Block, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    c1Inst.conds.push({
+      condition: c1Block.c![0][0], blockIndex: 1, anchor: null, owner: c1Inst, instance: c2Inst,
+    });
+    const root: TemplateInstance = {
+      meta, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    root.conds.push({
+      condition: meta.c![0][0], blockIndex: 2, anchor: null, owner: root, instance: c1Inst,
+    });
+
+    class TwoWildcards extends TemplateElement {
+      a = 'A';
+      b = 'B';
+      protected override $observableNames(): Set<string> { return new Set(['trigger']); }
+    }
+    const host = new TwoWildcards();
+    Object.defineProperties(host, {
+      $meta: { value: meta },
+      $ready: { value: true },
+      $root: { value: root },
+    });
+
+    // First flush builds & caches the merged slot lists once.
+    host[REQUEST_UPDATE]('trigger');
+    host[FLUSH_UPDATES]();
+    assert.equal(condEvals, 3, 'each of the 3 nested conditionals evaluates exactly once');
+    assert.equal(leafWrites, 1, 'the nested leaf updates exactly once (no exponential blowup)');
+
+    // Subsequent flushes hit the WeakMap cache with zero Set allocations.
+    condEvals = 0;
+    leafWrites = 0;
+    const OriginalSet = globalThis.Set;
+    let setAllocs = 0;
+    try {
+      globalThis.Set = new Proxy(OriginalSet, {
+        construct(target, args) {
+          setAllocs++;
+          return Reflect.construct(target, args);
+        },
+      });
+      for (let i = 0; i < 5; i++) {
+        host[REQUEST_UPDATE]('trigger');
+        host[FLUSH_UPDATES]();
+      }
+    } finally {
+      globalThis.Set = OriginalSet;
+    }
+    assert.equal(setAllocs, 0, 'cached wildcard merge allocates zero Sets on steady-state flushes');
+    assert.equal(condEvals, 15, '3 conditionals x 5 flushes');
+    assert.equal(leafWrites, 5, '1 leaf write x 5 flushes');
+  });
+
+  test('dp dispatch treats computed ["__proto__"] keys identically to JSON.parse', () => {
+    const esmMeta: TemplateMeta = {
+      v: 8, h: '', tx: [[[0, 0], [0]]], dp: { ['__proto__']: [0] }, p: [['__proto__', 'label']],
+    };
+    const jsonMeta = JSON.parse(
+      '{"v":8,"h":"","tx":[[[0,0],[0]]],"dp":{"__proto__":[0]},"p":[["__proto__","label"]]}',
+    ) as TemplateMeta;
+
+    for (const meta of [esmMeta, jsonMeta]) {
+      assert.equal(Object.hasOwn(meta.dp!, '__proto__'), true);
+      const node = { data: '' } as CharacterData;
+      const host = new TemplateElement();
+      Object.defineProperty(host, '__proto__', { value: { label: 'proto-val' }, configurable: true });
+      Object.defineProperties(host, {
+        $meta: { value: meta },
+        $ready: { value: true },
+        $root: { value: { meta, container: null, nodes: [node], targets: [node], conds: [], repeats: [] } },
+        $observableNames: { value: () => new Set(['__proto__']) },
+      });
+      host[REQUEST_UPDATE]('__proto__');
+      host[FLUSH_UPDATES]();
+      assert.equal(node.data, 'proto-val');
+    }
   });
 });

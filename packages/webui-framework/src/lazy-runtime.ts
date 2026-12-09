@@ -113,13 +113,13 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   // Only mounting revives a released region, before the template cache's weak
   // copy can mask it; lookups must not pin it again.
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
-  if (!template) return undefined;
+  if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
     throw new Error(`[WebUI] Template fragment "${id}" does not belong to <${owner}>. Reload matching resources.`);
   }
   if (!owners.has(template)) {
     owners.set(template, template);
-    if (template.b) for (const block of template.b) owners.set(block, template);
+    for (const block of template.b ?? []) owners.set(block, template);
   }
   return template;
 }
@@ -127,10 +127,10 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
 /** Reuse a released region template that is still alive instead of refetching it. */
 function revive(id: string): TemplateMeta | undefined {
   const entry = released.get(id);
-  if (!entry) return undefined;
+  if (!entry) return;
   released.delete(id);
   const template = entry[1].deref();
-  if (!template) return undefined;
+  if (!template) return;
   const runtime = window.__webui ??= {};
   (runtime.templates ??= {})[id] = template;
   registered.set(id, [entry[0], runtime.inventoryEpoch]);
@@ -265,7 +265,7 @@ export function activate(
       const meta = url && installing(url) ? undefined : resolve(region, host.localName, !!url);
       if (meta && (!url || !loadScripts(region)?.catch(noop))) return prepare(meta);
     }
-    return url ? load(region, url, 'high', styles) : undefined;
+    if (url) return load(region, url, 'high', styles);
   });
 }
 
@@ -294,7 +294,7 @@ function track(
     return existing;
   }
   const work = start();
-  if (!work) return undefined;
+  if (!work) return;
   if (!entries) pending.set(host, entries = new Map());
   const entry: Activation = { element: host, instances: existing?.instances };
   entries.set(key, entry);
@@ -377,12 +377,8 @@ export function cancelActivation(host: LazyHost, binding: CondBinding): void {
   forgetFailureIfRetried(host, entries!);
 }
 
-function within(instance: TemplateInstance, root: TemplateInstance): boolean {
-  let current: TemplateInstance | undefined = instance;
-  while (current) {
-    if (current === root) return true;
-    current = current.parent;
-  }
+function within(instance: TemplateInstance | undefined, root: TemplateInstance): boolean {
+  for (; instance; instance = instance.parent) if (instance === root) return true;
   return false;
 }
 
@@ -413,9 +409,8 @@ export function joinHydratedMount(host: LazyHost): boolean {
   if (!observingRender || !hydrating.size) return false;
   let associated = false;
   for (const entry of hydrating) {
-    const instances = entry.instances;
-    if (!instances || entry.element === host) continue;
-    for (const instance of instances) {
+    if (entry.element === host) continue;
+    for (const instance of entry.instances ?? []) {
       if (instance.nodes.some(node => inScope(host, node))) {
         associated = associateRenderTask(entry, host) || associated;
         break;
@@ -458,14 +453,10 @@ function regions(
 ): void {
   const packs = template?.lp;
   if (!packs) return;
-  const blocks = template!.b;
-  for (let i = -1; i < (blocks?.length ?? 0); i++) {
-    const block = i < 0 ? template! : blocks![i];
-    if (block.c) {
-      for (const cond of block.c) {
-        const region = cond[1];
-        if (packs[region]) visit(block, cond, packs[region], template!.lc?.[region]);
-      }
+  for (const block of [template, ...(template.b ?? [])]) {
+    for (const cond of block.c ?? []) {
+      const url = packs[cond[1]];
+      if (url) visit(block, cond, url, template.lc?.[cond[1]]);
     }
   }
 }
@@ -476,10 +467,13 @@ function regions(
  * path below it.
  */
 export function prefetchRegions(template: TemplateMeta | undefined, path?: string): void {
+  const table = template?.p;
   regions(template, (_block, [[, paths], region], url, styles) => {
-    if (path === undefined || paths.some(read => read.startsWith(path) && (read[path.length] ?? '.') === '.')) {
-      prefetch(region as string, url, styles);
-    }
+    if (path === undefined || paths.some(ref => {
+      const spec = table![ref];
+      const read = typeof spec === 'string' ? spec : spec.join('.');
+      return read.startsWith(path) && (read[path.length] ?? '.') === '.';
+    })) prefetch(region as string, url, styles);
   });
 }
 
@@ -499,7 +493,7 @@ function arm(list: readonly Armed[]): void {
       listen(document);
     }
     // Region identities start with their owner's tag.
-    const key = isIntent ? region.slice(0, region.indexOf('::')) : trigger;
+    const key = isIntent ? region.split('::', 1)[0] : trigger;
     let queue = queues.get(key);
     if (!queue) {
       queues.set(key, queue = new Map());

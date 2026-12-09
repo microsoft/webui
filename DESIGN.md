@@ -420,9 +420,13 @@ from an untrusted manifest opt back into the full check set.
 
 The WebUI parser also compiles component templates into static, marker-free
 client HTML plus compact binding, block, event, and state-path metadata.
-The compiler also proves when a flat component's bindings share one reactive
-root. The browser checks the host's reactive surface before using that shared
-plan; general templates retain instance-scoped dependency indexes.
+The compiler precomputes per-section dependency maps (`dp`) and an interned
+path-segment table (`p`) across all reactive roots, including nested
+conditionals, repeats, and recursive named loops. Each hydrated or mounted
+view stores a flat slot table of bound DOM targets rather than per-binding
+wrapper objects or per-instance path-index maps, so structural changes do not
+rebuild dependency indexes and reactive writes descend only into active child
+blocks whose static map references the dirty root.
 Server HTML and client metadata come from the same source. The compiler also
 records static topology and text boundaries so hydration can adopt the live
 DOM without materializing a second template tree. Client-template HTML remains

@@ -203,15 +203,17 @@ test('named repeat with noscript and entity-encoded annotation-xml preserve per-
       | {
         templates?: Record<string, {
           h?: string;
-          r?: [string, string, number, ...unknown[]][];
+          p?: (string | string[])[];
+          r?: [string | number, string, number, ...unknown[]][];
           b?: { h?: string }[];
         }>;
       }
       | undefined;
     const tpl = webui?.templates?.['test-foreign-content'];
-    const linkBlocks = (tpl?.r ?? []).filter(entry => entry[0] === 'links').map(entry => entry[2]);
+    const pathOf = (ref: string | number) => (typeof ref === 'number' ? tpl?.p?.[ref] : ref);
+    const linkBlocks = (tpl?.r ?? []).filter(entry => pathOf(entry[0]) === 'links').map(entry => entry[2]);
     const noscriptBlocks = (tpl?.r ?? [])
-      .filter(entry => entry[0] === 'noscriptItems')
+      .filter(entry => pathOf(entry[0]) === 'noscriptItems')
       .map(entry => entry[2]);
     return {
       hasEncodedDead: tpl?.h?.includes('encoded-dead') ?? true,

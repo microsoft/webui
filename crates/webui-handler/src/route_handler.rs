@@ -4133,10 +4133,10 @@ mod tests {
 
     fn assert_client_fragment_metadata_validation(component_template: Option<&str>) {
         for (template_json, valid) in [
-            (r#"{"h":"<p>Body</p>","v":7}"#, true),
+            (r#"{"h":"<p>Body</p>","v":8}"#, true),
             ("", false),
-            (r#"{"h":"<p>Body</p>","v":7"#, false),
-            (r#"{"h":"<p>Body</p>","v":7} trailing"#, false),
+            (r#"{"h":"<p>Body</p>","v":8"#, false),
+            (r#"{"h":"<p>Body</p>","v":8} trailing"#, false),
             (r#"{"h":"<p>Body</p>","v":1e9999}"#, false),
             (r#"{"h":"<p>Body</p>","v":[{"nested":-1e9999}]}"#, false),
             (r#"{"h":"<p>Body</p>","v":"1e9999"}"#, true),
@@ -4196,7 +4196,7 @@ mod tests {
 
     #[test]
     fn protocol_validates_client_fragments_with_component_templates() {
-        assert_client_fragment_metadata_validation(Some(r#"{"h":"<main></main>","v":7}"#));
+        assert_client_fragment_metadata_validation(Some(r#"{"h":"<main></main>","v":8}"#));
     }
 
     #[test]

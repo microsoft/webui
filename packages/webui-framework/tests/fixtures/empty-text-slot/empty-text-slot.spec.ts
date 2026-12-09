@@ -181,20 +181,19 @@ for (const mode of ['hydrated', 'client-created'] as const) {
       const repeat = root.repeats.find(binding =>
         binding.container === host.shadowRoot!.querySelector('#repeat'))!;
       const [first, removed] = repeat.instances;
-      const node = first.texts[0].node;
-      const compact = first.nodes.length === 1 && first.attrs.length === 0 &&
-        first.attrs === removed.attrs && first.conds === removed.conds &&
-        first.repeats === removed.repeats;
+      const node = first.targets[0] as CharacterData;
+      const compact = first.nodes.length === 1 && first.targets.length === 1 &&
+        first.conds === removed.conds && first.repeats === removed.repeats;
       host.items = [{ value: '' }];
       await host.$whenRendered();
-      const released = removed.nodes.length === 0 && removed.texts.length === 0 &&
+      const released = removed.nodes.length === 0 && removed.targets.length === 0 &&
         removed.scope === undefined;
       host.items = [{ value: 'Changed' }, { value: 'New' }];
       await host.$whenRendered();
       return {
-        compact, released, same: repeat.instances[0].texts[0].node === node,
-        values: repeat.instances.map(instance => instance.texts[0].node.data),
-        independent: repeat.instances[0].texts !== repeat.instances[1].texts,
+        compact, released, same: repeat.instances[0].targets[0] === node,
+        values: repeat.instances.map(instance => (instance.targets[0] as CharacterData).data),
+        independent: repeat.instances[0].targets !== repeat.instances[1].targets,
       };
     });
     expect(result).toEqual({

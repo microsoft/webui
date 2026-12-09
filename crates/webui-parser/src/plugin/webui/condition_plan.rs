@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use super::emit_js_string;
+use super::reactive_plan::PathTable;
 use std::fmt::Write as _;
 use webui_protocol::{condition_expr::Expr, ConditionExpr, LogicalOperator, PredicateOperand};
 
@@ -46,17 +47,16 @@ enum Pending<'a> {
     Left(Option<&'a ConditionExpr>, bool, Target, Target),
 }
 
-pub(super) fn emit(condition: &ConditionExpr, out: &mut String) {
+pub(super) fn emit(condition: &ConditionExpr, paths_table: &mut PathTable, out: &mut String) {
     let (expr, yes, _) = strip_negation(Some(condition), Target::True, Target::False);
     if let Some(Expr::Identifier(id)) = expr {
         if boolean_literal(&id.value).is_none() {
-            out.push_str(if yes == Target::True {
-                "[[0],["
-            } else {
-                "[[1],["
-            });
-            emit_js_string(&id.value, out);
-            out.push_str("]]");
+            let idx = paths_table.intern(&id.value);
+            let _ = write!(
+                out,
+                "[[{}],[{idx}]]",
+                if yes == Target::True { 0 } else { 1 }
+            );
             return;
         }
     }
@@ -130,13 +130,17 @@ pub(super) fn emit(condition: &ConditionExpr, out: &mut String) {
         if index != 0 {
             out.push(',');
         }
-        emit_js_string(path, out);
+        let idx = paths_table.intern(path);
+        let _ = write!(out, "{idx}");
     }
     out.push_str("]]");
 }
 
 /// Visit condition dependencies in hydration-root order, stopping if the callback returns false.
-pub(super) fn visit_paths(condition: &ConditionExpr, mut visit: impl FnMut(&str) -> bool) -> bool {
+pub(super) fn visit_paths<'a>(
+    condition: &'a ConditionExpr,
+    mut visit: impl FnMut(&'a str) -> bool,
+) -> bool {
     visit_read_paths(condition, |path, _| visit(path))
 }
 
@@ -238,34 +242,45 @@ mod tests {
 
     #[test]
     fn predicates_distinguish_numeric_and_quoted_literals_from_paths() {
-        for (right, expected) in [
-            ("010", r#"[[3,0,10],["count"]]"#),
-            ("1e2", r#"[[3,0,100],["count"]]"#),
-            ("'010'", r#"[[3,0,"010"],["count"]]"#),
-            ("+1", r#"[[11,0,1],["count","+1"]]"#),
-            (".5", r#"[[11,0,1],["count",".5"]]"#),
-            ("limits.count", r#"[[11,0,1],["count","limits.count"]]"#),
+        for (right, expected_plan, expected_table) in [
+            ("010", r#"[[3,0,10],[0]]"#, r#","p":["count"]"#),
+            ("1e2", r#"[[3,0,100],[0]]"#, r#","p":["count"]"#),
+            ("'010'", r#"[[3,0,"010"],[0]]"#, r#","p":["count"]"#),
+            ("+1", r#"[[11,0,1],[0,1]]"#, r#","p":["count","+1"]"#),
+            (".5", r#"[[11,0,1],[0,1]]"#, r#","p":["count",["","5"]]"#),
+            (
+                "limits.count",
+                r#"[[11,0,1],[0,1]]"#,
+                r#","p":["count",["limits","count"]]"#,
+            ),
         ] {
+            let mut table = PathTable::default();
             let mut out = String::new();
             emit(
                 &ConditionExpr::predicate("count", ComparisonOperator::Equal, right),
+                &mut table,
                 &mut out,
             );
-            assert_eq!(out, expected);
+            assert_eq!(out, expected_plan);
+            let mut p = String::new();
+            table.emit(&mut p);
+            assert_eq!(p, expected_table);
         }
     }
 
     #[test]
     fn negation_swaps_terminal_targets_in_single_and_nested_tests() {
         use ConditionExpr as C;
-        for (condition, expected) in [
+        for (condition, expected_plan, expected_table) in [
             (
                 C::negated(C::predicate("count", ComparisonOperator::Equal, "100")),
-                r#"[[3,0,100,-1,-2],["count"]]"#,
+                r#"[[3,0,100,-1,-2],[0]]"#,
+                r#","p":["count"]"#,
             ),
             (
                 C::negated(C::identifier("false")),
                 r#"[[7,0,false,-1,-2],[]]"#,
+                "",
             ),
             (
                 C::negated(C::compound(
@@ -277,12 +292,17 @@ mod tests {
                         C::negated(C::identifier("ready")),
                     ),
                 )),
-                r#"[[0,0,false,-2,-1,0,1,false,-1,0,0,2,false,-1,1],["ready","enabled","visible"]]"#,
+                r#"[[0,0,false,-2,-1,0,1,false,-1,0,0,2,false,-1,1],[0,1,2]]"#,
+                r#","p":["ready","enabled","visible"]"#,
             ),
         ] {
+            let mut table = PathTable::default();
             let mut out = String::new();
-            emit(&condition, &mut out);
-            assert_eq!(out, expected);
+            emit(&condition, &mut table, &mut out);
+            assert_eq!(out, expected_plan);
+            let mut p = String::new();
+            table.emit(&mut p);
+            assert_eq!(p, expected_table);
         }
     }
 }

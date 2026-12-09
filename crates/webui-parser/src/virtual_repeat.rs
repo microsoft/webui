@@ -1339,7 +1339,11 @@ mod tests {
 
         let meta = generate_compiled_template("plain-list", html).expect("client ok");
         assert!(!meta.contains("\"vp\":"));
-        assert!(meta.contains(r#""r":[["items","item",0,[1,0],"id"]]"#));
+        assert!(meta.contains(r#""r":[[0,"item",0,[1,0],1]]"#), "{meta}");
+        assert!(
+            meta.contains(r#""p":["items","id",["item","name"]]"#),
+            "{meta}"
+        );
     }
 
     #[test]
@@ -1350,8 +1354,9 @@ mod tests {
         assert!(parser.has_virtual_repeat());
 
         let meta = generate_compiled_template("fixed-list", html).expect("client ok");
+        assert!(meta.contains(r#""r":[[0,"item",0,[1,0],1]]"#), "{meta}");
         assert!(
-            meta.contains(r#""r":[["items","item",0,[1,0],"id"]]"#),
+            meta.contains(r#""p":["items","id",["item","title"]]"#),
             "{meta}"
         );
         assert!(
@@ -1440,8 +1445,9 @@ mod tests {
         assert!(sticky_meta.contains("data-wv-sticky"), "{sticky_meta}");
         assert!(!sticky_meta.contains("virtual-sticky"), "{sticky_meta}");
         assert!(sticky_meta.contains(r#""fl":4"#), "{sticky_meta}");
+        assert!(sticky_meta.contains(r#""sk":[[0],[2]]"#), "{sticky_meta}");
         assert!(
-            sticky_meta.contains(r#""sk":[[0],["row.isHeader"]]"#),
+            sticky_meta.contains(r#"["row","isHeader"]"#),
             "{sticky_meta}"
         );
     }

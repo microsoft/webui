@@ -34,16 +34,18 @@ export const ITEM_COUNTS = [10, 100, 1_000] as const;
 export type LazyBenchMode = 'eager' | 'lazy-hydrate' | 'lazy-render';
 
 const TODO_TEMPLATE: TemplateMeta = {
-  v: 7,
+  v: 8,
   h: '<article><input type="checkbox"><span></span><small></small><strong></strong><time></time><button type="button">Toggle</button><button type="button">Delete</button></article>',
   l: [3, 15, 1, 1, 1, 1, 1, 1, 1],
   tr: ['title', 'description', 'priority', 'due'],
   tx: [
-    [[3, 0], [['title']]],
-    [[4, 0], [['description']]],
-    [[5, 0], [['priority']]],
-    [[6, 0], [['due']]],
+    [[3, 0], [0]],
+    [[4, 0], [1]],
+    [[5, 0], [2]],
+    [[6, 0], [3]],
   ],
+  dp: { title: [0], description: [1], priority: [2], due: [3] },
+  p: ['title', 'description', 'priority', 'due'],
   eg: [
     ['click', [
       ['toggle', [], 7],

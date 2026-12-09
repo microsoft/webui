@@ -17,7 +17,7 @@ test.beforeAll(async () => {
       router.start({ cache: navigationCache({ staleTime: 60000 }), preload: routePreload(), boundaries: routeBoundaries });
       window.router = router;
       window.registerPanel = () => {
-        registerTemplateData({'late-panel': { v: 7, h: '<i class="probe">Panel</i>', th: 1 }}, {
+        registerTemplateData({'late-panel': { v: 8, h: '<i class="probe">Panel</i>', th: 1 }}, {
           version: 1, strategy: 'link', closures: { 'late-panel': ['shell', 'panel'] },
           resources: { panel: { kind: 'link', href: '/r/panel.css' } },
         });
@@ -58,7 +58,7 @@ async function fixture(page: Page, strategy: ComponentStyles['strategy'], {
     if (initial) closures['my-entry.html'] = ['shell'];
     return {
       path: `/r/${name}`, chain: [{ component: tag, path: `/r/${name}`, params: {}, exact: true, keepAlive: keepAlive && name === 'a' }],
-      templates: { [tag]: { v: 7, h: markup, th: 1 } }, state: {},
+      templates: { [tag]: { v: 8, h: markup, th: 1 } }, state: {},
       componentStyles: { version: 1, strategy, resources, closures },
     };
   }
@@ -227,10 +227,10 @@ test('dormant boundaries do not activate CSS or interrupt a nested Light routeâ€
         { component: 'page-b', path: 'b' },
       ],
       templates: {
-        'light-layout': { v: 7, h: '<webui-route path="b" component="page-b"></webui-route>', th: 1 },
-        'shadow-pending': { v: 7, h: '', th: 1, sd: 1 },
-        'light-error': { v: 7, h: '', th: 1 },
-        'page-b': { v: 7, h: markup, th: 1 },
+        'light-layout': { v: 8, h: '<webui-route path="b" component="page-b"></webui-route>', th: 1 },
+        'shadow-pending': { v: 8, h: '', th: 1, sd: 1 },
+        'light-error': { v: 8, h: '', th: 1 },
+        'page-b': { v: 8, h: markup, th: 1 },
       },
       componentStyles: { version: 1, strategy: 'link', resources: {
         child: { kind: 'link', href: '/r/page-slow.css' }, error: { kind: 'link', href: '/r/panel.css' },

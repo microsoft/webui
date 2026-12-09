@@ -28,8 +28,7 @@ import {
   watch,
 } from './lazy-runtime.js';
 import { installRenderTaskRetry, renderWork } from './render-completion.js';
-import { evaluateCondition } from './template-conditions.js';
-import { TemplateElement } from './template-element.js';
+import { evalCondition, TemplateElement } from './template-element.js';
 import { requireComponentStyleRuntime, styleTargetFor } from './element/style-runtime.js';
 import { enableLazyComponentStyles, installLazyComponentStyles } from './element/styles.js';
 import type { CondBinding, TemplateInstance } from './element/types.js';
@@ -66,10 +65,9 @@ declare global {
 
 /** Element internals this runtime extends. */
 interface Host extends HTMLElement {
-  $toggleCond(binding: CondBinding): void;
+  $toggleCond(binding: CondBinding, requireKnown?: boolean, cascade?: boolean): void;
   $meta?: TemplateMeta;
   $changeStructure(removedFrom?: TemplateInstance): void;
-  $conditionResolver(): (path: string, scope?: unknown) => unknown;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
   $mount(...args: unknown[]): void;
   $prefetch(path?: string): void;
@@ -83,24 +81,21 @@ const change = element.$changeStructure;
 /** The host whose template is hydrating or mounting. */
 let mounting: Host | undefined;
 
-element.$toggleCond = function (this: Host, c: CondBinding): void {
+element.$toggleCond = function (this: Host, c: CondBinding, rk?: boolean, cs?: boolean): void {
   const region = c.blockIndex;
-  if (typeof region !== 'string' || c.instance) {
-    toggle.call(this, c);
-    return;
-  }
+  if (typeof region !== 'string' || c.instance) return toggle.call(this, c, rk, cs);
+  const owner = c.owner.fragment ?? this.$meta;
   // A closed region needs its template only once its condition holds.
-  if (!evaluateCondition(c.condition, this.$conditionResolver(), c.scope)) {
-    cancelActivation(this, c);
-    return;
+  if (!evalCondition(this as unknown as TemplateElement, c.condition, c.owner.scope, owner?.p)) {
+    return cancelActivation(this, c);
   }
-  const container = c.anchor?.parentNode ? c.owner.fragment ?? this.$meta : undefined;
+  const container = c.anchor?.parentNode ? owner : undefined;
   if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
     requireComponentStyleRuntime(region, meta, this.ownerDocument)
       ? installLazyComponentStyles(region, styleTargetFor(this), this)
       : undefined
   ))) return;
-  toggle.call(this, c);
+  toggle.call(this, c, rk, cs);
   if (c.instance) opened(region, c);
 };
 
