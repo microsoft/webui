@@ -3510,9 +3510,10 @@ impl PartialNavigation {
     ///
     /// Returns `None` when the partial carries no Link stylesheets (for example
     /// under `style`/`module` CSS or when the client's inventory already covers
-    /// all route styles), or when the request supplied an invalid `$webui.assetBase`.
-    /// When `asset_base` is supplied (or an effective asset base was resolved
-    /// from the request/protocol), base-relative hrefs are prefixed accordingly.
+    /// all route styles), when the request supplied an invalid `$webui.assetBase`,
+    /// or when the effective base cannot anchor base-relative paths (RFC 8288
+    /// resolves relative `Link` targets against the response URL rather than
+    /// `<base href>`, so unanchored relative bases like `static/` are omitted).
     /// Unsafe hrefs are skipped and output is capped at 16 hints.
     #[must_use]
     pub fn preload_link_header(&self, asset_base: Option<&str>) -> Option<String> {
@@ -3531,7 +3532,7 @@ impl PartialNavigation {
         let base = asset_base
             .filter(|value| !value.is_empty())
             .or(effective)
-            .filter(|value| is_safe_link_header_uri(value));
+            .filter(|value| is_safe_link_header_uri(value) && is_anchored_link_uri(value));
         let mut header = String::new();
         let mut count = 0usize;
         for resource in resources.values() {
@@ -3547,6 +3548,13 @@ impl PartialNavigation {
                 continue;
             };
             if href.is_empty() || !is_safe_link_header_uri(href) {
+                continue;
+            }
+            let relative = crate::is_base_relative(href);
+            if relative && base.is_none() {
+                continue;
+            }
+            if !relative && !is_anchored_link_uri(href) {
                 continue;
             }
             if count > 0 {
@@ -3570,6 +3578,12 @@ fn is_safe_link_header_uri(value: &str) -> bool {
         (0x21..=0x7E).contains(&byte)
             && !matches!(byte, b'<' | b'>' | b';' | b',' | b'"' | b'\'' | b'\\')
     })
+}
+
+fn is_anchored_link_uri(value: &str) -> bool {
+    (value.starts_with('/') && !value.starts_with("//"))
+        || value.starts_with("https://")
+        || value.starts_with("http://")
 }
 
 fn push_partial_link_href(out: &mut String, base: Option<&str>, href: &str) {
@@ -6799,6 +6813,26 @@ mod tests {
         assert_eq!(invalid_override.asset_base(), None);
         assert_eq!(invalid_override.preload_link_header(None), None);
         assert_eq!(invalid_override.preload_link_header(Some("/static/")), None);
+
+        // An unanchored relative base (like `static/`) cannot be resolved safely against
+        // arbitrary nested response URLs (e.g. `/users/42`), so the Link hint is omitted.
+        let relative_override = protocol
+            .prepare_partial(
+                serde_json::json!({"$webui": {"assetBase": "static/"}}),
+                "index.html",
+                "/items",
+                "",
+            )
+            .unwrap();
+        assert_eq!(relative_override.asset_base(), Some("static/"));
+        assert_eq!(relative_override.preload_link_header(None), None);
+        assert_eq!(cold.preload_link_header(Some("static/")), None);
+        assert_eq!(
+            relative_override
+                .preload_link_header(Some("/static/"))
+                .as_deref(),
+            Some("</static/items-page.css>; rel=preload; as=style")
+        );
 
         let cold_json = serde_json::to_value(&cold).unwrap();
         let inv = cold_json["inventory"].as_str().unwrap();
