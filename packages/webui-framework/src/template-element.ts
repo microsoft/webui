@@ -320,7 +320,12 @@ const OPEN_SHADOW: ShadowRootInit = { mode: 'open' };
 let observedStyleRuntime: ComponentStyleRuntime | undefined;
 let activeBootstrapState: Record<string, unknown> | undefined;
 let relaxedPartialHost: TemplateElement | null = null;
+let activeHost: TemplateElement;
 let activePaths: readonly PathSpec[] | undefined;
+
+function resolveActivePath(path: PathRef, scope?: unknown): unknown {
+  return activeHost.$resolveValue(activePaths![path], scope as ScopeFrame | undefined);
+}
 
 /** Evaluate a compiled condition with its owning `TemplateMeta.p` table active. */
 export function evalCondition(
@@ -329,12 +334,15 @@ export function evalCondition(
   scope: ScopeFrame | undefined,
   paths: readonly PathSpec[] | undefined,
 ): boolean {
-  const prev = activePaths;
+  const prevHost = activeHost;
+  const prevPaths = activePaths;
+  activeHost = host;
   activePaths = paths;
   try {
-    return evaluateCondition(condition, host['$conditionResolver'](), scope);
+    return evaluateCondition(condition, resolveActivePath, scope);
   } finally {
-    activePaths = prev;
+    activeHost = prevHost;
+    activePaths = prevPaths;
   }
 }
 
@@ -454,19 +462,8 @@ function defineTemplateConstructor(
   const ctor = constructor as TemplateObservedConstructor;
   const attrs = templateAttributes(meta);
   if (attrs?.length) {
-    const existing = ctor.observedAttributes ?? EMPTY_ARR;
-    const merged = new Array<string>(existing.length + attrs.length);
-    let count = existing.length;
-    for (let i = 0; i < count; i++) {
-      merged[i] = existing[i];
-    }
-    for (let attrIndex = 0; attrIndex < attrs.length; attrIndex++) {
-      const attrName = attrs[attrIndex];
-      if (merged.indexOf(attrName) === -1) merged[count++] = attrName;
-    }
-    merged.length = count;
     Object.defineProperty(ctor, 'observedAttributes', {
-      value: merged,
+      value: [...new Set([...(ctor.observedAttributes ?? EMPTY_ARR), ...attrs])],
       configurable: true,
     });
   }
@@ -530,9 +527,8 @@ export class TemplateElement extends HTMLElement {
   private $ad = false;
   /** True once a repeat produced an SSR item scope whose collection state is
    *  absent on the client. Only these instances need the per-binding
-   *  scope-known walk in `$updateInstance`; authored components never set this,
-   *  so their update loop skips the walk entirely. */
-  private $hasUnknownScopes = false;
+   *  scope-known walk; authored components never set this. */
+  private $us = false;
   private $templateState: Record<string, unknown> | null = null;
   declare private $pr: Set<string> | undefined;
   declare private $ds: Record<string, unknown> | undefined;
@@ -552,13 +548,13 @@ export class TemplateElement extends HTMLElement {
   /** Keep unavailable template-only roots from being replaced by empty values
    *  after a deferred SSR activation. */
   declare private $guardUnknownState: boolean | undefined;
-  /** Allocated only for components that evaluate a runtime condition. */
-  declare private $rv:
-    | ((path: PathRef, scope?: unknown) => unknown)
-    | undefined;
   /** Template roots that map to non-observable authored members (computed getters).
    *  `undefined` = not yet checked, `null` = none (common case, zero allocations). */
-  declare private $wc: string | readonly string[] | null | undefined;
+  declare private $wc:
+    | string
+    | readonly [readonly string[], WeakMap<CompiledDepMap, readonly number[] | null>]
+    | null
+    | undefined;
 
   /** Internal single-key state hook used by compiled parent-to-child bindings. */
   [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean {
@@ -770,7 +766,7 @@ export class TemplateElement extends HTMLElement {
       abandonDeferredDescendants(this);
       this.$deferredSSR = false;
       this.$ready = false;
-      this.$hasUnknownScopes = false;
+      this.$us = false;
       if (this.$deferredWrites) this.$deferredWrites = undefined;
       return;
     }
@@ -782,7 +778,7 @@ export class TemplateElement extends HTMLElement {
     this.$hydrated = false;
     this.$dm = false;
     this.$ready = false;
-    this.$hasUnknownScopes = false;
+    this.$us = false;
   }
 
   attributeChangedCallback(
@@ -1498,7 +1494,7 @@ export class TemplateElement extends HTMLElement {
         const partial = isPartialScope(this, collection, scope);
         for (let j = 0; j < count; j++) {
           const known = hasCollectionState && j < items.length;
-          if (!known) this.$hasUnknownScopes = true;
+          if (!known) this.$us = true;
           const item = this.$hydrate(
             parent!,
             blockMeta!,
@@ -1552,7 +1548,7 @@ export class TemplateElement extends HTMLElement {
     requireKnownState = this.$guardUnknownState === true,
   ): void {
     const scope = instance.scope;
-    if (this.$hasUnknownScopes && scope && !scopeIsKnown(scope)) return;
+    if (this.$us && scope && !scopeIsKnown(scope)) return;
     const meta = instance.meta;
     const paths = pathsOf(this, instance);
     const txLen = meta.tx?.length ?? 0;
@@ -1642,12 +1638,6 @@ export class TemplateElement extends HTMLElement {
       : dotWalk(value, path, 1);
   }
 
-  private $conditionResolver(): (path: PathRef, scope?: unknown) => unknown {
-    // Compiled conditions forward their binding's scope as an opaque value.
-    return this.$rv ??= (path, scope) =>
-      this.$resolveValue(activePaths![path], scope as ScopeFrame | undefined);
-  }
-
   /** Return whether a binding path's scope or component value is available. */
   $hasStateRoot(path: PathSpec, scope?: ScopeFrame): boolean {
     const root = pathRoot(path);
@@ -1684,16 +1674,18 @@ export class TemplateElement extends HTMLElement {
     const bm = typeof blockIndex === 'number'
       ? this.$block(blockIndex, parent.fragment)
       : requireLazyFragment(blockIndex, this.localName);
-    if (!bm && typeof blockIndex === 'number' && blockIndex < 0) {
-      throw new Error('[WebUI] Missing lazy block. Reload matching resources.');
+    if (!bm) {
+      if (typeof blockIndex === 'number' && blockIndex < 0) {
+        throw new Error('[WebUI] Missing lazy block. Reload matching resources.');
+      }
+      return null;
     }
-    if (!bm) return null;
     const context = container.nodeType === 1 ? container as Element : undefined;
     const staging = createStagingRoot(this.ownerDocument, bm, context);
     const inst = this.$wire(staging, bm, scope);
     this.$updateInstance(inst, false);
     inst.nodes = childNodesArray(staging);
-    if (inst.repeats.length !== 0 || inst.conds.length !== 0) {
+    if (inst.repeats.length || inst.conds.length) {
       replaceInstanceContainer(inst, staging, container);
     } else {
       inst.container = container;
@@ -1726,23 +1718,15 @@ export class TemplateElement extends HTMLElement {
         repeat.container = repeat.start = null;
         if (repeat.keyState) clearRepeatKeyState(repeat.keyState);
       }
-      instance.scope = instance.parent = undefined;
+      instance.scope = instance.parent = instance.raws = instance.fragment = undefined;
       instance.container = null;
       instance.nodes.length = instance.targets.length =
         instance.conds.length = instance.repeats.length = 0;
-      if (instance.raws) instance.raws = undefined;
-      if (instance.fragment) instance.fragment = undefined;
     }
   }
 
-  $changeStructure(removedFrom?: TemplateInstance): void {
-    if (removedFrom) {
-      let current: TemplateInstance | undefined = removedFrom;
-      while (current) {
-        compactNodeArray(current);
-        current = current.parent;
-      }
-    }
+  $changeStructure(current?: TemplateInstance): void {
+    for (; current; current = current.parent) compactNodeArray(current);
   }
 
   $insertInstanceAfter(cursor: Node | null, container: ParentNode & Node, instance: TemplateInstance): Node | null {
@@ -2057,8 +2041,7 @@ function mountTemplate(
     : null);
   const resetClientShadow = host['$rs'];
   host['$rs'] = false;
-  const remountStructuralTemplate = reconnecting &&
-    ((meta.c?.length ?? 0) !== 0 || (meta.r?.length ?? 0) !== 0);
+  const remountStructuralTemplate = reconnecting && !!(meta.c?.length || meta.r?.length);
 
   let root: ShadowRoot | HTMLElement = host;
   let isSSR = false;
@@ -2126,7 +2109,7 @@ function mountTemplate(
       clientRoot = createStagingRoot(host.ownerDocument, meta);
       host['$root'] = freshShadow && !meta.tx && !meta.a && !meta.c && !meta.r &&
           !meta.eg && !meta.re && !meta.rf && !meta.f &&
-          host['$usesDefaultFinalizer']() && host.$updateInstance === defaultUpdater
+          host['$usesDefaultFinalizer']()
         ? STATIC_CLIENT_VIEW
         : host['$wire'](clientRoot, meta);
     }
@@ -2200,7 +2183,7 @@ function mountClientTemplate(
   instance: TemplateInstance,
 ): boolean {
   if (instance !== STATIC_CLIENT_VIEW) host.$updateInstance(instance);
-  const structural = instance.repeats.length !== 0 || instance.conds.length !== 0;
+  const structural = instance.repeats.length || instance.conds.length;
   if (componentStyleRuntime?.hasTemplateLinks(meta)) {
     if (instance === STATIC_CLIENT_VIEW) {
       instance = host['$root'] = createTemplateInstance(stagingRoot, meta);
@@ -2356,7 +2339,12 @@ function updateRepeatIfKnown(
   }
 }
 
-function resolveWildcards(host: TemplateElement): string | readonly string[] | null {
+type WildcardEntry = readonly [
+  readonly string[],
+  WeakMap<CompiledDepMap, readonly number[] | null>,
+];
+
+function resolveWildcards(host: TemplateElement): string | WildcardEntry | null {
   if (host['$wc'] !== undefined) return host['$wc'];
   const dp = host['$meta']?.dp;
   const obs = host['$observableNames']();
@@ -2366,37 +2354,51 @@ function resolveWildcards(host: TemplateElement): string | readonly string[] | n
       if (!obs.has(root) && hasAuthoredMember(host, root)) (list ??= []).push(root);
     }
   }
-  return (host['$wc'] = list?.[1] ? list : list?.[0] ?? null);
+  return (host['$wc'] = list?.[1] ? [list, new WeakMap()] : list?.[0] ?? null);
 }
 
-function mergeSlots(dp: CompiledDepMap, roots: readonly string[]): Set<number> | undefined {
+function mergeSlots(
+  dp: CompiledDepMap,
+  [roots, cache]: WildcardEntry,
+  attrEnd: number,
+  condLen: number,
+): readonly number[] | null {
+  let result = cache.get(dp);
+  if (result !== undefined) return result;
   let merged: Set<number> | undefined;
   for (const r of roots) {
     if (Object.hasOwn(dp, r)) for (const s of dp[r]) (merged ??= new Set()).add(s);
   }
-  return merged;
+  if (merged) {
+    for (let ci = condLen, ce = attrEnd + condLen; ci--;) {
+      const m = +merged.delete(attrEnd + ci) | (+merged.delete(ce + ci) * 3) | (+merged.delete(~ci) * 2);
+      if (m) merged.add(m > 2 ? ce + ci : m & 1 ? attrEnd + ci : ~ci);
+    }
+  }
+  cache.set(dp, result = merged ? [...merged] : null);
+  return result;
 }
 
 function updateRoot(
   host: TemplateElement,
   root: TemplateInstance,
-  roots: string | readonly string[],
+  roots: string | WildcardEntry,
   requireKnown: boolean,
 ): void {
-  const gated = host['$hasUnknownScopes'];
+  const gated = host['$us'];
   let stack: TemplateInstance[] | undefined;
   for (let instance: TemplateInstance | undefined = root; instance; instance = stack?.pop()) {
     const meta = instance.meta;
     const dp = meta.dp;
     if (!dp || (gated && instance.scope && !scopeIsKnown(instance.scope))) continue;
-    const slots = typeof roots === 'string'
-      ? (Object.hasOwn(dp, roots) ? dp[roots] : undefined)
-      : mergeSlots(dp, roots);
-    if (!slots) continue;
-    const paths = pathsOf(host, instance);
     const textLen = meta.tx?.length ?? 0;
     const attrEnd = instance.targets.length;
     const condLen = instance.conds.length;
+    const slots = typeof roots === 'string'
+      ? (Object.hasOwn(dp, roots) ? dp[roots] : null)
+      : mergeSlots(dp, roots, attrEnd, condLen);
+    if (!slots) continue;
+    const paths = pathsOf(host, instance);
     const condEnd = attrEnd + condLen;
     const condDescEnd = condEnd + condLen;
 
@@ -2414,7 +2416,7 @@ function updateRoot(
           }
         } else {
           const children = instance.repeats[k - condLen]?.instances;
-          if (children) for (let j = children.length - 1; j >= 0; j--) (stack ??= []).push(children[j]);
+          if (children) for (let j = children.length; j--;) (stack ??= []).push(children[j]);
         }
       } else if (s < textLen) {
         patchTextAt(host, instance, s, paths, requireKnown);
@@ -2568,7 +2570,6 @@ function patchRawText(
 }
 
 const defaultFinalizer = TemplateElement.prototype['$finalize'];
-const defaultUpdater = TemplateElement.prototype.$updateInstance;
 let warnedMissingVirtual = false;
 function hasVirtualPlans(meta: TemplateMeta): boolean {
   if (meta.vp?.length) return true;

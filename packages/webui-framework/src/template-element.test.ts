@@ -132,23 +132,28 @@ interface PendingParentStateConsumer {
   $applyPendingParentState(replayAfterHydration: boolean): void;
 }
 
-test('condition resolvers retain their owner and nested repeat scope', async () => {
+test('condition evaluation retains owner, path table, and nested repeat scope across re-entrant calls', async () => {
   const { evalCondition } = await import('./template-element.js');
   const first = Object.assign(new TemplateElement(), { label: 'first' });
   const second = Object.assign(new TemplateElement(), { label: 'second' });
-  const resolve = first['$conditionResolver']();
   const paths = ['label', ['child', 'label'], ['parent', 'label']];
   const scope = {
     name: 'child',
     value: { label: 'nested' },
     parent: { name: 'parent', value: { label: 'outer' } },
   };
-  assert.equal(first['$conditionResolver'](), resolve);
-  assert.notEqual(second['$conditionResolver'](), resolve);
   assert.equal(evalCondition(first, [[3, 0, 'first'], [0]], undefined, paths), true);
   assert.equal(evalCondition(first, [[3, 0, 'nested'], [1]], scope, paths), true);
   assert.equal(evalCondition(first, [[3, 0, 'outer'], [2]], scope, paths), true);
   assert.equal(evalCondition(second, [[3, 0, 'second'], [0]], undefined, paths), true);
+  // Re-entrant nested condition evaluation restores outer host & path table.
+  const nestedOk = evalCondition(
+    first,
+    [(resolve) => evalCondition(second, [[3, 0, 'second'], [0]], undefined, ['label']) && resolve(0) === 'first', [0]],
+    undefined,
+    paths,
+  );
+  assert.equal(nestedOk, true);
 });
 
 test('scope resolution distinguishes complete names from prefixes and retains readiness', () => {
@@ -2191,5 +2196,129 @@ describe('TemplateElement — WeakMap member cache and wide/nested dp descent', 
 
     const expected = Array.from({ length: childCount }, (_, i) => i).filter(i => i !== 35);
     assert.deepEqual(updatedOrder, expected, 'all active blocks including index >= 32 update in forward document order');
+  });
+
+  test('multi-wildcard merge deduplicates conditional toggle/descent and caches across rows and flushes', () => {
+    let condEvals = 0;
+    let leafWrites = 0;
+    const leafNode = { data: '' } as CharacterData;
+    Object.defineProperty(leafNode, 'data', {
+      get: () => '',
+      set() { leafWrites++; },
+    });
+
+    // Three nested conditionals where wildcard `a` toggles+descends (slot 1)
+    // and wildcard `b` only toggles (slot 0) or purely descends (slot -1).
+    // Without per-conditional merging, nested levels multiply visits exponentially (2^3 = 8x).
+    const leafBlock: TemplateBlockMeta = {
+      h: '', tx: [[[0, 0], [0, 1]]], dp: { a: [0], b: [0] },
+    };
+    const c2Block: TemplateBlockMeta = {
+      h: '', c: [[[() => { condEvals++; return true; }, []], 0, [0, 0]]],
+      // a toggles+descends (1), b purely descends (-1)
+      dp: { a: [1], b: [-1] },
+    };
+    const c1Block: TemplateBlockMeta = {
+      h: '', c: [[[() => { condEvals++; return true; }, []], 1, [0, 0]]],
+      // a toggles-only (0), b toggles+descends (1)
+      dp: { a: [0], b: [1] },
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      c: [[[() => { condEvals++; return true; }, []], 2, [0, 0]]],
+      // a toggles+descends (1), b toggles-only (0) and purely descends (-1)
+      dp: { a: [1], b: [0, -1] },
+      p: ['a', 'b'],
+      b: [leafBlock, c2Block, c1Block],
+    };
+
+    const leafInst: TemplateInstance = {
+      meta: leafBlock, container: null, nodes: [leafNode], targets: [leafNode], conds: [], repeats: [],
+    };
+    const c2Inst: TemplateInstance = {
+      meta: c2Block, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    c2Inst.conds.push({
+      condition: c2Block.c![0][0], blockIndex: 0, anchor: null, owner: c2Inst, instance: leafInst,
+    });
+    const c1Inst: TemplateInstance = {
+      meta: c1Block, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    c1Inst.conds.push({
+      condition: c1Block.c![0][0], blockIndex: 1, anchor: null, owner: c1Inst, instance: c2Inst,
+    });
+    const root: TemplateInstance = {
+      meta, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    root.conds.push({
+      condition: meta.c![0][0], blockIndex: 2, anchor: null, owner: root, instance: c1Inst,
+    });
+
+    class TwoWildcards extends TemplateElement {
+      a = 'A';
+      b = 'B';
+      protected override $observableNames(): Set<string> { return new Set(['trigger']); }
+    }
+    const host = new TwoWildcards();
+    Object.defineProperties(host, {
+      $meta: { value: meta },
+      $ready: { value: true },
+      $root: { value: root },
+    });
+
+    // First flush builds & caches the merged slot lists once.
+    host[REQUEST_UPDATE]('trigger');
+    host[FLUSH_UPDATES]();
+    assert.equal(condEvals, 3, 'each of the 3 nested conditionals evaluates exactly once');
+    assert.equal(leafWrites, 1, 'the nested leaf updates exactly once (no exponential blowup)');
+
+    // Subsequent flushes hit the WeakMap cache with zero Set allocations.
+    condEvals = 0;
+    leafWrites = 0;
+    const OriginalSet = globalThis.Set;
+    let setAllocs = 0;
+    try {
+      globalThis.Set = new Proxy(OriginalSet, {
+        construct(target, args) {
+          setAllocs++;
+          return Reflect.construct(target, args);
+        },
+      });
+      for (let i = 0; i < 5; i++) {
+        host[REQUEST_UPDATE]('trigger');
+        host[FLUSH_UPDATES]();
+      }
+    } finally {
+      globalThis.Set = OriginalSet;
+    }
+    assert.equal(setAllocs, 0, 'cached wildcard merge allocates zero Sets on steady-state flushes');
+    assert.equal(condEvals, 15, '3 conditionals x 5 flushes');
+    assert.equal(leafWrites, 5, '1 leaf write x 5 flushes');
+  });
+
+  test('dp dispatch treats computed ["__proto__"] keys identically to JSON.parse', () => {
+    const esmMeta: TemplateMeta = {
+      v: 8, h: '', tx: [[[0, 0], [0]]], dp: { ['__proto__']: [0] }, p: [['__proto__', 'label']],
+    };
+    const jsonMeta = JSON.parse(
+      '{"v":8,"h":"","tx":[[[0,0],[0]]],"dp":{"__proto__":[0]},"p":[["__proto__","label"]]}',
+    ) as TemplateMeta;
+
+    for (const meta of [esmMeta, jsonMeta]) {
+      assert.equal(Object.hasOwn(meta.dp!, '__proto__'), true);
+      const node = { data: '' } as CharacterData;
+      const host = new TemplateElement();
+      Object.defineProperty(host, '__proto__', { value: { label: 'proto-val' }, configurable: true });
+      Object.defineProperties(host, {
+        $meta: { value: meta },
+        $ready: { value: true },
+        $root: { value: { meta, container: null, nodes: [node], targets: [node], conds: [], repeats: [] } },
+        $observableNames: { value: () => new Set(['__proto__']) },
+      });
+      host[REQUEST_UPDATE]('__proto__');
+      host[FLUSH_UPDATES]();
+      assert.equal(node.data, 'proto-val');
+    }
   });
 });

@@ -311,10 +311,76 @@ fn push_templates(
         }
         push_json_string(out, plan.component_names[component], "component tag")?;
         out.push(':');
-        out.push_str(&payload.template);
+        push_js_template_value(out, &payload.template);
         add_attribution(attribution, index, out.len() - start);
     }
     Ok(())
+}
+
+/// Emit compiled template JSON into a JS object literal, rewriting any object
+/// key `"__proto__"` to computed property syntax `["__proto__"]` so it defines
+/// an own data property (matching `JSON.parse`) instead of invoking JS
+/// `[[SetPrototypeOf]]`.
+fn push_js_template_value(out: &mut String, template: &str) {
+    if !template.contains("\"__proto__\"") {
+        out.push_str(template);
+        return;
+    }
+    let bytes = template.as_bytes();
+    let len = bytes.len();
+    let mut stack: Vec<bool> = Vec::new();
+    let mut expect_key = false;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < len {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if expect_key && &bytes[start..i] == b"\"__proto__\"" {
+                    out.push_str(&template[copied..start]);
+                    out.push_str("[\"__proto__\"]");
+                    copied = i;
+                }
+                expect_key = false;
+            }
+            b'{' => {
+                stack.push(true);
+                expect_key = true;
+                i += 1;
+            }
+            b'[' => {
+                stack.push(false);
+                expect_key = false;
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                expect_key = false;
+                i += 1;
+            }
+            b',' => {
+                expect_key = stack.last().copied().unwrap_or(false);
+                i += 1;
+            }
+            b':' => {
+                expect_key = false;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&template[copied..]);
 }
 
 fn payload<'p, 'd>(

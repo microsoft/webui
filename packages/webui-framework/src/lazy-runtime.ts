@@ -377,12 +377,8 @@ export function cancelActivation(host: LazyHost, binding: CondBinding): void {
   forgetFailureIfRetried(host, entries!);
 }
 
-function within(instance: TemplateInstance, root: TemplateInstance): boolean {
-  let current: TemplateInstance | undefined = instance;
-  while (current) {
-    if (current === root) return true;
-    current = current.parent;
-  }
+function within(instance: TemplateInstance | undefined, root: TemplateInstance): boolean {
+  for (; instance; instance = instance.parent) if (instance === root) return true;
   return false;
 }
 
@@ -458,13 +454,11 @@ function regions(
 ): void {
   const packs = template?.lp;
   if (!packs) return;
-  const blocks = template!.b;
-  for (let i = -1; i < (blocks?.length ?? 0); i++) {
-    const block = i < 0 ? template! : blocks![i];
+  for (const block of [template, ...(template.b ?? [])]) {
     if (block.c) {
       for (const cond of block.c) {
-        const region = cond[1];
-        if (packs[region]) visit(block, cond, packs[region], template!.lc?.[region]);
+        const url = packs[cond[1]];
+        if (url) visit(block, cond, url, template.lc?.[cond[1]]);
       }
     }
   }
@@ -476,9 +470,10 @@ function regions(
  * path below it.
  */
 export function prefetchRegions(template: TemplateMeta | undefined, path?: string): void {
+  const table = template?.p;
   regions(template, (_block, [[, paths], region], url, styles) => {
     if (path === undefined || paths.some(ref => {
-      const spec = template!.p![ref];
+      const spec = table![ref];
       const read = typeof spec === 'string' ? spec : spec.join('.');
       return read.startsWith(path) && (read[path.length] ?? '.') === '.';
     })) prefetch(region as string, url, styles);
@@ -501,7 +496,7 @@ function arm(list: readonly Armed[]): void {
       listen(document);
     }
     // Region identities start with their owner's tag.
-    const key = isIntent ? region.slice(0, region.indexOf('::')) : trigger;
+    const key = isIntent ? region.split('::', 1)[0] : trigger;
     let queue = queues.get(key);
     if (!queue) {
       queues.set(key, queue = new Map());

@@ -645,18 +645,49 @@ fn stream_updates_keep_template_keys_out_of_initial_hydration() -> Result<()> {
         response.update(boundary.instance_id, &updated)?;
     }
 
-    let (checkpoint, update) = html
-        .output
-        .split_once(",2,0,{")
-        .context("state-update record")?;
-    assert!(checkpoint.contains("\"count\":1"));
-    assert!(!checkpoint.contains("\"plainName\":\"Ada\""));
-    assert!(!checkpoint.contains("\"scriptName\":\"Alice\""));
-    let (payload, _) = update
-        .split_once("]</script>")
-        .context("closed update record")?;
+    let mut rest = html.output.as_str();
+    let mut checkpoints = Vec::new();
+    let mut updates = Vec::new();
+    while let Some((_, after_tag)) = rest.split_once("data-webui-boundary>") {
+        let (json, tail) = after_tag
+            .split_once("</script>")
+            .context("closed boundary record")?;
+        rest = tail;
+        let record: Value = serde_json::from_str(json)?;
+        let kind = record[1].as_u64().context("record kind")?;
+        match kind {
+            0 | 1 => checkpoints.push(record),
+            2 => updates.push(record),
+            _ => {}
+        }
+    }
+    assert!(
+        !checkpoints.is_empty(),
+        "expected at least one completed boundary checkpoint"
+    );
+    let mut saw_count = false;
+    for record in &checkpoints {
+        let payload = &record[3];
+        for key in ["state", "stateDelta"] {
+            if let Some(obj) = payload.get(key).and_then(Value::as_object) {
+                if obj.get("count") == Some(&json!(1)) {
+                    saw_count = true;
+                }
+                assert!(
+                    !obj.contains_key("plainName"),
+                    "template-only key plainName leaked into checkpoint {key}: {payload}"
+                );
+                assert!(
+                    !obj.contains_key("scriptName"),
+                    "template-only key scriptName leaked into checkpoint {key}: {payload}"
+                );
+            }
+        }
+    }
+    assert!(saw_count, "expected count: 1 in checkpoint state");
+    assert_eq!(updates.len(), 1, "expected one state-update record");
     assert_eq!(
-        serde_json::from_str::<Value>(&format!("{{{payload}"))?,
+        updates[0][3],
         json!({ "plainName": "Grace", "scriptName": "Bob", "count": 2 })
     );
     Ok(())

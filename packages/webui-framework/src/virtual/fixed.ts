@@ -1022,7 +1022,7 @@ function adoptSSR(
 
     const hydrateRow = (g: number, start: Comment, end: Node | null): RenderedRow => {
       const has = hasItem(s, g);
-      if (!has) s.h.$hasUnknownScopes = true;
+      if (!has) s.h.$us = true;
       const val = has ? itemAt(s, g) : undefined;
       const inst = s.h.$hydrate(s.el, blockMeta, mkScope(s, val, has), start, end);
       inst.parent = s.b.owner;

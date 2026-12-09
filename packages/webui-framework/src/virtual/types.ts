@@ -68,7 +68,7 @@ export const VIRTUAL_BASE_CSS =
 export interface VirtualHostElement extends HTMLElement {
   $meta?: TemplateMeta;
   $root?: TemplateInstance | null;
-  $hasUnknownScopes?: boolean;
+  $us?: boolean;
   $virtualInstalled?: 1;
   connectedCallback(): void;
   disconnectedCallback(): void;
