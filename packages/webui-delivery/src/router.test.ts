@@ -1822,10 +1822,11 @@ describe('WebUIRouter', () => {
       }
     });
 
-    test('warmRouteLazyPacks expands transitive resident d closure without eagerly loading transitive JS modules', async () => {
+    test('warmRouteLazyPacks expands transitive d closure while keeping JS/CSS warming bounded to route and direct deps', async () => {
       const docListeners = new Map<string, (event: unknown) => void>();
       const origAddEventListener = (globalThis as any).document.addEventListener;
       const origRemoveEventListener = (globalThis as any).document.removeEventListener;
+      const origPrepareResources = window.__webuiPrepareResources;
       const origPrefetchLazy = window.__webuiPrefetchLazy;
       (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
         docListeners.set(type, fn);
@@ -1835,34 +1836,46 @@ describe('WebUIRouter', () => {
       };
 
       const loadedModules: string[] = [];
+      const preparedStyles: Array<[readonly string[], RequestPriority | undefined]> = [];
       const prefetchedPacks: Array<[string, string, readonly string[] | undefined]> = [];
+      window.__webuiPrepareResources = (ids, priority) => {
+        preparedStyles.push([ids, priority]);
+        return undefined;
+      };
       window.__webuiPrefetchLazy = (region, url, styles) => {
         prefetchedPacks.push([region, url, styles]);
       };
 
-      // A -> B -> C (with cycle C -> A). B and C are resident in registry.
-      globals().__webui!.templates = {
-        'comp-b': { v: 8, h: '<comp-c></comp-c>', d: ['comp-c'] },
-        'comp-c': {
-          v: 8,
-          h: '',
-          d: ['page-a'],
-          lp: {
-            'comp-c::lazy:@0': '_webui/packs/comp-c.eager.json',
-            'comp-c::lazy:@1': '_webui/packs/comp-c.demand.json',
-          },
-          lc: { 'comp-c::lazy:@0': ['comp-c-pack.css'] },
-          c: [
-            [[[], []], 'comp-c::lazy:@0', [0, 0], 3],
-            [[[], []], 'comp-c::lazy:@1', [0, 1], 4],
-          ],
+      // A -> B -> C (with cycle C -> A), plus an inactive sibling boundary `error-display`
+      // delivered alongside the partial.
+      const compB = { v: 8, h: '<comp-c></comp-c>', d: ['comp-c'] };
+      const compC = {
+        v: 8,
+        h: '',
+        d: ['page-a'],
+        lp: {
+          'comp-c::lazy:@0': '_webui/packs/comp-c.eager.json',
+          'comp-c::lazy:@1': '_webui/packs/comp-c.demand.json',
         },
+        lc: { 'comp-c::lazy:@0': ['comp-c-pack.css'] },
+        c: [
+          [[[], []], 'comp-c::lazy:@0', [0, 0], 3],
+          [[[], []], 'comp-c::lazy:@1', [0, 1], 4],
+        ],
       };
+      const errorBoundary = {
+        v: 8,
+        h: '',
+        lp: { 'error-display::lazy:@0': '_webui/packs/error.eager.json' },
+        c: [[[[], []], 'error-display::lazy:@0', [0, 0], 3]],
+      };
+      globals().__webui!.templates = { 'comp-b': compB };
 
       const loaders: Record<string, () => Promise<unknown>> = {
         'page-a': async () => { loadedModules.push('page-a'); },
         'comp-b': async () => { loadedModules.push('comp-b'); },
         'comp-c': async () => { loadedModules.push('comp-c'); },
+        'error-display': async () => { loadedModules.push('error-display'); },
       };
 
       try {
@@ -1877,7 +1890,11 @@ describe('WebUIRouter', () => {
           fetchPartial: async (p) => ({
             path: p,
             chain: [{ component: 'page-a', path: '/a', params: {} }],
-            templates: { 'page-a': { v: 8, h: '<comp-b></comp-b>', d: ['comp-b'] } },
+            templates: {
+              'page-a': { v: 8, h: '<comp-b></comp-b>', d: ['comp-b'] },
+              'comp-c': compC,
+              'error-display': errorBoundary,
+            },
             componentStyles: emptyComponentStyles(),
           }),
         });
@@ -1898,17 +1915,23 @@ describe('WebUIRouter', () => {
         assert.deepEqual(
           loadedModules,
           ['page-a', 'comp-b'],
-          'JS module warming remains bounded to route and direct dependencies',
+          'JS module warming remains bounded to route and direct dependencies even when delivered includes comp-c and error-display',
+        );
+        assert.deepEqual(
+          preparedStyles,
+          [[['page-a', 'comp-b'], 'low']],
+          'stylesheet warming remains bounded to route and direct dependencies',
         );
         assert.deepEqual(
           prefetchedPacks,
           [['comp-c::lazy:@0', '_webui/packs/comp-c.eager.json', ['comp-c-pack.css']]],
-          'transitive eager lazy pack is warmed while demand stays deferred and cycles terminate',
+          'transitive eager lazy pack is warmed while demand and inactive sibling boundary packs stay deferred',
         );
         cleanup();
       } finally {
         (globalThis as any).document.addEventListener = origAddEventListener;
         (globalThis as any).document.removeEventListener = origRemoveEventListener;
+        window.__webuiPrepareResources = origPrepareResources;
         window.__webuiPrefetchLazy = origPrefetchLazy;
       }
     });
@@ -1982,33 +2005,55 @@ describe('WebUIRouter', () => {
       }
     });
 
-    test('settled preload stops warming unrelated webui:templates-registered events (e.g. ensureLoaded)', async () => {
+    test('unrelated webui:templates-registered events during or after an active preload are ignored, while correlated onMetadata warms before readiness resolves', async () => {
       const docListeners = new Map<string, (event: unknown) => void>();
-      const winListeners = new Map<string, (event: unknown) => void>();
+      const winListeners: string[] = [];
       const origDocAdd = (globalThis as any).document.addEventListener;
       const origDocRemove = (globalThis as any).document.removeEventListener;
       const origWinAdd = (globalThis as any).window.addEventListener;
-      const origWinRemove = (globalThis as any).window.removeEventListener;
+      const origFetch = (globalThis as any).fetch;
+      const origRegisterStyles = window.__webuiRegisterComponentStyles;
       (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
         docListeners.set(type, fn);
       };
       (globalThis as any).document.removeEventListener = (type: string) => {
         docListeners.delete(type);
       };
-      (globalThis as any).window.addEventListener = (type: string, fn: (event: unknown) => void) => {
-        winListeners.set(type, fn);
+      (globalThis as any).window.addEventListener = (type: string) => {
+        winListeners.push(type);
       };
-      (globalThis as any).window.removeEventListener = (type: string) => {
-        winListeners.delete(type);
-      };
+
+      const styleReadinessGate = Promise.withResolvers<void>();
+      window.__webuiRegisterComponentStyles = () => styleReadinessGate.promise;
+      (globalThis as any).fetch = async () => ({
+        ok: true,
+        url: `${location.origin}/a`,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        async json() {
+          return {
+            path: '/a',
+            chain: [{ component: 'route-a', path: '/a', params: {} }],
+            templates: { 'route-a': { v: 8, h: '' } },
+            componentStyles: emptyComponentStyles(),
+          };
+        },
+      });
 
       const loaded: string[] = [];
       const loaders: Record<string, () => Promise<unknown>> = {
         'route-a': async () => { loaded.push('route-a'); },
-        'dialog-only': async () => { loaded.push('dialog-only'); },
+        'unrelated-lazy': async () => { loaded.push('unrelated-lazy'); },
       };
 
       try {
+        const router = new WebUIRouter();
+        const fetchPartial = (router as any).fetchPartial.bind(router) as (
+          path: string,
+          signal?: AbortSignal,
+          speculative?: boolean,
+          onResponse?: (response: Response) => void,
+          onMetadata?: (data: PartialResponse) => void,
+        ) => Promise<PartialResponse | null>;
         const cleanup = setupPreloadListeners({
           basePath: '',
           excludePaths: [],
@@ -2017,13 +2062,14 @@ describe('WebUIRouter', () => {
           loaderPromises: new Map(),
           hasCache: () => false,
           storeCache: () => {},
-          fetchPartial: async (p) => ({
-            path: p,
-            chain: [{ component: 'route-a', path: '/a', params: {} }],
-            templates: { 'route-a': { v: 8, h: '' } },
-            componentStyles: emptyComponentStyles(),
-          }),
+          fetchPartial,
         });
+
+        assert.equal(
+          winListeners.includes('webui:templates-registered'),
+          false,
+          'preload must not subscribe to global webui:templates-registered events (avoids warming overlapping lazy-region or ensureLoaded registrations)',
+        );
 
         docListeners.get('pointermove')?.({
           pointerType: 'mouse',
@@ -2037,24 +2083,23 @@ describe('WebUIRouter', () => {
         });
         await new Promise(resolve => setImmediate(resolve));
         await new Promise(resolve => setImmediate(resolve));
-        assert.deepEqual(loaded, ['route-a']);
 
-        // Unrelated template publication (like ensureLoaded) after preload settled must not warm modules.
-        winListeners.get('webui:templates-registered')?.({
-          detail: { templates: { 'dialog-only': { v: 8, h: '' } } },
-        });
-        await new Promise(resolve => setImmediate(resolve));
+        // Even while style readiness is still gated, correlated onMetadata warmed route-a JS in parallel.
         assert.deepEqual(
           loaded,
           ['route-a'],
-          'settled preload must not warm unrelated later template registrations',
+          'correlated onMetadata should warm route-a module in parallel before stylesheet readiness completes',
         );
+        styleReadinessGate.resolve();
+        await new Promise(resolve => setImmediate(resolve));
         cleanup();
       } finally {
+        styleReadinessGate.resolve();
         (globalThis as any).document.addEventListener = origDocAdd;
         (globalThis as any).document.removeEventListener = origDocRemove;
         (globalThis as any).window.addEventListener = origWinAdd;
-        (globalThis as any).window.removeEventListener = origWinRemove;
+        (globalThis as any).fetch = origFetch;
+        window.__webuiRegisterComponentStyles = origRegisterStyles;
       }
     });
 

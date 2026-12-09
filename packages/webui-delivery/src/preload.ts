@@ -22,7 +22,6 @@ import type { PartialResponse } from './cache.js';
 import type { StreamingPartialResponse } from './streaming.js';
 import { cancelDeferredStream, startDeferredStream } from './partial-response.js';
 
-const TEMPLATES_REGISTERED_EVENT = 'webui:templates-registered';
 const noop = (): void => {};
 
 /** One intent policy, optionally prepared before application activation and adopted at start. */
@@ -79,6 +78,7 @@ export interface PreloadContext {
     signal: AbortSignal,
     speculative: boolean,
     onResponse?: (response: Response) => void,
+    onMetadata?: (data: PartialResponse) => void,
   ): Promise<StreamingPartialResponse | null>;
 }
 
@@ -113,17 +113,6 @@ export function setupPreloadListeners(ctx: PreloadContext): () => void {
     entry.link.remove();
   };
 
-  // Start JS module, CSS closure, and lazy-pack warming synchronously as soon
-  // as registerTemplatesAndStyles() announces newly delivered templates — in
-  // parallel with stylesheet readiness rather than waiting behind it.
-  const onTemplatesRegistered = (event: Event): void => {
-    if (!preloadPath || !preloadController || preloadController.signal.aborted) return;
-    const templates = (event as CustomEvent<{ templates?: Record<string, unknown> }>)
-      .detail?.templates;
-    if (!templates) return;
-    warmDiscoveredAssets(undefined, templates, ctx, warmLinks, releaseWarmLink);
-  };
-
   const schedulePreload = (requestPath: string | null): void => {
     if (!requestPath || requestPath === preloadPath) return;
 
@@ -137,16 +126,29 @@ export function setupPreloadListeners(ctx: PreloadContext): () => void {
     preloadController = controller;
     preloadPath = requestPath;
     const gen = ++preloadGeneration;
+    let warmed = false;
 
-    ctx.fetchPartial(requestPath, controller.signal, true, response => {
-      if (gen === preloadGeneration && !controller.signal.aborted) {
-        warmFromLinkHeader(response, warmLinks, releaseWarmLink);
-      }
-    })
+    const warmOnce = (data: PartialResponse): void => {
+      if (warmed || gen !== preloadGeneration || controller.signal.aborted) return;
+      warmed = true;
+      warmDiscoveredAssets(data.chain, data.templates, ctx, warmLinks, releaseWarmLink);
+    };
+
+    ctx.fetchPartial(
+      requestPath,
+      controller.signal,
+      true,
+      response => {
+        if (gen === preloadGeneration && !controller.signal.aborted) {
+          warmFromLinkHeader(response, warmLinks, releaseWarmLink);
+        }
+      },
+      warmOnce,
+    )
       .then(async data => {
         // Only cache if this is still the latest preload request
         if (data && gen === preloadGeneration && !controller.signal.aborted) {
-          warmDiscoveredAssets(data.chain, data.templates, ctx, warmLinks, releaseWarmLink);
+          warmOnce(data);
           ctx.storeCache(
             requestPath,
             data,
@@ -181,17 +183,9 @@ export function setupPreloadListeners(ctx: PreloadContext): () => void {
 
   document.addEventListener('pointermove', onPointerMove);
   document.addEventListener('focusin', onFocusIn);
-  const canListenWindow =
-    typeof window !== 'undefined' && typeof window.addEventListener === 'function';
-  if (canListenWindow) {
-    window.addEventListener(TEMPLATES_REGISTERED_EVENT, onTemplatesRegistered);
-  }
   return () => {
     document.removeEventListener('pointermove', onPointerMove);
     document.removeEventListener('focusin', onFocusIn);
-    if (canListenWindow) {
-      window.removeEventListener(TEMPLATES_REGISTERED_EVENT, onTemplatesRegistered);
-    }
     preloadController?.abort();
     for (const key of [...warmLinks.keys()]) releaseWarmLink(key);
   };
@@ -204,32 +198,28 @@ function warmDiscoveredAssets(
   warmLinks: Map<string, TrackedWarmLink>,
   releaseWarmLink: (key: string) => void,
 ): void {
-  if ((document as { prerendering?: boolean }).prerendering) return;
+  if ((document as { prerendering?: boolean }).prerendering || !chain?.length) return;
 
-  const tags = new Set<string>();
-  if (chain) {
-    for (let i = 0; i < chain.length; i++) {
-      const component = chain[i].component;
-      if (component) tags.add(component);
-    }
+  const routeTags = new Set<string>();
+  for (let i = 0; i < chain.length; i++) {
+    const component = chain[i].component;
+    if (component) routeTags.add(component);
   }
-  if (delivered) {
-    const keys = Object.keys(delivered);
-    for (let i = 0; i < keys.length; i++) tags.add(keys[i]);
-  }
+  if (routeTags.size === 0) return;
+
+  // Expand one level (`d`) strictly from the matched route chain for JS module
+  // and stylesheet warming; never seed from arbitrary delivered templates
+  // (such as transitive children or inactive sibling boundary components).
   const registry = (window.__webui as { templates?: Record<string, unknown> } | undefined)?.templates;
-  const initialTags = [...tags];
-  for (let i = 0; i < initialTags.length; i++) {
-    const meta = (delivered?.[initialTags[i]] ?? registry?.[initialTags[i]]) as
-      | PreloadTemplateMeta
-      | undefined;
+  const directRoots = new Set<string>(routeTags);
+  for (const tag of routeTags) {
+    const meta = (delivered?.[tag] ?? registry?.[tag]) as PreloadTemplateMeta | undefined;
     const deps = meta?.d;
     if (deps) {
-      for (let j = 0; j < deps.length; j++) tags.add(deps[j]);
+      for (let j = 0; j < deps.length; j++) directRoots.add(deps[j]);
     }
   }
-  if (tags.size === 0) return;
-  const roots = [...tags];
+  const roots = [...directRoots];
 
   // 1. Prewarm route & direct-dependency component JS modules (never runs static loader()).
   if (ctx.loaders && ctx.loaderPromises) {
@@ -241,7 +231,7 @@ function warmDiscoveredAssets(
   // 2. Prewarm non-resident Link stylesheets at low priority without applying them.
   warmRouteStyles(roots);
 
-  // 3. Prewarm eager/idle lazy template packs (`lp` / `lc`) declared on route templates.
+  // 3. Prewarm eager/idle lazy template packs (`lp` / `lc`) across the route's resident `d` closure.
   warmRouteLazyPacks(roots, delivered, registry, warmLinks, releaseWarmLink);
 }
 
