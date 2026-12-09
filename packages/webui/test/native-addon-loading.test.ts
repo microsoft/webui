@@ -144,6 +144,22 @@ test("runtime and compiler imports load only their own native binaries", t => {
     const compiler = await import(${JSON.stringify(BUILD_ENTRY)});
     const chunks = await import(${JSON.stringify(CHUNKS_ENTRY)});
     assert.deepEqual(loaded, []);
+    assert.equal(runtime.partialContentType('application/x-ndjson, application/json'), 'application/json');
+    assert.equal(runtime.partialContentType('application/x-ndjson, application/json;q=0'), null);
+    assert.equal(runtime.isImmutableAssetPath('/_webui/packs/app.0123456789abcdef.json'), true);
+    assert.equal(runtime.isImmutableAssetPath('/app-20241101.css'), false);
+    assert.equal(
+      runtime.createImmutableCacheHeaders({ immutableAssets: ['my-card-a1b2c3d4.css'] })(
+        { setHeader() {} },
+        '/my-card-a1b2c3d4.css',
+      ),
+      true,
+    );
+    assert.equal(
+      runtime.createCompressionFilter()({}, { getHeader: (name) => (name === 'content-type' ? 'application/x-ndjson' : undefined) }),
+      true,
+    );
+    assert.deepEqual(loaded, []);
     assert.equal('build' in runtime, false);
     assert.equal('compileProjection' in runtime, false);
     assert.equal('Protocol' in compiler, false);

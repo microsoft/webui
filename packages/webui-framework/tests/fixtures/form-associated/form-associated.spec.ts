@@ -525,4 +525,481 @@ test.describe('form-associated fixture', () => {
     expect(result.reportUncanceled).toBe(false);
     expect(result.reportCallsAfterUncanceled).toBe(1);
   });
+
+  test('delegates focused form.reportValidity(), form.requestSubmit(), and submit click without spurious focus events', async ({ page }) => {
+    const cdp = await page.context().newCDPSession(page);
+    const getAlerts = async () => {
+      const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+      return nodes
+        .filter((node) => !node.ignored && node.role?.value === 'alert')
+        .map((node) => ({
+          name: node.name?.value?.trim() ?? '',
+          live: node.properties?.find((prop) => prop.name === 'live')?.value.value ?? '',
+        }));
+    };
+
+    try {
+      // Programmatic form.reportValidity() and form.requestSubmit() while already focused.
+      for (const method of ['reportValidity', 'requestSubmit'] as const) {
+        await page.locator('#reset-btn').focus();
+        await page.evaluate(() => {
+          const username = document.getElementById('username') as FieldHandle;
+          username.value = '';
+          username.setCustomValidity('');
+        });
+        const input = page.locator('#username').locator('.control');
+        await input.focus();
+
+        const result = await page.evaluate(async (methodName) => {
+          const form = document.getElementById('main-form') as HTMLFormElement;
+          const username = document.getElementById('username') as FieldHandle;
+          const inner = username.inputEl!;
+          const hostEvents: string[] = [];
+          const innerEvents: string[] = [];
+          const recordHost = (e: Event) => hostEvents.push(e.type);
+          const recordInner = (e: Event) => innerEvents.push(e.type);
+          for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+            username.addEventListener(type, recordHost);
+            inner.addEventListener(type, recordInner);
+          }
+
+          let innerReportCalls = 0;
+          const origReport = inner.reportValidity;
+          inner.reportValidity = () => {
+            innerReportCalls++;
+            return origReport.call(inner);
+          };
+
+          const scrollBefore = window.scrollY;
+          const initialChildren = username.shadowRoot?.children.length ?? -1;
+          form[methodName]();
+          await new Promise(resolve => setTimeout(resolve, 20));
+
+          inner.reportValidity = origReport;
+          for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+            username.removeEventListener(type, recordHost);
+            inner.removeEventListener(type, recordInner);
+          }
+
+          return {
+            hostEvents,
+            innerEvents,
+            innerReportCalls,
+            scrollDelta: window.scrollY - scrollBefore,
+            stillFocused: username.shadowRoot?.activeElement === inner,
+            shadowChildDelta: (username.shadowRoot?.children.length ?? -1) - initialChildren,
+          };
+        }, method);
+
+        expect(result).toEqual({
+          hostEvents: [],
+          innerEvents: [],
+          innerReportCalls: 1,
+          scrollDelta: 0,
+          stillFocused: true,
+          shadowChildDelta: 0,
+        });
+        await expect.poll(getAlerts).toEqual([
+          { name: 'Please fill out this field.', live: 'assertive' },
+        ]);
+      }
+
+      // Custom validity message while focused on non-empty input preserves selection range.
+      await page.locator('#reset-btn').focus();
+      await page.evaluate(() => {
+        const username = document.getElementById('username') as FieldHandle;
+        username.value = 'ada';
+        username.setCustomValidity('Username is taken.');
+      });
+      await page.locator('#username').locator('.control').focus();
+      const customResult = await page.evaluate(async () => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        const inner = username.inputEl!;
+        inner.setSelectionRange(1, 2);
+        const hostEvents: string[] = [];
+        const recordHost = (e: Event) => hostEvents.push(e.type);
+        for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+          username.addEventListener(type, recordHost);
+        }
+        form.reportValidity();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+          username.removeEventListener(type, recordHost);
+        }
+        return {
+          hostEvents,
+          selection: [inner.selectionStart, inner.selectionEnd],
+          stillFocused: username.shadowRoot?.activeElement === inner,
+        };
+      });
+      expect(customResult).toEqual({
+        hostEvents: [],
+        selection: [1, 2],
+        stillFocused: true,
+      });
+      await expect.poll(getAlerts).toEqual([
+        { name: 'Username is taken.', live: 'assertive' },
+      ]);
+
+      // Real mouse click on submit button while input keeps focus (mousedown.preventDefault(),
+      // matching macOS button-click focus behavior where microtasks drain before Blink focuses anchor).
+      await page.locator('#reset-btn').focus();
+      await page.evaluate(() => {
+        const username = document.getElementById('username') as FieldHandle;
+        username.setCustomValidity('');
+        username.value = '';
+        const submit = document.getElementById('submit-btn')!;
+        const keepFocus = (e: Event) => e.preventDefault();
+        submit.addEventListener('mousedown', keepFocus, { once: true });
+      });
+      await page.locator('#username').locator('.control').focus();
+      await page.evaluate(() => {
+        const username = document.getElementById('username') as FieldHandle;
+        const seen: string[] = [];
+        (window as unknown as { __submitHostBlur: string[] }).__submitHostBlur = seen;
+        const rec = (e: Event) => seen.push(e.type);
+        username.addEventListener('blur', rec);
+        username.addEventListener('focusout', rec);
+        (window as unknown as { __cleanupSubmitBlur: () => void }).__cleanupSubmitBlur = () => {
+          username.removeEventListener('blur', rec);
+          username.removeEventListener('focusout', rec);
+        };
+      });
+      await page.locator('#submit-btn').click();
+      await expect.poll(getAlerts).toEqual([
+        { name: 'Please fill out this field.', live: 'assertive' },
+      ]);
+      const clickResult = await page.evaluate(() => {
+        const username = document.getElementById('username') as FieldHandle;
+        (window as unknown as { __cleanupSubmitBlur: () => void }).__cleanupSubmitBlur();
+        return {
+          hostBlur: (window as unknown as { __submitHostBlur: string[] }).__submitHostBlur,
+          stillFocused: username.shadowRoot?.activeElement === username.inputEl,
+          probeCount: username.shadowRoot?.querySelectorAll('span').length ?? -1,
+        };
+      });
+      expect(clickResult).toEqual({
+        hostBlur: [],
+        stillFocused: true,
+        probeCount: 0,
+      });
+
+      // Synchronous form.checkValidity() immediately followed by form.reportValidity() while focused.
+      await page.locator('#reset-btn').focus();
+      await page.locator('#username').locator('.control').focus();
+      const seqResult = await page.evaluate(async () => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        const checkOk = form.checkValidity();
+        const reportOk = form.reportValidity();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return {
+          checkOk,
+          reportOk,
+          stillFocused: username.shadowRoot?.activeElement === username.inputEl,
+          probeCount: username.shadowRoot?.querySelectorAll('span').length ?? -1,
+        };
+      });
+      expect(seqResult).toEqual({
+        checkOk: false,
+        reportOk: false,
+        stillFocused: true,
+        probeCount: 0,
+      });
+      await expect.poll(getAlerts).toEqual([
+        { name: 'Please fill out this field.', live: 'assertive' },
+      ]);
+    } finally {
+      await cdp.detach();
+    }
+  });
+
+  test('keeps silent form.checkValidity() quiet whether unfocused or already focused', async ({ page }) => {
+    const cdp = await page.context().newCDPSession(page);
+    const getAlerts = async () => {
+      const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+      return nodes
+        .filter((node) => !node.ignored && node.role?.value === 'alert')
+        .map((node) => node.name?.value?.trim() ?? '');
+    };
+
+    try {
+      await page.evaluate(() => {
+        const username = document.getElementById('username') as FieldHandle;
+        username.value = '';
+      });
+
+      // 1. Unfocused form.checkValidity().
+      await page.locator('#reset-btn').focus();
+      const unfocused = await page.evaluate(async () => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        const inner = username.inputEl!;
+        let innerReportCalls = 0;
+        const origReport = inner.reportValidity;
+        inner.reportValidity = () => {
+          innerReportCalls++;
+          return origReport.call(inner);
+        };
+        const ok = form.checkValidity();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        inner.reportValidity = origReport;
+        return {
+          ok,
+          innerReportCalls,
+          activeId: document.activeElement?.id,
+        };
+      });
+      expect(unfocused).toEqual({
+        ok: false,
+        innerReportCalls: 0,
+        activeId: 'reset-btn',
+      });
+      expect(await getAlerts()).toEqual([]);
+
+      // 2. Focused form.checkValidity().
+      await page.locator('#username').locator('.control').focus();
+      const focused = await page.evaluate(async () => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        const inner = username.inputEl!;
+        const hostEvents: string[] = [];
+        const innerEvents: string[] = [];
+        const recordHost = (e: Event) => hostEvents.push(e.type);
+        const recordInner = (e: Event) => innerEvents.push(e.type);
+        for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+          username.addEventListener(type, recordHost);
+          inner.addEventListener(type, recordInner);
+        }
+        let innerReportCalls = 0;
+        const origReport = inner.reportValidity;
+        inner.reportValidity = () => {
+          innerReportCalls++;
+          return origReport.call(inner);
+        };
+        const ok = form.checkValidity();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        inner.reportValidity = origReport;
+        for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+          username.removeEventListener(type, recordHost);
+          inner.removeEventListener(type, recordInner);
+        }
+        return {
+          ok,
+          innerReportCalls,
+          hostEvents,
+          innerEvents,
+          stillFocused: username.shadowRoot?.activeElement === inner,
+          probeCount: username.shadowRoot?.querySelectorAll('span').length ?? -1,
+        };
+      });
+      expect(focused).toEqual({
+        ok: false,
+        innerReportCalls: 0,
+        hostEvents: [],
+        innerEvents: [],
+        stillFocused: true,
+        probeCount: 0,
+      });
+      expect(await getAlerts()).toEqual([]);
+    } finally {
+      await cdp.detach();
+    }
+  });
+
+  test('preserves multi-field validation ordering and invalid preventDefault across focused and unfocused controls', async ({ page }) => {
+    const cdp = await page.context().newCDPSession(page);
+    const getAlerts = async () => {
+      const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+      return nodes
+        .filter((node) => !node.ignored && node.role?.value === 'alert')
+        .map((node) => node.name?.value?.trim() ?? '');
+    };
+
+    try {
+      // Make both #username (1st) and #bio (2nd) invalid.
+      await page.evaluate(() => {
+        const username = document.getElementById('username') as FieldHandle;
+        const bio = document.getElementById('bio') as FieldHandle;
+        username.value = '';
+        bio.value = 'hi';
+      });
+
+      // 1. Focus 2nd field (#bio) -> form.reportValidity() must move focus to 1st (#username),
+      // show #username's alert, let #bio's real blur/focusout fire, and never report on #bio.
+      await page.locator('#bio').locator('.control').focus();
+      const firstWins = await page.evaluate(async () => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        const bio = document.getElementById('bio') as FieldHandle;
+        const bioHostEvents: string[] = [];
+        const recordBio = (e: Event) => bioHostEvents.push(e.type);
+        bio.addEventListener('blur', recordBio);
+        bio.addEventListener('focusout', recordBio);
+
+        let userReports = 0;
+        let bioReports = 0;
+        const origUser = username.inputEl!.reportValidity;
+        const origBio = bio.inputEl!.reportValidity;
+        username.inputEl!.reportValidity = () => { userReports++; return origUser.call(username.inputEl!); };
+        bio.inputEl!.reportValidity = () => { bioReports++; return origBio.call(bio.inputEl!); };
+
+        form.reportValidity();
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        username.inputEl!.reportValidity = origUser;
+        bio.inputEl!.reportValidity = origBio;
+        bio.removeEventListener('blur', recordBio);
+        bio.removeEventListener('focusout', recordBio);
+        return {
+          userReports,
+          bioReports,
+          userFocused: username.shadowRoot?.activeElement === username.inputEl,
+          bioHostEvents,
+          bioProbeCount: bio.shadowRoot?.querySelectorAll('span').length ?? -1,
+        };
+      });
+      expect(firstWins).toEqual({
+        userReports: 1,
+        bioReports: 0,
+        userFocused: true,
+        bioHostEvents: ['blur', 'focusout'],
+        bioProbeCount: 0,
+      });
+      await expect.poll(getAlerts).toEqual(['Please fill out this field.']);
+
+      // 2. Focus 1st field (#username) -> form.reportValidity() keeps focus in #username with 0 host blur/focusout.
+      await page.locator('#reset-btn').focus();
+      await page.locator('#username').locator('.control').focus();
+      const focusedFirst = await page.evaluate(async () => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        const bio = document.getElementById('bio') as FieldHandle;
+        const userHostEvents: string[] = [];
+        const recordUser = (e: Event) => userHostEvents.push(e.type);
+        username.addEventListener('blur', recordUser);
+        username.addEventListener('focusout', recordUser);
+
+        let userReports = 0;
+        let bioReports = 0;
+        const origUser = username.inputEl!.reportValidity;
+        const origBio = bio.inputEl!.reportValidity;
+        username.inputEl!.reportValidity = () => { userReports++; return origUser.call(username.inputEl!); };
+        bio.inputEl!.reportValidity = () => { bioReports++; return origBio.call(bio.inputEl!); };
+
+        form.reportValidity();
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        username.inputEl!.reportValidity = origUser;
+        bio.inputEl!.reportValidity = origBio;
+        username.removeEventListener('blur', recordUser);
+        username.removeEventListener('focusout', recordUser);
+        return {
+          userReports,
+          bioReports,
+          userFocused: username.shadowRoot?.activeElement === username.inputEl,
+          userHostEvents,
+        };
+      });
+      expect(focusedFirst).toEqual({
+        userReports: 1,
+        bioReports: 0,
+        userFocused: true,
+        userHostEvents: [],
+      });
+      await expect.poll(getAlerts).toEqual(['Please fill out this field.']);
+
+      // 3. Cancel invalid on 1st field (#username) while 2nd (#bio) is focused -> #bio becomes first unhandled and shows alert.
+      await page.locator('#bio').locator('.control').focus();
+      const secondAfterPrevented = await page.evaluate(async () => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        const bio = document.getElementById('bio') as FieldHandle;
+        const cancelUser = (e: Event) => e.preventDefault();
+        username.addEventListener('invalid', cancelUser);
+        const bioHostEvents: string[] = [];
+        const recordBio = (e: Event) => bioHostEvents.push(e.type);
+        bio.addEventListener('blur', recordBio);
+        bio.addEventListener('focusout', recordBio);
+
+        let userReports = 0;
+        let bioReports = 0;
+        const origUser = username.inputEl!.reportValidity;
+        const origBio = bio.inputEl!.reportValidity;
+        username.inputEl!.reportValidity = () => { userReports++; return origUser.call(username.inputEl!); };
+        bio.inputEl!.reportValidity = () => { bioReports++; return origBio.call(bio.inputEl!); };
+
+        form.reportValidity();
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        username.removeEventListener('invalid', cancelUser);
+        username.inputEl!.reportValidity = origUser;
+        bio.inputEl!.reportValidity = origBio;
+        bio.removeEventListener('blur', recordBio);
+        bio.removeEventListener('focusout', recordBio);
+        return {
+          userReports,
+          bioReports,
+          bioFocused: bio.shadowRoot?.activeElement === bio.inputEl,
+          bioHostEvents,
+        };
+      });
+      expect(secondAfterPrevented).toEqual({
+        userReports: 0,
+        bioReports: 1,
+        bioFocused: true,
+        bioHostEvents: [],
+      });
+      await expect.poll(getAlerts).toEqual(['Must be at least 3 characters.']);
+
+      // 4. Cancel invalid on BOTH fields while focused -> 0 alerts, 0 reports, 0 host blur/focusout.
+      await page.locator('#reset-btn').focus();
+      await page.locator('#username').locator('.control').focus();
+      const allPrevented = await page.evaluate(async () => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        const bio = document.getElementById('bio') as FieldHandle;
+        const cancel = (e: Event) => e.preventDefault();
+        username.addEventListener('invalid', cancel);
+        bio.addEventListener('invalid', cancel);
+        const hostEvents: string[] = [];
+        const rec = (e: Event) => hostEvents.push(e.type);
+        username.addEventListener('blur', rec);
+        username.addEventListener('focusout', rec);
+
+        let reports = 0;
+        const origUser = username.inputEl!.reportValidity;
+        const origBio = bio.inputEl!.reportValidity;
+        username.inputEl!.reportValidity = () => { reports++; return origUser.call(username.inputEl!); };
+        bio.inputEl!.reportValidity = () => { reports++; return origBio.call(bio.inputEl!); };
+
+        form.reportValidity();
+        form.requestSubmit();
+        await new Promise(resolve => setTimeout(resolve, 30));
+
+        username.removeEventListener('invalid', cancel);
+        bio.removeEventListener('invalid', cancel);
+        username.removeEventListener('blur', rec);
+        username.removeEventListener('focusout', rec);
+        username.inputEl!.reportValidity = origUser;
+        bio.inputEl!.reportValidity = origBio;
+        return {
+          reports,
+          hostEvents,
+          stillFocused: username.shadowRoot?.activeElement === username.inputEl,
+          probeCount: username.shadowRoot?.querySelectorAll('span').length ?? -1,
+        };
+      });
+      expect(allPrevented).toEqual({
+        reports: 0,
+        hostEvents: [],
+        stillFocused: true,
+        probeCount: 0,
+      });
+      expect(await getAlerts()).toEqual([]);
+    } finally {
+      await cdp.detach();
+    }
+  });
 });

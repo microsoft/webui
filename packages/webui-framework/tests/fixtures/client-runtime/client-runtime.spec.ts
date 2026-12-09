@@ -38,7 +38,8 @@ test('binding-free Shadow mounts preserve stylesheet visibility, effects, and cu
     await Promise.all([first.$whenRendered(), second.$whenRendered()]);
 
     const content = first.shadowRoot!.querySelector('span')!;
-    const sheet = first.shadowRoot!.querySelector('style');
+    const secondContent = second.shadowRoot!.querySelector('span')!;
+    const sheet = first.shadowRoot!.adoptedStyleSheets[0];
     first.remove();
     await Promise.resolve();
     document.body.appendChild(first);
@@ -46,22 +47,29 @@ test('binding-free Shadow mounts preserve stylesheet visibility, effects, and cu
     return {
       styleDuringReflection: first.styleDuringReflection,
       contentDuringReflection: first.reflectedContent === undefined ? 'not yet attached' : first.reflectedContent,
+      appliedColors: [getComputedStyle(content).color, getComputedStyle(secondContent).color],
       hydrated: content.hasAttribute('data-hydrated'),
       callbacks: [first.hydratedCalls, second.hydratedCalls],
       retainedOnReconnect: first.shadowRoot!.querySelector('span') === content &&
-        first.shadowRoot!.querySelector('style') === sheet,
-      distinctViews: second.shadowRoot!.querySelector('span') !== content &&
-        second.shadowRoot!.querySelector('style') !== sheet,
+        first.shadowRoot!.adoptedStyleSheets.length === 1 &&
+        first.shadowRoot!.adoptedStyleSheets[0] === sheet,
+      distinctViews: secondContent !== content,
+      sharedSheet: sheet !== undefined &&
+        second.shadowRoot!.adoptedStyleSheets[0] === sheet &&
+        first.shadowRoot!.querySelector('style') === null &&
+        second.shadowRoot!.querySelector('style') === null,
       customFinalizerRan: custom.shadowRoot!.querySelector('span')!.hasAttribute('data-finalized'),
     };
   });
   expect(result).toEqual({
-    styleDuringReflection: 'span{color:red}',
+    styleDuringReflection: 'span { color: red; }',
     contentDuringReflection: 'not yet attached',
+    appliedColors: ['rgb(255, 0, 0)', 'rgb(255, 0, 0)'],
     hydrated: true,
     callbacks: [1, 1],
     retainedOnReconnect: true,
     distinctViews: true,
+    sharedSheet: true,
     customFinalizerRan: true,
   });
 });

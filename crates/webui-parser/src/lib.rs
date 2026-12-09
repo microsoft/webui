@@ -4635,7 +4635,6 @@ impl HtmlParser {
         } else {
             ops.push(ParseOp::EndComponent(element.name()));
             self.enter_component_content_scope(ops);
-            self.enter_opaque_style_source_scope(ops);
             ops.push(ParseOp::Parse {
                 range: element.inner(),
                 depth: depth + 1,

@@ -40,6 +40,9 @@ const FLAG_FORM_DISABLED = 1;
 const FLAG_SYNCED_DISABLED = 2;
 const FLAG_FORM_HYDRATED = 4;
 const FLAG_SUPPRESS_INVALID = 8;
+const FLAG_POPUP_QUEUED = 16;
+
+const PROBE_FOCUS_EVENTS = ['blur', 'focusout', 'focus', 'focusin'] as const;
 
 const SYNC_DISABLED = Symbol('webui.syncDisabled');
 
@@ -114,6 +117,8 @@ export class WebUIFormElement extends WebUIElement {
   #validationSource: string | (() => NativeValidationControl | null | undefined) | undefined;
   #invalidListener: ((event: Event) => void) | undefined;
   #clearNativeValidity: (() => void) | undefined;
+  #probeAnchor: HTMLElement | undefined;
+  #clearProbe: ((restore: boolean) => void) | undefined;
   #reportTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
@@ -361,6 +366,7 @@ export class WebUIFormElement extends WebUIElement {
   protected $reportNativeValidity(
     control: NativeValidationControl | null | undefined = this.#currentValidationControl(),
   ): boolean {
+    this.#clearProbe?.(true);
     const prev = this.#flags & FLAG_SUPPRESS_INVALID;
     this.#flags |= FLAG_SUPPRESS_INVALID;
     let invalidEvent: Event | undefined;
@@ -417,16 +423,18 @@ export class WebUIFormElement extends WebUIElement {
 
   #isControlFocused(control: NativeValidationControl): boolean {
     const hostRoot = this.getRootNode();
-    if (hostRoot && 'activeElement' in hostRoot && (hostRoot as Document | ShadowRoot).activeElement === this) {
-      return true;
-    }
     const controlRoot = typeof control.getRootNode === 'function'
       ? control.getRootNode()
       : this.shadowRoot;
+    if (controlRoot && 'activeElement' in controlRoot) {
+      const active = (controlRoot as Document | ShadowRoot).activeElement;
+      if (active === control) return true;
+      if (active !== null && controlRoot !== hostRoot) return false;
+    }
     return Boolean(
-      controlRoot &&
-      'activeElement' in controlRoot &&
-      (controlRoot as Document | ShadowRoot).activeElement === control,
+      hostRoot &&
+      'activeElement' in hostRoot &&
+      (hostRoot as Document | ShadowRoot).activeElement === this,
     );
   }
 
@@ -441,6 +449,8 @@ export class WebUIFormElement extends WebUIElement {
   }
 
   #resolveAnchor(): HTMLElement | undefined {
+    const probe = this.#probeAnchor;
+    if (probe && isShadowIncludingDescendant(this, probe)) return probe;
     const anchor = this.$validationAnchor();
     if (!anchor) return undefined;
     return isShadowIncludingDescendant(this, anchor) ? anchor : undefined;
@@ -448,29 +458,153 @@ export class WebUIFormElement extends WebUIElement {
 
   #applyValidity(): void {
     this.#clearNativeValidity?.();
-    if (this.isDisabled) {
+    if (this.isDisabled || (this.#customValidity === '' && !this.#validityFlags)) {
+      this.#clearProbe?.(false);
       this.internals.setValidity({});
       return;
     }
+    this.#syncValidityAnchor(this.#resolveAnchor(), false);
+  }
+
+  #syncValidityAnchor(anchor: HTMLElement | undefined, fallbackToLive: boolean): void {
+    if (this.isDisabled) return;
     const custom = this.#customValidity;
     const baseFlags = this.#validityFlags;
+    let flags: ValidityStateFlags | undefined;
+    let message: string;
     if (custom !== '') {
-      const merged: ValidityStateFlags = baseFlags
-        ? { ...baseFlags, customError: true }
-        : { customError: true };
-      const anchor = this.#resolveAnchor();
-      if (anchor) this.internals.setValidity(merged, custom, anchor);
-      else this.internals.setValidity(merged, custom);
+      flags = baseFlags ? { ...baseFlags, customError: true } : { customError: true };
+      message = custom;
+    } else if (baseFlags) {
+      flags = baseFlags;
+      message = this.#validityMessage ?? '';
+    } else if (fallbackToLive) {
+      flags = extractValidityFlags(this.internals.validity);
+      message = this.internals.validationMessage;
+    } else {
       return;
     }
-    if (baseFlags) {
-      const message = this.#validityMessage ?? '';
-      const anchor = this.#resolveAnchor();
-      if (anchor) this.internals.setValidity(baseFlags, message, anchor);
-      else this.internals.setValidity(baseFlags, message);
+    if (!flags || message === '') return;
+    if (anchor) this.internals.setValidity(flags, message, anchor);
+    else this.internals.setValidity(flags, message);
+  }
+
+  #schedulePopupReport(event: Event, confirmed: boolean): void {
+    if (this.#reportTimer !== undefined) {
+      clearTimeout(this.#reportTimer);
+    }
+    if (confirmed) this.#flags |= FLAG_POPUP_QUEUED;
+    else this.#flags &= ~FLAG_POPUP_QUEUED;
+    this.#reportTimer = setTimeout(() => {
+      this.#reportTimer = undefined;
+      this.#flags &= ~FLAG_POPUP_QUEUED;
+      if (event.defaultPrevented) return;
+      const control = this.#currentValidationControl();
+      if (!control || !this.isConnected || this.internals.validity.valid) return;
+      if (this.#isControlFocused(control)) {
+        this.#showNativePopup(control);
+      }
+    }, 0);
+  }
+
+  /**
+   * When the inner control is already focused at `invalid`, interactive form
+   * validation (`form.reportValidity()` / `form.requestSubmit()`) would not
+   * emit a `focus` event on it. Temporarily anchor FACE validity to a
+   * transient hidden probe in the control's tree scope so only interactive
+   * validation on the first unhandled invalid field focuses the probe, while
+   * silent `form.checkValidity()` and canceled `invalid` events leave focus
+   * undisturbed.
+   */
+  #armFocusProbe(event: Event, control: NativeValidationControl): void {
+    if (!this.isConnected || !control.isConnected) return;
+    if (!isShadowIncludingDescendant(this, control)) return;
+    const doc = this.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
+    if (!doc || typeof doc.createElement !== 'function') return;
+
+    const hostRoot = this.getRootNode();
+    const controlRoot = typeof control.getRootNode === 'function'
+      ? control.getRootNode()
+      : this.shadowRoot;
+    const container: Node =
+      controlRoot && controlRoot !== hostRoot && 'host' in controlRoot
+        ? controlRoot
+        : this;
+    if (
+      typeof (container as ParentNode).appendChild !== 'function' ||
+      typeof container.addEventListener !== 'function'
+    ) {
       return;
     }
-    this.internals.setValidity({});
+
+    const probe = doc.createElement('span');
+    probe.tabIndex = -1;
+    probe.setAttribute('aria-hidden', 'true');
+    if (probe.style) {
+      probe.style.cssText =
+        'position:fixed;display:block;visibility:visible;top:0;left:0;width:0;height:0;opacity:0;pointer-events:none;outline:none';
+    }
+
+    const clearProbe = (restore: boolean): void => {
+      if (this.#clearProbe !== clearProbe) return;
+      this.#clearProbe = undefined;
+      if (this.#probeAnchor === probe) this.#probeAnchor = undefined;
+      if (this.#reportTimer !== undefined && (this.#flags & FLAG_POPUP_QUEUED) === 0) {
+        clearTimeout(this.#reportTimer);
+        this.#reportTimer = undefined;
+      }
+      for (let i = 0; i < PROBE_FOCUS_EVENTS.length; i++) {
+        container.removeEventListener(PROBE_FOCUS_EVENTS[i], onFocusEvent, true);
+      }
+      if (typeof probe.remove === 'function') probe.remove();
+      else probe.parentNode?.removeChild(probe);
+      if (restore && this.isConnected) {
+        this.#syncValidityAnchor(this.#resolveAnchor(), true);
+      }
+    };
+
+    const onFocusEvent = (focusEvent: Event): void => {
+      const related = (focusEvent as FocusEvent).relatedTarget;
+      if (focusEvent.target !== probe && related !== probe) {
+        if (focusEvent.type === 'blur' && focusEvent.target === control) {
+          clearProbe(true);
+        }
+        return;
+      }
+      focusEvent.stopImmediatePropagation();
+      if (focusEvent.type === 'focus' && focusEvent.target === probe) {
+        // Restore focus to the inner control BEFORE removing the probe so focus
+        // never leaves the shadow tree and host never emits blur/focusout.
+        if (typeof control.focus === 'function') {
+          control.focus({ preventScroll: true });
+        }
+        clearProbe(true);
+        if (!event.defaultPrevented && this.isConnected && !this.internals.validity.valid) {
+          this.#schedulePopupReport(event, true);
+        }
+      }
+    };
+
+    this.#clearProbe = clearProbe;
+    this.#probeAnchor = probe;
+    for (let i = 0; i < PROBE_FOCUS_EVENTS.length; i++) {
+      container.addEventListener(PROBE_FOCUS_EVENTS[i], onFocusEvent, true);
+    }
+    try {
+      (container as ParentNode).appendChild(probe);
+      this.#syncValidityAnchor(probe, true);
+    } catch {
+      clearProbe(false);
+      return;
+    }
+
+    if (this.#reportTimer !== undefined) {
+      clearTimeout(this.#reportTimer);
+    }
+    this.#reportTimer = setTimeout(() => {
+      this.#reportTimer = undefined;
+      clearProbe(true);
+    }, 0);
   }
 
   #attachInvalidListener(): void {
@@ -478,22 +612,21 @@ export class WebUIFormElement extends WebUIElement {
     const listener = (event: Event): void => {
       if (
         event.defaultPrevented ||
-        (this.#flags & FLAG_SUPPRESS_INVALID) !== 0 ||
-        this.#reportTimer !== undefined
+        (this.#flags & (FLAG_SUPPRESS_INVALID | FLAG_POPUP_QUEUED)) !== 0
       ) {
         return;
       }
-      const initialControl = this.#currentValidationControl();
-      if (initialControl && this.#isControlFocused(initialControl)) return;
-      this.#reportTimer = setTimeout(() => {
+      if (this.#reportTimer !== undefined) {
+        clearTimeout(this.#reportTimer);
         this.#reportTimer = undefined;
-        if (event.defaultPrevented) return;
-        const control = this.#currentValidationControl();
-        if (!control || !this.isConnected || this.internals.validity.valid) return;
-        if (this.#isControlFocused(control)) {
-          this.#showNativePopup(control);
-        }
-      }, 0);
+      }
+      this.#clearProbe?.(true);
+      const initialControl = this.#currentValidationControl();
+      if (initialControl && this.#isControlFocused(initialControl)) {
+        this.#armFocusProbe(event, initialControl);
+        return;
+      }
+      this.#schedulePopupReport(event, false);
     };
     this.#invalidListener = listener;
     this.addEventListener('invalid', listener);
@@ -530,10 +663,12 @@ export class WebUIFormElement extends WebUIElement {
   }
 
   #teardownValidation(releaseNode: boolean): void {
+    this.#flags &= ~FLAG_POPUP_QUEUED;
     if (this.#reportTimer !== undefined) {
       clearTimeout(this.#reportTimer);
       this.#reportTimer = undefined;
     }
+    this.#clearProbe?.(this.isConnected);
     if (this.#invalidListener) {
       this.removeEventListener('invalid', this.#invalidListener);
       this.#invalidListener = undefined;
