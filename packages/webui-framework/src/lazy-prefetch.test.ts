@@ -469,3 +469,49 @@ test('a real gesture during startup prefetches a focused owner at once', async (
   await tick();
   assert.deepEqual(reported, []);
 });
+
+test('warmTemplatePacks warms eager and idle regions at low priority without touching demand or intent', async () => {
+  const preloads: [readonly string[], RequestPriority | undefined][] = [];
+  const target = browser as unknown as Window;
+  target.__webuiPreloadStyles = (hrefs, priority) => { preloads.push([hrefs, priority]); return undefined; };
+  try {
+    const meta = owner('route-warm', [[0, 3], [1, 2], [2, 1], [3, 4]]);
+    meta.lc = {
+      [region('route-warm', 0)]: ['eager-route.css'],
+      [region('route-warm', 1)]: ['idle-route.css'],
+      [region('route-warm', 2)]: ['intent-route.css'],
+      [region('route-warm', 3)]: ['demand-route.css'],
+    };
+    runtime.warmTemplatePacks(meta);
+    assert.deepEqual(requests, [
+      { url: pack('route-warm', 0), priority: 'low' },
+      { url: pack('route-warm', 1), priority: 'low' },
+    ]);
+    assert.deepEqual(preloads, [
+      [['eager-route.css'], 'low'],
+      [['idle-route.css'], 'low'],
+    ]);
+    await tick();
+
+    // Respect saveData for idle regions while still warming eager regions.
+    const saved = owner('route-warm-save', [[0, 3], [1, 2]]);
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { connection: { saveData: true } },
+    });
+    try {
+      runtime.warmTemplatePacks(saved);
+      assert.deepEqual(
+        requests.filter(r => r.url.includes('route-warm-save')),
+        [{ url: pack('route-warm-save', 0), priority: 'low' }],
+      );
+      await tick();
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+      else Reflect.deleteProperty(globalThis, 'navigator');
+    }
+  } finally {
+    delete target.__webuiPreloadStyles;
+  }
+});

@@ -483,6 +483,19 @@ export function prefetchRegions(template: TemplateMeta | undefined, path?: strin
   });
 }
 
+/**
+ * Speculatively warm eager and idle lazy regions of an incoming route template
+ * at low priority. Demand (`4`) and owner-intent (`1`) regions stay deferred.
+ */
+export function warmTemplatePacks(template: TemplateMeta | undefined): void {
+  const saveData = (navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
+  regions(template, (_block, [, region, , trigger], url, styles) => {
+    if ((trigger === EAGER || (trigger === 2 && !saveData)) && !resolve(region as string)) {
+      prefetch(region as string, url, styles, true);
+    }
+  });
+}
+
 function arm(list: readonly Armed[]): void {
   for (const armed of list) {
     const [region, url, trigger] = armed;

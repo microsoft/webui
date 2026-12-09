@@ -18,17 +18,23 @@ const originalRemove = documentHooks.removeEventListener;
 const originalQuery = documentHooks.querySelector;
 const originalFetch = globalThis.fetch;
 let pointerMove: ((event: PointerEvent) => void) | undefined;
+let focusIn: ((event: FocusEvent) => void) | undefined;
 
 beforeEach(() => {
   pointerMove = undefined;
+  focusIn = undefined;
   documentHooks.addEventListener = (type, listener) => {
     if (type === 'pointermove') {
       pointerMove = listener as (event: PointerEvent) => void;
+    } else if (type === 'focusin') {
+      focusIn = listener as (event: FocusEvent) => void;
     }
   };
   documentHooks.removeEventListener = (type, listener) => {
     if (type === 'pointermove' && pointerMove === listener) {
       pointerMove = undefined;
+    } else if (type === 'focusin' && focusIn === listener) {
+      focusIn = undefined;
     }
   };
   documentHooks.querySelector = () => null;
@@ -199,6 +205,91 @@ test('destroy aborts a request while take waits for handoff', async () => {
   assert.equal(fetchSignal?.aborted, true);
   assert.equal(await taking, null);
 });
+
+test('focusin triggers prepared preload, deduplicates against pointermove, and cleans up on destroy', async () => {
+  let fetches = 0;
+  globalThis.fetch = async () => {
+    fetches++;
+    return jsonResponse({ path: '/keyboard', chain: [] });
+  };
+  const prepared = prepareRoutePreload();
+  focusIn?.(focusEvent('/keyboard'));
+  pointerMove?.(pointerEvent('/keyboard'));
+  const raw = await prepared.take('/keyboard', '0a');
+
+  assert.equal(fetches, 1, 'focusin followed by pointermove to same link deduplicates');
+  assert.ok(raw);
+  prepared.destroy();
+  assert.equal(pointerMove, undefined);
+  assert.equal(focusIn, undefined);
+});
+
+test('prepared preload warms style and modulepreload Link headers at response arrival', async () => {
+  const preloadedStyles: Array<[readonly string[], RequestPriority | undefined]> = [];
+  const appendedLinks: Array<{ rel: string; href: string; nonce?: string; fetchPriority?: string }> = [];
+  const origPreloadStyles = window.__webuiPreloadStyles;
+  const origHead = document.head;
+  const origCreateElement = document.createElement;
+  window.__webui = { inventory: '0a', nonce: 'csp-42' };
+  window.__webuiPreloadStyles = (hrefs, priority) => {
+    preloadedStyles.push([hrefs, priority]);
+    return undefined;
+  };
+  (document as unknown as { createElement: (tag: string) => unknown }).createElement = () => ({
+    rel: '',
+    href: '',
+    nonce: '',
+    fetchPriority: '',
+    remove() {},
+  });
+  Object.defineProperty(document, 'head', {
+    value: {
+      querySelectorAll: () => [],
+      appendChild(el: { rel: string; href: string; nonce?: string; fetchPriority?: string }) {
+        appendedLinks.push(el);
+      },
+    },
+    configurable: true,
+  });
+  globalThis.fetch = async () => new Response(JSON.stringify({ path: '/next', chain: [] }), {
+    headers: {
+      'content-type': 'application/json',
+      link: '</next.css>; rel=preload; as=style, </chunks/next.js>; rel=modulepreload, <javascript:alert(1)>; rel=preload; as=style',
+    },
+    status: 200,
+  });
+
+  try {
+    const prepared = prepareRoutePreload();
+    focusIn?.(focusEvent('/next'));
+    const raw = await prepared.take('/next', '0a');
+    assert.ok(raw);
+    assert.deepEqual(preloadedStyles, [[['/next.css'], 'low']]);
+    assert.equal(appendedLinks.length, 1);
+    assert.equal(appendedLinks[0].rel, 'modulepreload');
+    assert.ok(appendedLinks[0].href.endsWith('/chunks/next.js'));
+    assert.equal(appendedLinks[0].nonce, 'csp-42');
+    assert.equal(appendedLinks[0].fetchPriority, 'low');
+    prepared.destroy();
+  } finally {
+    window.__webuiPreloadStyles = origPreloadStyles;
+    (document as unknown as { createElement: typeof origCreateElement }).createElement = origCreateElement;
+    Object.defineProperty(document, 'head', { value: origHead, configurable: true });
+  }
+});
+
+function focusEvent(pathname: string): FocusEvent {
+  const anchor = {
+    getAttribute: (name: string) => name === 'href' ? pathname : null,
+    origin: location.origin,
+    pathname,
+    search: '',
+    tagName: 'A',
+  };
+  return {
+    composedPath: () => [anchor],
+  } as unknown as FocusEvent;
+}
 
 function pointerEvent(pathname: string): PointerEvent {
   const anchor = {

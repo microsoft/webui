@@ -232,6 +232,8 @@ declare global {
       hrefs: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
+    /** Installed by the optional lazy runtime: warm eager/idle lazy packs for a template. */
+    __webuiPrefetchLazy?: (template: TemplateMeta | undefined) => void;
     __webuiCollectTemplates?: (keep?: readonly string[]) => number;
     __webuiRetainTemplate?: (tag: string) => unknown;
   }

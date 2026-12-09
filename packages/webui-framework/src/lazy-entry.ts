@@ -25,6 +25,7 @@ import {
   prefetchRegions,
   resolve,
   retryFailed,
+  warmTemplatePacks,
   watch,
 } from './lazy-runtime.js';
 import { installRenderTaskRetry, renderWork } from './render-completion.js';
@@ -141,6 +142,7 @@ element.$prefetch = function (this: Host, path?: string): void {
 };
 
 installRenderTaskRetry(retryFailed);
+if (typeof window !== 'undefined') window.__webuiPrefetchLazy = warmTemplatePacks;
 installLazyResolver(resolve, (meta, instance) => {
   // A region body rendered by the server hydrates with its templates but not
   // its scripts, so they load now at activation priority.

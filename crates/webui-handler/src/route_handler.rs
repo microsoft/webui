@@ -474,9 +474,15 @@ impl Protocol {
             inventory_hex,
             &mut index,
         )?;
+        let asset_base =
+            (!self.protocol().asset_base.is_empty()).then(|| self.protocol().asset_base.clone());
         let state = select_owned_state(state, &state_selection)?;
         let response = PartialResponseWithState::new(response, state)?;
-        Ok(PartialNavigation { response, matched })
+        Ok(PartialNavigation {
+            response,
+            matched,
+            asset_base,
+        })
     }
 
     /// Test route existence using the compiled route matcher, without rendering
@@ -3450,6 +3456,9 @@ fn render_partial_indexed_with_state<'a>(
     Ok((Value::Object(result), state_selection, matched))
 }
 
+/// Maximum number of HTTP `Link` preload hints emitted on a partial response.
+const MAX_PARTIAL_PRELOAD_HINTS: usize = 16;
+
 /// A serializable navigation response with projected state and route-match status.
 ///
 /// Returned by [`Protocol::prepare_partial`]. Its JSON representation preserves
@@ -3461,6 +3470,8 @@ pub struct PartialNavigation {
     response: PartialResponseWithState<Value>,
     #[serde(skip)]
     matched: bool,
+    #[serde(skip)]
+    asset_base: Option<String>,
 }
 
 impl PartialNavigation {
@@ -3469,6 +3480,83 @@ impl PartialNavigation {
     pub fn is_match(&self) -> bool {
         self.matched
     }
+
+    /// Configured build-time asset base for this protocol, if any.
+    #[must_use]
+    pub fn asset_base(&self) -> Option<&str> {
+        self.asset_base.as_deref()
+    }
+
+    /// Build a bounded HTTP `Link` header value (`<href>; rel=preload; as=style`)
+    /// for delta Link-strategy stylesheets introduced by this partial response.
+    ///
+    /// Returns `None` when the partial carries no Link stylesheets (for example
+    /// under `style`/`module` CSS or when the client's inventory already covers
+    /// all route styles). When `asset_base` is supplied (or the protocol has a
+    /// configured asset base), base-relative hrefs are prefixed accordingly.
+    /// Unsafe hrefs are skipped and output is capped at 16 hints.
+    #[must_use]
+    pub fn preload_link_header(&self, asset_base: Option<&str>) -> Option<String> {
+        let styles = self.response.response.get("componentStyles")?.as_object()?;
+        if styles.get("strategy")?.as_str() != Some("link") {
+            return None;
+        }
+        let resources = styles.get("resources")?.as_object()?;
+        if resources.is_empty() {
+            return None;
+        }
+        let base = asset_base
+            .filter(|value| !value.is_empty())
+            .or(self.asset_base.as_deref())
+            .filter(|value| is_safe_link_header_uri(value));
+        let mut header = String::new();
+        let mut count = 0usize;
+        for resource in resources.values() {
+            if count >= MAX_PARTIAL_PRELOAD_HINTS {
+                break;
+            }
+            let Some(href) = resource
+                .as_object()
+                .filter(|obj| obj.get("kind").and_then(Value::as_str) == Some("link"))
+                .and_then(|obj| obj.get("href"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if href.is_empty() || !is_safe_link_header_uri(href) {
+                continue;
+            }
+            if count > 0 {
+                header.push_str(", ");
+            }
+            header.push('<');
+            push_partial_link_href(&mut header, base, href);
+            header.push_str(">; rel=preload; as=style");
+            count += 1;
+        }
+        if count == 0 {
+            None
+        } else {
+            Some(header)
+        }
+    }
+}
+
+fn is_safe_link_header_uri(value: &str) -> bool {
+    value.bytes().all(|byte| {
+        (0x21..=0x7E).contains(&byte)
+            && !matches!(byte, b'<' | b'>' | b';' | b',' | b'"' | b'\'' | b'\\')
+    })
+}
+
+fn push_partial_link_href(out: &mut String, base: Option<&str>, href: &str) {
+    if let Some(base) = base.filter(|_| crate::is_base_relative(href)) {
+        out.push_str(base);
+        if !base.ends_with('/') {
+            out.push('/');
+        }
+    }
+    out.push_str(href);
 }
 
 fn route_chain_matches(chain: &[RouteChainEntry], request_path: &str) -> bool {
@@ -6607,6 +6695,117 @@ mod tests {
         assert!(json.contains(r#""items-page.css""#), "{json}");
         assert!(!json.contains("cdn.example.com"), "{json}");
         assert!(!json.contains("assetBase"), "{json}");
+    }
+
+    #[test]
+    fn partial_navigation_preload_link_header_emits_bounded_safe_delta_styles() {
+        let mut protocol = WebUIProtocol::new(HashMap::from([
+            (
+                "index.html".into(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::route_from(WebUiFragmentRoute {
+                        path: "/items".into(),
+                        fragment_id: "items-page".into(),
+                        exact: true,
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                },
+            ),
+            (
+                "items-page".into(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("<p>Items</p>")],
+                    ..Default::default()
+                },
+            ),
+        ]));
+        protocol.set_css_strategy(CssStrategy::Link);
+        protocol.components.insert(
+            "items-page".into(),
+            webui_protocol::ComponentData {
+                template_json: r#"{"h":"<p>Items</p>","th":1}"#.into(),
+                css_href: "items-page.css".into(),
+                ..Default::default()
+            },
+        );
+        protocol.asset_base = "/static/".into();
+        protocol.populate_style_closures(&["index.html"]);
+        let protocol = Protocol::new(protocol);
+
+        let cold = protocol
+            .prepare_partial(serde_json::json!({}), "index.html", "/items", "")
+            .unwrap();
+        assert_eq!(
+            cold.preload_link_header(None).as_deref(),
+            Some("</static/items-page.css>; rel=preload; as=style")
+        );
+        assert_eq!(
+            cold.preload_link_header(Some("https://cdn.example.com/v2"))
+                .as_deref(),
+            Some("<https://cdn.example.com/v2/items-page.css>; rel=preload; as=style")
+        );
+
+        let cold_json = serde_json::to_value(&cold).unwrap();
+        let inv = cold_json["inventory"].as_str().unwrap();
+        let warm = protocol
+            .prepare_partial(serde_json::json!({}), "index.html", "/items", inv)
+            .unwrap();
+        assert_eq!(warm.preload_link_header(None), None);
+    }
+
+    #[test]
+    fn partial_navigation_preload_link_header_rejects_unsafe_uris_and_non_link_strategies() {
+        let mut protocol = WebUIProtocol::new(HashMap::from([
+            (
+                "index.html".into(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::route_from(WebUiFragmentRoute {
+                        path: "/bad".into(),
+                        fragment_id: "bad-page".into(),
+                        exact: true,
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                },
+            ),
+            (
+                "bad-page".into(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("<p>Bad</p>")],
+                    ..Default::default()
+                },
+            ),
+        ]));
+        protocol.set_css_strategy(CssStrategy::Link);
+        protocol.components.insert(
+            "bad-page".into(),
+            webui_protocol::ComponentData {
+                template_json: r#"{"h":"<p>Bad</p>","th":1}"#.into(),
+                css_href: "bad.css>; rel=evil\r\nX-Injected: 1".into(),
+                ..Default::default()
+            },
+        );
+        protocol.populate_style_closures(&["index.html"]);
+        let link_proto = Protocol::new(protocol.clone());
+        let nav = link_proto
+            .prepare_partial(serde_json::json!({}), "index.html", "/bad", "")
+            .unwrap();
+        assert_eq!(nav.preload_link_header(Some("/")), None);
+
+        protocol.set_css_strategy(CssStrategy::Style);
+        protocol
+            .components
+            .get_mut("bad-page")
+            .unwrap()
+            .css_href
+            .clear();
+        protocol.components.get_mut("bad-page").unwrap().css = "p { color: red; }".into();
+        let style_proto = Protocol::new(protocol);
+        let style_nav = style_proto
+            .prepare_partial(serde_json::json!({}), "index.html", "/bad", "")
+            .unwrap();
+        assert_eq!(style_nav.preload_link_header(Some("/")), None);
     }
 
     #[test]

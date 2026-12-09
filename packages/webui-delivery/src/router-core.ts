@@ -299,7 +299,8 @@ export class WebUIRouter {
           basePath: this.basePath,
           excludePaths: this.excludePaths,
           get currentRequestPath() { return self.currentRequestPath; },
-          get inventory() { return window.__webui!.inventory!; },
+          loaders: this.loaders,
+          loaderPromises: this.loaderPromises,
           hasCache: (p) => cache.has(p) || this.preparedPreload?.has(p) === true,
           storeCache: (p, d, pre, streaming) =>
             cache.store(p, d, pre, streaming),

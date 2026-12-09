@@ -516,6 +516,7 @@ export class TemplateElement extends HTMLElement {
   private $mountPhase = 0;
   private $deferredSSR = false;
   private $activatingDeferredSSR = false;
+  declare private $ssr: boolean | undefined;
   /** True once a repeat produced an SSR item scope whose collection state is
    *  absent on the client. Only these instances need the per-binding
    *  scope-known walk in `$updateInstance`; authored components never set this,
@@ -547,6 +548,23 @@ export class TemplateElement extends HTMLElement {
   private $pathIndex?: Map<string, PathBindings> | string;
   /** Bindings that reference non-observable paths — updated on every flush. */
   private $wildcardBindings?: PathBindings | null;
+
+  /**
+   * Whether this instance's initial mount hydrated existing server-rendered DOM.
+   *
+   * `true` for instances whose initial mount adopted SSR markup (eager,
+   * visibility-deferred, or streamed), retained across disconnect/reconnect.
+   * `false` for client-created mounts (`document.createElement`, `<if>`/`<for>`
+   * client insertions, and soft-navigation route mounts) and before first
+   * connection.
+   *
+   * For route-level data, prefer `static loader()` with router `ssrFresh`.
+   * Check `$hydratedFromSSR` in component-level islands that fetch data on
+   * mount to avoid double-fetching immediately after SSR hydration.
+   */
+  get $hydratedFromSSR(): boolean {
+    return !!(this.$ssr || this.$deferredSSR);
+  }
 
   /** Internal single-key state hook used by compiled parent-to-child bindings. */
   [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean {
@@ -805,6 +823,8 @@ export class TemplateElement extends HTMLElement {
       root = renderShadow;
     }
 
+    if ((isSSR || forceSSR) && !reconnecting) this.$ssr = true;
+
     // Styles are required even when a compiler-owned SSR host remains dormant.
     // Install them after root selection but before the hydration deferral.
     this.$installStyles(meta, freshShadow, root);
@@ -865,7 +885,7 @@ export class TemplateElement extends HTMLElement {
       this.$ready = true;
       unblockRenderWork(this);
       this.$syncAuthoredAttributes();
-      if (isSSR && this.$deferredWrites) this.$replayDeferredWrites();
+      if (isSSR && this.$deferredWrites) replayDeferredWrites(this);
       if (isSSR && reconnecting) {
         // Retained DOM is client-owned after the first mount. Reconcile roots
         // that are still available while preserving trusted values for any
@@ -884,7 +904,7 @@ export class TemplateElement extends HTMLElement {
       // with the server-rendered DOM. Client-created components have no SSR
       // content to diverge from. The compile-time guard drops it in production.
       if (isSSR && (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__)) {
-        this.$checkHydrationMismatch();
+        checkHydrationMismatch(this);
       } else {
         this.$preReadyWrites = null;
       }
@@ -1499,15 +1519,6 @@ export class TemplateElement extends HTMLElement {
     else dirty.add(path);
   }
 
-  private $replayDeferredWrites(): void {
-    const writes = this.$deferredWrites;
-    if (!writes) return;
-    this.$deferredWrites = undefined;
-    for (const path of writes) this.$markDirty(path);
-    enqueueRender(this);
-    this[RENDER](true);
-  }
-
   [FLUSH_UPDATES](): void {
     if (this.$mountPhase === MOUNTED) this.$notifyHydrated();
     if (this[RENDER_PENDING]) flushRender(this);
@@ -1554,10 +1565,6 @@ export class TemplateElement extends HTMLElement {
     return index === path ? this.$root : typeof index === 'object' ? index.get(path) : undefined;
   }
 
-  private $restoreDirtyPaths(paths?: IterableIterator<string>): void {
-    if (paths) for (const path of paths) this.$markDirty(path);
-  }
-
   /** Flush all queued path updates. Handles re-entrant setter calls. */
   [RENDER](
     requireKnownState = this.$guardUnknownState === true,
@@ -1586,7 +1593,7 @@ export class TemplateElement extends HTMLElement {
           }
         } catch (error) {
           // The iterator has passed the failed path; retain only its pending tail.
-          this.$restoreDirtyPaths(paths);
+          if (paths) for (const remaining of paths) this.$markDirty(remaining);
           throw error;
         }
         // Update wildcard bindings once per flush (not per dirty path)
@@ -1607,45 +1614,6 @@ export class TemplateElement extends HTMLElement {
       if (this.$dirtyPaths) {
         enqueueRender(this);
       }
-    }
-  }
-
-  // ── Hydration mismatch diagnostic (#379) ──────────────────────
-  // A reactive write that runs while the element is connected but before
-  // hydration finishes (constructor, `@observable` field initializer, or
-  // before `super.connectedCallback()`) is dropped by the pre-ready
-  // guard. Record such writes and, once hydrated, report any that disagree
-  // with the trusted SSR DOM. The read-only comparison lives in
-  // `hydration-mismatch.ts` (see that module for the full rationale); this
-  // class only records the writes and supplies a resolver context.
-  //
-  // Note: `$applyInitialState` (in `$mount`) has already overwritten the backing
-  // field of every observable present in the SSR state before this runs, so
-  // those reconcile to the server value and cannot disagree. In practice the
-  // diagnostic only fires for observables omitted from the SSR state.
-  //
-  // Production stripping: the comparators and message string live in
-  // `hydration-mismatch.ts`, reached only through the dynamic `import()` in
-  // `$checkHydrationMismatch`. Guard the import directly: esbuild determines
-  // dynamic chunk membership before eliminating unreachable method bodies.
-
-  private $checkHydrationMismatch(): void {
-    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      const writes = this.$preReadyWrites;
-      this.$preReadyWrites = null;
-      if (!writes || writes.size === 0 || !this.$root) return;
-      if (!this.$pathIndex) this.$buildPathIndex();
-      const index = this.$pathIndex;
-      if (!index) return;
-      const ctx: MismatchContext = {
-        resolver: this.$conditionResolver(),
-        resolveParts: (parts, scope) => resolveParts(this, parts, scope),
-        resolveValue: (path, scope) => this.$resolveValue(path, scope),
-      };
-      const tag = this.tagName.toLowerCase();
-      void import('./hydration-mismatch.js').then((m) =>
-        m.reportHydrationMismatch(tag, writes, index, ctx, this.$root ?? undefined),
-      );
     }
   }
 
@@ -1834,7 +1802,7 @@ export class TemplateElement extends HTMLElement {
         if (raw === 1) {
           const rawRange = rawRanges?.[rawIndex++];
           if (!rawRange) continue;
-          instance.texts[textCount++] = this.$hydrateRawText(rawRange, parts, instance);
+          instance.texts[textCount++] = hydrateRawText(this, rawRange, parts, instance);
         } else {
           // A block range bounds its root-level slots, not the shared parent.
           const rootStart = ssrParent === ssrRoot ? rangeStart : undefined;
@@ -1899,17 +1867,6 @@ export class TemplateElement extends HTMLElement {
     }
 
     return instance;
-  }
-
-  private $hydrateRawText(
-    range: [Comment, Comment], parts: CompiledAttrPart[], owner: TemplateInstance,
-  ): TextBinding {
-    const scope = owner.scope;
-    const binding = makeRawText(range[0], range[1], parts, owner);
-    if ((!scope || scopeIsKnown(scope)) && bindingStateIsKnown(this, binding)) {
-      binding.rawValue = resolveParts(this, parts, scope);
-    }
-    return binding;
   }
 
   private $hydrateConditions(
@@ -2507,6 +2464,52 @@ function resolveComponentRoot(
     return state[root];
   }
   return instance[root];
+}
+
+function replayDeferredWrites(host: TemplateElement): void {
+  const writes = host['$deferredWrites'];
+  if (!writes) return;
+  host['$deferredWrites'] = undefined;
+  for (const path of writes) host['$markDirty'](path);
+  enqueueRender(host);
+  host[RENDER](true);
+}
+
+function hydrateRawText(
+  host: TemplateElement,
+  range: [Comment, Comment],
+  parts: CompiledAttrPart[],
+  owner: TemplateInstance,
+): TextBinding {
+  const scope = owner.scope;
+  const binding = makeRawText(range[0], range[1], parts, owner);
+  if ((!scope || scopeIsKnown(scope)) && bindingStateIsKnown(host, binding)) {
+    binding.rawValue = resolveParts(host, parts, scope);
+  }
+  return binding;
+}
+
+// Development-only hydration mismatch check (#379), kept module-scoped so
+// production builds (`__WEBUI_DEV__ = false`) drop it completely.
+function checkHydrationMismatch(host: TemplateElement): void {
+  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+    const writes = host['$preReadyWrites'];
+    host['$preReadyWrites'] = null;
+    const root = host['$root'];
+    if (!writes || writes.size === 0 || !root) return;
+    if (!host['$pathIndex']) host['$buildPathIndex']();
+    const index = host['$pathIndex'];
+    if (!index) return;
+    const ctx: MismatchContext = {
+      resolver: host['$conditionResolver'](),
+      resolveParts: (parts, scope) => resolveParts(host, parts, scope),
+      resolveValue: (path, scope) => host.$resolveValue(path, scope),
+    };
+    const tag = host.tagName.toLowerCase();
+    void import('./hydration-mismatch.js').then((m) =>
+      m.reportHydrationMismatch(tag, writes, index, ctx, root),
+    );
+  }
 }
 
 function hydrateAnchor(

@@ -5,7 +5,12 @@ import {
   prependBasePath,
   stripBaseFromPathname,
 } from './navigation-path.js';
-import { pointerPreloadPath } from './preload-path.js';
+import {
+  focusPreloadPath,
+  pointerPreloadPath,
+  warmFromLinkHeader,
+  type TrackedWarmLink,
+} from './preload-path.js';
 
 const PRELOAD_TTL_MS = 5_000;
 const MAX_PRELOAD_BYTES = 2_000_000;
@@ -41,11 +46,13 @@ export class PreparedRoutePreload {
   private pending: Promise<RawPreloadedPartial | null> | null = null;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
   private listening = true;
+  private readonly warmLinks = new Map<string, TrackedWarmLink>();
 
   constructor(options: PreparedRoutePreloadOptions = {}) {
     this.excludePaths = options.excludePaths ?? [];
     this.onIntent = options.onIntent;
     document.addEventListener('pointermove', this.onPointerMove);
+    document.addEventListener('focusin', this.onFocusIn);
   }
 
   has(requestPath: string): boolean {
@@ -59,6 +66,7 @@ export class PreparedRoutePreload {
     if (!this.listening) return;
     this.listening = false;
     document.removeEventListener('pointermove', this.onPointerMove);
+    document.removeEventListener('focusin', this.onFocusIn);
   }
 
   release(requestPath: string): void {
@@ -77,7 +85,16 @@ export class PreparedRoutePreload {
     this.adoptedPath = null;
     this.adoptedController = null;
     this.pending = null;
+    for (const key of [...this.warmLinks.keys()]) this.releaseWarmLink(key);
   }
+
+  private readonly releaseWarmLink = (key: string): void => {
+    const entry = this.warmLinks.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.warmLinks.delete(key);
+    entry.link.remove();
+  };
 
   async take(
     requestPath: string,
@@ -115,11 +132,14 @@ export class PreparedRoutePreload {
   }
 
   private readonly onPointerMove = (event: PointerEvent): void => {
-    const requestPath = pointerPreloadPath(
-      event,
-      this.basePath,
-      this.excludePaths,
-    );
+    this.scheduleIntent(pointerPreloadPath(event, this.basePath, this.excludePaths));
+  };
+
+  private readonly onFocusIn = (event: FocusEvent): void => {
+    this.scheduleIntent(focusPreloadPath(event, this.basePath, this.excludePaths));
+  };
+
+  private scheduleIntent(requestPath: string | null): void {
     if (
       !requestPath
       || requestPath === this.currentRequestPath
@@ -138,6 +158,8 @@ export class PreparedRoutePreload {
       prependBasePath(requestPath, this.basePath),
       inventory,
       controller,
+      this.warmLinks,
+      this.releaseWarmLink,
     );
     this.pending = pending;
     this.expiryTimer = setTimeout(() => this.expirePending(), PRELOAD_TTL_MS);
@@ -216,6 +238,8 @@ async function fetchRawPartial(
   path: string,
   inventory: string,
   controller: AbortController,
+  warmLinks: Map<string, TrackedWarmLink>,
+  releaseWarmLink: (key: string) => void,
 ): Promise<RawPreloadedPartial | null> {
   const signal = controller.signal;
   try {
@@ -232,6 +256,7 @@ async function fetchRawPartial(
       controller.abort();
       return null;
     }
+    warmFromLinkHeader(response, warmLinks, releaseWarmLink);
     const prepared = contentType.includes('ndjson')
       ? await prepareNdjsonResponse(response, signal)
       : await prepareJsonResponse(response, signal);
