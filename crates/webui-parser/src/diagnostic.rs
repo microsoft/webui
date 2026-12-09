@@ -237,6 +237,10 @@ pub mod codes {
     /// unknown, so the generated `lazy.webui.js` cannot load its code with the
     /// region. Severity: warning.
     pub const LAZY_COMPONENT_WITHOUT_MODULE: &str = "lazy-component-without-module";
+    /// An eager module statically imports a component that only `<if lazy>`
+    /// regions use, silently defeating code-splitting for that component.
+    /// Severity: warning.
+    pub const LAZY_STATIC_IMPORT_DEFEAT: &str = "lazy-static-import-defeat";
     /// A component's module has no path relative to the generated-modules
     /// directory, for example because it is on another Windows drive.
     pub const UNREACHABLE_COMPONENT_MODULE: &str = "unreachable-component-module";

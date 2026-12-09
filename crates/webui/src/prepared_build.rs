@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::{
-    build_protocol_inner, component_assets, invalid_asset_base_option, lazy_report, lazy_scripts,
-    module_preload, projection, source_projection, validate_asset_base, BuildOptions, BuildResult,
-    BuildStats, ComponentAssetFile, GeneratedModule, LazyPackFile, Plugin,
-    ProjectionManifestSource, RawBuildOutput, WebUIError,
+    build_protocol_inner, chunk_groups, component_assets, invalid_asset_base_option, lazy_defeats,
+    lazy_report, lazy_scripts, module_preload, projection, source_projection, validate_asset_base,
+    BuildOptions, BuildResult, BuildStats, ChunkGroup, ComponentAssetFile, GeneratedModule,
+    LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput, WebUIError,
 };
 
 /// A compiled application retained while its generated modules are bundled.
@@ -21,6 +21,7 @@ pub struct PreparedBuild {
     raw: RawBuildOutput,
     lazy_pack_files: Vec<LazyPackFile>,
     lazy_scripts_module: Option<GeneratedModule>,
+    chunk_groups: Vec<ChunkGroup>,
     duration: Duration,
 }
 
@@ -42,21 +43,44 @@ pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError>
     } else {
         webui_handler::lazy_packs::startup_components(&raw.protocol, &options.entry)
     };
+    let modules_dir = options.modules_out.as_deref().unwrap_or(&options.app_dir);
     let lazy_scripts_module = lazy_scripts::resolve(
         &mut lazy_pack_files,
         &lazy_scripts::ScriptSources {
             scripts: &raw.component_scripts,
             mappings: &options.component_modules,
-            modules_dir: options.modules_out.as_deref().unwrap_or(&options.app_dir),
+            modules_dir,
             startup: &startup,
         },
         &mut raw.warnings,
     )?;
+    lazy_defeats::detect_source_defeats(
+        &lazy_defeats::SourceDefeatInput {
+            protocol: &raw.protocol,
+            entry: &options.entry,
+            app_dir: &options.app_dir,
+            modules_dir,
+            packs: &lazy_pack_files,
+            component_scripts: &raw.component_scripts,
+            component_modules: &options.component_modules,
+            module_entry_srcs: &raw.module_entry_srcs,
+        },
+        &mut raw.warnings,
+    );
+    let chunk_groups = chunk_groups::derive_chunk_groups(&chunk_groups::ChunkGroupInput {
+        protocol: &raw.protocol,
+        entry: &options.entry,
+        modules_dir,
+        packs: &lazy_pack_files,
+        component_scripts: &raw.component_scripts,
+        component_modules: &options.component_modules,
+    });
     Ok(PreparedBuild {
         options,
         raw,
         lazy_pack_files,
         lazy_scripts_module,
+        chunk_groups,
         duration: started.elapsed(),
     })
 }
@@ -78,6 +102,13 @@ impl PreparedBuild {
     #[must_use]
     pub fn lazy_pack_files(&self) -> &[LazyPackFile] {
         &self.lazy_pack_files
+    }
+
+    /// Projection-independent route and lazy-pack component chunk groups for
+    /// external bundlers.
+    #[must_use]
+    pub fn chunk_groups(&self) -> &[ChunkGroup] {
+        &self.chunk_groups
     }
 
     /// Atomically publish bundler inputs to `modules_out` (or `app_dir`).
@@ -110,19 +141,22 @@ impl PreparedBuild {
         self.options
             .projection_manifests
             .extend(projection_manifests);
-        apply_projection(&mut self.raw, &self.options)?;
+        apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
         finalize_hydration_reads(&mut self.raw);
         inherit_fragment_state(&mut self.raw);
         self.raw.protocol.asset_base = self.options.asset_base.unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
         let metafile = if self.options.metafile
-            && (self.raw.asset_metafile.is_some() || !self.lazy_pack_files.is_empty())
+            && (self.raw.asset_metafile.is_some()
+                || !self.lazy_pack_files.is_empty()
+                || !self.chunk_groups.is_empty())
         {
             lazy_report::measure(&mut self.lazy_pack_files)?;
             Some(component_assets::render_metafile(
                 self.raw.asset_metafile.as_ref(),
                 &self.lazy_pack_files,
+                &self.chunk_groups,
             )?)
         } else {
             None
@@ -143,6 +177,7 @@ impl PreparedBuild {
             metafile,
             lazy_pack_files: self.lazy_pack_files,
             lazy_scripts_module: self.lazy_scripts_module,
+            chunk_groups: self.chunk_groups,
             component_templates: self.raw.component_templates,
             warnings: self.raw.warnings,
             stats,
@@ -150,7 +185,11 @@ impl PreparedBuild {
     }
 }
 
-fn apply_projection(raw: &mut RawBuildOutput, options: &BuildOptions) -> Result<(), WebUIError> {
+fn apply_projection(
+    raw: &mut RawBuildOutput,
+    options: &BuildOptions,
+    lazy_pack_files: &[LazyPackFile],
+) -> Result<(), WebUIError> {
     if options.plugin != Some(Plugin::WebUI) {
         return if options.projection_manifests.is_empty() {
             Ok(())
@@ -191,6 +230,13 @@ fn apply_projection(raw: &mut RawBuildOutput, options: &BuildOptions) -> Result<
     let mut preloads = module_preload::resolve(&merged.entry_closures, &raw.module_entry_srcs);
     raw.protocol.module_preloads = preloads.hrefs;
     raw.warnings.append(&mut preloads.warnings);
+    lazy_defeats::detect_manifest_defeats(
+        &raw.protocol,
+        &options.entry,
+        lazy_pack_files,
+        &merged,
+        &mut raw.warnings,
+    );
     Ok(())
 }
 

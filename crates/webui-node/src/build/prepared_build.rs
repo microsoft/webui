@@ -5,8 +5,9 @@ use napi::Error;
 use napi_derive::napi;
 
 use super::{
-    build_options, js_build_result, projection_sources, JsBuildOptions, JsBuildResult,
-    JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile, JsProjectionManifest,
+    build_options, js_build_result, js_chunk_group, projection_sources, JsBuildOptions,
+    JsBuildResult, JsChunkGroup, JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile,
+    JsProjectionManifest,
 };
 
 /// Completed client manifests for a retained compilation.
@@ -70,6 +71,19 @@ impl JsPreparedBuild {
             .iter()
             .cloned()
             .map(super::js_lazy_pack_file)
+            .collect())
+    }
+
+    /// Projection-independent route and lazy-pack component chunk groups for
+    /// external bundlers.
+    #[napi(getter)]
+    pub fn chunk_groups(&self) -> napi::Result<Vec<JsChunkGroup>> {
+        Ok(self
+            .active()?
+            .chunk_groups()
+            .iter()
+            .cloned()
+            .map(js_chunk_group)
             .collect())
     }
 

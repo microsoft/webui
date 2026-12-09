@@ -86,8 +86,9 @@ const result = build({
 // result.componentAssetFiles - Array of [filename, ESM content, ...] pairs
 // result.lazyPackFiles - Lazy template packs: { fileName, content, path, region, owner, trigger, hash, bytes, brotliBytes?, scripts, stylesheets }
 // result.lazyScriptsModule - Optional { fileName: "lazy.webui.js", content, declaration: { fileName: "lazy.webui.d.ts", content } } loader for lazy region scripts
-// result.metafile - Optional metafile JSON: esbuild-compatible graph plus lazyPacks
-// result.warnings  - Array of non-fatal build advisory diagnostics
+// result.chunkGroups - Bundler-agnostic route and lazy-pack component groups (also exposed on prepareBuild().chunkGroups)
+// result.metafile - Optional metafile JSON: esbuild-compatible graph plus lazyPacks and chunkGroups
+// result.warnings  - Array of non-fatal build advisory diagnostics (including lazy-static-import-defeat)
 // result.stats     - { durationMs, fragmentCount, componentCount, cssFileCount, protocolSizeBytes, tokenCount }
 ```
 
@@ -147,6 +148,24 @@ for the versioned input contract and retained builds.
 Projected keys are JavaScript `@observable` and `@attr` property names.
 During hydration, an existing SSR host attribute wins over projected `@attr`
 state.
+
+### Route and lazy-pack chunk grouping
+
+Use `@microsoft/webui/chunks.js` (zero native-addon dependency) or
+`@microsoft/webui/build.js` with `prepareBuild().chunkGroups`,
+`build().chunkGroups`, or a parsed `webui build --metafile` JSON to group
+co-loaded route and lazy-pack components in Vite / Rollup / Rolldown without
+crossing `<if lazy>` boundaries:
+
+```js
+import { createManualChunks, createAdvancedChunks } from "@microsoft/webui/chunks.js";
+
+// Vite / Rollup:
+const rollupOutput = { manualChunks: createManualChunks(prepared.chunkGroups) };
+
+// Rolldown / Vite 8:
+const rolldownOutput = { codeSplitting: createAdvancedChunks(prepared.chunkGroups) };
+```
 
 ### `new Protocol(protocol: Buffer, options?: ProtocolOptions)`
 

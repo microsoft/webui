@@ -338,6 +338,13 @@ this.settingsDialog.showModal();
 - Inline bodies do not split their owner's JavaScript. Put expensive behavior
   in independently loadable child components and enable bundler code splitting.
   The integration loads templates and component scripts before rendering.
+- Avoid static value imports of `<if lazy>`-only components from eager modules
+  (use `import type` when only TypeScript types are needed); builds emit a
+  `lazy-static-import-defeat` warning naming the region, component, and
+  importer. For Vite/Rollup/Rolldown multi-route apps, use
+  `createManualChunks()` / `createAdvancedChunks()` from
+  `@microsoft/webui/chunks.js` with `chunkGroups` to coalesce co-loaded route
+  and lazy-pack components without crossing `<if lazy>` boundaries.
 - State remains application-owned; lazy regions never fetch it. Await
   `$whenRendered()` only before using body DOM. Handle activation failures through
   its rejection or the owner's `lazyerror` event; do not silently ignore them.

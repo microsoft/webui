@@ -47,6 +47,8 @@ const HASH_BUFFER_BYTES: usize = 16 * 1024;
 /// One component's exact, validated client projection surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ComponentEntry {
+    pub module: String,
+    pub outputs: Vec<String>,
     pub hydration_keys: Vec<String>,
     pub navigation_keys: Vec<String>,
 }
@@ -209,6 +211,8 @@ fn load_fragment_bytes(path: &Path, bytes: &[u8]) -> Result<ProjectionSnapshot, 
             (
                 tag,
                 ComponentEntry {
+                    module: entry.module,
+                    outputs: entry.outputs,
                     hydration_keys: entry.hydration_keys,
                     navigation_keys: entry.navigation_keys,
                 },
@@ -1089,6 +1093,8 @@ mod tests {
         let merged = BTreeMap::from([(
             "demo-card".to_string(),
             ComponentEntry {
+                module: "demo-card.ts".to_string(),
+                outputs: vec!["dist/index.js".to_string()],
                 hydration_keys: vec!["client".to_string()],
                 navigation_keys: vec!["client".to_string()],
             },

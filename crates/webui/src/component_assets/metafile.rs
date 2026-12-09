@@ -10,13 +10,15 @@ use super::serialize::RenderedOutput;
 use crate::WebUIError;
 
 /// A build metafile: esbuild-compatible `inputs`/`outputs` for component
-/// assets, plus the lazy-region pack report.
+/// assets, plus the lazy-region pack report and route/pack chunk groups.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Metafile<'a> {
     inputs: &'a BTreeMap<String, MetafileInput>,
     outputs: &'a BTreeMap<String, MetafileOutput>,
     lazy_packs: Vec<LazyPackEntry<'a>>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    chunk_groups: &'a [crate::ChunkGroup],
 }
 
 /// The component asset graph half of a build metafile.
@@ -99,11 +101,12 @@ pub(super) fn collect_asset_graph(
     graph
 }
 
-/// Serialize a build metafile from an optional component asset graph and the
-/// build's lazy-region packs, sorted by path.
+/// Serialize a build metafile from an optional component asset graph, the
+/// build's lazy-region packs (sorted by path), and route/pack chunk groups.
 pub(crate) fn render_metafile(
     graph: Option<&AssetGraphMetafile>,
     packs: &[LazyPackFile],
+    chunk_groups: &[crate::ChunkGroup],
 ) -> Result<String, WebUIError> {
     let empty = AssetGraphMetafile::default();
     let graph = graph.unwrap_or(&empty);
@@ -130,6 +133,7 @@ pub(crate) fn render_metafile(
         inputs: &graph.inputs,
         outputs: &graph.outputs,
         lazy_packs,
+        chunk_groups,
     })
     .map_err(|error| {
         WebUIError::Serialization(format!("Failed to serialize the build metafile: {error}"))
@@ -230,4 +234,8 @@ fn component_bytes(protocol: &WebUIProtocol, component: &str) -> usize {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn slice_is_empty<T>(slice: &[T]) -> bool {
+    slice.is_empty()
 }

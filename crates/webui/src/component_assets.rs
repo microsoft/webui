@@ -136,7 +136,7 @@ pub fn render_component_assets(
 ) -> Result<ComponentAssetGraph, WebUIError> {
     let (mut graph, metafile) = render_graph(protocol, entry, roots, emit_metafile)?;
     graph.metafile = metafile
-        .map(|metafile| metafile::render_metafile(Some(&metafile), &[]))
+        .map(|metafile| metafile::render_metafile(Some(&metafile), &[], &[]))
         .transpose()?;
     Ok(graph)
 }
