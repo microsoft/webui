@@ -876,4 +876,76 @@ mod tests {
             .json_equals(right_val.as_state_ref()));
         assert!(!btree.as_state_ref().json_equals(right_val.as_state_ref()));
     }
+
+    #[test]
+    fn hashmap_state_object_visits_entries_in_deterministic_sorted_order() {
+        use std::collections::HashMap;
+
+        // Small maps (stack-sorted fast path, <= 16 entries)
+        let small_keys = ["zeta", "myValue", "my-value", "alpha", "beta"];
+        let mut expected_small = small_keys.to_vec();
+        expected_small.sort_unstable();
+
+        for reverse in [false, true] {
+            let mut str_map: HashMap<&str, usize> = HashMap::new();
+            let mut owned_map: HashMap<String, usize> = HashMap::new();
+            let iter: Box<dyn Iterator<Item = (usize, &&str)>> = if reverse {
+                Box::new(small_keys.iter().enumerate().rev())
+            } else {
+                Box::new(small_keys.iter().enumerate())
+            };
+            for (idx, &key) in iter {
+                str_map.insert(key, idx);
+                owned_map.insert(key.to_string(), idx);
+            }
+
+            for obj in [
+                str_map.as_state_ref().as_object().expect("str map obj"),
+                owned_map.as_state_ref().as_object().expect("owned map obj"),
+            ] {
+                let mut visited = Vec::new();
+                obj.for_each_entry(&mut |k, _| visited.push(k));
+                assert_eq!(visited, expected_small);
+                for (i, &expected_key) in expected_small.iter().enumerate() {
+                    assert_eq!(obj.entry_at(i).map(|(k, _)| k), Some(expected_key));
+                }
+                assert!(obj.entry_at(expected_small.len()).is_none());
+            }
+        }
+
+        // Large maps (heap-sorted path, > 16 entries)
+        let mut large_owned: HashMap<String, usize> = HashMap::new();
+        let mut expected_large = Vec::with_capacity(40);
+        for i in (0..40usize).rev() {
+            let key = format!("k_{i:02}");
+            large_owned.insert(key.clone(), i);
+            expected_large.push(key);
+        }
+        expected_large.sort_unstable();
+
+        let large_str: HashMap<&str, usize> =
+            large_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+
+        for obj in [
+            large_owned.as_state_ref().as_object().expect("large owned"),
+            large_str.as_state_ref().as_object().expect("large str"),
+        ] {
+            let mut visited = Vec::new();
+            obj.for_each_entry(&mut |k, _| visited.push(k.to_string()));
+            assert_eq!(visited, expected_large);
+            assert_eq!(
+                obj.entry_at(0).map(|(k, _)| k),
+                Some(expected_large[0].as_str())
+            );
+            assert_eq!(
+                obj.entry_at(25).map(|(k, _)| k),
+                Some(expected_large[25].as_str())
+            );
+            assert_eq!(
+                obj.entry_at(39).map(|(k, _)| k),
+                Some(expected_large[39].as_str())
+            );
+            assert!(obj.entry_at(40).is_none());
+        }
+    }
 }

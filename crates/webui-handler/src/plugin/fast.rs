@@ -266,5 +266,30 @@ mod tests {
         let expected = render_ref(value.as_state_ref());
         assert_eq!(render_ref(tape.as_state_ref()), expected);
         assert_eq!(render_ref(derived.as_state_ref()), expected);
+
+        // Native HashMap<String, V> and HashMap<&str, V> must also be deterministic
+        // and match BTreeMap sorted order regardless of insertion order or hash seed.
+        let mut btree = std::collections::BTreeMap::new();
+        btree.insert("myValue", "camel");
+        btree.insert("my-value", "kebab");
+        let expected_sorted = render_ref(btree.as_state_ref());
+
+        for trial in 0..8 {
+            let mut hash_str = std::collections::HashMap::new();
+            let mut hash_owned = std::collections::HashMap::new();
+            if trial % 2 == 0 {
+                hash_str.insert("myValue", "camel");
+                hash_str.insert("my-value", "kebab");
+                hash_owned.insert("myValue".to_string(), "camel");
+                hash_owned.insert("my-value".to_string(), "kebab");
+            } else {
+                hash_str.insert("my-value", "kebab");
+                hash_str.insert("myValue", "camel");
+                hash_owned.insert("my-value".to_string(), "kebab");
+                hash_owned.insert("myValue".to_string(), "camel");
+            }
+            assert_eq!(render_ref(hash_str.as_state_ref()), expected_sorted);
+            assert_eq!(render_ref(hash_owned.as_state_ref()), expected_sorted);
+        }
     }
 }

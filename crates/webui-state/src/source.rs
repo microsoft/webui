@@ -1452,6 +1452,99 @@ impl<V: StateSource> StateSource for BTreeMap<String, V> {
     }
 }
 
+const HASHMAP_STACK_SORT_MAX: usize = 16;
+
+fn for_each_sorted_hashmap<'a, K, V, S>(
+    map: &'a HashMap<K, V, S>,
+    key_str: impl Fn(&'a K) -> &'a str,
+    visitor: &mut dyn FnMut(&'a str, StateRef<'a>),
+) where
+    V: StateSource,
+{
+    let len = map.len();
+    if len == 0 {
+        return;
+    }
+    let mut iter = map.iter();
+    let Some((first_k, first_v)) = iter.next() else {
+        return;
+    };
+    if len == 1 {
+        visitor(key_str(first_k), first_v.as_state_ref());
+        return;
+    }
+    if len <= HASHMAP_STACK_SORT_MAX {
+        let mut entries = [(key_str(first_k), first_v); HASHMAP_STACK_SORT_MAX];
+        let mut count = 1usize;
+        for (k, v) in iter {
+            if count < HASHMAP_STACK_SORT_MAX {
+                entries[count] = (key_str(k), v);
+                count += 1;
+            }
+        }
+        let slice = &mut entries[..count];
+        slice.sort_unstable_by_key(|&(k, _)| k);
+        for &(k, v) in slice.iter() {
+            visitor(k, v.as_state_ref());
+        }
+        return;
+    }
+    let mut entries = Vec::with_capacity(len);
+    entries.push((key_str(first_k), first_v));
+    for (k, v) in iter {
+        entries.push((key_str(k), v));
+    }
+    entries.sort_unstable_by_key(|&(k, _)| k);
+    for (k, v) in entries {
+        visitor(k, v.as_state_ref());
+    }
+}
+
+fn sorted_hashmap_entry_at<'a, K, V, S>(
+    map: &'a HashMap<K, V, S>,
+    index: usize,
+    key_str: impl Fn(&'a K) -> &'a str,
+) -> Option<(&'a str, StateRef<'a>)>
+where
+    V: StateSource,
+{
+    let len = map.len();
+    if index >= len {
+        return None;
+    }
+    let mut iter = map.iter();
+    let (first_k, first_v) = iter.next()?;
+    if len == 1 {
+        return Some((key_str(first_k), first_v.as_state_ref()));
+    }
+    if len <= HASHMAP_STACK_SORT_MAX {
+        let mut entries = [(key_str(first_k), first_v); HASHMAP_STACK_SORT_MAX];
+        let mut count = 1usize;
+        for (k, v) in iter {
+            if count < HASHMAP_STACK_SORT_MAX {
+                entries[count] = (key_str(k), v);
+                count += 1;
+            }
+        }
+        let slice = &mut entries[..count];
+        if index >= slice.len() {
+            return None;
+        }
+        let (_, &mut (k, v), _) = slice.select_nth_unstable_by_key(index, |&(k, _)| k);
+        return Some((k, v.as_state_ref()));
+    }
+    let mut entries = Vec::with_capacity(len);
+    entries.push((key_str(first_k), first_v));
+    for (k, v) in iter {
+        entries.push((key_str(k), v));
+    }
+    if index >= entries.len() {
+        return None;
+    }
+    let (_, &mut (k, v), _) = entries.select_nth_unstable_by_key(index, |&(k, _)| k);
+    Some((k, v.as_state_ref()))
+}
+
 impl<V: StateSource, S: BuildHasher> StateObject for HashMap<String, V, S> {
     #[inline]
     fn state_len(&self) -> usize {
@@ -1469,15 +1562,11 @@ impl<V: StateSource, S: BuildHasher> StateObject for HashMap<String, V, S> {
     }
 
     fn state_entry_at(&self, index: usize) -> Option<(&str, StateRef<'_>)> {
-        self.iter()
-            .nth(index)
-            .map(|(k, v)| (k.as_str(), v.as_state_ref()))
+        sorted_hashmap_entry_at(self, index, String::as_str)
     }
 
     fn state_for_each_entry<'a>(&'a self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
-        for (k, v) in self {
-            visitor(k.as_str(), v.as_state_ref());
-        }
+        for_each_sorted_hashmap(self, String::as_str, visitor);
     }
 }
 
@@ -1539,13 +1628,11 @@ impl<V: StateSource, S: BuildHasher> StateObject for HashMap<&str, V, S> {
     }
 
     fn state_entry_at(&self, index: usize) -> Option<(&str, StateRef<'_>)> {
-        self.iter().nth(index).map(|(k, v)| (*k, v.as_state_ref()))
+        sorted_hashmap_entry_at(self, index, |k| *k)
     }
 
     fn state_for_each_entry<'a>(&'a self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
-        for (k, v) in self {
-            visitor(k, v.as_state_ref());
-        }
+        for_each_sorted_hashmap(self, |k| *k, visitor);
     }
 }
 

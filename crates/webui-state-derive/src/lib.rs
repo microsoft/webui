@@ -333,6 +333,39 @@ fn push_path_type_args<'a>(path: &'a Path, stack: &mut Vec<&'a Type>) {
     }
 }
 
+/// Iteratively checks whether `root_ty` references the derived struct itself
+/// (by name or `Self`), which would create a self-recursive `StateSource` trait
+/// obligation in the generated `where` clause.
+fn type_mentions_self(root_ty: &Type, struct_ident: &Ident) -> bool {
+    let mut stack: Vec<&Type> = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        match ty {
+            Type::Path(type_path) => {
+                if let Some(qself) = &type_path.qself {
+                    stack.push(&qself.ty);
+                } else if type_path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == *struct_ident || seg.ident == "Self")
+                {
+                    return true;
+                }
+                push_path_type_args(&type_path.path, &mut stack);
+            }
+            Type::Reference(r) => stack.push(&r.elem),
+            Type::Slice(s) => stack.push(&s.elem),
+            Type::Array(a) => stack.push(&a.elem),
+            Type::Ptr(p) => stack.push(&p.elem),
+            Type::Group(g) => stack.push(&g.elem),
+            Type::Paren(p) => stack.push(&p.elem),
+            Type::Tuple(t) => stack.extend(t.elems.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenStream2, Error> {
     let container = parse_container_attrs(&input.attrs, default_crate_path)?;
     let fields = collect_fields(&input, container.rename_all)?;
@@ -351,14 +384,17 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
 
     let mut generics = input.generics.clone();
     if !type_params.is_empty() {
-        let where_clause = generics.make_where_clause();
+        let mut predicates: Vec<syn::WherePredicate> = Vec::new();
         for field in &fields {
-            if type_mentions_any_param(&field.ty, &type_params) {
+            if type_mentions_any_param(&field.ty, &type_params)
+                && !type_mentions_self(&field.ty, struct_ident)
+            {
                 let field_ty = &field.ty;
-                where_clause
-                    .predicates
-                    .push(parse_quote!(#field_ty: #crate_path::StateSource));
+                predicates.push(parse_quote!(#field_ty: #crate_path::StateSource));
             }
+        }
+        if !predicates.is_empty() {
+            generics.make_where_clause().predicates.extend(predicates);
         }
     }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();

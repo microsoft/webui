@@ -132,3 +132,90 @@ fn derive_webui_state_omits_bounds_on_skipped_generics_and_matches_serde_key_ord
     assert_eq!(obj.entry_at(0).map(|(k, _)| k), Some(expected[0]));
     assert_eq!(obj.entry_at(1).map(|(k, _)| k), Some(expected[1]));
 }
+
+#[derive(WebUIState)]
+struct RecursiveOnly<T> {
+    next: Option<Box<RecursiveOnly<T>>>,
+    #[webui(skip)]
+    _marker: core::marker::PhantomData<T>,
+}
+
+#[derive(WebUIState)]
+struct RecursivePlain<T> {
+    value: T,
+    next: Option<Box<RecursivePlain<T>>>,
+}
+
+#[derive(WebUIState)]
+struct RecursiveValueNode<'a, T, U> {
+    label: &'a str,
+    value: T,
+    next: Option<Box<RecursiveValueNode<'a, T, U>>>,
+    children: Vec<RecursiveValueNode<'a, T, U>>,
+    #[webui(skip)]
+    _meta: U,
+}
+
+#[test]
+fn derive_webui_state_supports_recursive_generic_structs() {
+    // Self-recursive generic struct without requiring T: StateSource when T is skipped.
+    let chain: RecursiveOnly<NonStateMetadata> = RecursiveOnly {
+        next: Some(Box::new(RecursiveOnly {
+            next: None,
+            _marker: core::marker::PhantomData,
+        })),
+        _marker: core::marker::PhantomData,
+    };
+    assert!(find_state_by_dotted_path("next", &chain).is_some());
+    assert!(find_state_by_dotted_path("next.next", &chain).is_some_and(StateRef::is_null));
+
+    let list = RecursivePlain {
+        value: "head",
+        next: Some(Box::new(RecursivePlain {
+            value: "tail",
+            next: None,
+        })),
+    };
+    assert_eq!(
+        find_state_by_dotted_path("next.value", &list).and_then(StateRef::as_str),
+        Some("tail")
+    );
+
+    // Recursive generic struct with both exposed generic field (T) and skipped generic (U).
+    let root = RecursiveValueNode {
+        label: "root",
+        value: 1u64,
+        next: Some(Box::new(RecursiveValueNode {
+            label: "second",
+            value: 2u64,
+            next: None,
+            children: Vec::new(),
+            _meta: NonStateMetadata(20),
+        })),
+        children: vec![RecursiveValueNode {
+            label: "child",
+            value: 3u64,
+            next: None,
+            children: Vec::new(),
+            _meta: NonStateMetadata(30),
+        }],
+        _meta: NonStateMetadata(10),
+    };
+    assert_eq!(root._meta.0, 10);
+    assert_eq!(
+        find_state_by_dotted_path("next.label", &root).and_then(StateRef::as_str),
+        Some("second")
+    );
+    assert_eq!(
+        find_state_by_dotted_path("next.value", &root).and_then(StateRef::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        find_state_by_dotted_path("children.length", &root).and_then(StateRef::as_u64),
+        Some(1)
+    );
+    let as_json = root.as_state_ref().to_value();
+    assert_eq!(as_json["label"], "root");
+    assert_eq!(as_json["next"]["label"], "second");
+    assert_eq!(as_json["children"][0]["value"], 3);
+}
