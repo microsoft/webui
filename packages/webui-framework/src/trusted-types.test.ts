@@ -148,7 +148,7 @@ test('malformed SSR layout fails explicitly before DOM adoption', () => {
   }
   for (const ref of [0, -1, 4, 1.5, 0x80000001]) {
     const meta: TemplateBlockMeta = {
-      h: '<p></p>', l: [3, 1], tx: [[[1, 0], [['label']], 0, ref]],
+      h: '<p></p>', l: [3, 1], tx: [[[1, 0], [0], 0, ref]],
     };
     registerTrustedTemplateBlock(meta);
     assert.throws(() => getTemplateSSRLayout(meta), /Invalid compiled SSR layout/);
@@ -160,7 +160,7 @@ test('compact SSR layout accepts nonzero static successors without materializing
   const f = fixture();
   const meta: TemplateBlockMeta = {
     h: '<div><span></span></div>', l: [3, 3, 1],
-    tx: [[[1, 0], [['label']], 0, 1]],
+    tx: [[[1, 0], [0], 0, 1]],
   };
   registerTrustedTemplateBlock(meta);
   assert.equal(getTemplateSSRLayout(meta), meta.l);

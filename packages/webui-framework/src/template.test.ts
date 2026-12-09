@@ -41,7 +41,7 @@ describe('template registry helpers', () => {
       value: { __webui: { templates: {} } },
     });
     try {
-      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":6,"h":""}', '{"v":8,"h":""}']) {
+      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":6,"h":""}', '{"v":7,"h":""}', '{"v":9,"h":""}']) {
         assert.throws(
           () => prepareAssetTemplateData({ invalid: JSON.parse(json) }),
           /Unsupported template metadata version/,
@@ -65,7 +65,7 @@ describe('template registry helpers', () => {
       value: { __webui: { templates: {} } },
     });
     try {
-      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":2,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":6,"h":""}', '{"v":8,"h":""}']) {
+      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":2,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":6,"h":""}', '{"v":7,"h":""}', '{"v":9,"h":""}']) {
         assert.throws(
           () => registerTemplateData({ invalid: JSON.parse(json) }),
           /Unsupported template metadata version/,
@@ -364,7 +364,7 @@ describe('template registry helpers', () => {
           getElementById(id: string) {
             if (id !== 'webui-data') return null;
             return {
-              textContent: '{"inventory":"0c","state":{"title":"Hello"},"templates":{"greeting":{"v":7,"h":"<p></p>","b":[{"h":"<span></span>"}],"c":[[[[0],["ready"]],0,[0,0]]]}}}',
+              textContent: '{"inventory":"0c","state":{"title":"Hello"},"templates":{"greeting":{"v":8,"h":"<p></p>","b":[{"h":"<span></span>"}],"c":[[[[0],[0]],0,[0,0]]],"p":["ready"]}}}',
               remove() { removed = true; },
             };
           },

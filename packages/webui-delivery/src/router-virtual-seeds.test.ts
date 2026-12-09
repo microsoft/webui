@@ -274,9 +274,9 @@ describe('WebUIRouter initial virtualSeeds cleanup with deferred end-anchored ho
       assert.equal(runtime?.virtualSeeds, undefined, 'router must release window.__webui.virtualSeeds');
 
       // Later activation hydrates the deferred end-anchored host and adopts SSR rows at tail indices 80..81.
-      const blockMeta = { v: 7, h: '<div></div>', l: [0] };
+      const blockMeta = { v: 8, h: '<div></div>', l: [0] };
       const hostMeta = {
-        v: 7,
+        v: 8,
         h: '<div></div>',
         l: [0],
         r: [['chatMessages', 'msg', 0, undefined, 'id']],

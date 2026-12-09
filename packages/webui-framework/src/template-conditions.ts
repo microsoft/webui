@@ -1,7 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import type { CompiledCondition, CompiledConditionFn, ConditionPlan } from './template-types.js';
+import type {
+  CompiledCondition,
+  CompiledConditionFn,
+  ConditionPlan,
+  PathRef,
+} from './template-types.js';
 
 /** Coerce a resolved JSON condition operand using the server's truthiness rules. */
 export function isConditionTruthy(value: unknown): boolean {
@@ -38,7 +43,7 @@ export function evaluateCondition(condition: CompiledCondition, resolve: Resolve
   return evaluateBranches(plan, paths, resolve, scope);
 }
 
-function evaluateBranches(plan: ConditionPlan, paths: string[], resolve: Resolver, scope: unknown): boolean {
+function evaluateBranches(plan: ConditionPlan, paths: readonly PathRef[], resolve: Resolver, scope: unknown): boolean {
   // The compiler emits dependencies in reverse execution order. Each jump
   // points strictly backwards, or to one of the two terminal values.
   let node = plan.length / 5 - 1;
@@ -52,7 +57,7 @@ function evaluateBranches(plan: ConditionPlan, paths: string[], resolve: Resolve
   }
 }
 
-function evaluateTest(plan: ConditionPlan, offset: number, paths: string[], resolve: Resolver, scope: unknown): boolean {
+function evaluateTest(plan: ConditionPlan, offset: number, paths: readonly PathRef[], resolve: Resolver, scope: unknown): boolean {
   const op = plan[offset];
   if (!isTestOp(op)) throw invalidPlan();
   const argument = plan[offset + 2];

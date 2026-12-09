@@ -4,11 +4,14 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { evaluateCondition } from './template-conditions.js';
+import type { PathRef, PathSpec } from './template-types.js';
+
+type CondPath = PathRef | PathSpec;
 
 test('condition plans use scoped values, collection truthiness, and short-circuit branches', () => {
   const scope = { ready: false, items: [], count: 2, limit: 1 };
-  const reads: string[] = [];
-  const resolve = (path: string, value: unknown) => {
+  const reads: CondPath[] = [];
+  const resolve = (path: CondPath, value: unknown) => {
     assert.equal(value, scope);
     reads.push(path);
     return scope[path as keyof typeof scope];
@@ -43,7 +46,7 @@ test('a negated nested disjunction follows the compiler’s short-circuit branch
     [{ visible: false, enabled: false, ready: true }, true, ['visible', 'enabled', 'ready']],
     [{ visible: false, enabled: false, ready: false }, false, ['visible', 'enabled', 'ready']],
   ] as const) {
-    const actualReads: string[] = [];
+    const actualReads: CondPath[] = [];
     assert.equal(evaluateCondition([plan, paths], path => {
       actualReads.push(path);
       return scope[path as keyof typeof scope];
@@ -60,7 +63,7 @@ test('comparison plans select literal and scoped path operands', () => {
   ] as const;
   for (const [i, op] of [1, 2, 3, 4, 5, 6].entries()) {
     for (const [value, expected] of cases) {
-      const resolve = (path: string) => path === 'value' ? value : 2;
+      const resolve = (path: CondPath) => path === 'value' ? value : 2;
       assert.equal(evaluateCondition([[op, 0, 2], ['value']], resolve, undefined), expected[i]);
       assert.equal(evaluateCondition([[op | 8, 0, 1], ['value', 'limit']], resolve, undefined), expected[i]);
     }

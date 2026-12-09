@@ -31,7 +31,7 @@ export function validateTemplateAttributeRoots(meta: TemplateMeta): void {
 
 /** Return true when a compiler-emitted root list contains `root`. */
 export function templateHasRoot(meta: TemplateMeta, root: string): boolean {
-  return meta.tr?.includes(root) ?? false;
+  return !!(meta.dp && Object.hasOwn(meta.dp, root)) || (meta.tr?.includes(root) ?? false);
 }
 
 /** Return true when the compiler owns a dormant TemplateElement host. */

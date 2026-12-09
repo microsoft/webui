@@ -1339,7 +1339,11 @@ mod tests {
 
         let meta = generate_compiled_template("plain-list", html).expect("client ok");
         assert!(!meta.contains("\"vp\":"));
-        assert!(meta.contains(r#""r":[["items","item",0,[1,0],"id"]]"#));
+        assert!(meta.contains(r#""r":[[0,"item",0,[1,0],1]]"#), "{meta}");
+        assert!(
+            meta.contains(r#""p":["items","id",["item","name"]]"#),
+            "{meta}"
+        );
     }
 
     #[test]
@@ -1350,8 +1354,9 @@ mod tests {
         assert!(parser.has_virtual_repeat());
 
         let meta = generate_compiled_template("fixed-list", html).expect("client ok");
+        assert!(meta.contains(r#""r":[[0,"item",0,[1,0],1]]"#), "{meta}");
         assert!(
-            meta.contains(r#""r":[["items","item",0,[1,0],"id"]]"#),
+            meta.contains(r#""p":["items","id",["item","title"]]"#),
             "{meta}"
         );
         assert!(

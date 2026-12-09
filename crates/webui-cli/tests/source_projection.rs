@@ -650,8 +650,8 @@ fn stream_updates_keep_template_keys_out_of_initial_hydration() -> Result<()> {
         .split_once(",2,0,{")
         .context("state-update record")?;
     assert!(checkpoint.contains("\"count\":1"));
-    assert!(!checkpoint.contains("\"plainName\":"));
-    assert!(!checkpoint.contains("\"scriptName\":"));
+    assert!(!checkpoint.contains("\"plainName\":\"Ada\""));
+    assert!(!checkpoint.contains("\"scriptName\":\"Alice\""));
     let (payload, _) = update
         .split_once("]</script>")
         .context("closed update record")?;

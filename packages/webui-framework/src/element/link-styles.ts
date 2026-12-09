@@ -40,10 +40,6 @@ interface SpeculativeStylesheetPreload {
   readonly startedAt: number;
 }
 
-interface ElementBinding {
-  readonly element: Element;
-}
-
 interface InstalledGuard {
   readonly effective: boolean;
   readonly release: () => void;
@@ -505,7 +501,7 @@ export function installTemplateLinkStyles(
   meta: TemplateMeta,
   shadowRoot: ShadowRoot | null,
   stagingRoot: ParentNode,
-  bindings: readonly ElementBinding[],
+  targets: readonly (Node | undefined)[],
   deferredCallbacks?: DeferredContentCallbacks,
 ): boolean {
   if (!shadowRoot) return false;
@@ -516,7 +512,7 @@ export function installTemplateLinkStyles(
   activeStyleMounts.get(root)?.();
   const state = getTemplateLinkStyleState(meta);
   let nativeOnly =
-    hasBoundStylesheetLink(links, bindings) ||
+    hasBoundStylesheetLink(links, targets) ||
     hasEventStylesheetLink(meta, state.descriptors);
   if (
     !nativeOnly &&
@@ -1108,12 +1104,13 @@ function deactivatePromotedLinks(links: readonly HTMLLinkElement[]): void {
 
 function hasBoundStylesheetLink(
   links: readonly HTMLLinkElement[],
-  bindings: readonly ElementBinding[],
+  targets: readonly (Node | undefined)[],
 ): boolean {
-  for (let i = 0; i < bindings.length; i++) {
-    const element = bindings[i].element;
+  for (let i = 0; i < targets.length; i++) {
+    const node = targets[i];
+    if (!node) continue;
     for (let linkIndex = 0; linkIndex < links.length; linkIndex++) {
-      if (element === links[linkIndex]) return true;
+      if (node === links[linkIndex]) return true;
     }
   }
   return false;

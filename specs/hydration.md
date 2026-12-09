@@ -24,7 +24,7 @@ WebUI is built on a hard rule: the server emits HTML, the browser parses HTML, a
 - compiled template metadata (element indices, not selectors),
 - lightweight HTML comment markers around structural blocks and raw HTML ranges,
 - a single pre-order walk pairing the SSR DOM with compiler-owned static topology,
-- a per-component path index so reactive updates touch only the bindings that actually depend on a changed property.
+- build-time per-section dependency maps (`dp`), an interned path-segment table (`p`), and flat per-instance target slot tables so reactive updates touch only the bindings that actually depend on a changed property with zero per-instance index maps.
 
 The rest of this document explains each of those pieces, in the order the runtime executes them.
 
@@ -49,7 +49,7 @@ Compile metadata        Inject SSR markers         existing DOM,
 5. **`$applySSRState` seeds observables.** Backing fields (`_count`, `_title`, ...) are written directly from `window.__webui.state` so reactive bindings observe values that match the painted DOM.
 6. **`$hydrate` walks the DOM once.** One marker-aware pre-order pass numbers the subtree; text, attribute, conditional, repeat, and event bindings then resolve by index. The attribute pass also transfers known complex `:` values. An unupgraded compiled WebUI child holds those values behind a weak key and consumes them after bootstrap but before its own binding walk, without a promise or strong retained element reference.
 7. **Stale markers are removed.** Item markers (`<!--wi-->`) and closing markers (`<!--/wc-->`, `<!--/wr-->`) are deleted; start markers (`<!--wc-->`, `<!--wr-->`) stay as anchors for runtime updates.
-8. **Path index is built lazily on the first reactive change.** Subsequent updates are O(affected bindings).
+8. **Reactive updates dispatch directly through compiled `dp` tables.** No per-instance path-index `Map` is built or invalidated on structural changes; subsequent updates are O(affected bindings).
 
 Compiled client templates strip HTML-namespace `<noscript>` bodies to empty
 `<noscript></noscript>` placeholders (preserving opening-tag attributes, and
@@ -370,16 +370,14 @@ resources deliver the same metadata as JSON.
   "state": { "items": [] },
   "templates": {
     "todo-app": {
+      "v": 8,
       "h": "<div class=\"todo\"><ul></ul></div>",
-      "tx": [],
-      "a": [],
-      "ag": [],
-      "c": [[[[0], ["items.length"]], 0, [[], 0]]],
-      "r": [["items", "item", 1, [[0], 0]]],
-      "eg": [],
+      "p": ["items", ["items", "length"]],
+      "c": [[[[0], [1]], 0, [[], 0]]],
+      "r": [[0, "item", 1, [[0], 0]]],
+      "dp": { "items": [0, 1] },
       "b": [],
-      "sd": 1,
-      "re": []
+      "sd": 1
     }
   }
 }
@@ -389,15 +387,17 @@ resources deliver the same metadata as JSON.
 |---|---|
 | `h` | Static HTML, marker-free, used for client-created cloning. **Never has SSR markers.** |
 | `l` | Pre-order static element shapes, starting with the section root. |
-| `tx` | Text-binding runs, ordered slot + parts, optional raw flag and static successor. |
-| `a` / `ag` | Attribute bindings and the elements they target. |
+| `p` | Deduplicated per-template (or per-lazy-fragment) path-segment table: each entry is either a single-segment `string` (`"title"`) or a pre-split `string[]` (`["item", "name"]`). Text, attribute, condition, and repeat bindings reference entries by integer index so runtime updates perform zero string splitting or prefix slicing. |
+| `tx` | Text-binding runs, ordered slot + parts (strings or integer `p` indices), optional raw flag and static successor. |
+| `a` / `ag` | Attribute bindings (with integer `p` path refs) and the elements they target. |
 | `c` | Conditional blocks with `[condition, blockRef, slot, trigger?]`; a lazy region's trigger is `1` intent, `2` idle, `3` eager, or `4` demand. |
-| `r` | Repeat blocks with `[collection, itemVar, blockRef, slot]`. |
+| `r` | Repeat blocks with `[collectionRef, itemVar, blockRef, slot, keyPathRef?]`. |
+| `dp` | Per-section compiled multi-root dependency map (`Record<string, number[]>`). Maps each unshadowed reactive root key to packed signed slot integers targeting this section's `tx`, `a`, `c`, `r` bindings and negative child-block descent indices (`-1 - k` in reverse document order for LIFO stack push) for nested `<if>`/`<for>` blocks whose descendants read that outer root. |
 | `eg` | Event bindings grouped by event name, with handler argument specs and target paths. |
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
 | `sd` | Shadow DOM configuration when client-created instances attach a shadow root: `1` for a plain open shadow root (using a shared `{ mode: 'open' }` constant), or a pre-compiled `ShadowRootInit` object (`{ mode: 'open', delegatesFocus?, clonable?, serializable?, referenceTarget? }`) passed directly to `attachShadow`. Omitted for Light DOM. |
 | `re` | Root-level host events (attached to the host element; observe events targeted at the host itself plus anything bubbling to it - `composed` is required only to cross a shadow boundary). |
-| `v` | Required format `7`, shared by ordinary components and hostless sections (adds pre-compiled `ShadowRootInit` objects on `sd`; builds on v6 native live-property attribute kinds `4..6`). Missing or different versions are rejected. |
+| `v` | Required format `8`, shared by ordinary components and hostless sections (adds per-section multi-root `dp` dependency maps and interned pre-split `p` path tables, replacing single-root `rp` and inline string path references; builds on v7 `ShadowRootInit` on `sd` and v6 native live-property attribute kinds `4..6`). Missing or different versions are rejected. |
 | `tr`, `ta` | Component-level state roots and corresponding observed attributes. When `tr` is present and `ta` is absent, each uppercase ASCII letter after the first character in a root becomes a hyphen and its lowercase form. Registration validates these roots. The renderer derives names at element definition or when resolving an attribute against refreshed metadata. Irregular and non-ASCII mappings use explicit `ta`. |
 | `d` | Sorted direct ordinary resource dependencies. Absence is empty. Route activation and nested lazy edges are excluded. |
 | `f`, `o` | External section resource identity and owning template. These sections have no component host or DOM mode of their own. |
@@ -489,8 +489,7 @@ capability boundaries, and partial-stream ownership.
 
 ### Condition references
 
-Template metadata version `7` stores conditions as `[plan, paths]`. The compiler interns operand paths
-into `paths`, which also drives the reactive path index. Boolean literals
+Template metadata version `8` stores conditions as `[plan, paths]`, where each entry in `paths` is an integer index into the owning template's `p` path table (local/inline string paths remain supported by unit tests and `VirtualPlanV1` scroll-key conditions). Boolean literals
 (`true` and `false`) do not contribute hydration roots. `[0]` tests the
 truthiness of the first path and `[1]` negates it. A single non-negated comparison
 or constant uses `[op, leftSlot, argument]`. The general form uses flat, five-value
@@ -610,34 +609,38 @@ output until state supplies those roots.
 
 ## Reactive update model
 
-After hydration, every dynamic value is connected to a direct DOM-node reference inside a binding object. There is no virtual DOM, no `querySelector`, and no diffing.
+After hydration, each `TemplateInstance` stores a flat `targets: (Node | undefined)[]`
+slot table of length `tx.length + a.length` (`0..T-1` for text nodes or raw-range
+start comments, `T..T+A-1` for bound elements), plus an optional `raws` array
+allocated only when the section contains raw HTML bindings. All static binding
+metadata (`tx`, `a`, `dp`, `p`) stays shared on the compiled `TemplateBlockMeta`
+rather than being copied into per-binding runtime wrapper objects. There is no
+virtual DOM, no `querySelector`, and no diffing.
 
-### Path index
+### Compiled dependency maps (`dp`) and flat slot dispatch
 
-`$buildPathIndex` runs lazily on the first path-specific update. The compiler
-emits a shared root name in `rp` only when every text and attribute binding depends
-on that root. Constant-only bindings and structural sections do not
-qualify. The browser checks that root against the host's reactive surface, then
-retains the shared root name instead of constructing a per-instance map.
-Older metadata without the proof uses the general index; authored non-observable
-members still use wildcard buckets.
-Live bindings and repeat scopes remain instance-owned. Multi-root sections,
-structural sections, and wildcard dependencies use instance
-buckets grouped by the observable property names they depend on:
+The compiler computes a per-section dependency map `dp` via an iterative
+bottom-up / top-down fixed point across the component's block graph (respecting
+`<for>` item-variable shadowing, recursive named `<for>` loops, empty SSR
+text-only `<if>` bodies, and virtual repeat scroll-key/plan roots):
 
-```text
-'count'  → { texts: [t1, t2], attrs: [], conds: [c1], repeats: [] }
-'title'  → { texts: [t3],     attrs: [a1], conds: [], repeats: [] }
-'*'      → { texts: [...],    attrs: [...], conds: [...], repeats: [...] }   // volatile/computed
-```
+- `0 .. T-1`: text slot `s` (`instance.targets[s]`)
+- `T .. T+A-1`: attribute slot `s - T` (`instance.targets[s]`)
+- `T+A .. T+A+C-1`: conditional `ci = s - (T+A)` (toggle only)
+- `T+A+C .. T+A+2*C-1`: conditional `ci = s - (T+A+C)` (toggle, and descend into `c.instance` if it remained the same mounted instance)
+- `T+A+2*C .. T+A+2*C+R-1`: repeat `ri = s - (T+A+2*C)` (reconcile collection or virtual plan)
+- `s < 0`: pure child-block descent (`k = ~s`: `0..C-1` active conditionals, `C..C+R-1` active repeat item instances), emitted in reverse document order so LIFO stack pushes visit children in forward document order with no 32-child limit.
 
-The wildcard (`'*'`) bucket holds bindings whose expressions reference a path the framework cannot pre-classify (typically computed getters). They run on every flush.
+Empty SSR text-only conditionals (`c.instance === undefined` with `block.h === ''`)
+remain reachable through their negative child-descent slot until their first
+reconciliation resolves them to an instance or `null`.
 
-Each binding appears once within each dependency-root bucket, even when several
-paths in its expression share that root. Distinct bindings and repeat scopes
-retain source order. A binding depending on multiple roots remains in each
-root's bucket; deduplication does not merge dirty paths or suppress descendant
-conditional updates.
+Authored non-observable roots (such as computed getters) are discovered lazily
+once per host from `Object.keys(meta.dp)` and cached on the host as wildcard
+roots (`$wc`), rather than building a per-instance `Map` across all live
+bindings. Authored member lookup caches each constructor's prototype member
+names once in a `WeakMap<Function, ReadonlySet<string>>` so repeated state
+reads do not walk the prototype chain.
 
 ### Update flow
 
@@ -645,10 +648,12 @@ conditional updates.
 this.count = 5
   → @observable setter writes _count, requests an update for 'count'
   → the scheduler queues 'count' on $dirtyPaths and schedules a microtask
-  → rendering walks $dirtyPaths once, looking each path up in $pathIndex
-  → for each entry, walks only that subset of bindings
-  → wildcard bindings run once per flush (not per dirty path)
-  → DOM is patched via direct .textContent / setAttribute / etc.
+  → flush walks $dirtyPaths once (plus any cached wildcard roots once per flush)
+  → iterative dispatch reads instance.meta.dp[root] directly:
+      - patches local text/attr slots via instance.targets[slot]
+      - toggles affected conditionals / reconciles affected repeats
+      - pushes only active child instances whose negative descent slot appears in dp[root]
+  → DOM is patched via direct .data / setAttribute / live property writes
 ```
 
 Updates are coalesced via `queueMicrotask`. Multiple synchronous setter calls inside a single tick produce one DOM pass.
@@ -657,15 +662,12 @@ to a set. The current batch is detached before applying it, so reentrant writes
 form a subsequent batch. A failed binding preserves only unprocessed paths and
 new writes, not an automatic retry of the failing path.
 
-The public `$whenRendered()` completion boundary waits for the finite affected
-rendering batch, including activated lazy regions and affected descendants.
-Internal synchronous flushing remains private to framework coordination.
-
 ### Why this is fast
 
-- `$pathIndex.get(name)` is an O(1) `Map` lookup.
-- Each binding holds a direct `Text`/`Element` reference resolved during hydration. No selectors run on update.
-- Skipping unrelated bindings means a 200-binding component pays the cost of the 3 bindings that actually depend on `count`.
+- `meta.dp[root]` is an O(1) static lookup shared across every instance of the component.
+- Structural changes (`<if>` toggle, `<for>` insert/remove) never invalidate or rebuild any per-instance dependency index (`$changeStructure()` is O(1)).
+- Flat `instance.targets[slot]` eliminates per-binding JS wrapper objects, cutting JS heap and GC work on large lists and wide component trees.
+- Pre-split `meta.p` path arrays let `dotWalk` traverse dotted paths with zero `indexOf('.')` or `slice()` allocations.
 - Single-path dirty tracking needs no collection allocation.
 
 ---
@@ -936,7 +938,7 @@ in the interactivity guide.
 - Per-component lifecycle: instrument `connectedCallback` / `disconnectedCallback` on a subclass.
 - Marker layout: View Source on the SSR HTML. Repeat, conditional, and numbered raw-HTML ranges need matching end markers; mismatches almost always indicate a handler-plugin bug.
 - "Template metadata not found": `window.__webui.templates` was not populated from `#webui-data` or partial-response template registration. Check the build output.
-- A binding that does not update: confirm the property is `@observable` (not just a class field) and the path appears in the template. Check `$pathIndex` after the first update if you can attach a debugger.
+- A binding that does not update: confirm the property is `@observable` (not just a class field) and the path appears in the template. Check `meta.dp` and the instance's `targets` array if you can attach a debugger.
 
 ---
 

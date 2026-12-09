@@ -22,6 +22,14 @@ interface RepeatBenchResult {
   clearMs: number;
 }
 
+interface LargeRepeatBenchResult {
+  baseCount: number;
+  iterations: number;
+  mountMs: number;
+  insertPlusSiblingMs: number;
+  perIterationMs: number;
+}
+
 test.describe('bench fixture', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/bench/fixture.html');
@@ -93,5 +101,34 @@ test.describe('bench fixture', () => {
     expect(result.updateIterations).toBe(200);
     expect(result.updateMs).toBeGreaterThan(0);
     expect(result.updatePerIterationMs).toBeGreaterThan(0);
+  });
+
+  test('measures 1,000-item repeat single-row insert + sibling prop update performance', async ({ page }) => {
+    await page.locator('test-bench-large-repeat .run-large-repeat').click();
+
+    await page.waitForFunction(
+      () =>
+        (window as unknown as Record<string, unknown>).__largeRepeatBenchResult !=
+        null,
+    );
+
+    const result = await page.evaluate(
+      () =>
+        (window as unknown as Record<string, unknown>)
+          .__largeRepeatBenchResult as LargeRepeatBenchResult,
+    );
+
+    console.log('\n=== WebUI Framework 1,000-Item Insert + Sibling Prop Benchmark ===');
+    console.log(`Base items: ${result.baseCount} (7 bindings/row)`);
+    console.log(`Iterations: ${result.iterations}`);
+    console.log(`Mount 1,000 rows:          ${result.mountMs}ms`);
+    console.log(`Insert 1 row + sibling:    ${result.insertPlusSiblingMs}ms total, ${result.perIterationMs}ms/iteration`);
+    console.log('==================================================================\n');
+
+    expect(result.baseCount).toBe(1_000);
+    expect(result.iterations).toBe(50);
+    expect(result.mountMs).toBeGreaterThan(0);
+    expect(result.insertPlusSiblingMs).toBeGreaterThan(0);
+    await expect(page.locator('test-bench-large-repeat .header')).toHaveText('tick-49');
   });
 });

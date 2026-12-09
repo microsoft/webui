@@ -59,20 +59,20 @@ describe('Link stylesheet scanning', () => {
 
   test('finds author styles in any template block', () => {
     assert.equal(
-      templateMayContainAuthorStyles({ v: 7, h: '<p class="card">Ready</p>' }),
+      templateMayContainAuthorStyles({ v: 8, h: '<p class="card">Ready</p>' }),
       false,
     );
     assert.equal(
-      templateMayContainAuthorStyles({ v: 7, h: '<style-card></style-card><link-card></link-card>' }),
+      templateMayContainAuthorStyles({ v: 8, h: '<style-card></style-card><link-card></link-card>' }),
       false,
     );
     assert.equal(
-      templateMayContainAuthorStyles({ v: 7, h: '<STYLE>.a{}</STYLE><p></p>' }),
+      templateMayContainAuthorStyles({ v: 8, h: '<STYLE>.a{}</STYLE><p></p>' }),
       true,
     );
     assert.equal(
       templateMayContainAuthorStyles({
-        v: 7,
+        v: 8,
         h: '<p></p>',
         b: [{ h: '<span></span>' }, { h: '<link rel="stylesheet" href="x.css">' }],
       }),
@@ -454,7 +454,7 @@ describe('Speculative stylesheet preload priority', () => {
 
   /** A template whose only stylesheet is `href`. */
   function linked(href: string): TemplateMeta {
-    return { v: 7, h: `<link rel="stylesheet" href="${href}"><p></p>` };
+    return { v: 8, h: `<link rel="stylesheet" href="${href}"><p></p>` };
   }
 
   test('after the window loads, templates a speculative lazy load registers preload their stylesheets at low priority', async (context) => {
@@ -483,7 +483,7 @@ describe('Speculative stylesheet preload priority', () => {
       const speculative = linked('owned.css');
       const declared = linked('declared.css');
       const mounted = linked('mounted.css');
-      const plain: TemplateMeta = { v: 7, h: '<p></p>' };
+      const plain: TemplateMeta = { v: 8, h: '<p></p>' };
       for (const meta of [speculative, declared, mounted, plain]) speculativeTemplates.add(meta);
       assert.equal(prepareRegisteredLinkStyles({ 'owned-card': speculative, 'plain-card': plain }), undefined);
       assert.equal(prepareTemplateLinkStyles(declared), undefined);
@@ -664,7 +664,7 @@ describe('Link visibility guard completion contract', () => {
   test('installTemplateLinkStyles reports guarded/settled lifecycle when effective shadow guard is active', () => {
     const guards: Array<{ removed: boolean }> = [];
     const link = createMockLink('https://example.test/tpl.css', false);
-    const meta: TemplateMeta = { v: 7, h: '<p>No preload needed</p>' };
+    const meta: TemplateMeta = { v: 8, h: '<p>No preload needed</p>' };
     const host = { localName: 'test-tpl' } as unknown as HTMLElement;
     const root = {
       adoptedStyleSheets: [],

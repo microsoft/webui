@@ -81,7 +81,7 @@ function owner(tag: string, regions: [ordinal: number, trigger: LazyTrigger, pat
   const lp: Record<string, string> = {};
   for (const [ordinal] of regions) lp[region(tag, ordinal)] = pack(tag, ordinal);
   return {
-    v: 7,
+    v: 8,
     h: '',
     c: regions.map(([ordinal, trigger, paths]) => condition(region(tag, ordinal), trigger, paths)),
     lp,
@@ -191,11 +191,11 @@ test('a compiled event binding passes its string literal to $prefetch', () => {
   const button = new class extends EventTarget {
     nodeType = 1;
   };
-  const instance: TemplateInstance = { container: null, nodes: [], texts: [], attrs: [], conds: [], repeats: [] };
+  const instance: TemplateInstance = { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [] };
   (host as unknown as {
     $finalize(instance: TemplateInstance, meta: TemplateMeta, elements: readonly unknown[]): void;
   }).$finalize(instance, {
-    v: 7,
+    v: 8,
     h: '<button></button>',
     eg: [
       ['pointerenter', [['$prefetch', [['s', 'settingsOpen']], 1]]],
@@ -233,9 +233,9 @@ test('shared direct dispatch preserves its owner and zero through five arguments
   };
   for (let count = 0; count <= 5; count++) {
     const args: CompiledEventArgs = Array.from({ length: count }, (_, index) => ['n', index]);
-    const instance: TemplateInstance = { container: null, nodes: [], texts: [], attrs: [], conds: [], repeats: [] };
+    const instance: TemplateInstance = { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [] };
     interactive.$finalize(instance, {
-      v: 7, h: '', eg: [['click', [['capture', args, 1]]]],
+      v: 8, h: '', eg: [['click', [['capture', args, 1]]]],
     }, [undefined, button]);
     button.dispatchEvent(new Event('click'));
     assert.equal(receivers[count], host);
@@ -253,12 +253,12 @@ test('only removable views retain ref cleanup, including hostless fragment roots
     $finalize(instance: TemplateInstance, meta: TemplateBlockMeta, elements: readonly Node[]): void;
   };
   const wire = (meta: TemplateBlockMeta): TemplateInstance => {
-    const instance = { texts: [], attrs: [], conds: [], repeats: [] } as unknown as TemplateInstance;
+    const instance = { meta, targets: [], conds: [], repeats: [] } as unknown as TemplateInstance;
     interactive.$finalize(instance, meta, [node, node]);
     assert.equal(interactive.ref, node);
     return instance;
   };
-  const root: TemplateMeta = { v: 7, h: '', rf: [['ref', 1]] };
+  const root: TemplateMeta = { v: 8, h: '', rf: [['ref', 1]] };
   assert.equal(wire(root).cleanups, undefined, 'Component roots retain their DOM on destroy');
   for (const meta of [{ h: '', rf: root.rf }, { ...root, f: region('ref-lifetime') }]) {
     const instance = wire(meta);

@@ -25,7 +25,7 @@ import { navigationCache, type PartialResponse } from './cache.js';
 test('delivery publishes condition plans unmodified and does not insert a script', t => {
   t.mock.method(document.head, 'appendChild', () => assert.fail('Unexpected script insertion'));
   const tag = 'plan-fixture';
-  const template = { v: 7, h: '', c: [[[[0], ['ready']], 0, [0, 0]]] };
+  const template = { v: 8, h: '', c: [[[[0], ['ready']], 0, [0, 0]]] };
   const original = window.__webuiPrepareTemplates;
   let received: unknown;
   window.__webuiPrepareTemplates = templates => { received = templates[tag]; };

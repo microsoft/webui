@@ -160,11 +160,12 @@ def test_partial_and_component_template_payloads_are_json_bytes(renderer: Render
 
 def test_current_fixture_preserves_exact_template_metadata(renderer: Renderer) -> None:
     expected = {
-        "v": 7,
+        "v": 8,
         "h": '<p class="message"></p>',
         "l": [3, 1],
-        "tx": [[[1, 0], ["Hello, ", ["name"], "!"]]],
-        "rp": "name",
+        "tx": [[[1, 0], ["Hello, ", 0, "!"]]],
+        "dp": {"name": [0]},
+        "p": ["name"],
         "sd": 1,
         "th": 1,
         "tr": ["name"],

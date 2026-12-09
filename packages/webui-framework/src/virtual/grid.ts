@@ -12,7 +12,7 @@
  */
 
 import type { RepeatBinding, RepeatKey, ScopeFrame } from '../element/types.js';
-import type { TemplateBlockMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
+import type { PathSpec, TemplateBlockMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
 import {
   createSpacerElement,
   extractItemKey,
@@ -169,7 +169,7 @@ function hydrateCell(
   globalIdx: number,
   colIdx: number,
   itemVal: unknown,
-  keyPath: string | undefined,
+  keyPath: PathSpec | undefined,
   isAriaGrid: boolean,
   amMask: number,
 ): RenderedRow {
@@ -215,21 +215,24 @@ const gridStrategyImpl: GridStrategy = {
         const sp = el.getAttribute('data-wv-spacer');
         if (sp === 'grid-start' || sp === 'start') fStart = el;
         else if (sp === 'grid-end' || sp === 'end') fEnd = el;
-        else if (isAria && el.hasAttribute('data-wv-row')) {
-          const r = Number(el.getAttribute('data-wv-row'));
-          rowWrappers.set(r, el);
-          const rm: Comment[] = [];
-          for (let ch = el.firstChild; ch; ch = ch.nextSibling) {
-            if (ch.nodeType === 8 && (ch as Comment).data === 'wi') rm.push(ch as Comment);
+        else if (isAria) {
+          const rv = el.getAttribute('data-wv-row');
+          if (rv !== null) {
+            const r = Number(rv);
+            rowWrappers.set(r, el);
+            const rm: Comment[] = [];
+            for (let ch = el.firstChild; ch; ch = ch.nextSibling) {
+              if (ch.nodeType === 8 && (ch as Comment).data === 'wi') rm.push(ch as Comment);
+            }
+            const c0 = Math.max(r * totalCols + colStart, startIdx);
+            for (let k = 0; k < rm.length; k++) {
+              const g = c0 + k;
+              const l = isSparse ? g - startIdx : g;
+              cells.set(g, hydrateCell(host, binding, blockMeta, el, rm[k], k + 1 < rm.length ? rm[k + 1] : null, g, g - r * totalCols, l >= 0 && l < items.length ? items[l] : undefined, keyPath, true, amMask));
+              staleMarkers.push(rm[k]);
+            }
+            styleAriaRow(el, r, colStart, colEnd, cs, rs, plan.sr === 0, colStart * cs, []);
           }
-          const c0 = Math.max(r * totalCols + colStart, startIdx);
-          for (let k = 0; k < rm.length; k++) {
-            const g = c0 + k;
-            const l = isSparse ? g - startIdx : g;
-            cells.set(g, hydrateCell(host, binding, blockMeta, el, rm[k], k + 1 < rm.length ? rm[k + 1] : null, g, g - r * totalCols, l >= 0 && l < items.length ? items[l] : undefined, keyPath, true, amMask));
-            staleMarkers.push(rm[k]);
-          }
-          styleAriaRow(el, r, colStart, colEnd, cs, rs, plan.sr === 0, colStart * cs, []);
         }
       } else if (!isAria && cur.nodeType === 8 && (cur as Comment).data === 'wi') {
         flatMarkers.push(cur as Comment);

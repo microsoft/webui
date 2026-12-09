@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use super::emit_js_string;
+use super::reactive_plan::PathTable;
 use std::fmt::Write as _;
 use webui_protocol::{condition_expr::Expr, ConditionExpr, LogicalOperator, PredicateOperand};
 
@@ -47,6 +48,14 @@ enum Pending<'a> {
 }
 
 pub(super) fn emit(condition: &ConditionExpr, out: &mut String) {
+    emit_with_paths(condition, None, out);
+}
+
+pub(super) fn emit_with_paths(
+    condition: &ConditionExpr,
+    mut paths_table: Option<&mut PathTable>,
+    out: &mut String,
+) {
     let (expr, yes, _) = strip_negation(Some(condition), Target::True, Target::False);
     if let Some(Expr::Identifier(id)) = expr {
         if boolean_literal(&id.value).is_none() {
@@ -55,7 +64,12 @@ pub(super) fn emit(condition: &ConditionExpr, out: &mut String) {
             } else {
                 "[[1],["
             });
-            emit_js_string(&id.value, out);
+            if let Some(table) = paths_table.as_deref_mut() {
+                let idx = table.intern(&id.value);
+                let _ = write!(out, "{idx}");
+            } else {
+                emit_js_string(&id.value, out);
+            }
             out.push_str("]]");
             return;
         }
@@ -130,13 +144,21 @@ pub(super) fn emit(condition: &ConditionExpr, out: &mut String) {
         if index != 0 {
             out.push(',');
         }
-        emit_js_string(path, out);
+        if let Some(table) = paths_table.as_deref_mut() {
+            let idx = table.intern(path);
+            let _ = write!(out, "{idx}");
+        } else {
+            emit_js_string(path, out);
+        }
     }
     out.push_str("]]");
 }
 
 /// Visit condition dependencies in hydration-root order, stopping if the callback returns false.
-pub(super) fn visit_paths(condition: &ConditionExpr, mut visit: impl FnMut(&str) -> bool) -> bool {
+pub(super) fn visit_paths<'a>(
+    condition: &'a ConditionExpr,
+    mut visit: impl FnMut(&'a str) -> bool,
+) -> bool {
     visit_read_paths(condition, |path, _| visit(path))
 }
 

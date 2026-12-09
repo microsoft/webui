@@ -156,9 +156,10 @@ mod tests {
         assert!(output.contains(r#""l":[3,5,1,1]"#), "{output}");
         assert!(!output.contains(r#""s":"#), "{output}");
         assert!(
-            output.contains(r#""tx":[[[1,0],[["a"]],0,1],[[1,1],[["b"]],1,5],[[1,2],[["c"]]]]"#),
+            output.contains(r#""tx":[[[1,0],[0],0,1],[[1,1],[1],1,5],[[1,2],[2]]]"#),
             "{output}"
         );
+        assert!(output.contains(r#""p":["a","b","c"]"#), "{output}");
         Ok(())
     }
 

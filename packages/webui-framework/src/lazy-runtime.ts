@@ -477,9 +477,11 @@ function regions(
  */
 export function prefetchRegions(template: TemplateMeta | undefined, path?: string): void {
   regions(template, (_block, [[, paths], region], url, styles) => {
-    if (path === undefined || paths.some(read => read.startsWith(path) && (read[path.length] ?? '.') === '.')) {
-      prefetch(region as string, url, styles);
-    }
+    if (path === undefined || paths.some(ref => {
+      const spec = typeof ref === 'number' ? template!.p![ref] : ref;
+      const read = typeof spec === 'string' ? spec : spec.join('.');
+      return read.startsWith(path) && (read[path.length] ?? '.') === '.';
+    })) prefetch(region as string, url, styles);
   });
 }
 
