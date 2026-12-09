@@ -72,18 +72,27 @@ function pack(owner: string, ordinal = 0): string {
   return `_webui/packs/${owner}.${ordinal}.json`;
 }
 
-function condition(id: string, trigger: LazyTrigger, paths: string[] = ['open']): CompiledConditionalMeta {
+function condition(id: string, trigger: LazyTrigger, paths: number[] = [0]): CompiledConditionalMeta {
   return [[[0], paths], id, [0, 0], trigger];
 }
 
 /** A component template with lazy regions in its root block. */
 function owner(tag: string, regions: [ordinal: number, trigger: LazyTrigger, paths?: string[]][]): TemplateMeta {
   const lp: Record<string, string> = {};
+  const p: string[] = [];
+  const intern = (path: string): number => {
+    const idx = p.indexOf(path);
+    if (idx >= 0) return idx;
+    p.push(path);
+    return p.length - 1;
+  };
   for (const [ordinal] of regions) lp[region(tag, ordinal)] = pack(tag, ordinal);
   return {
-    v: 7,
+    v: 8,
     h: '',
-    c: regions.map(([ordinal, trigger, paths]) => condition(region(tag, ordinal), trigger, paths)),
+    c: regions.map(([ordinal, trigger, paths = ['open']]) =>
+      condition(region(tag, ordinal), trigger, paths.map(intern))),
+    p,
     lp,
   };
 }
@@ -191,11 +200,11 @@ test('a compiled event binding passes its string literal to $prefetch', () => {
   const button = new class extends EventTarget {
     nodeType = 1;
   };
-  const instance: TemplateInstance = { container: null, nodes: [], texts: [], attrs: [], conds: [], repeats: [] };
+  const instance: TemplateInstance = { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [] };
   (host as unknown as {
     $finalize(instance: TemplateInstance, meta: TemplateMeta, elements: readonly unknown[]): void;
   }).$finalize(instance, {
-    v: 7,
+    v: 8,
     h: '<button></button>',
     eg: [
       ['pointerenter', [['$prefetch', [['s', 'settingsOpen']], 1]]],
@@ -233,9 +242,9 @@ test('shared direct dispatch preserves its owner and zero through five arguments
   };
   for (let count = 0; count <= 5; count++) {
     const args: CompiledEventArgs = Array.from({ length: count }, (_, index) => ['n', index]);
-    const instance: TemplateInstance = { container: null, nodes: [], texts: [], attrs: [], conds: [], repeats: [] };
+    const instance: TemplateInstance = { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [] };
     interactive.$finalize(instance, {
-      v: 7, h: '', eg: [['click', [['capture', args, 1]]]],
+      v: 8, h: '', eg: [['click', [['capture', args, 1]]]],
     }, [undefined, button]);
     button.dispatchEvent(new Event('click'));
     assert.equal(receivers[count], host);
@@ -253,12 +262,12 @@ test('only removable views retain ref cleanup, including hostless fragment roots
     $finalize(instance: TemplateInstance, meta: TemplateBlockMeta, elements: readonly Node[]): void;
   };
   const wire = (meta: TemplateBlockMeta): TemplateInstance => {
-    const instance = { texts: [], attrs: [], conds: [], repeats: [] } as unknown as TemplateInstance;
+    const instance = { meta, targets: [], conds: [], repeats: [] } as unknown as TemplateInstance;
     interactive.$finalize(instance, meta, [node, node]);
     assert.equal(interactive.ref, node);
     return instance;
   };
-  const root: TemplateMeta = { v: 7, h: '', rf: [['ref', 1]] };
+  const root: TemplateMeta = { v: 8, h: '', rf: [['ref', 1]] };
   assert.equal(wire(root).cleanups, undefined, 'Component roots retain their DOM on destroy');
   for (const meta of [{ h: '', rf: root.rf }, { ...root, f: region('ref-lifetime') }]) {
     const instance = wire(meta);
@@ -470,19 +479,13 @@ test('a real gesture during startup prefetches a focused owner at once', async (
   assert.deepEqual(reported, []);
 });
 
-test('warmTemplatePacks warms eager and idle regions at low priority without touching demand or intent', async () => {
+test('warmTemplatePack warms a lazy region at low priority while respecting Save-Data, resident scripts, and released regions', async () => {
   const preloads: [readonly string[], RequestPriority | undefined][] = [];
   const target = browser as unknown as Window;
   target.__webuiPreloadStyles = (hrefs, priority) => { preloads.push([hrefs, priority]); return undefined; };
   try {
-    const meta = owner('route-warm', [[0, 3], [1, 2], [2, 1], [3, 4]]);
-    meta.lc = {
-      [region('route-warm', 0)]: ['eager-route.css'],
-      [region('route-warm', 1)]: ['idle-route.css'],
-      [region('route-warm', 2)]: ['intent-route.css'],
-      [region('route-warm', 3)]: ['demand-route.css'],
-    };
-    runtime.warmTemplatePacks(meta);
+    runtime.warmTemplatePack(region('route-warm', 0), pack('route-warm', 0), ['eager-route.css']);
+    runtime.warmTemplatePack(region('route-warm', 1), pack('route-warm', 1), ['idle-route.css']);
     assert.deepEqual(requests, [
       { url: pack('route-warm', 0), priority: 'low' },
       { url: pack('route-warm', 1), priority: 'low' },
@@ -493,19 +496,19 @@ test('warmTemplatePacks warms eager and idle regions at low priority without tou
     ]);
     await tick();
 
-    // Respect saveData for BOTH eager and idle regions, matching arm() and specs/client-delivery.md.
-    const saved = owner('route-warm-save', [[0, 3], [1, 2]]);
+    // Respect saveData, matching arm() and specs/client-delivery.md.
     const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
       value: { connection: { saveData: true } },
     });
     try {
-      runtime.warmTemplatePacks(saved);
+      runtime.warmTemplatePack(region('route-warm-save', 0), pack('route-warm-save', 0));
+      runtime.warmTemplatePack(region('route-warm-save', 1), pack('route-warm-save', 1));
       assert.deepEqual(
         requests.filter(r => r.url.includes('route-warm-save')),
         [],
-        'Save-Data must suppress both eager and idle speculative warming',
+        'Save-Data must suppress speculative warming',
       );
       await tick();
     } finally {
@@ -513,16 +516,15 @@ test('warmTemplatePacks warms eager and idle regions at low priority without tou
       else Reflect.deleteProperty(globalThis, 'navigator');
     }
 
-    // Resident eager/idle regions skip refetching the pack while still warming unloaded scripts.
+    // Resident regions skip refetching the pack while still warming unloaded scripts.
     const residentId = region('route-warm-resident', 0);
     let residentScriptLoads = 0;
     registerGeneratedLazyScripts(
       { [residentId]: ['warm-resident-child'] },
       { 'warm-resident-child': async () => { residentScriptLoads++; } },
     );
-    (browser.__webui.templates ??= {})[residentId] = { v: 7, f: residentId, o: 'route-warm-resident', h: '' };
-    const residentMeta = owner('route-warm-resident', [[0, 3]]);
-    runtime.warmTemplatePacks(residentMeta);
+    (browser.__webui.templates ??= {})[residentId] = { v: 8, f: residentId, o: 'route-warm-resident', h: '' };
+    runtime.warmTemplatePack(residentId, pack('route-warm-resident', 0));
     await tick();
     assert.equal(residentScriptLoads, 1, 'resident region should still warm unloaded generated scripts');
     assert.deepEqual(
@@ -541,7 +543,7 @@ test('warmTemplatePacks warms eager and idle regions at low priority without tou
         type: 'webui-pack',
         version: 1,
         fragment: releasedId,
-        templates: { [releasedId]: { v: 7, f: releasedId, o: 'route-warm-released', h: '' } },
+        templates: { [releasedId]: { v: 8, f: releasedId, o: 'route-warm-released', h: '' } },
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof fetch;
     try {
@@ -552,13 +554,13 @@ test('warmTemplatePacks warms eager and idle regions at low priority without tou
       runtime.disposed();
       runIdle();
       releasedRequests.length = 0;
-      runtime.warmTemplatePacks(owner('route-warm-released', [[0, 3]]));
+      runtime.warmTemplatePack(releasedId, pack('route-warm-released', 0));
       await tick();
       assert.deepEqual(releasedRequests, [], 'released region must not be refetched');
       assert.equal(
         browser.__webui.templates?.[releasedId],
         undefined,
-        'released region must not be revived by warmTemplatePacks',
+        'released region must not be revived by warmTemplatePack',
       );
     } finally {
       globalThis.fetch = origFetch;

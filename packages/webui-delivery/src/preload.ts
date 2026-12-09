@@ -289,10 +289,6 @@ function warmRouteLazyPacks(
   for (let i = 0; i < roots.length; i++) {
     const meta = (delivered?.[roots[i]] ?? registry?.[roots[i]]) as PreloadTemplateMeta | undefined;
     if (!meta?.lp) continue;
-    if (prefetchLazy) {
-      prefetchLazy(meta);
-      continue;
-    }
     const blocks = meta.b;
     for (let b = -1; b < (blocks?.length ?? 0); b++) {
       const conds = b < 0 ? meta.c : blocks![b].c;
@@ -302,10 +298,14 @@ function warmRouteLazyPacks(
         const trigger = conds[c][3];
         if (typeof region !== 'string' || (trigger !== 3 && trigger !== 2)) continue;
         const url = meta.lp[region];
-        if (!url || registry?.[region]) continue;
+        if (!url) continue;
         const styles = meta.lc?.[region];
-        if (styles?.length) window.__webuiPreloadStyles?.(styles, 'low');
-        appendWarmLink('fetch', resolveAssetUrl(url), warmLinks, releaseWarmLink);
+        if (prefetchLazy) {
+          prefetchLazy(region, url, styles);
+        } else if (!registry?.[region]) {
+          if (styles?.length) window.__webuiPreloadStyles?.(styles, 'low');
+          appendWarmLink('fetch', resolveAssetUrl(url), warmLinks, releaseWarmLink);
+        }
       }
     }
   }

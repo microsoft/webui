@@ -30,12 +30,14 @@ export type {
   CompiledCondition,
   CompiledConditionFn,
   CompiledConditionalMeta,
+  CompiledDepEntry,
+  CompiledDepMap,
   CompiledEventArg,
   CompiledEventArgs,
   CompiledEventBindingMeta,
   CompiledEventGroupMeta,
-  SerializedCompiledCondition,
-  TemplateCondition,
+  PathRef,
+  PathSpec,
   CompiledTextRunMeta,
   TemplateBlockMeta,
   TemplateBlockReference,
@@ -232,8 +234,12 @@ declare global {
       hrefs: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
-    /** Installed by the optional lazy runtime: warm eager/idle lazy packs for a template. */
-    __webuiPrefetchLazy?: (template: unknown) => void;
+    /** Installed by the optional lazy runtime: warm one eager/idle lazy region pack and its scripts. */
+    __webuiPrefetchLazy?: (
+      region: string,
+      url: string,
+      styles?: readonly string[],
+    ) => void;
     __webuiCollectTemplates?: (keep?: readonly string[]) => number;
     __webuiRetainTemplate?: (tag: string) => unknown;
   }

@@ -62,6 +62,17 @@ impl ComponentHostOrigin {
     pub(crate) fn allows_inline_style_sources(self) -> bool {
         matches!(self, Self::ParserProduced { style_source: true })
     }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn allows_buffered_inline_style_sources(self) -> bool {
+        !matches!(
+            self,
+            Self::ParserProduced {
+                style_source: false
+            }
+        )
+    }
 }
 
 #[inline]

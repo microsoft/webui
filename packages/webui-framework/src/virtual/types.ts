@@ -15,6 +15,7 @@ import type {
   TemplateInstance,
 } from '../element/types.js';
 import type {
+  PathSpec,
   TemplateBlockMeta,
   TemplateBlockReference,
   TemplateMeta,
@@ -67,15 +68,13 @@ export const VIRTUAL_BASE_CSS =
 export interface VirtualHostElement extends HTMLElement {
   $meta?: TemplateMeta;
   $root?: TemplateInstance | null;
-  $pathIndex?: Map<string, { texts: unknown[]; attrs: unknown[]; conds: unknown[]; repeats: RepeatBinding[] }> | string | null;
-  $wildcardBindings?: { texts: unknown[]; attrs: unknown[]; conds: unknown[]; repeats: RepeatBinding[] } | null;
-  $hasUnknownScopes?: boolean;
+  $us?: boolean;
   $virtualInstalled?: 1;
   connectedCallback(): void;
   disconnectedCallback(): void;
   $whenRendered(): Promise<void>;
-  $resolveValue(path: string, scope?: ScopeFrame): unknown;
-  $hasStateRoot(path: string, scope?: ScopeFrame): boolean;
+  $resolveValue(path: PathSpec, scope?: ScopeFrame): unknown;
+  $hasStateRoot(path: PathSpec, scope?: ScopeFrame): boolean;
   $block(blockIndex: TemplateBlockReference, fragment?: TemplateMeta): TemplateBlockMeta | undefined;
   $createBlockInstance(
     blockIndex: TemplateBlockReference,
@@ -83,7 +82,8 @@ export interface VirtualHostElement extends HTMLElement {
     parent: TemplateInstance,
     container: ParentNode & Node,
   ): TemplateInstance | null;
-  $updateInstance(bindings: { texts: unknown[]; attrs: unknown[]; conds: unknown[]; repeats: RepeatBinding[] }, requireKnownState?: boolean): void;
+  $updateInstance(instance: TemplateInstance, requireKnownState?: boolean): void;
+  $ur(binding: RepeatBinding): void;
   $removeInstance(instance: TemplateInstance): void;
   $hydrate(
     ssrRoot: Node,
@@ -105,12 +105,9 @@ export interface VirtualHostElement extends HTMLElement {
     repeats: NonNullable<TemplateBlockMeta['r']>,
     context: unknown,
   ): void;
-  $buildPathIndex(): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
   $primeSSRStateForDeferral(): void;
-  $conditionResolver(): (path: string, scope?: unknown) => unknown;
   $observableNames(): Set<string>;
-  $usesTemplateState(root: string): boolean;
   $scrollToIndex(index: number, options?: VirtualScrollToOptions): Promise<boolean>;
   $scrollToKey(key: RepeatKey, options?: VirtualScrollToOptions): Promise<boolean>;
 }
@@ -130,7 +127,7 @@ export interface MeasuredEngine {
     estimate: number,
     prevItems?: readonly unknown[],
     nextItems?: readonly unknown[],
-    keyPath?: string,
+    keyPath?: PathSpec,
   ): void;
   /** Prune departed sparse deviations before spacer writes; returns delta above `anchorIndex`. */
   pruneSparse(keepIndices: { has(index: number): boolean }, anchorIndex: number): number;

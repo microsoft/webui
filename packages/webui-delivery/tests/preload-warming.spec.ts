@@ -160,12 +160,12 @@ async function mountWarmFixture(page: Page, rttMs = 50): Promise<{
     chain: [{ component: 'page-a', path: '/w/a', params: {}, exact: true }],
     templates: {
       'page-a': {
-        v: 7,
+        v: 8,
         h: '<span class="probe">Page A</span><island-probe id="ssr-island"><span>SSR</span></island-probe>',
         l: [4, 0, 2, 0],
       },
       'island-probe': {
-        v: 7,
+        v: 8,
         h: '<span>Island</span>',
         l: [2, 0],
       },
@@ -190,11 +190,13 @@ async function mountWarmFixture(page: Page, rttMs = 50): Promise<{
     chain: [{ component: 'page-b', path: '/w/b', params: {}, exact: true }],
     templates: {
       'page-b': {
-        v: 7,
+        v: 8,
         h: '<span class="probe">Page B</span>',
         tr: ['openPack'],
         ta: ['open-pack'],
-        c: [[[[0], ['openPack']], 'page-b::lazy:@0', [0, 1], 3]],
+        p: ['openPack'],
+        dp: { openPack: [0] },
+        c: [[[[0], [0]], 'page-b::lazy:@0', [0, 1], 3]],
         lp: { 'page-b::lazy:@0': '/w/_webui/packs/page-b.pack.json' },
         lc: { 'page-b::lazy:@0': ['/w/page-b-pack.css'] },
       },
@@ -219,7 +221,7 @@ async function mountWarmFixture(page: Page, rttMs = 50): Promise<{
     required: ['page-b::lazy:@0'],
     templates: {
       'page-b::lazy:@0': {
-        v: 7,
+        v: 8,
         f: 'page-b::lazy:@0',
         o: 'page-b',
         h: '<strong class="pack-probe">Pack ready</strong>',
@@ -242,7 +244,7 @@ async function mountWarmFixture(page: Page, rttMs = 50): Promise<{
     chain: [{ component: 'page-c', path: '/w/c', params: {}, exact: true }],
     templates: {
       'page-c': {
-        v: 7,
+        v: 8,
         h: '<span class="probe">Page C</span>',
       },
     },

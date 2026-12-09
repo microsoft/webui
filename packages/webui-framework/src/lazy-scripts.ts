@@ -48,7 +48,7 @@ export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): vo
 /** Load a region's custom elements; `undefined` when every one is already available. */
 export function loadScripts(region: string): Promise<unknown> | undefined {
   const entry = loaders.get(region);
-  if (!entry) return undefined;
+  if (!entry) return;
   let waits: Promise<unknown>[] | undefined;
   for (const tag of entry[0]) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);

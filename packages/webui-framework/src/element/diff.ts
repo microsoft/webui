@@ -3,6 +3,7 @@
 
 /** Positional and explicit-key reconciliation for `<for>` repeat blocks. */
 
+import type { PathSpec } from '../template-types.js';
 import type {
   RepeatBinding,
   RepeatHost,
@@ -15,20 +16,22 @@ const EMPTY_ITEMS: readonly unknown[] = [];
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-/** Walk a dotted path without building a segment array. When `own` is true, returns whether every segment is an own property (or string `.length`). */
-export function dotWalk(cursor: unknown, path: string, from: number, own?: boolean): unknown {
-  while (from <= path.length) {
-    const dot = path.indexOf('.', from);
-    const segment = path.slice(from, dot < 0 ? undefined : dot);
+/** Walk a dotted path string or pre-split segment array without allocating. When `own` is true, returns whether every segment is an own property (or string `.length`). */
+export function dotWalk(cursor: unknown, path: PathSpec, from: number, own?: boolean): unknown {
+  const isStr = typeof path === 'string';
+  for (const len = path.length; from <= len;) {
+    const dot = isStr ? path.indexOf('.', from) : -1;
+    const segment = isStr ? path.slice(from, dot < 0 ? undefined : dot) : path[from++];
+    const last = isStr ? dot < 0 : from >= len;
     if (cursor == null || typeof cursor !== 'object') {
-      return typeof cursor === 'string' && dot < 0 && segment === 'length'
+      return typeof cursor === 'string' && last && segment === 'length'
         ? (own || utf8Length(cursor))
         : (own ? false : undefined);
     }
     if (own && !Object.hasOwn(cursor, segment)) return false;
     cursor = (cursor as Record<string, unknown>)[segment];
-    if (dot < 0) break;
-    from = dot + 1;
+    if (last) break;
+    if (isStr) from = dot + 1;
   }
   return own || cursor;
 }
@@ -49,7 +52,7 @@ function itemScope(rep: RepeatBinding, item: unknown): ScopeFrame {
 }
 
 /** Allocate keyed scratch state only for explicitly keyed repeats. */
-export function createRepeatKeyState(path: string): RepeatKeyState {
+export function createRepeatKeyState(path: PathSpec): RepeatKeyState {
   return {
     path,
     warned: false,
@@ -169,12 +172,16 @@ export function clearRepeatKeyState(state: RepeatKeyState): void {
   state.map.clear();
 }
 
+export function pathString(path: PathSpec): string {
+  return typeof path === 'string' ? path : path.join('.');
+}
+
 function warnKeyFallback(rep: RepeatBinding, state: RepeatKeyState): void {
   if (state.warned) return;
   state.warned = true;
-  const key = state.path ? `${rep.itemVar}.${state.path}` : rep.itemVar;
+  const keyText = pathString(state.path);
   console.warn(
-    `[webui] repeat "${rep.collection}" produced duplicate or invalid values for child key="${key}"; using positional reconciliation`,
+    `[webui] repeat "${pathString(rep.collection)}" produced duplicate or invalid values for child key="${keyText ? `${rep.itemVar}.${keyText}` : rep.itemVar}"; using positional reconciliation`,
   );
 }
 

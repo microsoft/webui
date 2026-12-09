@@ -41,7 +41,7 @@ describe('template registry helpers', () => {
       value: { __webui: { templates: {} } },
     });
     try {
-      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":6,"h":""}', '{"v":8,"h":""}']) {
+      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":6,"h":""}', '{"v":7,"h":""}', '{"v":9,"h":""}']) {
         assert.throws(
           () => prepareAssetTemplateData({ invalid: JSON.parse(json) }),
           /Unsupported template metadata version/,
@@ -65,7 +65,7 @@ describe('template registry helpers', () => {
       value: { __webui: { templates: {} } },
     });
     try {
-      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":2,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":6,"h":""}', '{"v":8,"h":""}']) {
+      for (const json of ['{"h":""}', '{"v":1,"h":""}', '{"v":2,"h":""}', '{"v":3,"h":""}', '{"v":4,"h":""}', '{"v":5,"h":""}', '{"v":6,"h":""}', '{"v":7,"h":""}', '{"v":9,"h":""}']) {
         assert.throws(
           () => registerTemplateData({ invalid: JSON.parse(json) }),
           /Unsupported template metadata version/,
@@ -115,7 +115,8 @@ describe('template registry helpers', () => {
       v: TEMPLATE_META_VERSION,
       h: '<p></p>',
       b: [{ h: '<span></span>' }],
-      c: [[[fn, ['ready']], 0, [0, 0]]],
+      c: [[[fn, [0]], 0, [0, 0]]],
+      p: ['ready'],
     };
 
     try {
@@ -128,7 +129,7 @@ describe('template registry helpers', () => {
       registerTemplateData({ greeting: template });
       const registered = getTemplate('greeting')!;
       assert.equal((registered.c![0][0][0] as unknown), fn);
-      assert.deepEqual(registered.c![0][0][1], ['ready']);
+      assert.deepEqual(registered.c![0][0][1], [0]);
       assert.equal(window.__webui!.templateFns, undefined);
     } finally {
       if (previousWindow) {
@@ -171,11 +172,12 @@ describe('template registry helpers', () => {
     const template: TemplateMeta = {
       v: TEMPLATE_META_VERSION,
       h: '',
-      c: [[[rootCondition, ['visible']], 0, [0, 0]]],
+      c: [[[rootCondition, [0]], 0, [0, 0]]],
       b: [
-        { h: '', c: [[[childCondition, ['expanded']], 1, [0, 0]]] },
-        { h: '<button></button>', a: [['disabled', 2, [attributeCondition, ['disabled']]]] },
+        { h: '', c: [[[childCondition, [1]], 1, [0, 0]]] },
+        { h: '<button></button>', a: [['disabled', 2, [attributeCondition, [2]]]] },
       ],
+      p: ['visible', 'expanded', 'disabled'],
     };
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
@@ -274,12 +276,13 @@ describe('template registry helpers', () => {
 
   test('getTemplate loads inline condition plans from bootstrapped metadata', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
-    const template = {
+    const template: TemplateMeta = {
       v: TEMPLATE_META_VERSION,
       h: '<p></p>',
       b: [{ h: '<span></span>' }],
-      c: [[[[0], ['ready']], 0, [0, 0]]],
-    } as unknown as TemplateMeta;
+      c: [[[[0], [0]], 0, [0, 0]]],
+      p: ['ready'],
+    };
 
     try {
       Object.defineProperty(globalThis, 'window', {
@@ -314,8 +317,9 @@ describe('template registry helpers', () => {
       v: TEMPLATE_META_VERSION,
       h: '<p></p>',
       b: [{ h: '<span></span>' }],
-      c: [[[[code], ['ready']], 0, [0, 0]]],
-    } as unknown as TemplateMeta);
+      c: [[[[code], [0]], 0, [0, 0]]],
+      p: ['ready'],
+    });
     const first = template(0);
     const second = template(1);
     const late = template(0);
@@ -364,7 +368,7 @@ describe('template registry helpers', () => {
           getElementById(id: string) {
             if (id !== 'webui-data') return null;
             return {
-              textContent: '{"inventory":"0c","state":{"title":"Hello"},"templates":{"greeting":{"v":7,"h":"<p></p>","b":[{"h":"<span></span>"}],"c":[[[[0],["ready"]],0,[0,0]]]}}}',
+              textContent: '{"inventory":"0c","state":{"title":"Hello"},"templates":{"greeting":{"v":8,"h":"<p></p>","b":[{"h":"<span></span>"}],"c":[[[[0],[0]],0,[0,0]]],"p":["ready"]}}}',
               remove() { removed = true; },
             };
           },

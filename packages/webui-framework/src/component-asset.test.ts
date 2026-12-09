@@ -83,7 +83,7 @@ describe('component asset helpers', () => {
   });
 
   test('loads compiler-generated style metadata beside the authored asset', async () => {
-    const template: TemplateMeta = { v: 7, h: '<p>Generated</p>' };
+    const template: TemplateMeta = { v: 8, h: '<p>Generated</p>' };
     const asset = assetObjectModule(componentAsset({ 'generated-card': template }));
     let removed = false;
     const previousWindow = setGlobal('window', { __webui: {} });
@@ -122,7 +122,7 @@ describe('component asset helpers', () => {
   });
 
   test('accepts a bundler-owned asset importer and invokes it once', async () => {
-    const template: TemplateMeta = { v: 7, h: '<p>Bundled</p>' };
+    const template: TemplateMeta = { v: 8, h: '<p>Bundled</p>' };
     let imports = 0;
     const previousWindow = setGlobal('window', { __webui: {} });
     const previousDocument = setGlobal('document', {
@@ -159,7 +159,7 @@ describe('component asset helpers', () => {
   });
 
   test('retries a rejected asset importer on the next preload', async () => {
-    const template: TemplateMeta = { v: 7, h: '<p>Retry asset</p>' };
+    const template: TemplateMeta = { v: 8, h: '<p>Retry asset</p>' };
     let imports = 0;
     const previousWindow = setGlobal('window', { __webui: {} });
     const previousDocument = setGlobal('document', {
@@ -199,7 +199,7 @@ describe('component asset helpers', () => {
   });
 
   test('retries a rejected authored module on the next preload', async () => {
-    const template: TemplateMeta = { v: 7, h: '<p>Retry module</p>' };
+    const template: TemplateMeta = { v: 8, h: '<p>Retry module</p>' };
     let moduleImports = 0;
     const previousWindow = setGlobal('window', { __webui: {} });
     const previousDocument = setGlobal('document', {
@@ -289,8 +289,8 @@ describe('component asset helpers', () => {
         'asset-parent': {
           asset: assetObjectModule({
             ...componentAsset({
-              'asset-parent': { v: 7, h: '<asset-child></asset-child>' },
-              'asset-child': { v: 7, h: '<p>Child</p>' },
+              'asset-parent': { v: 8, h: '<asset-child></asset-child>' },
+              'asset-child': { v: 8, h: '<p>Child</p>' },
             }),
             version: 4,
             componentStyles: {
@@ -324,7 +324,7 @@ describe('component asset helpers', () => {
   });
 
   test('validates the version boundary for componentStyles', () => {
-    const asset = componentAsset({ 'version-card': { v: 7, h: '<p>Version</p>' } });
+    const asset = componentAsset({ 'version-card': { v: 8, h: '<p>Version</p>' } });
     validateAsset(asset);
 
     assert.throws(() => validateAsset({
@@ -367,7 +367,7 @@ describe('component asset helpers', () => {
         'invalid-v3-card': {
           asset: assetObjectModule({
             ...componentAsset({
-              'invalid-v3-card': { v: 7, h: '<p>Must not register</p>' },
+              'invalid-v3-card': { v: 8, h: '<p>Must not register</p>' },
             }),
             version: 4,
             componentStyles: {
@@ -397,7 +397,7 @@ describe('component asset helpers', () => {
 
   test('manifest preload registers templates and installs Module componentStyles with a nonce import map', async () => {
     const appended: ScriptMock[] = [];
-    const template: TemplateMeta = { v: 7, h: '<p>Lazy</p>' };
+    const template: TemplateMeta = { v: 8, h: '<p>Lazy</p>' };
     const previousWindow = setGlobal('window', { __webui: { nonce: 'abc123' } });
     const previousDocument = setGlobal('document', {
       nodeType: 9,
@@ -480,7 +480,7 @@ describe('component asset helpers', () => {
         'invalid-style-card': {
           asset: assetObjectModule({
             ...componentAsset({
-              'invalid-style-card': { v: 7, h: '<p>Invalid style</p>' },
+              'invalid-style-card': { v: 8, h: '<p>Invalid style</p>' },
             }),
             componentStyles: {
               version: 1,
@@ -531,7 +531,7 @@ describe('component asset helpers', () => {
             componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
             templates: {
               'fn-card': {
-                v: 7,
+                v: 8,
                 h: '<!--wc:0--><!--/wc-->',
                 b: [{ h: '<p>Fn</p>' }],
                 c: [[[[0], ['ready']], 0, [0, 0]]]
@@ -579,7 +579,7 @@ describe('component asset helpers', () => {
     try {
       const assets = defineComponentAssets({
         'cached-card': {
-          asset: assetObjectModule(componentAsset({ 'cached-card': { v: 7, h: '<p>Cached</p>' } })),
+          asset: assetObjectModule(componentAsset({ 'cached-card': { v: 8, h: '<p>Cached</p>' } })),
           module: async () => {
             moduleCount += 1;
           },
@@ -639,7 +639,7 @@ describe('component asset helpers', () => {
     try {
       const assets = defineComponentAssets({
         'state-card': {
-          asset: assetObjectModule(componentAsset({ 'state-card': { v: 7, h: '<p>State</p>' } })),
+          asset: assetObjectModule(componentAsset({ 'state-card': { v: 8, h: '<p>State</p>' } })),
           data: () => new Promise(resolve => {
             resolveData = resolve;
           }),
@@ -690,7 +690,7 @@ describe('component asset helpers', () => {
     try {
       const assets = defineComponentAssets({
         'blocking-card': {
-          asset: assetObjectModule(componentAsset({ 'blocking-card': { v: 7, h: '<p>State</p>' } })),
+          asset: assetObjectModule(componentAsset({ 'blocking-card': { v: 8, h: '<p>State</p>' } })),
           data: async () => ({ title: 'Blocking state' }),
         },
       });
@@ -737,7 +737,7 @@ describe('component asset helpers', () => {
     try {
       const assets = defineComponentAssets({
         'timeout-card': {
-          asset: assetObjectModule(componentAsset({ 'timeout-card': { v: 7, h: '<p>State</p>' } })),
+          asset: assetObjectModule(componentAsset({ 'timeout-card': { v: 8, h: '<p>State</p>' } })),
           data: () => new Promise(resolve => {
             resolveData = resolve;
           }),
@@ -764,7 +764,7 @@ describe('component asset helpers', () => {
     const previousWindow = setGlobal('window', {
       __webui: {
         styles: ['already-loaded'],
-        templates: { 'already-loaded': { v: 7, h: '<p>Already loaded</p>' } },
+        templates: { 'already-loaded': { v: 8, h: '<p>Already loaded</p>' } },
       },
     });
     const previousDocument = setGlobal('document', {
@@ -776,7 +776,7 @@ describe('component asset helpers', () => {
 
     try {
       const asset = JSON.stringify(componentAsset({
-        'already-loaded': { v: 7, h: '<p>Already loaded</p>' },
+        'already-loaded': { v: 8, h: '<p>Already loaded</p>' },
       }));
       const assets = defineComponentAssets({
         'already-loaded': {
@@ -977,7 +977,7 @@ describe('component asset helpers', () => {
             }
             }, {
               componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
-              templates: { 'valid-child': { v: 7, h: '<p>Valid</p>' } }
+              templates: { 'valid-child': { v: 8, h: '<p>Valid</p>' } }
             }],
             componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} }
           }`),
@@ -1051,7 +1051,7 @@ describe('component asset helpers', () => {
       },
     });
     const sharedAssetUrl = assetObjectModule(componentAsset({
-      'first-url-panel': { v: 7, h: '<p>First</p>' },
+      'first-url-panel': { v: 8, h: '<p>First</p>' },
     }));
 
     try {
@@ -1092,7 +1092,7 @@ describe('component asset helpers', () => {
 
     const shared = {
       componentStyles: emptyComponentStyles(),
-      templates: { 'shared-detail': { v: 7, h: '<p>Shared</p>' } },
+      templates: { 'shared-detail': { v: 8, h: '<p>Shared</p>' } },
     };
     const rootModule = (root: string) => assetObjectModule({
       type: 'webui-component-asset',
@@ -1101,7 +1101,7 @@ describe('component asset helpers', () => {
       externalComponents: [],
       imports: [shared, {
         componentStyles: emptyComponentStyles(),
-        templates: { [root]: { v: 7, h: '<shared-detail></shared-detail>' } },
+        templates: { [root]: { v: 8, h: '<shared-detail></shared-detail>' } },
       }],
       componentStyles: emptyComponentStyles(),
     });
@@ -1145,7 +1145,7 @@ describe('component asset helpers', () => {
     });
 
     try {
-      const root = componentAsset({ 'generated-root': { v: 7, h: '<p>Generated</p>' } });
+      const root = componentAsset({ 'generated-root': { v: 8, h: '<p>Generated</p>' } });
       const generated = defineComponentAsset(root);
       assert.equal(defineComponentAsset(root), generated);
       const first = generated.preload();
@@ -1185,7 +1185,7 @@ describe('component asset helpers', () => {
     let registrations = 0;
     const asset = {
       ...componentAsset({
-        'generated-retry-root': { v: 7, h: '<missing-generated-entry></missing-generated-entry>' },
+        'generated-retry-root': { v: 8, h: '<missing-generated-entry></missing-generated-entry>' },
       }),
       get externalComponents() {
         registrations += 1;
@@ -1235,7 +1235,7 @@ describe('component asset helpers', () => {
     });
     const asset = {
       ...componentAsset({
-        'generated-style-root': { v: 7, h: '<p>Generated styles</p>' },
+        'generated-style-root': { v: 8, h: '<p>Generated styles</p>' },
       }),
       componentStyles: {
         version: 1,
@@ -1284,7 +1284,7 @@ describe('component asset helpers', () => {
     }, document);
     const asset = {
       ...componentAsset({
-        'generated-conflict-root': { v: 7, h: '<p>Generated conflict</p>' },
+        'generated-conflict-root': { v: 8, h: '<p>Generated conflict</p>' },
       }),
       componentStyles: {
         version: 1,
@@ -1315,7 +1315,7 @@ describe('component asset helpers', () => {
 
   test('generated imports check live style conflicts even for registered templates', async () => {
     const previousWindow = setGlobal('window', {
-      __webui: { templates: { 'existing-import': { v: 7, h: '<p>Existing</p>' } } },
+      __webui: { templates: { 'existing-import': { v: 8, h: '<p>Existing</p>' } } },
     });
     const previousDocument = setGlobal('document', {
       nodeType: 9,
@@ -1329,8 +1329,8 @@ describe('component asset helpers', () => {
         closures: {},
       }, document);
       const asset = componentAsset({
-        'new-generation-root': { v: 7, h: '<existing-import></existing-import>' },
-        'existing-import': { v: 7, h: '<p>New generation</p>' },
+        'new-generation-root': { v: 8, h: '<existing-import></existing-import>' },
+        'existing-import': { v: 8, h: '<p>New generation</p>' },
       });
       asset.imports[1].componentStyles = {
         version: 1, strategy: 'style',
@@ -1350,7 +1350,7 @@ describe('component asset helpers', () => {
   });
 
   test('strict roots reject duplicate imported or external providers', () => {
-    const asset = componentAsset({ 'duplicate-root': { v: 7, h: '<p>Root</p>' } });
+    const asset = componentAsset({ 'duplicate-root': { v: 8, h: '<p>Root</p>' } });
     assert.throws(() => validateAsset({
       ...asset, imports: [asset.imports[0], asset.imports[0]],
     }), /more than one import or external prerequisite/);
@@ -1393,7 +1393,7 @@ describe('component asset helpers', () => {
         },
       }, document);
       const incomplete = {
-        ...componentAsset({ 'incomplete-lazy-card': { v: 7, h: '<entry-card></entry-card>' } }),
+        ...componentAsset({ 'incomplete-lazy-card': { v: 8, h: '<entry-card></entry-card>' } }),
         componentStyles: {
           version: 1,
           strategy: 'style',
@@ -1414,7 +1414,7 @@ describe('component asset helpers', () => {
       );
 
       const asset = {
-        ...componentAsset({ 'lazy-card': { v: 7, h: '<entry-card></entry-card>' } }),
+        ...componentAsset({ 'lazy-card': { v: 8, h: '<entry-card></entry-card>' } }),
         componentStyles: {
           version: 1,
           strategy: 'style',
@@ -1449,7 +1449,7 @@ describe('component asset helpers', () => {
       },
     });
     const root = {
-      ...componentAsset({ 'external-root': { v: 7, h: '<entry-owned></entry-owned>' } }),
+      ...componentAsset({ 'external-root': { v: 8, h: '<entry-owned></entry-owned>' } }),
       externalComponents: ['entry-owned'],
     };
 

@@ -160,7 +160,7 @@ fn verify_inline_css_output(writer: &BenchWriter, progressive: bool) {
 
     assert_eq!(styles, hosts, "{mode}: every Shadow host needs local CSS");
     assert_eq!(sources, expected_sources, "{mode}: style source markers");
-    assert_eq!(nulls, expected_sources, "{mode}: null catalog references");
+    assert_eq!(nulls, resources, "{mode}: null catalog references");
     assert_eq!(
         occurrences(output, r#""kind":"style""#),
         resources,

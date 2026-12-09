@@ -15,9 +15,9 @@ import type {
   ScopeFrame,
   TemplateInstance,
 } from '../element/types.js';
-import { evaluateCondition } from '../template-conditions.js';
-import { TemplateElement } from '../template-element.js';
+import { evalCondition, TemplateElement } from '../template-element.js';
 import type {
+  PathSpec,
   TemplateBlockMeta,
   VirtualFocusRecoveredDetail,
   VirtualPlanV1,
@@ -155,7 +155,7 @@ interface VState extends EventListenerObject {
   ac: number;
   tb?: HTMLTableElement | null;
   th: number;
-  kp?: string;
+  kp?: PathSpec;
   rs: number;
   cs: number;
   vh: number;
@@ -464,7 +464,7 @@ function waitSmoothScroll(
   });
 }
 
-function resolveVal(s: VState, path: string): unknown {
+function resolveVal(s: VState, path: PathSpec): unknown {
   return s.h.$resolveValue(path, s.b.scope);
 }
 
@@ -769,13 +769,13 @@ function mkScope(s: VState, value: unknown, known = true): ScopeFrame {
 function findSticky(s: VState, before: number): number {
   const lim = min(before, s.it.length);
   if (lim <= s.sb && s.si < lim) return (s.sb = lim, s.si);
-  const resolver = s.h.$conditionResolver();
+  const paths = (s.b.owner.fragment ?? s.h.$meta)?.p;
   const probe = mkScope(s, undefined);
   const stop = lim > s.sb ? s.sb : 0;
   let hit = stop ? s.si : -1;
   for (let i = lim - 1; i >= stop; i--) {
     probe.value = s.it[i];
-    if (evaluateCondition(s.p.sk!, resolver, probe)) { hit = i; break; }
+    if (evalCondition(s.h as unknown as TemplateElement, s.p.sk!, probe, paths)) { hit = i; break; }
   }
   return (s.sb = lim, s.si = hit);
 }
@@ -1022,7 +1022,7 @@ function adoptSSR(
 
     const hydrateRow = (g: number, start: Comment, end: Node | null): RenderedRow => {
       const has = hasItem(s, g);
-      if (!has) s.h.$hasUnknownScopes = true;
+      if (!has) s.h.$us = true;
       const val = has ? itemAt(s, g) : undefined;
       const inst = s.h.$hydrate(s.el, blockMeta, mkScope(s, val, has), start, end);
       inst.parent = s.b.owner;
@@ -1249,8 +1249,7 @@ function installVirtualRuntime(): void {
     $hydrate: origHydrate,
     $hydrateRepeats: origHydrateRepeats,
     $wireStructuralSlots: origWireStructural,
-    $updateInstance: origUpdateInstance,
-    $buildPathIndex: origBuildPathIndex,
+    $ur: origUpdateRepeat,
     $disposeInstance: origDisposeInstance,
     $primeSSRStateForDeferral: origPrimeDeferral,
     connectedCallback: origConnected,
@@ -1284,6 +1283,7 @@ function installVirtualRuntime(): void {
       stale: Node[];
     };
     const markers = ctx.index.repeats.length === repeats.length ? ctx.index.repeats : null;
+    const paths = (instance.fragment ?? this.$meta)?.p;
 
     for (let i = 0; i < repeats.length; i++) {
       const plan = plans.find((p) => p.r === i);
@@ -1293,7 +1293,8 @@ function installVirtualRuntime(): void {
         instance.repeats[i] = tmp.repeats[0];
         continue;
       }
-      const [collection, itemVar, blockIndex, , keyPath] = repeats[i];
+      const [collectionRef, itemVar, blockIndex, , keyPathRef] = repeats[i];
+      const collection = paths![collectionRef];
       const marker = markers?.[i] ?? null;
       const bm = this.$block(blockIndex, instance.fragment);
       const anchor = marker?.start ?? this.ownerDocument.createComment('');
@@ -1303,7 +1304,9 @@ function installVirtualRuntime(): void {
         scope: instance.scope, owner: instance, instances: [], synced: true,
         fixed: (plan.fl & FLAG_PURE_FLAT_ROW) !== 0,
       };
-      if (keyPath !== undefined) binding.keyState = createRepeatKeyState(keyPath);
+      if (keyPathRef !== undefined) {
+        binding.keyState = createRepeatKeyState(paths![keyPathRef]);
+      }
       instance.repeats[i] = binding;
 
       if (bm && el.nodeType === 1) {
@@ -1329,42 +1332,13 @@ function installVirtualRuntime(): void {
     return res;
   };
 
-  proto.$updateInstance = function (this: VirtualHostElement, bindings, requireKnown) {
-    const reps = bindings.repeats;
-    let virt: VState[] | undefined;
-    let ord: RepeatBinding[] | undefined;
-    for (let i = 0; i < reps.length; i++) {
-      const r = reps[i];
-      const st = bindingStates.get(r);
-      if (st !== undefined) {
-        if (!virt) { virt = []; ord = reps.slice(0, i); }
-        if (st) virt.push(st);
-      } else if (ord) ord.push(r);
+  proto.$ur = function (this: VirtualHostElement, binding) {
+    const st = bindingStates.get(binding);
+    if (st !== undefined) {
+      if (st) syncData(st);
+      return;
     }
-    if (!virt) { origUpdateInstance.call(this, bindings, requireKnown); return; }
-    origUpdateInstance.call(this, { ...bindings, repeats: ord! }, requireKnown);
-    for (const s of virt) syncData(s);
-  };
-
-  proto.$buildPathIndex = function (this: VirtualHostElement) {
-    origBuildPathIndex.call(this);
-    const states = hostStates.get(this);
-    if (!states?.size || !this.$pathIndex || typeof this.$pathIndex === 'string') return;
-    const idx = this.$pathIndex;
-    const obs = this.$observableNames();
-    const empty = () => ({ texts: [] as unknown[], attrs: [] as unknown[], conds: [] as unknown[], repeats: [] as RepeatBinding[] });
-    for (const s of states) {
-      for (const path of [s.p.ct, s.p.st, s.p.cp, ...(s.p.sk ? s.p.sk[1] : EMPTY)]) {
-        if (typeof path !== 'string') continue;
-        const root = path.split('.', 1)[0];
-        if (root === s.b.itemVar) continue;
-        let b = obs.has(root) || this.$usesTemplateState(root)
-          ? idx.get(root)
-          : (this.$wildcardBindings ??= empty());
-        if (!b) idx.set(root, b = empty());
-        if (!b.repeats.includes(s.b)) b.repeats = [...b.repeats, s.b];
-      }
-    }
+    origUpdateRepeat.call(this, binding);
   };
 
   proto.$disposeInstance = function (this: VirtualHostElement, root, removeNodes, retain) {

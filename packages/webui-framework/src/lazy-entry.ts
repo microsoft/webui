@@ -25,12 +25,11 @@ import {
   prefetchRegions,
   resolve,
   retryFailed,
-  warmTemplatePacks,
+  warmTemplatePack,
   watch,
 } from './lazy-runtime.js';
 import { installRenderTaskRetry, renderWork } from './render-completion.js';
-import { evaluateCondition } from './template-conditions.js';
-import { TemplateElement } from './template-element.js';
+import { evalCondition, TemplateElement } from './template-element.js';
 import { requireComponentStyleRuntime, styleTargetFor } from './element/style-runtime.js';
 import { enableLazyComponentStyles, installLazyComponentStyles } from './element/styles.js';
 import type { CondBinding, TemplateInstance } from './element/types.js';
@@ -67,82 +66,78 @@ declare global {
 
 /** Element internals this runtime extends. */
 interface Host extends HTMLElement {
-  $toggleCond(binding: CondBinding): void;
+  $toggleCond(binding: CondBinding, requireKnown?: boolean, cascade?: boolean): void;
   $meta?: TemplateMeta;
   $changeStructure(removedFrom?: TemplateInstance): void;
-  $conditionResolver(): (path: string, scope?: unknown) => unknown;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
   $mount(...args: unknown[]): void;
   $prefetch(path?: string): void;
 }
 
 const element = TemplateElement.prototype as unknown as Host;
-const toggle = element.$toggleCond;
-const dispose = element.$disposeInstance;
-const mount = element.$mount;
-const change = element.$changeStructure;
+const {
+  $toggleCond: toggle,
+  $disposeInstance: dispose,
+  $mount: mount,
+  $changeStructure: change,
+} = element;
 /** The host whose template is hydrating or mounting. */
 let mounting: Host | undefined;
 
-element.$toggleCond = function (this: Host, c: CondBinding): void {
-  const region = c.blockIndex;
-  if (typeof region !== 'string' || c.instance) {
-    toggle.call(this, c);
-    return;
-  }
-  // A closed region needs its template only once its condition holds.
-  if (!evaluateCondition(c.condition, this.$conditionResolver(), c.scope)) {
-    cancelActivation(this, c);
-    return;
-  }
-  const container = c.anchor?.parentNode ? c.owner.fragment ?? this.$meta : undefined;
-  if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
-    requireComponentStyleRuntime(region, meta, this.ownerDocument)
-      ? installLazyComponentStyles(region, styleTargetFor(this), this)
-      : undefined
-  ))) return;
-  toggle.call(this, c);
-  if (c.instance) opened(region, c);
-};
-
-element.$mount = function (this: Host, ...args: unknown[]): void {
-  const previous = mounting;
-  const associated = joinHydratedMount(this);
-  const previousRender = associated ? renderWork?.enter(this) : undefined;
-  mounting = this;
-  try {
-    mount.apply(this, args);
-  } finally {
-    mounting = previous;
-    if (associated) renderWork?.leave(this, previousRender);
-  }
-  watch(this);
-};
-
-// Conditionals and repeats report each batch of blocks they render after the
-// host mounted; a block may arm intent regions.
-element.$changeStructure = function (this: Host, removedFrom?: TemplateInstance): void {
-  change.call(this, removedFrom);
-  watch(this);
-};
-
-element.$disposeInstance = function (
-  this: Host,
-  root: TemplateInstance,
-  removeNodes: boolean,
-  retainFragments?: boolean,
-): void {
-  disposeActivations(this, root);
-  dispose.call(this, root, removeNodes, retainFragments);
-  disposed();
-};
-
-element.$prefetch = function (this: Host, path?: string): void {
-  prefetchRegions(this.$meta, path);
-};
+Object.assign(element, {
+  $toggleCond(this: Host, c: CondBinding, rk?: boolean, cs?: boolean): void {
+    const region = c.blockIndex;
+    if (typeof region !== 'string' || c.instance) return toggle.call(this, c, rk, cs);
+    const owner = c.owner.fragment ?? this.$meta;
+    // A closed region needs its template only once its condition holds.
+    if (!evalCondition(this as unknown as TemplateElement, c.condition, c.owner.scope, owner?.p)) {
+      return cancelActivation(this, c);
+    }
+    const container = c.anchor?.parentNode ? owner : undefined;
+    if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
+      requireComponentStyleRuntime(region, meta, this.ownerDocument)
+        ? installLazyComponentStyles(region, styleTargetFor(this), this)
+        : undefined
+    ))) return;
+    toggle.call(this, c, rk, cs);
+    if (c.instance) opened(region, c);
+  },
+  $mount(this: Host, ...args: unknown[]): void {
+    const previous = mounting;
+    const associated = joinHydratedMount(this);
+    const previousRender = associated ? renderWork?.enter(this) : undefined;
+    mounting = this;
+    try {
+      mount.apply(this, args);
+    } finally {
+      mounting = previous;
+      if (associated) renderWork?.leave(this, previousRender);
+    }
+    watch(this);
+  },
+  // Conditionals and repeats report each batch of blocks they render after the
+  // host mounted; a block may arm intent regions.
+  $changeStructure(this: Host, removedFrom?: TemplateInstance): void {
+    change.call(this, removedFrom);
+    watch(this);
+  },
+  $disposeInstance(
+    this: Host,
+    root: TemplateInstance,
+    removeNodes: boolean,
+    retainFragments?: boolean,
+  ): void {
+    disposeActivations(this, root);
+    dispose.call(this, root, removeNodes, retainFragments);
+    disposed();
+  },
+  $prefetch(this: Host, path?: string): void {
+    prefetchRegions(this.$meta, path);
+  },
+});
 
 installRenderTaskRetry(retryFailed);
-window.__webuiPrefetchLazy = warmTemplatePacks;
+window.__webuiPrefetchLazy = warmTemplatePack;
 installLazyResolver(resolve, (meta, instance) => {
   // A region body rendered by the server hydrates with its templates but not
   // its scripts, so they load now at activation priority.

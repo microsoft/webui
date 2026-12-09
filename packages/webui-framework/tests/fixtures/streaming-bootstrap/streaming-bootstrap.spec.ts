@@ -203,9 +203,21 @@ test('reuses bundled inline CSS after removing its streamed source hosts', async
       const host = document.createElement('test-stream-bundle');
       host.id = 'client-bundle';
       document.body.appendChild(host);
+      const second = document.createElement('test-stream-bundle');
+      second.id = 'client-bundle-2';
+      document.body.appendChild(second);
     });
     const mounted = page.locator('#client-bundle');
-    await expect(mounted.locator(sheets)).toHaveCount(1);
+    await expect(mounted.locator(sheets)).toHaveCount(0);
+    const adopted = await page.evaluate(() => {
+      const first = document.getElementById('client-bundle')?.shadowRoot?.adoptedStyleSheets;
+      const second = document.getElementById('client-bundle-2')?.shadowRoot?.adoptedStyleSheets;
+      return {
+        firstCount: first?.length ?? 0,
+        shared: Boolean(first?.[0]) && first?.[0] === second?.[0],
+      };
+    });
+    expect(adopted).toEqual({ firstCount: 1, shared: true });
     await expect(mounted.locator('.bundle-probe')).toHaveCSS('background-color', 'rgb(232, 244, 255)');
     await expect(mounted.locator('.bundle-probe')).toHaveCSS('color', 'rgb(20, 66, 114)');
   } finally {

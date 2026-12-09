@@ -3,19 +3,13 @@
 
 import { registerTemplateData } from './template-registry.js';
 import { registerComponentStyleCatalog } from './element/style-catalog.js';
-import { MAX_MARKER_SCAN_NODES, nextWithinRoot } from './streaming-dom.js';
+import { MAX_MARKER_SCAN_NODES } from './streaming-dom.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
 import type {
   BoundaryBootstrap,
   SpanCompletionPayload,
-  StreamedComponentStyles,
 } from './streaming-protocol.js';
-
-function needsInlineSource(resource: StreamedComponentStyles['resources'][string] | undefined):
-  resource is Extract<StreamedComponentStyles['resources'][string], { kind: 'style' }> {
-  return resource?.kind === 'style' && resource.css === null;
-}
 
 /** Register template data and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
@@ -78,48 +72,6 @@ export function applyBoundaryBootstrap(
   }
 }
 
-// Read each promised source only once, before template registration can
-// activate arbitrary roots. Stop at the last source or the range end.
-function resolveInlineStyles(
-  resources: StreamedComponentStyles['resources'],
-  range: HydrationRange | undefined,
-): void {
-  let missing = 0;
-  const ids = Object.keys(resources);
-  for (const id of ids) {
-    if (needsInlineSource(resources[id])) missing++;
-  }
-  if (!missing) return;
-
-  const root = range?.start?.parentNode;
-  const end = range?.end;
-  if (root && end) {
-    let node: Node | null | undefined = range.start?.nextSibling;
-    for (let visited = 0; node && node !== end && visited < MAX_MARKER_SCAN_NODES; visited++) {
-      if (node.nodeName === 'STYLE') {
-        const source = node as HTMLStyleElement;
-        if (source.hasAttribute('data-ws-style')) {
-          const resource = resources[source.getAttribute('data-webui-resource') ?? ''];
-          if (needsInlineSource(resource)) {
-            const css = source.textContent;
-            if (css) {
-              resource.css = css;
-              source.removeAttribute('data-ws-style');
-              if (--missing === 0) return;
-            }
-          }
-        }
-      }
-      node = nextWithinRoot(node, root);
-    }
-    if (node && node !== end) {
-      throw new Error(`[WebUI] Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes in streaming checkpoint`);
-    }
-  }
-  const unresolved = ids.filter(id => needsInlineSource(resources[id]));
-  throw new Error(`[WebUI] Missing inline component stylesheet in streaming checkpoint: ${unresolved.join(', ')}`);
-}
-
 /** Append the entries of one checkpoint's CSS or style delta not seen yet. */
 function appendUniqueStrings(
   target: NonNullable<Window['__webui']>,
@@ -131,5 +83,76 @@ function appendUniqueStrings(
   const cumulative = Array.isArray(existing) ? (existing as string[]) : (target[key] = []);
   for (let i = 0; i < delta.length; i++) {
     if (!cumulative.includes(delta[i])) cumulative.push(delta[i]);
+  }
+}
+
+/**
+ * Fill `{ kind: "style", css: null }` resources in a streaming checkpoint from
+ * inline `<style data-ws-style>` elements rendered inside its range.
+ *
+ * Uses element-only traversal (`firstElementChild`/`nextElementSibling` plus
+ * open Shadow DOM roots) to skip text and comment markers.
+ */
+function resolveInlineStyles(
+  resources: Record<string, { kind: string; css?: string | null }>,
+  range?: HydrationRange,
+): void {
+  let pending = 0;
+  for (const id of Object.keys(resources)) {
+    const resource = resources[id];
+    if (resource?.kind === 'style' && resource.css === null) pending++;
+  }
+  if (pending === 0) return;
+
+  const stack: Element[] = [];
+  let cursor = range?.start?.nextSibling ?? null;
+  const end = range?.end ?? null;
+  while (cursor && cursor !== end) {
+    if (cursor.nodeType === 1) stack.push(cursor as Element);
+    cursor = cursor.nextSibling;
+  }
+
+  let visited = 0;
+  let exhausted = false;
+  while (stack.length > 0 && pending > 0) {
+    if (++visited > MAX_MARKER_SCAN_NODES) {
+      exhausted = true;
+      break;
+    }
+    const el = stack.pop()!;
+    if (el.tagName === 'STYLE' && el.getAttribute('data-ws-style') !== null) {
+      const id = el.getAttribute('data-webui-resource');
+      if (id !== null) {
+        const resource = resources[id];
+        if (resource?.kind === 'style' && resource.css === null) {
+          resource.css = el.textContent ?? '';
+          el.removeAttribute('data-ws-style');
+          pending--;
+          if (pending === 0) break;
+        }
+      }
+    }
+    for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
+      stack.push(child);
+    }
+    const shadow = el.shadowRoot;
+    if (shadow) {
+      for (let child = shadow.firstElementChild; child; child = child.nextElementSibling) {
+        stack.push(child);
+      }
+    }
+  }
+
+  if (pending > 0) {
+    if (exhausted) {
+      throw new Error(
+        `[WebUI] Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes.`,
+      );
+    }
+    const missing = Object.keys(resources)
+      .filter((id) => resources[id]?.kind === 'style' && resources[id]?.css === null);
+    throw new Error(
+      `[WebUI] Missing inline component stylesheet in streaming checkpoint: ${missing.join(', ')}`,
+    );
   }
 }

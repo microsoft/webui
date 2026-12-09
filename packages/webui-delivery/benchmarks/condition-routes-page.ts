@@ -22,8 +22,8 @@ ComparisonPage.define('bench-comparison-page');
 ComparisonRow.define('bench-comparison-row');
 
 const direct: CompiledConditionFn = __BENCH_STATUS__
-  ? (resolve, scope) => resolve('status', scope) == 'active'
-  : (resolve, scope) => (resolve('count', scope) as number) > 0;
+  ? (resolve, scope) => resolve(0, scope) == 'active'
+  : (resolve, scope) => (resolve(0, scope) as number) > 0;
 
 export function prepare(partial: unknown): void {
   if (__BENCH_DIRECT__) {

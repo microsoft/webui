@@ -49,7 +49,11 @@ test.describe('DOM Download + Paint time bench fixture', () => {
           expect(response).not.toBeNull();
           const rawHtml = await response!.text();
           // Inspect only the rendered DOM markup before the embedded JSON template payload.
-          const htmlBeforeDataScript = rawHtml.split('<script type="application/json" id="webui-data">')[0];
+          const dataScriptMarker = '<script type="application/json" id="webui-data">';
+          const [htmlBeforeDataScript, dataScriptTail] = rawHtml.split(dataScriptMarker);
+          const webuiDataJson = dataScriptTail ? dataScriptTail.split('</script>')[0] : '';
+          const rawHtmlBytes = Buffer.byteLength(rawHtml, 'utf8');
+          const webuiDataBytes = Buffer.byteLength(webuiDataJson, 'utf8');
           if (renderMode.mode === 'csr') {
             // Pure CSR: server HTML must contain no pre-rendered feed or card elements.
             expect(htmlBeforeDataScript).not.toContain('<test-paint-feed');
@@ -78,6 +82,7 @@ test.describe('DOM Download + Paint time bench fixture', () => {
 
           console.log(`\n=== WebUI DOM Download + Paint Time (${renderMode.label}: ${variant.label}) ===`);
           console.log(`Repeated components:        ${summary.markedCount}/${summary.expectedCount}`);
+          console.log(`HTML payload:               ${rawHtmlBytes} B (#webui-data: ${webuiDataBytes} B)`);
           console.log(`DOM download (responseEnd): ${summary.responseEndMs.toFixed(2)}ms`);
           console.log(`First Contentful Paint:     ${summary.firstContentfulPaintMs.toFixed(2)}ms`);
           console.log(`First component mark:       ${summary.firstComponentMarkMs.toFixed(2)}ms`);
@@ -181,6 +186,50 @@ test.describe('DOM Download + Paint time bench fixture', () => {
           await expect(
             page.locator('test-paint-feed').locator('test-paint-card').first().locator('.card-summary'),
           ).toHaveText('Binding intact');
+
+          // In SSR inline-style mode, rendered component CSS must not be duplicated
+          // into #webui-data, and a freshly mounted client element must still resolve
+          // its styles from the recovered catalog.
+          if (renderMode.mode === 'ssr' && variant.css === 'style') {
+            expect(webuiDataJson.length).toBeGreaterThan(0);
+            const webuiData = JSON.parse(webuiDataJson) as {
+              componentStyles?: {
+                resources?: Record<string, { kind: string; css: string | null }>;
+              };
+            };
+            const resources = webuiData.componentStyles?.resources ?? {};
+            expect(resources['test-paint-card']).toEqual({ kind: 'style', css: null });
+            for (const resource of Object.values(resources)) {
+              expect(resource).toEqual({ kind: 'style', css: null });
+            }
+            expect(htmlBeforeDataScript).not.toContain('data-ws-style');
+            expect(htmlBeforeDataScript).toContain(
+              'data-webui-resource="test-paint-card" data-webui-strategy="style"',
+            );
+
+            const remountCheck = await page.evaluate(async (expectedDom) => {
+              const host = document.createElement('test-paint-card') as HTMLElement & {
+                cardId?: string;
+                heading?: string;
+                summary?: string;
+                whenRendered?: () => Promise<void>;
+              };
+              host.cardId = 'remount-card';
+              host.heading = 'Remounted Card';
+              host.summary = 'Recovered from inline style';
+              document.body.appendChild(host);
+              if (typeof host.whenRendered === 'function') {
+                await host.whenRendered();
+              }
+              const root: ParentNode | null = expectedDom === 'shadow' ? host.shadowRoot : host;
+              const heading = root?.querySelector('.card-heading') ?? null;
+              const color = heading ? getComputedStyle(heading).color : '';
+              host.remove();
+              return { color };
+            }, variant.dom);
+
+            expect(remountCheck.color).toBe('rgb(31, 35, 40)');
+          }
         });
       }
     });

@@ -272,17 +272,30 @@ use webui::{
 
 let options = RenderOptions::new("index.html", request_path)
     .with_nonce(csp_nonce);
-let request = ServeRequest::new(
+let request = ServeRequest::from_accept(
     options,
-    accepts_json,
+    accept_header,
     inventory_header,
 );
 
-match serve_request(&protocol, &handler, state, &request)? {
-    ServeResponse::Html(html) => send_html(html),
-    ServeResponse::Json(json) => send_json(json),
+let response = serve_request(&protocol, &handler, state, &request)?;
+let content_type = response.content_type();
+match response {
+    ServeResponse::Html(html) => send_html(content_type, html),
+    ServeResponse::Json(json) => send_json(content_type, json),
 }
 ```
+
+`ServeRequest::from_accept` selects `ServeResponse::Json` whenever the client
+accepts `application/json` (`q > 0`) with weight at least as high as HTML
+(including `webui-delivery`'s `ndjson()` header
+`application/x-ndjson, application/json`), while `ServeResponse::content_type()`
+returns `"application/json"` for buffered single-record partials so HTTP
+compression middleware compresses them automatically. For custom endpoints that
+stream genuine multi-record NDJSON partials, use
+`webui::server::partial_content_type(accept_header, true)` to return
+`"application/x-ndjson"` when accepted with highest partial weight and fall back
+to `"application/json"` for JSON-only clients.
 
 For full documents, the helper forwards all render options, including the nonce
 for generated inline scripts. Use a fresh nonce per document and send the same
@@ -656,6 +669,11 @@ component.
 | API | Description |
 |---|---|
 | `ServeRequest::new(render_options, accept_json, inventory_hex)` | Store the complete borrowed render configuration and the client's partial-navigation metadata without a heap allocation |
+| `ServeRequest::from_accept(render_options, accept, inventory_hex)` | Construct a `ServeRequest` by negotiating the incoming HTTP `Accept` header for buffered JSON partials (including `application/x-ndjson, application/json`) |
+| `ServeResponse::content_type()` | Return `"text/html; charset=utf-8"` for HTML documents and `"application/json"` for buffered single-record partials |
+| `webui::server::negotiate_accept(accept, streaming)` | Negotiate `AcceptKind` (`None`, `Html`, `Json`, or `Ndjson`) with RFC 9110 quoted-parameter and wildcard specificity handling |
+| `webui::server::partial_content_type(accept, streaming)` | Negotiate `"application/json"` when accepted for buffered partials, or `"application/x-ndjson"` when `streaming` is `true` and accepted with highest partial weight |
+| `webui::server::accepts_partial(accept)` | Return `true` when an HTTP `Accept` header accepts a buffered JSON partial over HTML |
 | `serve_request(protocol, handler, state, request)` | Inject route parameters, then return either a full `ServeResponse::Html` document rendered with the supplied options or a `ServeResponse::Json` partial |
 | `Protocol::render_partial(state, entry_id, request_path, inventory_hex)` | Consume parsed Rust state and move its selected values into a complete JSON partial without a serialize/reparse cycle |
 | `Protocol::prepare_partial(state, entry_id, request_path, inventory_hex)` | Prepare the same projected response for direct serialization; inspect `is_match()` before sending |

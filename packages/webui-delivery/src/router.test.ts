@@ -265,7 +265,7 @@ describe('WebUIRouter', () => {
       let respond!: (response: Response) => void;
       const response = new Promise<Response>(resolve => { respond = resolve; });
       const requested: string[] = [];
-      const resident = { v: 7, h: '<p>resident</p>' };
+      const resident = { v: 8, h: '<p>resident</p>' };
       globals().__webui!.templates!['x-resident'] = resident;
       globalThis.fetch = async input => {
         requested.push(String(input));
@@ -283,7 +283,7 @@ describe('WebUIRouter', () => {
         const joined = router.ensureLoaded('x-resident', 'x-missing');
         router.gc();
         assert.equal(globals().__webui!.templates!['x-resident'], undefined);
-        respond(Response.json({ templates: { 'x-missing': { v: 7, h: '<p>missing</p>' } }, inventory: '03' }));
+        respond(Response.json({ templates: { 'x-missing': { v: 8, h: '<p>missing</p>' } }, inventory: '03' }));
         await Promise.all([first, joined]);
         assert.equal(requested.length, 1, 'concurrent calls share the missing fetch');
         assert.match(requested[0], /\?t=x-missing&/);
@@ -1700,7 +1700,7 @@ describe('WebUIRouter', () => {
       const fetched: string[] = [];
       const loadedModules: string[] = [];
       const preparedResources: Array<[readonly string[], RequestPriority | undefined]> = [];
-      const prefetchedPacks: unknown[] = [];
+      const prefetchedPacks: Array<[string, string, readonly string[] | undefined]> = [];
       const cached: string[] = [];
       let staticLoaderCalled = false;
 
@@ -1708,16 +1708,23 @@ describe('WebUIRouter', () => {
         preparedResources.push([ids, priority]);
         return undefined;
       };
-      window.__webuiPrefetchLazy = (meta) => {
-        prefetchedPacks.push(meta);
+      window.__webuiPrefetchLazy = (region, url, styles) => {
+        prefetchedPacks.push([region, url, styles]);
       };
 
       const machinesTemplate = {
-        v: 7,
+        v: 8,
         h: '<machine-card></machine-card>',
         d: ['machine-card'],
-        lp: { 'machines-page::lazy:@0': '_webui/packs/machines-page.1234.json' },
-        c: [[[[], []], 'machines-page::lazy:@0', [0, 0], 3]],
+        lp: {
+          'machines-page::lazy:@0': '_webui/packs/machines-page.1234.json',
+          'machines-page::lazy:@1': '_webui/packs/machines-page.demand.json',
+        },
+        lc: { 'machines-page::lazy:@0': ['machines-pack.css'] },
+        c: [
+          [[[], []], 'machines-page::lazy:@0', [0, 0], 3],
+          [[[], []], 'machines-page::lazy:@1', [0, 1], 4],
+        ],
       };
       const loaderPromises = new Map<string, Promise<void>>();
       const loaders: Record<string, () => Promise<unknown>> = {
@@ -1793,7 +1800,11 @@ describe('WebUIRouter', () => {
         assert.equal(preparedResources.length, 1);
         assert.deepEqual(preparedResources[0][0], ['machines-page', 'machine-card']);
         assert.equal(preparedResources[0][1], 'low');
-        assert.deepEqual(prefetchedPacks, [machinesTemplate]);
+        assert.deepEqual(prefetchedPacks, [[
+          'machines-page::lazy:@0',
+          '_webui/packs/machines-page.1234.json',
+          ['machines-pack.css'],
+        ]]);
 
         // Subsequent hover on already-cached path is skipped.
         docListeners.get('pointermove')?.({
@@ -1918,7 +1929,7 @@ describe('WebUIRouter', () => {
           fetchPartial: async (p) => ({
             path: p,
             chain: [{ component: 'route-a', path: '/a', params: {} }],
-            templates: { 'route-a': { v: 7, h: '' } },
+            templates: { 'route-a': { v: 8, h: '' } },
             componentStyles: emptyComponentStyles(),
           }),
         });
@@ -1939,7 +1950,7 @@ describe('WebUIRouter', () => {
 
         // Unrelated template publication (like ensureLoaded) after preload settled must not warm modules.
         winListeners.get('webui:templates-registered')?.({
-          detail: { templates: { 'dialog-only': { v: 7, h: '' } } },
+          detail: { templates: { 'dialog-only': { v: 8, h: '' } } },
         });
         await new Promise(resolve => setImmediate(resolve));
         assert.deepEqual(

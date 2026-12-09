@@ -22,6 +22,7 @@ export interface ComponentStyleRuntime {
   readonly installTemplateLinks: typeof import('./link-styles.js').installTemplateLinkStyles;
   readonly cancelTemplateMount: typeof import('./link-styles.js').cancelTemplateLinkStyleMount;
   readonly observeLinkGuard?: typeof import('./link-styles.js').setLinkGuardHook;
+  readonly captureBeforeRemove?: (nodes: readonly Node[]) => void;
 }
 
 export let componentStyleRuntime: ComponentStyleRuntime | undefined;

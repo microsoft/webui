@@ -64,14 +64,16 @@ const BENCH_DECLARATION_ID = 0;
  * the hydration-mismatch check, so the SSR text need not equal the streamed state.
  */
 export const ISLAND_TEMPLATE = {
-  v: 7,
+  v: 8,
   h: '<span></span><em></em>',
   l: [5, 1, 1],
   tr: ['label', 'note'],
   tx: [
-    [[1, 0], [['label']]],
-    [[2, 0], [['note']]],
+    [[1, 0], [0]],
+    [[2, 0], [1]],
   ],
+  dp: { label: [0], note: [1] },
+  p: ['label', 'note'],
 } as const;
 
 /** Marker layout for a boundary's SSR roots. */

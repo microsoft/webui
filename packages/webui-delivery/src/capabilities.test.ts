@@ -6,7 +6,8 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { WebUIRouter } from './router.js';
 import { ndjson } from './ndjson.js';
-import { startDeferredStream } from './partial-response.js';
+import { hasDeferredStream, startDeferredStream } from './partial-response.js';
+import { jsonTransport } from './transport.js';
 import { navigationCache } from './cache.js';
 import { readJsonPartial } from './partial-json.js';
 import { routeBoundaries } from './boundaries.js';
@@ -98,6 +99,62 @@ test('selecting NDJSON readies the partial decoder without changing commit owner
   assert.ok(internals.deferredReader);
   await internals.deferredReader;
   router.destroy();
+});
+
+test('ndjson transport transparently accepts buffered application/json responses without a deferred reader', async t => {
+  let contentType = 'application/json';
+  let accept = '';
+  t.mock.method(globalThis, 'fetch', async (_input: unknown, options?: RequestInit) => {
+    accept = new Headers(options?.headers).get('accept') ?? '';
+    return new Response(
+      JSON.stringify({ chain: [], templates: {}, path: '/buffered', state: { greeting: 'ok' } }),
+      { headers: { 'content-type': contentType } },
+    );
+  });
+
+  for (const nextContentType of ['application/json', 'application/json; charset=utf-8']) {
+    contentType = nextContentType;
+    accept = '';
+    window.__webui = Object.assign({ inventory: '', nonce: '' }, { templates: {} });
+    const router = new WebUIRouter();
+    router.start({ transport: ndjson() });
+    const internals = router as unknown as PartialRouter;
+    try {
+      const data = await internals.fetchPartial('/buffered') as Parameters<typeof startDeferredStream>[0] & {
+        path?: string;
+        state?: Record<string, unknown>;
+      };
+      assert.ok(data);
+      assert.equal(accept, 'application/x-ndjson, application/json');
+      assert.equal(data.path, '/buffered');
+      assert.deepEqual(data.state, { greeting: 'ok' });
+      assert.equal(hasDeferredStream(data), false);
+      assert.equal(internals.deferredReader, null);
+    } finally {
+      router.destroy();
+    }
+  }
+});
+
+test('jsonTransport accepts application/json and rejects application/x-ndjson', async () => {
+  const signal = new AbortController().signal;
+  const jsonOk = await jsonTransport.read(
+    new Response(JSON.stringify({ chain: [], path: '/ok' }), {
+      headers: { 'content-type': 'application/json' },
+    }),
+    signal,
+  );
+  assert.deepEqual(jsonOk, { data: { chain: [], path: '/ok' } });
+
+  await assert.rejects(
+    jsonTransport.read(
+      new Response('{"chain":[],"path":"/bad"}\n', {
+        headers: { 'content-type': 'application/x-ndjson' },
+      }),
+      signal,
+    ),
+    /Received NDJSON for JSON-only delivery/,
+  );
 });
 
 test('invalid policy flags fail with actionable configuration errors', () => {

@@ -77,17 +77,25 @@ class FakeValidityState {
 interface FakeEvent {
   type: string;
   target?: unknown;
+  relatedTarget?: unknown;
   defaultPrevented: boolean;
+  immediatePropagationStopped?: boolean;
   preventDefault(): void;
+  stopImmediatePropagation(): void;
 }
 
-function createFakeEvent(type: string, target?: unknown): FakeEvent {
+function createFakeEvent(type: string, target?: unknown, relatedTarget?: unknown): FakeEvent {
   const event: FakeEvent = {
     type,
     target,
+    relatedTarget,
     defaultPrevented: false,
+    immediatePropagationStopped: false,
     preventDefault() {
       event.defaultPrevented = true;
+    },
+    stopImmediatePropagation() {
+      event.immediatePropagationStopped = true;
     },
   };
   return event;
@@ -181,18 +189,37 @@ class FakeShadowRoot {
     this.host = host;
   }
 
+  get childCount(): number {
+    return this.nodes.size;
+  }
+
   append(node: unknown): void {
     this.nodes.add(node);
     if (node && typeof node === 'object') {
-      (node as { _root?: unknown })._root = this;
+      (node as { _root?: unknown; _parent?: unknown; isConnected?: boolean })._root = this;
+      (node as { _parent?: unknown })._parent = this;
+      (node as { isConnected?: boolean }).isConnected = true;
     }
+  }
+
+  appendChild(node: unknown): unknown {
+    this.append(node);
+    return node;
   }
 
   remove(node: unknown): void {
     this.nodes.delete(node);
-    if (node && typeof node === 'object' && (node as { _root?: unknown })._root === this) {
-      (node as { _root?: unknown })._root = undefined;
+    if (node && typeof node === 'object') {
+      const target = node as { _root?: unknown; _parent?: unknown; isConnected?: boolean };
+      if (target._root === this) target._root = undefined;
+      if (target._parent === this) target._parent = undefined;
+      target.isConnected = false;
     }
+  }
+
+  removeChild(node: unknown): unknown {
+    this.remove(node);
+    return node;
   }
 
   contains(node: unknown): boolean {
@@ -215,6 +242,111 @@ class FakeShadowRoot {
     if (!capture) return;
     this.captureListeners.get(type)?.delete(listener);
   }
+
+  dispatchCapture(event: FakeEvent): void {
+    for (const listener of [...(this.captureListeners.get(event.type) ?? [])]) {
+      if (event.immediatePropagationStopped) return;
+      listener(event as unknown as Event);
+    }
+  }
+}
+
+function dispatchFakeFocusTransition(
+  from: { _root?: FakeShadowRoot; _parent?: FakeHTMLElement | FakeShadowRoot; listeners?: Map<string, Set<EventListener>> } | null,
+  to: { _root?: FakeShadowRoot; _parent?: FakeHTMLElement | FakeShadowRoot; listeners?: Map<string, Set<EventListener>> } | null,
+  container: FakeShadowRoot | FakeHTMLElement,
+): void {
+  const dispatchOn = (
+    target: { _root?: FakeShadowRoot; _parent?: FakeHTMLElement | FakeShadowRoot; listeners?: Map<string, Set<EventListener>> } | null,
+    type: string,
+    related: unknown,
+    bubbles: boolean,
+  ): void => {
+    if (!target) return;
+    const event = createFakeEvent(type, target, related);
+    if (container instanceof FakeShadowRoot) {
+      container.dispatchCapture(event);
+    } else {
+      for (const listener of [...(container.captureListeners.get(type) ?? [])]) {
+        if (event.immediatePropagationStopped) return;
+        listener(event);
+      }
+    }
+    if (event.immediatePropagationStopped) return;
+    for (const listener of [...(target.listeners?.get(type) ?? [])]) {
+      if (event.immediatePropagationStopped) return;
+      listener(event as unknown as Event);
+    }
+    if (bubbles && !event.immediatePropagationStopped && container instanceof FakeHTMLElement && container.contains(target)) {
+      for (const listener of [...(container.listeners.get(type) ?? [])]) {
+        if (event.immediatePropagationStopped) return;
+        listener(event);
+      }
+    }
+  };
+
+  if (from && from !== to) {
+    dispatchOn(from, 'blur', to, false);
+    dispatchOn(from, 'focusout', to, true);
+  }
+  if (container instanceof FakeShadowRoot) {
+    container.activeElement = to;
+  } else {
+    fakeRoot.activeElement = to;
+  }
+  if (to && to !== from) {
+    dispatchOn(to, 'focus', from, false);
+    dispatchOn(to, 'focusin', from, true);
+  }
+}
+
+class FakeProbeElement {
+  readonly tagName: string;
+  tabIndex = 0;
+  isConnected = false;
+  readonly style = { cssText: '' };
+  readonly _attrs: Record<string, string> = {};
+  readonly listeners = new Map<string, Set<EventListener>>();
+  _root?: FakeShadowRoot | typeof fakeRoot;
+  _parent?: FakeShadowRoot | FakeHTMLElement;
+
+  constructor(tagName: string) {
+    this.tagName = tagName.toUpperCase();
+  }
+
+  get parentNode(): FakeShadowRoot | FakeHTMLElement | null {
+    return this._parent ?? null;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this._attrs[name] = String(value);
+  }
+
+  getAttribute(name: string): string | null {
+    return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null;
+  }
+
+  getRootNode(): unknown {
+    return this._root ?? this;
+  }
+
+  remove(): void {
+    const parent = this._parent;
+    if (!parent) return;
+    if (parent instanceof FakeShadowRoot) parent.remove(this);
+    else parent.removeChild(this);
+  }
+
+  focus(): void {
+    const parent = this._parent;
+    if (!parent) return;
+    const prev = parent instanceof FakeShadowRoot ? parent.activeElement : fakeRoot.activeElement;
+    dispatchFakeFocusTransition(
+      prev as { _root?: FakeShadowRoot; _parent?: FakeHTMLElement | FakeShadowRoot; listeners?: Map<string, Set<EventListener>> } | null,
+      this as unknown as { _root?: FakeShadowRoot; _parent?: FakeHTMLElement | FakeShadowRoot; listeners?: Map<string, Set<EventListener>> },
+      parent,
+    );
+  }
 }
 
 class FakeNativeControl {
@@ -223,8 +355,10 @@ class FakeNativeControl {
   readonly validity = new FakeValidityState();
   customValidityHistory: string[] = [];
   reportValidityCalls = 0;
+  focusCalls: Array<FocusOptions | undefined> = [];
   readonly listeners = new Map<string, Set<EventListener>>();
-  _root?: FakeShadowRoot;
+  _root?: FakeShadowRoot | typeof fakeRoot;
+  _parent?: FakeShadowRoot | FakeHTMLElement;
 
   getRootNode(): unknown {
     return this._root ?? this;
@@ -241,6 +375,18 @@ class FakeNativeControl {
     return this.validity.valid;
   }
 
+  focus(options?: FocusOptions): void {
+    this.focusCalls.push(options);
+    const container = this._parent ?? (this._root instanceof FakeShadowRoot ? this._root : undefined);
+    if (!container) return;
+    const prev = container instanceof FakeShadowRoot ? container.activeElement : fakeRoot.activeElement;
+    dispatchFakeFocusTransition(
+      prev as { _root?: FakeShadowRoot; _parent?: FakeHTMLElement | FakeShadowRoot; listeners?: Map<string, Set<EventListener>> } | null,
+      this as unknown as { _root?: FakeShadowRoot; _parent?: FakeHTMLElement | FakeShadowRoot; listeners?: Map<string, Set<EventListener>> },
+      container,
+    );
+  }
+
   addEventListener(type: string, listener: EventListener): void {
     let set = this.listeners.get(type);
     if (!set) {
@@ -255,12 +401,14 @@ class FakeNativeControl {
   }
 
   fire(type: string): void {
-    const event = createFakeEvent(type, this) as unknown as Event;
-    for (const listener of [...(this._root?.captureListeners.get(type) ?? [])]) {
-      listener(event);
+    const event = createFakeEvent(type, this);
+    if (this._root instanceof FakeShadowRoot) {
+      this._root.dispatchCapture(event);
     }
+    if (event.immediatePropagationStopped) return;
     for (const listener of [...(this.listeners.get(type) ?? [])]) {
-      listener(event);
+      if (event.immediatePropagationStopped) return;
+      listener(event as unknown as Event);
     }
   }
 }
@@ -297,6 +445,28 @@ class FakeHTMLElement {
 
   contains(node: unknown): boolean {
     return node === this || this._lightChildren.has(node);
+  }
+
+  appendChild(node: unknown): unknown {
+    this._lightChildren.add(node);
+    if (node && typeof node === 'object') {
+      const target = node as { _root?: unknown; _parent?: unknown; isConnected?: boolean };
+      target._root = fakeRoot;
+      target._parent = this;
+      target.isConnected = this.isConnected;
+    }
+    return node;
+  }
+
+  removeChild(node: unknown): unknown {
+    this._lightChildren.delete(node);
+    if (node && typeof node === 'object') {
+      const target = node as { _root?: unknown; _parent?: unknown; isConnected?: boolean };
+      if (target._parent === this) target._parent = undefined;
+      if (target._root === fakeRoot) target._root = undefined;
+      target.isConnected = false;
+    }
+    return node;
   }
 
   hasAttribute(name: string): boolean {
@@ -351,10 +521,14 @@ class FakeHTMLElement {
 
   dispatchEvent(event: FakeEvent): boolean {
     for (const listener of [...(this.captureListeners.get(event.type) ?? [])]) {
+      if (event.immediatePropagationStopped) break;
       listener(event);
     }
-    for (const listener of [...(this.listeners.get(event.type) ?? [])]) {
-      listener(event);
+    if (!event.immediatePropagationStopped) {
+      for (const listener of [...(this.listeners.get(event.type) ?? [])]) {
+        if (event.immediatePropagationStopped) break;
+        listener(event);
+      }
     }
     return !event.defaultPrevented;
   }
@@ -368,6 +542,9 @@ Object.defineProperty(globalThis, 'HTMLElement', {
 Object.defineProperty(globalThis, 'document', {
   value: {
     readyState: 'complete',
+    createElement(tag: string) {
+      return new FakeProbeElement(tag);
+    },
     querySelector() {
       return null;
     },
@@ -398,8 +575,8 @@ function markHydrated(el: object): void {
   target['$hydrated'] = true;
   target['$ready'] = true;
   target['$root'] = {
-    texts: [],
-    attrs: [],
+    meta: { h: '' },
+    targets: [],
     conds: [],
     repeats: [],
     nodes: [],
@@ -1035,5 +1212,251 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
       customError: false,
       message: '',
     });
+  });
+
+  test('focused interactive form validation delegates via transient probe without leaking events or DOM', async () => {
+    class FocusedControl extends WebUIFormElement {
+      inputEl!: HTMLInputElement;
+      setup(): void {
+        this.$delegateNativeValidation(this.inputEl);
+        this.$setValidity({ valueMissing: true }, 'Please fill out this field.', this.inputEl);
+      }
+    }
+
+    const el = new FocusedControl();
+    const host = el as unknown as FakeHTMLElement;
+    const shadow = new FakeShadowRoot(host);
+    const inner = new FakeNativeControl();
+    host.shadowRoot = shadow;
+    shadow.append(inner);
+    el.inputEl = inner as unknown as HTMLInputElement;
+    markHydrated(el);
+    el.setup();
+
+    const hostFocusEvents: string[] = [];
+    const innerFocusEvents: string[] = [];
+    for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+      host.addEventListener(type, () => hostFocusEvents.push(type));
+      inner.addEventListener(type, () => innerFocusEvents.push(type));
+    }
+
+    // Inner control is already focused when form.reportValidity() / form.requestSubmit() runs.
+    fakeRoot.activeElement = host;
+    shadow.activeElement = inner;
+    const internals = getFakeInternals(el);
+
+    host.dispatchEvent(createFakeEvent('invalid', host));
+
+    // Probe anchor is temporarily installed inside shadowRoot.
+    const probe = internals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.ok(probe instanceof FakeProbeElement, 'focused invalid must temporarily anchor to a probe element');
+    assert.equal(probe.tabIndex, -1);
+    assert.equal(probe.getAttribute('aria-hidden'), 'true');
+    assert.equal(shadow.contains(probe), true);
+
+    // Simulate Blink's ValidateInteractively() focusing the validation anchor (probe).
+    probe.focus();
+
+    // Probe is removed synchronously, focus is restored to inner control, and anchor is restored.
+    assert.equal(shadow.contains(probe), false, 'probe must be removed synchronously after focus');
+    assert.equal(shadow.childCount, 1);
+    assert.equal(shadow.activeElement, inner);
+    assert.deepEqual(inner.focusCalls, [{ preventScroll: true }]);
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+    assert.deepEqual(hostFocusEvents, [], 'host must not receive blur/focusout/focus/focusin');
+    assert.deepEqual(innerFocusEvents, [], 'inner control must not receive probe bounce events');
+    for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+      assert.equal(shadow.captureListeners.get(type)?.size ?? 0, 0, `${type} capture listener must be removed`);
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 1, 'focused interactive validation must call inner.reportValidity()');
+    assert.equal(inner.validationMessage, 'Please fill out this field.');
+
+    // Silent form.checkValidity() while already focused: Blink does NOT focus probe.
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    const silentProbe = internals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.ok(silentProbe instanceof FakeProbeElement);
+    assert.equal(shadow.contains(silentProbe), true);
+
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(shadow.contains(silentProbe), false, 'unfocused probe must disarm on timeout');
+    assert.equal(shadow.childCount, 1);
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+    assert.equal(inner.reportValidityCalls, 1, 'silent checkValidity while focused must not show popup');
+    assert.deepEqual(hostFocusEvents, []);
+    assert.deepEqual(innerFocusEvents, []);
+  });
+
+  test('focused probe respects preventDefault, multi-field real blur, synchronous re-validation, direct internals validity, and cleanup', async () => {
+    class EdgeControl extends WebUIFormElement {
+      inputEl!: HTMLInputElement;
+      delegate(target: HTMLInputElement | null): void {
+        this.$delegateNativeValidation(target);
+      }
+      setDirectInvalid(msg: string): void {
+        this.internals.setValidity({ patternMismatch: true }, msg, this.inputEl);
+      }
+    }
+
+    const el = new EdgeControl();
+    const host = el as unknown as FakeHTMLElement;
+    const shadow = new FakeShadowRoot(host);
+    const inner = new FakeNativeControl();
+    host.shadowRoot = shadow;
+    shadow.append(inner);
+    el.inputEl = inner as unknown as HTMLInputElement;
+    markHydrated(el);
+    el.delegate(el.inputEl);
+
+    // 1. Direct internals.setValidity (bypassing $setValidity) preserves flags/message across probe.
+    el.setDirectInvalid('Digits only');
+    fakeRoot.activeElement = host;
+    shadow.activeElement = inner;
+    const internals = getFakeInternals(el);
+
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    const directProbe = internals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.ok(directProbe instanceof FakeProbeElement);
+    assert.equal(el.validationMessage, 'Digits only');
+    assert.equal(el.validity.patternMismatch, true);
+    directProbe.focus();
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+    assert.equal(el.validationMessage, 'Digits only');
+    assert.equal(el.validity.patternMismatch, true);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 1);
+
+    // 2. Synchronous form.checkValidity() immediately followed by form.reportValidity() while focused.
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    const staleProbe = internals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.equal(shadow.contains(staleProbe), true);
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    const freshProbe = internals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.equal(shadow.contains(staleProbe), false, 'stale probe must be removed when re-armed');
+    assert.notEqual(freshProbe, staleProbe);
+    freshProbe.focus();
+    // Synchronous form.checkValidity() right after reportValidity() must NOT disturb the queued popup.
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    assert.equal(shadow.childCount, 1, 'confirmed queued popup must not arm a redundant probe');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 2);
+
+    // 3. Canceled invalid listener registered AFTER delegation prevents popup even if focused.
+    const cancel = (e: FakeEvent) => e.preventDefault();
+    host.addEventListener('invalid', cancel);
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 2);
+    assert.equal(shadow.childCount, 1);
+    host.removeEventListener('invalid', cancel);
+
+    // 4. Multi-field ordering: focused control loses focus to an earlier invalid field (relatedTarget !== probe).
+    // Real blur must NOT be swallowed and probe must disarm immediately.
+    let realBlurSeen = 0;
+    const onBlur = () => { realBlurSeen++; };
+    inner.addEventListener('blur', onBlur);
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    const multiProbe = internals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.equal(shadow.contains(multiProbe), true);
+    const earlierField = new FakeNativeControl();
+    dispatchFakeFocusTransition(
+      inner as unknown as { _root?: FakeShadowRoot; listeners?: Map<string, Set<EventListener>> },
+      earlierField as unknown as { _root?: FakeShadowRoot; listeners?: Map<string, Set<EventListener>> },
+      shadow,
+    );
+    assert.equal(realBlurSeen, 1, 'real blur to another element must not be swallowed');
+    assert.equal(shadow.contains(multiProbe), false, 'probe must disarm immediately on real blur');
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 2);
+    inner.removeEventListener('blur', onBlur);
+
+    // 5. Sibling focusable element inside shadowRoot focused (activeElement !== control) uses unfocused path.
+    const clearBtn = { id: 'clear-btn' };
+    shadow.activeElement = clearBtn;
+    fakeRoot.activeElement = host;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    assert.equal(shadow.childCount, 1, 'non-control sibling focus must not arm probe');
+    shadow.activeElement = inner;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 3, 'moving focus from sibling button to control must delegate popup');
+
+    // 6. Detaching delegation via $delegateNativeValidation(null) while probe is armed cleans up and restores anchor.
+    shadow.activeElement = inner;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    const detachProbe = internals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.equal(shadow.contains(detachProbe), true);
+    el.delegate(null);
+    assert.equal(shadow.contains(detachProbe), false, 'probe must be removed on detach');
+    for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+      assert.equal(shadow.captureListeners.get(type)?.size ?? 0, 0);
+    }
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+  });
+
+  test('focused validation works in Light DOM and nested Shadow DOM without host blur/focusout', async () => {
+    class TreeControl extends WebUIFormElement {
+      setup(control: HTMLInputElement): void {
+        this.$delegateNativeValidation(control);
+        this.$setValidity({ valueMissing: true }, 'Required here', control);
+      }
+    }
+
+    // Light DOM (no shadowRoot): probe attaches to host and capture suppresses host focusout/focusin.
+    const lightEl = new TreeControl();
+    const lightHost = lightEl as unknown as FakeHTMLElement;
+    const lightInput = new FakeNativeControl();
+    markHydrated(lightEl);
+    lightHost.appendChild(lightInput);
+    lightEl.setup(lightInput as unknown as HTMLInputElement);
+
+    const lightHostEvents: string[] = [];
+    for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+      lightHost.addEventListener(type, () => lightHostEvents.push(type));
+    }
+    fakeRoot.activeElement = lightInput;
+    const lightInternals = getFakeInternals(lightEl);
+
+    lightHost.dispatchEvent(createFakeEvent('invalid', lightHost));
+    const lightProbe = lightInternals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.ok(lightProbe instanceof FakeProbeElement);
+    assert.equal(lightHost.contains(lightProbe), true);
+    lightProbe.focus();
+    assert.equal(lightHost.contains(lightProbe), false);
+    assert.equal(fakeRoot.activeElement, lightInput);
+    assert.deepEqual(lightHostEvents, []);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(lightInput.reportValidityCalls, 1);
+
+    // Nested Shadow DOM: probe attaches inside the inner shadowRoot containing control.
+    const outerEl = new TreeControl();
+    const outerHost = outerEl as unknown as FakeHTMLElement;
+    const outerShadow = new FakeShadowRoot(outerHost);
+    outerHost.shadowRoot = outerShadow;
+    const childHost = new FakeHTMLElement();
+    const innerShadow = new FakeShadowRoot(childHost);
+    childHost.shadowRoot = innerShadow;
+    outerShadow.append(childHost);
+    const nestedInput = new FakeNativeControl();
+    innerShadow.append(nestedInput);
+    markHydrated(outerEl);
+    outerEl.setup(nestedInput as unknown as HTMLInputElement);
+
+    fakeRoot.activeElement = outerHost;
+    outerShadow.activeElement = childHost;
+    innerShadow.activeElement = nestedInput;
+    const outerInternals = getFakeInternals(outerEl);
+
+    outerHost.dispatchEvent(createFakeEvent('invalid', outerHost));
+    const nestedProbe = outerInternals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.ok(nestedProbe instanceof FakeProbeElement);
+    assert.equal(innerShadow.contains(nestedProbe), true, 'probe must live in inner shadowRoot containing control');
+    assert.equal(outerShadow.contains(nestedProbe), false);
+    nestedProbe.focus();
+    assert.equal(innerShadow.contains(nestedProbe), false);
+    assert.equal(innerShadow.activeElement, nestedInput);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(nestedInput.reportValidityCalls, 1);
   });
 });

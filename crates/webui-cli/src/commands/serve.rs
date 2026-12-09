@@ -1692,66 +1692,18 @@ fn serve_dir_response(assets_dir: &Path, relative: &str) -> Option<HttpResponse>
     )
 }
 
-fn accept_media_q(params: &str) -> f32 {
-    for raw_param in params.split(';') {
-        let Some((key, value)) = raw_param.trim().split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("q") {
-            // HTTP qvalues are finite and within 0..=1. Anything outside that
-            // range is malformed and falls back to the default of 1.0 so an
-            // invalid header cannot force a 404 or skew tie-breaking.
-            return value
-                .trim()
-                .parse::<f32>()
-                .ok()
-                .filter(|q| (0.0..=1.0).contains(q))
-                .unwrap_or(1.0);
-        }
-    }
-    1.0
-}
-
 /// Select the SPA fallback response explicitly accepted by the request.
 ///
-/// `q=0` disables that media type, while malformed or out-of-range q values
-/// (outside `0..=1`) are treated as absent with the default q of 1.0. When HTML
-/// and JSON have the same highest acceptable q value, JSON wins because it is
-/// only sent by clients opting into partial render.
+/// Delegates to [`webui::server::negotiate_accept`] so dev-server SPA fallback
+/// and custom Rust hosts share identical RFC 9110 `Accept` negotiation.
 fn spa_fallback_kind(req: &HttpRequest) -> SpaFallbackKind {
-    let Some(accept) = req.headers().get("accept").and_then(|v| v.to_str().ok()) else {
-        return SpaFallbackKind::None;
-    };
-
-    let mut html_q = 0.0;
-    let mut json_q = 0.0;
-    for raw_media in accept.split(',') {
-        let (media, params) = raw_media
-            .split_once(';')
-            .map_or((raw_media, ""), |(value, params)| (value, params));
-        let q = accept_media_q(params);
-        if q <= 0.0 {
-            continue;
+    let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
+    match webui::server::negotiate_accept(accept, false) {
+        webui::server::AcceptKind::Json | webui::server::AcceptKind::Ndjson => {
+            SpaFallbackKind::Json
         }
-
-        let media = media.trim();
-        if media.eq_ignore_ascii_case("text/html")
-            || media.eq_ignore_ascii_case("application/xhtml+xml")
-        {
-            if q > html_q {
-                html_q = q;
-            }
-        } else if media.eq_ignore_ascii_case("application/json") && q > json_q {
-            json_q = q;
-        }
-    }
-
-    if html_q <= 0.0 && json_q <= 0.0 {
-        SpaFallbackKind::None
-    } else if json_q >= html_q {
-        SpaFallbackKind::Json
-    } else {
-        SpaFallbackKind::Html
+        webui::server::AcceptKind::Html => SpaFallbackKind::Html,
+        webui::server::AcceptKind::None => SpaFallbackKind::None,
     }
 }
 
@@ -2978,6 +2930,24 @@ mod tests {
             ("text/html;q=1, application/json;q=1", SpaFallbackKind::Json),
             ("application/json", SpaFallbackKind::Json),
             (
+                "application/x-ndjson, application/json",
+                SpaFallbackKind::Json,
+            ),
+            (
+                "application/x-ndjson, application/json;q=0",
+                SpaFallbackKind::None,
+            ),
+            ("application/x-ndjson", SpaFallbackKind::None),
+            ("application/x-ndjson;q=0", SpaFallbackKind::None),
+            (
+                "text/html;q=0.8, application/x-ndjson;q=0.9, application/json;q=0.9",
+                SpaFallbackKind::Json,
+            ),
+            (
+                "text/html;q=0.9, application/x-ndjson;q=0.9, application/json;q=0.8",
+                SpaFallbackKind::Html,
+            ),
+            (
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 SpaFallbackKind::Html,
             ),
@@ -2987,6 +2957,17 @@ mod tests {
             // it neither wins tie-breaking nor disables the media type.
             ("text/html;q=2, application/json;q=1", SpaFallbackKind::Json),
             ("text/html;q=-1", SpaFallbackKind::Html),
+            // Quoted parameters with embedded commas must not hide q=0
+            (
+                r#"application/json;profile="a,b";q=0, text/html"#,
+                SpaFallbackKind::Html,
+            ),
+            // Higher-quality wildcard text/* prevents selecting lower-quality JSON
+            ("text/*;q=1, application/json;q=0.5", SpaFallbackKind::None),
+            (
+                "text/html;q=0, text/*;q=1, application/json;q=0.5",
+                SpaFallbackKind::Json,
+            ),
         ];
 
         for (accept, expected) in cases {
@@ -3426,6 +3407,70 @@ mod tests {
         assert_eq!(body.as_ref(), expected.as_bytes());
         let wire: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(wire["state"], serde_json::json!({"name": "Ada"}));
+    }
+
+    #[actix_web::test]
+    async fn ndjson_accept_header_receives_buffered_json_content_type() {
+        let dir = create_app_dir(&[
+            ("index.html", "<route path=\"/\" component=\"home-page\" />"),
+            ("home-page.html", "<p>{{name}}</p>"),
+        ]);
+        let built = webui::build(webui::BuildOptions {
+            app_dir: dir.path().to_path_buf(),
+            plugin: Some(webui::Plugin::WebUI),
+            ..Default::default()
+        })
+        .unwrap();
+        let protocol = Arc::new(Protocol::new(built.protocol));
+        let context = test_route_context(protocol);
+        context.state.lock().unwrap().state_data = Some(Arc::new(serde_json::json!({
+            "name": "Ada"
+        })));
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(context)
+                .route("/", web::get().to(handle_index)),
+        )
+        .await;
+
+        let response = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/")
+                .insert_header(("accept", "application/x-ndjson, application/json"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "buffered partial for `application/x-ndjson, application/json` must return application/json"
+        );
+        let body: Value = serde_json::from_slice(&actix_test::read_body(response).await)
+            .expect("buffered partial should be valid JSON");
+        assert_eq!(body["state"], serde_json::json!({"name": "Ada"}));
+
+        // Explicitly forbidding application/json must not receive application/json.
+        let forbidden = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/")
+                .insert_header(("accept", "application/x-ndjson, application/json;q=0"))
+                .to_request(),
+        )
+        .await;
+        assert_ne!(
+            forbidden
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "forbidden application/json;q=0 must not receive application/json"
+        );
     }
 
     #[actix_web::test]

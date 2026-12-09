@@ -26,7 +26,13 @@
  * read-only — they never mutate the DOM.
  */
 
-import type { CompiledAttrPart } from './template.js';
+import type {
+  CompiledAttrMeta,
+  CompiledAttrPart,
+  PathRef,
+  PathSpec,
+  TemplateMeta,
+} from './template.js';
 import { evaluateCondition } from './template-conditions.js';
 import {
   ATTR_KIND_BOOLEAN,
@@ -34,15 +40,11 @@ import {
   ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
   hasNativeLiveProperty,
-  type AttrBinding,
   type CondBinding,
   type RepeatBinding,
   type ScopeFrame,
-  type TextBinding,
   type TemplateInstance,
-  type PathBindings,
 } from './element/types.js';
-export type { PathBindings } from './element/types.js';
 
 /**
  * The slice of `TemplateElement` the comparators need to evaluate a binding's
@@ -50,12 +52,29 @@ export type { PathBindings } from './element/types.js';
  * reaches into private state.
  */
 export interface MismatchContext {
-  /** Resolve condition operands against the live component and repeat scope. */
-  resolver: (path: string, scope?: unknown) => unknown;
   /** Resolve a template-part list (`data-x="{{a}}-{{b}}"`) to its string value. */
-  resolveParts: (parts: CompiledAttrPart[], scope?: ScopeFrame) => string;
+  resolveParts: (
+    parts: CompiledAttrPart[],
+    paths: readonly PathSpec[] | undefined,
+    scope?: ScopeFrame,
+  ) => string;
   /** Resolve a single property path to its current value. */
-  resolveValue: (path: string, scope?: ScopeFrame) => unknown;
+  resolveValue: (path: PathSpec, scope?: ScopeFrame) => unknown;
+  /** Owning component metadata supplying the root `p` path table. */
+  ownerMeta?: TemplateMeta;
+}
+
+function evalMismatchCond(
+  condition: import('./template.js').CompiledCondition,
+  scope: ScopeFrame | undefined,
+  paths: readonly PathSpec[] | undefined,
+  ctx: MismatchContext,
+): boolean {
+  return evaluateCondition(
+    condition,
+    (ref, s) => ctx.resolveValue(paths![ref], s as ScopeFrame | undefined),
+    scope,
+  );
 }
 
 /**
@@ -71,82 +90,120 @@ export interface MismatchContext {
 export function reportHydrationMismatch(
   tag: string,
   writes: ReadonlySet<string>,
-  index: ReadonlyMap<string, PathBindings> | string,
+  root: TemplateInstance,
   ctx: MismatchContext,
-  root?: TemplateInstance,
 ): void {
   const mismatched: string[] = [];
   for (const path of writes) {
-    const entry = typeof index === 'string' ? index === path ? root : undefined : index.get(path);
-    if (!entry) continue;
-    if (bindingsDisagreeWithDom(entry, ctx, path)) mismatched.push(path);
+    if (instanceDisagreesWithDom(root, path, ctx)) mismatched.push(path);
   }
   if (mismatched.length !== 0) warnHydrationMismatch(tag, mismatched);
 }
 
 /**
- * True when any binding for a recorded pre-ready write disagrees with the DOM.
- * Stops at the first disagreement — the caller only needs to know whether the
- * observable diverged, not every binding that did.
+ * True when any binding reachable from `root` for `changedRoot` disagrees with
+ * the SSR DOM. Stops at the first disagreement — the caller only needs to know
+ * whether the observable diverged, not every binding that did.
  */
-export function bindingsDisagreeWithDom(
-  entry: PathBindings, ctx: MismatchContext, changedRoot?: string,
+export function instanceDisagreesWithDom(
+  root: TemplateInstance,
+  changedRoot: string,
+  ctx: MismatchContext,
 ): boolean {
-  const { texts, attrs, conds, repeats } = entry;
-  for (let i = 0; i < texts.length; i++) if (textDiffersFromDom(texts[i], ctx)) return true;
-  for (let i = 0; i < attrs.length; i++) if (attrDiffersFromDom(attrs[i], ctx)) return true;
-  for (let i = 0; i < conds.length; i++) {
-    const condition = conds[i];
-    // Provisional body dependencies trigger reconciliation, not presence proof.
-    if (condition.instance === undefined && changedRoot !== undefined &&
-        !condition.condition[1].some(path => path === changedRoot || path.startsWith(changedRoot + '.'))) continue;
-    if (condDiffersFromDom(condition, ctx)) return true;
+  const stack: TemplateInstance[] = [root];
+  while (stack.length > 0) {
+    const instance = stack.pop()!;
+    const meta = instance.meta;
+    const dp = meta.dp;
+    if (!dp || !Object.hasOwn(dp, changedRoot)) continue;
+    const entry = dp[changedRoot];
+    const paths = (instance.fragment ?? ctx.ownerMeta)?.p;
+    const textLen = meta.tx?.length ?? 0;
+    const attrEnd = textLen + (meta.a?.length ?? 0);
+    const condLen = meta.c?.length ?? 0;
+    const condEnd = attrEnd + condLen;
+    const condDescEnd = condEnd + condLen;
+
+    for (let i = 0; i < entry.length; i++) {
+      const slot = entry[i];
+      if (slot < 0) {
+        const k = ~slot;
+        if (k < condLen) {
+          // Provisional empty SSR bodies (`instance === undefined`) trigger
+          // reconciliation on body writes, not presence proof.
+          const child = instance.conds[k]?.instance;
+          if (child) stack.push(child);
+        } else {
+          const children = instance.repeats[k - condLen]?.instances;
+          if (children) for (let j = 0; j < children.length; j++) stack.push(children[j]);
+        }
+      } else if (slot < textLen) {
+        if (textDiffersFromDom(instance, slot, paths, ctx)) return true;
+      } else if (slot < attrEnd) {
+        const el = instance.targets[slot] as Element | undefined;
+        const attr = meta.a?.[slot - textLen];
+        if (el && attr && attrDiffersFromDom(el, attr, paths, instance.scope, ctx)) return true;
+      } else if (slot < condDescEnd) {
+        const desc = slot >= condEnd;
+        const c = instance.conds[slot - (desc ? condEnd : attrEnd)];
+        if (c) {
+          if (condDiffersFromDom(c, paths, ctx)) return true;
+          if (desc && c.instance) stack.push(c.instance);
+        }
+      } else {
+        const rep = instance.repeats[slot - condDescEnd];
+        if (rep && repeatDiffersFromDom(rep, ctx)) return true;
+      }
+    }
   }
-  for (let i = 0; i < repeats.length; i++) if (repeatDiffersFromDom(repeats[i], ctx)) return true;
   return false;
 }
 
 /** Text binding: compare the resolved value against the rendered text. */
-export function textDiffersFromDom(b: TextBinding, ctx: MismatchContext): boolean {
+export function textDiffersFromDom(
+  instance: TemplateInstance,
+  index: number,
+  paths: readonly PathSpec[] | undefined,
+  ctx: MismatchContext,
+): boolean {
+  const entry = instance.meta.tx?.[index];
+  const node = instance.targets[index] as CharacterData | undefined;
   // Raw `{{{expr}}}` bindings render via innerHTML, which the browser
   // re-serializes on read (quote style, entity/attribute normalization, void
   // elements), so a value that truly matches SSR can compare unequal. Skip
   // them rather than emit a false mismatch.
-  if (b.raw) return false;
-  let expected: string;
-  if (b.parts) {
-    expected = ctx.resolveParts(b.parts, b.scope);
-  } else if (b.path) {
-    const raw = ctx.resolveValue(b.path, b.scope);
-    expected = raw == null ? '' : String(raw);
-  } else {
-    return false;
-  }
-  return b.node.data !== expected;
+  if (!entry || !node || entry[2] === 1) return false;
+  return node.data !== ctx.resolveParts(entry[1], paths, instance.scope);
 }
 
 /** Attribute binding: compare per kind, skipping cases SSR legitimately owns. */
-export function attrDiffersFromDom(b: AttrBinding, ctx: MismatchContext): boolean {
-  const el = b.element;
-  switch (b.kind) {
+export function attrDiffersFromDom(
+  el: Element,
+  entry: CompiledAttrMeta,
+  paths: readonly PathSpec[] | undefined,
+  scope: ScopeFrame | undefined,
+  ctx: MismatchContext,
+): boolean {
+  const [name, kind, operand] = entry;
+  switch (kind) {
     // Complex `:prop` bindings carry parent-delayed object data that a child
     // legitimately hydrates before the parent sets it — SSR is trusted (#286).
     case ATTR_KIND_COMPLEX:
       return false;
     case ATTR_KIND_BOOLEAN:
-      return el.hasAttribute(b.name) !== evaluateCondition(b.condition!, ctx.resolver, b.scope);
+      return el.hasAttribute(name) !== evalMismatchCond(operand, scope, paths, ctx);
     case ATTR_KIND_TEMPLATE:
-      return (el.getAttribute(b.name) ?? '') !== ctx.resolveParts(b.parts!, b.scope);
+      return (el.getAttribute(name) ?? '') !== ctx.resolveParts(operand, paths, scope);
     default: {
       // Native live-property bindings and form-control properties can diverge
       // from SSR after user interaction or have no HTML attribute equivalent.
-      if (b.kind >= ATTR_KIND_PROP_STRING) return false;
+      if (kind >= ATTR_KIND_PROP_STRING) return false;
       if (
-        (b.name === 'value' || b.name === 'checked' || b.name === 'selected')
-        && hasNativeLiveProperty(el, b.name)
+        (name === 'value' || name === 'checked' || name === 'selected')
+        && hasNativeLiveProperty(el, name)
       ) return false;
-      const v = ctx.resolveValue(b.path!, b.scope);
-      return (el.getAttribute(b.name) ?? '') !== (v == null ? '' : String(v));
+      const v = ctx.resolveValue(paths![operand as PathRef], scope);
+      return (el.getAttribute(name) ?? '') !== (v == null ? '' : String(v));
     }
   }
 }
@@ -156,8 +213,12 @@ export function attrDiffersFromDom(b: AttrBinding, ctx: MismatchContext): boolea
  * write that changes the value but not the condition result (e.g. `count` 5→3
  * under `count > 0`) leaves the DOM correct and must not warn.
  */
-export function condDiffersFromDom(c: CondBinding, ctx: MismatchContext): boolean {
-  return (c.instance != null) !== evaluateCondition(c.condition, ctx.resolver, c.scope);
+export function condDiffersFromDom(
+  c: CondBinding,
+  paths: readonly PathSpec[] | undefined,
+  ctx: MismatchContext,
+): boolean {
+  return (c.instance != null) !== evalMismatchCond(c.condition, c.owner.scope, paths, ctx);
 }
 
 /**

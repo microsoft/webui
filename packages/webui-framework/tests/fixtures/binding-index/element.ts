@@ -5,6 +5,7 @@ import { startRuntime } from '../../../src/runtime.js';
 import '../../../src/styles-entry.js';
 import { WebUIElement, observable } from '../../../src/index.js';
 import type { ScopeFrame } from '../../../src/element/types.js';
+import type { PathSpec } from '../../../src/template-types.js';
 
 startRuntime();
 
@@ -20,8 +21,9 @@ export class TestBindingIndex extends WebUIElement {
   callbacks: string[] = [];
   reenter = false;
 
-  override $resolveValue(path: string, scope?: ScopeFrame): unknown {
-    this.reads[path] = (this.reads[path] ?? 0) + 1;
+  override $resolveValue(path: PathSpec, scope?: ScopeFrame): unknown {
+    const key = typeof path === 'string' ? path : path.join('.');
+    this.reads[key] = (this.reads[key] ?? 0) + 1;
     return super.$resolveValue(path, scope);
   }
 

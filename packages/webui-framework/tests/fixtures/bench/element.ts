@@ -144,6 +144,87 @@ export class TestBenchRepeat extends WebUIElement {
 
 TestBenchRepeat.define('test-bench-repeat');
 
+// ── 1,000-item repeat single-row insert + sibling prop benchmark ───
+
+interface LargeBenchItem {
+  id: number;
+  kind: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  count: number;
+  status: string;
+}
+
+export class TestBenchLargeRepeat extends WebUIElement {
+  @observable header = 'Initial';
+  @observable items: LargeBenchItem[] = [];
+
+  runLargeRepeatBench(): void {
+    const baseCount = 1_000;
+    const iterations = 50;
+    const base: LargeBenchItem[] = [];
+    for (let i = 0; i < baseCount; i++) {
+      base.push({
+        id: i,
+        kind: i % 2 === 0 ? 'even' : 'odd',
+        title: `Row ${i}`,
+        subtitle: `Sub ${i}`,
+        badge: `B${i % 10}`,
+        count: i,
+        status: 'ok',
+      });
+    }
+
+    const mountStart = performance.now();
+    this.items = base;
+    this[FLUSH_UPDATES]();
+    const mountMs = performance.now() - mountStart;
+
+    // Warm sibling update path
+    this.header = 'warm';
+    this[FLUSH_UPDATES]();
+
+    let insertPlusSiblingMs = 0;
+    for (let i = 0; i < iterations; i++) {
+      if (i > 0) {
+        // Restore the 1,000-row base outside the timed interval so every
+        // iteration measures pure single-row insertion rather than removal + insertion.
+        this.items = base;
+        this[FLUSH_UPDATES]();
+      }
+      const next = base.slice();
+      next.push({
+        id: baseCount + i,
+        kind: 'added',
+        title: `New ${i}`,
+        subtitle: `Sub ${i}`,
+        badge: 'NEW',
+        count: baseCount + i,
+        status: 'active',
+      });
+      const iterStart = performance.now();
+      this.items = next;
+      this[FLUSH_UPDATES]();
+      this.header = `tick-${i}`;
+      this[FLUSH_UPDATES]();
+      insertPlusSiblingMs += performance.now() - iterStart;
+    }
+
+    const result = {
+      baseCount,
+      iterations,
+      mountMs: Math.round(mountMs * 100) / 100,
+      insertPlusSiblingMs: Math.round(insertPlusSiblingMs * 100) / 100,
+      perIterationMs: Math.round((insertPlusSiblingMs / iterations) * 1000) / 1000,
+    };
+
+    (window as unknown as Record<string, unknown>).__largeRepeatBenchResult = result;
+  }
+}
+
+TestBenchLargeRepeat.define('test-bench-large-repeat');
+
 // ── Event closure benchmark ────────────────────────────────────────
 // Each repeat item has 5 event bindings → 200 items × 5 = 1000 closures
 

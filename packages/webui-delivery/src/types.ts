@@ -38,7 +38,11 @@ declare global {
       hrefs: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
-    __webuiPrefetchLazy?: (template: unknown) => void;
+    __webuiPrefetchLazy?: (
+      region: string,
+      url: string,
+      styles?: readonly string[],
+    ) => void;
     __webuiCollectTemplates?: (keep?: readonly string[]) => number;
     __webuiRetainTemplate?: (tag: string) => unknown;
   }

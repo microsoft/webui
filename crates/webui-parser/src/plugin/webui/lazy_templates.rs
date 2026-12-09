@@ -2,8 +2,8 @@
 // Licensed under the MIT license.
 
 use super::{
-    emit_js_string, emit_json_template_section, TemplateMeta, TemplateSectionMeta,
-    TEMPLATE_META_VERSION_FIELD,
+    emit_js_string, emit_json_template_section, reactive_plan, SectionEmitCtx, TemplateMeta,
+    TemplateSectionMeta, TEMPLATE_META_VERSION_FIELD,
 };
 use crate::plugin::LazyTemplateArtifact;
 use std::collections::{HashMap, HashSet};
@@ -30,7 +30,11 @@ enum Owner {
 }
 
 impl Plan {
-    pub(super) fn new(owner: &str, meta: &TemplateMeta) -> Option<Self> {
+    pub(super) fn new(
+        owner: &str,
+        meta: &TemplateMeta,
+        dep_plan: &reactive_plan::DepPlan,
+    ) -> Option<Self> {
         if meta.lazy.is_empty() && meta.blocks.len() < 2 {
             return None;
         }
@@ -42,7 +46,7 @@ impl Plan {
         let mut leaves: HashMap<Owner, HashMap<String, usize>> = HashMap::new();
         for (index, owner_kind) in owners.into_iter().enumerate() {
             let key = matches!(owner_kind, Owner::Eager | Owner::Region(_))
-                .then(|| Self::leaf_key(&meta.blocks[index]))
+                .then(|| Self::leaf_key(&meta.blocks[index], dep_plan.block(index)))
                 .flatten();
             if let Some(key) = &key {
                 if let Some(&local) = leaves
@@ -95,7 +99,10 @@ impl Plan {
         self.emitted[index] && matches!(self.references[index], Reference::Inline(_))
     }
 
-    fn leaf_key(section: &TemplateSectionMeta) -> Option<String> {
+    fn leaf_key(
+        section: &TemplateSectionMeta,
+        deps: &reactive_plan::SectionDepMap,
+    ) -> Option<String> {
         if !section.conditionals.is_empty()
             || !section.repeats.is_empty()
             || section.attr_bindings.iter().any(|binding| {
@@ -109,11 +116,26 @@ impl Plan {
             return None;
         }
         let mut key = String::with_capacity(section.html.len() + 128);
-        emit_json_template_section(section, &mut key, None);
+        let mut path_table = reactive_plan::PathTable::default();
+        emit_json_template_section(
+            section,
+            &mut key,
+            SectionEmitCtx {
+                references: None,
+                deps,
+                paths: &mut path_table,
+            },
+        );
+        path_table.emit(&mut key);
         Some(key)
     }
 
-    pub(super) fn emit(&self, owner: &str, meta: &TemplateMeta) -> Vec<LazyTemplateArtifact> {
+    pub(super) fn emit(
+        &self,
+        owner: &str,
+        meta: &TemplateMeta,
+        dep_plan: &reactive_plan::DepPlan,
+    ) -> Vec<LazyTemplateArtifact> {
         let mut emitted = Vec::new();
         for (index, reference) in self.references.iter().enumerate() {
             let Reference::External(id) = reference else {
@@ -132,10 +154,18 @@ impl Plan {
                 .iter()
                 .map(|index| meta.blocks[*index].html.len())
                 .sum();
+            let mut path_table = reactive_plan::PathTable::default();
             let mut json = String::with_capacity(section.html.len() + local_html + 128);
             json.push('{');
-            emit_json_template_section(section, &mut json, Some(self));
-            json.push_str(TEMPLATE_META_VERSION_FIELD);
+            emit_json_template_section(
+                section,
+                &mut json,
+                SectionEmitCtx {
+                    references: Some(self),
+                    deps: dep_plan.block(index),
+                    paths: &mut path_table,
+                },
+            );
             json.push_str(",\"f\":");
             emit_js_string(id, &mut json);
             json.push_str(",\"o\":");
@@ -145,16 +175,26 @@ impl Plan {
             }
             if !local_blocks.is_empty() {
                 json.push_str(",\"b\":[");
-                for (position, index) in local_blocks.iter().enumerate() {
+                for (position, local_index) in local_blocks.iter().enumerate() {
                     if position != 0 {
                         json.push(',');
                     }
                     json.push('{');
-                    emit_json_template_section(&meta.blocks[*index], &mut json, Some(self));
+                    emit_json_template_section(
+                        &meta.blocks[*local_index],
+                        &mut json,
+                        SectionEmitCtx {
+                            references: Some(self),
+                            deps: dep_plan.block(*local_index),
+                            paths: &mut path_table,
+                        },
+                    );
                     json.push('}');
                 }
                 json.push(']');
             }
+            path_table.emit(&mut json);
+            json.push_str(TEMPLATE_META_VERSION_FIELD);
             let dependencies = self.dependencies(section, meta);
             json.push('}');
             emitted.push(LazyTemplateArtifact {
@@ -271,22 +311,25 @@ fn collect_elements(html: &str, components: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::{Plan, Reference};
-    use crate::plugin::webui::{compile_to_metadata, generate_compiled_template};
+    use crate::plugin::webui::{
+        compile_to_metadata, generate_compiled_template, reactive_plan::DepPlan,
+    };
 
     #[test]
     fn repeated_leaf_data_uses_one_existing_local_block_index() {
         let source = r#"<select><for each="option in first"><option value="{{option.value}}" @click="{pick(option.value)}" w-ref="{choice}">{{option.label}}</option></for></select><select><for each="option in second"><option value="{{option.value}}" @click="{pick(option.value)}" w-ref="{choice}">{{option.label}}</option></for></select>"#;
         let meta = compile_to_metadata("test-options", source.into(), Vec::new()).unwrap();
         assert_eq!(meta.blocks.len(), 2);
-        let plan = Plan::new("test-options", &meta).unwrap();
+        let dep_plan = DepPlan::build(&meta);
+        let plan = Plan::new("test-options", &meta, &dep_plan).unwrap();
         assert!(plan.is_eager(0));
         assert!(!plan.is_eager(1));
         assert!(matches!(plan.references[0], Reference::Inline(0)));
         assert!(matches!(plan.references[1], Reference::Inline(0)));
         let json = generate_compiled_template("test-options", source).unwrap();
         assert_eq!(json.matches(r#""h":"<option></option>""#).count(), 1);
-        assert!(json.contains(r#"["first","option",0,"#));
-        assert!(json.contains(r#"["second","option",0,"#));
+        assert!(json.contains(r#"[0,"option",0,"#), "{json}");
+        assert!(json.contains(r#"[1,"option",0,"#), "{json}");
     }
 
     #[test]
@@ -297,7 +340,8 @@ mod tests {
             r#"<if condition="first"><input ?disabled="{{active}}"></if><if condition="second"><input ?disabled="{{other}}"></if>"#,
         ] {
             let meta = compile_to_metadata("test-distinct", source.into(), Vec::new()).unwrap();
-            assert!(Plan::new("test-distinct", &meta).is_none());
+            let dep_plan = DepPlan::build(&meta);
+            assert!(Plan::new("test-distinct", &meta, &dep_plan).is_none());
         }
     }
 
@@ -308,27 +352,16 @@ mod tests {
             r#"<if condition="firstOpen" lazy>{body}</if><if condition="secondOpen" lazy>{body}</if>"#
         );
         let meta = compile_to_metadata("test-regions", source.as_str().into(), Vec::new()).unwrap();
-        let plan = Plan::new("test-regions", &meta).unwrap();
-        let fragments = plan.emit("test-regions", &meta);
+        let dep_plan = DepPlan::build(&meta);
+        let plan = Plan::new("test-regions", &meta, &dep_plan).unwrap();
+        let fragments = plan.emit("test-regions", &meta, &dep_plan);
         assert_eq!(fragments.len(), 2);
         assert_ne!(fragments[0].id, fragments[1].id);
         for fragment in fragments {
-            assert_eq!(
-                fragment
-                    .data
-                    .template_json
-                    .matches(r#""h":"<option></option>""#)
-                    .count(),
-                1
-            );
-            assert!(fragment
-                .data
-                .template_json
-                .contains(r#"["first","option",-1,"#));
-            assert!(fragment
-                .data
-                .template_json
-                .contains(r#"["second","option",-1,"#));
+            let json = &fragment.data.template_json;
+            assert_eq!(json.matches(r#""h":"<option></option>""#).count(), 1);
+            assert!(json.contains(r#"[0,"option",-1,"#), "{json}");
+            assert!(json.contains(r#"[1,"option",-1,"#), "{json}");
         }
     }
 }
