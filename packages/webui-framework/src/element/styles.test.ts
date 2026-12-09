@@ -5,6 +5,7 @@ import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import { sameComponentStyleResource } from './style-catalog.js';
 import {
+  captureInlineStylesBeforeRemove,
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
   COMPONENT_LAZY_OWNER,
@@ -37,6 +38,7 @@ test('resource equality shares member comparison without conflating absent and e
 });
 
 class FakeElement extends EventTarget {
+  readonly nodeType = 1;
   localName: string;
   type = '';
   rel = '';
@@ -1494,5 +1496,98 @@ describe('shared component link sheets', () => {
         else Reflect.deleteProperty(globalThis, name);
       }
     }
+  });
+});
+
+describe('inline style dedup harvesting', () => {
+  test('passively harvests css:null during SSR marker claim and strips leftover data-ws-style', () => {
+    const doc = fakeDocument();
+    const ssrRoot = fakeShadow(doc);
+    const styleEl = new FakeElement('style');
+    styleEl.setAttribute('data-webui-resource', 'card');
+    styleEl.setAttribute('data-webui-strategy', 'style');
+    styleEl.setAttribute('data-ws-style', '');
+    styleEl.textContent = ':host{color:rgb(1,2,3)}';
+    (ssrRoot as unknown as FakeParent).appendNested(styleEl);
+
+    registerComponentStyles({
+      version: 1,
+      strategy: 'style',
+      resources: { card: { kind: 'style', css: null } },
+      closures: { card: ['card'] },
+    }, doc);
+
+    const host = {} as HTMLElement;
+    installMountedComponentStyles('card', ssrRoot, host, 0);
+    assert.equal(styleEl.getAttribute('data-ws-style'), null);
+
+    // Dynamic remount resolves CSS without walking the document.
+    const dynamicRoot = fakeShadow(doc);
+    Object.defineProperty(dynamicRoot, 'firstChild', { get: () => null });
+    installMountedComponentStyles('card', dynamicRoot, host, COMPONENT_ROOT_FRESH);
+    const children = (dynamicRoot as unknown as FakeParent).children;
+    assert.equal(children.length, 1);
+    assert.equal(children[0].textContent, ':host{color:rgb(1,2,3)}');
+  });
+
+  test('captureInlineStylesBeforeRemove captures unhydrated SSR styles before teardown', () => {
+    const doc = fakeDocument();
+    registerComponentStyles({
+      version: 1,
+      strategy: 'style',
+      resources: { dormant: { kind: 'style', css: null } },
+      closures: { dormant: ['dormant'] },
+    }, doc);
+
+    const styleEl = new FakeElement('style');
+    styleEl.setAttribute('data-webui-resource', 'dormant');
+    styleEl.setAttribute('data-webui-strategy', 'style');
+    styleEl.textContent = ':host{padding:8px}';
+    const shadow = {
+      nodeType: 11,
+      host: {},
+      firstElementChild: styleEl,
+    };
+    const branchEl = {
+      nodeType: 1,
+      localName: 'dormant-card',
+      ownerDocument: doc,
+      firstElementChild: null,
+      nextElementSibling: null,
+      shadowRoot: shadow,
+      getAttribute: () => null,
+    } as unknown as Node;
+
+    captureInlineStylesBeforeRemove([branchEl]);
+
+    const dynamicRoot = fakeShadow(doc);
+    Object.defineProperty(dynamicRoot, 'firstChild', { get: () => null });
+    installMountedComponentStyles('dormant', dynamicRoot, {} as HTMLElement, COMPONENT_ROOT_FRESH);
+    const children = (dynamicRoot as unknown as FakeParent).children;
+    assert.equal(children.length, 1);
+    assert.equal(children[0].textContent, ':host{padding:8px}');
+  });
+
+  test('lazily harvests css:null from document.head on dynamic mount', () => {
+    const doc = fakeDocument();
+    const headStyle = new FakeElement('style');
+    headStyle.setAttribute('data-webui-resource', 'light-card');
+    headStyle.setAttribute('data-webui-strategy', 'style');
+    headStyle.textContent = '.light{color:navy}';
+    (doc.head as unknown as FakeParent).appendChild(headStyle);
+
+    registerComponentStyles({
+      version: 1,
+      strategy: 'style',
+      resources: { 'light-card': { kind: 'style', css: null } },
+      closures: { 'light-card': ['light-card'] },
+    }, doc);
+
+    const dynamicRoot = fakeShadow(doc);
+    Object.defineProperty(dynamicRoot, 'firstChild', { get: () => null });
+    installMountedComponentStyles('light-card', dynamicRoot, {} as HTMLElement, COMPONENT_ROOT_FRESH);
+    const children = (dynamicRoot as unknown as FakeParent).children;
+    assert.equal(children.length, 1);
+    assert.equal(children[0].textContent, '.light{color:navy}');
   });
 });

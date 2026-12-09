@@ -14,7 +14,7 @@ import {
 } from './link-styles.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
 import { resolveAsset } from '../asset-base.js';
-import { catalogFor } from './style-catalog.js';
+import { catalogFor, existingCatalogFor, resolveInlineStyle } from './style-catalog.js';
 import type { ComponentStyleResource, DocumentCatalog } from './style-catalog.js';
 export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
 
@@ -287,6 +287,10 @@ function scanSsrMarkerElements(
     if (id === null) continue;
     const resource = catalog.resources.get(id);
     if (!resource || !isMatchingResourceMarker(candidate, resource)) continue;
+    if (resource.kind === 'style') {
+      if (resource.css === null) resolveInlineStyle(catalog, id, candidate.textContent ?? '');
+      candidate.removeAttribute('data-ws-style');
+    }
     if (resource.kind !== 'module') markResourceInstalled(state, id, resource, candidate);
     if (direct) {
       if (!direct.has(id)) direct.set(id, candidate);
@@ -385,8 +389,47 @@ function appendLinkResource(
   return insertMarker(parent, link, id, 'link', before);
 }
 
+function harvestInlineStyles(roots: ArrayLike<Node>, catalog: DocumentCatalog): void {
+  const stack: ParentNode[] = [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    if (roots[i].nodeType === 1) stack.push(roots[i] as Element);
+  }
+  for (let node: ParentNode | undefined; catalog.pendingInline && (node = stack.pop()); ) {
+    if ((node as Element).localName === 'style' && (node as Element).getAttribute('data-webui-strategy') === 'style') {
+      const id = (node as Element).getAttribute('data-webui-resource');
+      if (id !== null) resolveInlineStyle(catalog, id, node.textContent ?? '');
+    }
+    for (let c = node.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
+    const s = (node as Element).shadowRoot;
+    if (s?.nodeType === 11 && 'host' in s) stack.push(s);
+  }
+}
+
+/**
+ * Capture any unresolved inline SSR `<style>` sources inside a subtree before
+ * conditional/repeat teardown removes it from the document.
+ */
+export function captureInlineStylesBeforeRemove(nodes: readonly Node[]): void {
+  const first = nodes[0];
+  const catalog = first && existingCatalogFor(first.ownerDocument ?? first as Document);
+  if (catalog?.pendingInline) harvestInlineStyles(nodes, catalog);
+}
+
+function resolveStyleCss(
+  catalog: DocumentCatalog,
+  id: string,
+  resource: { kind: 'style'; css: string | null },
+  owner: Document,
+): string {
+  if (resource.css === null && owner.head) harvestInlineStyles(owner.head.children, catalog);
+  if (resource.css === null && owner.body) harvestInlineStyles([owner.body], catalog);
+  if (resource.css === null) throw new Error(`[WebUI] Missing component style resource "${id}".`);
+  return resource.css;
+}
+
 function appendResource(
   target: StyleTarget,
+  catalog: DocumentCatalog,
   id: string,
   resource: Exclude<ComponentStyleResource, { kind: 'module' }>,
   before: Element | null = null,
@@ -400,7 +443,7 @@ function appendResource(
   const style = document.createElement('style');
   const nonce = readNonce(document);
   if (nonce) style.nonce = nonce;
-  style.textContent = resource.css;
+  style.textContent = resolveStyleCss(catalog, id, resource, document);
   return insertMarker(parent, style, id, 'style', before);
 }
 
@@ -516,7 +559,7 @@ function installElements(
       if (hasCompactId(state.installed, id)) continue;
       const resource = catalog.resources.get(id);
       if (!resource || resource.kind === 'module' || (!linkElements && resource.kind !== 'link')) continue;
-      const element = appendResource(target, id, resource, anchor, !linkElements);
+      const element = appendResource(target, catalog, id, resource, anchor, !linkElements);
       if (cached) {
         cached.count++;
         cached.markers.set(id, element);
@@ -778,10 +821,11 @@ function tryInstallFreshStyle(
   host: HTMLElement,
   resource: ComponentStyleResource,
   flags: number,
+  catalog: DocumentCatalog,
 ): boolean {
   let unsettledLink: HTMLLinkElement | undefined;
   if (resource.kind === 'style') {
-    appendResource(target, id, resource);
+    appendResource(target, catalog, id, resource);
   } else if (resource.kind === 'link' && !resource.members) {
     const owner = target.ownerDocument;
     const href = resolveAsset(resource.href, owner, resource);
@@ -820,7 +864,7 @@ function installStyles(
       !targetStates.has(target)) {
     const id = closure[0];
     const resource = catalog.resources.get(id);
-    if (resource && tryInstallFreshStyle(rootId, id, target, host, resource, flags)) {
+    if (resource && tryInstallFreshStyle(rootId, id, target, host, resource, flags, catalog)) {
       return undefined;
     }
   }

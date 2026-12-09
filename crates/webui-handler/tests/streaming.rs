@@ -1632,18 +1632,14 @@ fn buffered_style_strategy_references_inline_style_sources() {
         .unwrap();
     let html = writer.output;
 
-    // First Shadow DOM live-card style carries data-ws-style; second copy does not.
-    let live_style = r#"<style data-webui-resource="live-card" data-webui-strategy="style""#;
+    // Buffered SSR uses the existing data-webui-resource/data-webui-strategy attributes
+    // without emitting data-ws-style.
+    let live_style = r#"<style data-webui-resource="live-card" data-webui-strategy="style">"#;
     assert_eq!(html.matches(live_style).count(), 2, "{html}");
     assert!(
-        html.split_once(live_style)
-            .unwrap()
-            .1
-            .starts_with(" data-ws-style>"),
-        "expected first live-card style to carry data-ws-style: {html}"
+        !html.contains("data-ws-style"),
+        "buffered SSR should not emit data-ws-style: {html}"
     );
-    // Exactly one inline source (live-card); escaped-card excluded.
-    assert_eq!(html.matches(" data-ws-style>").count(), 1, "{html}");
 
     let (_, data_tail) = html
         .split_once(r#"<script type="application/json" id="webui-data">"#)
@@ -1725,10 +1721,12 @@ fn buffered_light_dom_style_strategy_references_inline_style_sources() {
     let html = writer.output;
 
     assert!(
-        html.contains(
-            r#"<style data-webui-resource="light-card" data-webui-strategy="style" data-ws-style>"#
-        ),
-        "expected Light DOM head style to carry data-ws-style: {html}"
+        html.contains(r#"<style data-webui-resource="light-card" data-webui-strategy="style">"#),
+        "expected Light DOM head style in buffered HTML: {html}"
+    );
+    assert!(
+        !html.contains("data-ws-style"),
+        "buffered Light DOM SSR should not emit data-ws-style: {html}"
     );
     let (_, data_tail) = html
         .split_once(r#"<script type="application/json" id="webui-data">"#)
@@ -1742,10 +1740,8 @@ fn buffered_light_dom_style_strategy_references_inline_style_sources() {
         "buffered Light DOM SSR should not duplicate rendered CSS in #webui-data"
     );
     assert!(
-        html.contains(
-            r#"<style data-webui-resource="hidden-light" data-webui-strategy="style" data-ws-style>"#
-        ),
-        "expected reachable Light DOM head style to carry data-ws-style: {html}"
+        html.contains(r#"<style data-webui-resource="hidden-light" data-webui-strategy="style">"#),
+        "expected reachable Light DOM head style in buffered HTML: {html}"
     );
     assert_eq!(
         resources["hidden-light"],
@@ -1855,6 +1851,253 @@ fn streaming_style_strategy_references_inline_style_sources_for_parent_spans() {
         "streaming span checkpoint should not duplicate parent span CSS"
     );
     assert_eq!(span_0["audit-hidden"]["css"], HIDDEN_CSS);
+}
+
+#[test]
+fn buffered_style_strategy_dedups_slotted_and_routed_shadow_dom() {
+    const SHELL_CSS: &str = ":host{display:block}.shell{padding:4px}";
+    const SLOTTED_CSS: &str = ":host{display:block}.slot-item{color:rgb(11,22,33)}";
+    const ROUTE_CSS: &str = ":host{display:block}.route-item{color:rgb(44,55,66)}";
+
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        ..Default::default()
+    });
+    let components = [
+        (
+            "outer-shell",
+            "<div class=\"shell\"><slot></slot></div>",
+            SHELL_CSS,
+        ),
+        (
+            "slotted-card",
+            "<span class=\"slot-item\">slot</span>",
+            SLOTTED_CSS,
+        ),
+        (
+            "home-view",
+            "<span class=\"route-item\">home</span>",
+            ROUTE_CSS,
+        ),
+    ];
+    for (tag, template, css) in components {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .unwrap();
+    }
+    let entry = document(concat!(
+        "<outer-shell><slotted-card></slotted-card></outer-shell>",
+        r#"<route path="/" component="home-view" exact />"#,
+    ));
+    parser.parse("index.html", &entry).unwrap();
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.set_css_strategy(CssStrategy::Style);
+    for (tag, _, css) in components {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                css: css.to_string(),
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    protocol.populate_style_closures(&["index.html"]);
+    protocol.initial_state_strategy = InitialStateStrategy::Full as i32;
+    protocol.build_id = "buffered-slotted-routed-test".into();
+
+    let protocol = Protocol::new(protocol);
+    let handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut writer = StringWriter::default();
+    handler
+        .render(
+            &protocol,
+            &test_json!({}),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+    let html = writer.output;
+    assert!(!html.contains("data-ws-style"), "{html}");
+
+    let (_, data_tail) = html
+        .split_once(r#"<script type="application/json" id="webui-data">"#)
+        .unwrap();
+    let (data_json, _) = data_tail.split_once("</script>").unwrap();
+    let data: serde_json::Value = serde_json::from_str(data_json).unwrap();
+    let resources = &data["componentStyles"]["resources"];
+    assert_eq!(
+        resources["outer-shell"],
+        test_json!({ "kind": "style", "css": null })
+    );
+    assert_eq!(
+        resources["slotted-card"],
+        test_json!({ "kind": "style", "css": null })
+    );
+    assert_eq!(
+        resources["home-view"],
+        test_json!({ "kind": "style", "css": null })
+    );
+}
+
+#[test]
+fn style_strategy_preserves_crlf_and_nul_css_without_inline_source() {
+    const CRLF_CSS: &str = ".crlf{\r\ncolor:red\r\n}";
+    const NUL_CSS: &str = ".nul{content:\"\0\"}";
+
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        ..Default::default()
+    });
+    let components = [
+        ("crlf-card", "<span class=\"crlf\">crlf</span>", CRLF_CSS),
+        ("nul-card", "<span class=\"nul\">nul</span>", NUL_CSS),
+    ];
+    for (tag, template, css) in components {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .unwrap();
+    }
+    let entry =
+        document(r#"<boundary name="b"><crlf-card></crlf-card><nul-card></nul-card></boundary>"#);
+    parser.parse("index.html", &entry).unwrap();
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.set_css_strategy(CssStrategy::Style);
+    for (tag, _, css) in components {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                css: css.to_string(),
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    protocol.populate_style_closures(&["index.html"]);
+    protocol.initial_state_strategy = InitialStateStrategy::Full as i32;
+    protocol.build_id = "crlf-nul-style-test".into();
+    let protocol = Arc::new(Protocol::new(protocol));
+
+    // Buffered SSR keeps verbatim CSS in #webui-data.
+    let handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut writer = StringWriter::default();
+    handler
+        .render(
+            &protocol,
+            &test_json!({}),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+    let buffered_html = writer.output;
+    assert!(!buffered_html.contains("data-ws-style"), "{buffered_html}");
+    let (_, data_tail) = buffered_html
+        .split_once(r#"<script type="application/json" id="webui-data">"#)
+        .unwrap();
+    let (data_json, _) = data_tail.split_once("</script>").unwrap();
+    let data: serde_json::Value = serde_json::from_str(data_json).unwrap();
+    assert_eq!(
+        data["componentStyles"]["resources"]["crlf-card"]["css"],
+        CRLF_CSS
+    );
+    assert_eq!(
+        data["componentStyles"]["resources"]["nul-card"]["css"],
+        NUL_CSS
+    );
+
+    // Streaming SSR emits no orphaned data-ws-style and preserves verbatim CSS.
+    let mut session = new_session(protocol, "/");
+    let mut streamed = String::new();
+    let mut step = session.start(&test_json!({})).unwrap();
+    streamed.push_str(&String::from_utf8(step.bytes).unwrap());
+    while !step.done {
+        let b = step.boundary.unwrap();
+        let resumed = session
+            .resume(b.instance_id, &test_json!({}), BoundaryMode::Final)
+            .unwrap();
+        streamed.push_str(&String::from_utf8(resumed.bytes).unwrap());
+        if resumed.done {
+            break;
+        }
+        step = session.advance().unwrap();
+        streamed.push_str(&String::from_utf8(step.bytes).unwrap());
+    }
+    assert!(
+        !streamed.contains("data-ws-style"),
+        "ineligible CRLF/NUL styles must not emit orphaned data-ws-style: {streamed}"
+    );
+    let (_, cp_tail) = streamed.split_once(" data-webui-boundary>").unwrap();
+    let (cp_json, _) = cp_tail.split_once("</script>").unwrap();
+    let cp: serde_json::Value = serde_json::from_str(cp_json).unwrap();
+    assert_eq!(
+        cp[3]["componentStyles"]["resources"]["crlf-card"]["css"],
+        CRLF_CSS
+    );
+    assert_eq!(
+        cp[3]["componentStyles"]["resources"]["nul-card"]["css"],
+        NUL_CSS
+    );
+}
+
+#[test]
+fn buffered_fragment_without_body_end_emits_no_data_ws_style() {
+    const CARD_CSS: &str = ":host{display:block}.frag{color:rgb(1,2,3)}";
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        ..Default::default()
+    });
+    parser
+        .component_registry_mut()
+        .register_component(ComponentRegistration::new(
+            "frag-card",
+            "<span class=\"frag\">ok</span>",
+            Some(CARD_CSS),
+            true,
+        ))
+        .unwrap();
+    parser
+        .parse("frag.html", "<frag-card></frag-card>")
+        .unwrap();
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.set_css_strategy(CssStrategy::Style);
+    protocol.components.insert(
+        "frag-card".into(),
+        ComponentData {
+            css: CARD_CSS.into(),
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    protocol.populate_style_closures(&["frag.html"]);
+    let protocol = Protocol::new(protocol);
+    let handler = WebUIHandler::new();
+    let mut writer = StringWriter::default();
+    handler
+        .render(
+            &protocol,
+            &test_json!({}),
+            &RenderOptions::new("frag.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+    assert!(
+        !writer.output.contains("data-ws-style"),
+        "{}",
+        writer.output
+    );
+    assert!(
+        writer
+            .output
+            .contains(r#"<style data-webui-resource="frag-card" data-webui-strategy="style">"#),
+        "{}",
+        writer.output
+    );
 }
 
 #[test]

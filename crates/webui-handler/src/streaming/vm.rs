@@ -739,7 +739,14 @@ impl ContinuationVm {
                 }
             }
         }
-        self.render_boundary_free(context, |context| handler.process_signal(signal, context))
+        if signal.raw
+            && crate::structural_signal_value(signal)
+                .is_some_and(|value| value.starts_with("shadow_styles:"))
+        {
+            self.render_boundary_free(context, |context| handler.process_signal(signal, context))
+        } else {
+            handler.process_signal(signal, context)
+        }
     }
 
     fn begin_component<'data>(

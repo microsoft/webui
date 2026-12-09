@@ -23,7 +23,7 @@ pub(crate) struct RecordCapture {
     pub(super) walk_roots: Vec<(u32, Option<Box<str>>)>,
     pub(super) seen: Vec<u8>,
     pub(super) needs_expansion: bool,
-    pub(super) inline_style_sources: Vec<u32>,
+    pub(super) inline_style_sources: Vec<u8>,
 }
 
 impl RecordCapture {
@@ -81,10 +81,10 @@ pub(crate) struct StreamingRenderState<'data> {
     /// template or closure is emitted.
     pub(super) style_resource_inventory: Vec<u8>,
     style_source_scope: bool,
-    /// Style resource indices emitted with `data-ws-style` in the active
-    /// boundary or span. Indexed by `style_resource_index` so open spans can
-    /// retain them across host steps with zero borrowing or HashSet allocation.
-    pub(super) inline_style_sources: Vec<u32>,
+    /// Bitset of style resource indices emitted with `data-ws-style` in the
+    /// active boundary or span. Indexed by `style_resource_index` so open spans
+    /// can retain them across host steps with O(1) lookups.
+    pub(super) inline_style_sources: Vec<u8>,
     /// Unique component indexes rendered since the previous checkpoint, in
     /// render order. Storing the startup-built index rather than the tag string
     /// keeps capture allocation-free, lets every consumer skip the
@@ -139,7 +139,7 @@ pub(crate) struct StreamingProgress {
     pub(super) template_inventory: Vec<u8>,
     pub(super) style_resource_inventory: Vec<u8>,
     style_source_scope: bool,
-    pub(super) inline_style_sources: Vec<u32>,
+    pub(super) inline_style_sources: Vec<u8>,
     pub(super) checkpoint_tags: Vec<u32>,
     pub(super) checkpoint_walk_roots: Vec<(u32, Option<Box<str>>)>,
     pub(super) checkpoint_seen: Vec<u8>,
@@ -319,6 +319,7 @@ impl<'data> StreamingRenderState<'data> {
         &mut self,
         resource: &str,
         resource_index: &HashMap<String, u32>,
+        ineligible: &[u8],
     ) -> bool {
         if (self.active_boundary.is_none() && self.current_span.is_none())
             || !self.style_source_scope
@@ -328,6 +329,9 @@ impl<'data> StreamingRenderState<'data> {
         let Some(&index) = resource_index.get(resource) else {
             return false;
         };
+        if route_handler::has_component(ineligible, index) {
+            return false;
+        }
         // A definition already delivered by an earlier record won't be in
         // this delta. The first record has no such definitions to check.
         if self.bootstrap_sent
@@ -335,10 +339,10 @@ impl<'data> StreamingRenderState<'data> {
         {
             return false;
         }
-        if self.inline_style_sources.contains(&index) {
+        if route_handler::has_component(&self.inline_style_sources, index) {
             return false;
         }
-        self.inline_style_sources.push(index);
+        route_handler::set_component(&mut self.inline_style_sources, index);
         true
     }
 }

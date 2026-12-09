@@ -202,7 +202,10 @@ test.describe('DOM Download + Paint time bench fixture', () => {
             for (const resource of Object.values(resources)) {
               expect(resource).toEqual({ kind: 'style', css: null });
             }
-            expect(htmlBeforeDataScript).toContain('data-ws-style>');
+            expect(htmlBeforeDataScript).not.toContain('data-ws-style');
+            expect(htmlBeforeDataScript).toContain(
+              'data-webui-resource="test-paint-card" data-webui-strategy="style"',
+            );
 
             const remountCheck = await page.evaluate(async (expectedDom) => {
               const host = document.createElement('test-paint-card') as HTMLElement & {
@@ -221,13 +224,11 @@ test.describe('DOM Download + Paint time bench fixture', () => {
               const root: ParentNode | null = expectedDom === 'shadow' ? host.shadowRoot : host;
               const heading = root?.querySelector('.card-heading') ?? null;
               const color = heading ? getComputedStyle(heading).color : '';
-              const leftoverMarkers = document.querySelectorAll('style[data-ws-style]').length;
               host.remove();
-              return { color, leftoverMarkers };
+              return { color };
             }, variant.dom);
 
             expect(remountCheck.color).toBe('rgb(31, 35, 40)');
-            expect(remountCheck.leftoverMarkers).toBe(0);
           }
         });
       }

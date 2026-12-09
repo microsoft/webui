@@ -69,6 +69,14 @@ function detach(node: FakeNode): void {
 }
 
 function addSiblingGetters(node: FakeNode): void {
+  Object.defineProperty(node, 'firstElementChild', {
+    get(): FakeNode | null {
+      let n = node.firstChild;
+      while (n && n.nodeType !== 1) n = n.nextSibling;
+      return n ?? null;
+    },
+    configurable: true,
+  });
   Object.defineProperty(node, 'previousElementSibling', {
     get(): FakeNode | null {
       let n = node.previousSibling;
@@ -778,7 +786,7 @@ describe('streaming inline styles', () => {
         // A single sibling lets range discovery succeed even when the
         // subsequent walk through its descendants runs out of budget.
         const children = exhausted
-          ? Array.from({ length: MAX_MARKER_SCAN_NODES }, () => comment(''))
+          ? Array.from({ length: MAX_MARKER_SCAN_NODES }, () => element('span'))
           : [];
         const boundary = buildBoundary(0, 0, [element('div', { children })], {
           styleInventory: '03',
