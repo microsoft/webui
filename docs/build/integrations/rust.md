@@ -671,6 +671,7 @@ component.
 | `ServeRequest::new(render_options, accept_json, inventory_hex)` | Store the complete borrowed render configuration and the client's partial-navigation metadata without a heap allocation |
 | `ServeRequest::from_accept(render_options, accept, inventory_hex)` | Construct a `ServeRequest` by negotiating the incoming HTTP `Accept` header for buffered JSON partials (including `application/x-ndjson, application/json`) |
 | `ServeResponse::content_type()` | Return `"text/html; charset=utf-8"` for HTML documents and `"application/json"` for buffered single-record partials |
+| `webui::server::negotiate_accept(accept, streaming)` | Negotiate `AcceptKind` (`None`, `Html`, `Json`, or `Ndjson`) with RFC 9110 quoted-parameter and wildcard specificity handling |
 | `webui::server::partial_content_type(accept, streaming)` | Negotiate `"application/json"` when accepted for buffered partials, or `"application/x-ndjson"` when `streaming` is `true` and accepted with highest partial weight |
 | `webui::server::accepts_partial(accept)` | Return `true` when an HTTP `Accept` header accepts a buffered JSON partial over HTML |
 | `serve_request(protocol, handler, state, request)` | Inject route parameters, then return either a full `ServeResponse::Html` document rendered with the supplied options or a `ServeResponse::Json` partial |

@@ -1692,66 +1692,18 @@ fn serve_dir_response(assets_dir: &Path, relative: &str) -> Option<HttpResponse>
     )
 }
 
-fn accept_media_q(params: &str) -> f32 {
-    for raw_param in params.split(';') {
-        let Some((key, value)) = raw_param.trim().split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("q") {
-            // HTTP qvalues are finite and within 0..=1. Anything outside that
-            // range is malformed and falls back to the default of 1.0 so an
-            // invalid header cannot force a 404 or skew tie-breaking.
-            return value
-                .trim()
-                .parse::<f32>()
-                .ok()
-                .filter(|q| (0.0..=1.0).contains(q))
-                .unwrap_or(1.0);
-        }
-    }
-    1.0
-}
-
 /// Select the SPA fallback response explicitly accepted by the request.
 ///
-/// `q=0` disables that media type, while malformed or out-of-range q values
-/// (outside `0..=1`) are treated as absent with the default q of 1.0. When HTML
-/// and JSON have the same highest acceptable q value, JSON wins because it is
-/// only sent by clients opting into partial render.
+/// Delegates to [`webui::server::negotiate_accept`] so dev-server SPA fallback
+/// and custom Rust hosts share identical RFC 9110 `Accept` negotiation.
 fn spa_fallback_kind(req: &HttpRequest) -> SpaFallbackKind {
-    let Some(accept) = req.headers().get("accept").and_then(|v| v.to_str().ok()) else {
-        return SpaFallbackKind::None;
-    };
-
-    let mut html_q = 0.0;
-    let mut json_q = 0.0;
-    for raw_media in accept.split(',') {
-        let (media, params) = raw_media
-            .split_once(';')
-            .map_or((raw_media, ""), |(value, params)| (value, params));
-        let q = accept_media_q(params);
-        if q <= 0.0 {
-            continue;
+    let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
+    match webui::server::negotiate_accept(accept, false) {
+        webui::server::AcceptKind::Json | webui::server::AcceptKind::Ndjson => {
+            SpaFallbackKind::Json
         }
-
-        let media = media.trim();
-        if media.eq_ignore_ascii_case("text/html")
-            || media.eq_ignore_ascii_case("application/xhtml+xml")
-        {
-            if q > html_q {
-                html_q = q;
-            }
-        } else if media.eq_ignore_ascii_case("application/json") && q > json_q {
-            json_q = q;
-        }
-    }
-
-    if html_q <= 0.0 && json_q <= 0.0 {
-        SpaFallbackKind::None
-    } else if json_q >= html_q {
-        SpaFallbackKind::Json
-    } else {
-        SpaFallbackKind::Html
+        webui::server::AcceptKind::Html => SpaFallbackKind::Html,
+        webui::server::AcceptKind::None => SpaFallbackKind::None,
     }
 }
 
@@ -2997,6 +2949,17 @@ mod tests {
             // it neither wins tie-breaking nor disables the media type.
             ("text/html;q=2, application/json;q=1", SpaFallbackKind::Json),
             ("text/html;q=-1", SpaFallbackKind::Html),
+            // Quoted parameters with embedded commas must not hide q=0
+            (
+                r#"application/json;profile="a,b";q=0, text/html"#,
+                SpaFallbackKind::Html,
+            ),
+            // Higher-quality wildcard text/* prevents selecting lower-quality JSON
+            ("text/*;q=1, application/json;q=0.5", SpaFallbackKind::None),
+            (
+                "text/html;q=0, text/*;q=1, application/json;q=0.5",
+                SpaFallbackKind::Json,
+            ),
         ];
 
         for (accept, expected) in cases {

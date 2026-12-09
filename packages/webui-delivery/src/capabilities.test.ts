@@ -102,16 +102,20 @@ test('selecting NDJSON readies the partial decoder without changing commit owner
 });
 
 test('ndjson transport transparently accepts buffered application/json responses without a deferred reader', async t => {
-  for (const contentType of ['application/json', 'application/json; charset=utf-8']) {
+  let contentType = 'application/json';
+  let accept = '';
+  t.mock.method(globalThis, 'fetch', async (_input: unknown, options?: RequestInit) => {
+    accept = new Headers(options?.headers).get('accept') ?? '';
+    return new Response(
+      JSON.stringify({ chain: [], templates: {}, path: '/buffered', state: { greeting: 'ok' } }),
+      { headers: { 'content-type': contentType } },
+    );
+  });
+
+  for (const nextContentType of ['application/json', 'application/json; charset=utf-8']) {
+    contentType = nextContentType;
+    accept = '';
     window.__webui = Object.assign({ inventory: '', nonce: '' }, { templates: {} });
-    let accept = '';
-    t.mock.method(globalThis, 'fetch', async (_input: unknown, options?: RequestInit) => {
-      accept = new Headers(options?.headers).get('accept') ?? '';
-      return new Response(
-        JSON.stringify({ chain: [], templates: {}, path: '/buffered', state: { greeting: 'ok' } }),
-        { headers: { 'content-type': contentType } },
-      );
-    });
     const router = new WebUIRouter();
     router.start({ transport: ndjson() });
     const internals = router as unknown as PartialRouter;

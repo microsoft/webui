@@ -82,35 +82,57 @@ export function partialContentType(
   const header = normalizeHeaderValue(accept);
   if (!header) return null;
 
-  let htmlQ = 0;
+  let textHtmlSeen = false;
+  let textHtmlQ = 0;
+  let xhtmlQ = 0;
+  let textStarSeen = false;
+  let textStarQ = 0;
+  let anyStarSeen = false;
+  let anyStarQ = 0;
   let jsonQ = 0;
-  let ndjsonQ = 0;
+  let xNdjsonQ = 0;
 
   let start = 0;
   while (start <= header.length) {
-    const comma = header.indexOf(",", start);
+    const comma = findUnquotedChar(header, 44, start, header.length); // ','
     const end = comma === -1 ? header.length : comma;
-    const semi = indexOfInRange(header, ";", start, end);
+    const semi = findUnquotedChar(header, 59, start, end); // ';'
     const mediaEnd = semi === -1 ? end : semi;
     const q = semi === -1 ? 1 : parseAcceptQ(header, semi + 1, end);
 
-    if (q > 0) {
-      const media = header.slice(start, mediaEnd).trim().toLowerCase();
-      if (media === "text/html" || media === "application/xhtml+xml") {
-        if (q > htmlQ) htmlQ = q;
-      } else if (media === "application/json") {
-        if (q > jsonQ) jsonQ = q;
-      } else if (media === "application/x-ndjson" || media === "application/ndjson") {
-        if (q > ndjsonQ) ndjsonQ = q;
-      }
+    const media = header.slice(start, mediaEnd).trim().toLowerCase();
+    if (media === "text/html") {
+      if (!textHtmlSeen || q > textHtmlQ) textHtmlQ = q;
+      textHtmlSeen = true;
+    } else if (media === "application/xhtml+xml") {
+      if (q > xhtmlQ) xhtmlQ = q;
+    } else if (media === "text/*") {
+      if (!textStarSeen || q > textStarQ) textStarQ = q;
+      textStarSeen = true;
+    } else if (media === "*/*") {
+      if (!anyStarSeen || q > anyStarQ) anyStarQ = q;
+      anyStarSeen = true;
+    } else if (media === "application/json") {
+      if (q > jsonQ) jsonQ = q;
+    } else if (media === "application/x-ndjson") {
+      if (q > xNdjsonQ) xNdjsonQ = q;
     }
 
     if (comma === -1) break;
     start = comma + 1;
   }
 
+  const effectiveTextHtmlQ = textHtmlSeen
+    ? textHtmlQ
+    : textStarSeen
+      ? textStarQ
+      : anyStarSeen
+        ? anyStarQ
+        : 0;
+  const htmlQ = effectiveTextHtmlQ > xhtmlQ ? effectiveTextHtmlQ : xhtmlQ;
+
   if (options?.streaming) {
-    if (ndjsonQ > 0 && ndjsonQ >= htmlQ && ndjsonQ >= jsonQ) {
+    if (xNdjsonQ > 0 && xNdjsonQ >= htmlQ && xNdjsonQ >= jsonQ) {
       return PARTIAL_NDJSON_CONTENT_TYPE;
     }
     if (jsonQ > 0 && jsonQ >= htmlQ) {
@@ -348,22 +370,39 @@ function normalizeHeaderValue(
   return null;
 }
 
-function indexOfInRange(
+function findUnquotedChar(
   text: string,
-  needle: string,
+  targetCode: number,
   start: number,
   end: number,
 ): number {
-  const index = text.indexOf(needle, start);
-  return index === -1 || index >= end ? -1 : index;
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = start; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (inQuotes) {
+      if (escaped) {
+        escaped = false;
+      } else if (code === 92) { // '\\'
+        escaped = true;
+      } else if (code === 34) { // '"'
+        inQuotes = false;
+      }
+    } else if (code === 34) {
+      inQuotes = true;
+    } else if (code === targetCode) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function parseAcceptQ(header: string, start: number, end: number): number {
   let cursor = start;
   while (cursor <= end) {
-    const semi = indexOfInRange(header, ";", cursor, end);
+    const semi = findUnquotedChar(header, 59, cursor, end); // ';'
     const paramEnd = semi === -1 ? end : semi;
-    const eq = indexOfInRange(header, "=", cursor, paramEnd);
+    const eq = findUnquotedChar(header, 61, cursor, paramEnd); // '='
     if (eq !== -1) {
       const key = header.slice(cursor, eq).trim().toLowerCase();
       if (key === "q") {

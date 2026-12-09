@@ -182,6 +182,57 @@ describe("partialContentType and acceptsPartial", () => {
     assert.equal(partialContentType(""), null);
     assert.equal(acceptsPartial("text/html"), false);
   });
+
+  test("handles quoted parameters, wildcard HTML specificity, and canonical x-ndjson q=0", () => {
+    // Quoted commas, semicolons, and escaped quotes must not split media ranges or parameters
+    assert.equal(
+      partialContentType('application/json;profile="a,b";q=0, text/html'),
+      null,
+    );
+    assert.equal(
+      partialContentType('application/json;profile="a\\"b;q=0";q=0.9, text/html;q=0.8'),
+      PARTIAL_JSON_CONTENT_TYPE,
+    );
+
+    // Wildcard HTML quality (`text/*`, `*/*`) outranks lower-q JSON, while more-specific
+    // overrides (`text/html;q=0`, `text/html;q=0.2`, `text/*;q=0`) take precedence
+    assert.equal(partialContentType("text/*;q=1, application/json;q=0.5"), null);
+    assert.equal(partialContentType("*/*;q=1, application/json;q=0.5"), null);
+    assert.equal(
+      partialContentType("text/html;q=0, text/*;q=1, application/json;q=0.5"),
+      PARTIAL_JSON_CONTENT_TYPE,
+    );
+    assert.equal(
+      partialContentType("text/html;q=0, */*;q=1, application/json;q=0.5"),
+      PARTIAL_JSON_CONTENT_TYPE,
+    );
+    assert.equal(
+      partialContentType("text/*;q=0, */*;q=1, application/json;q=0.5"),
+      PARTIAL_JSON_CONTENT_TYPE,
+    );
+    assert.equal(
+      partialContentType("text/html;q=0.2, text/*;q=1, application/json;q=0.5"),
+      PARTIAL_JSON_CONTENT_TYPE,
+    );
+    assert.equal(
+      partialContentType("*/*, application/json"),
+      PARTIAL_JSON_CONTENT_TYPE,
+    );
+    assert.equal(partialContentType("text/*"), null);
+
+    // Canonical application/x-ndjson q=0 must not be overridden by application/ndjson alias
+    assert.equal(
+      partialContentType(
+        "application/x-ndjson;q=0, application/ndjson;q=1, application/json;q=0.5",
+        { streaming: true },
+      ),
+      PARTIAL_JSON_CONTENT_TYPE,
+    );
+    assert.equal(
+      partialContentType("application/ndjson", { streaming: true }),
+      null,
+    );
+  });
 });
 
 describe("createCompressionFilter and isCompressibleContentType", () => {

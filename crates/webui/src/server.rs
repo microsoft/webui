@@ -53,52 +53,167 @@ pub const PARTIAL_JSON_CONTENT_TYPE: &str = "application/json";
 /// partial responses.
 pub const PARTIAL_NDJSON_CONTENT_TYPE: &str = "application/x-ndjson";
 
-fn parse_accept_q(params: &str) -> f32 {
-    for raw_param in params.split(';') {
-        let Some((key, value)) = raw_param.trim().split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("q") {
-            return value
-                .trim()
-                .parse::<f32>()
-                .ok()
-                .filter(|q| (0.0..=1.0).contains(q))
-                .unwrap_or(1.0);
-        }
-    }
-    1.0
+/// Negotiated response kind from an HTTP `Accept` header for full-document
+/// SPA fallback and partial-navigation routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceptKind {
+    /// Neither an explicit HTML document nor a partial response was negotiated.
+    None,
+    /// Full HTML document (`text/html` or `application/xhtml+xml`).
+    Html,
+    /// Single-record buffered JSON partial (`application/json`).
+    Json,
+    /// Multi-record streaming NDJSON partial (`application/x-ndjson`).
+    Ndjson,
 }
 
-fn accept_weights(accept: &str) -> (f32, f32, f32) {
-    let mut html_q = 0.0_f32;
-    let mut json_q = 0.0_f32;
-    let mut ndjson_q = 0.0_f32;
+#[derive(Clone, Copy, Default)]
+struct MediaMatch {
+    seen: bool,
+    q: f32,
+}
 
-    for raw_media in accept.split(',') {
-        let (media, params) = raw_media
-            .split_once(';')
-            .map_or((raw_media, ""), |(value, params)| (value, params));
-        let q = parse_accept_q(params);
-        if q <= 0.0 {
-            continue;
+impl MediaMatch {
+    fn record(&mut self, q: f32) {
+        if !self.seen || q > self.q {
+            self.q = q;
         }
+        self.seen = true;
+    }
+}
 
-        let media = media.trim();
-        if media.eq_ignore_ascii_case("text/html")
-            || media.eq_ignore_ascii_case("application/xhtml+xml")
-        {
-            html_q = html_q.max(q);
+#[derive(Clone, Copy, Default)]
+struct AcceptWeights {
+    text_html: MediaMatch,
+    xhtml: MediaMatch,
+    text_star: MediaMatch,
+    any_star: MediaMatch,
+    json: MediaMatch,
+    x_ndjson: MediaMatch,
+}
+
+impl AcceptWeights {
+    fn record(&mut self, media: &str, q: f32) {
+        if media.eq_ignore_ascii_case("text/html") {
+            self.text_html.record(q);
+        } else if media.eq_ignore_ascii_case("application/xhtml+xml") {
+            self.xhtml.record(q);
+        } else if media.eq_ignore_ascii_case("text/*") {
+            self.text_star.record(q);
+        } else if media == "*/*" {
+            self.any_star.record(q);
         } else if media.eq_ignore_ascii_case("application/json") {
-            json_q = json_q.max(q);
-        } else if media.eq_ignore_ascii_case("application/x-ndjson")
-            || media.eq_ignore_ascii_case("application/ndjson")
-        {
-            ndjson_q = ndjson_q.max(q);
+            self.json.record(q);
+        } else if media.eq_ignore_ascii_case("application/x-ndjson") {
+            self.x_ndjson.record(q);
         }
     }
 
-    (html_q, json_q, ndjson_q)
+    fn explicit_html_q(&self) -> f32 {
+        self.text_html.q.max(self.xhtml.q)
+    }
+
+    fn effective_html_q(&self) -> f32 {
+        let text_html_q = if self.text_html.seen {
+            self.text_html.q
+        } else if self.text_star.seen {
+            self.text_star.q
+        } else if self.any_star.seen {
+            self.any_star.q
+        } else {
+            0.0
+        };
+        text_html_q.max(self.xhtml.q)
+    }
+}
+
+fn split_unquoted_once(input: &str, delim: u8) -> (&str, Option<&str>) {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, &byte) in input.as_bytes().iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+        } else if byte == b'"' {
+            in_quotes = true;
+        } else if byte == delim {
+            return (&input[..index], Some(&input[index + 1..]));
+        }
+    }
+    (input, None)
+}
+
+fn parse_accept_q(mut params: &str) -> f32 {
+    loop {
+        let (raw_param, rest) = split_unquoted_once(params, b';');
+        if let Some((key, value)) = raw_param.trim().split_once('=') {
+            if key.trim().eq_ignore_ascii_case("q") {
+                // HTTP qvalues are finite and within 0..=1. Anything outside
+                // that range is malformed and falls back to the default of 1.0
+                // so an invalid header cannot force a 404 or skew tie-breaking.
+                return value
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|q| (0.0..=1.0).contains(q))
+                    .unwrap_or(1.0);
+            }
+        }
+        let Some(next) = rest else {
+            return 1.0;
+        };
+        params = next;
+    }
+}
+
+fn parse_accept_weights(mut accept: &str) -> AcceptWeights {
+    let mut weights = AcceptWeights::default();
+    loop {
+        let (raw_media, rest) = split_unquoted_once(accept, b',');
+        let (media, params) = split_unquoted_once(raw_media, b';');
+        let q = params.map_or(1.0, parse_accept_q);
+        weights.record(media.trim(), q);
+        let Some(next) = rest else {
+            return weights;
+        };
+        accept = next;
+    }
+}
+
+/// Negotiate the response kind from an HTTP `Accept` header.
+///
+/// Honors RFC 9110 quoted media parameters, `q=0` exclusions, and `text/*` /
+/// `*/*` wildcard specificity when comparing HTML against explicit partial
+/// media types (`application/json` and canonical `application/x-ndjson`).
+/// Wildcards never trigger HTML SPA fallback or partial opt-in on their own;
+/// [`AcceptKind::Html`] is returned only when `text/html` or
+/// `application/xhtml+xml` is explicitly accepted (`q > 0`).
+#[must_use]
+pub fn negotiate_accept(accept: Option<&str>, streaming: bool) -> AcceptKind {
+    let Some(accept) = accept else {
+        return AcceptKind::None;
+    };
+    let weights = parse_accept_weights(accept);
+    let effective_html_q = weights.effective_html_q();
+    if streaming
+        && weights.x_ndjson.q > 0.0
+        && weights.x_ndjson.q >= effective_html_q
+        && weights.x_ndjson.q >= weights.json.q
+    {
+        return AcceptKind::Ndjson;
+    }
+    if weights.json.q > 0.0 && weights.json.q >= effective_html_q {
+        return AcceptKind::Json;
+    }
+    if weights.explicit_html_q() > 0.0 {
+        return AcceptKind::Html;
+    }
+    AcceptKind::None
 }
 
 /// Negotiate the partial-navigation `Content-Type` from an HTTP `Accept` header.
@@ -113,27 +228,16 @@ fn accept_weights(accept: &str) -> (f32, f32, f32) {
 /// instead of violating the client's `Accept` header.
 ///
 /// When `streaming` is `true` (for multi-record newline-delimited responses),
-/// this returns `Some("application/x-ndjson")` when the client accepts NDJSON
-/// with weight at least as high as both HTML and JSON, and falls back to
-/// `Some("application/json")` when JSON is acceptable with weight at least as
-/// high as HTML.
+/// this returns `Some("application/x-ndjson")` when the client accepts
+/// `application/x-ndjson` with weight at least as high as both HTML and JSON,
+/// and falls back to `Some("application/json")` when JSON is acceptable with
+/// weight at least as high as HTML.
 #[must_use]
 pub fn partial_content_type(accept: Option<&str>, streaming: bool) -> Option<&'static str> {
-    let accept = accept?;
-    let (html_q, json_q, ndjson_q) = accept_weights(accept);
-    if streaming {
-        if ndjson_q > 0.0 && ndjson_q >= html_q && ndjson_q >= json_q {
-            return Some(PARTIAL_NDJSON_CONTENT_TYPE);
-        }
-        if json_q > 0.0 && json_q >= html_q {
-            return Some(PARTIAL_JSON_CONTENT_TYPE);
-        }
-        return None;
-    }
-    if json_q > 0.0 && json_q >= html_q {
-        Some(PARTIAL_JSON_CONTENT_TYPE)
-    } else {
-        None
+    match negotiate_accept(accept, streaming) {
+        AcceptKind::Json => Some(PARTIAL_JSON_CONTENT_TYPE),
+        AcceptKind::Ndjson => Some(PARTIAL_NDJSON_CONTENT_TYPE),
+        AcceptKind::Html | AcceptKind::None => None,
     }
 }
 
@@ -643,6 +747,84 @@ mod tests {
             "application/x-ndjson, application/json;q=0"
         )));
         assert!(!accepts_partial(Some("text/html")));
+
+        // Quoted parameters with embedded commas, semicolons, and escaped quotes
+        assert_eq!(
+            negotiate_accept(
+                Some(r#"application/json;profile="a,b";q=0, text/html"#),
+                false,
+            ),
+            AcceptKind::Html
+        );
+        assert_eq!(
+            partial_content_type(
+                Some(r#"application/json;profile="a,b";q=0, text/html"#),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            partial_content_type(
+                Some(r#"application/json;profile="a\"b;q=0";q=0.9, text/html;q=0.8"#),
+                false,
+            ),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+
+        // Wildcard specificity for HTML (`text/*` and `*/*`) vs explicit overrides
+        assert_eq!(
+            partial_content_type(Some("text/*;q=1, application/json;q=0.5"), false),
+            None
+        );
+        assert_eq!(
+            partial_content_type(Some("*/*;q=1, application/json;q=0.5"), false),
+            None
+        );
+        assert_eq!(
+            partial_content_type(
+                Some("text/html;q=0, text/*;q=1, application/json;q=0.5"),
+                false
+            ),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(
+                Some("text/html;q=0, */*;q=1, application/json;q=0.5"),
+                false
+            ),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("text/*;q=0, */*;q=1, application/json;q=0.5"), false),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(
+                Some("text/html;q=0.2, text/*;q=1, application/json;q=0.5"),
+                false
+            ),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(
+            partial_content_type(Some("*/*, application/json"), false),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        // Wildcards alone never fabricate HTML fallback or JSON opt-in
+        assert_eq!(negotiate_accept(Some("*/*"), false), AcceptKind::None);
+        assert_eq!(
+            negotiate_accept(Some("text/javascript,*/*;q=0.1"), false),
+            AcceptKind::None
+        );
+
+        // Canonical application/x-ndjson q=0 must not be overridden by application/ndjson alias
+        assert_eq!(
+            partial_content_type(
+                Some("application/x-ndjson;q=0, application/ndjson;q=1, application/json;q=0.5"),
+                true,
+            ),
+            Some(PARTIAL_JSON_CONTENT_TYPE)
+        );
+        assert_eq!(partial_content_type(Some("application/ndjson"), true), None);
     }
 
     #[test]
