@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { registerTemplateData } from './template-registry.js';
-import { registerComponentStyleCatalog } from './element/style-catalog.js';
+import { fail, registerComponentStyleCatalog } from './element/style-catalog.js';
 import { MAX_MARKER_SCAN_NODES } from './streaming-dom.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
@@ -98,61 +98,55 @@ function resolveInlineStyles(
   range?: HydrationRange,
 ): void {
   let pending = 0;
-  for (const id of Object.keys(resources)) {
+  for (const id in resources) {
+    if (!Object.hasOwn(resources, id)) continue;
     const resource = resources[id];
     if (resource?.kind === 'style' && resource.css === null) pending++;
   }
   if (pending === 0) return;
 
-  const stack: Element[] = [];
-  let cursor = range?.start?.nextSibling ?? null;
+  // Incremental forward DFS with O(depth) stack: avoids seeding all range
+  // siblings up front and stops as soon as every pending resource is resolved.
+  let cursor: Node | null = range?.start?.nextSibling ?? null;
   const end = range?.end ?? null;
-  while (cursor && cursor !== end) {
-    if (cursor.nodeType === 1) stack.push(cursor as Element);
-    cursor = cursor.nextSibling;
-  }
-
+  const stack: Element[] = [];
   let visited = 0;
-  let exhausted = false;
-  while (stack.length > 0 && pending > 0) {
-    if (++visited > MAX_MARKER_SCAN_NODES) {
-      exhausted = true;
-      break;
+
+  while (pending > 0) {
+    let el = stack.pop();
+    if (!el) {
+      while (cursor && cursor !== end && cursor.nodeType !== 1) cursor = cursor.nextSibling;
+      if (!cursor || cursor === end) break;
+      el = cursor as Element;
+      cursor = cursor.nextSibling;
+    } else if (el.nextElementSibling) {
+      stack.push(el.nextElementSibling);
     }
-    const el = stack.pop()!;
-    if (el.tagName === 'STYLE' && el.getAttribute('data-ws-style') !== null) {
-      const id = el.getAttribute('data-webui-resource');
-      if (id !== null) {
-        const resource = resources[id];
+
+    if (++visited > MAX_MARKER_SCAN_NODES) {
+      fail(`Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes.`);
+    }
+
+    if (el.tagName === 'STYLE') {
+      if (el.getAttribute('data-ws-style') !== null) {
+        const id = el.getAttribute('data-webui-resource');
+        const resource = id !== null ? resources[id] : undefined;
         if (resource?.kind === 'style' && resource.css === null) {
           resource.css = el.textContent ?? '';
           el.removeAttribute('data-ws-style');
           pending--;
-          if (pending === 0) break;
         }
       }
-    }
-    for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
-      stack.push(child);
-    }
-    const shadow = el.shadowRoot;
-    if (shadow) {
-      for (let child = shadow.firstElementChild; child; child = child.nextElementSibling) {
-        stack.push(child);
-      }
+    } else {
+      if (el.firstElementChild) stack.push(el.firstElementChild);
+      const shadowChild = el.shadowRoot?.firstElementChild;
+      if (shadowChild) stack.push(shadowChild);
     }
   }
 
   if (pending > 0) {
-    if (exhausted) {
-      throw new Error(
-        `[WebUI] Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes.`,
-      );
-    }
     const missing = Object.keys(resources)
       .filter((id) => resources[id]?.kind === 'style' && resources[id]?.css === null);
-    throw new Error(
-      `[WebUI] Missing inline component stylesheet in streaming checkpoint: ${missing.join(', ')}`,
-    );
+    fail(`Missing inline component stylesheet in streaming checkpoint: ${missing.join(', ')}`);
   }
 }

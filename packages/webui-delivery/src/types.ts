@@ -28,6 +28,7 @@ declare global {
   interface Window {
     __webui?: WebUIRuntimeGlobal;
     __webuiDocumentLinks?: (doc: Document, refresh?: boolean) => import('./route-links.js').DocumentLinkSource;
+    __webuiCaptureStyles?: (nodes: ArrayLike<Node>) => void;
     __webuiRegisterComponentStyles?: (value: unknown, resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined) => Promise<void> | undefined;
     __webuiPrepareTemplates?: (templates: Record<string, unknown>) => void;
     __webuiPrepareResources?: (
@@ -54,7 +55,7 @@ declare global {
 
 export type ComponentStyleResource = (
   | { kind: 'link'; href: string }
-  | { kind: 'style'; css: string }
+  | { kind: 'style'; css: string | null }
   | { kind: 'module'; specifier: string; css: string }
 ) & {
   /** Component resource IDs whose rules this bundled resource covers. */

@@ -53,7 +53,7 @@ pub(super) struct PendingStreamingRoot<'data> {
 #[derive(Clone, Copy)]
 pub(crate) enum ComponentHostOrigin {
     ParserProduced { style_source: bool },
-    HandlerGenerated,
+    HandlerGenerated { buffered_style_source: bool },
 }
 
 impl ComponentHostOrigin {
@@ -66,11 +66,12 @@ impl ComponentHostOrigin {
     #[inline]
     #[must_use]
     pub(crate) fn allows_buffered_inline_style_sources(self) -> bool {
-        !matches!(
+        matches!(
             self,
-            Self::ParserProduced {
-                style_source: false
-            }
+            Self::ParserProduced { style_source: true }
+                | Self::HandlerGenerated {
+                    buffered_style_source: true
+                }
         )
     }
 }
@@ -301,7 +302,7 @@ pub(crate) fn consume_streaming_component_root(
                 return Err(mismatched_streaming_root_error(pending.tag, tag));
             }
         }
-        ComponentHostOrigin::HandlerGenerated => {
+        ComponentHostOrigin::HandlerGenerated { .. } => {
             if !streaming.generated_root_ready {
                 return Err(generated_streaming_root_error(tag));
             }

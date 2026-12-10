@@ -812,6 +812,44 @@ describe('streaming inline styles', () => {
       }
     });
   }
+
+  test('resolves an early inline style in forward DFS order before exceeding the 50k node budget', async () => {
+    __resetStreamingCoordinatorForTests();
+    const { messages, restore } = captureErrors();
+    try {
+      const styleEl = element('style', {
+        attrs: {
+          'data-webui-resource': 'early-card',
+          'data-webui-strategy': 'style',
+          'data-ws-style': '',
+        },
+        text: ':host{display:block}',
+      });
+      const trailing = Array.from({ length: MAX_MARKER_SCAN_NODES + 5 }, () => element('span'));
+      const boundary = buildBoundary(0, 0, [element('div', { children: [styleEl, ...trailing] })], {
+        styleInventory: '01',
+        componentStyles: {
+          version: 1,
+          strategy: 'style',
+          resources: {
+            'early-card': { kind: 'style', css: null },
+          },
+          closures: { 'early-card': ['early-card'] },
+        },
+      });
+      enqueue(boundary.sentinel);
+      await flush();
+      assert.equal(
+        messages.some(m => m.includes('Inline component stylesheet scan exceeded')),
+        false,
+        `forward DFS should resolve early-card before scanning trailing siblings: ${messages.join('; ')}`,
+      );
+      assert.equal(styleEl.getAttribute('data-ws-style'), null, 'resolved source marker should be stripped');
+      assertScaffoldCleaned(boundary);
+    } finally {
+      restore();
+    }
+  });
 });
 
 // ── Tests ────────────────────────────────────────────────────────────

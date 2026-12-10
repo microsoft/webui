@@ -847,7 +847,16 @@ outside the wrapper. The effective result is surfaced as `meta.sd`:
 - Otherwise → light DOM client-created.
 
 Style resources follow compiler-ordered closures and install once per Document
-or ShadowRoot. A ShadowRoot is a closure cut point.
+or ShadowRoot. A ShadowRoot is a closure cut point. For fresh client-created
+ShadowRoots with no authored `<style>` tags or lazy Light-DOM style owners,
+`Style`-strategy resources without `@import` (or escaped at-rules) promote once
+per Document into a shared constructable `CSSStyleSheet` adopted via
+`adoptedStyleSheets`; roots that mix authored `<style>` tags, lazy style owners,
+or unpromotable CSS fall back to native `<style>` insertion before template
+children to preserve SSR cascade order. Deferred `css: null` entries emitted by
+buffered SSR are harvested on demand (`<head>` before `<body>`), before DOM
+teardown (conditional/repeat, SPA route clearing, and structural reconnect),
+and before conflict validation against later registrations.
 
 ---
 

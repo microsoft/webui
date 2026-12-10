@@ -450,8 +450,16 @@ impl WebUiFragment {
 
     /// Create an outlet fragment.
     pub fn outlet() -> Self {
+        Self::outlet_with_style_source(false)
+    }
+
+    /// Create an outlet fragment carrying its compiler-proven buffered style
+    /// source eligibility.
+    pub fn outlet_with_style_source(streaming_style_source: bool) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::Outlet(WebUiFragmentOutlet {})),
+            fragment: Some(web_ui_fragment::Fragment::Outlet(WebUiFragmentOutlet {
+                streaming_style_source,
+            })),
         }
     }
 }
@@ -2469,6 +2477,7 @@ mod tests {
                 pending_component: "loading-skeleton".to_string(),
                 error_component: "error-page".to_string(),
                 content_fragment_id: String::new(),
+                streaming_style_source: false,
             })),
         };
         fragments.insert(

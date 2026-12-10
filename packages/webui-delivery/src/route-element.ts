@@ -210,6 +210,7 @@ export function mountedRouteComponent(
 
 /** Remove replaceable route content while retaining compiler-owned style markers. */
 export function clearRouteContent(route: HTMLElement): void {
+  if (route.firstElementChild) window.__webuiCaptureStyles?.(route.children);
   let node = route.firstChild;
   while (node) {
     const next = node.nextSibling;

@@ -219,6 +219,7 @@ pub(crate) fn build_route_fragment(
         pending_component: attrs.pending_component.clone(),
         error_component: attrs.error_component.clone(),
         content_fragment_id: String::new(),
+        streaming_style_source: false,
     }
 }
 

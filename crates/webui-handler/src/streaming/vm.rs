@@ -1311,7 +1311,9 @@ impl ContinuationVm {
         self.push(Frame::GeneratedComponentEnd { tag, spanning })?;
         self.begin_component(
             &component,
-            ComponentHostOrigin::HandlerGenerated,
+            ComponentHostOrigin::HandlerGenerated {
+                buffered_style_source: false,
+            },
             (handler, protocol),
             context,
         )

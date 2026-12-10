@@ -401,12 +401,23 @@ pub struct WebUiFragmentRoute {
     /// path; nested route declarations remain in children.
     #[prost(string, tag = "11")]
     pub content_fragment_id: ::prost::alloc::string::String,
+    /// The compiler placed this route in ordinary HTML where its matched host's
+    /// inline stylesheet can be harvested from the live document during buffered
+    /// rendering.
+    #[prost(bool, tag = "12")]
+    pub streaming_style_source: bool,
 }
 /// Outlet placeholder — marks where matched child route content renders.
 /// Components use this to indicate where nested route children are rendered.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct WebUiFragmentOutlet {}
+pub struct WebUiFragmentOutlet {
+    /// The compiler placed this outlet in ordinary HTML where its matched child
+    /// route's inline stylesheet can be harvested from the live document during
+    /// buffered rendering.
+    #[prost(bool, tag = "1")]
+    pub streaming_style_source: bool,
+}
 /// Opaque plugin-specific data passed from parser plugin to handler plugin.
 /// WebUI framework does not interpret this data — it is a pass-through conduit.
 /// Each parser/handler plugin pair defines its own binary contract for the data field.

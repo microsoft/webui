@@ -161,10 +161,13 @@ function mergeFallbackComponentStyles(
   const closures = { ...current.closures };
   for (const id of Object.keys(next.resources)) {
     const existing = resources[id];
-    if (existing && !sameComponentStyleResource(existing, next.resources[id])) {
+    const incoming = next.resources[id];
+    if (existing && !sameComponentStyleResource(existing, incoming)) {
       throw new Error(`[Router] Conflicting component style resource "${id}".`);
     }
-    resources[id] = next.resources[id];
+    if (!existing || (existing.kind === 'style' && existing.css === null && incoming.kind === 'style' && incoming.css !== null)) {
+      resources[id] = incoming;
+    }
   }
   for (const root of Object.keys(next.closures)) {
     const existing = closures[root];
@@ -201,7 +204,9 @@ function sameComponentStyleResource(
     case 'link':
       return next.kind === 'link' && current.href === next.href;
     case 'style':
-      return next.kind === 'style' && current.css === next.css;
+      return next.kind === 'style' && (
+        current.css === next.css || current.css === null || next.css === null
+      );
     case 'module':
       return next.kind === 'module' &&
         current.specifier === next.specifier &&
@@ -381,7 +386,7 @@ function validateComponentStyles(value: unknown): ComponentStyles {
     }
     if (
       (resource.kind === 'link' && (!resource.href || typeof resource.href !== 'string')) ||
-      (resource.kind === 'style' && typeof resource.css !== 'string') ||
+      (resource.kind === 'style' && typeof resource.css !== 'string' && resource.css !== null) ||
       (resource.kind === 'module' && (
         !resource.specifier || typeof resource.specifier !== 'string' ||
         typeof resource.css !== 'string'

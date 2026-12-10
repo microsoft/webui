@@ -15,6 +15,8 @@ import { catalogFor } from './style-catalog.js';
 import { resolveAsset } from '../asset-base.js';
 import { speculativeTemplates, waitForLoad } from '../speculation.js';
 
+declare const __WEBUI_DEV__: boolean;
+
 interface LinkStyleFailure {
   readonly href: string;
   readonly reason: string;
@@ -202,12 +204,13 @@ export function prepareTemplateLinkStyles(
 export function prepareRegisteredLinkStyles(
   templates: Record<string, TemplateMeta>,
 ): Promise<void> | undefined {
-  const pending: Promise<void>[] = [];
+  let pending: Promise<void>[] | undefined;
   for (const name in templates) {
+    if (!Object.hasOwn(templates, name)) continue;
     const ready = prepareTemplateLinkStyles(templates[name]);
-    if (ready) pending.push(ready);
+    if (ready) (pending ??= []).push(ready);
   }
-  return pending.length ? Promise.all(pending).then(() => {}) : undefined;
+  return pending ? Promise.all(pending).then(() => {}) : undefined;
 }
 
 /** Prepare every Link-mode component stylesheet in a registered catalog. */
@@ -217,12 +220,12 @@ export function prepareComponentStyleLinks(
 ): Promise<void> | undefined {
   if (styles.strategy !== 'link') return undefined;
   const installed = resident?.();
-  const hrefs = new Set<string>();
+  let hrefs: Set<string> | undefined;
   for (const id in styles.resources) {
     const resource = styles.resources[id];
-    if (resource.kind === 'link' && !installed?.has(id)) hrefs.add(resource.href);
+    if (resource.kind === 'link' && !installed?.has(id)) (hrefs ??= new Set()).add(resource.href);
   }
-  return hrefs.size ? preloadComponentAssetStyles([...hrefs]) : undefined;
+  return hrefs ? preloadComponentAssetStyles([...hrefs]) : undefined;
 }
 
 /**
@@ -283,6 +286,12 @@ export function preloadComponentAssetStyles(
   return pending ? Promise.all(pending).then(() => {}) : undefined;
 }
 
+/** Return an already-promoted or promotable shared sheet for one component link URL. */
+export function promotedComponentLinkSheet(owner: Document, href: string): CSSStyleSheet | undefined {
+  const record = componentLinkRecords.get(owner)?.get(href);
+  return record && (record.sheet ?? promoteSource(record));
+}
+
 /**
  * Adopt shared sheets for the resolved component link URLs a root still needs.
  *
@@ -295,12 +304,11 @@ export function adoptPromotedComponentLinks(
   hrefs: readonly string[],
   flags = 0,
 ): boolean {
-  const records = componentLinkRecords.get(root.ownerDocument);
-  if (!records || hrefs.length === 0) return false;
+  if (hrefs.length === 0) return false;
+  const owner = root.ownerDocument;
   const sheets = new Array<CSSStyleSheet>(hrefs.length);
   for (let i = 0; i < hrefs.length; i++) {
-    const record = records.get(hrefs[i]);
-    const sheet = record && (record.sheet ?? promoteSource(record));
+    const sheet = promotedComponentLinkSheet(owner, hrefs[i]);
     if (!sheet) return false;
     sheets[i] = sheet;
   }
@@ -1404,5 +1412,9 @@ function reportStylesheetFailure(
 ): Error {
   const message = `[WebUI] Stylesheet "${href}" failed to load for <${host.localName}>.`;
   console.error(reason ? `${message} (${reason})` : message);
-  return new Error(message);
+  return new Error(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `${message} Check URL, network, or CSP.`
+      : message,
+  );
 }

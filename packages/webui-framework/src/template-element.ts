@@ -1823,8 +1823,12 @@ function appendStagedChildren(root: Node, stagingRoot: Node, host: TemplateEleme
   }
 }
 
-function removeInstanceNodes(nodes: readonly Node[]): void {
+function captureConnectedStyles(nodes: ArrayLike<Node>): void {
   componentStyleRuntime?.captureBeforeRemove?.(nodes);
+}
+
+function removeInstanceNodes(nodes: readonly Node[]): void {
+  captureConnectedStyles(nodes);
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     const previous = renderWork?.remove(node);
@@ -2074,6 +2078,7 @@ function mountTemplate(
       if (isComponentStyleMarker(child)) retainedStyles.push(child);
       child = child.nextElementSibling;
     }
+    captureConnectedStyles(root.children);
     root.replaceChildren(...retainedStyles);
   } else if (shadow && !resetClientShadow) {
     root = shadow;
@@ -2082,7 +2087,10 @@ function mountTemplate(
     isSSR = true;
   } else if (renderShadow) {
     freshShadow = shadow === null;
-    if (resetClientShadow) renderShadow.replaceChildren();
+    if (resetClientShadow) {
+      captureConnectedStyles(renderShadow.children);
+      renderShadow.replaceChildren();
+    }
     root = renderShadow;
   }
 

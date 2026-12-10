@@ -2101,6 +2101,170 @@ fn buffered_fragment_without_body_end_emits_no_data_ws_style() {
 }
 
 #[test]
+fn buffered_opaque_routes_and_noscript_slotted_children_retain_full_css() {
+    const ROUTE_CSS: &str = ":host{display:block}.route-probe{color:rgb(11,22,33)}";
+    const HOST_CSS: &str = ":host{display:block}.host-probe{color:rgb(44,55,66)}";
+    const SLOTTED_CSS: &str = ":host{display:block}.slotted-probe{color:rgb(77,88,99)}";
+
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        ..Default::default()
+    });
+    let components = [
+        (
+            "route-card",
+            "<span class=\"route-probe\">route</span>",
+            ROUTE_CSS,
+        ),
+        (
+            "slot-host",
+            "<div class=\"host-probe\"><slot></slot></div>",
+            HOST_CSS,
+        ),
+        (
+            "slotted-card",
+            "<span class=\"slotted-probe\">slot</span>",
+            SLOTTED_CSS,
+        ),
+    ];
+    for (tag, template, css) in components {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .unwrap();
+    }
+    let entry = document(concat!(
+        r#"<template id="inert"><route path="/" component="route-card"></route></template>"#,
+        "<noscript><slot-host><slotted-card></slotted-card></slot-host></noscript>",
+    ));
+    parser.parse("index.html", &entry).unwrap();
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.set_css_strategy(CssStrategy::Style);
+    for (tag, _, css) in components {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                css: css.to_string(),
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    protocol.populate_style_closures(&["index.html"]);
+    protocol.initial_state_strategy = InitialStateStrategy::Full as i32;
+    protocol.build_id = "buffered-opaque-route-noscript-test".into();
+    let protocol = Protocol::new(protocol);
+    let handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut writer = StringWriter::default();
+    handler
+        .render(
+            &protocol,
+            &test_json!({}),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+
+    let html = &writer.output;
+    let (_, after) = html
+        .split_once(r#"<script type="application/json" id="webui-data">"#)
+        .expect("bootstrap JSON");
+    let (json, _) = after.split_once("</script>").unwrap();
+    let payload: serde_json::Value = serde_json::from_str(json).unwrap();
+    let resources = &payload["componentStyles"]["resources"];
+    assert_eq!(
+        resources["route-card"]["css"],
+        serde_json::json!(ROUTE_CSS),
+        "route inside <template> must retain full CSS in bootstrap"
+    );
+    assert_eq!(
+        resources["slot-host"]["css"],
+        serde_json::json!(HOST_CSS),
+        "host inside <noscript> must retain full CSS in bootstrap"
+    );
+    assert_eq!(
+        resources["slotted-card"]["css"],
+        serde_json::json!(SLOTTED_CSS),
+        "slotted child inside <noscript> must retain full CSS in bootstrap"
+    );
+}
+
+#[test]
+fn streaming_open_span_and_nested_boundary_emit_single_inline_style_source() {
+    const PAGE_CSS: &str = ":host{display:block}";
+    const SHARED_CSS: &str = ":host{display:block}.shared{color:rgb(12,34,56)}";
+
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        ..Default::default()
+    });
+    let components = [
+        (
+            "span-page",
+            concat!(
+                "<shared-card></shared-card>",
+                r#"<boundary name="inner"><shared-card></shared-card></boundary>"#,
+            ),
+            PAGE_CSS,
+        ),
+        (
+            "shared-card",
+            "<span class=\"shared\">ok</span>",
+            SHARED_CSS,
+        ),
+    ];
+    for (tag, template, css) in components {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .unwrap();
+    }
+    let entry = document("<span-page></span-page>");
+    parser.parse("index.html", &entry).unwrap();
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.set_css_strategy(CssStrategy::Style);
+    for (tag, _, css) in components {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                css: css.to_string(),
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    protocol.populate_style_closures(&["index.html"]);
+    protocol.build_id = "streaming-cross-span-style-dedup".into();
+
+    let mut session = new_session(Arc::new(Protocol::new(protocol)), "/");
+    let mut streamed = String::new();
+    let mut step = session.start(&test_json!({})).unwrap();
+    streamed.push_str(&String::from_utf8(step.bytes).unwrap());
+    while !step.done {
+        let b = step.boundary.unwrap();
+        let resumed = session
+            .resume(b.instance_id, &test_json!({}), BoundaryMode::Final)
+            .unwrap();
+        streamed.push_str(&String::from_utf8(resumed.bytes).unwrap());
+        if resumed.done {
+            break;
+        }
+        step = session.advance().unwrap();
+        streamed.push_str(&String::from_utf8(step.bytes).unwrap());
+    }
+
+    let marker =
+        r#"<style data-webui-resource="shared-card" data-webui-strategy="style" data-ws-style>"#;
+    assert_eq!(
+        streamed.matches(marker).count(),
+        1,
+        "shared-card rendered in an open span and nested boundary must emit data-ws-style only once: {streamed}"
+    );
+}
+
+#[test]
 fn fixed_entry_plan_and_name_table_are_absent() {
     let route_handler = include_str!("../src/route_handler.rs");
     let streaming_module = include_str!("../src/streaming/mod.rs");

@@ -9,9 +9,11 @@ installStylesRuntime();
 
 export {
   installComponentStyles,
+} from './element/styles.js';
+export {
   prepareComponentStyles,
   registerComponentStyles,
-} from './element/styles.js';
+} from './element/style-catalog.js';
 export type {
   ComponentStyleResource,
   ComponentStyles,
