@@ -677,8 +677,6 @@ export class TemplateElement extends HTMLElement {
   // ── Lifecycle ─────────────────────────────────────────────────
 
   connectedCallback(): void {
-    const tag = this.tagName.toLowerCase();
-
     if (this.$deferredSSR || (this.$hydrated && this.$root)) {
       restoreConnection(this);
       return;
@@ -713,7 +711,7 @@ export class TemplateElement extends HTMLElement {
     if (!meta) {
       blockRenderWork(this, MISSING_TEMPLATE);
       console.warn(
-        `[WebUI] Template metadata for <${tag}> not found. ` +
+        `[WebUI] Template metadata for <${this.localName}> not found. ` +
         `Ensure the component is included in the SSR output or registered via __webui.templates.`,
       );
       return;
@@ -2624,9 +2622,8 @@ function nearestHydrationBarrier(
   while (true) {
     let parent: Element | null = current.assignedSlot ?? current.parentElement;
     if (!parent) {
-      const getRootNode = (current as Element & { getRootNode?: () => Node }).getRootNode;
-      const root = typeof getRootNode === 'function' ? getRootNode.call(current) : null;
-      parent = typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot ? root.host : null;
+      const root = current.getRootNode?.();
+      parent = root?.nodeType === 11 ? (root as ShadowRoot).host ?? null : null;
     }
     if (!parent) return undefined;
     if (parent === bypass) {

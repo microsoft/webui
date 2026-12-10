@@ -60,3 +60,19 @@ export function templateRegistrationDetail(event: Event): TemplateRegistrationDe
     waitUntil: typeof waitUntil === 'function' ? waitUntil as TemplateRegistrationDetail['waitUntil'] : undefined,
   };
 }
+
+/** Subscribe to template registration events, forwarding errors to `waitUntil` when provided. */
+export function onTemplatesRegistered(
+  handler: (detail: TemplateRegistrationDetail) => void,
+): void {
+  window.addEventListener(TEMPLATES_REGISTERED_EVENT, (event: Event) => {
+    const detail = templateRegistrationDetail(event);
+    if (!detail) return;
+    try {
+      handler(detail);
+    } catch (error) {
+      if (!detail.waitUntil) throw error;
+      detail.waitUntil(Promise.reject(error));
+    }
+  });
+}

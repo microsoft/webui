@@ -5,6 +5,7 @@ import {
   adoptPreparedSheets,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
+  COMPONENT_LINKS_STRICT,
   COMPONENT_ROOT_FRESH,
   installComponentLinkStyles,
   isNativeOnlyComponentLink,
@@ -713,30 +714,6 @@ function adoptPromotedClosure(
   return true;
 }
 
-/**
- * Rewrite `adoptedStyleSheets` so framework sheets follow reserved order.
- *
- * Sheets adopted by application code keep their relative order ahead of the
- * framework's, matching the append-only behavior of a single closure install.
- * The array is only assigned when it actually changes, since assignment
- * invalidates style for the whole tree.
- */
-function applyModuleOrder(target: StyleTarget, state: ModuleAdoptionState): void {
-  const adopted = target.adoptedStyleSheets;
-  const owned = new Set(state.values());
-  const next: CSSStyleSheet[] = [];
-  for (let i = 0; i < adopted.length; i++) {
-    if (!owned.has(adopted[i])) next.push(adopted[i]);
-  }
-  for (const sheet of owned) {
-    if (sheet) next.push(sheet);
-  }
-  if (next.length === adopted.length && next.every((sheet, i) => sheet === adopted[i])) {
-    return;
-  }
-  target.adoptedStyleSheets = next;
-}
-
 function commitModules(
   target: StyleTarget,
   ids: readonly string[],
@@ -744,14 +721,23 @@ function commitModules(
   styleState: TargetStyleState,
 ): void {
   const state = styleState.moduleOrder!;
-  const catalog = catalogFor(owningDocument(target));
-  for (let i = 0; i < sheets.length; i++) {
-    state.set(ids[i], sheets[i]);
+  const ordered: CSSStyleSheet[] = [];
+  for (const [id, current] of state) {
+    const idx = ids.indexOf(id);
+    const sheet = idx >= 0 && idx < sheets.length ? sheets[idx] : current;
+    if (sheet && !ordered.includes(sheet)) ordered.push(sheet);
   }
-  applyModuleOrder(target, state);
+  if (
+    ordered.length &&
+    !adoptPreparedSheets(target, ordered, COMPONENT_LINKS_APPEND | COMPONENT_LINKS_STRICT)
+  ) {
+    fail('Failed to adopt component module stylesheets.');
+  }
+  const catalog = catalogFor(owningDocument(target));
   const markers = styleState.moduleElements;
   for (let i = 0; i < sheets.length; i++) {
     const id = ids[i];
+    state.set(id, sheets[i]);
     markResourceInstalled(styleState, id, catalog.resources.get(id));
     // Drop the element reference with the node so an adopted fallback does not
     // stay reachable for the lifetime of the CSS tree.

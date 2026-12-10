@@ -470,23 +470,6 @@ function handleTemplateEvent(this: BoundTemplateEvent, event: Event): void {
         resolveEventArg(owner, args[1], event, scope),
       );
       return;
-    case 3:
-      method.call(
-        owner,
-        resolveEventArg(owner, args[0], event, scope),
-        resolveEventArg(owner, args[1], event, scope),
-        resolveEventArg(owner, args[2], event, scope),
-      );
-      return;
-    case 4:
-      method.call(
-        owner,
-        resolveEventArg(owner, args[0], event, scope),
-        resolveEventArg(owner, args[1], event, scope),
-        resolveEventArg(owner, args[2], event, scope),
-        resolveEventArg(owner, args[3], event, scope),
-      );
-      return;
     default: {
       const values = new Array<unknown>(args.length);
       for (let i = 0; i < args.length; i++) {
