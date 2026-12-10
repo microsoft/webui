@@ -24,17 +24,17 @@ build = ["dep:microsoft-webui"]
 [dependencies]
 napi = { workspace = true }
 napi-derive = { workspace = true }
-microsoft-webui-handler = { path = "../webui-handler", version = "3.5.0", optional = true }
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.0", optional = true }
-microsoft-webui = { path = "../webui", version = "3.5.0", optional = true }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.5.1", optional = true }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.1", optional = true }
+microsoft-webui = { path = "../webui", version = "3.5.1", optional = true }
 serde_json = { workspace = true }
 
 [build-dependencies]
 napi-build = { workspace = true }
 
 [dev-dependencies]
-microsoft-webui-parser = { path = "../webui-parser", version = "3.5.0", default-features = false }
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.0", features = ["projection-manifest"] }
+microsoft-webui-parser = { path = "../webui-parser", version = "3.5.1", default-features = false }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.1", features = ["projection-manifest"] }
 tempfile = { workspace = true }
 
 [lints]

@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-expressions"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "microsoft-webui-protocol",
  "microsoft-webui-state",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-handler"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "memchr",
  "microsoft-webui-expressions",
@@ -1793,7 +1793,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-protocol"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "prost",
  "serde",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-state"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "microsoft-webui-state-derive",
  "serde",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-state-derive"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-test-utils"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "microsoft-webui-protocol",
  "serde_json",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-tokens"
-version = "3.5.0"
+version = "3.5.1"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
