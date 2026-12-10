@@ -15,6 +15,7 @@ import {
   installTemplateRegistry,
 } from './template-registry.js';
 import { TEMPLATES_REGISTERED_EVENT } from './template-events.js';
+import { fail } from './element/style-catalog.js';
 import { resolveAsset } from './asset-base.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import { loadScripts, warnUnscriptedComponents } from './lazy-scripts.js';
@@ -115,6 +116,12 @@ const queues = new Map<string | number, Map<string, Armed>>();
 let listening = false;
 let releasing = false;
 
+function forEachBlock(template: TemplateMeta, visit: (block: TemplateBlockMeta) => void): void {
+  visit(template);
+  const blocks = template.b;
+  if (blocks) for (let i = 0; i < blocks.length; i++) visit(blocks[i]);
+}
+
 /** A loaded region or shared block, validated against its owner when given. */
 export function resolve(id: string, owner?: string, mount?: boolean): TemplateMeta | undefined {
   // Only mounting revives a released region, before the template cache's weak
@@ -122,10 +129,10 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
-    throw new Error(`[WebUI] Template fragment "${id}" does not belong to <${owner}>. Reload matching resources.`);
+    fail(`Template fragment "${id}" does not belong to <${owner}>. Reload matching resources.`);
   }
   if (!owners.has(template)) {
-    for (const block of [template, ...(template.b ?? [])]) owners.set(block, template);
+    forEachBlock(template, block => owners.set(block, template));
   }
   return template;
 }
@@ -193,10 +200,10 @@ async function install(region: string, url: string, priority: Priority): Promise
     priority, signal: AbortSignal.timeout?.(PACK_TIMEOUT_MS),
   } as RequestInit);
   if (!response.ok) {
-    throw new Error(`[WebUI] Lazy region pack ${url} failed with HTTP ${response.status}.`);
+    fail(`Lazy region pack ${url} failed with HTTP ${response.status}.`);
   }
   const pack = await response.json() as TemplatePack;
-  if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) throw mismatch(url, region);
+  if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) mismatch(url, region);
   const runtime = window.__webui ??= {};
   const epoch = runtime.inventoryEpoch;
   const registry = getTemplateRegistry();
@@ -239,7 +246,7 @@ async function install(region: string, url: string, priority: Priority): Promise
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     if (fresh) warnUnscriptedComponents(region, fresh, hasPendingTemplateDefinition);
   }
-  if (!resolve(region)) throw mismatch(url, region);
+  if (!resolve(region)) mismatch(url, region);
   if (fresh?.[region]) {
     registered.set(region, [pack.bits?.[region], epoch]);
   }
@@ -251,9 +258,9 @@ async function install(region: string, url: string, priority: Priority): Promise
   unready.delete(url);
 }
 
-function mismatch(url: string, region: string): Error {
-  return new Error(
-    `[WebUI] ${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`,
+function mismatch(url: string, region: string): never {
+  fail(
+    `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`,
   );
 }
 
@@ -456,12 +463,12 @@ function regions(
 ): void {
   const packs = template?.lp;
   if (!packs) return;
-  for (const block of [template, ...(template.b ?? [])]) {
+  forEachBlock(template, block => {
     for (const cond of block.c ?? []) {
       const url = packs[cond[1]];
       if (url) visit(block, cond, url, template.lc?.[cond[1]]);
     }
-  }
+  });
 }
 
 /**

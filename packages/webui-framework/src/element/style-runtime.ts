@@ -3,7 +3,7 @@
 
 import { templateHasMarkup, templateHtmlMayContainLink } from '../template-content.js';
 import type { TemplateMeta } from '../template-types.js';
-import { hasComponentStyleWork } from './style-catalog.js';
+import { fail, hasComponentStyleWork } from './style-catalog.js';
 
 export interface ComponentStyleRuntime {
   /**
@@ -31,7 +31,7 @@ const templatesWithoutLinks = new WeakSet<TemplateMeta>();
 
 export function installComponentStyleRuntime(runtime: ComponentStyleRuntime): void {
   if (componentStyleRuntime && componentStyleRuntime !== runtime) {
-    throw new Error('[WebUI] A component style runtime is already installed. Import one shared framework instance.');
+    fail('A component style runtime is already installed. Import one shared framework instance.');
   }
   componentStyleRuntime = runtime;
 }
@@ -43,9 +43,7 @@ export function requireComponentStyleRuntime(
 ): ComponentStyleRuntime | undefined {
   if (componentStyleRuntime) return componentStyleRuntime;
   if (hasComponentStyleWork(tag, ownerDocument) || containsTemplateLinks(meta)) {
-    throw new Error(
-      `[WebUI] Call startRuntime() before mounting styled <${tag}>.`,
-    );
+    fail(`Call startRuntime() before mounting styled <${tag}>.`);
   }
   return undefined;
 }

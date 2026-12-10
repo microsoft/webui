@@ -457,6 +457,13 @@ function createRenderObserver() {
     }
   }
 
+  function failObserved(element: Element, error: unknown): void {
+    const work = observersByWork.get(element);
+    if (work) {
+      for (const completion of work) release(completion, { value: error });
+    }
+  }
+
   function enterRenderWork(
     element: WorkElement,
     queued = false,
@@ -472,10 +479,7 @@ function createRenderObserver() {
       return previous;
     } catch (error) {
       unwindRenderWork(element);
-      const work = observersByWork.get(element);
-      if (work) {
-        for (const completion of work) release(completion, { value: error });
-      }
+      failObserved(element, error);
       throw error;
     }
   }
@@ -495,10 +499,7 @@ function createRenderObserver() {
   }
 
   function failRenderWork(element: Element, error: unknown): void {
-    const work = observersByWork.get(element);
-    if (work) {
-      for (const completion of work) release(completion, { value: error });
-    }
+    failObserved(element, error);
     for (const completion of opening) {
       if (within(element, completion)) release(completion, { value: error });
     }

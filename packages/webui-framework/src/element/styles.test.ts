@@ -860,6 +860,79 @@ describe('component style resources', () => {
     assert.deepEqual(root.adoptedStyleSheets, [sheet]);
   });
 
+  test('preserves SSR fallback markers and retries when Module adoption fails', async () => {
+    const document = fakeDocument();
+    const root = fakeShadow(document);
+    const parent = root as unknown as FakeParent;
+    const sheet = {} as CSSStyleSheet;
+    const marker = new FakeElement('style');
+    marker.setAttribute('data-webui-resource', 'component');
+    marker.setAttribute('data-webui-strategy', 'module');
+    parent.appendNested(marker);
+    let adopted: CSSStyleSheet[] = [];
+    let shouldFail = true;
+    Object.defineProperty(root, 'adoptedStyleSheets', {
+      get: () => adopted,
+      set: (value: CSSStyleSheet[]) => {
+        if (shouldFail) throw new Error('cross-document sheet');
+        adopted = value;
+      },
+      configurable: true,
+    });
+    registerComponentStyles({
+      version: 1,
+      strategy: 'module',
+      resources: { component: { kind: 'module', specifier: 'component', css: '.component{}' } },
+      closures: { component: ['component'] },
+    }, document);
+    setCssModuleLoaderForTests(() => Promise.resolve({ default: sheet }));
+
+    try {
+      await assert.rejects(
+        installComponentStyles('component', root)!,
+        /cross-document sheet/,
+      );
+      assert.equal(marker.removed, false, 'SSR fallback marker must stay when adoption fails');
+      assert.deepEqual(adopted, []);
+
+      shouldFail = false;
+      await installComponentStyles('component', root);
+      assert.equal(marker.removed, true, 'retry adopts and removes the SSR fallback marker');
+      assert.deepEqual(adopted, [sheet]);
+    } finally {
+      setCssModuleLoaderForTests();
+    }
+  });
+
+  test('preserves SSR fallback markers when target lacks adoptedStyleSheets', async () => {
+    const document = fakeDocument();
+    const root = fakeShadow(document);
+    delete (root as unknown as Record<string, unknown>).adoptedStyleSheets;
+    const parent = root as unknown as FakeParent;
+    const sheet = {} as CSSStyleSheet;
+    const marker = new FakeElement('style');
+    marker.setAttribute('data-webui-resource', 'component');
+    marker.setAttribute('data-webui-strategy', 'module');
+    parent.appendNested(marker);
+    registerComponentStyles({
+      version: 1,
+      strategy: 'module',
+      resources: { component: { kind: 'module', specifier: 'component', css: '.component{}' } },
+      closures: { component: ['component'] },
+    }, document);
+    setCssModuleLoaderForTests(() => Promise.resolve({ default: sheet }));
+
+    try {
+      await assert.rejects(
+        installComponentStyles('component', root)!,
+        /Failed to adopt component module stylesheets/,
+      );
+      assert.equal(marker.removed, false, 'SSR fallback marker must stay when adoptedStyleSheets is absent');
+    } finally {
+      setCssModuleLoaderForTests();
+    }
+  });
+
   test('loads and adopts Module resources in closure order', async () => {
     const document = fakeDocument();
     const root = fakeShadow(document);

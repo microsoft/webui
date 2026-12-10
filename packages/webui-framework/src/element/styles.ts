@@ -5,6 +5,7 @@ import {
   adoptPreparedSheets,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
+  COMPONENT_LINKS_STRICT,
   COMPONENT_ROOT_FRESH,
   installComponentLinkStyles,
   isNativeOnlyComponentLink,
@@ -720,18 +721,23 @@ function commitModules(
   styleState: TargetStyleState,
 ): void {
   const state = styleState.moduleOrder!;
-  const catalog = catalogFor(owningDocument(target));
-  for (let i = 0; i < sheets.length; i++) {
-    state.set(ids[i], sheets[i]);
-  }
   const ordered: CSSStyleSheet[] = [];
-  for (const sheet of state.values()) {
+  for (const [id, current] of state) {
+    const idx = ids.indexOf(id);
+    const sheet = idx >= 0 && idx < sheets.length ? sheets[idx] : current;
     if (sheet && !ordered.includes(sheet)) ordered.push(sheet);
   }
-  if (ordered.length) adoptPreparedSheets(target, ordered, COMPONENT_LINKS_APPEND);
+  if (
+    ordered.length &&
+    !adoptPreparedSheets(target, ordered, COMPONENT_LINKS_APPEND | COMPONENT_LINKS_STRICT)
+  ) {
+    fail('Failed to adopt component module stylesheets.');
+  }
+  const catalog = catalogFor(owningDocument(target));
   const markers = styleState.moduleElements;
   for (let i = 0; i < sheets.length; i++) {
     const id = ids[i];
+    state.set(id, sheets[i]);
     markResourceInstalled(styleState, id, catalog.resources.get(id));
     // Drop the element reference with the node so an adopted fallback does not
     // stay reachable for the lifetime of the CSS tree.

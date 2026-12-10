@@ -75,17 +75,14 @@ export function getTemplateStylesheets(
   return getTemplateContent(meta, true).stylesheets;
 }
 
-const LINK_START_TAG = /<link(?:[\t\n\f\r />]|$)/i;
-const STYLE_START_TAG = /<(?:link|style)(?:[\t\n\f\r />]|$)/i;
-
 /** Return whether template HTML may contain a `<link>` start tag. */
 export function templateHtmlMayContainLink(html: string): boolean {
-  return LINK_START_TAG.test(html);
+  return htmlMayContainStartTag(html, 'link');
 }
 
 /** Return whether template HTML may contain a `<link>` or `<style>` start tag. */
 export function templateHtmlMayContainStyles(html: string): boolean {
-  return STYLE_START_TAG.test(html);
+  return htmlMayContainStartTag(html, 'link') || htmlMayContainStartTag(html, 'style');
 }
 
 /** Test the root and its local blocks without materializing their DOM. */
@@ -101,6 +98,34 @@ export function templateHasMarkup(meta: TemplateMeta, check: (html: string) => b
 /** Whether a link's rel tokens select an active stylesheet. */
 export function isStylesheetRelation(link: HTMLLinkElement): boolean {
   return link.relList.contains('stylesheet') && !link.relList.contains('alternate');
+}
+
+/** Whether `code` is an HTML/CSS ASCII whitespace code unit. */
+export function isAsciiWhitespace(code: number): boolean {
+  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
+}
+
+/** Match `text` at `start` against an ASCII-lowercase `name` without allocating. */
+export function matchesAsciiLower(text: string, start: number, name: string): boolean {
+  for (let i = 0; i < name.length; i++) {
+    let code = text.charCodeAt(start + i);
+    if (code >= 65 && code <= 90) code += 32;
+    if (code !== name.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/** Find an ASCII case-insensitive start tag; `name` must be lowercase. */
+function htmlMayContainStartTag(html: string, name: string): boolean {
+  const len = name.length;
+  for (let i = html.indexOf('<'); i >= 0; i = html.indexOf('<', i + 1)) {
+    if (!matchesAsciiLower(html, i + 1, name)) continue;
+    const next = html.charCodeAt(i + 1 + len);
+    if (isNaN(next) || isAsciiWhitespace(next) || next === 47 || next === 62) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function getTemplateContent(

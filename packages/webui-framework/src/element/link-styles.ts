@@ -2,7 +2,9 @@
 // Licensed under the MIT license.
 
 import {
+  isAsciiWhitespace,
   isStylesheetRelation,
+  matchesAsciiLower,
   templateHasMarkup,
   templateHtmlMayContainLink,
   templateHtmlMayContainStyles,
@@ -113,6 +115,12 @@ export const COMPONENT_ROOT_FRESH = 2;
  * sheets in `root.adoptedStyleSheets`, preserving lazy activation cascade order.
  */
 export const COMPONENT_LINKS_APPEND = 8;
+
+/**
+ * `adoptPreparedSheets` flag: rethrow `adoptedStyleSheets` assignment errors
+ * instead of swallowing them for element-fallback callers.
+ */
+export const COMPONENT_LINKS_STRICT = 16;
 
 const READY = Promise.resolve();
 const NO_DESCRIPTORS: readonly TemplateStylesheetDescriptor[] = Object.freeze([]);
@@ -400,7 +408,7 @@ export function installComponentLinkStyles(
   const reveal = (error?: Error, aborted?: boolean): void => {
     if (cancelled) return;
     cancelled = true;
-    for (let i = 0; i < links.length; i++) removeLinkListener(links[i], listeners[i]);
+    unlistenLinks(links, listeners);
     releasePreloads();
     let state = 1;
     if (tracked && !aborted) {
@@ -547,9 +555,6 @@ export function installTemplateLinkStyles(
   let guardStyle: HTMLStyleElement | undefined;
   let releaseGuard: (() => void) | undefined;
 
-  const unlistenAll = (): void => {
-    for (let i = 0; i < links.length; i++) removeLinkListener(links[i], listeners[i]);
-  };
   const clearActiveMount = (): void => {
     if (activeStyleMounts.get(root) === cancel) activeStyleMounts.delete(root);
   };
@@ -566,7 +571,7 @@ export function installTemplateLinkStyles(
     if (cancelled || failed) return;
     failed = true;
     nativeOnly = true;
-    unlistenAll();
+    unlistenLinks(links, listeners);
     removeStylesheetPreloads(state);
     const result = state.descriptors.length === links.length ? state.results?.[index] : undefined;
     finishMount(false, reportStylesheetFailure(host, result?.href || links[index].href, result?.reason));
@@ -635,7 +640,7 @@ export function installTemplateLinkStyles(
   const cancel = (discardRoot = false): void => {
     if (cancelled) return;
     cancelled = true;
-    unlistenAll();
+    unlistenLinks(links, listeners);
     releaseGuard?.();
     releaseGuard = undefined;
     removeStylesheetPreloads(state);
@@ -818,20 +823,16 @@ function warmStylesheet(
   const href = resolveHref(descriptor.href);
   const fallbackReason = unsupportedLinkReason(descriptor);
   const speculative = speculativeStylesheetPreloads?.get(href);
-  if (fallbackReason) {
-    if (speculative && !speculative.claimed) {
-      releaseStylesheetPreload(speculative.link);
-    }
-    return Promise.resolve({ href, reason: fallbackReason });
-  }
-
-  if (speculative && hasDefaultPreloadAttributes(descriptor)) {
+  if (!fallbackReason && speculative && hasDefaultPreloadAttributes(descriptor)) {
     speculative.claimed = true;
     trackStylesheetPreload(state, speculative.link, speculative.startedAt);
     return speculative.ready;
   }
   if (speculative && !speculative.claimed) {
     releaseStylesheetPreload(speculative.link);
+  }
+  if (fallbackReason) {
+    return Promise.resolve({ href, reason: fallbackReason });
   }
 
   const preload = createStylesheetPreload(href, descriptor, priority);
@@ -983,6 +984,10 @@ function addLinkListener(
 
 function removeLinkListener(link: HTMLLinkElement, listener?: EventListener): void {
   if (listener) listenLink(link, listener, true);
+}
+
+function unlistenLinks(links: readonly HTMLLinkElement[], listeners: readonly EventListener[]): void {
+  for (let i = 0; i < links.length; i++) removeLinkListener(links[i], listeners[i]);
 }
 
 function requiresNativeLoad(link: HTMLLinkElement): boolean {
@@ -1228,7 +1233,8 @@ export function adoptPreparedSheets(
   try {
     root.adoptedStyleSheets = next;
     return true;
-  } catch {
+  } catch (error) {
+    if (flags & COMPONENT_LINKS_STRICT) throw error;
     return false;
   }
 }
@@ -1309,18 +1315,6 @@ function hasCssUrlCandidate(cssText: string): boolean {
   return /\\|(?:url|image-set)\(/i.test(cssText);
 }
 
-/** Compare the ASCII-lowercase name that ends at `end` without allocating. */
-function endsWithCssName(cssText: string, end: number, name: string): boolean {
-  const start = end - name.length;
-  if (start < 0) return false;
-  for (let i = 0; i < name.length; i++) {
-    let code = cssText.charCodeAt(start + i);
-    if (code >= 65 && code <= 90) code += 32;
-    if (code !== name.charCodeAt(i)) return false;
-  }
-  return true;
-}
-
 function skipComment(cssText: string, start: number): number {
   const end = cssText.indexOf('*/', start);
   return end < 0 ? cssText.length : end + 1;
@@ -1330,7 +1324,7 @@ type UrlToken = readonly [valueStart: number, valueEnd: number, closeIndex: numb
 
 function readUrlToken(cssText: string, openIndex: number): UrlToken | undefined {
   let cursor = openIndex + 1;
-  while (isCssWhitespace(cssText.charCodeAt(cursor))) cursor += 1;
+  while (isAsciiWhitespace(cssText.charCodeAt(cursor))) cursor += 1;
   const quote = cssText.charCodeAt(cursor);
   if (quote === 34 || quote === 39) {
     const valueStart = cursor + 1;
@@ -1344,7 +1338,7 @@ function readUrlToken(cssText: string, openIndex: number): UrlToken | undefined 
     if (cursor >= cssText.length) return undefined;
     const valueEnd = cursor;
     cursor += 1;
-    while (isCssWhitespace(cssText.charCodeAt(cursor))) cursor += 1;
+    while (isAsciiWhitespace(cssText.charCodeAt(cursor))) cursor += 1;
     if (cssText.charCodeAt(cursor) !== 41) return undefined;
     return [valueStart, valueEnd, cursor, quote];
   }
@@ -1365,7 +1359,7 @@ function readUrlToken(cssText: string, openIndex: number): UrlToken | undefined 
   }
   if (cursor >= cssText.length) return undefined;
   let valueEnd = cursor;
-  while (valueEnd > valueStart && isCssWhitespace(cssText.charCodeAt(valueEnd - 1))) {
+  while (valueEnd > valueStart && isAsciiWhitespace(cssText.charCodeAt(valueEnd - 1))) {
     valueEnd -= 1;
   }
   return [valueStart, valueEnd, cursor, 0];
@@ -1376,14 +1370,9 @@ function matchesCssFunction(
   start: number,
   name: string,
 ): boolean {
-  const end = start + name.length;
   return (start === 0 || !isCssNameCode(cssText.charCodeAt(start - 1)))
-    && cssText.charCodeAt(end) === 40
-    && endsWithCssName(cssText, end, name);
-}
-
-function isCssWhitespace(code: number): boolean {
-  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
+    && cssText.charCodeAt(start + name.length) === 40
+    && matchesAsciiLower(cssText, start, name);
 }
 
 function escapeCssString(value: string, quote: number): string {
