@@ -28,14 +28,15 @@ const BASELINE = {
 };
 
 const BUDGETS = {
-  // Include the one-time condition-plan validator and partial-bootstrap guards
+  // Include the one-time condition-plan validator, partial-bootstrap guards,
+  // `$hydratedFromSSR` tracking (#736), and SSR inline CSS deduplication (#737)
   // in the startup graph.
   startupRaw: 94_500,
-  startupGzip: 30_350,
-  startupBrotli: 26_850,
+  startupGzip: 30_450,
+  startupBrotli: 27_050,
   totalRaw: 96_650,
-  totalGzip: 31_450,
-  totalBrotli: 27_750,
+  totalGzip: 31_600,
+  totalBrotli: 28_000,
   coldRaw: Math.ceil(BASELINE.coldRaw * 1.1),
   coldGzip: Math.ceil(BASELINE.coldGzip * 1.1),
   coldBrotli: Math.ceil(BASELINE.coldBrotli * 1.1),

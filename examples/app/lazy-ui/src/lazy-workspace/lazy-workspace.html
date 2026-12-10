@@ -35,7 +35,7 @@
 
     <section class="demo-controls" aria-label="Example controls">
       <label class="check-control">
-        <input type="checkbox" ?checked="{{slowData}}" @change="{changeDelay(e)}" />
+        <input type="checkbox" :checked="{{slowData}}" @change="{changeDelay(e)}" />
         <span>Simulate slow data <small>600 ms</small></span>
       </label>
       <button class="text-button" @click="{clearTemplateCache()}">Clear template cache</button>

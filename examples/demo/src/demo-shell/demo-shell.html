@@ -25,7 +25,7 @@
       </button>
 
       <for each="app in apps">
-        <option value="{{app.slug}}" ?selected="{{app.slug == currentApp.slug}}">
+        <option value="{{app.slug}}" :selected="{{app.slug == currentApp.slug}}">
           <span class="opt-row">
             <span class="opt-name">{{app.name}}</span>
             <span class="opt-badge">{{app.backend}}</span>

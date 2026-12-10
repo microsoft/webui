@@ -133,9 +133,9 @@ export async function startFixtures(counts, latencyMs, interactive = false) {
         const base = `/${mode}/${count}/`;
         const html = `<html><head><base href="${base}"><script type="module" src="app.js"></script></head><body><bench-owner></bench-owner></body></html>`;
         const body = Array.from({ length: count }, (_, index) =>
-          `<label>Setting ${index}<input value="{{value}}"${interactive ? ' @keydown="{onKeydown(e)}" @input="{onInput(e)}"' : ''}></label>`).join('');
+          `<label>Setting ${index}<input ${interactive ? ':value="{{value}}" @keydown="{onKeydown(e)}" @input="{onInput(e)}"' : 'value="{{value}}"' }></label>`).join('');
         const toolbar = interactive
-          ? '<div class="toolbar"><button @click="{onOpen(e)}" ?disabled="{{loading}}">Open panel</button><button @click="{onShell(e)}">Shell click</button><button @click="{onClose(e)}">Close panel</button><output class="shell-count">{{shellCount}}</output><label><input type="checkbox" ?checked="{{broadcast}}" @change="{changeBroadcast(e)}">Broadcast edits</label><output class="edit-preview">{{editedValue}}</output></div><p role="status">{{status}}</p>'
+          ? '<div class="toolbar"><button @click="{onOpen(e)}" ?disabled="{{loading}}">Open panel</button><button @click="{onShell(e)}">Shell click</button><button @click="{onClose(e)}">Close panel</button><output class="shell-count">{{shellCount}}</output><label><input type="checkbox" :checked="{{broadcast}}" @change="{changeBroadcast(e)}">Broadcast edits</label><output class="edit-preview">{{editedValue}}</output></div><p role="status">{{status}}</p>'
           : '';
         const template = `<h1>Shell</h1>${toolbar}<if condition="shown"${mode === 'lazy' ? ' lazy="demand"' : ''}><section>${body}</section></if>`;
         await writeFile(join(scratch, 'index.html'), html);

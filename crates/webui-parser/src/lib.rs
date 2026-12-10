@@ -19,6 +19,7 @@ mod error;
 mod handlebars_parser;
 mod html_parser;
 mod lazy;
+mod native_control_warnings;
 mod native_property;
 mod outlet_warnings;
 pub mod plugin;
@@ -793,6 +794,9 @@ enum ParseOp<'a> {
     /// has been parsed.
     RestoreBoundaryParentScope(Option<&'static str>),
     RestoreStyleSourceScope,
+    /// Restore [`HtmlParser::in_interactive_select`] after leaving a `<select>`
+    /// or inert `<template>` that changed it.
+    RestoreInteractiveSelect(bool),
     PopOpenElement,
     CompleteFor {
         parent: ParseContext,
@@ -946,6 +950,19 @@ pub struct HtmlParser {
     /// in an inert fragment, so it cannot commit a streaming boundary.
     boundary_parent_scope: Option<&'static str>,
     opaque_style_source_scope: bool,
+    /// True while inside an enclosing `<select>` with `@change` or `@input`.
+    in_interactive_select: bool,
+    /// Incremental forward `(line, column)` cursor for non-fatal warnings in the
+    /// current template source.
+    warning_line_cursor: diagnostic::LineCursor,
+    /// True while parsing a transformed `built.ssr` component template rather
+    /// than authored HTML directly, so any detected `native-control-attribute`
+    /// warning is resolved against the component's authored HTML once parsing
+    /// succeeds.
+    parsing_transformed_component: bool,
+    /// Set when a transformed component template triggers at least one
+    /// `native-control-attribute` warning during `parse_range`.
+    component_native_control_warning: bool,
 
     /// `src` of every authored `<script type="module">` outside any
     /// `<boundary>`, in document order, from the current top-level parse.
@@ -1976,6 +1993,10 @@ impl HtmlParser {
             foster_context_depth: 0,
             boundary_parent_scope: None,
             opaque_style_source_scope: false,
+            in_interactive_select: false,
+            warning_line_cursor: diagnostic::LineCursor::new(),
+            parsing_transformed_component: false,
+            component_native_control_warning: false,
             module_entry_srcs: Vec::new(),
             all_module_entry_srcs: Vec::new(),
         }
@@ -2920,6 +2941,19 @@ impl HtmlParser {
 
     /// Parse HTML content to generate WebUI fragments.
     pub fn parse(&mut self, fragment_id: &str, html_content: &str) -> Result<()> {
+        self.parse_source(fragment_id, html_content, false)
+    }
+
+    fn parse_component_ssr(&mut self, tag_name: &str, ssr_html: &str) -> Result<()> {
+        self.parse_source(tag_name, ssr_html, true)
+    }
+
+    fn parse_source(
+        &mut self,
+        fragment_id: &str,
+        html_content: &str,
+        is_transformed_component: bool,
+    ) -> Result<()> {
         let fragment_key = fragment_id.to_string();
         let is_token_root = self.in_progress_fragments.is_empty();
         if is_token_root {
@@ -2974,6 +3008,15 @@ impl HtmlParser {
         let previous_foster_depth = std::mem::replace(&mut self.foster_context_depth, 0);
         let previous_parent_scope = self.boundary_parent_scope.take();
         let previous_style_scope = std::mem::take(&mut self.opaque_style_source_scope);
+        let previous_in_interactive_select =
+            std::mem::replace(&mut self.in_interactive_select, false);
+        let previous_warning_cursor = std::mem::take(&mut self.warning_line_cursor);
+        let previous_parsing_transformed = std::mem::replace(
+            &mut self.parsing_transformed_component,
+            is_transformed_component,
+        );
+        let previous_component_warning =
+            std::mem::replace(&mut self.component_native_control_warning, false);
         let previous_named_for_loops = std::mem::take(&mut self.named_for_loops);
         let owner_index = self.loop_owner_indices.len() + 1;
         self.loop_owner_indices
@@ -3004,6 +3047,10 @@ impl HtmlParser {
         self.foster_context_depth = previous_foster_depth;
         self.boundary_parent_scope = previous_parent_scope;
         self.opaque_style_source_scope = previous_style_scope;
+        self.in_interactive_select = previous_in_interactive_select;
+        self.warning_line_cursor = previous_warning_cursor;
+        self.parsing_transformed_component = previous_parsing_transformed;
+        self.component_native_control_warning = previous_component_warning;
         self.named_for_loops = previous_named_for_loops;
         self.in_progress_fragments.remove(&fragment_key);
         self.current_fragment_id = previous_fragment_id;
@@ -3027,6 +3074,15 @@ impl HtmlParser {
         let mut entry_fragment: Vec<WebUIFragment> = Vec::new();
         self.parse_range(html_content, 0..html_content.len(), &mut entry_fragment, 0)?;
         self.named_for_loops.validate(fragment_id, html_content)?;
+        if self.parsing_transformed_component && self.component_native_control_warning {
+            if let Some(component) = self.component_registry.get(fragment_id) {
+                native_control_warnings::collect_authored_warnings(
+                    fragment_id,
+                    &component.html_content,
+                    &mut self.warnings,
+                );
+            }
+        }
 
         self.flush_raw_buffer(&mut entry_fragment);
 
@@ -3351,6 +3407,9 @@ impl HtmlParser {
                     self.boundary_parent_scope = previous;
                 }
                 ParseOp::RestoreStyleSourceScope => self.opaque_style_source_scope = false,
+                ParseOp::RestoreInteractiveSelect(previous) => {
+                    self.in_interactive_select = previous;
+                }
                 ParseOp::PopOpenElement => {
                     self.open_elements.pop();
                 }
@@ -3441,10 +3500,15 @@ impl HtmlParser {
             }
         }
 
+        if element.self_closing() && tag_attrs.textarea_value.is_some() {
+            return Err(self.self_closing_textarea_value_error(element).into());
+        }
+
+        if let Some(control) = native_control_warnings::classify_native_control(element.name()) {
+            self.enter_native_control(element, control, ops);
+        }
+
         if element.self_closing() {
-            if tag_attrs.textarea_value.is_some() {
-                return Err(self.self_closing_textarea_value_error(element).into());
-            }
             self.add_raw_fragment("/>");
             return Ok(());
         }
@@ -3507,6 +3571,10 @@ impl HtmlParser {
             }
             self.enter_foster_context(element.name(), ops);
             self.enter_boundary_parent_scope(element, ops);
+            if is_template && self.in_interactive_select {
+                ops.push(ParseOp::RestoreInteractiveSelect(true));
+                self.in_interactive_select = false;
+            }
             if self.options.css_strategy == CssStrategy::Style
                 && ((is_template && !(shadow_style_hook && depth == 0))
                     || element.name().eq_ignore_ascii_case("svg")
@@ -4626,7 +4694,7 @@ impl HtmlParser {
                 p.component_built(built.plugin_context(&component_data))?;
             }
 
-            self.parse(element.name(), &built.ssr)?;
+            self.parse_component_ssr(element.name(), &built.ssr)?;
         }
 
         let mut component = WebUIFragment::component(element.name());
@@ -5906,7 +5974,7 @@ impl HtmlParser {
         }
 
         let saved_buffer = std::mem::take(&mut self.raw_buffer);
-        self.parse(component, &built.ssr)?;
+        self.parse_component_ssr(component, &built.ssr)?;
         self.raw_buffer = saved_buffer;
 
         Ok(())
