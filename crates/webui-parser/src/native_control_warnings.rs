@@ -66,7 +66,9 @@ fn classify_input_type(value: Option<&str>) -> InputTypeKind {
     } else {
         Cow::Borrowed(raw)
     };
-    let kind = decoded.trim();
+    // HTML input `type` keywords match ASCII case-insensitively without trimming;
+    // padded values such as `" file "` are invalid and default to editable `text`.
+    let kind: &str = decoded.as_ref();
     if kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio") {
         InputTypeKind::CheckboxOrRadio
     } else if kind.eq_ignore_ascii_case("hidden")
@@ -416,6 +418,9 @@ mod tests {
             r#"<input type="" value="{{q}}" @input="{onInput(e)}" />"#,
             r#"<input type="TEXT" value="{{q}}" @input="{onInput(e)}" />"#,
             r#"<input type="t&#101;xt" value="{{q}}" @input="{onInput(e)}" />"#,
+            r#"<input type=" file " value="{{q}}" @input="{onInput(e)}" />"#,
+            r#"<input type=" hidden " value="{{q}}" @input="{onInput(e)}" />"#,
+            r#"<input type=" checkbox " value="{{q}}" @input="{onInput(e)}" />"#,
             r#"<input @input="{onInput(e)}" value="{{q}}" type="text" />"#,
             r#"<INPUT VALUE="{{q}}" @INPUT="{onInput(e)}" />"#,
         ] {
@@ -675,6 +680,7 @@ mod tests {
             r#"<my-select value="{{sel}}" @change="{onChange(e)}"><my-option ?selected="{{s}}">A</my-option></my-select>"#,
             // Non-checkbox/radio input with ?checked is outside rule 2.
             r#"<input type="text" ?checked="{{flag}}" @change="{onChange(e)}" />"#,
+            r#"<input type=" checkbox " ?checked="{{flag}}" @change="{onChange(e)}" />"#,
         ];
 
         for template in clean_templates {
