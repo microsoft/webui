@@ -379,6 +379,12 @@ pub struct BuildOptions {
     /// Manifests are read only at build time. The runtime handler never
     /// opens a manifest file; the compiled protocol is fully self-contained.
     pub projection_manifests: Vec<ProjectionManifestSource>,
+    /// Keep root `TemplateMeta.h` static HTML in initial `#webui-data` and
+    /// streaming checkpoints even for components proven SSR-only.
+    ///
+    /// Opt-out for hosts that imperatively instantiate SSR-only components via
+    /// `document.createElement()` on the client.
+    pub keep_client_templates: bool,
 }
 
 impl Default for BuildOptions {
@@ -401,6 +407,7 @@ impl Default for BuildOptions {
             minify: false,
             theme: None,
             projection_manifests: Vec::new(),
+            keep_client_templates: false,
         }
     }
 }
@@ -940,6 +947,15 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         options.metafile,
     )?;
     component_asset_graph.retain_entry_protocol(&mut protocol)?;
+    let ssr_only_tags = webui_parser::compute_ssr_only_html_components(
+        &protocol,
+        &options.entry,
+        &options.component_asset_roots,
+        options.keep_client_templates,
+    );
+    for (tag, component) in &mut protocol.components {
+        component.ssr_only_html = ssr_only_tags.contains(tag);
+    }
     let fragment_count = protocol
         .fragments
         .values()

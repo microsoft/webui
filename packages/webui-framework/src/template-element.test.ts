@@ -1145,6 +1145,42 @@ test('a rejected binding does not drop a later path queued before the flush', ()
   }
 });
 
+test('imperative client mount of an SSR-only elided template (se: 1) emits an actionable dev warning', () => {
+  const tag = 'test-ssr-elided-dev-warn';
+  const meta: TemplateMeta = { v: 8, h: '', se: 1, l: [0] };
+  registerTemplateData({ [tag]: meta });
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+  const host = new TemplateElement() as InstanceType<typeof TemplateElement> & {
+    localName: string;
+    isConnected: boolean;
+    childNodes: Node[];
+    attributes: Attr[];
+    getAttribute: (n: string) => string | null;
+    hasAttribute: (n: string) => boolean;
+    ownerDocument: Document;
+  };
+  Object.defineProperties(host, {
+    localName: { value: tag },
+    isConnected: { value: true },
+    childNodes: { value: [] },
+    attributes: { value: [] },
+    getAttribute: { value: () => null },
+    hasAttribute: { value: () => false },
+    ownerDocument: { value: document },
+  });
+  try {
+    host.connectedCallback();
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /--keep-client-templates/);
+    assert.match(warnings[0], new RegExp(`<${tag}>`));
+  } finally {
+    console.warn = origWarn;
+    delete window.__webui!.templates![tag];
+  }
+});
+
 describe('TemplateElement complex-property delivery', () => {
   test('queues an unresolved WebUI child without creating an own property', () => {
     const tag = 'test-pending-property';

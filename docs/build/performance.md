@@ -76,6 +76,17 @@ hydration coordinators are excluded.
 compiled protocol (and bounded source scan of `$whenRendered` usage) and passes
 it to Rolldown automatically — no application code changes are required.
 
+### SSR-only template HTML elision
+
+When a component is proven SSR-only at build time (never referenced inside
+`<for>`, `<if>`, `<route>`, lazy fragments, or `--emit-component-assets`),
+WebUI elides its root `TemplateMeta.h` static HTML string from initial buffered
+`#webui-data` and streaming checkpoints while retaining the full template in
+`protocol.bin` for partial navigation. Nested `<if>`/`<for>` block templates
+inside an SSR-only shell remain intact. Pass `--keep-client-templates` (or
+`keepClientTemplates: true` in `BuildOptions`) if a host imperatively creates
+SSR-only tags via `document.createElement()`.
+
 For custom Vite, Rollup, Rolldown, or esbuild builds, pass
 `createRuntimeDefines()` from `@microsoft/webui/build.js` (or
 `@microsoft/webui/chunks.js`) into your bundler's `define` config:

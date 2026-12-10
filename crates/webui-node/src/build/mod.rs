@@ -93,6 +93,7 @@ fn build_options(options: JsBuildOptions) -> napi::Result<webui::BuildOptions> {
         minify: options.minify.unwrap_or(false),
         theme,
         projection_manifests,
+        keep_client_templates: options.keep_client_templates.unwrap_or(false),
     };
 
     Ok(build_options)

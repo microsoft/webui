@@ -268,9 +268,14 @@ fn webui_collect_payloads<'a, 'b>(
     for name in tags {
         if let Some(payload) = protocol.client_template(name) {
             if !payload.metadata.is_empty() {
+                let elide_root_html = protocol
+                    .components
+                    .get(payload.id)
+                    .is_some_and(|component| component.ssr_only_html);
                 templates.push(super::WebUiTemplatePayload {
                     tag_name: payload.id,
                     template_json: payload.metadata,
+                    elide_root_html,
                 });
             }
         }

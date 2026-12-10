@@ -186,4 +186,7 @@ pub struct JsBuildOptions {
     pub projection_manifests: Option<Vec<String>>,
     /// Inline manifest objects with their logical paths.
     pub projection_manifest_objects: Option<Vec<JsProjectionManifest>>,
+    /// Preserve root `TemplateMeta.h` static HTML in initial `#webui-data`
+    /// even for components proven SSR-only.
+    pub keep_client_templates: Option<bool>,
 }

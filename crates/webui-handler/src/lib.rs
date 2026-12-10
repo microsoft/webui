@@ -2589,9 +2589,106 @@ fn write_webui_template_json_map(
         wrote = true;
         write_script_safe_json(writer, scratch, template.tag_name)?;
         writer.write(":")?;
-        write_script_safe_json_str(writer, template.template_json)?;
+        if template.elide_root_html {
+            write_elided_template_json(writer, template.template_json)?;
+        } else {
+            write_script_safe_json_str(writer, template.template_json)?;
+        }
     }
     writer.write("}")
+}
+
+/// Zero-allocation writer that replaces only the top-level `"h":"..."` string
+/// value with `""` and appends `,"se":1` before the closing `}`.
+///
+/// Nested `b[i].h` blocks are never touched. If `"h"` is absent or already
+/// empty, the JSON is written verbatim without `"se":1`.
+fn write_elided_template_json(writer: &mut dyn ResponseWriter, json: &str) -> Result<()> {
+    let trimmed = json.trim_end();
+    if let (Some((val_start, val_end)), true) =
+        (find_top_level_h_value_span(trimmed), trimmed.ends_with('}'))
+    {
+        if val_start < val_end {
+            write_script_safe_json_str(writer, &trimmed[..val_start])?;
+            write_script_safe_json_str(writer, &trimmed[val_end..trimmed.len() - 1])?;
+            writer.write(",\"se\":1}")?;
+            return Ok(());
+        }
+    }
+    write_script_safe_json_str(writer, json)
+}
+
+/// Locate the byte range inside the quotes of the top-level `"h"` string value.
+fn find_top_level_h_value_span(json: &str) -> Option<(usize, usize)> {
+    let bytes = json.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1_usize;
+    let mut expecting_key = true;
+
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                let key_start = i + 1;
+                i = scan_json_str_end(bytes, i)?;
+                let key_end = i - 1;
+                if depth == 1 && expecting_key {
+                    let is_h = key_end == key_start + 1 && bytes[key_start] == b'h';
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < len && bytes[i] == b':' {
+                        i += 1;
+                        while i < len && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if is_h && i < len && bytes[i] == b'"' {
+                            let val_start = i + 1;
+                            let after_quote = scan_json_str_end(bytes, i)?;
+                            return Some((val_start, after_quote - 1));
+                        }
+                    }
+                    expecting_key = false;
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b',' if depth == 1 => {
+                expecting_key = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_str_end(bytes: &[u8], open_quote: usize) -> Option<usize> {
+    let mut i = open_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn resolve_value_from_sources<'ctx, 'state>(
@@ -17545,5 +17642,31 @@ mod tests {
         assert_eq!(keys, ["b", "shared"]);
         assert_eq!(scratch.as_ptr(), pointer);
         assert_eq!(scratch.capacity(), capacity);
+    }
+
+    #[test]
+    fn write_elided_template_json_strips_only_root_h_and_preserves_nested_blocks() {
+        let input = r#"{"v":8,"h":"<section class=\"hero\">Hello \"world\"</section>","l":[2],"b":[{"h":"<p>Nested block</p>","l":[2]}]}"#;
+        let mut writer = TestWriter::new();
+        write_elided_template_json(&mut writer, input).unwrap();
+        let parsed: Value = serde_json::from_str(&writer.content.borrow()).unwrap();
+        assert_eq!(parsed["h"], "");
+        assert_eq!(parsed["se"], 1);
+        assert_eq!(parsed["b"][0]["h"], "<p>Nested block</p>");
+        assert_eq!(parsed["l"], test_json!([2]));
+
+        // Already-empty h must not gain an unnecessary "se":1 flag.
+        let empty = r#"{"v":8,"h":"","l":[0]}"#;
+        let mut writer2 = TestWriter::new();
+        write_elided_template_json(&mut writer2, empty).unwrap();
+        assert_eq!(*writer2.content.borrow(), empty);
+
+        // Minimal {"h":"..."} with no trailing fields still produces valid JSON.
+        let minimal = r#"{"h":"<div>only</div>"}"#;
+        let mut writer3 = TestWriter::new();
+        write_elided_template_json(&mut writer3, minimal).unwrap();
+        let parsed3: Value = serde_json::from_str(&writer3.content.borrow()).unwrap();
+        assert_eq!(parsed3["h"], "");
+        assert_eq!(parsed3["se"], 1);
     }
 }

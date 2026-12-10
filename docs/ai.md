@@ -1090,7 +1090,11 @@ opt-ins.
 bitmask so Rolldown dead-code-eliminates unused CSS engines (Shadow Link,
 Inline Style, CSS Module), `$whenRendered()` tracking, `<for>` diffing, raw
 HTML patching, `<if>`, streaming hooks, and dormant static hosts with zero
-application changes. Custom Vite/Rollup/Rolldown/esbuild builds get the same
+application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
+`<route>`, lazy fragments, or `--emit-component-assets`) also elide their root
+`TemplateMeta.h` static HTML from initial `#webui-data` and streaming
+checkpoints while preserving full templates in `protocol.bin` for partial
+navigation (opt out with `--keep-client-templates`). Custom Vite/Rollup/Rolldown/esbuild builds get the same
 pruning via `createRuntimeDefines(prepared)` from `@microsoft/webui/build.js`
 (or `@microsoft/webui/chunks.js`), and standalone consumers without defines can
 use `startMinimalRuntime({ styles })` with explicit strategy subpaths

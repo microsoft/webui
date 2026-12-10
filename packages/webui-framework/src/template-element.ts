@@ -2002,6 +2002,13 @@ function mountTemplate(
 
     if (isSSR) {
       host['$root'] = host['$hydrate'](root, meta);
+    } else if (meta.se) {
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        console.warn(
+          `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML (TemplateMeta.h) was elided from #webui-data. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`,
+        );
+      }
+      host['$root'] = STATIC_CLIENT_VIEW;
     } else if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
       clientRoot = createStagingRoot(host.ownerDocument, meta);
       host['$root'] = freshShadow && !meta.tx && !meta.a && !meta.c && !meta.r &&

@@ -115,6 +115,7 @@ export async function prepareStreamingFixture({
       css: 'style',
       cssBundle: entry === 'bundled.html',
       projectionManifests: [projectionPath],
+      keepClientTemplates: true,
     });
     if (!compiled.protocol?.length) {
       throw new Error(`Streaming fixture compiled no protocol for ${entry}.`);

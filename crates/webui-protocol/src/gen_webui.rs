@@ -56,6 +56,14 @@ pub struct ComponentData {
     /// Compiler-owned client work policy. Zero/eager is absent on the wire.
     #[prost(enumeration = "ComponentWorkPolicy", tag = "11")]
     pub work_policy: i32,
+    /// True when build-time reachability proved this component is only rendered
+    /// statically during SSR (never inside <for>, <if>, <route>, component assets,
+    /// or lazy fragments) and has no explicit client-instantiation opt-out.
+    /// Handlers elide the root `h` HTML string from initial `#webui-data` and
+    /// streaming checkpoints while preserving full `template_json` in the
+    /// protocol for partial navigation.
+    #[prost(bool, tag = "12")]
+    pub ssr_only_html: bool,
 }
 /// A graph over one lexical value at a time. Scope edges keep that value;
 /// repeat edges descend to collection items. Only scope edges can be gated.

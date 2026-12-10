@@ -46,6 +46,13 @@ message ComponentData {
   bool uses_shadow_dom = 10;
   // Compiler-owned client work policy. Zero/eager is absent on the wire.
   ComponentWorkPolicy work_policy = 11;
+  // True when build-time reachability proved this component is only rendered
+  // statically during SSR (never inside <for>, <if>, <route>, component assets,
+  // or lazy fragments) and has no explicit client-instantiation opt-out.
+  // Handlers elide the root `h` HTML string from initial `#webui-data` and
+  // streaming checkpoints while preserving full `template_json` in the
+  // protocol for partial navigation.
+  bool ssr_only_html = 12;
 }
 
 // A graph over one lexical value at a time. Scope edges keep that value;

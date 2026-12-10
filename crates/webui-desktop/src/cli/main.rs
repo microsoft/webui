@@ -326,6 +326,7 @@ impl AppArgs {
                 .cloned()
                 .map(Into::into)
                 .collect(),
+            ..Default::default()
         }
     }
 }
@@ -1321,6 +1322,7 @@ fn generated_css_names(
         minify: false,
         theme: None,
         projection_manifests: Vec::new(),
+        ..Default::default()
     })
     .with_context(|| "Desktop generated CSS discovery build failed")?;
     Ok(result.css_files.into_iter().map(|(name, _)| name).collect())
@@ -1431,6 +1433,7 @@ fn resolve_theme_for_source(
         minify: false,
         theme: None,
         projection_manifests: Vec::new(),
+        ..Default::default()
     };
     let probe = webui::build(probe_options).with_context(|| "Desktop theme probe build failed")?;
     let resolved = webui_tokens::resolve_tokens(&probe.protocol.tokens, &token_file)

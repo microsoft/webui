@@ -1,0 +1,170 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+use std::fs;
+
+use webui::{
+    build, BuildOptions, HandlerResult, Plugin, Protocol, RenderOptions, ResponseWriter,
+    WebUIHandler,
+};
+use webui_handler::plugin::webui::WebUIHydrationPlugin;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[derive(Default)]
+struct CaptureWriter(String);
+
+impl ResponseWriter for CaptureWriter {
+    fn write(&mut self, content: &str) -> HandlerResult<()> {
+        self.0.push_str(content);
+        Ok(())
+    }
+
+    fn end(&mut self) -> HandlerResult<()> {
+        Ok(())
+    }
+}
+
+fn render_html(
+    handler: &WebUIHandler,
+    protocol: &Protocol,
+    state: &serde_json::Value,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut writer = CaptureWriter::default();
+    handler.render(
+        protocol,
+        state,
+        &RenderOptions::new("index.html", "/"),
+        &mut writer,
+    )?;
+    Ok(writer.0)
+}
+
+fn extract_webui_data(html: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let start_marker = r#"<script type="application/json" id="webui-data">"#;
+    let start = html
+        .find(start_marker)
+        .ok_or("missing #webui-data script tag")?
+        + start_marker.len();
+    let end = html[start..]
+        .find("</script>")
+        .ok_or("missing closing </script> for #webui-data")?
+        + start;
+    Ok(serde_json::from_str(&html[start..end])?)
+}
+
+#[test]
+fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_client_instantiable_tags(
+) -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("page-shell"))?;
+    fs::create_dir_all(root.join("row-card"))?;
+    fs::create_dir_all(root.join("route-detail"))?;
+
+    fs::write(
+        root.join("index.html"),
+        "<!doctype html><html><body>\
+         <page-shell></page-shell>\
+         <route path=\"/detail\" component=\"route-detail\"></route>\
+         </body></html>",
+    )?;
+    fs::write(
+        root.join("page-shell/page-shell.html"),
+        "<main class=\"shell-banner\"><h1>{{title}}</h1>\
+         <p>Static marketing copy that should never duplicate in #webui-data.</p>\
+         <for each=\"item in items\"><row-card name=\"{{item.name}}\"></row-card></for>\
+         </main>",
+    )?;
+    fs::write(
+        root.join("row-card/row-card.html"),
+        "<article class=\"row\"><span>{{name}}</span></article>",
+    )?;
+    fs::write(
+        root.join("route-detail/route-detail.html"),
+        "<section class=\"detail\"><h2>{{detail}}</h2></section>",
+    )?;
+
+    let built = build(BuildOptions {
+        app_dir: root.to_path_buf(),
+        entry: "index.html".into(),
+        plugin: Some(Plugin::WebUI),
+        ..Default::default()
+    })?;
+
+    // Build-time classification:
+    assert!(
+        built.protocol.components["page-shell"].ssr_only_html,
+        "top-level static SSR shell must be proven SSR-only"
+    );
+    assert!(
+        !built.protocol.components["row-card"].ssr_only_html,
+        "component inside <for> is client-instantiable"
+    );
+    assert!(
+        !built.protocol.components["route-detail"].ssr_only_html,
+        "component inside <route> is client-instantiable"
+    );
+
+    // Protocol.bin still retains full `h` for partial navigation / tooling.
+    let proto_shell: serde_json::Value =
+        serde_json::from_str(&built.protocol.components["page-shell"].template_json)?;
+    assert!(
+        proto_shell["h"]
+            .as_str()
+            .is_some_and(|h| h.contains("Static marketing copy")),
+        "protocol.bin must keep full template HTML"
+    );
+
+    // Initial buffered SSR `#webui-data` elides `page-shell.h`, keeps nested block `b[0].h`
+    // and keeps `row-card.h` intact.
+    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let state = serde_json::json!({
+        "title": "Contacts",
+        "items": [{ "name": "Ada" }],
+    });
+    let html = render_html(&handler, &protocol, &state)?;
+    let data = extract_webui_data(&html)?;
+    assert_eq!(data["templates"]["page-shell"]["h"], "");
+    assert_eq!(data["templates"]["page-shell"]["se"], 1);
+    assert!(
+        data["templates"]["page-shell"]["b"][0]["h"]
+            .as_str()
+            .is_some_and(|h| h.contains("row-card")),
+        "nested <for> block HTML inside SSR-only shell must be preserved"
+    );
+    assert!(
+        data["templates"]["row-card"]["h"]
+            .as_str()
+            .is_some_and(|h| h.contains("article")),
+        "client-instantiable <row-card> must keep full h"
+    );
+
+    // Explicit opt-out (`keep_client_templates: true`) keeps root `h` in initial SSR.
+    let kept = build(BuildOptions {
+        app_dir: root.to_path_buf(),
+        entry: "index.html".into(),
+        plugin: Some(Plugin::WebUI),
+        keep_client_templates: true,
+        ..Default::default()
+    })?;
+    assert!(!kept.protocol.components["page-shell"].ssr_only_html);
+    let kept_protocol = Protocol::from_protobuf(&kept.protocol_bytes)?;
+    let kept_html = render_html(&handler, &kept_protocol, &state)?;
+    let kept_data = extract_webui_data(&kept_html)?;
+    assert!(
+        kept_data["templates"]["page-shell"]["h"]
+            .as_str()
+            .is_some_and(|h| h.contains("Static marketing copy")),
+        "--keep-client-templates opt-out must retain root h"
+    );
+    assert!(kept_data["templates"]["page-shell"].get("se").is_none());
+    assert!(
+        html.len() < kept_html.len(),
+        "elided SSR HTML ({}) must be smaller than kept HTML ({})",
+        html.len(),
+        kept_html.len()
+    );
+    Ok(())
+}

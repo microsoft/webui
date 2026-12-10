@@ -163,6 +163,11 @@ export interface BuildOptions {
   projectionManifests?: string[];
   /** Inline manifests with logical paths anchoring root/stale validation. */
   projectionManifestObjects?: Array<{ path: string; manifest: unknown }>;
+  /**
+   * Preserve root `TemplateMeta.h` static HTML in initial `#webui-data` and
+   * streaming checkpoints even for components proven SSR-only.
+   */
+  keepClientTemplates?: boolean;
 }
 
 /** Native compilation statistics. */

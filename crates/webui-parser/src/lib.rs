@@ -5,6 +5,7 @@
 //!
 //! This module handles parsing WebUI-specific directives like <for>, <if>, etc.
 mod asset_filename;
+pub mod client_instantiability;
 mod comment_policy;
 pub mod component_modules;
 mod component_policy;
@@ -30,6 +31,9 @@ pub(crate) mod virtual_repeat;
 
 pub use asset_filename::{
     AssetFileNameTemplate, AssetFileNameTemplateError, DEFAULT_ASSET_FILE_NAME_TEMPLATE,
+};
+pub use client_instantiability::{
+    compute_client_instantiable_components, compute_ssr_only_html_components,
 };
 pub use component_registry::{Component, ComponentRegistration, ComponentRegistry};
 pub use condition_parser::ConditionParser;
