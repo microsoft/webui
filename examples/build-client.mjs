@@ -36,10 +36,10 @@ async function loadBuildTools() {
   const require = createRequire(
     pathToFileURL(path.join(process.cwd(), "package.json")),
   );
-  const { compileProjection, prepareBuild } = await import(
+  const { compileProjection, createRuntimeDefines, prepareBuild } = await import(
     resolveImportEntry(require, "@microsoft/webui", "./build.js")
   );
-  buildTools = { esbuild: require("esbuild"), compileProjection, prepareBuild };
+  buildTools = { esbuild: require("esbuild"), compileProjection, createRuntimeDefines, prepareBuild };
   return buildTools;
 }
 
@@ -53,7 +53,7 @@ export async function runWebUIBuild({
   if (process.argv.includes("--watch")) {
     throw new Error("runWebUIBuild is a production build; use the existing client/server watchers for development.");
   }
-  const { prepareBuild } = await loadBuildTools();
+  const { prepareBuild, createRuntimeDefines } = await loadBuildTools();
   const prepared = prepareBuild({
     appDir: "src",
     modulesOut: ".webui",
@@ -64,6 +64,10 @@ export async function runWebUIBuild({
   const client = await runWebUIClientBuild({
     outDir,
     ...clientOptions,
+    defines: {
+      ...createRuntimeDefines(prepared),
+      ...clientOptions.defines,
+    },
   });
   const result = prepared.finish({ projectionManifests: [client.manifestPath] });
   mkdirSync(outDir, { recursive: true });

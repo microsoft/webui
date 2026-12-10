@@ -74,10 +74,10 @@ let webuiDataLoaded = false;
 let holdStaticBootstrap = false;
 let heldStaticBootstrap: Record<string, unknown> | undefined;
 
-interface PendingTemplateDefinition {
-  readonly ctor: Function;
-  readonly define: (ctor: Function, tagName: string, meta: TemplateMeta) => void;
-}
+type PendingTemplateDefinition = readonly [
+  ctor: Function,
+  define: (ctor: Function, tagName: string, meta: TemplateMeta) => void,
+];
 
 /** Authored definitions waiting for runtime startup or compiled metadata. */
 const pendingTemplateDefinitions = new Map<string, PendingTemplateDefinition>();
@@ -99,7 +99,7 @@ function completeTemplateDefinition(tag: string): void {
   const meta = getTemplate(tag);
   if (!meta) return;
   pendingTemplateDefinitions.delete(tag);
-  pending.define(pending.ctor, tag, meta);
+  pending[1](pending[0], tag, meta);
 }
 let prepareResources: (
   (templates: Record<string, TemplateMeta>) => Promise<void> | undefined
@@ -327,11 +327,11 @@ export function deferTemplateDefinition(
 ): void {
   const pending = pendingTemplateDefinitions.get(tagName);
   if (pending) {
-    throw new Error(`[WebUI] <${tagName}> ${pending.ctor === ctor
+    throw new Error(`[WebUI] <${tagName}> ${pending[0] === ctor
       ? 'is already pending definition.'
       : 'already has a pending authored definition.'}`);
   }
-  pendingTemplateDefinitions.set(tagName, { ctor, define });
+  pendingTemplateDefinitions.set(tagName, [ctor, define]);
 }
 
 /**

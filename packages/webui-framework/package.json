@@ -51,16 +51,52 @@
         "default": "./dist/runtime.js"
       }
     },
+    "./render-completion.js": {
+      "import": {
+        "types": "./dist/render-completion-entry.d.ts",
+        "default": "./dist/render-completion-entry.js"
+      }
+    },
     "./templates.js": {
       "import": {
         "types": "./dist/templates-entry.d.ts",
         "default": "./dist/templates-entry.js"
       }
     },
+    "./features.js": {
+      "import": {
+        "types": "./dist/features.d.ts",
+        "default": "./dist/features.js"
+      }
+    },
     "./styles.js": {
       "import": {
         "types": "./dist/styles-entry.d.ts",
         "default": "./dist/styles-entry.js"
+      }
+    },
+    "./styles/light-link.js": {
+      "import": {
+        "types": "./dist/styles/light-link.d.ts",
+        "default": "./dist/styles/light-link.js"
+      }
+    },
+    "./styles/link.js": {
+      "import": {
+        "types": "./dist/styles/link.d.ts",
+        "default": "./dist/styles/link.js"
+      }
+    },
+    "./styles/style.js": {
+      "import": {
+        "types": "./dist/styles/style.d.ts",
+        "default": "./dist/styles/style.js"
+      }
+    },
+    "./styles/module.js": {
+      "import": {
+        "types": "./dist/styles/module.d.ts",
+        "default": "./dist/styles/module.js"
       }
     },
     ".": {

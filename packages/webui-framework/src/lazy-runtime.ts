@@ -100,8 +100,8 @@ type ActivationKey = CondBinding | string;
 
 interface Activation extends RenderTask {
   readonly element: LazyHost;
-  loading?: Promise<void>;
-  instances?: Set<TemplateInstance>;
+  l?: Promise<void>;
+  i?: Set<TemplateInstance>;
 }
 
 /** In-flight or retryable work, keyed by the particular active region. */
@@ -253,7 +253,9 @@ async function install(region: string, url: string, priority: Priority): Promise
 
 function mismatch(url: string, region: string): Error {
   return new Error(
-    `[WebUI] ${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`,
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `[WebUI] ${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
+      : `[WebUI] ${url} is not the template pack for lazy region "${region}".`,
   );
 }
 
@@ -279,7 +281,7 @@ export function activate(
 export function hydrated(host: LazyHost, region: string, instance?: TemplateInstance): void {
   const active = track(host, region, () => loadScripts(region));
   if (!active) return;
-  if (instance) (active.instances ??= new Set()).add(instance);
+  if (instance) (active.i ??= new Set()).add(instance);
   hydrating.add(active);
 }
 
@@ -294,14 +296,14 @@ function track(
   start: () => Promise<unknown> | undefined,
 ): Activation | undefined {
   const existing = pending.get(host)?.get(key);
-  if (existing?.loading) {
+  if (existing?.l) {
     queueRenderTask(existing);
     return existing;
   }
   const work = start();
   if (!work) return;
   const entries = mapEntry(pending, host, () => new Map<ActivationKey, Activation>());
-  const entry: Activation = { element: host, instances: existing?.instances };
+  const entry: Activation = { element: host, i: existing?.i };
   entries.set(key, entry);
   queueRenderTask(entry);
   const settle = (body: () => void, failure?: { readonly value: unknown }): void => {
@@ -317,7 +319,7 @@ function track(
       forgetFailureIfRetried(host, entries);
     }
   };
-  entry.loading = work.then(() => {
+  entry.l = work.then(() => {
     settle(() => {
       if (entries.get(key) === entry) {
         entries.delete(key);
@@ -330,7 +332,7 @@ function track(
       finishRenderTask(entry);
       throw error;
     }
-    entry.loading = undefined;
+    entry.l = undefined;
     hydrating.delete(entry);
     if (!failed[1].has(host)) trackWeakElement(failed, host, new WeakRef(host));
     settle(() => {
@@ -342,7 +344,7 @@ function track(
     }, { value: error });
     throw error;
   });
-  entry.loading.catch(noop);
+  entry.l.catch(noop);
   forgetFailureIfRetried(host, entries);
   return entry;
 }
@@ -350,7 +352,7 @@ function track(
 function forgetFailureIfRetried(host: LazyHost, entries: Map<ActivationKey, Activation>): void {
   if (pending.get(host) !== entries) return;
   if (failed[1].has(host)) {
-    for (const entry of entries.values()) if (!entry.loading) return;
+    for (const entry of entries.values()) if (!entry.l) return;
     untrackWeakElement(failed, host);
   }
   if (!entries.size) pending.delete(host);
@@ -363,10 +365,10 @@ export function retryFailed(root: Element): void {
     const entries = pending.get(host);
     if (!entries) return;
     for (const [key, entry] of entries) {
-      if (entry.loading) continue;
+      if (entry.l) continue;
       if (typeof key === 'string') hydrated(host, key);
       else if (attached(key)) host.$toggleCond(key);
-      if (!entries.get(key)?.loading) entries.delete(key);
+      if (!entries.get(key)?.l) entries.delete(key);
     }
     forgetFailureIfRetried(host, entries);
   });
@@ -393,7 +395,7 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
   if (!entries) return;
   for (const [key, entry] of entries) {
     if (typeof key === 'string') {
-      const instances = entry.instances;
+      const instances = entry.i;
       if (!instances) continue;
       for (const instance of instances) {
         if (within(instance, root)) instances.delete(instance);
@@ -415,7 +417,7 @@ export function joinHydratedMount(host: LazyHost): boolean {
   let associated = false;
   for (const entry of hydrating) {
     if (entry.element === host) continue;
-    for (const instance of entry.instances ?? []) {
+    for (const instance of entry.i ?? []) {
       if (instance.nodes.some(node => inScope(host, node))) {
         associated = associateRenderTask(entry, host) || associated;
         break;

@@ -10,6 +10,10 @@ import {
   RENDER_PENDING,
   type RenderTarget,
 } from './render-scheduler.js';
+import { whenRenderedHook } from './render-completion-contract.js';
+
+declare const __WEBUI_DEV__: boolean;
+declare const __WEBUI_FEATURES__: number | undefined;
 
 interface WorkElement extends Element {
   [RENDER_PENDING]?: number;
@@ -18,15 +22,21 @@ interface WorkElement extends Element {
 type Work = WorkElement | RenderTask;
 
 interface Completion {
-  readonly root: Element;
-  renderRoot: Node;
-  readonly jobs: Set<Work>;
-  group?: Set<Completion>;
-  readonly resolve: (value?: unknown) => void;
-  readonly reject: (error: unknown) => void;
-  callback: (() => unknown) | undefined;
-  tasks: number;
-  blockers?: Set<BlockedTarget>;
+  /** Root element being awaited. */
+  readonly r: Element;
+  /** Positive containment root (`shadowRoot ?? root`). */
+  rr: Node;
+  /** Tracked active work items. */
+  readonly j: Set<Work>;
+  /** Shared observer set for non-overlapping jobs. */
+  g?: Set<Completion>;
+  readonly ok: (value?: unknown) => void;
+  readonly no: (error: unknown) => void;
+  cb: (() => unknown) | undefined;
+  /** Pending task count. */
+  t: number;
+  /** Active blockers. */
+  b?: Set<BlockedTarget>;
 }
 
 export interface RenderTask {
@@ -89,8 +99,8 @@ export const MOUNT_WORK = 2;
 export const STYLE_WORK = 4;
 export let observingRender = false;
 
-const gated = new Map<WorkElement, number>();
-const blocked = createWeakElementRefs<Element, BlockedTarget>();
+let gated: Map<WorkElement, number> | undefined;
+let blocked: WeakElementRefs<Element, BlockedTarget> | undefined;
 let pendingTasks: Map<Element, Set<RenderTask>> | undefined;
 let retryTasks: ((root: Element) => void) | undefined;
 type RenderObserverState = ReturnType<typeof createRenderObserver>;
@@ -98,6 +108,10 @@ let renderState: RenderObserverState | undefined;
 export { renderState as renderWork };
 let cachedState: WeakRef<RenderObserverState> | undefined;
 let retiring = false;
+
+function getBlocked(): WeakElementRefs<Element, BlockedTarget> {
+  return blocked ??= createWeakElementRefs<Element, BlockedTarget>();
+}
 
 function retireRenderObserver(): void {
   retiring = false;
@@ -130,13 +144,14 @@ export function inScope(
 }
 
 function within(element: Element, completion: Completion): boolean {
-  return inScope(element, completion.root, completion.renderRoot);
+  return inScope(element, completion.r, completion.rr);
 }
 
 function invalidState(element: Element, reason: string): DOMException {
   return new DOMException(
-    `[WebUI] Cannot complete rendering for <${element.localName}>: ${reason}. ` +
-    'Wait for component readiness before requesting render completion.',
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `[WebUI] Cannot complete rendering for <${element.localName}>: ${reason}. Wait for component readiness before requesting render completion.`
+      : `[WebUI] Cannot complete rendering for <${element.localName}>: ${reason}.`,
     'InvalidStateError',
   );
 }
@@ -152,7 +167,7 @@ export function installRenderTaskRetry(retry: (root: Element) => void): void {
 }
 
 export function unblockRenderWork(element: Element): void {
-  untrackWeakElement(blocked, element);
+  if (blocked) untrackWeakElement(blocked, element);
 }
 
 export function queueRenderTask(task: RenderTask): void {
@@ -190,7 +205,7 @@ export function associateRenderTask(task: RenderTask, element: WorkElement): boo
   let associated = false;
   for (const completion of observers) {
     state.include(element, completion);
-    associated ||= completion.jobs.has(element);
+    associated ||= completion.j.has(element);
   }
   return associated;
 }
@@ -206,8 +221,8 @@ function endRenderTask(
   if (!state || !observers) return;
   state.observers.delete(task);
   for (const completion of observers) {
-    completion.jobs.delete(task);
-    completion.tasks--;
+    completion.j.delete(task);
+    completion.t--;
     if (cancel && !state.active?.has(completion)) state.cancel(completion);
     else if (error) state.release(completion, error);
     else state.settle(completion);
@@ -223,24 +238,30 @@ export function cancelRenderTask(task: RenderTask): void {
 }
 
 export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {
-  if (immediate && !observingRender) return false;
-  if (renderState) renderState.queued(element, kind);
-  else queueUnobservedWork(element, kind);
-  return true;
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
+    if (immediate && !observingRender) return false;
+    if (renderState) renderState.queued(element, kind);
+    else queueUnobservedWork(element, kind);
+    return true;
+  }
+  return false;
 }
 
 function queueUnobservedWork(element: WorkElement, kind?: number): void {
-  if (kind !== undefined) gated.set(element, (gated.get(element) ?? 0) | kind);
+  if (kind !== undefined) (gated ??= new Map()).set(element, (gated.get(element) ?? 0) | kind);
 }
 
 export function hasRenderWork(element: WorkElement, kind: number): boolean {
-  return gated.size !== 0 && ((gated.get(element) ?? 0) & kind) !== 0;
+  return !!gated?.size && ((gated.get(element) ?? 0) & kind) !== 0;
 }
 
 export function finishRenderWork(element: WorkElement, kind: number): void {
-  const remaining = (gated.get(element) ?? 0) & ~kind;
-  if (remaining) gated.set(element, remaining);
-  else gated.delete(element);
+  if (!gated && !renderState) return;
+  if (gated) {
+    const remaining = (gated.get(element) ?? 0) & ~kind;
+    if (remaining) gated.set(element, remaining);
+    else gated.delete(element);
+  }
   renderState?.finished(element);
 }
 
@@ -248,36 +269,47 @@ export function invokeRenderCallback(
   element: Element, callback: (oldValue: unknown, newValue: unknown) => void,
   oldValue?: unknown, newValue?: unknown,
 ): void {
-  const observed = observingRender;
-  const previous = observed ? renderState?.enter(element) : undefined;
-  try {
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
+    const observed = observingRender;
+    const previous = observed ? renderState?.enter(element) : undefined;
+    try {
+      callback.call(element, oldValue, newValue);
+    } catch (error) {
+      renderState?.fail(element, error);
+      throw error;
+    } finally {
+      if (observed) renderState?.leave(element, previous);
+    }
+  } else {
     callback.call(element, oldValue, newValue);
-  } catch (error) {
-    renderState?.fail(element, error);
-    throw error;
-  } finally {
-    if (observed) renderState?.leave(element, previous);
   }
 }
 
 export function blockRenderWork(element: Element, reason: string): void {
-  let state = blocked[1].get(element);
-  if (state) state.reason = reason;
-  else trackWeakElement(blocked, element, state = new BlockedTarget(element, reason));
-  if (observingRender) renderState?.blocked(element, state);
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
+    const refs = getBlocked();
+    let state = refs[1].get(element);
+    if (state) state.reason = reason;
+    else trackWeakElement(refs, element, state = new BlockedTarget(element, reason));
+    if (observingRender) renderState?.blocked(element, state);
+  }
 }
 
 export function destroyRenderWork(element: WorkElement): void {
-  unblockRenderWork(element);
-  renderState?.cancelRoot(element);
-  const tasks = pendingTasks?.get(element);
-  if (tasks) for (const task of tasks) cancelRenderTask(task);
-  if (renderState) renderState.destroy(element);
-  else destroyUnobservedWork(element);
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
+    unblockRenderWork(element);
+    renderState?.cancelRoot(element);
+    const tasks = pendingTasks?.get(element);
+    if (tasks) for (const task of tasks) cancelRenderTask(task);
+    if (renderState) renderState.destroy(element);
+    else destroyUnobservedWork(element);
+  } else {
+    finishRender(element);
+  }
 }
 
 function destroyUnobservedWork(element: WorkElement): void {
-  gated.delete(element);
+  gated?.delete(element);
   finishRender(element);
 }
 
@@ -297,22 +329,30 @@ export function whenRendered<T>(
   unavailable?: string,
   callback?: () => T,
 ): Promise<Awaited<T> | undefined | void> {
-  if (callback !== undefined && typeof callback !== 'function') {
-    return Promise.reject(new TypeError('Expected a function callback.'));
-  }
-  // Each abandoned wait is independent so no shared promise retains callers.
-  if (!element.isConnected) {
-    return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
-  }
-  if (unavailable) return Promise.reject(invalidState(element, unavailable));
-  if (!renderState) {
-    renderState = cachedState?.deref();
-    if (!renderState) {
-      renderState = createRenderObserver();
-      cachedState = new WeakRef(renderState);
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
+    if (callback !== undefined && typeof callback !== 'function') {
+      return Promise.reject(new TypeError('Expected a function callback.'));
     }
+    // Each abandoned wait is independent so no shared promise retains callers.
+    if (!element.isConnected) {
+      return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
+    }
+    if (unavailable) return Promise.reject(invalidState(element, unavailable));
+    if (!renderState) {
+      renderState = cachedState?.deref();
+      if (!renderState) {
+        renderState = createRenderObserver();
+        cachedState = new WeakRef(renderState);
+      }
+    }
+    return renderState.complete(element, callback) as Promise<Awaited<T> | undefined | void>;
   }
-  return renderState.complete(element, callback) as Promise<Awaited<T> | undefined | void>;
+  if (whenRenderedHook) return whenRenderedHook(element, unavailable, callback);
+  return Promise.reject(new Error(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? '[WebUI] $whenRendered() disabled by __WEBUI_FEATURES__; enable FEATURE_RENDER_COMPLETION or import "@microsoft/webui-framework/render-completion.js".'
+      : '',
+  ));
 }
 
 function createRenderObserver() {
@@ -327,13 +367,13 @@ function createRenderObserver() {
   let removing: readonly Node[] | undefined;
 
   function settleCallback(completion: Completion, run: boolean): void {
-    const callback = completion.callback;
-    completion.callback = undefined;
+    const callback = completion.cb;
+    completion.cb = undefined;
     if (!pendingCallbacks?.delete(completion)) return;
     try {
-      completion.resolve(run && callback && completion.root.isConnected ? callback() : undefined);
+      completion.ok(run && callback && completion.r.isConnected ? callback() : undefined);
     } catch (error) {
-      completion.reject(error);
+      completion.no(error);
     } finally {
       scheduleRetire();
     }
@@ -347,7 +387,7 @@ function createRenderObserver() {
       expectedRemovals = undefined;
     }
     opening.delete(completion);
-    for (const work of completion.jobs) {
+    for (const work of completion.j) {
       const waiters = observersByWork.get(work);
       if (waiters?.size === 1) observersByWork.delete(work);
       else waiters?.delete(completion);
@@ -356,15 +396,15 @@ function createRenderObserver() {
         expectedRemovals?.delete(work);
       }
     }
-    completion.jobs.clear();
-    completion.blockers?.clear();
-    const callback = completion.callback;
+    completion.j.clear();
+    completion.b?.clear();
+    const callback = completion.cb;
     // Teardown releases observation without resuming obsolete async effects;
     // guarded callbacks skip invocation and settle to undefined so cleanup runs.
     if (error !== undefined) {
-      completion.callback = undefined;
-      if (error) completion.reject(error.value);
-      else if (callback) completion.resolve(undefined);
+      completion.cb = undefined;
+      if (error) completion.no(error.value);
+      else if (callback) completion.ok(undefined);
     } else if (callback) {
       // Keep the completion cancellable until the microtask actually enters the
       // callback so disconnects or same-turn reconnects in between still win.
@@ -372,16 +412,16 @@ function createRenderObserver() {
       queueMicrotask(() => { settleCallback(completion, true); });
       return;
     } else {
-      completion.resolve();
+      completion.ok();
     }
     scheduleRetire();
   }
 
   function rejectBlocked(completion: Completion): boolean {
-    if (!completion.blockers) return false;
-    for (const reference of completion.blockers) {
+    if (!completion.b) return false;
+    for (const reference of completion.b) {
       const element = reference.deref();
-      const state = element && blocked[1].get(element);
+      const state = element && blocked?.[1].get(element);
       if (element && state === reference && within(element, completion)) {
         release(completion, { value: invalidState(element, state.reason) });
         return true;
@@ -391,16 +431,16 @@ function createRenderObserver() {
   }
 
   function settle(completion: Completion): void {
-    if (completion.jobs.size || opening.has(completion)) return;
+    if (completion.j.size || opening.has(completion)) return;
     if (!rejectBlocked(completion)) release(completion);
   }
 
   function include(element: WorkElement, completion: Completion, work: Work = element): void {
-    if (completion.jobs.has(work) ||
+    if (completion.j.has(work) ||
         !completions.has(completion) || !within(element, completion)) return;
     let observers = observersByWork.get(work);
     if (!observers) {
-      observers = completion.group ??= new Set<Completion>().add(completion);
+      observers = completion.g ??= new Set<Completion>().add(completion);
       observersByWork.set(work, observers);
     } else if (!observers.has(completion)) {
       // A single observer is shared across its jobs; only overlaps need a copy.
@@ -410,8 +450,8 @@ function createRenderObserver() {
       }
       observers.add(completion);
     }
-    completion.jobs.add(work);
-    if (work !== element) completion.tasks++;
+    completion.j.add(work);
+    if (work !== element) completion.t++;
   }
 
   function enroll(element: WorkElement, work?: Work): void {
@@ -436,7 +476,7 @@ function createRenderObserver() {
     if (!work) return;
     observersByWork.delete(element);
     for (const completion of work) {
-      completion.jobs.delete(element);
+      completion.j.delete(element);
       if ((!element.isConnected || !within(element, completion)) &&
           !expected?.has(completion)) {
         cancelRenderScope(completion);
@@ -489,7 +529,7 @@ function createRenderObserver() {
     previous: Set<Completion> | undefined,
   ): void {
     active = previous;
-    if (unwindRenderWork(element) && !element[RENDER_PENDING] && !gated.has(element)) {
+    if (unwindRenderWork(element) && !element[RENDER_PENDING] && !gated?.has(element)) {
       detach(element);
     }
   }
@@ -538,8 +578,8 @@ function createRenderObserver() {
             if (!active.has(completion)) continue;
             if (observers.size === 1) observersByWork.delete(task);
             else observers.delete(completion);
-            completion.jobs.delete(task);
-            completion.tasks--;
+            completion.j.delete(task);
+            completion.t--;
             settle(completion);
           }
         }
@@ -549,13 +589,13 @@ function createRenderObserver() {
 
   function cancelRoot(element: Element): void {
     for (const completion of completions) {
-      if (completion.root === element) {
+      if (completion.r === element) {
         cancelRenderScope(completion);
       }
     }
     if (pendingCallbacks) {
       for (const completion of pendingCallbacks) {
-        if (completion.root === element) settleCallback(completion, false);
+        if (completion.r === element) settleCallback(completion, false);
       }
     }
   }
@@ -602,15 +642,15 @@ function createRenderObserver() {
 
   function whenRendered(element: Element, callback?: () => unknown): Promise<unknown> {
     let completion!: Completion;
-    const promise = new Promise<unknown>((resolve, reject) => {
+    const promise = new Promise<unknown>((ok, no) => {
       completion = {
-        root: element,
-        renderRoot: element,
-        jobs: new Set(),
-        resolve,
-        reject,
-        callback,
-        tasks: 0,
+        r: element,
+        rr: element,
+        j: new Set(),
+        ok,
+        no,
+        cb: callback,
+        t: 0,
       };
     });
     completions.add(completion);
@@ -619,25 +659,25 @@ function createRenderObserver() {
     opening.add(completion);
     try {
       // Only a positive containment shortcut; live ancestry remains authoritative.
-      completion.renderRoot = element.shadowRoot ?? element;
+      completion.rr = element.shadowRoot ?? element;
       retryTasks?.(element);
       for (const node of pendingRenders) {
         if (node) include(node, completion);
       }
-      for (const node of gated.keys()) include(node, completion);
+      if (gated) for (const node of gated.keys()) include(node, completion);
       if (pendingTasks) {
         for (const tasks of pendingTasks.values()) {
           for (const task of tasks) include(task.element, completion, task);
         }
       }
-      forEachWeakElement(blocked, (target, reference) => {
+      if (blocked) forEachWeakElement(blocked, (target, reference) => {
         if (within(target, completion)) {
-          (completion.blockers ??= new Set()).add(reference);
+          (completion.b ??= new Set()).add(reference);
         }
       });
       queueMicrotask(() => {
         opening.delete(completion);
-        if (!completion.tasks && rejectBlocked(completion)) return;
+        if (!completion.t && rejectBlocked(completion)) return;
         settle(completion);
       });
     } catch (error) {
@@ -668,7 +708,7 @@ function createRenderObserver() {
       }
     },
     finished(target: WorkElement): void {
-      if (!executing.includes(target) && !gated.has(target)) detach(target);
+      if (!executing.includes(target) && !gated?.has(target)) detach(target);
     },
     enroll, include, release, settle, cancel: cancelRenderScope, prune: pruneObservers, observers: observersByWork,
     get active() { return active; },
@@ -684,12 +724,12 @@ function createRenderObserver() {
     // A write in a captured render or while enrollment is open can unblock synchronously.
     if (active) {
       for (const completion of active) {
-        (completion.blockers ??= new Set()).add(state);
+        (completion.b ??= new Set()).add(state);
       }
     }
     for (const completion of opening) {
       if (!active?.has(completion) && within(element, completion)) {
-        (completion.blockers ??= new Set()).add(state);
+        (completion.b ??= new Set()).add(state);
       }
     }
   }

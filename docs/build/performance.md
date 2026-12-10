@@ -60,6 +60,7 @@ enforces production bundle ceilings in CI (minified ESM with
 | --- | --- | --- |
 | Scriptless SSR page | No browser runtime required | Omit `@microsoft/webui-framework` on static pages |
 | Default buffered runtime (`startRuntime()` + `WebUIElement`) | Includes Link, Style, and Module CSS handling while keeping optional coordinators separate | Raw and gzip startup ceilings enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
+| Feature-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | Drops unused CSS engines (Shadow Link, Inline Style, CSS Module), `$whenRendered()` tracking, `<for>` diffing, raw HTML, `<if>`, streaming hooks, and dormant static hosts automatically in `webui app build` or via `createRuntimeDefines()` in custom bundlers | Per-profile exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` and Rolldown DCE tests |
 | Progressive streaming early bootstrap (`streaming.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing | Raw and gzip bootstrap ceilings enforced in `bundle-boundaries.test.ts` and `streaming-bootstrap.spec.ts` |
 | Optional `<if lazy>` runtime (`lazy.js`) | Added over the buffered runtime only when lazy template packs are used, with no routing dependency | Incremental Brotli ceiling enforced in `bundle-boundaries.test.ts` |
 | Component-assets startup (`--emit-component-assets`) | Startup graph for non-routed deferred UI; deferred component chunks load on demand | Startup and cold-chunk ceilings enforced in `examples/app/component-assets/tests/performance-budget.mjs` |
@@ -68,6 +69,32 @@ enforces production bundle ceilings in CI (minified ESM with
 Always set `__WEBUI_DEV__` to `false` and enable minification and tree-shaking
 in production builds so development diagnostics and unselected router or
 hydration coordinators are excluded.
+
+### Automatic and manual runtime tree-shaking
+
+`webui app build` derives a compile-time `__WEBUI_FEATURES__` bitmask from the
+compiled protocol (and bounded source scan of `$whenRendered` usage) and passes
+it to Rolldown automatically — no application code changes are required.
+
+For custom Vite, Rollup, Rolldown, or esbuild builds, pass
+`createRuntimeDefines()` from `@microsoft/webui/build.js` (or
+`@microsoft/webui/chunks.js`) into your bundler's `define` config:
+
+```typescript
+import { createRuntimeDefines, prepareBuild } from '@microsoft/webui/build.js';
+
+const prepared = prepareBuild({ appDir: './src', plugin: 'webui', css: 'link', dom: 'light' });
+// Passes { __WEBUI_DEV__: "false", __WEBUI_FEATURES__: "<bitmask>" }
+const define = createRuntimeDefines(prepared, { renderCompletion: false });
+```
+
+Without a bundler `define`, standalone consumers can also call
+`startMinimalRuntime({ styles })` from `@microsoft/webui-framework/runtime.js`
+with a single explicit CSS strategy subpath (`styles/light-link.js`,
+`styles/link.js`, `styles/style.js`, or `styles/module.js`), and opt into
+`$whenRendered()` via `@microsoft/webui-framework/render-completion.js`.
+Unconfigured `startRuntime()` keeps all built-in strategies enabled for full
+backwards compatibility.
 
 ## Project only the state hydration needs
 

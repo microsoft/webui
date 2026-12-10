@@ -32,6 +32,7 @@ mod lazy_scripts;
 mod module_preload;
 mod prepared_build;
 mod projection;
+pub mod runtime_features;
 pub mod server;
 mod source_projection;
 pub mod streaming;
@@ -43,6 +44,12 @@ pub use error::WebUIError;
 pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule};
 pub use prepared_build::{prepare_build, PreparedBuild};
+pub use runtime_features::{
+    derive_runtime_features, refine_runtime_features_for_source, runtime_defines, FEATURE_ALL,
+    FEATURE_CLIENT_MOUNT, FEATURE_CONDITIONS, FEATURE_CSS_LIGHT_LINK, FEATURE_CSS_MODULE,
+    FEATURE_CSS_SHADOW_LINK, FEATURE_CSS_STYLE, FEATURE_FOR, FEATURE_RAW_HTML,
+    FEATURE_RENDER_COMPLETION, FEATURE_STATIC_HOSTS, FEATURE_STREAMING,
+};
 pub use source_projection::FULL_STATE_WARNING;
 pub use webui_handler::lazy_packs::{
     LazyPackFile, LazyScript, LazyTrigger, LAZY_SCRIPTS_DECLARATION, LAZY_SCRIPTS_MODULE,
@@ -448,6 +455,9 @@ pub struct BuildResult {
     /// Bundler-agnostic route and lazy-pack component groups derived from the
     /// compiled fragment graph without crossing `<if lazy>` boundaries.
     pub chunk_groups: Vec<ChunkGroup>,
+    /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
+    /// dead-code elimination in client bundlers.
+    pub runtime_features: u32,
     /// Component client template payloads.
     /// Includes templates for all components encountered during parsing,
     /// including route-referenced components.

@@ -1079,11 +1079,23 @@ See [CSP and delivery](/build/hydration#csp-and-delivery).
 
 The package root and `runtime.js` are pure API entries. Call `startRuntime()`
 after importing selected installers and component modules, including in an
-interaction-loaded component-definitions entry. `startRuntime()` automatically
-installs Link, Style, and Module component styling; a separate `styles.js`
-import is unnecessary. Initial hydration, lazy packs, component assets, and
-router responses share the framework's style engine and document-owned catalog.
-Streaming and visibility coordinators remain explicit opt-ins.
+interaction-loaded component-definitions entry. Unconfigured `startRuntime()`
+installs Link, Style, and Module component styling automatically; a separate
+`styles.js` import is unnecessary. Initial hydration, lazy packs, component
+assets, and router responses share the framework's style engine and
+document-owned catalog. Streaming and visibility coordinators remain explicit
+opt-ins.
+
+`webui app build` automatically injects a compiler-derived `__WEBUI_FEATURES__`
+bitmask so Rolldown dead-code-eliminates unused CSS engines (Shadow Link,
+Inline Style, CSS Module), `$whenRendered()` tracking, `<for>` diffing, raw
+HTML patching, `<if>`, streaming hooks, and dormant static hosts with zero
+application changes. Custom Vite/Rollup/Rolldown/esbuild builds get the same
+pruning via `createRuntimeDefines(prepared)` from `@microsoft/webui/build.js`
+(or `@microsoft/webui/chunks.js`), and standalone consumers without defines can
+use `startMinimalRuntime({ styles })` with explicit strategy subpaths
+(`@microsoft/webui-framework/styles/{light-link,link,style,module}.js`) and
+`@microsoft/webui-framework/render-completion.js`.
 
 Optional template collection requires
 `@microsoft/webui-framework/template-cache.js` before `startRuntime()` or template lookups and a

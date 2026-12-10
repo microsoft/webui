@@ -156,6 +156,7 @@ fn js_build_result(result: webui::BuildResult) -> JsBuildResult {
             },
         }),
         chunk_groups,
+        runtime_features: result.runtime_features,
         metafile: result.metafile,
         warnings,
         stats: JsBuildStats {

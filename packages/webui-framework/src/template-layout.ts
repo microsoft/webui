@@ -4,6 +4,8 @@
 import type { CompiledSSRLayout, TemplateBlockMeta } from './template-types.js';
 import { validateTrustedTemplateBlock } from './trusted-types-policy.js';
 
+declare const __WEBUI_DEV__: boolean;
+
 const validatedLayouts = new WeakSet<TemplateBlockMeta>();
 
 /** Require compiler-owned topology before adopting an SSR subtree. */
@@ -42,5 +44,9 @@ function validInteger(value: number): boolean {
 }
 
 function invalidLayout(): Error {
-  return new Error('[WebUI] Invalid compiled SSR layout. Rebuild templates with a compatible WebUI compiler.');
+  return new Error(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? '[WebUI] Invalid compiled SSR layout. Rebuild templates with a compatible WebUI compiler.'
+      : '[WebUI] Invalid compiled SSR layout.',
+  );
 }

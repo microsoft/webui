@@ -39,6 +39,7 @@ interface Bundle {
   initialText: string;
   totalText: string;
   inputCopies: Map<string, number>;
+  inputBytes: Map<string, number>;
 }
 
 const entries = {
@@ -63,8 +64,28 @@ const entries = {
   virtualMeasured: `import '@microsoft/webui-framework/virtual/measured.js'; ${renderer}`,
   virtualGrid: `import '@microsoft/webui-framework/virtual/grid.js'; ${renderer}`,
   virtualRail: `import '@microsoft/webui-framework/virtual/rail.js'; ${renderer}`,
+  minimalLightLink: `import { WebUIElement } from '@microsoft/webui-framework'; import { startMinimalRuntime } from '@microsoft/webui-framework/runtime.js'; import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js'; window.Widget = class extends WebUIElement {}; startMinimalRuntime({ styles: lightLinkStyles });`,
+  bufferedLightLink: renderer,
+  bufferedShadowLink: renderer,
+  bufferedStyleOnly: renderer,
+  bufferedModuleOnly: renderer,
+  bufferedNoStyles: renderer,
+  bufferedNoCompletion: renderer,
+  simpleIslandLightLink: renderer,
+  simpleIslandNoCss: renderer,
 };
 type Profile = keyof typeof entries;
+
+const profileDefines: Partial<Record<Profile, Record<string, string>>> = {
+  bufferedLightLink: { __WEBUI_FEATURES__: String(0x7F1) },
+  bufferedShadowLink: { __WEBUI_FEATURES__: String(0x7F3) },
+  bufferedStyleOnly: { __WEBUI_FEATURES__: String(0x7F4) },
+  bufferedModuleOnly: { __WEBUI_FEATURES__: String(0x7F8) },
+  bufferedNoStyles: { __WEBUI_FEATURES__: String(0x7F0) },
+  bufferedNoCompletion: { __WEBUI_FEATURES__: String(0x7EF) },
+  simpleIslandLightLink: { __WEBUI_FEATURES__: String(1) },
+  simpleIslandNoCss: { __WEBUI_FEATURES__: String(0) },
+};
 const bundles = new Map<Profile, Promise<Bundle>>();
 
 function bundle(profile: Profile): Promise<Bundle> {
@@ -97,7 +118,7 @@ async function buildProfile(profile: Profile): Promise<Bundle> {
     target: 'es2022',
     supported: { 'import-attributes': true },
     tsconfig: resolve(root, 'tsconfig.json'),
-    define: { __WEBUI_DEV__: 'false' },
+    define: { __WEBUI_DEV__: 'false', ...profileDefines[profile] },
     logLevel: 'silent',
   });
   const outputs = result.metafile.outputs;
@@ -118,7 +139,7 @@ async function buildProfile(profile: Profile): Promise<Bundle> {
   const measured: Bundle = {
     initialBytes: 0, initialGzip: 0, totalBytes: 0, totalGzip: 0,
     initialBrotli: 0, totalBrotli: 0, initialRequests: initial.size, chunks: Object.keys(outputs).length,
-    inputs: new Set(), initialInputs: new Set(), initialText: '', totalText: '', inputCopies: new Map(),
+    inputs: new Set(), initialInputs: new Set(), initialText: '', totalText: '', inputCopies: new Map(), inputBytes: new Map(),
   };
   for (const [path, output] of Object.entries(outputs)) {
     const bytes = files.get(resolve(root, path));
@@ -140,10 +161,19 @@ async function buildProfile(profile: Profile): Promise<Bundle> {
       const normalized = input.replaceAll('\\', '/');
       measured.inputs.add(normalized);
       measured.inputCopies.set(normalized, (measured.inputCopies.get(normalized) ?? 0) + 1);
+      measured.inputBytes.set(normalized, (measured.inputBytes.get(normalized) ?? 0) + contribution.bytesInOutput);
       if (initial.has(path)) measured.initialInputs.add(normalized);
     }
   }
   return measured;
+}
+
+function bytesOf(bundleData: Bundle, suffix: string): number {
+  let sum = 0;
+  for (const [input, bytes] of bundleData.inputBytes) {
+    if (input.endsWith(suffix)) sum += bytes;
+  }
+  return sum;
 }
 
 function excludes(inputs: ReadonlySet<string>, files: readonly string[]): void {
@@ -326,6 +356,89 @@ test('early progressive HTML remains separate from network partial decoding and 
   assert.ok(progressive.initialBytes <= 32 * 1024, `early bootstrap: ${progressive.initialBytes} bytes`);
 });
 
+test('compile-time __WEBUI_FEATURES__ tree-shakes unused CSS engines, render-completion, and template subsystems', async () => {
+  const [
+    core,
+    lightLink,
+    shadowLink,
+    styleOnly,
+    moduleOnly,
+    noStyles,
+    noCompletion,
+    islandLight,
+    islandNoCss,
+    minimalLight,
+  ] = await Promise.all([
+    bundle('buffered'),
+    bundle('bufferedLightLink'),
+    bundle('bufferedShadowLink'),
+    bundle('bufferedStyleOnly'),
+    bundle('bufferedModuleOnly'),
+    bundle('bufferedNoStyles'),
+    bundle('bufferedNoCompletion'),
+    bundle('simpleIslandLightLink'),
+    bundle('simpleIslandNoCss'),
+    bundle('minimalLightLink'),
+  ]);
+
+  // Gap 1: CSS strategy tree-shaking
+  excludes(lightLink.inputs, [
+    'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
+  ]);
+  assert.equal(/import\([\w$]+,\{with:\{type:"css"\}\}\)/.test(lightLink.totalText), false);
+  excludes(shadowLink.inputs, ['element/inline-styles.js', 'element/module-styles.js']);
+  excludes(styleOnly.inputs, [
+    'element/link-styles.js', 'element/light-link-styles.js', 'element/module-styles.js',
+  ]);
+  excludes(moduleOnly.inputs, [
+    'element/link-styles.js', 'element/light-link-styles.js', 'element/inline-styles.js',
+  ]);
+  assert.match(moduleOnly.initialText, /import\([\w$]+,\{with:\{type:"css"\}\}\)/);
+  excludes(noStyles.inputs, [
+    'style-installation.js', 'element/styles.js', 'element/style-common.js',
+    'element/link-styles.js', 'element/light-link-styles.js', 'element/inline-styles.js',
+    'element/module-styles.js', 'element/sheet-adopt.js',
+  ]);
+  assert.ok(bytesOf(noStyles, 'element/style-catalog.js') <= 180,
+    'style-catalog.js should collapse to tiny no-op stubs when all CSS bits are cleared');
+
+  // Gap 2: render-completion decoupling
+  assert.equal(noCompletion.totalText.includes('FinalizationRegistry'), false);
+  assert.ok(bytesOf(noCompletion, 'render-completion.js') <= 500,
+    'render-completion.js should eliminate >90% of its observer code when stripped');
+
+  // Gap 3: simple SSR island drops diff/static-host/template-conditions and shrinks template-content
+  excludes(islandLight.inputs, [
+    'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
+    'element/diff.js', 'static-host.js', 'template-conditions.js',
+  ]);
+  assert.equal(islandLight.totalText.includes('FinalizationRegistry'), false);
+  assert.ok(bytesOf(islandLight, 'template-content.js') <= 600);
+  excludes(islandNoCss.inputs, [
+    'style-installation.js', 'element/styles.js', 'element/style-common.js',
+    'element/link-styles.js', 'element/light-link-styles.js', 'element/inline-styles.js',
+    'element/module-styles.js', 'element/diff.js', 'static-host.js', 'template-conditions.js',
+  ]);
+  assert.equal(islandNoCss.totalText.includes('FinalizationRegistry'), false);
+
+  // Explicit opt-in subpath without any __WEBUI_FEATURES__ bundler define
+  excludes(minimalLight.inputs, [
+    'style-installation.js', 'element/link-styles.js', 'element/inline-styles.js',
+    'element/module-styles.js', 'static-host.js',
+  ]);
+
+  // Tight gzip ceilings protecting the achieved reductions
+  assert.ok(lightLink.initialGzip <= 25_000, `lightLink gzip ${lightLink.initialGzip} > 25000`);
+  assert.ok(styleOnly.initialGzip <= 25_500, `styleOnly gzip ${styleOnly.initialGzip} > 25500`);
+  assert.ok(moduleOnly.initialGzip <= 25_500, `moduleOnly gzip ${moduleOnly.initialGzip} > 25500`);
+  assert.ok(noStyles.initialGzip <= 21_500, `noStyles gzip ${noStyles.initialGzip} > 21500`);
+  assert.ok(noCompletion.initialGzip <= 28_500, `noCompletion gzip ${noCompletion.initialGzip} > 28500`);
+  assert.ok(islandLight.initialGzip <= 17_000, `islandLight gzip ${islandLight.initialGzip} > 17000`);
+  assert.ok(islandNoCss.initialGzip <= 13_000, `islandNoCss gzip ${islandNoCss.initialGzip} > 13000`);
+  assert.ok(minimalLight.initialGzip < core.initialGzip - 4_500,
+    `minimalLight (${minimalLight.initialGzip}) should save > 4.5 KB gzip over buffered (${core.initialGzip})`);
+});
+
 test('combined delivery reuses shared code and records public bundle measurements', async () => {
   const names = Object.keys(entries) as Profile[];
   const profiles = await Promise.all(names.map(bundle));
@@ -337,7 +450,7 @@ test('combined delivery reuses shared code and records public bundle measurement
     ? 'delivery-packed-public.json' : 'delivery-public-after.json');
   mkdirSync(dirname(output), { recursive: true });
   writeFileSync(output, JSON.stringify(Object.fromEntries(names.map((name, index) => {
-    const { inputs, initialInputs, initialText: _text, totalText: _totalText, inputCopies: _copies, ...sizes } = profiles[index];
+    const { inputs, initialInputs, initialText: _text, totalText: _totalText, inputCopies: _copies, inputBytes: _bytes, ...sizes } = profiles[index];
     return [name, { ...sizes, inputs: [...inputs], initialInputs: [...initialInputs] }];
   })), null, 2));
 });

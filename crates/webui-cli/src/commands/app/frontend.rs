@@ -86,6 +86,7 @@ pub(super) async fn build_frontend(
         let prepared = webui::prepare_build(options)?;
         native::ensure_directory(&project.root, Path::new(".webui/modules"))?;
         prepared.write_modules()?;
+        let defines = prepared.runtime_defines_for_source(&project.source());
         let client = tokio::select! {
             reason = stop.requested() => {
                 reason?;
@@ -99,6 +100,7 @@ pub(super) async fn build_frontend(
                 development,
                 minify: !development,
                 sourcemap: if development { SourceMap::File } else { SourceMap::None },
+                defines,
                 ..Default::default()
             }) => result.map_err(NativeError::Build)?,
         };

@@ -17,15 +17,17 @@ export interface ComponentStyleRuntime {
     freshShadow: boolean,
     meta: TemplateMeta,
   ) => Promise<void> | undefined;
-  readonly prepareTemplate: typeof import('./link-styles.js').prepareTemplateLinkStyles;
-  readonly hasTemplateLinks: typeof import('./link-styles.js').templateMayContainLinkStyles;
-  readonly installTemplateLinks: typeof import('./link-styles.js').installTemplateLinkStyles;
-  readonly cancelTemplateMount: typeof import('./link-styles.js').cancelTemplateLinkStyleMount;
+  readonly prepareTemplate?: typeof import('./link-styles.js').prepareTemplateLinkStyles;
+  readonly hasTemplateLinks?: typeof import('./link-styles.js').templateMayContainLinkStyles;
+  readonly installTemplateLinks?: typeof import('./link-styles.js').installTemplateLinkStyles;
+  readonly cancelTemplateMount?: typeof import('./link-styles.js').cancelTemplateLinkStyleMount;
   readonly observeLinkGuard?: typeof import('./link-styles.js').setLinkGuardHook;
   readonly captureBeforeRemove?: (nodes: ArrayLike<Node>) => void;
 }
 
 export let componentStyleRuntime: ComponentStyleRuntime | undefined;
+
+declare const __WEBUI_FEATURES__: number | undefined;
 
 const templatesWithoutLinks = new WeakSet<TemplateMeta>();
 
@@ -41,11 +43,13 @@ export function requireComponentStyleRuntime(
   meta: TemplateMeta,
   ownerDocument: Document = globalThis.document,
 ): ComponentStyleRuntime | undefined {
-  if (componentStyleRuntime) return componentStyleRuntime;
-  if (hasComponentStyleWork(tag, ownerDocument) || containsTemplateLinks(meta)) {
-    throw new Error(
-      `[WebUI] Call startRuntime() before mounting styled <${tag}>.`,
-    );
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 15)) {
+    if (componentStyleRuntime) return componentStyleRuntime;
+    if (hasComponentStyleWork(tag, ownerDocument) || containsTemplateLinks(meta)) {
+      throw new Error(
+        `[WebUI] Call startRuntime() before mounting styled <${tag}>.`,
+      );
+    }
   }
   return undefined;
 }

@@ -7,6 +7,19 @@ import type { ChunkGroup } from "./chunks.js";
 export {
   createAdvancedChunks,
   createManualChunks,
+  createRuntimeDefines,
+  RUNTIME_FEATURE_ALL,
+  RUNTIME_FEATURE_CLIENT_MOUNT,
+  RUNTIME_FEATURE_CONDITIONS,
+  RUNTIME_FEATURE_CSS_LIGHT_LINK,
+  RUNTIME_FEATURE_CSS_MODULE,
+  RUNTIME_FEATURE_CSS_SHADOW_LINK,
+  RUNTIME_FEATURE_CSS_STYLE,
+  RUNTIME_FEATURE_FOR,
+  RUNTIME_FEATURE_RAW_HTML,
+  RUNTIME_FEATURE_RENDER_COMPLETION,
+  RUNTIME_FEATURE_STATIC_HOSTS,
+  RUNTIME_FEATURE_STREAMING,
   type AdvancedChunkGroup,
   type AdvancedChunksConfig,
   type AdvancedChunksOptions,
@@ -17,6 +30,9 @@ export {
   type ChunkGroupsInput,
   type ManualChunkMeta,
   type ManualChunksFunction,
+  type RuntimeCssPreset,
+  type RuntimeDefinesOptions,
+  type RuntimeFeaturesInput,
 } from "./chunks.js";
 
 /** Exact source/output proof produced by the projection compiler. */
@@ -223,6 +239,8 @@ export interface BuildResult {
   lazyScriptsModule?: GeneratedModule;
   /** Bundler-agnostic route and lazy-pack component groups. */
   chunkGroups: ChunkGroup[];
+  /** Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`). */
+  runtimeFeatures: number;
   /** Component asset and lazy-pack metafile JSON, when requested. */
   metafile?: string;
   /** Nonfatal plain-text compiler advisories. */
@@ -247,6 +265,8 @@ export interface PreparedBuild {
   readonly lazyPackFiles: LazyPackFile[];
   /** Projection-independent route and lazy-pack component groups for external bundlers. */
   readonly chunkGroups: ChunkGroup[];
+  /** Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`). */
+  readonly runtimeFeatures: number;
   /** Atomically publish compiler-generated inputs into modulesOut. */
   writeModules(): void;
   /** Consume this snapshot, validate completed proofs and serialize it. */
@@ -262,6 +282,7 @@ interface NativePreparedBuild {
   readonly componentAssetFiles: string[];
   readonly lazyPackFiles: LazyPackFile[];
   readonly chunkGroups: ChunkGroup[];
+  readonly runtimeFeatures: number;
   writeModules(): void;
   finish(options: Pick<
     NativeBuildOptions,
@@ -310,6 +331,7 @@ export function prepareBuild(options: BuildOptions): PreparedBuild {
     get componentAssetFiles() { return prepared.componentAssetFiles; },
     get lazyPackFiles() { return prepared.lazyPackFiles; },
     get chunkGroups() { return prepared.chunkGroups; },
+    get runtimeFeatures() { return prepared.runtimeFeatures; },
     writeModules() { prepared.writeModules(); },
     finish(options = {}) {
       return prepared.finish(nativeBuildOptions(options));

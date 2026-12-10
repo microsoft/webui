@@ -6,30 +6,35 @@ import { setTemplateContent } from './trusted-types-policy.js';
 
 /** Immutable attributes needed to prepare one external component stylesheet. */
 export interface TemplateStylesheetDescriptor {
-  readonly crossOrigin: string | null;
-  readonly disabled: boolean;
-  readonly elementIndex: number;
+  /** `crossorigin` attribute value. */
+  readonly co: string | null;
+  /** `disabled` flag. */
+  readonly dis: boolean;
+  /** Pre-order element ordinal inside template DOM. */
+  readonly idx: number;
   readonly href: string;
-  readonly hasInlineStyles: boolean;
-  readonly hasUnsupportedAttributes: boolean;
-  readonly integrity: string;
-  readonly media: string;
-  readonly referrerPolicy: string;
-  readonly title: string;
-  readonly type: string;
+  /** Whether the template fragment also contains inline `<style>` tags. */
+  readonly inl: boolean;
+  /** Whether the `<link>` carries attributes unsupported by constructable sheets. */
+  readonly uns: boolean;
+  readonly int: string;
+  readonly med: string;
+  readonly rp: string;
+  readonly ttl: string;
+  readonly typ: string;
 }
 
-interface TemplateContent {
-  readonly fragment: DocumentFragment;
-  readonly stylesheets: readonly TemplateStylesheetDescriptor[] | undefined;
-}
+type TemplateContent = readonly [
+  fragment: DocumentFragment,
+  stylesheets: readonly TemplateStylesheetDescriptor[] | undefined,
+];
 
-interface ForeignTemplateContent {
-  readonly namespace: string;
-  readonly localName: string;
-  readonly htmlEncoding: boolean;
-  readonly fragment: DocumentFragment;
-}
+type ForeignTemplateContent = readonly [
+  namespace: string,
+  localName: string,
+  htmlEncoding: boolean,
+  fragment: DocumentFragment,
+];
 
 const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
 const MATH_NAMESPACE = 'http://www.w3.org/1998/Math/MathML';
@@ -65,14 +70,14 @@ export function createTemplateContainer(ownerDocument: Document, context?: Eleme
 
 /** Materialize cached compiler HTML for client creation or stylesheet discovery. */
 export function getTemplateFragment(meta: TemplateBlockMeta): DocumentFragment {
-  return getTemplateContent(meta).fragment;
+  return getTemplateContent(meta)[0];
 }
 
 /** Return external stylesheet descriptors discovered during the template's single parse. */
 export function getTemplateStylesheets(
   meta: TemplateBlockMeta,
 ): readonly TemplateStylesheetDescriptor[] | undefined {
-  return getTemplateContent(meta, true).stylesheets;
+  return getTemplateContent(meta, true)[1];
 }
 
 /** Return whether template HTML may contain a `<link>` start tag. */
@@ -142,7 +147,7 @@ function getTemplateContent(
   const stylesheets = (mayContainLink ?? templateHtmlMayContainLink(meta.h))
     ? collectStylesheetDescriptors(fragment)
     : undefined;
-  cached = { fragment, stylesheets };
+  cached = [fragment, stylesheets];
   templateContentCache.set(meta, cached);
   return cached;
 }
@@ -172,8 +177,8 @@ function getForeignTemplateFragment(
   const entries = foreignTemplateContentCache?.get(meta);
   if (entries) {
     for (const entry of entries) {
-      if (entry.namespace === namespace && entry.localName === localName && entry.htmlEncoding === htmlEncoding) {
-        return entry.fragment;
+      if (entry[0] === namespace && entry[1] === localName && entry[2] === htmlEncoding) {
+        return entry[3];
       }
     }
   }
@@ -184,7 +189,7 @@ function getForeignTemplateFragment(
   const container = createTemplateContainer(fragment.ownerDocument, context);
   setTemplateContent(container, meta);
   while (container.firstChild) fragment.appendChild(container.firstChild);
-  const entry = { namespace, localName, htmlEncoding, fragment };
+  const entry: ForeignTemplateContent = [namespace, localName, htmlEncoding, fragment];
   if (entries) entries.push(entry);
   else (foreignTemplateContentCache ??= new WeakMap()).set(meta, [entry]);
   return fragment;
@@ -207,17 +212,17 @@ function collectStylesheetDescriptors(
     if (!href) continue;
     hasInlineStyles ??= fragment.querySelector('style') !== null;
     (stylesheets ??= []).push({
-      crossOrigin: link.getAttribute('crossorigin'),
-      disabled: link.disabled,
-      elementIndex: i + 1,
+      co: link.getAttribute('crossorigin'),
+      dis: link.disabled,
+      idx: i + 1,
       href,
-      hasInlineStyles,
-      hasUnsupportedAttributes: containsUnsupportedAttributes(link),
-      integrity: link.integrity,
-      media: link.media,
-      referrerPolicy: link.referrerPolicy,
-      title: link.title,
-      type: link.type,
+      inl: hasInlineStyles,
+      uns: containsUnsupportedAttributes(link),
+      int: link.integrity,
+      med: link.media,
+      rp: link.referrerPolicy,
+      ttl: link.title,
+      typ: link.type,
     });
   }
   return stylesheets ?? (hasLink ? EMPTY_STYLESHEETS : undefined);

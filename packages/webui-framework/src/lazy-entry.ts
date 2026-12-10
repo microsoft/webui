@@ -31,7 +31,8 @@ import {
 import { installRenderTaskRetry, renderWork } from './render-completion.js';
 import { evalCondition, TemplateElement } from './template-element.js';
 import { requireComponentStyleRuntime, styleTargetFor } from './element/style-runtime.js';
-import { enableLazyComponentStyles, installLazyComponentStyles } from './element/styles.js';
+import { enableLazyComponentStyles } from './element/style-common.js';
+import { installConfiguredLazyStyles } from './element/styles.js';
 import type { CondBinding, TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
 
@@ -96,7 +97,7 @@ Object.assign(element, {
     const container = c.anchor?.parentNode ? owner : undefined;
     if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
       requireComponentStyleRuntime(region, meta, this.ownerDocument)
-        ? installLazyComponentStyles(region, styleTargetFor(this), this)
+        ? installConfiguredLazyStyles(region, styleTargetFor(this), this)
         : undefined
     ))) return;
     toggle.call(this, c, rk, cs);

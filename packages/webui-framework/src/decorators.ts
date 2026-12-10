@@ -71,9 +71,12 @@ export function toKebabCase(str: string): string {
 type ReactiveInstance = Record<string | symbol, unknown>;
 
 interface AttrDefinition {
-  attribute: string;
-  property: string;
-  boolean: boolean;
+  /** Reflected HTML attribute name. */
+  a: string;
+  /** Component property name. */
+  p: string;
+  /** Boolean attribute mode. */
+  b: boolean;
 }
 
 /** Marks the attribute currently being reflected so the reverse
@@ -154,7 +157,7 @@ export function attributeNameForProperty(
   ctor: Function,
   property: string,
 ): string | undefined {
-  return attrMapFor(attrByProperty, ctor)?.get(property)?.attribute;
+  return attrMapFor(attrByProperty, ctor)?.get(property)?.a;
 }
 
 // ---------------------------------------------------------------------------
@@ -167,10 +170,10 @@ function reflectPropertyToAttribute(
   value: unknown,
 ): void {
   const element = instance as unknown as HTMLElement;
-  const attrName = definition.attribute;
+  const attrName = definition.a;
   let attrValue: string | null;
 
-  if (definition.boolean) {
+  if (definition.b) {
     const shouldHaveAttribute = Boolean(value);
     if (element.hasAttribute(attrName) === shouldHaveAttribute) return;
     attrValue = shouldHaveAttribute ? '' : null;
@@ -200,7 +203,7 @@ export function syncAttrProperties(instance: object, ctor: Function): void {
     reflectPropertyToAttribute(
       reactiveInstance,
       definition,
-      reactiveInstance[definition.property],
+      reactiveInstance[definition.p],
     );
   }
 }
@@ -320,9 +323,9 @@ function applyAttr(
   };
   const attrName = options?.attribute ?? toKebabCase(name);
   const definition: AttrDefinition = {
-    attribute: attrName,
-    property: name,
-    boolean: options?.mode === 'boolean',
+    a: attrName,
+    p: name,
+    b: options?.mode === 'boolean',
   };
 
   // 1. Install the reactive getter/setter (same as @observable), with
@@ -381,7 +384,7 @@ function applyAttr(
         const captured = this['$preUpgradeProperties'];
         if (captured) this['$preUpgradeProperties'] = undefined;
         try {
-          this[definition.property] = definition.boolean ? newVal !== null : newVal;
+          this[definition.p] = definition.b ? newVal !== null : newVal;
         } finally {
           if (captured) this['$preUpgradeProperties'] = captured;
         }

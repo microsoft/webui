@@ -41,6 +41,9 @@ pub struct JsBuildResult {
     pub lazy_scripts_module: Option<JsGeneratedModule>,
     /// Bundler-agnostic route and lazy-pack component chunk groups.
     pub chunk_groups: Vec<JsChunkGroup>,
+    /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
+    /// dead-code elimination in client bundlers.
+    pub runtime_features: u32,
     /// Build metafile JSON when requested and the build emits component assets
     /// or lazy packs.
     pub metafile: Option<String>,

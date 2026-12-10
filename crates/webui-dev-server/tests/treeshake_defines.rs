@@ -1,0 +1,130 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use webui_dev_server::browser_build::{build, ClientBuildOptions, SourceMap};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn copy_framework_src(src_pkg: &Path, dst_pkg: &Path) -> TestResult {
+    fs::create_dir_all(dst_pkg.join("src"))?;
+    let pkg_json = fs::read_to_string(src_pkg.join("package.json"))?;
+    let mut rewritten = String::with_capacity(pkg_json.len());
+    for line in pkg_json.lines() {
+        if let Some(idx) = line.find("./dist/") {
+            let (head, tail) = line.split_at(idx);
+            rewritten.push_str(head);
+            rewritten.push_str(
+                &tail
+                    .replace("./dist/", "./src/")
+                    .replace(".d.ts\"", ".ts\"")
+                    .replace(".js\"", ".ts\""),
+            );
+        } else {
+            rewritten.push_str(line);
+        }
+        rewritten.push('\n');
+    }
+    fs::write(dst_pkg.join("package.json"), rewritten)?;
+
+    let mut stack = vec![(src_pkg.join("src"), dst_pkg.join("src"))];
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        fs::create_dir_all(&dst_dir)?;
+        for entry in fs::read_dir(&src_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let target = dst_dir.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                stack.push((path, target));
+            } else if file_type.is_file() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".ts") && !name.ends_with(".test.ts") {
+                    fs::copy(&path, &target)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn setup_project() -> Result<(tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let repo_framework = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages")
+        .join("webui-framework");
+    copy_framework_src(&repo_framework, &root.join("framework"))?;
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"experimentalDecorators":true,"useDefineForClassFields":false}}"#,
+    )?;
+    fs::write(
+        root.join("index.ts"),
+        "import { WebUIElement } from '@microsoft/webui-framework';\n\
+         import { startRuntime } from '@microsoft/webui-framework/runtime.js';\n\
+         export class Counter extends WebUIElement {}\n\
+         Counter.define('my-counter');\n\
+         startRuntime();\n",
+    )?;
+    Ok((temp, root))
+}
+
+#[tokio::test]
+async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> TestResult {
+    let (_temp, root) = setup_project()?;
+
+    let full = build(ClientBuildOptions {
+        project: root.clone(),
+        entries: BTreeMap::from([("index".into(), "index.ts".into())]),
+        out_dir: ".webui/stage-full".into(),
+        framework: Some("framework".into()),
+        development: false,
+        minify: true,
+        sourcemap: SourceMap::None,
+        ..Default::default()
+    })
+    .await?;
+
+    let island = build(ClientBuildOptions {
+        project: root.clone(),
+        entries: BTreeMap::from([("index".into(), "index.ts".into())]),
+        out_dir: ".webui/stage-island".into(),
+        framework: Some("framework".into()),
+        development: false,
+        minify: true,
+        sourcemap: SourceMap::None,
+        defines: BTreeMap::from([("__WEBUI_FEATURES__".into(), "1".into())]),
+        ..Default::default()
+    })
+    .await?;
+
+    let full_bytes: usize = full.files.values().map(Vec::len).sum();
+    let island_bytes: usize = island.files.values().map(Vec::len).sum();
+    assert!(
+        island_bytes * 100 < full_bytes * 65,
+        "expected __WEBUI_FEATURES__=1 ({island_bytes} B) to cut >35% from full ({full_bytes} B)"
+    );
+
+    let island_js: String = island
+        .files
+        .values()
+        .map(|bytes| String::from_utf8_lossy(bytes))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !island_js.contains("type:\"css\""),
+        "CSS module loader must be tree-shaken out of light-link island bundle"
+    );
+    assert!(
+        !island_js.contains("FinalizationRegistry"),
+        "render-completion.ts must be tree-shaken out when FEATURE_RENDER_COMPLETION is cleared"
+    );
+    Ok(())
+}

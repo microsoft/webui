@@ -2,6 +2,24 @@
 // Licensed under the MIT license.
 
 import {
+  adoptPreparedSheets,
+  COMPONENT_LINKS_APPEND,
+  COMPONENT_LINKS_EAGER,
+  COMPONENT_ROOT_FRESH,
+  listenLink,
+  performanceNow,
+  supportsConstructableStylesheets,
+} from './sheet-adopt.js';
+export {
+  adoptPreparedSheets,
+  COMPONENT_LINKS_APPEND,
+  COMPONENT_LINKS_EAGER,
+  COMPONENT_ROOT_FRESH,
+  listenLink,
+  performanceNow,
+  supportsConstructableStylesheets,
+} from './sheet-adopt.js';
+import {
   isStylesheetRelation,
   templateHasMarkup,
   templateHtmlMayContainLink,
@@ -19,33 +37,40 @@ declare const __WEBUI_DEV__: boolean;
 
 interface LinkStyleFailure {
   readonly href: string;
-  readonly reason: string;
+  readonly r: string;
 }
 
 interface TemplateLinkStyleState {
-  readonly descriptors: readonly TemplateStylesheetDescriptor[];
-  preloads?: HTMLLinkElement[];
-  preloadStartedAt?: number;
+  readonly d: readonly TemplateStylesheetDescriptor[];
+  /** Active preload `<link>` elements. */
+  p?: HTMLLinkElement[];
+  /** Earliest preload start timestamp. */
+  t?: number;
   ready: Promise<void>;
-  results?: readonly (LinkStyleFailure | undefined)[];
-  sheets?: CSSStyleSheet[];
+  /** Settled preload failure entries. */
+  res?: readonly (LinkStyleFailure | undefined)[];
+  /** Constructed sheets when promotable. */
+  sh?: CSSStyleSheet[];
 }
 
 interface SpeculativeStylesheetPreload {
-  claimed: boolean;
-  cleanupTimer?: ReturnType<typeof setTimeout>;
-  /** Preload result, recorded synchronously once `ready` settles. */
-  failure?: LinkStyleFailure;
-  readonly link: HTMLLinkElement;
-  readonly ready: Promise<LinkStyleFailure | undefined>;
-  settled: boolean;
-  readonly startedAt: number;
+  /** Claimed by a mount. */
+  c: boolean;
+  /** Cleanup timeout handle. */
+  tm?: ReturnType<typeof setTimeout>;
+  /** Preload failure recorded when settled. */
+  f?: LinkStyleFailure;
+  readonly l: HTMLLinkElement;
+  readonly r: Promise<LinkStyleFailure | undefined>;
+  /** Whether `r` has settled. */
+  s: boolean;
+  readonly t: number;
 }
 
 interface InstalledGuard {
-  readonly effective: boolean;
-  readonly release: () => void;
-  readonly style: HTMLStyleElement;
+  readonly e: boolean;
+  readonly r: () => void;
+  readonly s: HTMLStyleElement;
 }
 
 interface DeferredContentCallbacks {
@@ -60,59 +85,20 @@ interface DeferredContentCallbacks {
 
 /**
  * One compiler-owned component stylesheet URL within a Document.
- *
- * The first root to mount the URL keeps its native link, so a component used
- * once pays no CSSOM serialization or second parse. A later root promotes the
- * authorized CSSOM of a loaded link once; every root after it adopts the
- * shared sheet without a link, guard, or load wait.
  */
 interface ComponentLinkRecord {
-  /** A native load of this URL passed `hasUnredirectedNativeTiming`. */
-  authorized: boolean;
-  /**
-   * Timing window opened by the first use. Concurrent roots share its fetch,
-   * so they authorize against it whichever load event settles first.
-   */
-  firstUseStartedAt: number;
-  sheet?: CSSStyleSheet;
-  /**
-   * Loaded, authorized link that can be promoted without a new load. Held
-   * weakly: the record lives as long as the Document, and the link would keep
-   * its removed root and host reachable when no later root needs this URL.
-   */
-  source?: WeakRef<HTMLLinkElement>;
-  /**
-   * Promotion failed for this Document's response: it is not authorized, or
-   * its CSS cannot be represented as a constructable sheet. Neither changes,
-   * because memory-cache hits add no new timing entry.
-   */
-  unpromotable: boolean;
+  /** Authorized via unredirected native ResourceTiming. */
+  a: boolean;
+  /** Timing window opened by the first use. */
+  t: number;
+  sh?: CSSStyleSheet;
+  /** Loaded, authorized link held weakly for promotion. */
+  src?: WeakRef<HTMLLinkElement>;
+  /** Ruled unpromotable for this Document's response. */
+  u: boolean;
   /** Some root has already mounted this URL. */
-  used: boolean;
+  m: boolean;
 }
-
-/**
- * `installComponentLinkStyles` flag: promote a stylesheet on its first use.
- *
- * For roots whose cascade includes other author styles (a template's own
- * `<style>` or `<link>`, server-rendered content, or Light descendants), so
- * every instance adopts the same shared sheet.
- */
-export const COMPONENT_LINKS_EAGER = 1;
-
-/**
- * `installComponentLinkStyles` flag: the framework attached this ShadowRoot in
- * the current mount, so it cannot hold adopted sheets yet. Synchronous
- * adoption then writes `adoptedStyleSheets` without reading it; a read
- * materializes a per-root wrapper that lives as long as the root.
- */
-export const COMPONENT_ROOT_FRESH = 2;
-
-/**
- * `installComponentLinkStyles` flag: append promoted sheets after already-adopted
- * sheets in `root.adoptedStyleSheets`, preserving lazy activation cascade order.
- */
-export const COMPONENT_LINKS_APPEND = 8;
 
 const READY = Promise.resolve();
 const NO_DESCRIPTORS: readonly TemplateStylesheetDescriptor[] = Object.freeze([]);
@@ -139,7 +125,7 @@ export function prepareComponentStyleRoots(
   return hrefs ? preloadComponentAssetStyles([...hrefs], priority) : undefined;
 }
 const NO_LINK_STYLE_STATE: TemplateLinkStyleState = {
-  descriptors: NO_DESCRIPTORS,
+  d: NO_DESCRIPTORS,
   ready: READY,
 };
 const CSS_IMPORT_RULE = 3;
@@ -255,7 +241,7 @@ export function preloadComponentAssetStyles(
     const href = resolveAsset(hrefs[i]);
     const existing = preloads.get(href);
     if (existing) {
-      (pending ??= []).push(existing.ready);
+      (pending ??= []).push(existing.r);
       continue;
     }
     // SSR emits equivalent document preloads before the client registry is
@@ -266,20 +252,20 @@ export function preloadComponentAssetStyles(
     const link = createStylesheetPreload(href, undefined, priority);
     const startedAt = performanceNow();
     const preload: SpeculativeStylesheetPreload = {
-      claimed: false,
-      link,
-      ready: waitForStylesheetPreload(link, href),
-      settled: false,
-      startedAt,
+      c: false,
+      l: link,
+      r: waitForStylesheetPreload(link, href),
+      s: false,
+      t: startedAt,
     };
     // Registered first, so every awaiting caller observes the settled state.
-    void preload.ready.then(failure => {
-      preload.settled = true;
-      preload.failure = failure;
+    void preload.r.then(failure => {
+      preload.s = true;
+      preload.f = failure;
     });
     preloads.set(href, preload);
-    (pending ??= []).push(preload.ready);
-    preload.cleanupTimer = setTimeout(() => {
+    (pending ??= []).push(preload.r);
+    preload.tm = setTimeout(() => {
       releaseStylesheetPreload(link);
     }, SPECULATIVE_PRELOAD_TTL_MS);
   }
@@ -289,7 +275,7 @@ export function preloadComponentAssetStyles(
 /** Return an already-promoted or promotable shared sheet for one component link URL. */
 export function promotedComponentLinkSheet(owner: Document, href: string): CSSStyleSheet | undefined {
   const record = componentLinkRecords.get(owner)?.get(href);
-  return record && (record.sheet ?? promoteSource(record));
+  return record && (record.sh ?? promoteSource(record));
 }
 
 /**
@@ -318,7 +304,7 @@ export function adoptPromotedComponentLinks(
 /** Whether this document previously ruled out promotion for this URL. */
 export function isNativeOnlyComponentLink(owner: Document, href: string): boolean {
   const record = componentLinkRecords.get(owner)?.get(href);
-  return record?.used === true && record.unpromotable;
+  return record?.m === true && record.u;
 }
 
 /** Skip settling a ready native-only link if no speculative load needs release. */
@@ -328,16 +314,6 @@ export function isSettledNativeComponentLink(link: HTMLLinkElement, href: string
 
 /**
  * Settle compiler-owned component links for one client Shadow root.
- *
- * Component style links are installed before a client template is wired, so
- * they cannot use the staging-root path below. The first root to use an href
- * keeps its native link and only records whether that load is authorized,
- * unless `flags` has {@link COMPONENT_LINKS_EAGER}. Later roots promote the
- * authorized CSSOM once and adopt the shared sheet, disabling their links. A
- * root is guarded until its native links load and never switches
- * representation after it becomes visible.
- * For promotable links, `timingStartedAt` must precede insertion, which can
- * start native loads before control returns to the caller.
  */
 export function installComponentLinkStyles(
   host: HTMLElement,
@@ -355,25 +331,25 @@ export function installComponentLinkStyles(
     // `link.href` is already the absolute, serialized URL that keys the map.
     const speculative = speculativeStylesheetPreloads?.get(links[i].href);
     if (!speculative) continue;
-    speculative.claimed = true;
+    speculative.c = true;
     preloads.push(speculative);
-    timingStartedAt = Math.min(timingStartedAt, speculative.startedAt);
-    if (!speculative.settled) preloadsSettled = false;
-    else if (speculative.failure) preloadFailed = true;
+    timingStartedAt = Math.min(timingStartedAt, speculative.t);
+    if (!speculative.s) preloadsSettled = false;
+    else if (speculative.f) preloadFailed = true;
   }
 
   const records = componentLinkRecordsFor(root.ownerDocument, links);
   let share = true;
   for (let i = 0; i < records.length; i++) {
-    if (records[i].used) continue;
-    records[i].used = true;
-    records[i].firstUseStartedAt = timingStartedAt;
+    if (records[i].m) continue;
+    records[i].m = true;
+    records[i].t = timingStartedAt;
     share = false;
   }
   if ((flags & COMPONENT_LINKS_EAGER) !== 0) share = true;
 
   const releasePreloads = (): void => {
-    for (const preload of preloads) releaseStylesheetPreload(preload.link);
+    for (const preload of preloads) releaseStylesheetPreload(preload.l);
   };
 
   // Memory-cached links expose their native sheets on insertion. Settle them
@@ -412,7 +388,7 @@ export function installComponentLinkStyles(
         state = 2;
       }
     }
-    guard.release();
+    guard.r();
     if (tracked && !aborted) onLinkGuard?.(host, state, error);
   };
   const cancel = (): void => { reveal(undefined, true); };
@@ -423,9 +399,6 @@ export function installComponentLinkStyles(
     if (cancelled) return;
     if (!preloadErrored) {
       authorizeLoadedLinks(links, records, timingStartedAt);
-      // Still hidden by the guard, so switching to the shared sheet is
-      // never visible. Author code may have adopted sheets meanwhile, so
-      // the list is read and preserved.
       if (share) shareLoadedLinks(root, links, records, flags & ~COMPONENT_ROOT_FRESH);
     }
     reveal();
@@ -436,7 +409,7 @@ export function installComponentLinkStyles(
       complete(false);
       return;
     }
-    void Promise.all(preloads.map(p => p.ready)).then(results => {
+    void Promise.all(preloads.map(p => p.r)).then(results => {
       complete(results.some(Boolean));
     });
   };
@@ -511,14 +484,14 @@ export function installTemplateLinkStyles(
   const state = getTemplateLinkStyleState(meta);
   let nativeOnly =
     hasBoundStylesheetLink(links, targets) ||
-    hasEventStylesheetLink(meta, state.descriptors);
+    hasEventStylesheetLink(meta, state.d);
   if (
     !nativeOnly &&
-    state.sheets &&
+    state.sh &&
     !deferredCallbacks?.hasAuthorHydrationLifecycle &&
     !hasAuthorStyle(root, stagingRoot)
   ) {
-    if (state.sheets.length === links.length && adoptPreparedSheets(root, state.sheets)) {
+    if (state.sh.length === links.length && adoptPreparedSheets(root, state.sh)) {
       deactivatePromotedLinks(links);
       return false;
     }
@@ -528,9 +501,9 @@ export function installTemplateLinkStyles(
   const settled = new Uint8Array(links.length);
   const listeners = new Array<EventListener>(links.length);
   const mountStartedAt = performanceNow();
-  const timingStartedAt = state.preloadStartedAt === undefined
+  const timingStartedAt = state.t === undefined
     ? mountStartedAt
-    : Math.min(state.preloadStartedAt, mountStartedAt);
+    : Math.min(state.t, mountStartedAt);
   let remaining = 0;
   for (let i = 0; i < links.length; i++) {
     if (requiresNativeLoad(links[i])) {
@@ -568,8 +541,8 @@ export function installTemplateLinkStyles(
     nativeOnly = true;
     unlistenAll();
     removeStylesheetPreloads(state);
-    const result = state.descriptors.length === links.length ? state.results?.[index] : undefined;
-    finishMount(false, reportStylesheetFailure(host, result?.href || links[index].href, result?.reason));
+    const result = state.d.length === links.length ? state.res?.[index] : undefined;
+    finishMount(false, reportStylesheetFailure(host, result?.href || links[index].href, result?.r));
   };
 
   function rearmChangedLinks(previousKeys: readonly string[]): boolean {
@@ -621,9 +594,9 @@ export function installTemplateLinkStyles(
     releaseGuard = undefined;
     removeStylesheetPreloads(state);
     clearActiveMount();
-    if (!cancelled && !nativeOnly && !hasAuthoredStyle && state.descriptors.length === links.length) {
-      const sheets = state.sheets ?? constructNativeStylesheets(links, state.descriptors, timingStartedAt);
-      if (sheets && adoptPreparedSheets(root, (state.sheets = sheets))) {
+    if (!cancelled && !nativeOnly && !hasAuthoredStyle && state.d.length === links.length) {
+      const sheets = state.sh ?? constructNativeStylesheets(links, state.d, timingStartedAt);
+      if (sheets && adoptPreparedSheets(root, (state.sh = sheets))) {
         deactivatePromotedLinks(links);
       } else {
         nativeOnly = true;
@@ -646,9 +619,9 @@ export function installTemplateLinkStyles(
   activeStyleMounts.set(root, cancel);
 
   const guard = installGuard(host, root);
-  guardStyle = guard.style;
-  releaseGuard = guard.release;
-  deferContent = !guard.effective;
+  guardStyle = guard.s;
+  releaseGuard = guard.r;
+  deferContent = !guard.e;
   deferredCallbacks?.guarded?.();
   for (let i = 0; i < links.length; i++) {
     if (settled[i] === 0) listeners[i] = addLinkListener(links[i], i, settle, fail);
@@ -762,14 +735,14 @@ function getTemplateLinkStyleState(
     return NO_LINK_STYLE_STATE;
   }
   const state: TemplateLinkStyleState = {
-    descriptors,
+    d: descriptors,
     ready: READY,
   };
   templateLinkStyles.set(meta, state);
   if (descriptors.length === 0) return state;
 
   if (!supportsConstructableStylesheets()) {
-    state.results = fallbackResults(descriptors, 'constructable stylesheets unavailable');
+    state.res = fallbackResults(descriptors, 'constructable stylesheets unavailable');
     return state;
   }
 
@@ -778,31 +751,15 @@ function getTemplateLinkStyleState(
     pending[i] = warmStylesheet(descriptors[i], state, priority);
   }
   state.ready = Promise.all(pending).then(results => {
-    state.results = results;
+    state.res = results;
   });
   return state;
 }
 
-export function supportsConstructableStylesheets(): boolean {
-  return (
-    typeof CSSStyleSheet === 'function' &&
-    typeof ShadowRoot === 'function' &&
-    'adoptedStyleSheets' in ShadowRoot.prototype &&
-    typeof CSSStyleSheet.prototype.replaceSync === 'function' &&
-    typeof document === 'object' &&
-    document.head !== null
-  );
-}
-
-/** Sample the clock used to correlate native stylesheet requests with their mount. */
-export function performanceNow(): number {
-  return typeof performance?.now === 'function' ? performance.now() : Infinity;
-}
-
 function removeStylesheetPreloads(state: TemplateLinkStyleState): void {
-  const preloads = state.preloads;
+  const preloads = state.p;
   if (!preloads) return;
-  state.preloads = undefined;
+  state.p = undefined;
   void state.ready.then(() => {
     for (let i = 0; i < preloads.length; i++) {
       releaseStylesheetPreload(preloads[i]);
@@ -819,19 +776,19 @@ function warmStylesheet(
   const fallbackReason = unsupportedLinkReason(descriptor);
   const speculative = speculativeStylesheetPreloads?.get(href);
   if (fallbackReason) {
-    if (speculative && !speculative.claimed) {
-      releaseStylesheetPreload(speculative.link);
+    if (speculative && !speculative.c) {
+      releaseStylesheetPreload(speculative.l);
     }
-    return Promise.resolve({ href, reason: fallbackReason });
+    return Promise.resolve({ href, r: fallbackReason });
   }
 
   if (speculative && hasDefaultPreloadAttributes(descriptor)) {
-    speculative.claimed = true;
-    trackStylesheetPreload(state, speculative.link, speculative.startedAt);
-    return speculative.ready;
+    speculative.c = true;
+    trackStylesheetPreload(state, speculative.l, speculative.t);
+    return speculative.r;
   }
-  if (speculative && !speculative.claimed) {
-    releaseStylesheetPreload(speculative.link);
+  if (speculative && !speculative.c) {
+    releaseStylesheetPreload(speculative.l);
   }
 
   const preload = createStylesheetPreload(href, descriptor, priority);
@@ -851,12 +808,12 @@ function createStylesheetPreload(
   preload.href = href;
   // Speculative preloads must not compete with the page's own requests.
   if (priority === 'low') preload.fetchPriority = priority;
-  if (descriptor?.crossOrigin !== null && descriptor?.crossOrigin !== undefined) {
-    preload.crossOrigin = descriptor.crossOrigin;
+  if (descriptor?.co !== null && descriptor?.co !== undefined) {
+    preload.crossOrigin = descriptor.co;
   }
-  if (descriptor?.integrity) preload.integrity = descriptor.integrity;
-  if (descriptor?.referrerPolicy) {
-    preload.referrerPolicy = descriptor.referrerPolicy;
+  if (descriptor?.int) preload.integrity = descriptor.int;
+  if (descriptor?.rp) {
+    preload.referrerPolicy = descriptor.rp;
   }
   return preload;
 }
@@ -873,7 +830,7 @@ function waitForStylesheetPreload(
       clearTimeout(timeout);
       preload.onload = null;
       preload.onerror = null;
-      resolve(reason ? { href, reason } : undefined);
+      resolve(reason ? { href, r: reason } : undefined);
     };
     const timeout = setTimeout(() => {
       finish('preload timeout');
@@ -893,17 +850,17 @@ function trackStylesheetPreload(
   preload: HTMLLinkElement,
   startedAt: number,
 ): void {
-  (state.preloads ??= []).push(preload);
-  state.preloadStartedAt = state.preloadStartedAt === undefined
+  (state.p ??= []).push(preload);
+  state.t = state.t === undefined
     ? startedAt
-    : Math.min(state.preloadStartedAt, startedAt);
+    : Math.min(state.t, startedAt);
 }
 
 function releaseStylesheetPreload(preload: HTMLLinkElement): void {
   const speculative = speculativeStylesheetPreloads?.get(preload.href);
-  if (speculative?.link === preload) {
-    if (speculative.cleanupTimer !== undefined) {
-      clearTimeout(speculative.cleanupTimer);
+  if (speculative?.l === preload) {
+    if (speculative.tm !== undefined) {
+      clearTimeout(speculative.tm);
     }
     speculativeStylesheetPreloads?.delete(preload.href);
   }
@@ -921,9 +878,9 @@ function hasDefaultPreloadAttributes(
   descriptor: TemplateStylesheetDescriptor,
 ): boolean {
   return (
-    descriptor.crossOrigin === null &&
-    descriptor.integrity.length === 0 &&
-    descriptor.referrerPolicy.length === 0
+    descriptor.co === null &&
+    descriptor.int.length === 0 &&
+    descriptor.rp.length === 0
   );
 }
 
@@ -931,21 +888,31 @@ function fallbackResults(
   descriptors: readonly TemplateStylesheetDescriptor[],
   reason: string,
 ): readonly LinkStyleFailure[] {
-  return descriptors.map(d => ({ href: resolveHref(d.href), reason }));
+  return descriptors.map(d => ({ href: resolveHref(d.href), r: reason }));
 }
 
 function unsupportedLinkReason(
   descriptor: TemplateStylesheetDescriptor,
 ): string | undefined {
-  const { disabled, title, hasUnsupportedAttributes, hasInlineStyles, type, referrerPolicy } = descriptor;
-  const cause = hasInlineStyles ? 'mixed inline/external'
-    : disabled ? 'disabled'
-    : title ? 'titled'
-    : hasUnsupportedAttributes ? 'unsupported attributes'
-    : type && type.toLowerCase() !== 'text/css' ? `type "${type}"`
-    : referrerPolicy && !isReferrerPolicy(referrerPolicy) ? 'unsupported referrerPolicy'
-    : undefined;
-  return cause && `${cause} requires native link`;
+  const { dis, ttl, uns, inl, typ, rp } = descriptor;
+  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+    const cause = inl ? 'mixed inline/external'
+      : dis ? 'disabled'
+      : ttl ? 'titled'
+      : uns ? 'unsupported attributes'
+      : typ && typ.toLowerCase() !== 'text/css' ? `type "${typ}"`
+      : rp && !isReferrerPolicy(rp) ? 'unsupported referrerPolicy'
+      : undefined;
+    return cause && `${cause} requires native link`;
+  }
+  return (
+    inl ||
+    dis ||
+    !!ttl ||
+    uns ||
+    (!!typ && typ.toLowerCase() !== 'text/css') ||
+    (!!rp && !isReferrerPolicy(rp))
+  ) ? 'native' : undefined;
 }
 
 function resolveHref(href: string, base: string = document.baseURI): string {
@@ -958,16 +925,6 @@ function resolveHref(href: string, base: string = document.baseURI): string {
 
 function collectStylesheetLinks(root: ParentNode): HTMLLinkElement[] {
   return [...root.querySelectorAll<HTMLLinkElement>('link[rel]')].filter(isStylesheetLink);
-}
-
-export function listenLink(
-  link: HTMLLinkElement,
-  listener: EventListener,
-  remove = false,
-): void {
-  const method = remove ? 'removeEventListener' : 'addEventListener';
-  link[method]('load', listener);
-  link[method]('error', listener);
 }
 
 function addLinkListener(
@@ -1019,7 +976,7 @@ function hasEventStylesheetLink(
   descriptors: readonly TemplateStylesheetDescriptor[],
 ): boolean {
   return meta.eg?.some(group =>
-    group[1].some(binding => descriptors.some(d => d.elementIndex === binding[2])),
+    group[1].some(binding => descriptors.some(d => d.idx === binding[2])),
   ) ?? false;
 }
 
@@ -1033,7 +990,7 @@ function constructNativeStylesheets(
     const link = links[i];
     if (unsupportedLinkReason(descriptors[i])) return undefined;
     if (!hasUnredirectedNativeTiming(link, mountStartedAt)) return undefined;
-    const sheet = constructReadableSheet(link, descriptors[i].media);
+    const sheet = constructReadableSheet(link, descriptors[i].med);
     if (!sheet) return undefined;
     sheets[i] = sheet;
   }
@@ -1059,10 +1016,10 @@ function componentLinkRecordsFor(
     let record = records.get(href);
     if (!record) {
       record = {
-        authorized: false,
-        firstUseStartedAt: Infinity,
-        unpromotable: false,
-        used: false,
+        a: false,
+        t: Infinity,
+        u: false,
+        m: false,
       };
       records.set(href, record);
     }
@@ -1079,22 +1036,21 @@ function authorizeLoadedLinks(
 ): void {
   for (let i = 0; i < links.length; i++) {
     const record = records[i];
-    if (!record.authorized && !record.unpromotable) {
-      record.authorized = hasUnredirectedNativeTiming(
+    if (!record.a && !record.u) {
+      record.a = hasUnredirectedNativeTiming(
         links[i],
-        Math.min(timingStartedAt, record.firstUseStartedAt),
+        Math.min(timingStartedAt, record.t),
       );
-      // Later links reuse the same cached response, so they cannot pass either.
-      if (!record.authorized) record.unpromotable = true;
+      if (!record.a) record.u = true;
     }
     if (
-      record.authorized &&
-      !record.unpromotable &&
-      !record.sheet &&
-      !record.source?.deref()?.sheet &&
+      record.a &&
+      !record.u &&
+      !record.sh &&
+      !record.src?.deref()?.sheet &&
       links[i].sheet
     ) {
-      record.source = new WeakRef(links[i]);
+      record.src = new WeakRef(links[i]);
     }
   }
 }
@@ -1110,7 +1066,7 @@ function shareLoadedLinks(
   for (let i = 0; i < links.length; i++) {
     const record = records[i];
     const sheet =
-      record.sheet ??
+      record.sh ??
       (links[i].sheet ? promoteLink(record, links[i]) : promoteSource(record));
     if (!sheet) return false;
     sheets[i] = sheet;
@@ -1121,11 +1077,9 @@ function shareLoadedLinks(
 }
 
 function promoteSource(record: ComponentLinkRecord): CSSStyleSheet | undefined {
-  const source = record.source?.deref();
+  const source = record.src?.deref();
   if (!source?.sheet) {
-    // Collected, removed, or disabled since it loaded; a later load can
-    // replace it.
-    record.source = undefined;
+    record.src = undefined;
     return undefined;
   }
   return promoteLink(record, source);
@@ -1136,17 +1090,15 @@ function promoteLink(
   record: ComponentLinkRecord,
   link: HTMLLinkElement,
 ): CSSStyleSheet | undefined {
-  if (record.sheet) return record.sheet;
-  if (!record.authorized || record.unpromotable) return undefined;
+  if (record.sh) return record.sh;
+  if (!record.a || record.u) return undefined;
   const sheet = constructReadableSheet(link);
-  record.source = undefined;
+  record.src = undefined;
   if (!sheet) {
-    // Imports, unreadable rules, and unrewritable URLs do not change for the
-    // same response, so later roots skip the CSSOM read.
-    record.unpromotable = true;
+    record.u = true;
     return undefined;
   }
-  record.sheet = sheet;
+  record.sh = sheet;
   return sheet;
 }
 
@@ -1205,34 +1157,6 @@ function hasUnredirectedNativeTiming(
   return false;
 }
 
-export function adoptPreparedSheets(
-  root: ShadowRoot,
-  sheets: CSSStyleSheet[],
-  flags = 0,
-): boolean {
-  if (!('adoptedStyleSheets' in root)) return false;
-  const current = (flags & COMPONENT_ROOT_FRESH) !== 0 ? undefined : root.adoptedStyleSheets;
-  let next = sheets;
-  if (current?.length) {
-    const append = (flags & COMPONENT_LINKS_APPEND) !== 0;
-    next = append ? [] : sheets.slice();
-    for (let i = 0; i < current.length; i++) {
-      const sheet = current[i];
-      if (!sheets.includes(sheet)) next.push(sheet);
-    }
-    if (append) next.push(...sheets);
-    if (next.length === current.length && next.every((sheet, i) => sheet === current[i])) {
-      return true;
-    }
-  }
-  try {
-    root.adoptedStyleSheets = next;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function hasAuthorStyle(
   root: ShadowRoot,
   stagingRoot: ParentNode,
@@ -1263,12 +1187,12 @@ function installGuard(host: HTMLElement, root: ShadowRoot): InstalledGuard {
     ? undefined
     : installInlineGuard(host);
   return {
-    effective,
-    release: () => {
+    e: effective,
+    r: () => {
       style.remove();
       releaseInlineGuard?.();
     },
-    style,
+    s: style,
   };
 }
 

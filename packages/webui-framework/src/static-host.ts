@@ -46,10 +46,10 @@ function applyPendingNoopHostState(host: HTMLElement): void {
   const pending = consumePendingParentState(host);
   if (!pending) return;
   const target = host as unknown as Record<string, unknown>;
-  const keys = Object.keys(pending.values);
+  const keys = Object.keys(pending.v);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    if (!Object.hasOwn(target, key)) target[key] = pending.values[key];
+    if (!Object.hasOwn(target, key)) target[key] = pending.v[key];
   }
 }
 

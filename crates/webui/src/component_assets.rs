@@ -135,8 +135,9 @@ pub fn render_component_assets(
     emit_metafile: bool,
 ) -> Result<ComponentAssetGraph, WebUIError> {
     let (mut graph, metafile) = render_graph(protocol, entry, roots, emit_metafile)?;
+    let features = crate::runtime_features::derive_runtime_features(protocol, &[], true);
     graph.metafile = metafile
-        .map(|metafile| metafile::render_metafile(Some(&metafile), &[], &[]))
+        .map(|metafile| metafile::render_metafile(Some(&metafile), &[], &[], features))
         .transpose()?;
     Ok(graph)
 }

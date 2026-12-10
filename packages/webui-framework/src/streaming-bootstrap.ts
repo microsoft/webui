@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { registerTemplateData } from './template-registry.js';
-import { fail, registerComponentStyleCatalog } from './element/style-catalog.js';
+import { fail, isPendingInline, registerComponentStyleCatalog } from './element/style-catalog.js';
 import { MAX_MARKER_SCAN_NODES } from './streaming-dom.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
@@ -19,10 +19,10 @@ export function applyBoundaryBootstrap(
   const buildId = bootstrap.buildId;
   const expected = window.__webui?.buildId;
   if (buildId !== undefined && (
-    typeof buildId !== 'string' || buildId.length === 0 ||
+    typeof buildId !== 'string' || !buildId ||
     (expected !== undefined && expected !== buildId)
   )) {
-    throw new Error('[WebUI] Resources use a different document build. Reload the document.');
+    fail('Resources use a different document build. Reload the document.');
   }
   const styles = bootstrap.componentStyles;
   if (styles?.strategy === 'style' && styles.resources) {
@@ -47,28 +47,23 @@ export function applyBoundaryBootstrap(
     if (key === 'inventory' || key === 'styleInventory') {
       const current = runtime[key];
       runtime[key] = mergeInventoryBits(typeof current === 'string' ? current : '', bootstrap[key] ?? '');
-      continue;
-    }
-    if (key === 'css' || key === 'styles') {
+    } else if (key === 'css' || key === 'styles') {
       appendUniqueStrings(runtime, key, bootstrap[key]);
-      continue;
-    }
-    if (key === 'virtualSeeds') {
+    } else if (key === 'virtualSeeds') {
       const incoming = (bootstrap as Record<string, unknown>)[key];
-      if (Array.isArray(incoming) && incoming.length > 0) {
-        const cur = (runtime as Record<string, unknown>)[key];
+      if (Array.isArray(incoming) && incoming.length) {
+        const cur = runtime[key];
         if (Array.isArray(cur)) {
-          for (let i = 0; i < incoming.length; i++) {
-            const seed = incoming[i] as { id?: unknown } | undefined;
+          for (const seed of incoming as Array<{ id?: unknown } | undefined>) {
             const idx = cur.findIndex((s: { id?: unknown } | undefined) => s?.id === seed?.id);
             if (idx >= 0) cur[idx] = seed;
             else cur.push(seed);
           }
-        } else (runtime as Record<string, unknown>)[key] = incoming.slice();
+        } else runtime[key] = incoming.slice();
       }
-      continue;
+    } else {
+      runtime[key] = (bootstrap as Record<string, unknown>)[key];
     }
-    runtime[key] = bootstrap[key];
   }
 }
 
@@ -99,11 +94,9 @@ function resolveInlineStyles(
 ): void {
   let pending = 0;
   for (const id in resources) {
-    if (!Object.hasOwn(resources, id)) continue;
-    const resource = resources[id];
-    if (resource?.kind === 'style' && resource.css === null) pending++;
+    if (Object.hasOwn(resources, id) && isPendingInline(resources[id])) pending++;
   }
-  if (pending === 0) return;
+  if (!pending) return;
 
   // Incremental forward DFS with O(depth) stack: avoids seeding all range
   // siblings up front and stops as soon as every pending resource is resolved.
@@ -131,8 +124,8 @@ function resolveInlineStyles(
       if (el.getAttribute('data-ws-style') !== null) {
         const id = el.getAttribute('data-webui-resource');
         const resource = id !== null ? resources[id] : undefined;
-        if (resource?.kind === 'style' && resource.css === null) {
-          resource.css = el.textContent ?? '';
+        if (isPendingInline(resource)) {
+          (resource as { css: string | null }).css = el.textContent ?? '';
           el.removeAttribute('data-ws-style');
           pending--;
         }
@@ -145,8 +138,7 @@ function resolveInlineStyles(
   }
 
   if (pending > 0) {
-    const missing = Object.keys(resources)
-      .filter((id) => resources[id]?.kind === 'style' && resources[id]?.css === null);
+    const missing = Object.keys(resources).filter(id => isPendingInline(resources[id]));
     fail(`Missing inline component stylesheet in streaming checkpoint: ${missing.join(', ')}`);
   }
 }

@@ -1,14 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::{
     build_protocol_inner, chunk_groups, component_assets, invalid_asset_base_option, lazy_defeats,
-    lazy_report, lazy_scripts, module_preload, projection, source_projection, validate_asset_base,
-    BuildOptions, BuildResult, BuildStats, ChunkGroup, ComponentAssetFile, GeneratedModule,
-    LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput, WebUIError,
+    lazy_report, lazy_scripts, module_preload, projection, runtime_features, source_projection,
+    validate_asset_base, BuildOptions, BuildResult, BuildStats, ChunkGroup, ComponentAssetFile,
+    GeneratedModule, LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput, WebUIError,
 };
 
 /// A compiled application retained while its generated modules are bundled.
@@ -22,6 +23,7 @@ pub struct PreparedBuild {
     lazy_pack_files: Vec<LazyPackFile>,
     lazy_scripts_module: Option<GeneratedModule>,
     chunk_groups: Vec<ChunkGroup>,
+    runtime_features: u32,
     duration: Duration,
 }
 
@@ -75,17 +77,49 @@ pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError>
         component_scripts: &raw.component_scripts,
         component_modules: &options.component_modules,
     });
+    let runtime_features = runtime_features::derive_runtime_features(
+        &raw.protocol,
+        &raw.component_templates,
+        !raw.component_asset_files.is_empty(),
+    );
     Ok(PreparedBuild {
         options,
         raw,
         lazy_pack_files,
         lazy_scripts_module,
         chunk_groups,
+        runtime_features,
         duration: started.elapsed(),
     })
 }
 
 impl PreparedBuild {
+    /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
+    /// dead-code elimination in client bundlers.
+    #[must_use]
+    pub fn runtime_features(&self) -> u32 {
+        self.runtime_features
+    }
+
+    /// Compile-time bundler defines (`__WEBUI_FEATURES__`) derived from the
+    /// compiled protocol.
+    #[must_use]
+    pub fn runtime_defines(&self) -> BTreeMap<String, String> {
+        runtime_features::runtime_defines(self.runtime_features)
+    }
+
+    /// Compile-time bundler defines narrowed by bounded static inspection of
+    /// authored browser scripts under `source_dir`.
+    #[must_use]
+    pub fn runtime_defines_for_source(&self, source_dir: &Path) -> BTreeMap<String, String> {
+        let features = runtime_features::refine_runtime_features_for_source(
+            &self.raw.protocol,
+            self.runtime_features,
+            source_dir,
+        );
+        runtime_features::runtime_defines(features)
+    }
+
     /// Generated lazy behavior imports to write before bundling the client.
     #[must_use]
     pub fn lazy_scripts_module(&self) -> Option<&GeneratedModule> {
@@ -157,6 +191,7 @@ impl PreparedBuild {
                 self.raw.asset_metafile.as_ref(),
                 &self.lazy_pack_files,
                 &self.chunk_groups,
+                self.runtime_features,
             )?)
         } else {
             None
@@ -178,6 +213,7 @@ impl PreparedBuild {
             lazy_pack_files: self.lazy_pack_files,
             lazy_scripts_module: self.lazy_scripts_module,
             chunk_groups: self.chunk_groups,
+            runtime_features: self.runtime_features,
             component_templates: self.raw.component_templates,
             warnings: self.raw.warnings,
             stats,
