@@ -484,17 +484,57 @@ impl Diagnostic {
 /// UTF-8 is reported correctly.
 #[must_use]
 pub(crate) fn line_column(source: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(source.len());
-    let mut line = 1usize;
-    let mut line_start = 0usize;
-    for (i, &b) in source.as_bytes()[..offset].iter().enumerate() {
-        if b == b'\n' {
-            line += 1;
-            line_start = i + 1;
+    let mut cursor = LineCursor::new();
+    cursor.position(source, offset)
+}
+
+/// Incremental forward `(line, column)` cursor for reporting multiple
+/// source-located diagnostics in one template without rescanning from byte 0.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineCursor {
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+
+impl Default for LineCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LineCursor {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            offset: 0,
+            line: 1,
+            column: 1,
         }
     }
-    let column = source[line_start..offset].chars().count() + 1;
-    (line, column)
+
+    /// Advance to byte `offset` in `source` and return its 1-based `(line, column)`.
+    ///
+    /// Monotonically increasing offsets scan each byte at most once across both
+    /// multi-line and single-line inputs. Passing an earlier offset resets to
+    /// `(0, 1, 1)` and scans forward safely.
+    #[must_use]
+    pub(crate) fn position(&mut self, source: &str, offset: usize) -> (usize, usize) {
+        let target = offset.min(source.len());
+        if target < self.offset {
+            *self = Self::new();
+        }
+        for &b in &source.as_bytes()[self.offset..target] {
+            if b == b'\n' {
+                self.line += 1;
+                self.column = 1;
+            } else if (b & 0b1100_0000) != 0b1000_0000 {
+                self.column += 1;
+            }
+        }
+        self.offset = target;
+        (self.line, self.column)
+    }
 }
 
 impl fmt::Display for Diagnostic {
@@ -574,5 +614,21 @@ mod tests {
         let src = "📚x";
         let offset = src.find('x').unwrap();
         assert_eq!(line_column(src, offset), (1, 2));
+    }
+
+    #[test]
+    fn line_cursor_matches_line_column_incrementally_and_on_reset() {
+        let src = "<a>📚b</a>\n  <span>c</span><span>é</span>";
+        let mut cursor = LineCursor::new();
+        for (offset, _) in src.char_indices() {
+            assert_eq!(cursor.position(src, offset), line_column(src, offset));
+        }
+        assert_eq!(cursor.position(src, src.len()), line_column(src, src.len()));
+        // Rewinding to an earlier offset resets cleanly.
+        let first_span = src.find("<span>").unwrap();
+        assert_eq!(
+            cursor.position(src, first_span),
+            line_column(src, first_span)
+        );
     }
 }

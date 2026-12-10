@@ -118,15 +118,7 @@ fn cli_emits_native_control_attribute_warning_in_human_and_ansi_free_json_format
 
     let human_out = run_cli(
         temp.path(),
-        &[
-            "build",
-            "src",
-            "--plugin=webui",
-            "--dom",
-            "light",
-            "--out",
-            "dist",
-        ],
+        &["build", "src", "--plugin=webui", "--out", "dist"],
     );
     assert!(human_out.status.success());
     let stderr = String::from_utf8_lossy(&human_out.stderr);
