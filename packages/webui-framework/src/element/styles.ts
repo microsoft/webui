@@ -713,30 +713,6 @@ function adoptPromotedClosure(
   return true;
 }
 
-/**
- * Rewrite `adoptedStyleSheets` so framework sheets follow reserved order.
- *
- * Sheets adopted by application code keep their relative order ahead of the
- * framework's, matching the append-only behavior of a single closure install.
- * The array is only assigned when it actually changes, since assignment
- * invalidates style for the whole tree.
- */
-function applyModuleOrder(target: StyleTarget, state: ModuleAdoptionState): void {
-  const adopted = target.adoptedStyleSheets;
-  const owned = new Set(state.values());
-  const next: CSSStyleSheet[] = [];
-  for (let i = 0; i < adopted.length; i++) {
-    if (!owned.has(adopted[i])) next.push(adopted[i]);
-  }
-  for (const sheet of owned) {
-    if (sheet) next.push(sheet);
-  }
-  if (next.length === adopted.length && next.every((sheet, i) => sheet === adopted[i])) {
-    return;
-  }
-  target.adoptedStyleSheets = next;
-}
-
 function commitModules(
   target: StyleTarget,
   ids: readonly string[],
@@ -748,7 +724,11 @@ function commitModules(
   for (let i = 0; i < sheets.length; i++) {
     state.set(ids[i], sheets[i]);
   }
-  applyModuleOrder(target, state);
+  const ordered: CSSStyleSheet[] = [];
+  for (const sheet of state.values()) {
+    if (sheet && !ordered.includes(sheet)) ordered.push(sheet);
+  }
+  if (ordered.length) adoptPreparedSheets(target, ordered, COMPONENT_LINKS_APPEND);
   const markers = styleState.moduleElements;
   for (let i = 0; i < sheets.length; i++) {
     const id = ids[i];

@@ -1206,7 +1206,7 @@ function hasUnredirectedNativeTiming(
 }
 
 export function adoptPreparedSheets(
-  root: ShadowRoot,
+  root: Document | ShadowRoot,
   sheets: CSSStyleSheet[],
   flags = 0,
 ): boolean {

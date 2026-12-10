@@ -75,14 +75,17 @@ export function getTemplateStylesheets(
   return getTemplateContent(meta, true).stylesheets;
 }
 
+const LINK_START_TAG = /<link(?:[\t\n\f\r />]|$)/i;
+const STYLE_START_TAG = /<(?:link|style)(?:[\t\n\f\r />]|$)/i;
+
 /** Return whether template HTML may contain a `<link>` start tag. */
 export function templateHtmlMayContainLink(html: string): boolean {
-  return htmlMayContainStartTag(html, 'link');
+  return LINK_START_TAG.test(html);
 }
 
 /** Return whether template HTML may contain a `<link>` or `<style>` start tag. */
 export function templateHtmlMayContainStyles(html: string): boolean {
-  return htmlMayContainStartTag(html, 'link') || htmlMayContainStartTag(html, 'style');
+  return STYLE_START_TAG.test(html);
 }
 
 /** Test the root and its local blocks without materializing their DOM. */
@@ -98,35 +101,6 @@ export function templateHasMarkup(meta: TemplateMeta, check: (html: string) => b
 /** Whether a link's rel tokens select an active stylesheet. */
 export function isStylesheetRelation(link: HTMLLinkElement): boolean {
   return link.relList.contains('stylesheet') && !link.relList.contains('alternate');
-}
-
-/** Find an ASCII case-insensitive start tag; `name` must be lowercase. */
-function htmlMayContainStartTag(html: string, name: string): boolean {
-  const nextOffset = name.length + 1;
-  for (let i = 0; i <= html.length - nextOffset; i++) {
-    if (html.charCodeAt(i) !== 60) continue;
-    let matches = true;
-    for (let j = 0; j < name.length; j++) {
-      if (asciiLower(html.charCodeAt(i + 1 + j)) === name.charCodeAt(j)) continue;
-      matches = false;
-      break;
-    }
-    if (!matches) continue;
-    const next = html.charCodeAt(i + nextOffset);
-    if (
-      i + nextOffset === html.length ||
-      next === 9 ||
-      next === 10 ||
-      next === 12 ||
-      next === 13 ||
-      next === 32 ||
-      next === 47 ||
-      next === 62
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function getTemplateContent(
@@ -221,10 +195,6 @@ function collectStylesheetDescriptors(
     });
   }
   return stylesheets ?? (hasLink ? EMPTY_STYLESHEETS : undefined);
-}
-
-function asciiLower(code: number): number {
-  return code >= 65 && code <= 90 ? code + 32 : code;
 }
 
 function containsUnsupportedAttributes(link: HTMLLinkElement): boolean {

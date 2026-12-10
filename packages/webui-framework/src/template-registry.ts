@@ -47,8 +47,7 @@ export type {
 } from './template-types.js';
 import {
   dispatchTemplatesRegistered,
-  templateRegistrationDetail,
-  TEMPLATES_REGISTERED_EVENT,
+  onTemplatesRegistered,
 } from './template-events.js';
 import {
   prepareComponentStyles,
@@ -157,24 +156,17 @@ export function installTemplateRegistry(): void {
   if (window.__webui?.componentStyles) {
     registerComponentStyleCatalog(window.__webui.componentStyles);
   }
-  window.addEventListener(TEMPLATES_REGISTERED_EVENT, (event: Event) => {
-    const detail = templateRegistrationDetail(event);
-    if (!detail) return;
-    try {
-      const styles = prepareComponentStyles(detail.componentStyles);
-      const templates = detail.templates;
-      const names = acceptTemplateData(templates, styles);
-      const definitions = detail.waitUntil
-        ? prepareDefinitions?.(templates, names)
-        : undefined;
-      const ready = definitions
-        ? definitions.then(() => prepareResources?.(templates))
-        : prepareResources?.(templates);
-      if (ready) detail.waitUntil?.(ready);
-    } catch (error) {
-      if (!detail.waitUntil) throw error;
-      detail.waitUntil(Promise.reject(error));
-    }
+  onTemplatesRegistered((detail) => {
+    const styles = prepareComponentStyles(detail.componentStyles);
+    const templates = detail.templates;
+    const names = acceptTemplateData(templates, styles);
+    const definitions = detail.waitUntil
+      ? prepareDefinitions?.(templates, names)
+      : undefined;
+    const ready = definitions
+      ? definitions.then(() => prepareResources?.(templates))
+      : prepareResources?.(templates);
+    if (ready) detail.waitUntil?.(ready);
   });
   window.__webuiPrepareTemplates = (values) => {
     const templates = values as Record<string, TemplateMeta>;
