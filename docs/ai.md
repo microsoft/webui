@@ -74,7 +74,10 @@ Do not substitute the latest website for a missing guide.
 - **Nested server-authoritative routing:** Multi-level `<route>` and
   `<outlet />` (one outlet per level), `keep-alive`, `static loader()`,
   `static action()`, tagged cache and invalidation, `routePreload`, pending and
-  error boundaries, and tree-shakeable JSON or NDJSON partial navigation.
+  error boundaries, and tree-shakeable JSON or NDJSON partial navigation, plus
+  an opt-in zero-JS MPA preset (`MpaNavigationConfig` / `webui-press`
+  `mpaNavigation`) emitting CSP-nonced Speculation Rules and cross-document
+  `@view-transition`.
   Light DOM routes using `--css link` handle stylesheet readiness on navigation;
   no host-side preload or filename convention is needed.
 - **CI-enforced client bundle budgets:** Scriptless pages require no browser

@@ -113,6 +113,35 @@ startFixtureServer({
         }
       }
     }
+    if (url.pathname.startsWith('/mpa-navigation/')) {
+      const mpaMatch = url.pathname.match(/^\/mpa-navigation\/(plain|speculation)\/(page-a|page-b)$/);
+      if (mpaMatch) {
+        const [, mode, pageName] = mpaMatch;
+        const basics = rendered.get('basics');
+        const nextPath = `/mpa-navigation/${mode}/${pageName === 'page-a' ? 'page-b' : 'page-a'}`;
+        const speculationHead = mode === 'speculation'
+          ? `<script type="speculationrules">{"prerender":[{"where":{"and":[{"href_matches":["/mpa-navigation/speculation/*"]},{"not":{"selector_matches":"[data-no-speculate], [rel~=nofollow], [download]"}}]},"eagerness":"moderate"}]}</script><style>@view-transition{navigation:auto}</style>`
+          : '';
+        const baseHtml = basics?.html ?? '<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>';
+        const html = baseHtml
+          .replace('</head>', `${speculationHead}</head>`)
+          .replace(
+            '</body>',
+            `<nav><a id="mpa-next" href="${nextPath}">Go to ${pageName === 'page-a' ? 'Page B' : 'Page A'}</a><span id="mpa-page-id">${pageName}</span></nav></body>`,
+          );
+        const delayMs = pageName === 'page-b' ? Number(url.searchParams.get('delay') ?? '100') : 0;
+        const respond = () => {
+          context.res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=60',
+          });
+          context.res.end(html);
+        };
+        if (delayMs > 0) setTimeout(respond, delayMs);
+        else respond();
+        return true;
+      }
+    }
     if (url.pathname === '/') {
       send(200, 'webui-framework fixture server');
       return true;

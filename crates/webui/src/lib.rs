@@ -69,11 +69,13 @@ pub use webui_handler::serde_json_preserves_order;
 pub use webui_handler::Result as HandlerResult;
 pub use webui_handler::WebUIStateFacade as WebUIState;
 pub use webui_handler::{
-    plugin::HandlerPlugin, with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId,
-    BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf, OwnedJsonTape,
-    Protocol, RenderOptions, ResponseWriter, SessionOptions, SpanInstanceId, StateArrayRef,
-    StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
-    StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
+    collect_get_route_patterns, plugin::HandlerPlugin, render_mpa_head_tags,
+    with_thread_local_tape, write_mpa_head_tags, BoundaryDescriptor, BoundaryInstanceId,
+    BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf,
+    MpaNavigationConfig, OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, SessionOptions,
+    SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef, StateKind, StateObject,
+    StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep, StreamingResponse,
+    StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
 pub use webui_parser::plugin::{ComponentTemplateArtifact, StateSurface};
 pub use webui_parser::CssStrategy;

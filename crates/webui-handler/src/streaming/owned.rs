@@ -308,6 +308,7 @@ fn render_options(options: &SessionOptions) -> RenderOptions<'_> {
         nonce: options.nonce.as_deref(),
         head_inject: options.head_inject.as_deref(),
         body_inject: options.body_inject.as_deref(),
+        mpa_navigation: None,
     }
 }
 

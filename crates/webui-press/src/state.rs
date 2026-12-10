@@ -522,6 +522,7 @@ mod tests {
             hero: None,
             footer: None,
             bundler: None,
+            mpa_navigation: None,
         }
     }
 

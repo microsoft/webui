@@ -13,6 +13,7 @@ mod lazy;
 mod lazy_pack;
 #[cfg(feature = "packs")]
 pub mod lazy_packs;
+pub mod mpa;
 pub mod plugin;
 mod render_capacity;
 mod response_writer;
@@ -35,6 +36,10 @@ pub use response_writer::{
 #[cfg(test)]
 extern crate self as webui_handler;
 
+pub use mpa::{
+    collect_get_route_patterns, render_mpa_head_tags, write_mpa_head_tags, MpaNavigationConfig,
+    SpeculationAction, SpeculationEagerness,
+};
 pub use route_handler::Protocol;
 #[doc(hidden)]
 pub use webui_state::__derive::WebUIStateFacade;
@@ -391,6 +396,10 @@ pub struct RenderOptions<'a> {
     /// snippets, OpenTelemetry trace IDs, etc.
     /// Same structural-boundary guarantee as [`head_inject`](Self::head_inject).
     pub body_inject: Option<&'a str>,
+    /// Optional opt-in zero-JS MPA navigation preset (CSP-nonced Speculation
+    /// Rules scoped to declared GET `<route>` patterns + optional
+    /// `@view-transition { navigation: auto; }`) for pages without `WebUIRouter`.
+    pub mpa_navigation: Option<&'a MpaNavigationConfig>,
 }
 
 /// Reserved top-level state key carrying host-supplied render metadata.
@@ -552,6 +561,7 @@ impl<'a> RenderOptions<'a> {
             nonce: None,
             head_inject: None,
             body_inject: None,
+            mpa_navigation: None,
         }
     }
 
@@ -596,6 +606,14 @@ impl<'a> RenderOptions<'a> {
     #[must_use]
     pub fn with_body_inject(mut self, html: &'a str) -> Self {
         self.body_inject = if html.is_empty() { None } else { Some(html) };
+        self
+    }
+
+    /// Enable the opt-in zero-JS MPA navigation preset (Speculation Rules +
+    /// optional `@view-transition { navigation: auto; }`) at `head_end`.
+    #[must_use]
+    pub fn with_mpa_navigation(mut self, config: &'a MpaNavigationConfig) -> Self {
+        self.mpa_navigation = Some(config);
         self
     }
 }
@@ -1240,6 +1258,8 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// `</body>`), after the built-in template metadata emissions.
     /// Same zero-copy borrow as [`head_inject`](Self::head_inject).
     pub(crate) body_inject: Option<&'protocol str>,
+    /// Optional opt-in zero-JS MPA navigation preset emitted at `head_end`.
+    pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
     /// Host HTML resolved once per render from the reserved
     /// [`STATE_INJECT_KEY`] state namespace. Emitted after the built-in
     /// emissions at each structural boundary, and after the corresponding
@@ -4337,6 +4357,15 @@ impl WebUIHandler {
 
             write_component_asset_styles(context)?;
 
+            if let Some(mpa) = context.mpa_navigation {
+                let mut patterns =
+                    mpa::collect_get_route_patterns(context.protocol, context.entry_id);
+                if patterns.is_empty() {
+                    patterns.push("/*".to_string());
+                }
+                mpa::write_mpa_head_tags(context.writer, &patterns, mpa, context.nonce)?;
+            }
+
             // Per-render `head_inject` HTML — image preloads, A/B test
             // markers, etc. supplied by the host via RenderOptions.
             // Emitted at the structural head_end boundary, after the
@@ -5067,6 +5096,7 @@ impl WebUIHandler {
             nonce: options.nonce.filter(|s| !s.is_empty()),
             head_inject: options.head_inject.filter(|s| !s.is_empty()),
             body_inject: options.body_inject.filter(|s| !s.is_empty()),
+            mpa_navigation: options.mpa_navigation,
             state_inject,
             head_end_emitted: false,
             body_start_emitted: false,
@@ -17668,5 +17698,76 @@ mod tests {
         let parsed3: Value = serde_json::from_str(&writer3.content.borrow()).unwrap();
         assert_eq!(parsed3["h"], "");
         assert_eq!(parsed3["se"], 1);
+    }
+
+    #[test]
+    fn render_options_with_mpa_navigation_emits_csp_nonced_speculation_rules_and_view_transition() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    structural_fragment("head_end"),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                            webui_protocol::WebUIFragmentRoute {
+                                path: "/".into(),
+                                fragment_id: "shell".into(),
+                                exact: false,
+                                children: vec![
+                                    webui_protocol::WebUIFragmentRoute {
+                                        path: "docs/:slug".into(),
+                                        fragment_id: "doc-page".into(),
+                                        exact: true,
+                                        ..Default::default()
+                                    },
+                                    webui_protocol::WebUIFragmentRoute {
+                                        path: "settings/save".into(),
+                                        fragment_id: "save-page".into(),
+                                        exact: true,
+                                        invalidates: vec!["settings".into()],
+                                        ..Default::default()
+                                    },
+                                ],
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw("</body></html>"),
+                ],
+            },
+        );
+        fragments.insert("shell".to_string(), FragmentList::default());
+        fragments.insert("doc-page".to_string(), FragmentList::default());
+        fragments.insert("save-page".to_string(), FragmentList::default());
+        let protocol = WebUIProtocol::new(fragments);
+        let mpa = MpaNavigationConfig::default();
+        let options = RenderOptions::new("index.html", "/docs/intro")
+            .with_nonce("csp-abc")
+            .with_mpa_navigation(&mpa);
+        let mut writer = TestWriter::new();
+        handle(&protocol, &test_json!({}), &options, &mut writer).unwrap();
+        let html = writer.get_content();
+        let head_close = html.find("</head>").unwrap();
+        let head = &html[..head_close];
+        assert!(
+            head.contains(r#"<script type="speculationrules" nonce="csp-abc">"#),
+            "head missing nonced speculationrules: {head}"
+        );
+        assert!(
+            head.contains(r#""href_matches":["/docs/*"]"#),
+            "head: {head}"
+        );
+        assert!(
+            !head.contains("settings/save"),
+            "mutating route leaked: {head}"
+        );
+        assert!(
+            head.contains(r#"<style nonce="csp-abc">@view-transition{navigation:auto}</style>"#),
+            "head missing nonced view-transition: {head}"
+        );
     }
 }
