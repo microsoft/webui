@@ -7,13 +7,13 @@
 
 use std::borrow::Cow;
 
-use serde_json::{Number, Value};
+use serde_json::Value;
 use thiserror::Error;
 use webui_protocol::{
     condition_expr, ComparisonOperator, CompoundCondition, ConditionExpr, LogicalOperator,
     Predicate, PredicateOperand,
 };
-use webui_state::find_value_by_dotted_path_ref;
+use webui_state::{find_state_by_dotted_path, StateRef, StateSource};
 
 /// Error types for expression evaluation.
 #[derive(Debug, Error)]
@@ -39,12 +39,35 @@ pub enum ExpressionError {
 
 pub type Result<T> = std::result::Result<T, ExpressionError>;
 
-/// Evaluate a condition expression with the given state.
+/// Evaluate a condition expression with the given JSON state.
 ///
 /// Missing identifier paths are falsy operands. Missing values used by
 /// comparison predicates remain evaluation errors.
 pub fn evaluate(condition: &ConditionExpr, state: &Value) -> Result<bool> {
-    evaluate_with_resolver(condition, |path| find_value_by_dotted_path_ref(path, state))
+    evaluate_state(condition, state)
+}
+
+/// Evaluate a condition expression against any zero-copy [`StateSource`].
+///
+/// Missing identifier paths are falsy operands. Missing values used by
+/// comparison predicates remain evaluation errors.
+pub fn evaluate_state<S: StateSource + ?Sized>(
+    condition: &ConditionExpr,
+    state: &S,
+) -> Result<bool> {
+    evaluate_with_state_resolver(condition, |path| find_state_by_dotted_path(path, state))
+}
+
+/// Evaluate a condition expression using a zero-copy [`StateRef`] resolver closure.
+///
+/// The `resolver` closure takes a dotted path (e.g., `"contact.name"`) and
+/// returns a borrowed [`StateRef`]. This avoids cloning state trees and avoids
+/// wrapping synthetic `.length` values in owned `serde_json::Value` allocations.
+pub fn evaluate_with_state_resolver<'a, F>(condition: &ConditionExpr, resolver: F) -> Result<bool>
+where
+    F: Fn(&str) -> Option<StateRef<'a>>,
+{
+    evaluate_with_impl(condition, &StateRefResolver(resolver))
 }
 
 /// Evaluate a condition expression using a custom resolver for value lookups.
@@ -57,6 +80,39 @@ pub fn evaluate_with_resolver<'a, F>(condition: &ConditionExpr, resolver: F) -> 
 where
     F: Fn(&str) -> Option<Cow<'a, Value>>,
 {
+    evaluate_with_impl(condition, &CowValueResolver(resolver))
+}
+
+trait ValueResolver {
+    fn with_value<R>(&self, path: &str, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R;
+}
+
+struct StateRefResolver<F>(F);
+
+impl<'a, F> ValueResolver for StateRefResolver<F>
+where
+    F: Fn(&str) -> Option<StateRef<'a>>,
+{
+    #[inline]
+    fn with_value<R>(&self, path: &str, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R {
+        f((self.0)(path))
+    }
+}
+
+struct CowValueResolver<F>(F);
+
+impl<'a, F> ValueResolver for CowValueResolver<F>
+where
+    F: Fn(&str) -> Option<Cow<'a, Value>>,
+{
+    #[inline]
+    fn with_value<R>(&self, path: &str, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R {
+        let value = (self.0)(path);
+        f(value.as_deref().map(StateSource::as_state_ref))
+    }
+}
+
+fn evaluate_with_impl<R: ValueResolver>(condition: &ConditionExpr, resolver: &R) -> Result<bool> {
     // Single-term conditions carry no logical operators, so the traversal in
     // `count_logical_operators` is pure overhead for the most common template
     // conditions.
@@ -64,7 +120,7 @@ where
         condition.expr,
         Some(condition_expr::Expr::Identifier(_)) | Some(condition_expr::Expr::Predicate(_))
     ) {
-        return evaluate_expr(condition, &resolver);
+        return evaluate_expr(condition, resolver);
     }
 
     let (logical_op_count, has_mixed_ops) = count_logical_operators(condition);
@@ -77,7 +133,7 @@ where
         return Err(ExpressionError::MixedOperators);
     }
 
-    evaluate_expr(condition, &resolver)
+    evaluate_expr(condition, resolver)
 }
 
 /// Inline capacity of [`PendingExprs`].
@@ -172,11 +228,8 @@ fn count_logical_operators(condition: &ConditionExpr) -> (usize, bool) {
     (count, has_mixed)
 }
 
-// Iterative evaluation of expressions using a resolver closure
-fn evaluate_expr<'a, F>(condition: &ConditionExpr, resolver: &F) -> Result<bool>
-where
-    F: Fn(&str) -> Option<Cow<'a, Value>>,
-{
+// Iterative evaluation of expressions using a resolver
+fn evaluate_expr<R: ValueResolver>(condition: &ConditionExpr, resolver: &R) -> Result<bool> {
     match &condition.expr {
         Some(condition_expr::Expr::Predicate(pred)) => evaluate_predicate(pred, resolver),
         Some(condition_expr::Expr::Not(not_cond)) => {
@@ -190,18 +243,7 @@ where
         Some(condition_expr::Expr::Identifier(id)) if id.value == "true" => Ok(true),
         Some(condition_expr::Expr::Identifier(id)) if id.value == "false" => Ok(false),
         Some(condition_expr::Expr::Identifier(id)) => {
-            if let Some(val) = resolver(&id.value) {
-                match val.as_ref() {
-                    Value::Bool(b) => Ok(*b),
-                    Value::Null => Ok(false),
-                    Value::Number(n) => Ok(!(n.as_f64() == Some(0.0))),
-                    Value::String(s) => Ok(!s.is_empty()),
-                    Value::Array(a) => Ok(!a.is_empty()),
-                    Value::Object(o) => Ok(!o.is_empty()),
-                }
-            } else {
-                Ok(false)
-            }
+            Ok(resolver.with_value(&id.value, |val| val.is_some_and(StateRef::is_truthy)))
         }
         None => Err(ExpressionError::Evaluation(
             "Empty condition expression".to_string(),
@@ -209,10 +251,7 @@ where
     }
 }
 
-fn evaluate_compound<'a, F>(compound: &CompoundCondition, resolver: &F) -> Result<bool>
-where
-    F: Fn(&str) -> Option<Cow<'a, Value>>,
-{
+fn evaluate_compound<R: ValueResolver>(compound: &CompoundCondition, resolver: &R) -> Result<bool> {
     let left = compound.left.as_ref().ok_or_else(|| {
         ExpressionError::Evaluation("Compound missing left expression".to_string())
     })?;
@@ -244,100 +283,48 @@ where
     }
 }
 
-fn evaluate_predicate<'a, F>(predicate: &Predicate, resolver: &F) -> Result<bool>
-where
-    F: Fn(&str) -> Option<Cow<'a, Value>>,
-{
-    let left_val = match resolver(&predicate.left) {
-        Some(val) => val,
-        None => return Err(ExpressionError::MissingValue(predicate.left.clone())),
-    };
+fn evaluate_predicate<R: ValueResolver>(predicate: &Predicate, resolver: &R) -> Result<bool> {
+    resolver.with_value(&predicate.left, |left_opt| {
+        let Some(left_val) = left_opt else {
+            return Err(ExpressionError::MissingValue(predicate.left.clone()));
+        };
 
-    let right_val = match PredicateOperand::classify(&predicate.right) {
-        PredicateOperand::Path(path) => match resolver(path) {
-            Some(val) => Operand::Value(val),
-            None => return Err(ExpressionError::MissingValue(predicate.right.clone())),
-        },
-        literal => parse_literal(literal, &predicate.right)?,
-    };
-
-    let op = ComparisonOperator::try_from(predicate.operator).map_err(|_| {
-        ExpressionError::Evaluation(format!(
-            "Invalid comparison operator: {}",
-            predicate.operator
-        ))
-    })?;
-
-    compare_values(left_val.as_ref(), &op, &right_val)
-}
-
-enum Operand<'a> {
-    Value(Cow<'a, Value>),
-    // Quoted literals already live in the condition, so comparison needs no
-    // temporary Value::String or retained copy of the protocol's text.
-    String(&'a str),
-}
-
-impl Operand<'_> {
-    fn equals(&self, left: &Value) -> bool {
-        match self {
-            Self::Value(right) => match (left, right.as_ref()) {
-                (Value::Number(left), Value::Number(right)) => numbers_equal(left, right),
-                (_, right) => left == right,
-            },
-            Self::String(right) => left.as_str() == Some(*right),
+        match PredicateOperand::classify(&predicate.right) {
+            PredicateOperand::Path(path) => resolver.with_value(path, |right_opt| {
+                let Some(right_val) = right_opt else {
+                    return Err(ExpressionError::MissingValue(predicate.right.clone()));
+                };
+                let op = decode_comparison_op(predicate.operator)?;
+                compare_values(left_val, &op, right_val)
+            }),
+            literal => {
+                let right_val = parse_literal(literal, &predicate.right)?;
+                let op = decode_comparison_op(predicate.operator)?;
+                compare_values(left_val, &op, right_val)
+            }
         }
-    }
+    })
+}
 
-    fn number(&self) -> Result<f64> {
-        match self {
-            Self::Value(value) => extract_number(value),
-            Self::String(value) => parse_string_number(value),
+fn decode_comparison_op(raw: i32) -> Result<ComparisonOperator> {
+    ComparisonOperator::try_from(raw)
+        .map_err(|_| ExpressionError::Evaluation(format!("Invalid comparison operator: {raw}")))
+}
+
+fn parse_literal<'a>(literal: PredicateOperand<'a>, text: &str) -> Result<StateRef<'a>> {
+    match literal {
+        PredicateOperand::String(value) => Ok(StateRef::str(value)),
+        PredicateOperand::Bool(value) => Ok(StateRef::bool(value)),
+        PredicateOperand::Integer(value) => Ok(StateRef::int(value)),
+        PredicateOperand::Float(value) => {
+            if value.is_finite() {
+                Ok(StateRef::float(value))
+            } else {
+                Err(unrepresentable_literal_error(text))
+            }
         }
+        _ => Err(invalid_literal_error(text)),
     }
-}
-
-fn numbers_equal(left: &Number, right: &Number) -> bool {
-    match (left.is_f64(), right.is_f64()) {
-        (true, false) => float_equals_integer(left, right),
-        (false, true) => float_equals_integer(right, left),
-        _ => left == right,
-    }
-}
-
-fn float_equals_integer(float: &Number, integer: &Number) -> bool {
-    let Some(value) = float.as_f64() else {
-        return false;
-    };
-    if value.fract() != 0.0 {
-        return false;
-    }
-    // i128 covers both JSON integer ranges; a saturating cast outside i128
-    // cannot match an i64 or u64. Never round the integer to f64.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "fractional values are rejected first"
-    )]
-    let value = value as i128;
-    if let Some(integer) = integer.as_i64() {
-        value == i128::from(integer)
-    } else {
-        integer.as_u64().is_some_and(|n| value == i128::from(n))
-    }
-}
-
-fn parse_literal<'a>(literal: PredicateOperand<'a>, text: &str) -> Result<Operand<'a>> {
-    let value = match literal {
-        PredicateOperand::String(value) => return Ok(Operand::String(value)),
-        PredicateOperand::Bool(value) => Value::Bool(value),
-        PredicateOperand::Integer(value) => Value::Number(value.into()),
-        PredicateOperand::Float(value) => Value::Number(
-            serde_json::Number::from_f64(value)
-                .ok_or_else(|| unrepresentable_literal_error(text))?,
-        ),
-        _ => return Err(invalid_literal_error(text)),
-    };
-    Ok(Operand::Value(Cow::Owned(value)))
 }
 
 #[cold]
@@ -352,13 +339,15 @@ fn invalid_literal_error(s: &str) -> ExpressionError {
     ExpressionError::TypeError(format!("Invalid literal: {s}"))
 }
 
-// Compare a JSON value with a resolved operand.
-fn compare_values(left: &Value, op: &ComparisonOperator, right: &Operand<'_>) -> Result<bool> {
+// Compare two zero-copy state values with exact JSON equality and numeric ordering.
+fn compare_values(
+    left: StateRef<'_>,
+    op: &ComparisonOperator,
+    right: StateRef<'_>,
+) -> Result<bool> {
     match op {
-        ComparisonOperator::Equal => Ok(right.equals(left)),
-        ComparisonOperator::NotEqual => Ok(!right.equals(left)),
-
-        // Handle numeric comparisons
+        ComparisonOperator::Equal => Ok(left.json_equals(right)),
+        ComparisonOperator::NotEqual => Ok(!left.json_equals(right)),
         ComparisonOperator::GreaterThan => compare_ordered(left, right, |a, b| a > b),
         ComparisonOperator::LessThan => compare_ordered(left, right, |a, b| a < b),
         ComparisonOperator::GreaterThanOrEqual => compare_ordered(left, right, |a, b| a >= b),
@@ -370,37 +359,34 @@ fn compare_values(left: &Value, op: &ComparisonOperator, right: &Operand<'_>) ->
 }
 
 // Helper for ordered comparisons
-fn compare_ordered<F>(left: &Value, right: &Operand<'_>, compare_fn: F) -> Result<bool>
+fn compare_ordered<F>(left: StateRef<'_>, right: StateRef<'_>, compare_fn: F) -> Result<bool>
 where
     F: Fn(&f64, &f64) -> bool,
 {
-    // Extract numeric values
     let left_num = extract_number(left)?;
-    let right_num = right.number()?;
-
+    let right_num = extract_number(right)?;
     Ok(compare_fn(&left_num, &right_num))
 }
 
-// Extract a numeric value from a JSON value
-fn extract_number(val: &Value) -> Result<f64> {
-    match val {
-        Value::Number(n) => {
-            if let Some(f) = n.as_f64() {
-                Ok(f)
-            } else {
-                Err(ExpressionError::TypeError(format!(
-                    "Cannot convert number to f64: {:?}",
-                    n
-                )))
-            }
-        }
-        Value::String(s) => parse_string_number(s),
-        Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        _ => Err(ExpressionError::TypeError(format!(
-            "Cannot convert to number: {:?}",
-            val
-        ))),
+// Extract a numeric value from a StateRef without widening through StateKind
+#[inline]
+fn extract_number(val: StateRef<'_>) -> Result<f64> {
+    if let Some(f) = val.as_f64() {
+        return Ok(f);
     }
+    if let Some(s) = val.as_str() {
+        return parse_string_number(s);
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(if b { 1.0 } else { 0.0 });
+    }
+    Err(non_numeric_error(val))
+}
+
+#[cold]
+#[inline(never)]
+fn non_numeric_error(val: StateRef<'_>) -> ExpressionError {
+    ExpressionError::TypeError(format!("Cannot convert to number: {val:?}"))
 }
 
 fn parse_string_number(s: &str) -> Result<f64> {
@@ -667,13 +653,67 @@ mod tests {
     #[test]
     fn quoted_literals_borrow_the_condition_text() {
         for text in ["''", "\"\"", "'active'", "\"é水\"", r"'a\nb'"] {
-            let Ok(Operand::String(value)) = parse_literal(PredicateOperand::classify(text), text)
-            else {
+            let Ok(literal) = parse_literal(PredicateOperand::classify(text), text) else {
                 panic!("expected a borrowed string literal for {text:?}");
+            };
+            let Some(value) = literal.as_str() else {
+                panic!("expected StateRef::Str for {text:?}");
             };
             let expected = &text[1..text.len() - 1];
             assert_eq!(value, expected);
             assert_eq!(value.as_ptr(), expected.as_ptr());
+        }
+    }
+
+    #[test]
+    fn evaluate_state_matches_value_for_json_tape_and_derived_structs() {
+        #[derive(webui_state::WebUIState)]
+        #[webui(rename_all = "camelCase")]
+        struct Sample {
+            status: &'static str,
+            count: u64,
+            large: i64,
+            rounded: f64,
+            text: &'static str,
+            items: Vec<i32>,
+        }
+
+        let sample = Sample {
+            status: "active",
+            count: 100,
+            large: 9_007_199_254_740_993,
+            rounded: 9_007_199_254_740_992.0,
+            text: "A🙂",
+            items: vec![1, 2, 3],
+        };
+        let json = r#"{"status":"active","count":100,"large":9007199254740993,"rounded":9007199254740992.0,"text":"A🙂","items":[1,2,3]}"#;
+        let value: Value = serde_json::from_str(json).expect("valid json");
+        let mut buf = webui_state::JsonTapeBuf::new();
+        let tape = buf.parse(json).expect("valid tape");
+
+        let cases = [
+            ConditionExpr::predicate("status", ComparisonOperator::Equal, "'active'"),
+            ConditionExpr::predicate("count", ComparisonOperator::Equal, "1e2"),
+            ConditionExpr::predicate("large", ComparisonOperator::Equal, "rounded"),
+            ConditionExpr::predicate("large", ComparisonOperator::NotEqual, "9007199254740992"),
+            ConditionExpr::predicate("text.length", ComparisonOperator::Equal, "5"),
+            ConditionExpr::predicate("items.length", ComparisonOperator::GreaterThan, "2"),
+            ConditionExpr::identifier("items"),
+            ConditionExpr::negated(ConditionExpr::identifier("missing")),
+        ];
+
+        for cond in &cases {
+            let expected = evaluate(cond, &value).expect("eval value");
+            assert_eq!(
+                evaluate_state(cond, &tape).expect("eval tape"),
+                expected,
+                "tape mismatch for {cond:?}"
+            );
+            assert_eq!(
+                evaluate_state(cond, &sample).expect("eval struct"),
+                expected,
+                "struct mismatch for {cond:?}"
+            );
         }
     }
 
@@ -1108,5 +1148,58 @@ mod tests {
             1,
             "a single-term predicate must resolve exactly one path"
         );
+    }
+
+    #[test]
+    fn test_nested_container_equality_does_not_coerce_int_and_float() {
+        let json = r#"{
+            "arrInt": [1],
+            "arrFloat": [1.0],
+            "arrInt2": [1],
+            "objInt": {"a": 1},
+            "objFloat": {"a": 1.0},
+            "objInt2": {"a": 1},
+            "scalarInt": 1,
+            "scalarFloat": 1.0
+        }"#;
+        let value: Value = serde_json::from_str(json).expect("parse value");
+        let mut buf = webui_state::JsonTapeBuf::new();
+        let tape = buf.parse(json).expect("parse tape");
+
+        let cases = [
+            (
+                ConditionExpr::predicate("arrInt", ComparisonOperator::Equal, "arrFloat"),
+                false,
+            ),
+            (
+                ConditionExpr::predicate("arrInt", ComparisonOperator::Equal, "arrInt2"),
+                true,
+            ),
+            (
+                ConditionExpr::predicate("objInt", ComparisonOperator::Equal, "objFloat"),
+                false,
+            ),
+            (
+                ConditionExpr::predicate("objInt", ComparisonOperator::Equal, "objInt2"),
+                true,
+            ),
+            (
+                ConditionExpr::predicate("scalarInt", ComparisonOperator::Equal, "scalarFloat"),
+                true,
+            ),
+        ];
+
+        for (cond, expected) in cases {
+            assert_eq!(
+                evaluate(&cond, &value).expect("value eval"),
+                expected,
+                "serde_json::Value mismatch for {cond:?}"
+            );
+            assert_eq!(
+                evaluate_state(&cond, &tape).expect("tape eval"),
+                expected,
+                "JsonTape mismatch for {cond:?}"
+            );
+        }
     }
 }

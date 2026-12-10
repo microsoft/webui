@@ -1,0 +1,25 @@
+[package]
+name = "microsoft-webui-state-derive"
+description = "Derive macro for zero-copy WebUI StateSource implementations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["webui", "state", "derive", "ssr", "templates"]
+categories = ["web-programming"]
+
+[lib]
+name = "webui_state_derive"
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }
+
+[lints]
+workspace = true

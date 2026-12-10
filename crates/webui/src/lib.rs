@@ -52,14 +52,21 @@ pub use webui_parser::codes::LAZY_STATIC_IMPORT_DEFEAT;
 pub use webui_parser::component_modules::validate_component_module;
 pub use webui_protocol::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 
+#[cfg(test)]
+extern crate self as webui;
+
 // Re-export core types from downstream crates
 pub use webui_handler::route_handler::{encode_inventory, get_needed_components, parse_inventory};
+#[doc(hidden)]
+pub use webui_handler::serde_json_preserves_order;
 pub use webui_handler::Result as HandlerResult;
+pub use webui_handler::WebUIStateFacade as WebUIState;
 pub use webui_handler::{
-    plugin::HandlerPlugin, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
-    FlushWriter, HandlerError, Protocol, RenderOptions, ResponseWriter, SessionOptions,
-    SpanInstanceId, StreamStatus, StreamStep, StreamingResponse, StreamingSession, StreamingState,
-    WebUIHandler,
+    plugin::HandlerPlugin, with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId,
+    BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf, OwnedJsonTape,
+    Protocol, RenderOptions, ResponseWriter, SessionOptions, SpanInstanceId, StateArrayRef,
+    StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
+    StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
 pub use webui_parser::plugin::{ComponentTemplateArtifact, StateSurface};
 pub use webui_parser::CssStrategy;

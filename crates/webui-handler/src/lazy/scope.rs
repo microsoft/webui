@@ -7,11 +7,11 @@ use crate::{
     Result, ScalarBuffer, ScopeMap, VisibleLoopScope,
 };
 use serde_json::Value;
-use std::borrow::Cow;
-use webui_expressions::{evaluate_with_resolver, ExpressionError};
+use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
 use webui_protocol::{
     web_ui_fragment::Fragment, ConditionExpr, WebUIFragmentAttribute, WebUIProtocol,
 };
+use webui_state::{StateArrayRef, StateKind, StateRef};
 
 pub(super) struct Scope<'protocol, 'state> {
     pub(super) owned: ScopeMap,
@@ -35,7 +35,7 @@ impl Scope<'_, '_> {
 pub(super) struct Values<'context, 'protocol, 'state> {
     pub(super) scope: &'context Scope<'protocol, 'state>,
     pub(super) loops: &'context [LoopBinding<'protocol, 'state>],
-    pub(super) state: &'state Value,
+    pub(super) state: StateRef<'state>,
 }
 
 impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
@@ -46,7 +46,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         }
     }
 
-    fn resolve(&self, path: &str) -> Option<Cow<'_, Value>> {
+    fn resolve(&self, path: &str) -> Option<StateRef<'_>> {
         resolve_value_from_sources(
             path,
             self.loops,
@@ -57,14 +57,14 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
     }
 
     pub(super) fn condition(&self, condition: &ConditionExpr) -> Result<bool> {
-        match evaluate_with_resolver(condition, |path| self.resolve(path)) {
+        match evaluate_with_state_resolver(condition, |path| self.resolve(path)) {
             Ok(value) => Ok(value),
             Err(ExpressionError::MissingValue(_)) => Ok(false),
             Err(error) => Err(HandlerError::Evaluation(error.to_string())),
         }
     }
 
-    pub(super) fn collection(&self, path: &str) -> Result<&'state [Value]> {
+    pub(super) fn collection(&self, path: &str) -> Result<StateArrayRef<'state>> {
         if let Some(items) = resolve_borrowed_collection(
             path,
             self.loops,
@@ -75,7 +75,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
             return Ok(items);
         }
         match self.resolve(path) {
-            None => Ok(&[]),
+            None => Ok(StateArrayRef::empty()),
             Some(_) => Err(non_array_collection(path)),
         }
     }
@@ -112,7 +112,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
             return Ok(());
         } else {
             self.resolve(&attribute.value)
-                .map(Cow::into_owned)
+                .map(StateRef::to_value)
                 .or_else(|| (!attribute.complex).then(|| Value::String(String::new())))
         };
         if let Some(value) = owned {
@@ -133,14 +133,15 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
                 Some(Fragment::Raw(raw)) => value.push_str(&raw.value),
                 Some(Fragment::Signal(signal)) => {
                     if let Some(resolved) = self.resolve(&signal.value) {
-                        match resolved.as_ref() {
-                            Value::String(text) => value.push_str(text),
-                            other => {
+                        match resolved.kind() {
+                            StateKind::Str(text) => value.push_str(text),
+                            _ => {
                                 let mut scratch = ScalarBuffer::new();
-                                if let Some(text) = format_plain_json_scalar(&mut scratch, other) {
+                                if let Some(text) = format_plain_json_scalar(&mut scratch, resolved)
+                                {
                                     value.push_str(text);
-                                } else {
-                                    value.push_str(&other.to_string());
+                                } else if let Ok(serialized) = serde_json::to_string(&resolved) {
+                                    value.push_str(&serialized);
                                 }
                             }
                         }

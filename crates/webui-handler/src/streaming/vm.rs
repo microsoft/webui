@@ -1298,7 +1298,12 @@ impl ContinuationVm {
         context.writer.write("<")?;
         context.writer.write(&tag)?;
         if let Some(plugin) = context.plugin.as_ref() {
-            plugin.write_route_component_state(context.state, context.writer)?;
+            crate::plugin::dispatch_route_component_state(
+                plugin.as_ref(),
+                (context.state, context.root_json_value),
+                &context.materialized_route_state,
+                context.writer,
+            )?;
         }
         write_interaction_marker(&tag, context)?;
         prepare_generated_streaming_root(&tag, context)?;

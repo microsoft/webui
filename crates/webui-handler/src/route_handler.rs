@@ -472,7 +472,7 @@ impl Protocol {
                     protocol: self.protocol(),
                     render: &render,
                     index,
-                    state: &state,
+                    state: webui_state::StateSource::as_state_ref(&state),
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),

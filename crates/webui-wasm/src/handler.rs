@@ -12,10 +12,10 @@ use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError,
-    Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions, ResponseWriter,
-    SessionOptions, StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession,
-    WebUIHandler,
+    with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
+    HandlerError, Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions, ResponseWriter,
+    SessionOptions, StateSource, StreamStep as HandlerStreamStep,
+    StreamingSession as HandlerStreamingSession, WebUIHandler,
 };
 #[cfg(test)]
 use webui_protocol::WebUIProtocol;
@@ -142,9 +142,7 @@ impl Protocol {
     pub fn render(&self, state_json: &str, options: Option<Object>) -> Result<String, JsValue> {
         let options =
             parse_render_options(options).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let state =
-            parse_state_json(state_json).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        self.render_value(&state, &options)
+        self.render_json(state_json, &options)
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
@@ -158,10 +156,11 @@ impl Protocol {
     ) -> Result<(), JsValue> {
         let options =
             parse_render_options(options).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let state =
-            parse_state_json(state_json).map_err(|error| JsValue::from_str(&error.to_string()))?;
-        render_protocol_to_callback_value(&self.handler, &self.inner, &state, &options, on_chunk)
-            .map_err(|error| JsValue::from_str(&error.to_string()))
+        let result = with_thread_local_tape(state_json, |tape| {
+            render_protocol_to_callback_value(&self.handler, &self.inner, tape, &options, on_chunk)
+        })
+        .unwrap_or_else(|error| Err(WasmError::State(error.to_string())));
+        result.map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     /// Produce a complete partial-navigation response.
@@ -402,7 +401,6 @@ pub(crate) fn render_protocol_to_string(
     request_path: &str,
     plugin: Option<HandlerPluginKind>,
 ) -> Result<String, WasmError> {
-    let state = parse_state_json(state_json)?;
     let options = WasmRenderOptions {
         entry: entry.to_string(),
         request_path: request_path.to_string(),
@@ -412,17 +410,26 @@ pub(crate) fn render_protocol_to_string(
         handler: Arc::new(create_handler(plugin)),
         output_capacity_hints: RenderCapacityHints::new(),
     };
-    protocol.render_value(&state, &options)
+    protocol.render_json(state_json, &options)
 }
 
 fn parse_state_json(state_json: &str) -> Result<Value, WasmError> {
-    serde_json::from_str(state_json).map_err(WasmError::State)
+    serde_json::from_str(state_json).map_err(|error| WasmError::State(error.to_string()))
 }
 
 impl Protocol {
-    fn render_value(
+    fn render_json(
         &self,
-        state: &Value,
+        state_json: &str,
+        options: &WasmRenderOptions,
+    ) -> Result<String, WasmError> {
+        with_thread_local_tape(state_json, |tape| self.render_state(tape, options))
+            .unwrap_or_else(|error| Err(WasmError::State(error.to_string())))
+    }
+
+    fn render_state<S: StateSource + ?Sized>(
+        &self,
+        state: &S,
         options: &WasmRenderOptions,
     ) -> Result<String, WasmError> {
         let capacity = self
@@ -444,10 +451,10 @@ impl Protocol {
     }
 }
 
-fn render_protocol_to_callback_value(
+fn render_protocol_to_callback_value<S: StateSource + ?Sized>(
     handler: &WebUIHandler,
     protocol: &HandlerProtocol,
-    state: &Value,
+    state: &S,
     options: &WasmRenderOptions,
     on_chunk: &Function,
 ) -> Result<(), WasmError> {

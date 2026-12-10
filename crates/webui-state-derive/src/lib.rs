@@ -1,0 +1,536 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Derive macro for [`webui_state::StateSource`] and [`webui_state::StateObject`].
+
+use std::collections::HashSet;
+
+use proc_macro::TokenStream;
+use proc_macro2::TokenStream as TokenStream2;
+use quote::quote;
+use syn::punctuated::Punctuated;
+use syn::{
+    parse_macro_input, parse_quote, Attribute, Data, DeriveInput, Error, Expr, ExprLit, Fields,
+    GenericArgument, GenericParam, Ident, Lit, Meta, Path, PathArguments, Token, Type,
+};
+
+/// Derive zero-copy `StateSource` and `StateObject` implementations for a struct.
+///
+/// Generates an `O(1)` compiled `match` lookup for template fields so native Rust
+/// hosts can render directly from domain structs with zero `serde_json::Value` or
+/// `BTreeMap` allocation.
+///
+/// # Supported attributes
+///
+/// - Container: `#[webui(rename_all = "camelCase")]` (supports `camelCase`,
+///   `snake_case`, `kebab-case`, `PascalCase`, `SCREAMING_SNAKE_CASE`, `lowercase`,
+///   `UPPERCASE`)
+/// - Container: `#[webui(crate = "path::to::webui_state")]`
+/// - Field: `#[webui(rename = "customName")]`
+/// - Field: `#[webui(skip)]`
+#[proc_macro_derive(WebUIState, attributes(webui))]
+pub fn derive_webui_state(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_derive(input, parse_quote!(::webui_state)) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
+/// Internal derive entrypoint re-exported as `webui_handler::WebUIState`.
+#[doc(hidden)]
+#[proc_macro_derive(WebUIStateHandler, attributes(webui))]
+pub fn derive_webui_state_handler(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_derive(input, parse_quote!(::webui_handler)) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
+/// Internal derive entrypoint re-exported as `webui::WebUIState`.
+#[doc(hidden)]
+#[proc_macro_derive(WebUIStateFacade, attributes(webui))]
+pub fn derive_webui_state_facade(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_derive(input, parse_quote!(::webui)) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RenameRule {
+    None,
+    CamelCase,
+    SnakeCase,
+    KebabCase,
+    PascalCase,
+    ScreamingSnakeCase,
+    Lowercase,
+    Uppercase,
+}
+
+impl RenameRule {
+    fn parse(value: &str, span: proc_macro2::Span) -> Result<Self, Error> {
+        match value {
+            "camelCase" => Ok(Self::CamelCase),
+            "snake_case" => Ok(Self::SnakeCase),
+            "kebab-case" => Ok(Self::KebabCase),
+            "PascalCase" => Ok(Self::PascalCase),
+            "SCREAMING_SNAKE_CASE" => Ok(Self::ScreamingSnakeCase),
+            "lowercase" => Ok(Self::Lowercase),
+            "UPPERCASE" => Ok(Self::Uppercase),
+            other => Err(Error::new(
+                span,
+                format!(
+                    "unsupported `rename_all` rule `{other}`; expected one of: \
+                     camelCase, snake_case, kebab-case, PascalCase, SCREAMING_SNAKE_CASE, \
+                     lowercase, UPPERCASE"
+                ),
+            )),
+        }
+    }
+
+    fn apply(self, ident: &str) -> String {
+        let ident = ident.strip_prefix("r#").unwrap_or(ident);
+        match self {
+            Self::None | Self::SnakeCase => ident.to_owned(),
+            Self::KebabCase => ident.replace('_', "-"),
+            Self::Lowercase => ident.to_ascii_lowercase(),
+            Self::Uppercase => ident.to_ascii_uppercase(),
+            Self::ScreamingSnakeCase => ident.to_ascii_uppercase(),
+            Self::PascalCase => to_pascal_case(ident),
+            Self::CamelCase => to_camel_case(ident),
+        }
+    }
+}
+
+fn to_pascal_case(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len());
+    let mut upper_next = true;
+    for ch in ident.chars() {
+        if ch == '_' {
+            upper_next = true;
+        } else if upper_next {
+            out.extend(ch.to_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn to_camel_case(ident: &str) -> String {
+    let pascal = to_pascal_case(ident);
+    let mut chars = pascal.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(pascal.len());
+            out.extend(first.to_lowercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+struct ContainerAttrs {
+    rename_all: RenameRule,
+    crate_path: Path,
+}
+
+struct FieldAttrs {
+    rename: Option<String>,
+    skip: bool,
+}
+
+fn parse_meta_list(attr: &Attribute) -> Result<Punctuated<Meta, Token![,]>, Error> {
+    attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+}
+
+fn parse_string_lit(expr: &Expr) -> Result<syn::LitStr, Error> {
+    if let Expr::Lit(ExprLit {
+        lit: Lit::Str(lit), ..
+    }) = expr
+    {
+        return Ok(lit.clone());
+    }
+    Err(Error::new_spanned(expr, "expected a string literal"))
+}
+
+fn parse_container_attrs(
+    attrs: &[Attribute],
+    default_crate_path: Path,
+) -> Result<ContainerAttrs, Error> {
+    let mut result = ContainerAttrs {
+        rename_all: RenameRule::None,
+        crate_path: default_crate_path,
+    };
+    for attr in attrs {
+        if !attr.path().is_ident("webui") {
+            continue;
+        }
+        for meta in parse_meta_list(attr)? {
+            match meta {
+                Meta::NameValue(nv) if nv.path.is_ident("rename_all") => {
+                    let lit = parse_string_lit(&nv.value)?;
+                    result.rename_all = RenameRule::parse(&lit.value(), lit.span())?;
+                }
+                Meta::NameValue(nv) if nv.path.is_ident("crate") => {
+                    let lit = parse_string_lit(&nv.value)?;
+                    result.crate_path = lit
+                        .parse::<Path>()
+                        .map_err(|e| Error::new(lit.span(), format!("invalid crate path: {e}")))?;
+                }
+                other => {
+                    return Err(Error::new_spanned(
+                        other,
+                        "unsupported #[webui(...)] container attribute; expected `rename_all` or `crate`",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn parse_field_attrs(attrs: &[Attribute]) -> Result<FieldAttrs, Error> {
+    let mut result = FieldAttrs {
+        rename: None,
+        skip: false,
+    };
+    for attr in attrs {
+        if !attr.path().is_ident("webui") {
+            continue;
+        }
+        for meta in parse_meta_list(attr)? {
+            match meta {
+                Meta::Path(path) if path.is_ident("skip") => {
+                    result.skip = true;
+                }
+                Meta::NameValue(nv) if nv.path.is_ident("rename") => {
+                    let lit = parse_string_lit(&nv.value)?;
+                    result.rename = Some(lit.value());
+                }
+                other => {
+                    return Err(Error::new_spanned(
+                        other,
+                        "unsupported #[webui(...)] field attribute; expected `rename` or `skip`",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+struct ExposedField {
+    ident: Ident,
+    key: String,
+    ty: Type,
+}
+
+fn collect_fields(input: &DeriveInput, rename_all: RenameRule) -> Result<Vec<ExposedField>, Error> {
+    let Data::Struct(data) = &input.data else {
+        return Err(Error::new_spanned(
+            input,
+            "`#[derive(WebUIState)]` can only be derived for structs with named fields or unit structs",
+        ));
+    };
+
+    let fields = match &data.fields {
+        Fields::Named(named) => &named.named,
+        Fields::Unit => return Ok(Vec::new()),
+        Fields::Unnamed(_) => {
+            return Err(Error::new_spanned(
+                input,
+                "`#[derive(WebUIState)]` does not support tuple structs; use named fields",
+            ));
+        }
+    };
+
+    let mut exposed = Vec::with_capacity(fields.len());
+    let mut seen_keys = HashSet::with_capacity(fields.len());
+    for field in fields {
+        let Some(ident) = field.ident.clone() else {
+            continue;
+        };
+        let attrs = parse_field_attrs(&field.attrs)?;
+        if attrs.skip {
+            continue;
+        }
+        let key = attrs
+            .rename
+            .unwrap_or_else(|| rename_all.apply(&ident.to_string()));
+        if !seen_keys.insert(key.clone()) {
+            return Err(Error::new_spanned(
+                field,
+                format!("duplicate WebUI state key `{key}` in `#[derive(WebUIState)]`"),
+            ));
+        }
+        exposed.push(ExposedField {
+            ident,
+            key,
+            ty: field.ty.clone(),
+        });
+    }
+    Ok(exposed)
+}
+
+/// Iteratively checks whether `root_ty` references any declared type parameter in `params`.
+fn type_mentions_any_param(root_ty: &Type, params: &HashSet<&Ident>) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    let mut stack: Vec<&Type> = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        match ty {
+            Type::Path(type_path) => {
+                if let Some(qself) = &type_path.qself {
+                    stack.push(&qself.ty);
+                } else if let Some(first) = type_path.path.segments.first() {
+                    if params.contains(&first.ident) {
+                        return true;
+                    }
+                }
+                push_path_type_args(&type_path.path, &mut stack);
+            }
+            Type::Reference(r) => stack.push(&r.elem),
+            Type::Slice(s) => stack.push(&s.elem),
+            Type::Array(a) => stack.push(&a.elem),
+            Type::Ptr(p) => stack.push(&p.elem),
+            Type::Group(g) => stack.push(&g.elem),
+            Type::Paren(p) => stack.push(&p.elem),
+            Type::Tuple(t) => stack.extend(t.elems.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn push_path_type_args<'a>(path: &'a Path, stack: &mut Vec<&'a Type>) {
+    for segment in &path.segments {
+        match &segment.arguments {
+            PathArguments::AngleBracketed(args) => {
+                for arg in &args.args {
+                    match arg {
+                        GenericArgument::Type(inner) => stack.push(inner),
+                        GenericArgument::AssocType(assoc) => stack.push(&assoc.ty),
+                        _ => {}
+                    }
+                }
+            }
+            PathArguments::Parenthesized(args) => {
+                stack.extend(args.inputs.iter());
+                if let syn::ReturnType::Type(_, ret) = &args.output {
+                    stack.push(ret);
+                }
+            }
+            PathArguments::None => {}
+        }
+    }
+}
+
+/// Iteratively checks whether `root_ty` references the derived struct itself
+/// (by name or `Self`), which would create a self-recursive `StateSource` trait
+/// obligation in the generated `where` clause.
+fn type_mentions_self(root_ty: &Type, struct_ident: &Ident) -> bool {
+    let mut stack: Vec<&Type> = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        match ty {
+            Type::Path(type_path) => {
+                if let Some(qself) = &type_path.qself {
+                    stack.push(&qself.ty);
+                } else if type_path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == *struct_ident || seg.ident == "Self")
+                {
+                    return true;
+                }
+                push_path_type_args(&type_path.path, &mut stack);
+            }
+            Type::Reference(r) => stack.push(&r.elem),
+            Type::Slice(s) => stack.push(&s.elem),
+            Type::Array(a) => stack.push(&a.elem),
+            Type::Ptr(p) => stack.push(&p.elem),
+            Type::Group(g) => stack.push(&g.elem),
+            Type::Paren(p) => stack.push(&p.elem),
+            Type::Tuple(t) => stack.extend(t.elems.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenStream2, Error> {
+    let container = parse_container_attrs(&input.attrs, default_crate_path)?;
+    let fields = collect_fields(&input, container.rename_all)?;
+    let crate_path = &container.crate_path;
+    let struct_ident = &input.ident;
+
+    let type_params: HashSet<&Ident> = input
+        .generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            GenericParam::Type(tp) => Some(&tp.ident),
+            _ => None,
+        })
+        .collect();
+
+    let mut generics = input.generics.clone();
+    if !type_params.is_empty() {
+        let mut predicates: Vec<syn::WherePredicate> = Vec::new();
+        for field in &fields {
+            if type_mentions_any_param(&field.ty, &type_params)
+                && !type_mentions_self(&field.ty, struct_ident)
+            {
+                let field_ty = &field.ty;
+                predicates.push(parse_quote!(#field_ty: #crate_path::StateSource));
+            }
+        }
+        if !predicates.is_empty() {
+            generics.make_where_clause().predicates.extend(predicates);
+        }
+    }
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    let mut sorted_fields: Vec<&ExposedField> = fields.iter().collect();
+    sorted_fields.sort_by(|a, b| a.key.cmp(&b.key));
+    let is_already_sorted = fields
+        .iter()
+        .zip(sorted_fields.iter())
+        .all(|(a, b)| a.key == b.key);
+
+    let field_count = fields.len();
+    let get_arms = fields.iter().map(|field| {
+        let ident = &field.ident;
+        let key = &field.key;
+        quote! {
+            #key => ::core::option::Option::Some(#crate_path::StateSource::as_state_ref(&self.#ident)),
+        }
+    });
+    let entry_arms_decl = fields.iter().enumerate().map(|(index, field)| {
+        let ident = &field.ident;
+        let key = &field.key;
+        quote! {
+            #index => ::core::option::Option::Some((#key, #crate_path::StateSource::as_state_ref(&self.#ident))),
+        }
+    });
+    let visit_stmts_decl = fields.iter().map(|field| {
+        let ident = &field.ident;
+        let key = &field.key;
+        quote! {
+            visitor(#key, #crate_path::StateSource::as_state_ref(&self.#ident));
+        }
+    });
+
+    let entry_body = if is_already_sorted {
+        quote! {
+            match index {
+                #(#entry_arms_decl)*
+                _ => ::core::option::Option::None,
+            }
+        }
+    } else {
+        let entry_arms_sorted = sorted_fields.iter().enumerate().map(|(index, field)| {
+            let ident = &field.ident;
+            let key = &field.key;
+            quote! {
+                #index => ::core::option::Option::Some((#key, #crate_path::StateSource::as_state_ref(&self.#ident))),
+            }
+        });
+        quote! {
+            if #crate_path::serde_json_preserves_order() {
+                match index {
+                    #(#entry_arms_decl)*
+                    _ => ::core::option::Option::None,
+                }
+            } else {
+                match index {
+                    #(#entry_arms_sorted)*
+                    _ => ::core::option::Option::None,
+                }
+            }
+        }
+    };
+
+    let visit_body = if is_already_sorted {
+        quote! {
+            #(#visit_stmts_decl)*
+        }
+    } else {
+        let visit_stmts_sorted = sorted_fields.iter().map(|field| {
+            let ident = &field.ident;
+            let key = &field.key;
+            quote! {
+                visitor(#key, #crate_path::StateSource::as_state_ref(&self.#ident));
+            }
+        });
+        quote! {
+            if #crate_path::serde_json_preserves_order() {
+                #(#visit_stmts_decl)*
+            } else {
+                #(#visit_stmts_sorted)*
+            }
+        }
+    };
+
+    let key_literals: Vec<&str> = fields.iter().map(|f| f.key.as_str()).collect();
+    let contains_body = if key_literals.is_empty() {
+        quote! { let _ = key; false }
+    } else {
+        quote! { ::core::matches!(key, #(#key_literals)|*) }
+    };
+
+    Ok(quote! {
+        #[automatically_derived]
+        impl #impl_generics #crate_path::StateSource for #struct_ident #ty_generics #where_clause {
+            #[inline]
+            fn as_state_ref(&self) -> #crate_path::StateRef<'_> {
+                #crate_path::StateRef::from_object(self)
+            }
+        }
+
+        #[automatically_derived]
+        impl #impl_generics #crate_path::StateObject for #struct_ident #ty_generics #where_clause {
+            #[inline]
+            fn state_len(&self) -> usize {
+                #field_count
+            }
+
+            #[inline]
+            fn state_get(&self, key: &str) -> ::core::option::Option<#crate_path::StateRef<'_>> {
+                match key {
+                    #(#get_arms)*
+                    _ => ::core::option::Option::None,
+                }
+            }
+
+            #[inline]
+            fn state_contains_key(&self, key: &str) -> bool {
+                #contains_body
+            }
+
+            #[inline]
+            fn state_entry_at(&self, index: usize) -> ::core::option::Option<(&str, #crate_path::StateRef<'_>)> {
+                #entry_body
+            }
+
+            fn state_for_each_entry<'__webui_state>(
+                &'__webui_state self,
+                visitor: &mut dyn ::core::ops::FnMut(
+                    &'__webui_state str,
+                    #crate_path::StateRef<'__webui_state>,
+                ),
+            ) {
+                let _ = &visitor;
+                #visit_body
+            }
+        }
+    })
+}
