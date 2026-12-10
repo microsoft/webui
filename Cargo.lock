@@ -2668,8 +2668,20 @@ name = "microsoft-webui-state"
 version = "3.5.0"
 dependencies = [
  "criterion",
+ "microsoft-webui-state-derive",
  "microsoft-webui-test-utils",
+ "serde",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "microsoft-webui-state-derive"
+version = "3.5.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

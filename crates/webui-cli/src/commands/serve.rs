@@ -1780,23 +1780,31 @@ async fn handle_json_partial(
         .to_string();
 
     // Build the complete partial response (componentStyles, templates, inventory, path, chain)
-    let partial = if let Some(proto) = &protocol {
+    let (partial, preload_links) = if let Some(proto) = &protocol {
         let response =
             match proto.prepare_partial(state_data, &entry, &paths.route_path, &client_inv_hex) {
                 Ok(value) => value,
                 Err(error) => return partial_error_response(error),
             };
+        let link_base = response
+            .asset_base()
+            .or(context.base_path.as_deref())
+            .or(Some("/"));
+        let preload_links = response.preload_link_header(link_base);
         match serde_json::to_vec(&response) {
-            Ok(body) => body,
+            Ok(body) => (body, preload_links),
             Err(error) => return partial_error_response(error),
         }
     } else {
-        b"{}".to_vec()
+        (b"{}".to_vec(), None)
     };
 
-    HttpResponse::Ok()
-        .content_type("application/json")
-        .body(partial)
+    let mut http = HttpResponse::Ok();
+    http.content_type("application/json");
+    if let Some(link_header) = preload_links {
+        http.insert_header(("Link", link_header));
+    }
+    http.body(partial)
 }
 
 #[cold]
@@ -4827,5 +4835,119 @@ mod tests {
         );
         // The served file keeps its name; the prefix maps to the build output.
         assert!(result.css_files.contains_key("my-card.css"));
+    }
+
+    #[actix_web::test]
+    async fn test_partial_response_emits_link_preload_header_for_delta_css() {
+        let app_dir = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head></head><body><route path="/" component="app-shell"><route path="items" component="items-page" exact /></route></body></html>"#,
+            ),
+            ("app-shell.html", "<main><outlet /></main>"),
+            ("items-page.html", "<p>Items</p>"),
+            ("items-page.css", "p { color: blue; }"),
+        ]);
+        let config = RenderConfig {
+            app_args: AppArgs {
+                app: app_dir.path().to_path_buf(),
+                entry: "index.html".to_string(),
+                css: CssStrategy::Link,
+                dom: DomStrategy::Light,
+                css_bundle: false,
+                plugin: Some(Plugin::WebUI),
+                components: Vec::new(),
+                projection_manifests: Vec::new(),
+                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
+                asset_base: None,
+                component_modules: Vec::new(),
+                legal_comments: LegalComments::Inline,
+                minify: false,
+            },
+            app_dir: app_dir.path().to_path_buf(),
+            state_file: None,
+            token_file: None,
+            component_asset_roots: Vec::new(),
+            modules_out: None,
+            publishes_lazy_scripts: false,
+            metafile: None,
+            base_path: None,
+        };
+        let rendered = build_and_render(&config, None).expect("build should succeed");
+        let shared = Arc::new(Mutex::new(SharedState {
+            rendered_html: rendered.html,
+            css_files: rendered.css_files,
+            component_assets: rendered.component_assets,
+            lazy_packs: rendered.lazy_packs,
+            protocol: Some(rendered.protocol),
+            state_data: Some(Arc::new(rendered.state_data)),
+            entry: "index.html".to_string(),
+            token_css: rendered.token_css.map(Arc::new),
+            rebuild_error: None,
+        }));
+        let context = web::Data::new(ServerContext {
+            state: shared,
+            livereload: None,
+            assets_dir: None,
+            component_assets_dir: None,
+            api: None,
+            plugin: Some(Plugin::WebUI),
+            base_path: None,
+            asset_prefix: None,
+            chunk_pool: Arc::new(webui::streaming::ChunkPool::new(
+                4,
+                StreamingWriter::CHUNK_TARGET + 1024,
+            )),
+        });
+
+        let req = actix_web::test::TestRequest::get()
+            .uri("/items")
+            .insert_header(("accept", "application/json"))
+            .to_http_request();
+        let resp = handle_json_partial(
+            &req,
+            &context,
+            RequestPaths {
+                route_path: "/items".to_string(),
+                request_path: "/items".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let link_header = resp
+            .headers()
+            .get("link")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            link_header.contains("items-page.css>; rel=preload; as=style"),
+            "expected Link preload header for items-page.css, got: {link_header:?}"
+        );
+
+        let body_bytes = actix_web::body::to_bytes(resp.into_body())
+            .await
+            .expect("body bytes");
+        let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).expect("valid JSON");
+        let inv = parsed["inventory"].as_str().expect("inventory hex");
+
+        let warm_req = actix_web::test::TestRequest::get()
+            .uri("/items")
+            .insert_header(("accept", "application/json"))
+            .insert_header(("x-webui-inventory", inv))
+            .to_http_request();
+        let warm_resp = handle_json_partial(
+            &warm_req,
+            &context,
+            RequestPaths {
+                route_path: "/items".to_string(),
+                request_path: "/items".to_string(),
+            },
+        )
+        .await;
+        assert!(
+            warm_resp.headers().get("link").is_none(),
+            "warm inventory should omit Link preload header"
+        );
     }
 }

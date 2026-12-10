@@ -14,9 +14,10 @@ use webui_protocol::{
 };
 
 use crate::{
-    resolve_borrowed_collection, HandlerError, LocalValueSources, LoopBinding, ResponseWriter,
-    Result, WebUIHandler, WebUIProcessContext,
+    resolve_borrowed_collection, resolve_value_from_sources, HandlerError, LocalValueSources,
+    LoopBinding, ResponseWriter, Result, WebUIHandler, WebUIProcessContext,
 };
+use webui_state::{StateArrayRef, StateKind, StateRef};
 
 /// Default maximum rows emitted during resident 1D windowed SSR.
 pub(crate) const DEFAULT_SSR_WINDOW_ROWS: usize = 40;
@@ -63,7 +64,7 @@ struct StickySearchSpec<'a> {
 }
 
 enum VirtualItemSource<'state> {
-    Borrowed(&'state [Value]),
+    Borrowed(StateArrayRef<'state>),
     Owned(Vec<Value>),
 }
 
@@ -590,8 +591,17 @@ impl WebUIHandler {
         if path.is_empty() {
             return None;
         }
-        let owned = self.resolve_value_owned(path, context);
-        json_to_usize(owned.as_ref())
+        let resolved = resolve_value_from_sources(
+            path,
+            &context.loop_vars,
+            context.visible_loop_scope,
+            LocalValueSources {
+                owned: &context.local_vars,
+                borrowed: &context.local_borrowed_vars,
+            },
+            context.state,
+        );
+        state_ref_to_usize(resolved)
     }
 
     fn render_virtual_items<'protocol, 'state>(
@@ -896,10 +906,13 @@ impl WebUIHandler {
         let item_name = spec.for_loop.item.as_str();
         match source {
             VirtualItemSource::Borrowed(items) => {
+                let Some(item) = items.get(index) else {
+                    return Ok(());
+                };
                 let saved_scope = context.visible_loop_scope;
                 context.loop_vars.push(LoopBinding {
                     name: item_name,
-                    value: &items[index],
+                    value: item,
                 });
                 context.visible_loop_scope.end = context.loop_vars.len();
                 let res =
@@ -932,9 +945,12 @@ impl WebUIHandler {
             VirtualItemSource::Borrowed(items) => {
                 let saved_scope = context.visible_loop_scope;
                 for idx in (0..limit).rev() {
+                    let Some(item) = items.get(idx) else {
+                        continue;
+                    };
                     context.loop_vars.push(LoopBinding {
                         name: item_name,
-                        value: &items[idx],
+                        value: item,
                     });
                     context.visible_loop_scope.end = context.loop_vars.len();
                     let matched = self.evaluate_condition(cond, context);
@@ -1062,23 +1078,18 @@ pub(crate) fn write_virtual_ssr_style_tag(
     writer.write("</style>")
 }
 
-/// Extract a non-negative integer count/offset from a JSON value.
-pub(crate) fn json_to_usize(value: Option<&Value>) -> Option<usize> {
-    match value? {
-        Value::Number(num) => num
-            .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
-            .or_else(|| {
-                num.as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0)
-                    .map(|f| {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        {
-                            f.floor() as usize
-                        }
-                    })
-            }),
-        Value::String(s) => s.trim().parse::<usize>().ok(),
+/// Extract a non-negative integer count/offset from a [`StateRef`].
+pub(crate) fn state_ref_to_usize(value: Option<StateRef<'_>>) -> Option<usize> {
+    match value?.kind() {
+        StateKind::Uint(v) => usize::try_from(v).ok(),
+        StateKind::Int(v) => usize::try_from(v).ok(),
+        StateKind::Float(f) if f.is_finite() && f >= 0.0 => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                Some(f.floor() as usize)
+            }
+        }
+        StateKind::Str(s) => s.trim().parse::<usize>().ok(),
         _ => None,
     }
 }

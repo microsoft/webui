@@ -93,6 +93,8 @@ interface PartialReadResult {
 interface PartialReadOptions {
   speculative?: boolean;
   epoch?: number;
+  onResponse?: (response: Response) => void;
+  onMetadata?: (data: PartialResponse) => void;
 }
 
 export class WebUIRouter {
@@ -299,11 +301,12 @@ export class WebUIRouter {
           basePath: this.basePath,
           excludePaths: this.excludePaths,
           get currentRequestPath() { return self.currentRequestPath; },
-          get inventory() { return window.__webui!.inventory!; },
+          loaders: this.loaders,
+          loaderPromises: this.loaderPromises,
           hasCache: (p) => cache.has(p) || this.preparedPreload?.has(p) === true,
           storeCache: (p, d, pre, streaming) =>
             cache.store(p, d, pre, streaming),
-          fetchPartial: (p, s, spec) => this.fetchPartial(p, s, spec),
+          fetchPartial: (p, s, spec, onResp, onMeta) => this.fetchPartial(p, s, spec, onResp, onMeta),
       }));
     }
 
@@ -673,6 +676,8 @@ export class WebUIRouter {
     requestPath: string,
     signal?: AbortSignal,
     speculative?: boolean,
+    onResponse?: (response: Response) => void,
+    onMetadata?: (data: PartialResponse) => void,
   ): Promise<StreamingPartialResponse | null> {
     const epoch = inventoryEpoch();
     const fullPath = prependBasePath(requestPath, this.basePath);
@@ -692,7 +697,7 @@ export class WebUIRouter {
         requestPath,
         requestController,
         requestSignal,
-        { speculative, epoch },
+        { speculative, epoch, onResponse, onMetadata },
       );
       hasDeferredReader = result.hasDeferredReader;
       return result.data;
@@ -771,8 +776,9 @@ export class WebUIRouter {
       requestController.abort();
       return { data: null, hasDeferredReader: false };
     }
+    options.onResponse?.(response);
     const data = await readStreamingPartial(
-      response, requestPath, this.streamingContext(requestController, options.epoch),
+      response, requestPath, this.streamingContext(requestController, options.epoch, options.onMetadata),
       signal, this.config.transport ?? jsonTransport,
     );
     return {
@@ -832,7 +838,11 @@ export class WebUIRouter {
 
   // ── Helpers ─────────────────────────────────────────────────────
 
-  private streamingContext(requestController?: AbortController, epoch = inventoryEpoch()): StreamingContext {
+  private streamingContext(
+    requestController?: AbortController,
+    epoch = inventoryEpoch(),
+    onMetadata?: (data: PartialResponse) => void,
+  ): StreamingContext {
     const self = this;
     let trackedReader: Promise<void> | null = null;
     return {
@@ -841,6 +851,7 @@ export class WebUIRouter {
       get activeChain() { return self.activeChain; },
       get nonce() { return window.__webui!.nonce!; },
       get injectedCss() { return self.cssSet; },
+      onMetadata,
       setDeferredReader(r) {
         if (r) {
           trackedReader = r;

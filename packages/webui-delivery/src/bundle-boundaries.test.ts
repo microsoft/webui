@@ -19,7 +19,7 @@ const assetConsumer = `import { defineComponentAsset } from '@microsoft/webui-fr
 window.asset = defineComponentAsset({
   type: 'webui-component-asset', version: 4, root: 'asset-card', externalComponents: [],
   imports: [{
-    templates: { 'asset-card': { v: 7, h: '<p>Asset</p>' } },
+    templates: { 'asset-card': { v: 8, h: '<p>Asset</p>' } },
     componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
   }],
   componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
@@ -160,7 +160,7 @@ test('public helper imports do not retain navigation or rendering implementation
   const [query, decorator] = await Promise.all([bundle('queryHelper'), bundle('decoratorOnly')]);
   excludes(query.inputs, [
     'router-core.js', 'streaming.js', 'ndjson-reader.js',
-    'cache.js', 'actions.js', 'pending.js', 'preload.js', 'view-transitions.js',
+    'cache.js', 'actions.js', 'pending.js', 'preload.js', 'preload-path.js', 'view-transitions.js',
   ]);
   excludes(decorator.inputs, [
     'template-element.js', 'element.js', 'static-host.js',
@@ -265,7 +265,7 @@ test('JSON-only routing excludes streaming and unselected policies from all emit
   const [json, full] = await Promise.all([bundle('jsonRouter'), bundle('fullRouter')]);
   excludes(json.inputs, [
     'ndjson.js', 'ndjson-reader.js', 'cache.js', 'actions.js', 'pending.js',
-    'preload.js', 'prepared-preload.js', 'route-boundary.js', 'view-transitions.js',
+    'preload.js', 'preload-path.js', 'prepared-preload.js', 'route-boundary.js', 'view-transitions.js',
     'diagnostics.js',
   ]);
   assert.ok(json.totalBytes < full.totalBytes * 0.9, 'lean routing should exclude at least 10% of the full dependency graph');
@@ -276,7 +276,7 @@ test('NDJSON routing adds only the partial reader, not unrelated router policies
   assert.ok([...streamed.inputs].some(input => input.endsWith('/ndjson-reader.js')));
   excludes(streamed.inputs, [
     'streaming-coordinator.js', 'cache.js', 'actions.js', 'pending.js', 'preload.js',
-    'route-boundary.js', 'view-transitions.js',
+    'preload-path.js', 'route-boundary.js', 'view-transitions.js',
   ]);
 });
 

@@ -39,6 +39,7 @@ export interface StreamingContext {
     requestPath: string, data: StreamingPartialResponse,
     states: readonly (Record<string, unknown> | null)[],
   ): void;
+  onMetadata?(data: StreamingPartialResponse): void;
 }
 
 /**
@@ -71,6 +72,7 @@ export async function readStreamingPartial(
       data, context.nonce, (inventory, styles) => context.updateInventory(inventory, styles),
     );
     injectCssLinks(data, context.injectedCss);
+    context.onMetadata?.(data);
     if (
       (ready && !await waitForTemplateReadiness(ready, signal)) ||
       signal?.aborted ||

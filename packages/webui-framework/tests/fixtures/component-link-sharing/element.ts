@@ -50,27 +50,29 @@ class TestLinkMenu extends WebUIElement {
 }
 
 registerTemplateData({
-  'test-shared-link-card': { v: 7, h: '<p class="label">Shared</p>', sd: 1 },
-  'test-cold-link-card': { v: 7, h: '<p class="label">Cold</p>', sd: 1 },
-  'test-import-link-card': { v: 7, h: '<p class="label">Import</p>', sd: 1 },
+  'test-shared-link-card': { v: 8, h: '<p class="label">Shared</p>', sd: 1 },
+  'test-cold-link-card': { v: 8, h: '<p class="label">Cold</p>', sd: 1 },
+  'test-import-link-card': { v: 8, h: '<p class="label">Import</p>', sd: 1 },
   'test-styled-link-card': {
-    v: 7,
+    v: 8,
     h: '<style>.label { font-weight: 700; }</style><p class="label">Styled</p>',
     sd: 1,
   },
   'test-link-menu': {
-    v: 7,
+    v: 8,
     h: '<div class="cold"></div><div class="import"></div><div class="shared"></div>',
     sd: 1,
     r: [
-      ['coldItems', 'item', 0, [1, 0], 'item.id'],
-      ['importItems', 'item', 1, [2, 0], 'item.id'],
-      ['sharedItems', 'item', 2, [3, 0], 'item.id'],
+      [0, 'item', 0, [1, 0], 3],
+      [1, 'item', 1, [2, 0], 3],
+      [2, 'item', 2, [3, 0], 3],
     ],
+    dp: { coldItems: [0], importItems: [1], sharedItems: [2] },
+    p: ['coldItems', 'importItems', 'sharedItems', 'id', ['item', 'id']],
     b: [
-      { h: '<test-cold-link-card tabindex="0"></test-cold-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
-      { h: '<test-import-link-card tabindex="0"></test-import-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
-      { h: '<test-shared-link-card tabindex="0"></test-shared-link-card>', a: [['data-id', 0, 'item.id']], ag: [[1, 0, 1]] },
+      { h: '<test-cold-link-card tabindex="0"></test-cold-link-card>', a: [['data-id', 0, 4]], ag: [[1, 0, 1]] },
+      { h: '<test-import-link-card tabindex="0"></test-import-link-card>', a: [['data-id', 0, 4]], ag: [[1, 0, 1]] },
+      { h: '<test-shared-link-card tabindex="0"></test-shared-link-card>', a: [['data-id', 0, 4]], ag: [[1, 0, 1]] },
     ],
   },
 });

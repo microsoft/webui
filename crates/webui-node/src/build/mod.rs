@@ -17,8 +17,8 @@ mod types;
 pub use external_projection::compile_projection;
 pub use prepared_build::{prepare_build, JsFinishBuildOptions, JsPreparedBuild};
 pub use types::{
-    JsBuildOptions, JsBuildResult, JsBuildStats, JsGeneratedDeclaration, JsGeneratedModule,
-    JsLazyPackFile, JsProjectionManifest,
+    JsBuildOptions, JsBuildResult, JsBuildStats, JsChunkGroup, JsChunkGroupComponent,
+    JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile, JsProjectionManifest,
 };
 
 /// Build a WebUI application from an app directory.
@@ -135,6 +135,11 @@ fn js_build_result(result: webui::BuildResult) -> JsBuildResult {
         .into_iter()
         .map(js_lazy_pack_file)
         .collect();
+    let chunk_groups: Vec<JsChunkGroup> = result
+        .chunk_groups
+        .into_iter()
+        .map(js_chunk_group)
+        .collect();
     let warnings: Vec<String> = result.warnings.iter().map(|d| d.to_string()).collect();
 
     JsBuildResult {
@@ -150,6 +155,7 @@ fn js_build_result(result: webui::BuildResult) -> JsBuildResult {
                 content: module.declaration.content,
             },
         }),
+        chunk_groups,
         metafile: result.metafile,
         warnings,
         stats: JsBuildStats {
@@ -160,6 +166,25 @@ fn js_build_result(result: webui::BuildResult) -> JsBuildResult {
             protocol_size_bytes: result.stats.protocol_size_bytes as u32,
             token_count: result.stats.token_count as u32,
         },
+    }
+}
+
+pub(super) fn js_chunk_group(group: webui::ChunkGroup) -> JsChunkGroup {
+    JsChunkGroup {
+        name: group.name,
+        kind: group.kind.as_str().to_string(),
+        consumers: group.consumers,
+        routes: group.routes,
+        regions: group.regions,
+        components: group
+            .components
+            .into_iter()
+            .map(|component| JsChunkGroupComponent {
+                tag: component.tag,
+                module: component.module,
+                file: component.file,
+            })
+            .collect(),
     }
 }
 

@@ -12,6 +12,7 @@
  */
 
 import type { RepeatKey } from '../element/types.js';
+import type { PathSpec } from '../template-types.js';
 import { extractItemKey, registerMeasuredEngine } from './fixed.js';
 import type { MeasuredEngine, RenderedRow } from './types.js';
 
@@ -380,7 +381,7 @@ class MeasuredEngineImpl implements MeasuredEngine {
     estimate: number,
     prevItems?: readonly unknown[],
     nextItems?: readonly unknown[],
-    keyPath?: string,
+    keyPath?: PathSpec,
   ): void {
     this.sparse = sparse;
     this.estimate = estimate;

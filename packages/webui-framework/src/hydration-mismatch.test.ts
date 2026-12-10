@@ -3,7 +3,14 @@
 
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
-import type { CompiledCondition } from './template.js';
+import type {
+  CompiledAttrMeta,
+  CompiledCondition,
+  PathRef,
+  PathSpec,
+  TemplateBlockMeta,
+  TemplateMeta,
+} from './template.js';
 import {
   ATTR_KIND_ATTRIBUTE,
   ATTR_KIND_BOOLEAN,
@@ -12,19 +19,16 @@ import {
   ATTR_KIND_PROP_BOOL_PRIME,
   ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
-  type AttrBinding,
   type CondBinding,
   type RepeatBinding,
   type TemplateInstance,
-  type TextBinding,
 } from './element/types.js';
 import {
   attrDiffersFromDom,
-  bindingsDisagreeWithDom,
   condDiffersFromDom,
   formatHydrationMismatch,
+  instanceDisagreesWithDom,
   type MismatchContext,
-  type PathBindings,
   repeatDiffersFromDom,
   reportHydrationMismatch,
   resetHydrationMismatchWarnings,
@@ -51,19 +55,34 @@ function fakeEl(
   } as unknown as Element;
 }
 
-function makeCtx(values: Record<string, unknown> = {}, parts = ''): MismatchContext {
+function pathKey(p: PathRef | PathSpec): string {
+  return typeof p === 'string' ? p : Array.isArray(p) ? p.join('.') : String(p);
+}
+
+function makeCtx(
+  values: Record<string, unknown> = {},
+  parts = '',
+  ownerMeta?: TemplateMeta,
+): MismatchContext {
   return {
-    resolver: (p) => values[p],
-    resolveValue: (p) => values[p],
+    resolveValue: (p) => values[pathKey(p)],
     resolveParts: () => parts,
+    ownerMeta,
   };
 }
 
-function cond(fn: (resolve: (p: string, s?: unknown) => unknown) => boolean): CompiledCondition {
-  return [(resolve: (p: string, s?: unknown) => unknown) => fn(resolve), []] as unknown as CompiledCondition;
+function cond(fn: (resolve: (p: PathRef, s?: unknown) => unknown) => boolean): CompiledCondition {
+  return [(resolve: (p: PathRef, s?: unknown) => unknown) => fn(resolve), []];
 }
 
-const emptyEntry: PathBindings = { texts: [], attrs: [], conds: [], repeats: [] };
+function makeInstance(
+  meta: TemplateBlockMeta,
+  targets: (Node | undefined)[] = [],
+  conds: CondBinding[] = [],
+  repeats: RepeatBinding[] = [],
+): TemplateInstance {
+  return { meta, container: null, nodes: [], targets, conds, repeats };
+}
 
 function captureWarn(fn: () => void): string[] {
   const original = console.warn;
@@ -80,41 +99,30 @@ function captureWarn(fn: () => void): string[] {
 // ── textDiffersFromDom ──────────────────────────────────────────
 
 describe('textDiffersFromDom', () => {
-  test('path binding matching the DOM does not differ', () => {
-    const b = { node: { data: '3' } as unknown as Text, path: 'value' } as TextBinding;
-    assert.equal(textDiffersFromDom(b, makeCtx({ value: '3' })), false);
+  test('parts binding matching the DOM does not differ', () => {
+    const inst = makeInstance({ h: '', tx: [[[0, 0], [0]]] }, [{ data: '3' } as unknown as Text]);
+    assert.equal(textDiffersFromDom(inst, 0, ['value'], makeCtx({}, '3')), false);
   });
 
-  test('path binding diverging from the DOM differs', () => {
-    const b = { node: { data: '' } as unknown as Text, path: 'value' } as TextBinding;
-    assert.equal(textDiffersFromDom(b, makeCtx({ value: '3' })), true);
+  test('parts binding diverging from the DOM differs', () => {
+    const inst = makeInstance({ h: '', tx: [[[0, 0], [0]]] }, [{ data: '' } as unknown as Text]);
+    assert.equal(textDiffersFromDom(inst, 0, ['value'], makeCtx({}, '3')), true);
   });
 
-  test('null resolves to empty string, matching an empty text node', () => {
-    const b = { node: { data: '' } as unknown as Text, path: 'value' } as TextBinding;
-    assert.equal(textDiffersFromDom(b, makeCtx({ value: null })), false);
-  });
-
-  test('parts binding compares the resolved template string', () => {
-    const b = { node: { data: 'a-b' } as unknown as Text, parts: ['x'] } as unknown as TextBinding;
-    assert.equal(textDiffersFromDom(b, makeCtx({}, 'a-b')), false);
-    assert.equal(textDiffersFromDom(b, makeCtx({}, 'a-c')), true);
+  test('empty resolved text matches an empty text node', () => {
+    const inst = makeInstance({ h: '', tx: [[[0, 0], [0]]] }, [{ data: '' } as unknown as Text]);
+    assert.equal(textDiffersFromDom(inst, 0, ['value'], makeCtx({}, '')), false);
   });
 
   test('raw bindings are skipped because their owned range is not text data', () => {
-    const b = {
-      node: { data: 'wh' } as unknown as Comment,
-      path: 'html',
-      raw: true,
-      rawEnd: { data: '/wh' } as unknown as Comment,
-    } as TextBinding;
+    const inst = makeInstance({ h: '', tx: [[[0, 0], [0], 1]] }, [{ data: 'w0' } as unknown as Comment]);
     // Even with a divergent value, raw bindings never report a mismatch.
-    assert.equal(textDiffersFromDom(b, makeCtx({ html: '<b>y</b>' })), false);
+    assert.equal(textDiffersFromDom(inst, 0, ['html'], makeCtx({}, '<b>y</b>')), false);
   });
 
-  test('binding with neither path nor parts never differs', () => {
-    const b = { node: { data: 'anything' } as unknown as Text } as TextBinding;
-    assert.equal(textDiffersFromDom(b, makeCtx()), false);
+  test('missing target node never differs', () => {
+    const inst = makeInstance({ h: '', tx: [[[0, 0], [0]]] }, []);
+    assert.equal(textDiffersFromDom(inst, 0, ['value'], makeCtx({}, 'anything')), false);
   });
 });
 
@@ -123,57 +131,38 @@ describe('textDiffersFromDom', () => {
 describe('attrDiffersFromDom', () => {
   test('complex :prop bindings are always trusted (never differ)', () => {
     // #286: a child may hydrate before the parent assigns the complex prop.
-    const b: AttrBinding = { element: fakeEl(), name: 'data', kind: ATTR_KIND_COMPLEX, path: 'obj' };
-    assert.equal(attrDiffersFromDom(b, makeCtx({ obj: { a: 1 } })), false);
+    const entry: CompiledAttrMeta = ['data', ATTR_KIND_COMPLEX, 0];
+    assert.equal(attrDiffersFromDom(fakeEl(), entry, ['obj'], undefined, makeCtx({ obj: { a: 1 } })), false);
   });
 
   test('native live-property bindings never trigger hydration mismatch', () => {
-    const cases: AttrBinding[] = [
-      { element: fakeEl({}, '', 'input'), name: 'value', kind: ATTR_KIND_PROP_STRING, path: 'text' },
-      { element: fakeEl({}, '', 'input'), name: 'checked', kind: ATTR_KIND_PROP_BOOL, condition: cond(() => true) },
-      { element: fakeEl({}, '', 'input'), name: 'indeterminate', kind: ATTR_KIND_PROP_BOOL_PRIME, condition: cond(() => true) },
+    const cases: CompiledAttrMeta[] = [
+      ['value', ATTR_KIND_PROP_STRING, 0],
+      ['checked', ATTR_KIND_PROP_BOOL, cond(() => true)],
+      ['indeterminate', ATTR_KIND_PROP_BOOL_PRIME, cond(() => true)],
     ];
-    for (const binding of cases) {
-      assert.equal(attrDiffersFromDom(binding, makeCtx({ text: 'x' })), false);
+    const el = fakeEl({}, '', 'input');
+    for (const entry of cases) {
+      assert.equal(attrDiffersFromDom(el, entry, ['text'], undefined, makeCtx({ text: 'x' })), false);
     }
   });
 
   test('boolean attribute compares presence against the condition', () => {
-    const present: AttrBinding = {
-      element: fakeEl({ disabled: '' }), name: 'disabled', kind: ATTR_KIND_BOOLEAN,
-      condition: cond(() => true),
-    };
-    assert.equal(attrDiffersFromDom(present, makeCtx()), false);
-
-    const shouldBePresent: AttrBinding = {
-      element: fakeEl({}), name: 'disabled', kind: ATTR_KIND_BOOLEAN,
-      condition: cond(() => true),
-    };
-    assert.equal(attrDiffersFromDom(shouldBePresent, makeCtx()), true);
+    const entry: CompiledAttrMeta = ['disabled', ATTR_KIND_BOOLEAN, cond(() => true)];
+    assert.equal(attrDiffersFromDom(fakeEl({ disabled: '' }), entry, undefined, undefined, makeCtx()), false);
+    assert.equal(attrDiffersFromDom(fakeEl({}), entry, undefined, undefined, makeCtx()), true);
   });
 
   test('template attribute compares the resolved parts string', () => {
-    const match: AttrBinding = {
-      element: fakeEl({ 'data-x': 'a-b' }), name: 'data-x', kind: ATTR_KIND_TEMPLATE, parts: ['x'],
-    };
-    assert.equal(attrDiffersFromDom(match, makeCtx({}, 'a-b')), false);
-
-    const differ: AttrBinding = {
-      element: fakeEl({ 'data-x': 'a-b' }), name: 'data-x', kind: ATTR_KIND_TEMPLATE, parts: ['x'],
-    };
-    assert.equal(attrDiffersFromDom(differ, makeCtx({}, 'a-c')), true);
+    const entry: CompiledAttrMeta = ['data-x', ATTR_KIND_TEMPLATE, [0]];
+    assert.equal(attrDiffersFromDom(fakeEl({ 'data-x': 'a-b' }), entry, ['x'], undefined, makeCtx({}, 'a-b')), false);
+    assert.equal(attrDiffersFromDom(fakeEl({ 'data-x': 'a-b' }), entry, ['x'], undefined, makeCtx({}, 'a-c')), true);
   });
 
   test('plain attribute compares the stringified value', () => {
-    const match: AttrBinding = {
-      element: fakeEl({ 'data-value': '3' }), name: 'data-value', kind: ATTR_KIND_ATTRIBUTE, path: 'value',
-    };
-    assert.equal(attrDiffersFromDom(match, makeCtx({ value: '3' })), false);
-
-    const differ: AttrBinding = {
-      element: fakeEl({ 'data-value': '' }), name: 'data-value', kind: ATTR_KIND_ATTRIBUTE, path: 'value',
-    };
-    assert.equal(attrDiffersFromDom(differ, makeCtx({ value: '3' })), true);
+    const entry: CompiledAttrMeta = ['data-value', ATTR_KIND_ATTRIBUTE, 0];
+    assert.equal(attrDiffersFromDom(fakeEl({ 'data-value': '3' }), entry, ['value'], undefined, makeCtx({ value: '3' })), false);
+    assert.equal(attrDiffersFromDom(fakeEl({ 'data-value': '' }), entry, ['value'], undefined, makeCtx({ value: '3' })), true);
   });
 
   test('native form-control value/checked/selected properties are skipped', () => {
@@ -183,75 +172,70 @@ describe('attrDiffersFromDom', () => {
       ['selected', 'option', false],
     ] as const;
     for (const [name, localName, property] of cases) {
-      const b: AttrBinding = {
-        element: fakeEl({}, '', localName, { [name]: property }),
+      const entry: CompiledAttrMeta = [name, ATTR_KIND_ATTRIBUTE, 0];
+      assert.equal(
+        attrDiffersFromDom(fakeEl({}, '', localName, { [name]: property }), entry, ['v'], undefined, makeCtx({ v: 'x' })),
+        false,
         name,
-        kind: ATTR_KIND_ATTRIBUTE,
-        path: 'v',
-      };
-      assert.equal(attrDiffersFromDom(b, makeCtx({ v: 'x' })), false, name);
+      );
     }
   });
 
   test('custom-element value attributes are compared even when a property exists', () => {
-    const b: AttrBinding = {
-      element: fakeEl({ value: 'old' }, '', 'test-price', { value: 'new' }),
-      name: 'value',
-      kind: ATTR_KIND_ATTRIBUTE,
-      path: 'v',
-    };
-    assert.equal(attrDiffersFromDom(b, makeCtx({ v: 'new' })), true);
+    const entry: CompiledAttrMeta = ['value', ATTR_KIND_ATTRIBUTE, 0];
+    assert.equal(
+      attrDiffersFromDom(fakeEl({ value: 'old' }, '', 'test-price', { value: 'new' }), entry, ['v'], undefined, makeCtx({ v: 'new' })),
+      true,
+    );
   });
 });
 
 // ── condDiffersFromDom ──────────────────────────────────────────
 
 describe('condDiffersFromDom', () => {
-  const instance = {} as unknown as TemplateInstance;
+  const owner = makeInstance({ h: '' });
 
   test('compiled conditions receive the shared collection coercion helper', () => {
     const condition: CompiledCondition = [
-      (resolve, scope, truthy) => truthy(resolve('items', scope)),
-      ['items'],
+      (resolve, scope, truthy) => truthy(resolve(0, scope)),
+      [0],
     ];
     const binding: CondBinding = {
-      condition, blockIndex: 0, anchor: null, owner: instance, instance: null,
+      condition, blockIndex: 0, anchor: null, owner, instance: null,
     };
-    assert.equal(condDiffersFromDom(binding, makeCtx({ items: [] })), false);
-    assert.equal(condDiffersFromDom(binding, makeCtx({ items: [0] })), true);
-    const attr: AttrBinding = {
-      element: fakeEl(), name: 'disabled', kind: ATTR_KIND_BOOLEAN, condition,
-    };
-    assert.equal(attrDiffersFromDom(attr, makeCtx({ items: [] })), false);
-    assert.equal(attrDiffersFromDom(attr, makeCtx({ items: [0] })), true);
+    assert.equal(condDiffersFromDom(binding, ['items'], makeCtx({ items: [] })), false);
+    assert.equal(condDiffersFromDom(binding, ['items'], makeCtx({ items: [0] })), true);
+    const attr: CompiledAttrMeta = ['disabled', ATTR_KIND_BOOLEAN, condition];
+    assert.equal(attrDiffersFromDom(fakeEl(), attr, ['items'], undefined, makeCtx({ items: [] })), false);
+    assert.equal(attrDiffersFromDom(fakeEl(), attr, ['items'], undefined, makeCtx({ items: [0] })), true);
   });
 
   test('rendered block with a true condition does not differ', () => {
-    const c: CondBinding = { condition: cond(() => true), blockIndex: 0, anchor: {} as Comment, owner: instance, instance };
-    assert.equal(condDiffersFromDom(c, makeCtx()), false);
+    const c: CondBinding = { condition: cond(() => true), blockIndex: 0, anchor: {} as Comment, owner, instance: owner };
+    assert.equal(condDiffersFromDom(c, undefined, makeCtx()), false);
   });
 
   test('absent block with a false condition does not differ', () => {
-    const c: CondBinding = { condition: cond(() => false), blockIndex: 0, anchor: {} as Comment, owner: instance, instance: null };
-    assert.equal(condDiffersFromDom(c, makeCtx()), false);
+    const c: CondBinding = { condition: cond(() => false), blockIndex: 0, anchor: {} as Comment, owner, instance: null };
+    assert.equal(condDiffersFromDom(c, undefined, makeCtx()), false);
   });
 
   test('absent block with a true condition differs (server dropped it)', () => {
-    const c: CondBinding = { condition: cond(() => true), blockIndex: 0, anchor: {} as Comment, owner: instance, instance: null };
-    assert.equal(condDiffersFromDom(c, makeCtx()), true);
+    const c: CondBinding = { condition: cond(() => true), blockIndex: 0, anchor: {} as Comment, owner, instance: null };
+    assert.equal(condDiffersFromDom(c, undefined, makeCtx()), true);
   });
 
   test('rendered block with a false condition differs', () => {
-    const c: CondBinding = { condition: cond(() => false), blockIndex: 0, anchor: {} as Comment, owner: instance, instance };
-    assert.equal(condDiffersFromDom(c, makeCtx()), true);
+    const c: CondBinding = { condition: cond(() => false), blockIndex: 0, anchor: {} as Comment, owner, instance: owner };
+    assert.equal(condDiffersFromDom(c, undefined, makeCtx()), true);
   });
 
   test('render-invariant value change does not differ', () => {
     // count 5 -> 3 both satisfy `count > 0`; the block stays rendered, so a
     // value-only comparison would false-positive but a presence check must not.
-    const gtZero = cond((r) => (r('count') as number) > 0);
-    const c: CondBinding = { condition: gtZero, blockIndex: 0, anchor: {} as Comment, owner: instance, instance };
-    assert.equal(condDiffersFromDom(c, makeCtx({ count: 3 })), false);
+    const gtZero = cond((r) => (r(0) as number) > 0);
+    const c: CondBinding = { condition: gtZero, blockIndex: 0, anchor: null, owner, instance: owner };
+    assert.equal(condDiffersFromDom(c, ['count'], makeCtx({ count: 3 })), false);
   });
 });
 
@@ -261,8 +245,8 @@ function repeat(collection: string, instanceCount: number): RepeatBinding {
   return {
     collection, itemVar: 'item', blockIndex: 0,
     container: null, start: null,
-    owner: {} as unknown as TemplateInstance,
-    instances: Array.from({ length: instanceCount }, () => ({})) as unknown as RepeatBinding['instances'],
+    owner: makeInstance({ h: '' }),
+    instances: Array.from({ length: instanceCount }, () => makeInstance({ h: '' })),
   };
 }
 
@@ -281,27 +265,26 @@ describe('repeatDiffersFromDom', () => {
   });
 });
 
-// ── bindingsDisagreeWithDom ─────────────────────────────────────
+// ── instanceDisagreesWithDom ────────────────────────────────────
 
-describe('bindingsDisagreeWithDom', () => {
+describe('instanceDisagreesWithDom', () => {
+  const attrMeta: TemplateMeta = {
+    v: 8, h: '', a: [['data-value', ATTR_KIND_ATTRIBUTE, 0]], dp: { value: [0] }, p: ['value'],
+  };
+
   test('returns false when every binding agrees', () => {
-    const entry: PathBindings = {
-      ...emptyEntry,
-      attrs: [{ element: fakeEl({ 'data-value': '3' }), name: 'data-value', kind: ATTR_KIND_ATTRIBUTE, path: 'value' }],
-    };
-    assert.equal(bindingsDisagreeWithDom(entry, makeCtx({ value: '3' })), false);
+    const root = makeInstance(attrMeta, [fakeEl({ 'data-value': '3' })]);
+    assert.equal(instanceDisagreesWithDom(root, 'value', makeCtx({ value: '3' }, '', attrMeta)), false);
   });
 
   test('returns true when any binding disagrees', () => {
-    const entry: PathBindings = {
-      ...emptyEntry,
-      attrs: [{ element: fakeEl({ 'data-value': '' }), name: 'data-value', kind: ATTR_KIND_ATTRIBUTE, path: 'value' }],
-    };
-    assert.equal(bindingsDisagreeWithDom(entry, makeCtx({ value: '3' })), true);
+    const root = makeInstance(attrMeta, [fakeEl({ 'data-value': '' })]);
+    assert.equal(instanceDisagreesWithDom(root, 'value', makeCtx({ value: '3' }, '', attrMeta)), true);
   });
 
-  test('empty entry never disagrees', () => {
-    assert.equal(bindingsDisagreeWithDom(emptyEntry, makeCtx()), false);
+  test('empty dp never disagrees', () => {
+    const root = makeInstance({ h: '' });
+    assert.equal(instanceDisagreesWithDom(root, 'value', makeCtx()), false);
   });
 });
 
@@ -360,25 +343,22 @@ describe('warnHydrationMismatch', () => {
 // ── reportHydrationMismatch (dynamic-import entry point) ─────────
 
 describe('reportHydrationMismatch', () => {
-  function disagreeingEntry(): PathBindings {
-    return {
-      ...emptyEntry,
-      attrs: [{ element: fakeEl({ 'data-value': '' }), name: 'data-value', kind: ATTR_KIND_ATTRIBUTE, path: 'value' }],
-    };
+  const attrMeta: TemplateMeta = {
+    v: 8, h: '', a: [['data-value', ATTR_KIND_ATTRIBUTE, 0]], dp: { value: [0] }, p: ['value'],
+  };
+
+  function disagreeingRoot(): TemplateInstance {
+    return makeInstance(attrMeta, [fakeEl({ 'data-value': '' })]);
   }
 
-  function agreeingEntry(): PathBindings {
-    return {
-      ...emptyEntry,
-      attrs: [{ element: fakeEl({ 'data-value': '3' }), name: 'data-value', kind: ATTR_KIND_ATTRIBUTE, path: 'value' }],
-    };
+  function agreeingRoot(): TemplateInstance {
+    return makeInstance(attrMeta, [fakeEl({ 'data-value': '3' })]);
   }
 
   test('warns once naming the diverged path when an entry disagrees', () => {
     resetHydrationMismatchWarnings();
-    const index = new Map<string, PathBindings>([['value', disagreeingEntry()]]);
     const calls = captureWarn(() => {
-      reportHydrationMismatch('x-report', new Set(['value']), index, makeCtx({ value: '3' }));
+      reportHydrationMismatch('x-report', new Set(['value']), disagreeingRoot(), makeCtx({ value: '3' }, '', attrMeta));
     });
     assert.equal(calls.length, 1);
     assert.match(calls[0], /<x-report>/);
@@ -387,48 +367,44 @@ describe('reportHydrationMismatch', () => {
 
   test('stays silent when every recorded write agrees with the DOM', () => {
     resetHydrationMismatchWarnings();
-    const index = new Map<string, PathBindings>([['value', agreeingEntry()]]);
     const calls = captureWarn(() => {
-      reportHydrationMismatch('x-agree', new Set(['value']), index, makeCtx({ value: '3' }));
+      reportHydrationMismatch('x-agree', new Set(['value']), agreeingRoot(), makeCtx({ value: '3' }, '', attrMeta));
     });
     assert.equal(calls.length, 0);
   });
 
-  test('compact root plans report only their own real binding mismatches', () => {
+  test('flat dp plans report only their own real binding mismatches', () => {
     resetHydrationMismatchWarnings();
-    const root: TemplateInstance = {
-      ...disagreeingEntry(), container: null, nodes: [],
-    };
+    const root = disagreeingRoot();
+    const ctx = makeCtx({ value: '3' }, '', attrMeta);
     const unrelated = captureWarn(() => {
-      reportHydrationMismatch('x-compact', new Set(['other']), 'value', makeCtx({ value: '3' }), root);
+      reportHydrationMismatch('x-compact', new Set(['other']), root, ctx);
     });
     assert.deepEqual(unrelated, []);
     const mismatch = captureWarn(() => {
-      reportHydrationMismatch('x-compact', new Set(['value']), 'value', makeCtx({ value: '3' }), root);
+      reportHydrationMismatch('x-compact', new Set(['value']), root, ctx);
     });
     assert.equal(mismatch.length, 1);
     assert.match(mismatch[0], /"value"/);
-    root.attrs = agreeingEntry().attrs;
+    root.targets[0] = fakeEl({ 'data-value': '3' });
     const matching = captureWarn(() => {
-      reportHydrationMismatch('x-compact-agree', new Set(['value']), 'value', makeCtx({ value: '3' }), root);
+      reportHydrationMismatch('x-compact-agree', new Set(['value']), root, ctx);
     });
     assert.deepEqual(matching, []);
   });
 
   test('stays silent when there are no recorded writes', () => {
     resetHydrationMismatchWarnings();
-    const index = new Map<string, PathBindings>([['value', disagreeingEntry()]]);
     const calls = captureWarn(() => {
-      reportHydrationMismatch('x-empty', new Set(), index, makeCtx({ value: '3' }));
+      reportHydrationMismatch('x-empty', new Set(), disagreeingRoot(), makeCtx({ value: '3' }, '', attrMeta));
     });
     assert.equal(calls.length, 0);
   });
 
-  test('skips write paths absent from the index and reports only real divergences', () => {
+  test('skips write paths absent from dp and reports only real divergences', () => {
     resetHydrationMismatchWarnings();
-    const index = new Map<string, PathBindings>([['value', disagreeingEntry()]]);
     const calls = captureWarn(() => {
-      reportHydrationMismatch('x-mixed', new Set(['missing', 'value']), index, makeCtx({ value: '3' }));
+      reportHydrationMismatch('x-mixed', new Set(['missing', 'value']), disagreeingRoot(), makeCtx({ value: '3' }, '', attrMeta));
     });
     assert.equal(calls.length, 1);
     assert.match(calls[0], /"value"/);

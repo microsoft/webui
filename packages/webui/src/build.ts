@@ -2,6 +2,22 @@
 // Licensed under the MIT license.
 
 import { addonInstallHelp, loadBinding } from "./binding.js";
+import type { ChunkGroup } from "./chunks.js";
+
+export {
+  createAdvancedChunks,
+  createManualChunks,
+  type AdvancedChunkGroup,
+  type AdvancedChunksConfig,
+  type AdvancedChunksOptions,
+  type ChunkGroup,
+  type ChunkGroupComponent,
+  type ChunkGroupKind,
+  type ChunkGroupingOptions,
+  type ChunkGroupsInput,
+  type ManualChunkMeta,
+  type ManualChunksFunction,
+} from "./chunks.js";
 
 /** Exact source/output proof produced by the projection compiler. */
 export interface ProjectionManifest {
@@ -205,6 +221,8 @@ export interface BuildResult {
   lazyPackFiles: LazyPackFile[];
   /** Write this module and its declaration into modulesOut before bundling. */
   lazyScriptsModule?: GeneratedModule;
+  /** Bundler-agnostic route and lazy-pack component groups. */
+  chunkGroups: ChunkGroup[];
   /** Component asset and lazy-pack metafile JSON, when requested. */
   metafile?: string;
   /** Nonfatal plain-text compiler advisories. */
@@ -227,6 +245,8 @@ export interface PreparedBuild {
   readonly componentAssetFiles: string[];
   /** Projection-independent packs and their region metadata. */
   readonly lazyPackFiles: LazyPackFile[];
+  /** Projection-independent route and lazy-pack component groups for external bundlers. */
+  readonly chunkGroups: ChunkGroup[];
   /** Atomically publish compiler-generated inputs into modulesOut. */
   writeModules(): void;
   /** Consume this snapshot, validate completed proofs and serialize it. */
@@ -241,6 +261,7 @@ interface NativePreparedBuild {
   readonly lazyScriptsModule: GeneratedModule | null;
   readonly componentAssetFiles: string[];
   readonly lazyPackFiles: LazyPackFile[];
+  readonly chunkGroups: ChunkGroup[];
   writeModules(): void;
   finish(options: Pick<
     NativeBuildOptions,
@@ -288,6 +309,7 @@ export function prepareBuild(options: BuildOptions): PreparedBuild {
     get lazyScriptsModule() { return prepared.lazyScriptsModule ?? undefined; },
     get componentAssetFiles() { return prepared.componentAssetFiles; },
     get lazyPackFiles() { return prepared.lazyPackFiles; },
+    get chunkGroups() { return prepared.chunkGroups; },
     writeModules() { prepared.writeModules(); },
     finish(options = {}) {
       return prepared.finish(nativeBuildOptions(options));

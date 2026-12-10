@@ -93,6 +93,7 @@ and [State management](https://microsoft.github.io/webui/learn/state-management/
 | `$whenRendered(callback?)` | Await pending DOM updates and affected WebUI descendants (with a callback, runs only while the same connection stays active and resolves `undefined` on cancel) |
 | `<property>Changed(oldValue, newValue)` | Respond to initial and subsequent reactive property values |
 | `protected hydratedCallback()` | Run once when this component's DOM and refs are ready |
+| `$hydratedFromSSR` | Read-only boolean: `true` if initial mount hydrated SSR DOM (eager, deferred, or streamed), `false` for client-created mounts |
 
 Use `hydratedCallback()` for initial DOM work, rather than assuming
 `connectedCallback()` means hydration has finished. Use native

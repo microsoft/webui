@@ -410,7 +410,7 @@ webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--
 | `--emit-component-assets <TAGS>` | Comma-separated root component tags to compile as stable ESM inputs for the application bundler | *(none)* |
 | `--modules-out <DIR>` | Directory for generated bundler inputs: component assets, `lazy.webui.js`, and its declaration | `--out` |
 | `--component-module <TAG=SPECIFIER>` | Module that defines the custom element `TAG`, for components without a usable `.ts` or `.js` sibling. `lazy.webui.js` imports `SPECIFIER` verbatim, overriding a discovered sibling. Repeatable. | *(none)* |
-| `--metafile <PATH>` | Write the build metafile: the component asset graph in esbuild's format and a `lazyPacks` cost report. Written when the build emits component assets or lazy packs. | *(none)* |
+| `--metafile <PATH>` | Write the build metafile: the component asset graph in esbuild's format, a `lazyPacks` cost report, and bundler-agnostic `chunkGroups`. Written when the build emits component assets, lazy packs, or chunk groups. | *(none)* |
 | `--theme <VALUE>` | Design token theme to validate against: a JSON file path or npm package name. Missing required tokens fail the build. | *(none)* |
 | `--asset-file-name-template <TEMPLATE>` | Emitted filename template for Link-mode CSS files. Tokens: `[name]`, `[hash]`, `[ext]` | `[name].[ext]` |
 | `--asset-base <BASE>` | Public URL or path ending in `/` that maps to `--out`. WebUI writes base-relative paths into the protocol, packs and payloads; the handler prefixes SSR stylesheet links with it and passes it to the browser, which resolves pack and stylesheet paths against it. Module preload hints keep their paths. Hosts override it per request with the reserved state key `$webui.assetBase`, for example when the CDN host or build ID is only known at runtime. | *(none)* |
@@ -511,11 +511,13 @@ or map the component.
 
 **Build metafile:**
 
-`--metafile <PATH>` writes one JSON file when the build emits component assets
-or lazy packs. `inputs` and `outputs` describe component assets in esbuild's
-metafile format (empty objects without component assets), so bundle analyzers
-can read the file. `lazyPacks` lists every pack, sorted by path, for upload,
-service worker precaching, and size budgets in CI:
+`--metafile <PATH>` writes one JSON file when the build emits component assets,
+lazy packs, or scripted component `chunkGroups`. `inputs` and `outputs` describe
+component assets in esbuild's metafile format (empty objects without component
+assets), so bundle analyzers can read the file. `lazyPacks` lists every pack,
+sorted by path, for upload, service worker precaching, and size budgets in CI,
+and `chunkGroups` lists route and lazy-pack component groups consumable by
+`@microsoft/webui/chunks.js`:
 
 ```json
 {
@@ -1397,10 +1399,11 @@ webui build ./my-app --out ./dist --format json
 }
 ```
 
-Fields that don't apply to a diagnostic are `null`. Native browser build warnings
-and state projection warnings (`PROJ-B003`) use `"severity": "warning"` and an
-empty `chain`. The `code` is stable across
-releases. Branch on it rather than on the human-readable `message`.
+Fields that don't apply to a diagnostic are `null`. Native browser build warnings,
+state projection warnings (`PROJ-B003`), and lazy static-import defeat warnings
+(`lazy-static-import-defeat`) use `"severity": "warning"` and an empty `chain`.
+The `code` is stable across releases. Branch on it rather than on the
+human-readable `message`.
 
 ### Exit codes
 

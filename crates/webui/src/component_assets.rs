@@ -136,7 +136,7 @@ pub fn render_component_assets(
 ) -> Result<ComponentAssetGraph, WebUIError> {
     let (mut graph, metafile) = render_graph(protocol, entry, roots, emit_metafile)?;
     graph.metafile = metafile
-        .map(|metafile| metafile::render_metafile(Some(&metafile), &[]))
+        .map(|metafile| metafile::render_metafile(Some(&metafile), &[], &[]))
         .transpose()?;
     Ok(graph)
 }
@@ -481,5 +481,58 @@ mod tests {
             false,
         )
         .is_err());
+    }
+
+    #[test]
+    fn component_assets_preserve_proto_as_own_dp_key_without_touching_string_values() {
+        let mut protocol = WebUIProtocol::default();
+        protocol.set_css_strategy(webui_protocol::CssStrategy::Link);
+        protocol
+            .fragments
+            .insert("index.html".to_string(), FragmentList::default());
+        protocol
+            .fragments
+            .insert("proto-card".to_string(), FragmentList::default());
+        protocol.components.insert(
+            "proto-card".to_string(),
+            ComponentData {
+                template_json: r#"{"h":"<p>\"__proto__\":literal</p>","l":[3,1],"tx":[[[1,0],[0]]],"dp":{"__proto__":[0]},"p":[["__proto__","label"]],"v":8}"#.to_string(),
+                ..Default::default()
+            },
+        );
+        protocol.style_closures.insert(
+            "proto-card".to_string(),
+            ComponentStyleClosure {
+                component_tags: vec![],
+                style_chunks: vec![],
+            },
+        );
+
+        let graph =
+            render_component_assets(&protocol, "index.html", &["proto-card".to_string()], false)
+                .expect("render proto component asset");
+        let asset = graph
+            .files
+            .iter()
+            .find(|file| file.name.starts_with("components/proto-card."))
+            .expect("proto component module");
+
+        assert!(
+            asset.content.contains(r#""dp":{["__proto__"]:[0]}"#),
+            "dp key must use computed syntax to define an own property: {}",
+            asset.content
+        );
+        assert!(
+            asset
+                .content
+                .contains(r#""h":"<p>\"__proto__\":literal</p>""#),
+            "string literal values must remain untouched: {}",
+            asset.content
+        );
+        assert!(
+            asset.content.contains(r#""p":[["__proto__","label"]]"#),
+            "path table entries must remain plain strings: {}",
+            asset.content
+        );
     }
 }

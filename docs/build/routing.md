@@ -295,10 +295,11 @@ If a keep-alive component needs fresh data when reactivated, define a static `lo
 
 </webui-blockquote>
 
-### Preload on Hover
+### Preload on Hover and Focus
 
-Prefetch route data when a mouse hovers an internal link to reduce the wait
-after a click:
+Prefetch route data and warm destination route assets when a mouse hovers
+(`pointermove`) or keyboard focus enters (`focusin`) an internal link to avoid
+chained round trips after click or Enter:
 
 ```ts
 import { navigationCache, routePreload } from '@microsoft/webui-delivery/router.js';
@@ -306,14 +307,25 @@ import { navigationCache, routePreload } from '@microsoft/webui-delivery/router.
 router.start({ cache: navigationCache(), preload: routePreload() });
 ```
 
-Preloading applies to internal links hovered with a mouse. A ready, fresh
-result avoids another fetch on click; hovering another link cancels the previous
-preload. It is off by default, so enable it only when the navigation benefit
-justifies speculative requests.
+Preloading applies to internal links hovered with a mouse or focused via
+keyboard (skipping `download`, non-`_self` targets, `#hash` links, external
+origins, and `excludePaths`). When a speculative partial arrives, `routePreload`
+proactively warms the destination route's non-resident Link CSS at low priority
+(without applying it to the visible page), eager and idle `<if lazy>` template
+packs, and lazy route component JS modules from `loaders`, without mounting
+elements or running `static loader()`. Moving hover or focus to another link
+cancels the previous preload. It is opt-in and tree-shaken out of applications
+that do not select `routePreload()`.
+
+When serving Link-mode partials, `PartialNavigation::preload_link_header()`
+(used automatically by `webui serve`) emits a bounded `Link: <...>; rel=preload; as=style`
+HTTP header for delta route stylesheets so early preload warming can begin as
+soon as response headers arrive.
 
 For interaction-deferred apps, create the same `routePreload({ onIntent })`
-policy and call its `prepare()` method before activation. It starts one bounded
-JSON prefetch without loading the router or a stream decoder. Pass that policy
+policy and call its `prepare()` method before activation. It listens to both
+`pointermove` and `focusin`, starts one bounded JSON prefetch (and honors `Link`
+preload headers) without loading the router or a stream decoder. Pass that policy
 and a configured cache to `router.start()` to adopt the request without another
 fetch. Start framework-specific hydration from `onIntent`. WebUI Framework calls
 `wakeInteractionHydration()` from that callback; FAST uses its own hydration
@@ -568,6 +580,11 @@ export class LiveDashboard extends WebUIElement {
 ```
 
 Loaders always run on subsequent client-side navigations regardless of the `ssrFresh` setting.
+
+For component-level islands outside route `static loader()` that fetch data on
+mount, check the read-only `this.$hydratedFromSSR` flag on `WebUIElement` to
+avoid double-fetching immediately after initial SSR hydration while still
+fetching on client-created and soft-navigated mounts.
 
 <a id="client-navigation"></a>
 

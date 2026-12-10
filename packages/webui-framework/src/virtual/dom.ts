@@ -9,7 +9,7 @@
 import { dotWalk } from '../element/diff.js';
 import type { RepeatKey, TemplateInstance } from '../element/types.js';
 import { getTemplateFragment } from '../template-content.js';
-import type { TemplateBlockMeta, TemplateMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
+import type { PathSpec, TemplateBlockMeta, TemplateMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
 import {
   CONTAINER_LIST,
   CONTAINER_TABLE_BODY,
@@ -168,7 +168,7 @@ export function firstRowElement(instance: TemplateInstance): Element | null {
 
 export function extractItemKey(
   item: unknown,
-  keyPath: string | undefined,
+  keyPath: PathSpec | undefined,
   fallbackIndex: number,
 ): RepeatKey {
   if (keyPath !== undefined) {

@@ -21,28 +21,19 @@
  */
 
 import type {
-  CompiledAttrPart,
   CompiledCondition,
+  PathSpec,
   TemplateBlockMeta,
   TemplateBlockReference,
   TemplateMeta,
 } from '../template.js';
 
-/** Direct reference to character data bound to a property path. */
-export interface TextBinding {
-  node: CharacterData;
-  path?: string;
-  parts?: CompiledAttrPart[];
-  scope?: ScopeFrame;
-  /** When true, the binding renders unescaped HTML between comment anchors.
-   *  Corresponds to the triple-brace `{{{expr}}}` template syntax. */
-  raw?: boolean;
+/** Mutable ownership state for one raw HTML (`{{{...}}}`) text binding. */
+export interface RawTextState {
   /** Closing ownership anchor for a raw HTML binding. */
-  rawEnd?: Comment;
+  end: Comment;
   /** Last client-patched value, used to avoid repeat HTML parsing. */
-  rawValue?: string;
-  /** Owning instance when the raw range is part of its top-level node list. */
-  rawOwner?: TemplateInstance;
+  value?: string;
 }
 
 /** Attribute binding kind constants (matches compiled metadata). */
@@ -64,17 +55,6 @@ export function hasNativeLiveProperty(element: Element, name: string): boolean {
   return !element.localName.includes('-') && name in element;
 }
 
-/** Direct reference to an attribute binding. */
-export interface AttrBinding {
-  element: Element;
-  name: string;
-  kind: number;
-  path?: string;
-  condition?: CompiledCondition;
-  parts?: CompiledAttrPart[];
-  scope?: ScopeFrame;
-}
-
 export interface ScopeFrame {
   name: string;
   value: unknown;
@@ -86,6 +66,8 @@ export interface ScopeFrame {
 }
 
 export interface TemplateInstance {
+  /** Compiled section metadata owning this instance's binding definitions. */
+  meta: TemplateBlockMeta;
   /** Keeps an active hostless body's ordinary resource closure alive. */
   fragment?: TemplateMeta;
   scope?: ScopeFrame;
@@ -93,8 +75,14 @@ export interface TemplateInstance {
   container: (ParentNode & Node) | null;
   /** Movable block range or nodes tracked during a stylesheet-gated mount. */
   nodes: Node[];
-  texts: TextBinding[];
-  attrs: AttrBinding[];
+  /**
+   * Flat slot-table of target DOM nodes:
+   * - `0 .. meta.tx.length - 1`: `Text` (or raw start `Comment`) per text run
+   * - `meta.tx.length .. + meta.a.length - 1`: `Element` per attribute binding
+   */
+  targets: (Node | undefined)[];
+  /** Allocated only when `meta.tx` contains raw HTML (`{{{...}}}`) bindings. */
+  raws?: (RawTextState | undefined)[];
   conds: CondBinding[];
   repeats: RepeatBinding[];
   /** View-owned cleanup, including refs of removable blocks. */
@@ -102,17 +90,6 @@ export interface TemplateInstance {
   /** Direct listeners owned by this view, with shared dispatch code. */
   listeners?: TemplateEventListener[];
 }
-
-export interface PathBindingTypes {
-  texts: TextBinding;
-  attrs: AttrBinding;
-  conds: CondBinding;
-  repeats: RepeatBinding;
-}
-
-export type PathBindings = {
-  [Kind in keyof PathBindingTypes]: PathBindingTypes[Kind][];
-};
 
 /** A removable direct listener; the listener record is also its DOM callback. */
 export interface TemplateEventListener extends EventListenerObject {
@@ -125,7 +102,6 @@ export interface CondBinding {
   condition: CompiledCondition;
   blockIndex: TemplateBlockReference;
   anchor: Comment | null;
-  scope?: ScopeFrame;
   owner: TemplateInstance;
   /** Undefined is an absent SSR view not yet reconciled; null is known inactive. */
   instance: TemplateInstance | null | undefined;
@@ -134,7 +110,7 @@ export interface CondBinding {
 export type RepeatKey = string | number;
 
 export interface RepeatKeyState {
-  path: string;
+  path: PathSpec;
   warned: boolean;
   keys: RepeatKey[];
   nextKeys: RepeatKey[];
@@ -143,7 +119,7 @@ export interface RepeatKeyState {
 
 /** Repeat block tracking. */
 export interface RepeatBinding {
-  collection: string;
+  collection: PathSpec;
   itemVar: string;
   blockIndex: TemplateBlockReference;
   container: (ParentNode & Node) | null;
@@ -168,8 +144,8 @@ export interface RepeatBinding {
  * WebUIElement class.
  */
 export interface RepeatHost {
-  $resolveValue(path: string, scope?: ScopeFrame): unknown;
-  $hasStateRoot(path: string, scope?: ScopeFrame): boolean;
+  $resolveValue(path: PathSpec, scope?: ScopeFrame): unknown;
+  $hasStateRoot(path: PathSpec, scope?: ScopeFrame): boolean;
   /** Create, wire, and perform the first binding pass while detached. */
   $createBlockInstance(
     blockIndex: TemplateBlockReference,

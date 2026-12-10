@@ -39,6 +39,8 @@ pub struct JsBuildResult {
     /// Generated `lazy.webui.js` and its `lazy.webui.d.ts`, present when the
     /// build has lazy regions.
     pub lazy_scripts_module: Option<JsGeneratedModule>,
+    /// Bundler-agnostic route and lazy-pack component chunk groups.
+    pub chunk_groups: Vec<JsChunkGroup>,
     /// Build metafile JSON when requested and the build emits component assets
     /// or lazy packs.
     pub metafile: Option<String>,
@@ -95,6 +97,35 @@ pub struct JsGeneratedDeclaration {
     pub file_name: String,
     /// TypeScript declaration source.
     pub content: String,
+}
+
+/// One scripted component module belonging to a [`JsChunkGroup`].
+#[napi(object)]
+pub struct JsChunkGroupComponent {
+    /// Custom element tag name.
+    pub tag: String,
+    /// Portable specifier relative to `modulesOut` (or `appDir`), or explicit
+    /// `componentModules` override specifier.
+    pub module: String,
+    /// Canonical local filesystem path using `/` separators, when local.
+    pub file: Option<String>,
+}
+
+/// One bundler-agnostic group of co-loaded WebUI component modules.
+#[napi(object)]
+pub struct JsChunkGroup {
+    /// Stable, unique, filesystem-safe group name.
+    pub name: String,
+    /// Delivery boundary category: `"entry"`, `"route"`, `"shared"`, `"lazy"`, or `"lazy-shared"`.
+    pub kind: String,
+    /// Delivery roots consuming this group (`"entry:..."`, `"route:..."`, `"lazy:..."`).
+    pub consumers: Vec<String>,
+    /// Route paths consuming this group, when any.
+    pub routes: Vec<String>,
+    /// Lazy region identities consuming this group, when any.
+    pub regions: Vec<String>,
+    /// Scripted component modules belonging to this group.
+    pub components: Vec<JsChunkGroupComponent>,
 }
 
 /// Inline projection manifest transported through N-API.

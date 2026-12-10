@@ -575,8 +575,8 @@ function markHydrated(el: object): void {
   target['$hydrated'] = true;
   target['$ready'] = true;
   target['$root'] = {
-    texts: [],
-    attrs: [],
+    meta: { h: '' },
+    targets: [],
     conds: [],
     repeats: [],
     nodes: [],

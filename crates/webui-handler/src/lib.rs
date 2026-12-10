@@ -32,7 +32,19 @@ pub use response_writer::{
     append_attribute_to_bytes, append_attribute_to_string, append_boolean_attribute_to_bytes,
     append_boolean_attribute_to_string, append_component_style_link_to_string,
 };
+#[cfg(test)]
+extern crate self as webui_handler;
+
 pub use route_handler::Protocol;
+#[doc(hidden)]
+pub use webui_state::__derive::WebUIStateFacade;
+pub use webui_state::__derive::WebUIStateHandler as WebUIState;
+#[doc(hidden)]
+pub use webui_state::serde_json_preserves_order;
+pub use webui_state::{
+    with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, StateArrayRef, StateKind,
+    StateObject, StateObjectRef, StateRef, StateSeq, StateSource, TapeError,
+};
 
 /// Minimal HTML escaper for the 6 XSS-critical characters
 /// (`& < > " ' /`). Returns `Cow::Borrowed` when no escaping is
@@ -56,7 +68,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
-use std::fmt::{self, Write as _};
+use std::fmt;
+#[cfg(test)]
+use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, LazyLock};
 use streaming::{
@@ -71,12 +85,12 @@ pub use streaming::{
     MAX_BOUNDARY_OCCURRENCES, MAX_CONTINUATION_DEPTH, MAX_KEYED_INSTANCES, MAX_SPAN_NESTING,
 };
 use thiserror::Error;
-use webui_expressions::{evaluate_with_resolver, ExpressionError};
+use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
 use webui_protocol::{
     web_ui_fragment::Fragment, ComponentAssetStylePreload, ComponentWorkPolicy, FragmentList,
     InitialStateStrategy, StateProjectionMode, WebUIFragment, WebUIProtocol,
 };
-use webui_state::find_value_by_dotted_path_ref;
+use webui_state::find_in_state_ref;
 
 /// Error types for the WebUI handler.
 #[derive(Debug, Error)]
@@ -314,7 +328,7 @@ pub trait ResponseWriter {
 /// of the current full-state projection. The browser merges the emitted delta
 /// over that exact prior range state.
 struct StateWithoutSelectedKeys<'a> {
-    value: &'a Value,
+    value: StateRef<'a>,
     keys: KeyView<'a>,
 }
 
@@ -323,14 +337,20 @@ impl Serialize for StateWithoutSelectedKeys<'_> {
     where
         S: serde::Serializer,
     {
-        let Value::Object(map) = self.value else {
+        let Some(obj) = self.value.as_object() else {
             return serializer.serialize_map(Some(0))?.end();
         };
         let mut out = serializer.serialize_map(None)?;
-        for (key, value) in map {
-            if key != STATE_INJECT_KEY && !self.keys.contains(key) {
-                out.serialize_entry(key, value)?;
+        let mut error: Option<S::Error> = None;
+        obj.for_each_entry(&mut |key, value| {
+            if error.is_none() && key != STATE_INJECT_KEY && !self.keys.contains(key) {
+                if let Err(err) = out.serialize_entry(key, &value) {
+                    error = Some(err);
+                }
             }
+        });
+        if let Some(err) = error {
+            return Err(err);
         }
         out.end()
     }
@@ -426,22 +446,31 @@ impl<'state> StateInject<'state> {
     ///
     /// Returns [`HandlerError::InvalidState`] when `assetBase` is present but
     /// is not a string or fails [`webui_protocol::validate_asset_base`].
-    pub(crate) fn resolve(state: &'state Value) -> Result<Self> {
-        let Some(Value::Object(map)) = state.get(STATE_INJECT_KEY) else {
+    pub(crate) fn resolve(state: StateRef<'state>) -> Result<Self> {
+        let Some(root) = state.as_object() else {
+            return Ok(Self::default());
+        };
+        if !root.has_webui_key() {
+            return Ok(Self::default());
+        }
+        let Some(map) = root.get(STATE_INJECT_KEY).and_then(StateRef::as_object) else {
             return Ok(Self::default());
         };
         let field = |name: &str| {
             map.get(name)
-                .and_then(Value::as_str)
+                .and_then(StateRef::as_str)
                 .filter(|html| !html.is_empty())
         };
         let asset_base = match map.get(ASSET_BASE_MEMBER) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(base)) => {
-                webui_protocol::validate_asset_base(base).map_err(invalid_asset_base_state)?;
-                Some(base.as_str())
-            }
-            Some(other) => return Err(asset_base_not_a_string(other)),
+            None => None,
+            Some(val) => match val.kind() {
+                StateKind::Null => None,
+                StateKind::Str(base) => {
+                    webui_protocol::validate_asset_base(base).map_err(invalid_asset_base_state)?;
+                    Some(base)
+                }
+                _ => return Err(asset_base_not_a_string(val)),
+            },
         };
         Ok(Self {
             head_end: field("headEnd"),
@@ -473,11 +502,11 @@ fn invalid_asset_base_state(error: webui_protocol::AssetBaseError) -> HandlerErr
 
 #[cold]
 #[inline(never)]
-fn asset_base_not_a_string(value: &Value) -> HandlerError {
-    let kind = match value {
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::Array(_) => "an array",
+fn asset_base_not_a_string(value: StateRef<'_>) -> HandlerError {
+    let kind = match value.kind() {
+        StateKind::Bool(_) => "a boolean",
+        StateKind::Int(_) | StateKind::Uint(_) | StateKind::Float(_) => "a number",
+        StateKind::Array(_) => "an array",
         _ => "an object",
     };
     HandlerError::InvalidState(format!(
@@ -615,7 +644,7 @@ fn prepared_shadow_style_slot(styles: &[PreparedShadowStyle], index: u32) -> Opt
 
 struct LoopBinding<'protocol, 'state> {
     name: &'protocol str,
-    value: &'state Value,
+    value: StateRef<'state>,
 }
 
 #[derive(Clone, Copy)]
@@ -685,13 +714,13 @@ pub(crate) type RouteChildren<'protocol> = Cow<'protocol, [webui_protocol::WebUi
 
 #[derive(Default)]
 struct BorrowedScope<'protocol, 'state> {
-    inline: [Option<(&'protocol str, &'state Value)>; INLINE_SCOPE_SLOTS],
+    inline: [Option<(&'protocol str, StateRef<'state>)>; INLINE_SCOPE_SLOTS],
     inline_len: usize,
-    overflow: Vec<(&'protocol str, &'state Value)>,
+    overflow: Vec<(&'protocol str, StateRef<'state>)>,
 }
 
 impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
-    fn get(&self, name: &str) -> Option<&'state Value> {
+    fn get(&self, name: &str) -> Option<StateRef<'state>> {
         if self.inline_len == 0 {
             return None;
         }
@@ -710,7 +739,11 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
             .find_map(|(entry_name, value)| (*entry_name == name).then_some(*value))
     }
 
-    fn insert(&mut self, name: &'protocol str, value: &'state Value) -> Option<&'state Value> {
+    fn insert(
+        &mut self,
+        name: &'protocol str,
+        value: StateRef<'state>,
+    ) -> Option<StateRef<'state>> {
         for (entry_name, current) in self.inline[..self.inline_len].iter_mut().flatten() {
             if *entry_name == name {
                 return Some(std::mem::replace(current, value));
@@ -730,7 +763,7 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
         None
     }
 
-    fn remove(&mut self, name: &str) -> Option<&'state Value> {
+    fn remove(&mut self, name: &str) -> Option<StateRef<'state>> {
         if let Some(index) = self.inline[..self.inline_len].iter().position(|entry| {
             entry
                 .as_ref()
@@ -762,10 +795,10 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
 
     fn clone_into_owned(&self, target: &mut ScopeMap) {
         for (name, value) in self.inline[..self.inline_len].iter().flatten() {
-            target.insert((*name).to_owned(), (*value).clone());
+            target.insert((*name).to_owned(), value.to_value());
         }
         for (name, value) in &self.overflow {
-            target.insert((*name).to_owned(), (*value).clone());
+            target.insert((*name).to_owned(), value.to_value());
         }
     }
 }
@@ -1121,7 +1154,14 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Hrefs behind `component_asset_style_links`, written individually when
     /// an asset base prefixes them.
     pub(crate) component_asset_style_hrefs: &'protocol [String],
-    pub(crate) state: &'state Value,
+    pub(crate) state: StateRef<'state>,
+    /// Original root `&serde_json::Value` when the caller rendered directly
+    /// from a `serde_json::Value`, allowing legacy `&Value` plugin hooks to
+    /// borrow without cloning.
+    pub(crate) root_json_value: Option<&'state Value>,
+    /// Lazily materialized owned `Value` shared across nested routes when a
+    /// legacy `HandlerPlugin` only implements `write_route_component_state(&Value)`.
+    pub(crate) materialized_route_state: OnceCell<Value>,
     pub(crate) writer: &'output mut dyn ResponseWriter,
     pub(crate) local_vars: ScopeMap,
     /// Component-local values that still point into immutable request state.
@@ -1536,13 +1576,13 @@ fn recycle_borrowed_scope<'protocol, 'state>(
 
 pub(crate) enum WebUiBootstrapState<'a> {
     Complete {
-        value: &'a Value,
+        value: StateRef<'a>,
         selection: StateSelection<'a>,
         reads: Option<hydration_reads::ReadSelection<'a>>,
     },
     Reference {
         record_sequence: usize,
-        value: &'a Value,
+        value: StateRef<'a>,
         delta: Option<StateSelection<'a>>,
     },
 }
@@ -1640,11 +1680,6 @@ impl ScalarBuffer {
             len: 0,
         }
     }
-
-    #[inline]
-    fn as_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.buf[..self.len]).ok()
-    }
 }
 
 impl fmt::Write for ScalarBuffer {
@@ -1665,30 +1700,21 @@ impl fmt::Write for ScalarBuffer {
 /// this bypasses both the `Value::to_string` allocation and the `encode_safe`
 /// scan that the generic display path performs. Returns `None` when `value` is
 /// a string, array, or object, leaving those to the caller's fallback.
-fn format_plain_json_scalar<'buf>(
+#[inline]
+pub(crate) fn format_plain_json_scalar<'buf>(
     buffer: &'buf mut ScalarBuffer,
-    value: &Value,
+    value: StateRef<'_>,
 ) -> Option<&'buf str> {
-    match value {
-        Value::Bool(true) => Some("true"),
-        Value::Bool(false) => Some("false"),
-        Value::Null => Some("null"),
-        Value::Number(number) => {
-            // `Display for Number` is the same serializer `Value::to_string`
-            // drives, so the bytes are identical to the allocating path.
-            write!(buffer, "{number}").ok()?;
-            buffer.as_str()
-        }
-        _ => None,
-    }
+    value.format_plain_scalar(&mut buffer.buf)
 }
 
 /// Write a JSON scalar straight to the sink, skipping escaping and allocation.
 ///
 /// Returns `false` when `value` needs the caller's allocating fallback.
-fn write_plain_json_scalar(writer: &mut dyn ResponseWriter, value: &Value) -> Result<bool> {
+#[inline]
+fn write_plain_json_scalar(writer: &mut dyn ResponseWriter, value: StateRef<'_>) -> Result<bool> {
     let mut buffer = ScalarBuffer::new();
-    match format_plain_json_scalar(&mut buffer, value) {
+    match value.format_plain_scalar(&mut buffer.buf) {
         Some(rendered) => {
             writer.write(rendered)?;
             Ok(true)
@@ -1816,7 +1842,7 @@ where
 /// entries with binary-search membership for compact states. Non-object states
 /// carry nothing hydratable and serialize as an empty object.
 struct ProjectedState<'a> {
-    value: &'a Value,
+    value: StateRef<'a>,
     keys: KeyView<'a>,
 }
 
@@ -1825,51 +1851,52 @@ impl Serialize for ProjectedState<'_> {
     where
         S: serde::Serializer,
     {
-        let Value::Object(map) = self.value else {
+        let Some(obj) = self.value.as_object() else {
             return serializer.serialize_map(Some(0))?.end();
         };
 
         let mut out = serializer.serialize_map(None)?;
-        if self.keys.len() < map.len() {
-            let mut previous = None;
-            for key in self.keys.iter() {
-                if key == STATE_INJECT_KEY {
-                    continue;
+        if let Some(map) = obj.as_json_map() {
+            if self.keys.len() < map.len() {
+                let mut previous = None;
+                for key in self.keys.iter() {
+                    if key == STATE_INJECT_KEY || previous == Some(key) {
+                        continue;
+                    }
+                    previous = Some(key);
+                    if let Some(value) = map.get(key) {
+                        out.serialize_entry(key, value)?;
+                    }
                 }
-                if previous == Some(key) {
-                    continue;
-                }
-                previous = Some(key);
-                if let Some(value) = map.get(key) {
-                    out.serialize_entry(key, value)?;
+            } else {
+                for (key, value) in map {
+                    if key == STATE_INJECT_KEY {
+                        continue;
+                    }
+                    if self.keys.contains(key.as_str()) {
+                        out.serialize_entry(key, value)?;
+                    }
                 }
             }
-        } else {
-            for (key, value) in map {
-                if key == STATE_INJECT_KEY {
-                    continue;
-                }
-                if self.keys.contains(key.as_str()) {
-                    out.serialize_entry(key, value)?;
-                }
+            return out.end();
+        }
+
+        // For derived structs and other StateObjects, keys are sorted and O(1) lookup
+        // produces exact deterministic sorted key order while touching only projected fields.
+        let mut previous = None;
+        for key in self.keys.iter() {
+            if key == STATE_INJECT_KEY || previous == Some(key) {
+                continue;
+            }
+            previous = Some(key);
+            if let Some(value) = obj.get(key) {
+                out.serialize_entry(key, &value)?;
             }
         }
         out.end()
     }
 }
 
-/// Write the SSR `state` into the bootstrap block according to the protocol's
-/// build-time selection and escape it for safe embedding in a `<script>`.
-///
-/// [`ProjectedState`] serializes only the allowlisted keys, so for the typical
-/// payload — a large state with a small hydratable surface — serde ever only
-/// touches the projected subset. Serialization reuses the proven
-/// [`write_script_safe_json`] path (serde's fast `Vec<u8>` target plus a single
-/// SIMD-accelerated `</` escape pass), which matches the pre-projection cost
-/// when every key is hydratable and collapses to a few bytes when it is not.
-/// Buffering the projected bytes and escaping once is measurably faster than
-/// streaming through a per-token `io::Write` adapter, and the projected buffer
-/// is tiny in the common case.
 /// Serialize a state object with the reserved [`STATE_INJECT_KEY`] entry
 /// omitted.
 ///
@@ -1879,7 +1906,7 @@ impl Serialize for ProjectedState<'_> {
 /// inject channel to client code. Filtering happens during serialization so
 /// the state tree is never cloned.
 struct StateWithoutReservedKey<'a> {
-    value: &'a Value,
+    value: StateRef<'a>,
 }
 
 impl Serialize for StateWithoutReservedKey<'_> {
@@ -1887,39 +1914,157 @@ impl Serialize for StateWithoutReservedKey<'_> {
     where
         S: serde::Serializer,
     {
-        let Value::Object(map) = self.value else {
+        let Some(obj) = self.value.as_object() else {
             return self.value.serialize(serializer);
         };
-        let mut out = serializer.serialize_map(Some(map.len().saturating_sub(1)))?;
-        for (key, value) in map {
-            if key == STATE_INJECT_KEY {
-                continue;
+        if let Some(map) = obj.as_json_map() {
+            let mut out = serializer.serialize_map(Some(map.len().saturating_sub(1)))?;
+            for (key, value) in map {
+                if key != STATE_INJECT_KEY {
+                    out.serialize_entry(key, value)?;
+                }
             }
-            out.serialize_entry(key, value)?;
+            return out.end();
+        }
+        let mut out = serializer.serialize_map(Some(obj.len().saturating_sub(1)))?;
+        let mut error: Option<S::Error> = None;
+        obj.for_each_entry(&mut |key, value| {
+            if error.is_none() && key != STATE_INJECT_KEY {
+                if let Err(err) = out.serialize_entry(key, &value) {
+                    error = Some(err);
+                }
+            }
+        });
+        if let Some(err) = error {
+            return Err(err);
         }
         out.end()
     }
 }
 
+#[inline]
+fn write_json_key_colon(
+    writer: &mut dyn ResponseWriter,
+    scratch: &mut Vec<u8>,
+    key: &str,
+) -> Result<()> {
+    if key
+        .bytes()
+        .all(|b| b >= 0x20 && b != b'"' && b != b'\\' && b != b'<')
+    {
+        writer.write("\"")?;
+        writer.write(key)?;
+        writer.write("\":")
+    } else {
+        write_script_safe_json(writer, scratch, key)?;
+        writer.write(":")
+    }
+}
+
+fn write_tape_full_object(
+    writer: &mut dyn ResponseWriter,
+    scratch: &mut Vec<u8>,
+    obj: StateObjectRef<'_>,
+) -> Result<()> {
+    if !obj.has_webui_key() {
+        if let Some(raw) = obj.compact_raw_json() {
+            return write_script_safe_json_str(writer, raw);
+        }
+    }
+    writer.write("{")?;
+    let mut first = true;
+    let mut result = Ok(());
+    obj.for_each_tape_entry(&mut |key, raw_opt, val| {
+        if result.is_err() || key == STATE_INJECT_KEY {
+            return;
+        }
+        result = (|| {
+            if !first {
+                writer.write(",")?;
+            }
+            first = false;
+            write_json_key_colon(writer, scratch, key)?;
+            if let Some(raw) = raw_opt {
+                write_script_safe_json_str(writer, raw)
+            } else {
+                write_script_safe_json(writer, scratch, &val)
+            }
+        })();
+    });
+    result?;
+    writer.write("}")
+}
+
+fn write_tape_projected_object(
+    writer: &mut dyn ResponseWriter,
+    scratch: &mut Vec<u8>,
+    obj: StateObjectRef<'_>,
+    keys: KeyView<'_>,
+) -> Result<()> {
+    writer.write("{")?;
+    let mut first = true;
+    let mut previous = None;
+    for key in keys.iter() {
+        if key == STATE_INJECT_KEY || previous == Some(key) {
+            continue;
+        }
+        previous = Some(key);
+        if let Some((val, raw_opt)) = obj.get_with_raw(key) {
+            if !first {
+                writer.write(",")?;
+            }
+            first = false;
+            write_json_key_colon(writer, scratch, key)?;
+            if let Some(raw) = raw_opt {
+                write_script_safe_json_str(writer, raw)?;
+            } else {
+                write_script_safe_json(writer, scratch, &val)?;
+            }
+        }
+    }
+    writer.write("}")
+}
+
 /// Write the complete state, stripping the reserved inject key when present.
 ///
-/// The membership test is a single map lookup and the common case — no
-/// reserved key — takes the original zero-overhead path unchanged.
+/// The membership test is a single map lookup (or O(1) flag check on `JsonTape`)
+/// and the common case — no reserved key — takes the fast zero-overhead path.
 fn write_full_state(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
-    state: &Value,
+    state: StateRef<'_>,
 ) -> Result<()> {
-    if matches!(state, Value::Object(map) if map.contains_key(STATE_INJECT_KEY)) {
-        return write_script_safe_json(writer, scratch, &StateWithoutReservedKey { value: state });
+    if let Some(obj) = state.as_object() {
+        if obj.is_tape() {
+            return write_tape_full_object(writer, scratch, obj);
+        }
+        if let Some(map) = obj.as_json_map() {
+            if map.contains_key(STATE_INJECT_KEY) {
+                return write_script_safe_json(
+                    writer,
+                    scratch,
+                    &StateWithoutReservedKey { value: state },
+                );
+            }
+            return write_script_safe_json(writer, scratch, map);
+        }
+        if obj.has_webui_key() {
+            return write_script_safe_json(
+                writer,
+                scratch,
+                &StateWithoutReservedKey { value: state },
+            );
+        }
+    } else if let Some(raw) = state.compact_raw_json() {
+        return write_script_safe_json_str(writer, raw);
     }
-    write_script_safe_json(writer, scratch, state)
+    write_script_safe_json(writer, scratch, &state)
 }
 
 pub(crate) fn write_selected_state(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
-    state: &Value,
+    state: StateRef<'_>,
     selection: &StateSelection<'_>,
 ) -> Result<()> {
     let keys = match selection {
@@ -1951,11 +2096,16 @@ pub(crate) fn write_selected_state(
             .all(|(left, right)| left <= right),
         "hydration keys must be sorted for binary-search projection"
     );
-    if let Value::Object(map) = state {
-        let selects_entire_map =
-            keys.len() == map.len() && keys.iter().eq(map.keys().map(String::as_str));
-        if selects_entire_map {
-            return write_full_state(writer, scratch, state);
+    if let Some(obj) = state.as_object() {
+        if obj.is_tape() {
+            return write_tape_projected_object(writer, scratch, obj, keys);
+        }
+        if let Some(map) = obj.as_json_map() {
+            let selects_entire_map =
+                keys.len() == map.len() && keys.iter().eq(map.keys().map(String::as_str));
+            if selects_entire_map {
+                return write_full_state(writer, scratch, state);
+            }
         }
     }
     write_script_safe_json(writer, scratch, &ProjectedState { value: state, keys })
@@ -2449,8 +2599,8 @@ fn resolve_value_from_sources<'ctx, 'state>(
     loop_vars: &'ctx [LoopBinding<'_, 'state>],
     visible_loop_scope: VisibleLoopScope,
     local_values: LocalValueSources<'ctx, '_, 'state>,
-    state: &'state Value,
-) -> Option<Cow<'ctx, Value>>
+    state: StateRef<'state>,
+) -> Option<StateRef<'ctx>>
 where
     'state: 'ctx,
 {
@@ -2460,41 +2610,40 @@ where
     {
         let name = binding.name;
         if path.len() == name.len() && path == name {
-            return Some(Cow::Borrowed(binding.value));
+            return Some(binding.value);
         }
         if path.len() > name.len()
             && path.as_bytes().get(name.len()) == Some(&b'.')
             && path.starts_with(name)
         {
-            if let Some(value) =
-                find_value_by_dotted_path_ref(&path[name.len() + 1..], binding.value)
-            {
+            if let Some(value) = find_in_state_ref(&path[name.len() + 1..], binding.value) {
                 return Some(value);
             }
-            return find_value_by_dotted_path_ref(path, state);
+            return find_in_state_ref(path, state);
         }
     }
 
     if let Some(first_part) = path.split('.').next() {
         if let Some(local_value) = local_values.borrowed.get(first_part) {
             if first_part.len() == path.len() {
-                return Some(Cow::Borrowed(local_value));
+                return Some(local_value);
             }
             let remaining = &path[first_part.len() + 1..];
-            if let Some(value) = find_value_by_dotted_path_ref(remaining, local_value) {
+            if let Some(value) = find_in_state_ref(remaining, local_value) {
                 return Some(value);
             }
-            return find_value_by_dotted_path_ref(path, state);
+            return find_in_state_ref(path, state);
         }
         if let Some(local_value) = local_values.owned.get(first_part) {
+            let local_ref = StateRef::from_json_value(local_value);
             if first_part.len() == path.len() {
-                return Some(Cow::Borrowed(local_value));
+                return Some(local_ref);
             }
             let remaining = &path[first_part.len() + 1..];
-            if let Some(value) = find_value_by_dotted_path_ref(remaining, local_value) {
+            if let Some(value) = find_in_state_ref(remaining, local_ref) {
                 return Some(value);
             }
-            return find_value_by_dotted_path_ref(path, state);
+            return find_in_state_ref(path, state);
         }
 
         for binding in loop_vars[visible_loop_scope.start..visible_loop_scope.end]
@@ -2505,17 +2654,17 @@ where
                 continue;
             }
             if first_part.len() == path.len() {
-                return Some(Cow::Borrowed(binding.value));
+                return Some(binding.value);
             }
             let remaining = &path[first_part.len() + 1..];
-            if let Some(value) = find_value_by_dotted_path_ref(remaining, binding.value) {
+            if let Some(value) = find_in_state_ref(remaining, binding.value) {
                 return Some(value);
             }
-            return find_value_by_dotted_path_ref(path, state);
+            return find_in_state_ref(path, state);
         }
     }
 
-    find_value_by_dotted_path_ref(path, state)
+    find_in_state_ref(path, state)
 }
 
 fn resolve_borrowed_collection<'state>(
@@ -2523,8 +2672,8 @@ fn resolve_borrowed_collection<'state>(
     loop_vars: &[LoopBinding<'_, 'state>],
     visible_loop_scope: VisibleLoopScope,
     local_values: LocalValueSources<'_, '_, 'state>,
-    state: &'state Value,
-) -> Option<&'state [Value]> {
+    state: StateRef<'state>,
+) -> Option<StateArrayRef<'state>> {
     let first_part = path.split('.').next()?;
     if let Some(binding) = loop_vars
         .get(visible_loop_scope.start..visible_loop_scope.end)
@@ -2532,32 +2681,31 @@ fn resolve_borrowed_collection<'state>(
         .filter(|binding| binding.name == first_part)
     {
         if first_part.len() == path.len() {
-            return binding.value.as_array().map(Vec::as_slice);
+            return binding.value.as_array();
         }
         let remaining = &path[first_part.len() + 1..];
-        return match find_value_by_dotted_path_ref(remaining, binding.value) {
-            Some(Cow::Borrowed(value)) => value.as_array().map(Vec::as_slice),
-            Some(Cow::Owned(_)) => None,
+        return match find_in_state_ref(remaining, binding.value) {
+            Some(value) => value.as_array(),
             None => borrowed_state_array(path, state),
         };
     }
     if let Some(local_value) = local_values.borrowed.get(first_part) {
         let local_match = if first_part.len() == path.len() {
-            Some(Cow::Borrowed(local_value))
+            Some(local_value)
         } else {
-            find_value_by_dotted_path_ref(&path[first_part.len() + 1..], local_value)
+            find_in_state_ref(&path[first_part.len() + 1..], local_value)
         };
         return match local_match {
-            Some(Cow::Borrowed(value)) => value.as_array().map(Vec::as_slice),
-            Some(Cow::Owned(_)) => None,
+            Some(value) => value.as_array(),
             None => borrowed_state_array(path, state),
         };
     }
     if let Some(local_value) = local_values.owned.get(first_part) {
+        let local_ref = StateRef::from_json_value(local_value);
         let local_match = if first_part.len() == path.len() {
-            Some(Cow::Borrowed(local_value))
+            Some(local_ref)
         } else {
-            find_value_by_dotted_path_ref(&path[first_part.len() + 1..], local_value)
+            find_in_state_ref(&path[first_part.len() + 1..], local_ref)
         };
         if local_match.is_some() {
             return None;
@@ -2573,12 +2721,11 @@ fn resolve_borrowed_collection<'state>(
             continue;
         }
         if first_part.len() == path.len() {
-            return binding.value.as_array().map(Vec::as_slice);
+            return binding.value.as_array();
         }
         let remaining = &path[first_part.len() + 1..];
-        return match find_value_by_dotted_path_ref(remaining, binding.value) {
-            Some(Cow::Borrowed(value)) => value.as_array().map(Vec::as_slice),
-            Some(Cow::Owned(_)) => None,
+        return match find_in_state_ref(remaining, binding.value) {
+            Some(value) => value.as_array(),
             None => borrowed_state_array(path, state),
         };
     }
@@ -2591,8 +2738,8 @@ fn resolve_state_backed_value<'state>(
     loop_vars: &[LoopBinding<'_, 'state>],
     visible_loop_scope: VisibleLoopScope,
     local_values: LocalValueSources<'_, '_, 'state>,
-    state: &'state Value,
-) -> Option<&'state Value> {
+    state: StateRef<'state>,
+) -> Option<StateRef<'state>> {
     let first_part = path.split('.').next()?;
     if let Some(binding) = loop_vars
         .get(visible_loop_scope.start..visible_loop_scope.end)
@@ -2603,29 +2750,28 @@ fn resolve_state_backed_value<'state>(
             return Some(binding.value);
         }
         let remaining = &path[first_part.len() + 1..];
-        return match find_value_by_dotted_path_ref(remaining, binding.value) {
-            Some(Cow::Borrowed(value)) => Some(value),
-            Some(Cow::Owned(_)) => None,
-            None => borrowed_state_value(path, state),
+        return match find_in_state_ref(remaining, binding.value) {
+            Some(value) => Some(value),
+            None => find_in_state_ref(path, state),
         };
     }
     if let Some(local_value) = local_values.borrowed.get(first_part) {
         if first_part.len() == path.len() {
             return Some(local_value);
         }
-        return match find_value_by_dotted_path_ref(&path[first_part.len() + 1..], local_value) {
-            Some(Cow::Borrowed(value)) => Some(value),
-            Some(Cow::Owned(_)) => None,
-            None => borrowed_state_value(path, state),
+        return match find_in_state_ref(&path[first_part.len() + 1..], local_value) {
+            Some(value) => Some(value),
+            None => find_in_state_ref(path, state),
         };
     }
     if let Some(local_value) = local_values.owned.get(first_part) {
         if first_part.len() == path.len() {
             return None;
         }
-        return match find_value_by_dotted_path_ref(&path[first_part.len() + 1..], local_value) {
+        let local_ref = StateRef::from_json_value(local_value);
+        return match find_in_state_ref(&path[first_part.len() + 1..], local_ref) {
             Some(_) => None,
-            None => borrowed_state_value(path, state),
+            None => find_in_state_ref(path, state),
         };
     }
 
@@ -2640,28 +2786,21 @@ fn resolve_state_backed_value<'state>(
             return Some(binding.value);
         }
         let remaining = &path[first_part.len() + 1..];
-        return match find_value_by_dotted_path_ref(remaining, binding.value) {
-            Some(Cow::Borrowed(value)) => Some(value),
-            Some(Cow::Owned(_)) => None,
-            None => borrowed_state_value(path, state),
+        return match find_in_state_ref(remaining, binding.value) {
+            Some(value) => Some(value),
+            None => find_in_state_ref(path, state),
         };
     }
 
-    borrowed_state_value(path, state)
+    find_in_state_ref(path, state)
 }
 
-fn borrowed_state_value<'state>(path: &str, state: &'state Value) -> Option<&'state Value> {
-    match find_value_by_dotted_path_ref(path, state) {
-        Some(Cow::Borrowed(value)) => Some(value),
-        Some(Cow::Owned(_)) | None => None,
-    }
-}
-
-fn borrowed_state_array<'state>(path: &str, state: &'state Value) -> Option<&'state [Value]> {
-    match find_value_by_dotted_path_ref(path, state)? {
-        Cow::Borrowed(value) => value.as_array().map(Vec::as_slice),
-        Cow::Owned(_) => None,
-    }
+#[inline]
+fn borrowed_state_array<'state>(
+    path: &str,
+    state: StateRef<'state>,
+) -> Option<StateArrayRef<'state>> {
+    find_in_state_ref(path, state)?.as_array()
 }
 
 impl WebUIHandler {
@@ -2924,7 +3063,12 @@ impl WebUIHandler {
                 context.writer.write("<")?;
                 context.writer.write(comp)?;
                 if let Some(p) = &context.plugin {
-                    p.write_route_component_state(context.state, context.writer)?;
+                    plugin::dispatch_route_component_state(
+                        p.as_ref(),
+                        (context.state, context.root_json_value),
+                        &context.materialized_route_state,
+                        context.writer,
+                    )?;
                 }
                 write_interaction_marker(comp, context)?;
                 prepare_generated_streaming_root(comp, context)?;
@@ -3491,7 +3635,12 @@ impl WebUIHandler {
                 context.writer.write("<")?;
                 context.writer.write(&route_frag.fragment_id)?;
                 if let Some(p) = &context.plugin {
-                    p.write_route_component_state(context.state, context.writer)?;
+                    plugin::dispatch_route_component_state(
+                        p.as_ref(),
+                        (context.state, context.root_json_value),
+                        &context.materialized_route_state,
+                        context.writer,
+                    )?;
                 }
                 write_interaction_marker(&route_frag.fragment_id, context)?;
                 prepare_generated_streaming_root(&route_frag.fragment_id, context)?;
@@ -3723,7 +3872,7 @@ impl WebUIHandler {
             },
             context.state,
         )
-        .map(Cow::into_owned)
+        .map(StateRef::to_value)
     }
 
     /// Evaluate a condition expression against the current context.
@@ -3744,7 +3893,7 @@ impl WebUIHandler {
             borrowed: &context.local_borrowed_vars,
         };
         let state = context.state;
-        match evaluate_with_resolver(condition, |path| {
+        match evaluate_with_state_resolver(condition, |path| {
             resolve_value_from_sources(path, loop_vars, visible_loop_scope, local_values, state)
         }) {
             Ok(result) => Ok(result),
@@ -3793,7 +3942,7 @@ impl WebUIHandler {
         &self,
         for_loop: &'protocol webui_protocol::WebUIFragmentFor,
         target: Option<usize>,
-        items: &'state [Value],
+        items: StateArrayRef<'state>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
         if let Some(plugin) = &mut context.plugin {
@@ -3804,24 +3953,28 @@ impl WebUIHandler {
         let saved_value = context.local_vars.remove(item_name);
         let saved_borrowed_value = context.local_borrowed_vars.remove(item_name);
         let saved_scope = context.visible_loop_scope;
-        for (index, item) in items.iter().enumerate() {
-            if let Some(plugin) = &mut context.plugin {
-                plugin.on_repeat_item_start(index, context.writer)?;
-                plugin.push_scope();
+        if let Some(slice) = items.as_json_slice() {
+            for (index, item) in slice.iter().enumerate() {
+                self.run_borrowed_loop_iteration(
+                    for_loop,
+                    target,
+                    (
+                        index,
+                        item_name,
+                        StateRef::from_json_value(item),
+                        saved_scope,
+                    ),
+                    context,
+                )?;
             }
-
-            context.loop_vars.push(LoopBinding {
-                name: item_name,
-                value: item,
-            });
-            context.visible_loop_scope.end = context.loop_vars.len();
-            self.process_fragment_target(target, &for_loop.fragment_id, context)?;
-            context.loop_vars.pop();
-            context.visible_loop_scope = saved_scope;
-
-            if let Some(plugin) = &mut context.plugin {
-                plugin.pop_scope();
-                plugin.on_repeat_item_end(index, context.writer)?;
+        } else {
+            for (index, item) in items.iter().enumerate() {
+                self.run_borrowed_loop_iteration(
+                    for_loop,
+                    target,
+                    (index, item_name, item, saved_scope),
+                    context,
+                )?;
             }
         }
         if let Some(value) = saved_value {
@@ -3833,6 +3986,36 @@ impl WebUIHandler {
 
         if let Some(plugin) = &mut context.plugin {
             plugin.on_for_end(&for_loop.fragment_id, context.writer)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn run_borrowed_loop_iteration<'protocol, 'state>(
+        &self,
+        for_loop: &'protocol webui_protocol::WebUIFragmentFor,
+        target: Option<usize>,
+        iter_state: (usize, &'protocol str, StateRef<'state>, VisibleLoopScope),
+        context: &mut WebUIProcessContext<'protocol, 'state, '_>,
+    ) -> Result<()> {
+        let (index, item_name, item, saved_scope) = iter_state;
+        if let Some(plugin) = &mut context.plugin {
+            plugin.on_repeat_item_start(index, context.writer)?;
+            plugin.push_scope();
+        }
+
+        context.loop_vars.push(LoopBinding {
+            name: item_name,
+            value: item,
+        });
+        context.visible_loop_scope.end = context.loop_vars.len();
+        self.process_fragment_target(target, &for_loop.fragment_id, context)?;
+        context.loop_vars.pop();
+        context.visible_loop_scope = saved_scope;
+
+        if let Some(plugin) = &mut context.plugin {
+            plugin.pop_scope();
+            plugin.on_repeat_item_end(index, context.writer)?;
         }
         Ok(())
     }
@@ -4364,7 +4547,7 @@ impl WebUIHandler {
             },
             context.state,
         ) {
-            self.write_signal_value(value.as_ref(), signal.raw, context.writer)?;
+            self.write_signal_value(value, signal.raw, context.writer)?;
         }
 
         if let Some(p) = &mut context.plugin {
@@ -4381,31 +4564,28 @@ impl WebUIHandler {
     /// context: it does not know whether it is writing into a raw-text
     /// element (`<script>`, `<style>`, `<xmp>`, which never decode character
     /// references) or an RCDATA element (`<title>`, `<textarea>`, which do).
+    #[inline]
     fn write_signal_value(
         &self,
-        value: &Value,
+        value: StateRef<'_>,
         raw: bool,
         writer: &mut dyn ResponseWriter,
     ) -> Result<()> {
+        // Strings are the overwhelmingly common text binding — check with one tag test
+        // before touching any stack scalar buffer.
+        if let Some(s) = value.as_str() {
+            return if raw {
+                writer.write(s)
+            } else {
+                writer.write_escaped(s)
+            };
+        }
         // Numbers, booleans, and null render the same escaped or not, and never
         // need a heap buffer to reach the writer.
         if write_plain_json_scalar(writer, value)? {
             return Ok(());
         }
-        if raw {
-            match value {
-                Value::String(s) => writer.write(s),
-                _ => writer.write(&value.to_string()),
-            }
-        } else {
-            match value {
-                Value::String(s) => writer.write_escaped(s),
-                _ => {
-                    let s = value.to_string();
-                    writer.write_escaped(&s)
-                }
-            }
-        }
+        write_complex_signal_value(value, raw, writer)
     }
 
     /// Process an if condition fragment.
@@ -4576,7 +4756,7 @@ impl WebUIHandler {
                 // Reuse the immutable-state lookup for both HTML output and the
                 // child scope instead of resolving every component attribute twice.
                 let value = match state_backed_value {
-                    Some(value) => Some(Cow::Borrowed(value)),
+                    Some(value) => Some(value),
                     None => resolve_value_from_sources(
                         &attr.value,
                         &context.loop_vars,
@@ -4588,23 +4768,21 @@ impl WebUIHandler {
                         context.state,
                     ),
                 };
-                match value.as_deref() {
-                    Some(Value::String(s)) if attr.name == "value" => {
-                        html_encode::write_value_attribute(context.writer, s)?;
-                    }
-                    Some(Value::String(s)) => {
-                        context.writer.write_escaped_attribute(&attr.name, s)?;
-                    }
-                    Some(Value::Null) | None => {}
-                    Some(other) => {
+                if let Some(val) = value {
+                    if let Some(s) = val.as_str() {
+                        if attr.name == "value" {
+                            html_encode::write_value_attribute(context.writer, s)?;
+                        } else {
+                            context.writer.write_escaped_attribute(&attr.name, s)?;
+                        }
+                    } else if !val.is_null() {
                         let mut scalar = ScalarBuffer::new();
-                        match format_plain_json_scalar(&mut scalar, other) {
+                        match val.format_plain_scalar(&mut scalar.buf) {
                             Some(rendered) => {
                                 write_attr(context.writer, &attr.name, rendered)?;
                             }
                             None => {
-                                let s = other.to_string();
-                                context.writer.write_escaped_attribute(&attr.name, &s)?;
+                                write_complex_attr_value(context.writer, &attr.name, val)?;
                             }
                         }
                     }
@@ -4621,7 +4799,7 @@ impl WebUIHandler {
                         context.component_attrs.insert(
                             name.to_owned(),
                             value
-                                .map(Cow::into_owned)
+                                .map(StateRef::to_value)
                                 .unwrap_or(Value::String(String::new())),
                         );
                     }
@@ -4678,13 +4856,16 @@ impl WebUIHandler {
                         },
                         context.state,
                     ) {
-                        match value.as_ref() {
-                            Value::String(s) => raw_value.push_str(s),
-                            other => {
-                                let mut scalar = ScalarBuffer::new();
-                                match format_plain_json_scalar(&mut scalar, other) {
-                                    Some(rendered) => raw_value.push_str(rendered),
-                                    None => raw_value.push_str(&other.to_string()),
+                        if let Some(s) = value.as_str() {
+                            raw_value.push_str(s);
+                        } else {
+                            let mut scalar = ScalarBuffer::new();
+                            match value.format_plain_scalar(&mut scalar.buf) {
+                                Some(rendered) => raw_value.push_str(rendered),
+                                None => {
+                                    if let Ok(serialized) = serde_json::to_string(&value) {
+                                        raw_value.push_str(&serialized);
+                                    }
                                 }
                             }
                         }
@@ -4696,14 +4877,34 @@ impl WebUIHandler {
         Ok(raw_value)
     }
 
-    /// Render the UI based on the protocol and state.
-    pub fn render<'a>(
+    /// Render the UI based on the protocol and any zero-copy [`StateSource`].
+    ///
+    /// Accepts `&serde_json::Value`, `&JsonTape`, `&MyStruct` (`#[derive(WebUIState)]`),
+    /// or any other [`StateSource`] without copying or building intermediate `BTreeMap`s.
+    #[inline]
+    pub fn render<'a, S: StateSource + ?Sized>(
         &self,
         protocol: &'a Protocol,
-        state: &'a Value,
+        state: &'a S,
         options: &RenderOptions<'a>,
         writer: &'a mut dyn ResponseWriter,
     ) -> Result<()> {
+        self.render_state(
+            protocol,
+            (state.as_state_ref(), state.as_json_value()),
+            options,
+            writer,
+        )
+    }
+
+    fn render_state<'a>(
+        &self,
+        protocol: &'a Protocol,
+        state: (StateRef<'a>, Option<&'a Value>),
+        options: &RenderOptions<'a>,
+        writer: &'a mut dyn ResponseWriter,
+    ) -> Result<()> {
+        let (state, root_json_value) = state;
         protocol.ensure_style_metadata()?;
         let document = protocol.protocol();
         let render_fragments = protocol.render_fragments().resolve(document);
@@ -4748,6 +4949,8 @@ impl WebUIHandler {
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
             state,
+            root_json_value,
+            materialized_route_state: OnceCell::new(),
             writer,
             local_vars: ScopeMap::default(),
             local_borrowed_vars: BorrowedScope::default(),
@@ -4897,6 +5100,32 @@ fn write_attr(writer: &mut dyn ResponseWriter, name: &str, value: &str) -> Resul
     writer.write_attribute(name, value)
 }
 
+#[cold]
+#[inline(never)]
+fn write_complex_signal_value(
+    value: StateRef<'_>,
+    raw: bool,
+    writer: &mut dyn ResponseWriter,
+) -> Result<()> {
+    let s = serde_json::to_string(&value).unwrap_or_default();
+    if raw {
+        writer.write(&s)
+    } else {
+        writer.write_escaped(&s)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn write_complex_attr_value(
+    writer: &mut dyn ResponseWriter,
+    name: &str,
+    value: StateRef<'_>,
+) -> Result<()> {
+    let s = serde_json::to_string(&value).unwrap_or_default();
+    writer.write_escaped_attribute(name, &s)
+}
+
 #[cfg(test)]
 fn handle(
     protocol: &WebUIProtocol,
@@ -4934,7 +5163,7 @@ mod scalar_buffer_tests {
         ];
         for value in cases {
             let mut buffer = ScalarBuffer::new();
-            let rendered = format_plain_json_scalar(&mut buffer, &value);
+            let rendered = format_plain_json_scalar(&mut buffer, value.as_state_ref());
             assert_eq!(
                 rendered,
                 Some(value.to_string().as_str()),
@@ -4955,7 +5184,7 @@ mod scalar_buffer_tests {
         for value in cases {
             let mut buffer = ScalarBuffer::new();
             assert_eq!(
-                format_plain_json_scalar(&mut buffer, &value),
+                format_plain_json_scalar(&mut buffer, value.as_state_ref()),
                 None,
                 "expected fallback for {value:?}"
             );
@@ -5052,13 +5281,16 @@ mod tests {
                 owned: &local_vars,
                 borrowed: &local_borrowed_vars,
             },
-            &state,
+            state.as_state_ref(),
         )
         .unwrap_or_else(|| panic!("state array should be borrowed"));
         let state_items = state["items"]
             .as_array()
             .unwrap_or_else(|| panic!("fixture items should be an array"));
-        assert!(std::ptr::eq(items.as_ptr(), state_items.as_ptr()));
+        let borrowed_slice = items
+            .as_json_slice()
+            .unwrap_or_else(|| panic!("expected json slice"));
+        assert!(std::ptr::eq(borrowed_slice.as_ptr(), state_items.as_ptr()));
     }
 
     #[test]
@@ -5075,7 +5307,7 @@ mod tests {
                 owned: &local_vars,
                 borrowed: &local_borrowed_vars,
             },
-            &state,
+            state.as_state_ref(),
         )
         .is_none());
     }
@@ -5085,7 +5317,7 @@ mod tests {
         let state = test_json!({"teams": [{"contacts": [{"name": "Avery"}]}]});
         let contacts = &state["teams"][0]["contacts"];
         let mut local_borrowed_vars = BorrowedScope::default();
-        local_borrowed_vars.insert("contacts", contacts);
+        local_borrowed_vars.insert("contacts", contacts.as_state_ref());
         let local_vars = ScopeMap::default();
         let items = resolve_borrowed_collection(
             "contacts",
@@ -5095,13 +5327,16 @@ mod tests {
                 owned: &local_vars,
                 borrowed: &local_borrowed_vars,
             },
-            &state,
+            state.as_state_ref(),
         )
         .unwrap_or_else(|| panic!("component collection should stay borrowed"));
         let state_items = contacts
             .as_array()
             .unwrap_or_else(|| panic!("fixture contacts should be an array"));
-        assert!(std::ptr::eq(items.as_ptr(), state_items.as_ptr()));
+        let borrowed_slice = items
+            .as_json_slice()
+            .unwrap_or_else(|| panic!("expected json slice"));
+        assert!(std::ptr::eq(borrowed_slice.as_ptr(), state_items.as_ptr()));
     }
 
     #[test]
@@ -5117,7 +5352,7 @@ mod tests {
         let item = &state["items"][0];
         let loop_vars = vec![LoopBinding {
             name: "item",
-            value: item,
+            value: item.as_state_ref(),
         }];
         let local_vars = ScopeMap::default();
         let local_borrowed_vars = BorrowedScope::default();
@@ -5129,13 +5364,19 @@ mod tests {
                 owned: &local_vars,
                 borrowed: &local_borrowed_vars,
             },
-            &state,
+            state.as_state_ref(),
         )
         .unwrap_or_else(|| panic!("nested state array should be borrowed"));
         let state_children = item["children"]
             .as_array()
             .unwrap_or_else(|| panic!("fixture children should be an array"));
-        assert!(std::ptr::eq(children.as_ptr(), state_children.as_ptr()));
+        let borrowed_slice = children
+            .as_json_slice()
+            .unwrap_or_else(|| panic!("expected json slice"));
+        assert!(std::ptr::eq(
+            borrowed_slice.as_ptr(),
+            state_children.as_ptr()
+        ));
     }
 
     #[test]
@@ -5148,11 +5389,11 @@ mod tests {
         let loop_vars = vec![
             LoopBinding {
                 name: "item",
-                value: &state["outer"],
+                value: state["outer"].as_state_ref(),
             },
             LoopBinding {
                 name: "item",
-                value: &state["inner"],
+                value: state["inner"].as_state_ref(),
             },
         ];
         let local_vars = ScopeMap::default();
@@ -5168,10 +5409,9 @@ mod tests {
                 &loop_vars,
                 VisibleLoopScope { start: 0, end: 2 },
                 sources,
-                &state,
+                state.as_state_ref(),
             )
-            .as_deref()
-            .and_then(Value::as_str),
+            .and_then(StateRef::as_str),
             Some("inner")
         );
         assert_eq!(
@@ -5180,10 +5420,9 @@ mod tests {
                 &loop_vars,
                 VisibleLoopScope { start: 0, end: 2 },
                 sources,
-                &state,
+                state.as_state_ref(),
             )
-            .as_deref()
-            .and_then(Value::as_str),
+            .and_then(StateRef::as_str),
             Some("global fallback")
         );
         assert_eq!(
@@ -5192,10 +5431,9 @@ mod tests {
                 &loop_vars,
                 VisibleLoopScope { start: 2, end: 2 },
                 sources,
-                &state,
+                state.as_state_ref(),
             )
-            .as_deref()
-            .and_then(Value::as_str),
+            .and_then(StateRef::as_str),
             Some("global")
         );
     }
@@ -5215,15 +5453,15 @@ mod tests {
         let loop_vars = vec![
             LoopBinding {
                 name: "outer",
-                value: &loop_values["outer"],
+                value: loop_values["outer"].as_state_ref(),
             },
             LoopBinding {
                 name: "inner",
-                value: &loop_values["inner"],
+                value: loop_values["inner"].as_state_ref(),
             },
         ];
         let mut local_borrowed_vars = BorrowedScope::default();
-        local_borrowed_vars.insert("borrowed", &state["borrowed"]);
+        local_borrowed_vars.insert("borrowed", state["borrowed"].as_state_ref());
         let local_vars =
             ScopeMap::from_iter([("owned".to_string(), test_json!({"name": "owned"}))]);
         let sources = LocalValueSources {
@@ -5239,27 +5477,44 @@ mod tests {
             "outer.name",
             "borrowed.name",
         ] {
-            let state_backed = resolve_state_backed_value(path, &loop_vars, scope, sources, &state)
-                .unwrap_or_else(|| panic!("{path} should resolve from immutable state"));
-            let resolved = resolve_value_from_sources(path, &loop_vars, scope, sources, &state)
-                .unwrap_or_else(|| panic!("{path} should resolve generally"));
-            let Cow::Borrowed(resolved) = resolved else {
-                panic!("{path} should remain borrowed");
-            };
+            let state_backed =
+                resolve_state_backed_value(path, &loop_vars, scope, sources, state.as_state_ref())
+                    .unwrap_or_else(|| panic!("{path} should resolve from immutable state"));
+            let resolved =
+                resolve_value_from_sources(path, &loop_vars, scope, sources, state.as_state_ref())
+                    .unwrap_or_else(|| panic!("{path} should resolve generally"));
+            assert_eq!(state_backed.as_str(), resolved.as_str());
             assert!(
-                std::ptr::eq(state_backed, resolved),
+                std::ptr::eq(
+                    state_backed.as_str().unwrap_or("").as_ptr(),
+                    resolved.as_str().unwrap_or("").as_ptr()
+                ),
                 "{path} resolved from different sources"
             );
         }
 
         assert!(
-            resolve_state_backed_value("owned.name", &loop_vars, scope, sources, &state).is_none(),
+            resolve_state_backed_value(
+                "owned.name",
+                &loop_vars,
+                scope,
+                sources,
+                state.as_state_ref()
+            )
+            .is_none(),
             "owned local values must use the general resolver"
         );
-        assert!(
-            resolve_state_backed_value("items.length", &loop_vars, scope, sources, &state)
-                .is_none(),
-            "synthetic values must use the general resolver"
+        assert_eq!(
+            resolve_state_backed_value(
+                "items.length",
+                &loop_vars,
+                scope,
+                sources,
+                state.as_state_ref()
+            )
+            .and_then(StateRef::as_u64),
+            Some(3),
+            "synthetic length resolves as a zero-allocation Copy StateRef::Uint"
         );
     }
 
@@ -5276,17 +5531,25 @@ mod tests {
         ];
         let mut scope = BorrowedScope::default();
         for (index, name) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
-            assert!(scope.insert(name, &values[index]).is_none());
+            assert!(scope.insert(name, values[index].as_state_ref()).is_none());
         }
         assert_eq!(scope.inline_len, INLINE_SCOPE_SLOTS);
         assert_eq!(scope.overflow.len(), 2);
-        assert_eq!(scope.get("a"), Some(&values[0]));
-        assert_eq!(scope.get("f"), Some(&values[5]));
-        assert_eq!(scope.insert("a", &values[6]), Some(&values[0]));
-        assert_eq!(scope.get("a"), Some(&values[6]));
-        assert_eq!(scope.remove("b"), Some(&values[1]));
+        assert_eq!(scope.get("a").and_then(StateRef::as_str), Some("a"));
+        assert_eq!(scope.get("f").and_then(StateRef::as_str), Some("f"));
+        assert_eq!(
+            scope
+                .insert("a", values[6].as_state_ref())
+                .and_then(StateRef::as_str),
+            Some("a")
+        );
+        assert_eq!(
+            scope.get("a").and_then(StateRef::as_str),
+            Some("replacement")
+        );
+        assert_eq!(scope.remove("b").and_then(StateRef::as_str), Some("b"));
         assert!(scope.get("b").is_none());
-        assert_eq!(scope.get("f"), Some(&values[5]));
+        assert_eq!(scope.get("f").and_then(StateRef::as_str), Some("f"));
         scope.clear();
         assert!(scope.get("a").is_none());
         assert!(scope.overflow.is_empty());
@@ -13451,7 +13714,7 @@ mod tests {
         let selection = StateSelection::Keys(keys.to_vec());
         let mut sink = TestWriter::new();
         let mut scratch = Vec::new();
-        write_selected_state(&mut sink, &mut scratch, &state, &selection).unwrap();
+        write_selected_state(&mut sink, &mut scratch, state.as_state_ref(), &selection).unwrap();
         assert_eq!(sink.get_content(), r#"{"keep":"<\/script><b>"}"#);
     }
 
@@ -13462,7 +13725,7 @@ mod tests {
         let selection = StateSelection::Keys(keys.to_vec());
         let mut sink = TestWriter::new();
         let mut scratch = Vec::new();
-        write_selected_state(&mut sink, &mut scratch, &state, &selection).unwrap();
+        write_selected_state(&mut sink, &mut scratch, state.as_state_ref(), &selection).unwrap();
         assert_eq!(sink.get_content(), "{}");
     }
 
@@ -13478,7 +13741,7 @@ mod tests {
         let selection = StateSelection::Keys(keys.to_vec());
         let mut sink = TestWriter::new();
         let mut scratch = Vec::new();
-        write_selected_state(&mut sink, &mut scratch, &state, &selection).unwrap();
+        write_selected_state(&mut sink, &mut scratch, state.as_state_ref(), &selection).unwrap();
         assert_eq!(sink.get_content(), r#"{"keptA":1,"keptB":2}"#);
     }
 
@@ -13492,7 +13755,7 @@ mod tests {
         let selection = StateSelection::Keys(keys.to_vec());
         let mut sink = TestWriter::new();
         let mut scratch = Vec::new();
-        write_selected_state(&mut sink, &mut scratch, &state, &selection).unwrap();
+        write_selected_state(&mut sink, &mut scratch, state.as_state_ref(), &selection).unwrap();
         assert_eq!(sink.get_content(), r#"{"keptA":1,"keptB":2}"#);
     }
 
@@ -13504,7 +13767,13 @@ mod tests {
         });
         let mut sink = TestWriter::new();
         let mut scratch = Vec::new();
-        write_selected_state(&mut sink, &mut scratch, &state, &StateSelection::Full).unwrap();
+        write_selected_state(
+            &mut sink,
+            &mut scratch,
+            state.as_state_ref(),
+            &StateSelection::Full,
+        )
+        .unwrap();
         assert_eq!(
             sink.get_content(),
             r#"{"serverOnly":"<\/script><b>","value":42}"#
@@ -14193,7 +14462,13 @@ mod tests {
         let state = test_json!({ "a": 1, "$webui": { "bodyEnd": "<b>x</b>" }, "z": 2 });
         let mut sink = TestWriter::new();
         let mut scratch = Vec::new();
-        write_selected_state(&mut sink, &mut scratch, &state, &StateSelection::Full).unwrap();
+        write_selected_state(
+            &mut sink,
+            &mut scratch,
+            state.as_state_ref(),
+            &StateSelection::Full,
+        )
+        .unwrap();
         let json = sink.get_content();
         assert!(!json.contains("$webui"), "reserved key leaked: {json}");
         assert!(
@@ -14241,7 +14516,7 @@ mod tests {
         write_selected_state(
             &mut sink,
             &mut scratch,
-            &state,
+            state.as_state_ref(),
             &StateSelection::KeyIds(HydrationKeySelection { ids: &ids, index }),
         )
         .unwrap();
@@ -14254,8 +14529,74 @@ mod tests {
         let state = test_json!({ "a": 1, "z": 2 });
         let mut sink = TestWriter::new();
         let mut scratch = Vec::new();
-        write_selected_state(&mut sink, &mut scratch, &state, &StateSelection::Full).unwrap();
+        write_selected_state(
+            &mut sink,
+            &mut scratch,
+            state.as_state_ref(),
+            &StateSelection::Full,
+        )
+        .unwrap();
         assert_eq!(sink.get_content(), r#"{"a":1,"z":2}"#);
+    }
+
+    #[test]
+    fn tape_and_derived_struct_match_value_projection_and_reserved_key_stripping() {
+        #[derive(WebUIState)]
+        struct SampleState {
+            a: i64,
+            #[webui(rename = "$webui")]
+            webui: Option<WebuiMeta>,
+            keep: &'static str,
+            drop: &'static str,
+        }
+
+        #[derive(WebUIState)]
+        #[webui(rename_all = "camelCase")]
+        struct WebuiMeta {
+            body_end: &'static str,
+        }
+
+        let json =
+            r#"{"a":1,"$webui":{"bodyEnd":"<b>x</b>"},"keep":"</script><b>","drop":"secret"}"#;
+        let value: Value = serde_json::from_str(json).expect("valid json");
+        let mut tape_buf = JsonTapeBuf::new();
+        let tape = tape_buf.parse(json).expect("valid tape");
+        let derived = SampleState {
+            a: 1,
+            webui: Some(WebuiMeta {
+                body_end: "<b>x</b>",
+            }),
+            keep: "</script><b>",
+            drop: "secret",
+        };
+
+        let render_sel = |state: StateRef<'_>, sel: &StateSelection<'_>| {
+            let mut sink = TestWriter::new();
+            let mut scratch = Vec::new();
+            write_selected_state(&mut sink, &mut scratch, state, sel).expect("write");
+            sink.get_content()
+        };
+
+        let keys = StateSelection::Keys(vec!["$webui", "a", "keep"]);
+        let expected_proj = render_sel(value.as_state_ref(), &keys);
+        assert_eq!(expected_proj, r#"{"a":1,"keep":"<\/script><b>"}"#);
+        assert_eq!(render_sel(tape.as_state_ref(), &keys), expected_proj);
+        assert_eq!(render_sel(derived.as_state_ref(), &keys), expected_proj);
+
+        let full_tape = render_sel(tape.as_state_ref(), &StateSelection::Full);
+        assert!(!full_tape.contains("$webui"));
+        assert!(full_tape.contains(r#"<\/script><b>"#));
+        let full_derived = render_sel(derived.as_state_ref(), &StateSelection::Full);
+        assert!(!full_derived.contains("$webui"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&full_tape).expect("valid tape json"),
+            serde_json::from_str::<Value>(&render_sel(value.as_state_ref(), &StateSelection::Full))
+                .expect("valid value json")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&full_derived).expect("valid derived json"),
+            serde_json::from_str::<Value>(&full_tape).expect("valid tape json")
+        );
     }
 
     // ── Asset base ───────────────────────────────────────────────────

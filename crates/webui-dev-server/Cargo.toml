@@ -99,6 +99,10 @@ required-features = ["browser-tools"]
 name = "browser_build_warnings"
 required-features = ["browser-tools"]
 
+[[test]]
+name = "chunk_grouping_rolldown"
+required-features = ["browser-tools"]
+
 [[bench]]
 name = "watch_hash_bench"
 harness = false

@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::hint::black_box;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
-use webui_handler::{Protocol, RenderOptions, ResponseWriter, WebUIHandler};
+use webui_handler::{OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, WebUIHandler};
 use webui_protocol::{
     ComponentData, FragmentList, InitialStateStrategy, StateProjectionMode, WebUIFragment,
     WebUIFragmentRoute, WebUIProtocol,
@@ -799,9 +799,76 @@ fn partial_state_serialization_bench(c: &mut Criterion) {
     group.finish();
 }
 
+fn bootstrap_state_tape_bench(c: &mut Criterion) {
+    let options = RenderOptions::new("index.html", "/");
+    let full_keys: Vec<String> = vec![
+        "count".into(),
+        "generatedAt".into(),
+        "items".into(),
+        "title".into(),
+    ];
+    let small_keys: Vec<String> = vec!["count".into(), "generatedAt".into(), "title".into()];
+    let hydratable_protocol = Protocol::new(build_bootstrap_protocol(
+        full_keys.clone(),
+        full_keys,
+        false,
+    ));
+    let server_only_protocol = Protocol::new(build_bootstrap_protocol(
+        small_keys.clone(),
+        small_keys,
+        false,
+    ));
+    let mut uncertain_raw = build_bootstrap_protocol(Vec::new(), Vec::new(), false);
+    if let Some(component) = uncertain_raw.components.get_mut("bench-component") {
+        component.hydration_mode = StateProjectionMode::All as i32;
+        component.navigation_mode = Some(StateProjectionMode::All as i32);
+    }
+    let uncertain_protocol = Protocol::new(uncertain_raw);
+
+    let mut group = c.benchmark_group("bootstrap_state_tape");
+    for &target in &[256 * 1024usize, 1024 * 1024] {
+        let state = build_large_state(target);
+        let raw_json = serde_json::to_string(&state).expect("serialize large state");
+        let owned_tape = OwnedJsonTape::parse_str(&raw_json).expect("parse large state tape");
+        let label = format!("{}KB", target / 1024);
+        group.throughput(Throughput::Bytes(raw_json.len() as u64));
+
+        for (arm, protocol, expect_full) in [
+            ("hydratable_collection_tape", &hydratable_protocol, true),
+            ("uncertain_full_state_tape", &uncertain_protocol, true),
+            ("server_only_collection_tape", &server_only_protocol, false),
+        ] {
+            group.bench_with_input(BenchmarkId::new(arm, &label), &owned_tape, |b, owned| {
+                let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+                let mut writer = BenchWriter::new(raw_json.len() + 4096);
+                let tape = owned.as_tape();
+                handler
+                    .render(protocol, &tape, &options, &mut writer)
+                    .unwrap_or_else(|error| panic!("{arm} warmup failed: {error}"));
+                if expect_full {
+                    assert!(
+                        writer.len() > raw_json.len(),
+                        "{arm} must emit the complete {label} state"
+                    );
+                }
+                b.iter(|| {
+                    writer.clear();
+                    let tape = owned.as_tape();
+                    handler
+                        .render(black_box(protocol), black_box(&tape), &options, &mut writer)
+                        .unwrap_or_else(|error| panic!("{arm} render failed: {error}"));
+                    black_box(writer.len());
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bootstrap_state_bench,
+    bootstrap_state_tape_bench,
     partial_state_serialization_bench
 );
 criterion_main!(benches);

@@ -29,18 +29,25 @@ test.describe('SSR rendering', () => {
     await page.goto('/');
     const meta = await page.evaluate(() => {
       const template = window.__webui?.templates?.['todo-app'];
+      const resolvePath = (ref: number | undefined) => {
+        const entry = ref !== undefined ? template?.p?.[ref] : undefined;
+        return Array.isArray(entry) ? entry.join('.') : entry;
+      };
       const textPaths = Array.isArray(template?.tx)
         ? template.tx
           .flatMap(([, parts]) => parts)
-          .filter((part: unknown) => Array.isArray(part))
-          .map(([path]: [string]) => path)
+          .filter((part): part is number => typeof part === 'number')
+          .map(resolvePath)
         : [];
+      const firstRepeat = template?.r?.[0];
 
       return {
         h: template?.h ?? '',
         textPaths,
-        repeat: template?.r?.[0] ?? null,
-        hasRepeatSlot: Array.isArray(template?.r?.[0]) && template.r[0].length >= 4,
+        repeatCollection: firstRepeat ? resolvePath(firstRepeat[0]) : null,
+        repeatItemVar: firstRepeat?.[1] ?? null,
+        hasRepeatSlot: Array.isArray(firstRepeat) && firstRepeat.length >= 4,
+        hasDepMap: Boolean(template?.dp && Object.keys(template.dp).length > 0),
         eventCount: template?.eg?.reduce((count, [, bindings]) => count + bindings.length, 0) ?? 0,
         hasEvents: Array.isArray(template?.eg),
         refs: template?.rf?.map(([name]) => name) ?? [],
@@ -58,10 +65,10 @@ test.describe('SSR rendering', () => {
     expect(meta.textPaths).toContain('title');
     expect(meta.textPaths).toContain('remainingCount');
 
-    expect(meta.repeat).not.toBeNull();
-    expect(meta.repeat[0]).toBe('items');
-    expect(meta.repeat[1]).toBe('item');
+    expect(meta.repeatCollection).toBe('items');
+    expect(meta.repeatItemVar).toBe('item');
     expect(meta.hasRepeatSlot).toBe(true);
+    expect(meta.hasDepMap).toBe(true);
 
     expect(meta.eventCount).toBeGreaterThan(0);
     expect(meta.hasEvents).toBe(true);

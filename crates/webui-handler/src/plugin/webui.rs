@@ -89,6 +89,14 @@ impl HandlerPlugin for WebUIHydrationPlugin {
         false
     }
 
+    fn write_route_component_state_ref(
+        &self,
+        _state: webui_state::StateRef<'_>,
+        _writer: &mut dyn ResponseWriter,
+    ) -> Option<Result<()>> {
+        Some(Ok(()))
+    }
+
     fn push_scope(&mut self) {}
 
     fn pop_scope(&mut self) {}

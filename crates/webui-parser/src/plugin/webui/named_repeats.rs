@@ -495,9 +495,17 @@ mod tests {
         assert_eq!(meta.blocks[1].repeats[0].collection, "child.children");
         let metadata = collect_template_build_metadata(&meta);
         assert_eq!(metadata.roots, ["items"]);
+        let mut path_table = crate::plugin::webui::reactive_plan::PathTable::default();
         let mut condition = String::new();
-        condition_plan::emit(&meta.blocks[0].conditionals[0].0, &mut condition);
-        assert_eq!(condition, r#"[[0],["child.children"]]"#);
+        condition_plan::emit(
+            &meta.blocks[0].conditionals[0].0,
+            &mut path_table,
+            &mut condition,
+        );
+        assert_eq!(condition, r#"[[0],[0]]"#);
+        let mut p = String::new();
+        path_table.emit(&mut p);
+        assert_eq!(p, r#","p":[["child","children"]]"#);
         assert!(!condition.contains(r#"{{child.children}}"#));
     }
 

@@ -13,6 +13,7 @@ export interface PartialResourceContext {
   readonly nonce: string;
   readonly injectedCss: Set<string>;
   updateInventory(inventory: string, styleInventory?: string): void;
+  onMetadata?(data: TemplateResourceResponse): void;
 }
 
 /** Decode a JSON partial and prepare its resources without route reconciliation. */
@@ -40,6 +41,7 @@ export async function preparePartial<T extends TemplateResourceResponse = Templa
     partial, context.nonce, (inventory, styles) => context.updateInventory(inventory, styles),
   );
   injectCssLinks(partial, context.injectedCss);
+  context.onMetadata?.(partial);
   if (ready && !await waitForTemplateReadiness(ready, signal)) return null;
   return signal?.aborted ? null : partial;
 }

@@ -27,7 +27,7 @@ test('evaluates each distinct binding once per observable root, preserving repea
     reads: {
       'record.first': 13, 'record.last': 9, suffix: 1,
       'item.label': 2, 'record.active': 2, 'record.allowed': 2,
-      marker: 1, 'external.first': 1, extra: 1, 'external.last': 1,
+      'external.first': 1, extra: 1, 'external.last': 1,
     },
     callbacks: ['record'],
   });

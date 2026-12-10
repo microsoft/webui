@@ -265,7 +265,7 @@ describe('WebUIRouter', () => {
       let respond!: (response: Response) => void;
       const response = new Promise<Response>(resolve => { respond = resolve; });
       const requested: string[] = [];
-      const resident = { v: 7, h: '<p>resident</p>' };
+      const resident = { v: 8, h: '<p>resident</p>' };
       globals().__webui!.templates!['x-resident'] = resident;
       globalThis.fetch = async input => {
         requested.push(String(input));
@@ -283,7 +283,7 @@ describe('WebUIRouter', () => {
         const joined = router.ensureLoaded('x-resident', 'x-missing');
         router.gc();
         assert.equal(globals().__webui!.templates!['x-resident'], undefined);
-        respond(Response.json({ templates: { 'x-missing': { v: 7, h: '<p>missing</p>' } }, inventory: '03' }));
+        respond(Response.json({ templates: { 'x-missing': { v: 8, h: '<p>missing</p>' } }, inventory: '03' }));
         await Promise.all([first, joined]);
         assert.equal(requested.length, 1, 'concurrent calls share the missing fetch');
         assert.match(requested[0], /\?t=x-missing&/);
@@ -1730,14 +1730,17 @@ describe('WebUIRouter', () => {
       assert.equal(Reflect.get(router, 'navCache'), null);
     });
 
-    test('setupPreloadListeners registers pointermove listener on document', () => {
-      const listeners: Array<{ type: string; handler: unknown }> = [];
+    test('setupPreloadListeners registers pointermove and focusin listeners on document and removes both on cleanup', () => {
+      const added: Array<{ type: string; handler: unknown }> = [];
+      const removed: Array<{ type: string; handler: unknown }> = [];
       const origAddEventListener = (globalThis as any).document.addEventListener;
       const origRemoveEventListener = (globalThis as any).document.removeEventListener;
       (globalThis as any).document.addEventListener = (type: string, fn: unknown) => {
-        listeners.push({ type, handler: fn });
+        added.push({ type, handler: fn });
       };
-      (globalThis as any).document.removeEventListener = () => {};
+      (globalThis as any).document.removeEventListener = (type: string, fn: unknown) => {
+        removed.push({ type, handler: fn });
+      };
 
       try {
         const cleanup = setupPreloadListeners({
@@ -1750,13 +1753,524 @@ describe('WebUIRouter', () => {
           fetchPartial: async () => null,
         });
         assert.ok(
-          listeners.some(l => l.type === 'pointermove'),
+          added.some(l => l.type === 'pointermove'),
           'should register a pointermove listener on document',
+        );
+        assert.ok(
+          added.some(l => l.type === 'focusin'),
+          'should register a focusin listener on document',
+        );
+        cleanup();
+        assert.ok(removed.some(l => l.type === 'pointermove'));
+        assert.ok(removed.some(l => l.type === 'focusin'));
+      } finally {
+        (globalThis as any).document.addEventListener = origAddEventListener;
+        (globalThis as any).document.removeEventListener = origRemoveEventListener;
+      }
+    });
+
+    test('focusin and pointermove prewarm route JS loaders, Link CSS closures, and lazy packs without calling static loader()', async () => {
+      const docListeners = new Map<string, (event: unknown) => void>();
+      const origAddEventListener = (globalThis as any).document.addEventListener;
+      const origRemoveEventListener = (globalThis as any).document.removeEventListener;
+      const origPrepareResources = window.__webuiPrepareResources;
+      const origPrefetchLazy = window.__webuiPrefetchLazy;
+      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        docListeners.set(type, fn);
+      };
+      (globalThis as any).document.removeEventListener = (type: string) => {
+        docListeners.delete(type);
+      };
+
+      const fetched: string[] = [];
+      const loadedModules: string[] = [];
+      const preparedResources: Array<[readonly string[], RequestPriority | undefined]> = [];
+      const prefetchedPacks: Array<[string, string, readonly string[] | undefined]> = [];
+      const cached: string[] = [];
+      let staticLoaderCalled = false;
+
+      window.__webuiPrepareResources = (ids, priority) => {
+        preparedResources.push([ids, priority]);
+        return undefined;
+      };
+      window.__webuiPrefetchLazy = (region, url, styles) => {
+        prefetchedPacks.push([region, url, styles]);
+      };
+
+      const machinesTemplate = {
+        v: 8,
+        h: '<machine-card></machine-card>',
+        d: ['machine-card'],
+        lp: {
+          'machines-page::lazy:@0': '_webui/packs/machines-page.1234.json',
+          'machines-page::lazy:@1': '_webui/packs/machines-page.demand.json',
+        },
+        lc: { 'machines-page::lazy:@0': ['machines-pack.css'] },
+        c: [
+          [[[], []], 'machines-page::lazy:@0', [0, 0], 3],
+          [[[], []], 'machines-page::lazy:@1', [0, 1], 4],
+        ],
+      };
+      const loaderPromises = new Map<string, Promise<void>>();
+      const loaders: Record<string, () => Promise<unknown>> = {
+        'machines-page': async () => {
+          loadedModules.push('machines-page');
+          // Register a fake constructor with static loader() to prove preload never invokes it.
+          const origGet = (globalThis as any).customElements.get;
+          (globalThis as any).customElements.get = (name: string) => {
+            if (name === 'machines-page') {
+              return class {
+                static loader() { staticLoaderCalled = true; return {}; }
+              };
+            }
+            return origGet(name);
+          };
+        },
+        'machine-card': async () => {
+          loadedModules.push('machine-card');
+        },
+      };
+
+      const origCustomGet = (globalThis as any).customElements.get;
+      try {
+        const cleanup = setupPreloadListeners({
+          basePath: '',
+          excludePaths: ['/auth/'],
+          currentRequestPath: '/',
+          loaders,
+          loaderPromises,
+          hasCache: (p) => cached.includes(p),
+          storeCache: (p) => { cached.push(p); },
+          fetchPartial: async (p) => {
+            fetched.push(p);
+            return {
+              path: p,
+              chain: [{ component: 'machines-page', path: '/machines', params: {} }],
+              templates: { 'machines-page': machinesTemplate },
+              componentStyles: emptyComponentStyles(),
+            };
+          },
+        });
+
+        // Excluded / download / _blank / non-:focus-visible links are ignored.
+        const makeFocus = (
+          pathname: string,
+          attrs: Record<string, string | null> = {},
+          focusVisible = true,
+        ) => ({
+          composedPath: () => [{
+            tagName: 'A',
+            origin: location.origin,
+            pathname,
+            search: '',
+            getAttribute: (name: string) => name === 'href' ? pathname : (attrs[name] ?? null),
+            matches: (selector: string) => selector === ':focus-visible' && focusVisible,
+          }],
+        });
+        docListeners.get('focusin')?.(makeFocus('/auth/login'));
+        docListeners.get('focusin')?.(makeFocus('/machines', { download: '' }));
+        docListeners.get('focusin')?.(makeFocus('/machines', { target: '_blank' }));
+        docListeners.get('focusin')?.(makeFocus('/machines', {}, false));
+        assert.deepEqual(fetched, []);
+
+        // Valid focusin triggers partial fetch + warms route JS, descendant JS, CSS, and lazy pack.
+        docListeners.get('focusin')?.(makeFocus('/machines'));
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+
+        assert.deepEqual(fetched, ['/machines']);
+        assert.deepEqual(cached, ['/machines']);
+        assert.deepEqual(loadedModules, ['machines-page', 'machine-card']);
+        assert.equal(staticLoaderCalled, false, 'preload must never invoke static loader()');
+        assert.equal(preparedResources.length, 1);
+        assert.deepEqual(preparedResources[0][0], ['machines-page', 'machine-card']);
+        assert.equal(preparedResources[0][1], 'low');
+        assert.deepEqual(prefetchedPacks, [[
+          'machines-page::lazy:@0',
+          '_webui/packs/machines-page.1234.json',
+          ['machines-pack.css'],
+        ]]);
+
+        // Subsequent hover on already-cached path is skipped.
+        docListeners.get('pointermove')?.({
+          pointerType: 'mouse',
+          ...makeFocus('/machines'),
+        });
+        assert.deepEqual(fetched, ['/machines']);
+        cleanup();
+      } finally {
+        (globalThis as any).document.addEventListener = origAddEventListener;
+        (globalThis as any).document.removeEventListener = origRemoveEventListener;
+        (globalThis as any).customElements.get = origCustomGet;
+        window.__webuiPrepareResources = origPrepareResources;
+        window.__webuiPrefetchLazy = origPrefetchLazy;
+      }
+    });
+
+    test('warmRouteLazyPacks expands transitive d closure while keeping JS/CSS warming bounded to route and direct deps', async () => {
+      const docListeners = new Map<string, (event: unknown) => void>();
+      const origAddEventListener = (globalThis as any).document.addEventListener;
+      const origRemoveEventListener = (globalThis as any).document.removeEventListener;
+      const origPrepareResources = window.__webuiPrepareResources;
+      const origPrefetchLazy = window.__webuiPrefetchLazy;
+      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        docListeners.set(type, fn);
+      };
+      (globalThis as any).document.removeEventListener = (type: string) => {
+        docListeners.delete(type);
+      };
+
+      const loadedModules: string[] = [];
+      const preparedStyles: Array<[readonly string[], RequestPriority | undefined]> = [];
+      const prefetchedPacks: Array<[string, string, readonly string[] | undefined]> = [];
+      window.__webuiPrepareResources = (ids, priority) => {
+        preparedStyles.push([ids, priority]);
+        return undefined;
+      };
+      window.__webuiPrefetchLazy = (region, url, styles) => {
+        prefetchedPacks.push([region, url, styles]);
+      };
+
+      // A -> B -> C (with cycle C -> A), plus an inactive sibling boundary `error-display`
+      // delivered alongside the partial.
+      const compB = { v: 8, h: '<comp-c></comp-c>', d: ['comp-c'] };
+      const compC = {
+        v: 8,
+        h: '',
+        d: ['page-a'],
+        lp: {
+          'comp-c::lazy:@0': '_webui/packs/comp-c.eager.json',
+          'comp-c::lazy:@1': '_webui/packs/comp-c.demand.json',
+        },
+        lc: { 'comp-c::lazy:@0': ['comp-c-pack.css'] },
+        c: [
+          [[[], []], 'comp-c::lazy:@0', [0, 0], 3],
+          [[[], []], 'comp-c::lazy:@1', [0, 1], 4],
+        ],
+      };
+      const errorBoundary = {
+        v: 8,
+        h: '',
+        lp: { 'error-display::lazy:@0': '_webui/packs/error.eager.json' },
+        c: [[[[], []], 'error-display::lazy:@0', [0, 0], 3]],
+      };
+      globals().__webui!.templates = { 'comp-b': compB };
+
+      const loaders: Record<string, () => Promise<unknown>> = {
+        'page-a': async () => { loadedModules.push('page-a'); },
+        'comp-b': async () => { loadedModules.push('comp-b'); },
+        'comp-c': async () => { loadedModules.push('comp-c'); },
+        'error-display': async () => { loadedModules.push('error-display'); },
+      };
+
+      try {
+        const cleanup = setupPreloadListeners({
+          basePath: '',
+          excludePaths: [],
+          currentRequestPath: '/',
+          loaders,
+          loaderPromises: new Map(),
+          hasCache: () => false,
+          storeCache: () => {},
+          fetchPartial: async (p) => ({
+            path: p,
+            chain: [{ component: 'page-a', path: '/a', params: {} }],
+            templates: {
+              'page-a': { v: 8, h: '<comp-b></comp-b>', d: ['comp-b'] },
+              'comp-c': compC,
+              'error-display': errorBoundary,
+            },
+            componentStyles: emptyComponentStyles(),
+          }),
+        });
+
+        docListeners.get('pointermove')?.({
+          pointerType: 'mouse',
+          composedPath: () => [{
+            tagName: 'A',
+            origin: location.origin,
+            pathname: '/a',
+            search: '',
+            getAttribute: (name: string) => name === 'href' ? '/a' : null,
+          }],
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+
+        assert.deepEqual(
+          loadedModules,
+          ['page-a', 'comp-b'],
+          'JS module warming remains bounded to route and direct dependencies even when delivered includes comp-c and error-display',
+        );
+        assert.deepEqual(
+          preparedStyles,
+          [[['page-a', 'comp-b'], 'low']],
+          'stylesheet warming remains bounded to route and direct dependencies',
+        );
+        assert.deepEqual(
+          prefetchedPacks,
+          [['comp-c::lazy:@0', '_webui/packs/comp-c.eager.json', ['comp-c-pack.css']]],
+          'transitive eager lazy pack is warmed while demand and inactive sibling boundary packs stay deferred',
         );
         cleanup();
       } finally {
         (globalThis as any).document.addEventListener = origAddEventListener;
         (globalThis as any).document.removeEventListener = origRemoveEventListener;
+        window.__webuiPrepareResources = origPrepareResources;
+        window.__webuiPrefetchLazy = origPrefetchLazy;
+      }
+    });
+
+    test('warmRouteStyles skips already-resident document links and warms only missing ones', async () => {
+      const docListeners = new Map<string, (event: unknown) => void>();
+      const origAddEventListener = (globalThis as any).document.addEventListener;
+      const origRemoveEventListener = (globalThis as any).document.removeEventListener;
+      const origDocLinks = window.__webuiDocumentLinks;
+      const origPreloadStyles = window.__webuiPreloadStyles;
+      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        docListeners.set(type, fn);
+      };
+      (globalThis as any).document.removeEventListener = (type: string) => {
+        docListeners.delete(type);
+      };
+
+      const preloaded: Array<[readonly string[], RequestPriority | undefined]> = [];
+      globals().__webui!.documentLinkRoot = 'index.html';
+      window.__webuiPreloadStyles = (hrefs, priority) => {
+        preloaded.push([hrefs, priority]);
+        return undefined;
+      };
+      window.__webuiDocumentLinks = () => ({
+        catalog: {
+          resources: new Map([
+            ['shell', { kind: 'link' as const, href: '/shell.css' }],
+            ['page-b', { kind: 'link' as const, href: '/page-b.css' }],
+          ]),
+          closures: new Map([
+            ['page-b', ['shell', 'page-b']],
+          ]),
+        },
+        byId: new Map([['shell', { href: `${location.origin}/shell.css` } as HTMLLinkElement]]),
+        uses: new WeakMap(),
+        install() {},
+        record() {},
+      });
+
+      try {
+        const cleanup = setupPreloadListeners({
+          basePath: '',
+          excludePaths: [],
+          currentRequestPath: '/',
+          hasCache: () => false,
+          storeCache: () => {},
+          fetchPartial: async (p) => ({
+            path: p,
+            chain: [{ component: 'page-b', path: '/b', params: {} }],
+            templates: {},
+            componentStyles: emptyComponentStyles(),
+          }),
+        });
+        docListeners.get('focusin')?.({
+          composedPath: () => [{
+            tagName: 'A',
+            origin: location.origin,
+            pathname: '/b',
+            search: '',
+            getAttribute: (name: string) => name === 'href' ? '/b' : null,
+          }],
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(preloaded, [[['/page-b.css'], 'low']]);
+        cleanup();
+      } finally {
+        (globalThis as any).document.addEventListener = origAddEventListener;
+        (globalThis as any).document.removeEventListener = origRemoveEventListener;
+        window.__webuiDocumentLinks = origDocLinks;
+        window.__webuiPreloadStyles = origPreloadStyles;
+      }
+    });
+
+    test('unrelated webui:templates-registered events during or after an active preload are ignored, while correlated onMetadata warms before readiness resolves', async () => {
+      const docListeners = new Map<string, (event: unknown) => void>();
+      const winListeners: string[] = [];
+      const origDocAdd = (globalThis as any).document.addEventListener;
+      const origDocRemove = (globalThis as any).document.removeEventListener;
+      const origWinAdd = (globalThis as any).window.addEventListener;
+      const origFetch = (globalThis as any).fetch;
+      const origRegisterStyles = window.__webuiRegisterComponentStyles;
+      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        docListeners.set(type, fn);
+      };
+      (globalThis as any).document.removeEventListener = (type: string) => {
+        docListeners.delete(type);
+      };
+      (globalThis as any).window.addEventListener = (type: string) => {
+        winListeners.push(type);
+      };
+
+      const styleReadinessGate = Promise.withResolvers<void>();
+      window.__webuiRegisterComponentStyles = () => styleReadinessGate.promise;
+      (globalThis as any).fetch = async () => ({
+        ok: true,
+        url: `${location.origin}/a`,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        async json() {
+          return {
+            path: '/a',
+            chain: [{ component: 'route-a', path: '/a', params: {} }],
+            templates: { 'route-a': { v: 8, h: '' } },
+            componentStyles: emptyComponentStyles(),
+          };
+        },
+      });
+
+      const loaded: string[] = [];
+      const loaders: Record<string, () => Promise<unknown>> = {
+        'route-a': async () => { loaded.push('route-a'); },
+        'unrelated-lazy': async () => { loaded.push('unrelated-lazy'); },
+      };
+
+      try {
+        const router = new WebUIRouter();
+        const fetchPartial = (router as any).fetchPartial.bind(router) as (
+          path: string,
+          signal?: AbortSignal,
+          speculative?: boolean,
+          onResponse?: (response: Response) => void,
+          onMetadata?: (data: PartialResponse) => void,
+        ) => Promise<PartialResponse | null>;
+        const cleanup = setupPreloadListeners({
+          basePath: '',
+          excludePaths: [],
+          currentRequestPath: '/',
+          loaders,
+          loaderPromises: new Map(),
+          hasCache: () => false,
+          storeCache: () => {},
+          fetchPartial,
+        });
+
+        assert.equal(
+          winListeners.includes('webui:templates-registered'),
+          false,
+          'preload must not subscribe to global webui:templates-registered events (avoids warming overlapping lazy-region or ensureLoaded registrations)',
+        );
+
+        docListeners.get('pointermove')?.({
+          pointerType: 'mouse',
+          composedPath: () => [{
+            tagName: 'A',
+            origin: location.origin,
+            pathname: '/a',
+            search: '',
+            getAttribute: (name: string) => name === 'href' ? '/a' : null,
+          }],
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+
+        // Even while style readiness is still gated, correlated onMetadata warmed route-a JS in parallel.
+        assert.deepEqual(
+          loaded,
+          ['route-a'],
+          'correlated onMetadata should warm route-a module in parallel before stylesheet readiness completes',
+        );
+        styleReadinessGate.resolve();
+        await new Promise(resolve => setImmediate(resolve));
+        cleanup();
+      } finally {
+        styleReadinessGate.resolve();
+        (globalThis as any).document.addEventListener = origDocAdd;
+        (globalThis as any).document.removeEventListener = origDocRemove;
+        (globalThis as any).window.addEventListener = origWinAdd;
+        (globalThis as any).fetch = origFetch;
+        window.__webuiRegisterComponentStyles = origRegisterStyles;
+      }
+    });
+
+    test('active router preload warms assets from response Link header before body finishes parsing', async () => {
+      const origFetch = (globalThis as any).fetch;
+      const origPreloadStyles = window.__webuiPreloadStyles;
+      const preloaded: Array<[readonly string[], RequestPriority | undefined]> = [];
+      window.__webuiPreloadStyles = (hrefs, priority) => {
+        preloaded.push([hrefs, priority]);
+        return undefined;
+      };
+
+      const bodyGate = Promise.withResolvers<void>();
+      (globalThis as any).fetch = async () => {
+        const resp = {
+          ok: true,
+          url: `${location.origin}/next`,
+          headers: new Headers({
+            'content-type': 'application/json',
+            link: '</next-header.css>; rel=preload; as=style',
+          }),
+          async json() {
+            await bodyGate.promise;
+            return {
+              path: '/next',
+              chain: [{ component: 'next-page', path: '/next', params: {} }],
+              templates: {},
+              componentStyles: emptyComponentStyles(),
+            };
+          },
+        };
+        return resp;
+      };
+
+      const docListeners = new Map<string, (event: unknown) => void>();
+      const origDocAdd = (globalThis as any).document.addEventListener;
+      const origDocRemove = (globalThis as any).document.removeEventListener;
+      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
+        docListeners.set(type, fn);
+      };
+      (globalThis as any).document.removeEventListener = (type: string) => {
+        docListeners.delete(type);
+      };
+
+      try {
+        const router = new WebUIRouter();
+        const fetchPartial = (router as any).fetchPartial.bind(router) as (
+          path: string,
+          signal?: AbortSignal,
+          speculative?: boolean,
+          onResponse?: (response: Response) => void,
+        ) => Promise<PartialResponse | null>;
+        const cleanup = setupPreloadListeners({
+          basePath: '',
+          excludePaths: [],
+          currentRequestPath: '/',
+          hasCache: () => false,
+          storeCache: () => {},
+          fetchPartial,
+        });
+
+        docListeners.get('pointermove')?.({
+          pointerType: 'mouse',
+          composedPath: () => [{
+            tagName: 'A',
+            origin: location.origin,
+            pathname: '/next',
+            search: '',
+            getAttribute: (name: string) => name === 'href' ? '/next' : null,
+          }],
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(
+          preloaded,
+          [[[`${location.origin}/next-header.css`], 'low']],
+          'Link header should start style warming before response body resolves',
+        );
+        bodyGate.resolve();
+        await new Promise(resolve => setImmediate(resolve));
+        cleanup();
+      } finally {
+        bodyGate.resolve();
+        (globalThis as any).fetch = origFetch;
+        window.__webuiPreloadStyles = origPreloadStyles;
+        (globalThis as any).document.addEventListener = origDocAdd;
+        (globalThis as any).document.removeEventListener = origDocRemove;
       }
     });
 

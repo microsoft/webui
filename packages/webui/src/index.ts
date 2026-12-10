@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { types } from "node:util";
 import { addonInstallHelp, loadBinding } from "./binding.js";
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -126,12 +127,14 @@ interface NativeAddon {
   inspect(protocolData: Buffer): string;
 }
 
+type NativeStateJson = string | Uint8Array;
+
 interface NativeProtocol {
-  render(stateJson: string, entry: string, requestPath: string): Buffer;
-  prepareState(stateJson: string): PreparedState;
+  render(stateJson: NativeStateJson, entry: string, requestPath: string): Buffer;
+  prepareState(stateJson: NativeStateJson): PreparedState;
   renderPrepared(state: PreparedState, entry: string, requestPath: string): Buffer;
   renderStream(
-    stateJson: string,
+    stateJson: NativeStateJson,
     entry: string,
     requestPath: string,
     onChunk: (html: string) => void,
@@ -145,7 +148,12 @@ interface NativeProtocol {
       bodyInject?: string;
     },
   ): NativeStreamingSession;
-  renderPartial(stateJson: string, entryId: string, requestPath: string, inventoryHex: string): string;
+  renderPartial(
+    stateJson: NativeStateJson,
+    entryId: string,
+    requestPath: string,
+    inventoryHex: string,
+  ): string;
   renderComponentTemplates(componentTags: string[], inventoryHex: string): string;
   tokens(): string[];
 }
@@ -163,10 +171,14 @@ export interface PreparedState {
 }
 
 interface NativeStreamingSession {
-  start(stateJson: string): NativeStreamStep;
-  resume(instanceId: number, stateJson: string, mode?: BoundaryMode): NativeStreamStep;
+  start(stateJson: NativeStateJson): NativeStreamStep;
+  resume(
+    instanceId: number,
+    stateJson: NativeStateJson,
+    mode?: BoundaryMode,
+  ): NativeStreamStep;
   advance(): NativeStreamStep;
-  update(instanceId: number, patchJson: string): Buffer;
+  update(instanceId: number, patchJson: NativeStateJson): Buffer;
 }
 
 interface NativeBoundaryDescriptor {
@@ -189,6 +201,21 @@ function loadAddon(): NativeAddon {
 
 // ── Runtime protocol API ─────────────────────────────────────────────
 
+function encodeStateInput(state: object | string | Uint8Array): NativeStateJson {
+  if (typeof state === "string") {
+    return state;
+  }
+  if (types.isUint8Array(state)) {
+    // Snapshot SharedArrayBuffer-backed views into unshared storage so the
+    // native addon never forms a Rust byte slice over shared memory.
+    if (types.isSharedArrayBuffer(state.buffer)) {
+      return Uint8Array.prototype.slice.call(state);
+    }
+    return state;
+  }
+  return JSON.stringify(state);
+}
+
 /**
  * A decoded protocol with reusable indices for all runtime operations.
  *
@@ -209,10 +236,9 @@ export class Protocol {
   }
 
   /** Render a complete HTML response as a UTF-8 Node.js buffer. */
-  render(state: object | string, options?: RenderOptions): Buffer {
-    const stateJson = typeof state === "string" ? state : JSON.stringify(state);
+  render(state: object | string | Uint8Array, options?: RenderOptions): Buffer {
     return this.#native.render(
-      stateJson,
+      encodeStateInput(state),
       options?.entry ?? "index.html",
       options?.requestPath ?? "/",
     );
@@ -224,10 +250,8 @@ export class Protocol {
    * The returned snapshot is immutable and does not observe later mutations to
    * the source object. Prepare a new snapshot when request state changes.
    */
-  prepareState(state: object | string): PreparedState {
-    return this.#native.prepareState(
-      typeof state === "string" ? state : JSON.stringify(state),
-    );
+  prepareState(state: object | string | Uint8Array): PreparedState {
+    return this.#native.prepareState(encodeStateInput(state));
   }
 
   /** Render a prepared state snapshot without serializing or parsing it again. */
@@ -241,13 +265,12 @@ export class Protocol {
 
   /** Stream a complete HTML response in chunks around 16 KiB. */
   renderStream(
-    state: object | string,
+    state: object | string | Uint8Array,
     onChunk: (html: string) => void,
     options?: RenderOptions,
   ): void {
-    const stateJson = typeof state === "string" ? state : JSON.stringify(state);
     this.#native.renderStream(
-      stateJson,
+      encodeStateInput(state),
       options?.entry ?? "index.html",
       options?.requestPath ?? "/",
       onChunk,
@@ -256,13 +279,17 @@ export class Protocol {
 
   /** Produce a complete JSON partial-navigation response. */
   renderPartial(
-    state: object | string,
+    state: object | string | Uint8Array,
     entryId: string,
     requestPath: string,
     inventoryHex: string,
   ): string {
-    const stateJson = typeof state === "string" ? state : JSON.stringify(state);
-    return this.#native.renderPartial(stateJson, entryId, requestPath, inventoryHex);
+    return this.#native.renderPartial(
+      encodeStateInput(state),
+      entryId,
+      requestPath,
+      inventoryHex,
+    );
   }
 
   /** Render component templates and styles for on-demand loading. */
@@ -337,17 +364,19 @@ export class StreamingSession {
   }
 
   /** Render until the first runtime boundary occurrence or terminal. */
-  start(state: object | string): StreamStep {
-    return toStreamStep(this.#native.start(toStateJson(state)));
+  start(state: object | string | Uint8Array): StreamStep {
+    return toStreamStep(this.#native.start(encodeStateInput(state)));
   }
 
   /** Commit the pending occurrence through its checkpoint, then stop. */
   resume(
     instanceId: number,
-    state: object | string,
+    state: object | string | Uint8Array,
     mode: BoundaryMode = "final",
   ): StreamStep {
-    return toStreamStep(this.#native.resume(instanceId, toStateJson(state), mode));
+    return toStreamStep(
+      this.#native.resume(instanceId, encodeStateInput(state), mode),
+    );
   }
 
   /** Write following parent bytes and discover the next boundary or terminal. */
@@ -356,8 +385,8 @@ export class StreamingSession {
   }
 
   /** Push a projected state patch to a committed `updatable` occurrence. */
-  update(instanceId: number, patch: object | string): Buffer {
-    return this.#native.update(instanceId, toStateJson(patch));
+  update(instanceId: number, patch: object | string | Uint8Array): Buffer {
+    return this.#native.update(instanceId, encodeStateInput(patch));
   }
 }
 
@@ -386,10 +415,6 @@ function toBoundaryDescriptor(
     descriptor.key = boundary.key;
   }
   return descriptor;
-}
-
-function toStateJson(state: object | string): string {
-  return typeof state === "string" ? state : JSON.stringify(state);
 }
 
 /** Inspect protocol bytes and return JSON representation. */

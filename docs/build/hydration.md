@@ -106,6 +106,12 @@ discovery.
   instance overrides mount eagerly.
 - `hydratedCallback()` is the cross-policy signal for work that requires
   bindings or `w-ref` values.
+- `this.$hydratedFromSSR` is a read-only boolean reporting whether the instance's
+  initial mount hydrated existing SSR DOM (`true` across eager, lazy-deferred,
+  and streamed SSR, including while still deferred, and sticky across
+  disconnect/reconnect; `false` on client-created and soft-nav mounts). Prefer
+  `static loader()` + `ssrFresh` for route-level data, and check
+  `this.$hydratedFromSSR` in component-level islands that fetch data on mount.
 - Missing optional coordinator/browser support falls back to eager hydration.
 
 See the [Lazy Component Policy](/learn/directives/lazy) reference for

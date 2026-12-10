@@ -10,7 +10,28 @@
  * into these arrays on hot hydration/update paths.
  */
 
-export type CompiledAttrPart = string | [path: string];
+/**
+ * Single-segment path string or pre-split multi-segment array stored in
+ * `TemplateMeta.p` so runtime resolution walks segments without slicing.
+ */
+export type PathSpec = string | readonly string[];
+
+/** Integer index into the owning `TemplateMeta.p` path-segment table. */
+export type PathRef = number;
+
+/**
+ * Static dependency entry for one root key inside a compiled section.
+ *
+ * Non-negative integers name direct slots (`tx`, `a`, `c`, `c+descend`, `r`);
+ * negative integers encode pure-descent child blocks (`k = ~s`, `0..c.length-1`
+ * for conditionals and `c.length..c.length+r.length-1` for repeats) in reverse
+ * document order so stack pushes visit children in document order.
+ */
+export type CompiledDepEntry = readonly number[];
+
+export type CompiledDepMap = Readonly<Record<string, CompiledDepEntry>>;
+
+export type CompiledAttrPart = string | number;
 
 /**
  * Pre-order index of an element within one compiled section's static HTML.
@@ -53,15 +74,13 @@ export type CompiledAttrGroupMeta = [
  * paths. Explicit JavaScript registrations may supply function values instead.
  */
 export type CompiledConditionFn = (
-  v: (path: string, s?: unknown) => unknown,
+  v: (path: PathRef, s?: unknown) => unknown,
   s: unknown,
   t: (value: unknown) => boolean,
 ) => boolean;
 export type ConditionPlan = readonly (number | string | boolean)[];
-export type PlannedCondition = [plan: ConditionPlan, paths: string[]];
-export type SerializedCompiledCondition = PlannedCondition;
-export type CompiledCondition = [fn: CompiledConditionFn, paths: string[]] | PlannedCondition;
-export type TemplateCondition = CompiledCondition;
+export type PlannedCondition = [plan: ConditionPlan, paths: readonly PathRef[]];
+export type CompiledCondition = [fn: CompiledConditionFn, paths: readonly PathRef[]] | PlannedCondition;
 /** Local block index or an independently delivered template-fragment identity. */
 export type TemplateBlockReference = number | string;
 /**
@@ -70,7 +89,7 @@ export type TemplateBlockReference = number | string;
  */
 export type LazyTrigger = 1 | 2 | 3 | 4;
 export type CompiledConditionalMeta = [
-  condition: TemplateCondition,
+  condition: CompiledCondition,
   blockIndex: TemplateBlockReference,
   slot: TemplateSlot,
   /** Present only on lazy regions, whose `blockIndex` is the region identity. */
@@ -78,19 +97,19 @@ export type CompiledConditionalMeta = [
 ];
 
 export type CompiledAttrMeta =
-  | [name: string, kind: 0, value: string]
-  | [name: string, kind: 1, value: string]
-  | [name: string, kind: 2, condition: TemplateCondition]
+  | [name: string, kind: 0, value: PathRef]
+  | [name: string, kind: 1, value: PathRef]
+  | [name: string, kind: 2, condition: CompiledCondition]
   | [name: string, kind: 3, parts: CompiledAttrPart[]]
-  | [name: string, kind: 4, value: string]
-  | [name: string, kind: 5 | 6, condition: TemplateCondition];
+  | [name: string, kind: 4, value: PathRef]
+  | [name: string, kind: 5 | 6, condition: CompiledCondition];
 
 export type CompiledRepeatMeta = [
-  collection: string,
+  collection: PathRef,
   itemVar: string,
   blockIndex: TemplateBlockReference,
   slot: TemplateSlot,
-  keyPath?: string,
+  keyPath?: PathRef,
 ];
 export type CompiledEventArg =
   | ['e']
@@ -220,9 +239,11 @@ export interface TemplateBlockMeta {
   /** Additive compile-time virtualization plans; absent on ordinary templates. */
   vp?: readonly VirtualPlanV1[];
   eg?: CompiledEventGroupMeta[];
+  /** Per-section static multi-root dependency map (direct slots + child-block descent mask). */
+  dp?: CompiledDepMap;
 }
 
-export const TEMPLATE_META_VERSION = 7;
+export const TEMPLATE_META_VERSION = 8;
 
 /**
  * Pre-compiled `ShadowRootInit` dictionary emitted by the compiler whenever a
@@ -257,8 +278,8 @@ export interface TemplateMeta extends TemplateBlockMeta {
   tr?: string[];
   /** Descendant state roots captured from bootstrap for client-created children (`1` forwards all bootstrap keys). */
   ds?: readonly string[] | 1;
-  /** Shared reactive root for a compiler-proven fully covered flat section. */
-  rp?: string;
+  /** Deduplicated per-owner path table (`string` for 1-segment, `string[]` for dotted paths). */
+  p?: readonly PathSpec[];
   /** Observed host attributes index-aligned with `tr`; omitted for derived names. */
   ta?: string[];
   /**

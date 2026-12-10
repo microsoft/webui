@@ -5,9 +5,11 @@
 //! source contract used by the template compiler.
 
 mod analysis;
+mod imports;
 mod resolve;
 mod source;
 
+pub use imports::{StaticImport, StaticImportScanner};
 pub use source::analyze_sources;
 
 use std::collections::{BTreeMap, BTreeSet};

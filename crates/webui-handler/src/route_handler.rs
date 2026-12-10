@@ -472,7 +472,7 @@ impl Protocol {
                     protocol: self.protocol(),
                     render: &render,
                     index,
-                    state: &state,
+                    state: webui_state::StateSource::as_state_ref(&state),
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),
@@ -488,9 +488,21 @@ impl Protocol {
             inventory_hex,
             &mut index,
         )?;
+        let asset_base = match crate::StateInject::resolve(&state) {
+            Ok(inject) => PartialAssetBase::Effective(
+                inject
+                    .effective_asset_base(self.protocol())
+                    .map(str::to_owned),
+            ),
+            Err(_) => PartialAssetBase::InvalidRequestOverride,
+        };
         let state = select_owned_state(state, &state_selection)?;
         let response = PartialResponseWithState::new(response, state)?;
-        Ok(PartialNavigation { response, matched })
+        Ok(PartialNavigation {
+            response,
+            matched,
+            asset_base,
+        })
     }
 
     /// Test route existence using the compiled route matcher, without rendering
@@ -3491,6 +3503,17 @@ fn render_partial_indexed_with_state<'a>(
     Ok((Value::Object(result), state_selection, matched))
 }
 
+/// Maximum number of HTTP `Link` preload hints emitted on a partial response.
+const MAX_PARTIAL_PRELOAD_HINTS: usize = 16;
+
+/// Asset base resolved for a prepared partial navigation.
+enum PartialAssetBase {
+    /// Request-effective base (validated `$webui.assetBase` override, else build default).
+    Effective(Option<String>),
+    /// Request supplied an invalid `$webui.assetBase`; omit preload `Link` hints.
+    InvalidRequestOverride,
+}
+
 /// A serializable navigation response with projected state and route-match status.
 ///
 /// Returned by [`Protocol::prepare_partial`]. Its JSON representation preserves
@@ -3502,6 +3525,8 @@ pub struct PartialNavigation {
     response: PartialResponseWithState<Value>,
     #[serde(skip)]
     matched: bool,
+    #[serde(skip)]
+    asset_base: PartialAssetBase,
 }
 
 impl PartialNavigation {
@@ -3510,6 +3535,106 @@ impl PartialNavigation {
     pub fn is_match(&self) -> bool {
         self.matched
     }
+
+    /// Effective asset base for this response (`$webui.assetBase` override, else
+    /// the protocol's build default), or `None` when unset or invalid.
+    #[must_use]
+    pub fn asset_base(&self) -> Option<&str> {
+        match &self.asset_base {
+            PartialAssetBase::Effective(base) => base.as_deref(),
+            PartialAssetBase::InvalidRequestOverride => None,
+        }
+    }
+
+    /// Build a bounded HTTP `Link` header value (`<href>; rel=preload; as=style`)
+    /// for delta Link-strategy stylesheets introduced by this partial response.
+    ///
+    /// Returns `None` when the partial carries no Link stylesheets (for example
+    /// under `style`/`module` CSS or when the client's inventory already covers
+    /// all route styles), when the request supplied an invalid `$webui.assetBase`,
+    /// or when the effective base cannot anchor base-relative paths (RFC 8288
+    /// resolves relative `Link` targets against the response URL rather than
+    /// `<base href>`, so unanchored relative bases like `static/` are omitted).
+    /// Unsafe hrefs are skipped and output is capped at 16 hints.
+    #[must_use]
+    pub fn preload_link_header(&self, asset_base: Option<&str>) -> Option<String> {
+        let effective = match &self.asset_base {
+            PartialAssetBase::Effective(base) => base.as_deref(),
+            PartialAssetBase::InvalidRequestOverride => return None,
+        };
+        let styles = self.response.response.get("componentStyles")?.as_object()?;
+        if styles.get("strategy")?.as_str() != Some("link") {
+            return None;
+        }
+        let resources = styles.get("resources")?.as_object()?;
+        if resources.is_empty() {
+            return None;
+        }
+        let base = asset_base
+            .filter(|value| !value.is_empty())
+            .or(effective)
+            .filter(|value| is_safe_link_header_uri(value) && is_anchored_link_uri(value));
+        let mut header = String::new();
+        let mut count = 0usize;
+        for resource in resources.values() {
+            if count >= MAX_PARTIAL_PRELOAD_HINTS {
+                break;
+            }
+            let Some(href) = resource
+                .as_object()
+                .filter(|obj| obj.get("kind").and_then(Value::as_str) == Some("link"))
+                .and_then(|obj| obj.get("href"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if href.is_empty() || !is_safe_link_header_uri(href) {
+                continue;
+            }
+            let relative = crate::is_base_relative(href);
+            if relative && base.is_none() {
+                continue;
+            }
+            if !relative && !is_anchored_link_uri(href) {
+                continue;
+            }
+            if count > 0 {
+                header.push_str(", ");
+            }
+            header.push('<');
+            push_partial_link_href(&mut header, base, href);
+            header.push_str(">; rel=preload; as=style");
+            count += 1;
+        }
+        if count == 0 {
+            None
+        } else {
+            Some(header)
+        }
+    }
+}
+
+fn is_safe_link_header_uri(value: &str) -> bool {
+    value.bytes().all(|byte| {
+        (0x21..=0x7E).contains(&byte)
+            && !matches!(byte, b'<' | b'>' | b';' | b',' | b'"' | b'\'' | b'\\')
+    })
+}
+
+fn is_anchored_link_uri(value: &str) -> bool {
+    (value.starts_with('/') && !value.starts_with("//"))
+        || value.starts_with("https://")
+        || value.starts_with("http://")
+}
+
+fn push_partial_link_href(out: &mut String, base: Option<&str>, href: &str) {
+    if let Some(base) = base.filter(|_| crate::is_base_relative(href)) {
+        out.push_str(base);
+        if !base.ends_with('/') {
+            out.push('/');
+        }
+    }
+    out.push_str(href);
 }
 
 fn route_chain_matches(chain: &[RouteChainEntry], request_path: &str) -> bool {
@@ -4133,10 +4258,10 @@ mod tests {
 
     fn assert_client_fragment_metadata_validation(component_template: Option<&str>) {
         for (template_json, valid) in [
-            (r#"{"h":"<p>Body</p>","v":7}"#, true),
+            (r#"{"h":"<p>Body</p>","v":8}"#, true),
             ("", false),
-            (r#"{"h":"<p>Body</p>","v":7"#, false),
-            (r#"{"h":"<p>Body</p>","v":7} trailing"#, false),
+            (r#"{"h":"<p>Body</p>","v":8"#, false),
+            (r#"{"h":"<p>Body</p>","v":8} trailing"#, false),
             (r#"{"h":"<p>Body</p>","v":1e9999}"#, false),
             (r#"{"h":"<p>Body</p>","v":[{"nested":-1e9999}]}"#, false),
             (r#"{"h":"<p>Body</p>","v":"1e9999"}"#, true),
@@ -4196,7 +4321,7 @@ mod tests {
 
     #[test]
     fn protocol_validates_client_fragments_with_component_templates() {
-        assert_client_fragment_metadata_validation(Some(r#"{"h":"<main></main>","v":7}"#));
+        assert_client_fragment_metadata_validation(Some(r#"{"h":"<main></main>","v":8}"#));
     }
 
     #[test]
@@ -6652,6 +6777,168 @@ mod tests {
         assert!(json.contains(r#""items-page.css""#), "{json}");
         assert!(!json.contains("cdn.example.com"), "{json}");
         assert!(!json.contains("assetBase"), "{json}");
+    }
+
+    #[test]
+    fn partial_navigation_preload_link_header_emits_bounded_safe_delta_styles() {
+        let mut protocol = WebUIProtocol::new(HashMap::from([
+            (
+                "index.html".into(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::route_from(WebUiFragmentRoute {
+                        path: "/items".into(),
+                        fragment_id: "items-page".into(),
+                        exact: true,
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                },
+            ),
+            (
+                "items-page".into(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("<p>Items</p>")],
+                    ..Default::default()
+                },
+            ),
+        ]));
+        protocol.set_css_strategy(CssStrategy::Link);
+        protocol.components.insert(
+            "items-page".into(),
+            webui_protocol::ComponentData {
+                template_json: r#"{"h":"<p>Items</p>","th":1}"#.into(),
+                css_href: "items-page.css".into(),
+                ..Default::default()
+            },
+        );
+        protocol.asset_base = "/static/".into();
+        protocol.populate_style_closures(&["index.html"]);
+        let protocol = Protocol::new(protocol);
+
+        let cold = protocol
+            .prepare_partial(serde_json::json!({}), "index.html", "/items", "")
+            .unwrap();
+        assert_eq!(
+            cold.preload_link_header(None).as_deref(),
+            Some("</static/items-page.css>; rel=preload; as=style")
+        );
+        assert_eq!(
+            cold.preload_link_header(Some("https://cdn.example.com/v2"))
+                .as_deref(),
+            Some("<https://cdn.example.com/v2/items-page.css>; rel=preload; as=style")
+        );
+
+        // Request-level `$webui.assetBase` overrides the protocol build-time base.
+        let request_override = protocol
+            .prepare_partial(
+                serde_json::json!({"$webui": {"assetBase": "https://cdn.example.com/req/"}}),
+                "index.html",
+                "/items",
+                "",
+            )
+            .unwrap();
+        assert_eq!(
+            request_override.asset_base(),
+            Some("https://cdn.example.com/req/")
+        );
+        assert_eq!(
+            request_override.preload_link_header(None).as_deref(),
+            Some("<https://cdn.example.com/req/items-page.css>; rel=preload; as=style")
+        );
+
+        // An invalid `$webui.assetBase` omits preload hints instead of falling back to a stale base.
+        let invalid_override = protocol
+            .prepare_partial(
+                serde_json::json!({"$webui": {"assetBase": "javascript:alert(1)"}}),
+                "index.html",
+                "/items",
+                "",
+            )
+            .unwrap();
+        assert_eq!(invalid_override.asset_base(), None);
+        assert_eq!(invalid_override.preload_link_header(None), None);
+        assert_eq!(invalid_override.preload_link_header(Some("/static/")), None);
+
+        // An unanchored relative base (like `static/`) cannot be resolved safely against
+        // arbitrary nested response URLs (e.g. `/users/42`), so the Link hint is omitted.
+        let relative_override = protocol
+            .prepare_partial(
+                serde_json::json!({"$webui": {"assetBase": "static/"}}),
+                "index.html",
+                "/items",
+                "",
+            )
+            .unwrap();
+        assert_eq!(relative_override.asset_base(), Some("static/"));
+        assert_eq!(relative_override.preload_link_header(None), None);
+        assert_eq!(cold.preload_link_header(Some("static/")), None);
+        assert_eq!(
+            relative_override
+                .preload_link_header(Some("/static/"))
+                .as_deref(),
+            Some("</static/items-page.css>; rel=preload; as=style")
+        );
+
+        let cold_json = serde_json::to_value(&cold).unwrap();
+        let inv = cold_json["inventory"].as_str().unwrap();
+        let warm = protocol
+            .prepare_partial(serde_json::json!({}), "index.html", "/items", inv)
+            .unwrap();
+        assert_eq!(warm.preload_link_header(None), None);
+    }
+
+    #[test]
+    fn partial_navigation_preload_link_header_rejects_unsafe_uris_and_non_link_strategies() {
+        let mut protocol = WebUIProtocol::new(HashMap::from([
+            (
+                "index.html".into(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::route_from(WebUiFragmentRoute {
+                        path: "/bad".into(),
+                        fragment_id: "bad-page".into(),
+                        exact: true,
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                },
+            ),
+            (
+                "bad-page".into(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("<p>Bad</p>")],
+                    ..Default::default()
+                },
+            ),
+        ]));
+        protocol.set_css_strategy(CssStrategy::Link);
+        protocol.components.insert(
+            "bad-page".into(),
+            webui_protocol::ComponentData {
+                template_json: r#"{"h":"<p>Bad</p>","th":1}"#.into(),
+                css_href: "bad.css>; rel=evil\r\nX-Injected: 1".into(),
+                ..Default::default()
+            },
+        );
+        protocol.populate_style_closures(&["index.html"]);
+        let link_proto = Protocol::new(protocol.clone());
+        let nav = link_proto
+            .prepare_partial(serde_json::json!({}), "index.html", "/bad", "")
+            .unwrap();
+        assert_eq!(nav.preload_link_header(Some("/")), None);
+
+        protocol.set_css_strategy(CssStrategy::Style);
+        protocol
+            .components
+            .get_mut("bad-page")
+            .unwrap()
+            .css_href
+            .clear();
+        protocol.components.get_mut("bad-page").unwrap().css = "p { color: red; }".into();
+        let style_proto = Protocol::new(protocol);
+        let style_nav = style_proto
+            .prepare_partial(serde_json::json!({}), "index.html", "/bad", "")
+            .unwrap();
+        assert_eq!(style_nav.preload_link_header(Some("/")), None);
     }
 
     #[test]

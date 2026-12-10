@@ -42,10 +42,6 @@ interface SpeculativeStylesheetPreload {
   readonly startedAt: number;
 }
 
-interface ElementBinding {
-  readonly element: Element;
-}
-
 interface InstalledGuard {
   readonly effective: boolean;
   readonly release: () => void;
@@ -503,7 +499,7 @@ export function installTemplateLinkStyles(
   meta: TemplateMeta,
   shadowRoot: ShadowRoot | null,
   stagingRoot: ParentNode,
-  bindings: readonly ElementBinding[],
+  targets: readonly (Node | undefined)[],
   deferredCallbacks?: DeferredContentCallbacks,
 ): boolean {
   if (!shadowRoot) return false;
@@ -514,7 +510,7 @@ export function installTemplateLinkStyles(
   activeStyleMounts.get(root)?.();
   const state = getTemplateLinkStyleState(meta);
   let nativeOnly =
-    hasBoundStylesheetLink(links, bindings) ||
+    hasBoundStylesheetLink(links, targets) ||
     hasEventStylesheetLink(meta, state.descriptors);
   if (
     !nativeOnly &&
@@ -1013,9 +1009,9 @@ function deactivatePromotedLinks(links: readonly HTMLLinkElement[]): void {
 
 function hasBoundStylesheetLink(
   links: readonly HTMLLinkElement[],
-  bindings: readonly ElementBinding[],
+  targets: readonly (Node | undefined)[],
 ): boolean {
-  return bindings.some(binding => links.includes(binding.element as HTMLLinkElement));
+  return targets.some(node => links.includes(node as HTMLLinkElement));
 }
 
 function hasEventStylesheetLink(

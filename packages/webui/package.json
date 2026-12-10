@@ -24,6 +24,7 @@
     "dist/platform.*",
     "dist/binding.*",
     "dist/build.*",
+    "dist/chunks.*",
     "wasm/"
   ],
   "scripts": {
@@ -32,7 +33,7 @@
     "postbuild": "node dist/install.js",
     "prepack": "node scripts/prepare-ai.js",
     "postinstall": "node --input-type=module -e \"try{await import('./dist/install.js')}catch{}\"",
-    "test": "pnpm --filter @microsoft/webui-framework build --incremental false && tsc --project tsconfig.test.json && node --test ../../examples/build-client.test.mjs ../../examples/native-build.test.mjs dist/test/ai-reference.test.js dist/test/http-helpers.test.js dist/test/integration.test.js dist/test/native-addon-loading.test.js dist/test/external-projection.test.js dist/test/native-install.test.js"
+    "test": "pnpm --filter @microsoft/webui-framework build --incremental false && tsc --project tsconfig.test.json && node --test ../../examples/build-client.test.mjs ../../examples/native-build.test.mjs dist/test/ai-reference.test.js dist/test/http-helpers.test.js dist/test/integration.test.js dist/test/native-addon-loading.test.js dist/test/external-projection.test.js dist/test/chunk-groups.test.js dist/test/native-install.test.js"
   },
   "engines": {
     "node": ">=18"
@@ -56,6 +57,12 @@
       "import": {
         "types": "./dist/build.d.ts",
         "default": "./dist/build.js"
+      }
+    },
+    "./chunks.js": {
+      "import": {
+        "types": "./dist/chunks.d.ts",
+        "default": "./dist/chunks.js"
       }
     }
   },

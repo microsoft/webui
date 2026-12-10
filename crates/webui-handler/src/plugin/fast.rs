@@ -7,10 +7,10 @@
 //! owns behavior shared by both versions and keeps the original `plugin::fast`
 //! public path available.
 
-use crate::{ResponseWriter, Result};
+use crate::{format_plain_json_scalar, ResponseWriter, Result, ScalarBuffer};
 use serde_json::Value;
-use std::borrow::Cow;
 use webui_protocol::attrs::camel_to_kebab;
+use webui_state::{StateKind, StateRef, StateSource};
 
 pub use super::fast_v2::FastV2HydrationPlugin;
 
@@ -28,29 +28,45 @@ pub(crate) fn write_route_component_state(
     state: &Value,
     writer: &mut dyn ResponseWriter,
 ) -> Result<()> {
-    let map = match state.as_object() {
-        Some(map) => map,
-        None => return Ok(()),
+    write_route_component_state_ref(state.as_state_ref(), writer)
+}
+
+pub(crate) fn write_route_component_state_ref(
+    state: StateRef<'_>,
+    writer: &mut dyn ResponseWriter,
+) -> Result<()> {
+    let Some(obj) = state.as_object() else {
+        return Ok(());
     };
 
-    for (key, value) in map {
-        let value = match value {
-            Value::String(value) => Cow::Borrowed(value.as_str()),
-            Value::Number(value) => Cow::Owned(value.to_string()),
-            Value::Bool(true) => Cow::Borrowed("true"),
-            Value::Bool(false) => Cow::Borrowed("false"),
-            _ => continue,
+    let mut result = Ok(());
+    obj.for_each_entry(&mut |key, value| {
+        if result.is_err() {
+            return;
+        }
+        let mut scalar = ScalarBuffer::new();
+        let text = match value.kind() {
+            StateKind::Str(s) => s,
+            StateKind::Int(_) | StateKind::Uint(_) | StateKind::Float(_) | StateKind::Bool(_) => {
+                let Some(formatted) = format_plain_json_scalar(&mut scalar, value) else {
+                    return;
+                };
+                formatted
+            }
+            _ => return,
         };
 
         let attr_name = camel_to_kebab(key);
-        writer.write(" ")?;
-        writer.write(&attr_name)?;
-        writer.write("=\"")?;
-        crate::route_renderer::write_escaped_state_attr(writer, value.as_ref())?;
-        writer.write("\"")?;
-    }
+        result = (|| {
+            writer.write(" ")?;
+            writer.write(&attr_name)?;
+            writer.write("=\"")?;
+            crate::route_renderer::write_escaped_state_attr(writer, text)?;
+            writer.write("\"")
+        })();
+    });
 
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -220,5 +236,60 @@ mod tests {
             assert_eq!(writer.output, expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn fast_route_component_state_key_order_matches_across_value_tape_and_derive() {
+        #[derive(crate::WebUIState)]
+        struct CollidingRouteState {
+            #[webui(rename = "myValue")]
+            my_value: &'static str,
+            #[webui(rename = "my-value")]
+            my_kebab: &'static str,
+        }
+
+        let json = r#"{"myValue":"camel","my-value":"kebab"}"#;
+        let value: Value = serde_json::from_str(json).expect("parse value");
+        let mut tape_buf = webui_state::JsonTapeBuf::new();
+        let tape = tape_buf.parse(json).expect("parse tape");
+        let derived = CollidingRouteState {
+            my_value: "camel",
+            my_kebab: "kebab",
+        };
+
+        let render_ref = |src: webui_state::StateRef<'_>| {
+            let mut writer = TestWriter::new();
+            write_route_component_state_ref(src, &mut writer).expect("write attrs");
+            writer.output
+        };
+
+        let expected = render_ref(value.as_state_ref());
+        assert_eq!(render_ref(tape.as_state_ref()), expected);
+        assert_eq!(render_ref(derived.as_state_ref()), expected);
+
+        // Native HashMap<String, V> and HashMap<&str, V> must also be deterministic
+        // and match BTreeMap sorted order regardless of insertion order or hash seed.
+        let mut btree = std::collections::BTreeMap::new();
+        btree.insert("myValue", "camel");
+        btree.insert("my-value", "kebab");
+        let expected_sorted = render_ref(btree.as_state_ref());
+
+        for trial in 0..8 {
+            let mut hash_str = std::collections::HashMap::new();
+            let mut hash_owned = std::collections::HashMap::new();
+            if trial % 2 == 0 {
+                hash_str.insert("myValue", "camel");
+                hash_str.insert("my-value", "kebab");
+                hash_owned.insert("myValue".to_string(), "camel");
+                hash_owned.insert("my-value".to_string(), "kebab");
+            } else {
+                hash_str.insert("my-value", "kebab");
+                hash_str.insert("myValue", "camel");
+                hash_owned.insert("my-value".to_string(), "kebab");
+                hash_owned.insert("myValue".to_string(), "camel");
+            }
+            assert_eq!(render_ref(hash_str.as_state_ref()), expected_sorted);
+            assert_eq!(render_ref(hash_owned.as_state_ref()), expected_sorted);
+        }
     }
 }

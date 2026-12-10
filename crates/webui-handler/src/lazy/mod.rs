@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use webui_protocol::{
     web_ui_fragment::Fragment, WebUIFragmentFor, WebUIProtocol, WebUiFragmentRoute,
 };
+use webui_state::{StateArrayRef, StateRef};
 
 pub(crate) use index::LazyIndex;
 pub(crate) type LazySelection<'a> = HashSet<&'a str>;
@@ -27,7 +28,7 @@ pub(crate) struct SelectionInput<'protocol, 'state, 'index> {
     pub(crate) protocol: &'protocol WebUIProtocol,
     pub(crate) render: &'index ResolvedRenderFragmentIndex<'protocol>,
     pub(crate) index: &'protocol LazyIndex,
-    pub(crate) state: &'state Value,
+    pub(crate) state: StateRef<'state>,
     pub(crate) entry: &'protocol str,
     pub(crate) request_path: &'protocol str,
     pub(crate) routes: &'protocol route_matcher::CompiledRouteIndex,
@@ -43,14 +44,14 @@ enum Frame<'protocol, 'state> {
     Component(&'protocol str),
     Repeat {
         repeat: &'protocol WebUIFragmentFor,
-        items: &'state [Value],
+        items: StateArrayRef<'state>,
         next: usize,
     },
     IterationEnd(VisibleLoopScope),
     RepeatEnd {
         name: &'protocol str,
         owned: Option<Value>,
-        borrowed: Option<&'state Value>,
+        borrowed: Option<StateRef<'state>>,
     },
     RouteEnd {
         base: Cow<'protocol, str>,
@@ -318,7 +319,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
     fn repeat(
         &mut self,
         repeat: &'protocol WebUIFragmentFor,
-        items: &'state [Value],
+        items: StateArrayRef<'state>,
         next: usize,
     ) -> Result<()> {
         let Some(item) = items.get(next) else {

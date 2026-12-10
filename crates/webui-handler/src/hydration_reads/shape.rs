@@ -7,8 +7,9 @@ use serde::{
     ser::{SerializeMap, SerializeSeq},
     Serialize, Serializer,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use webui_protocol::{HydrationReadField, HydrationReadPath, HydrationReadPlan};
+use webui_state::{StateArrayRef, StateKind, StateObjectRef, StateRef};
 
 use super::{compact_string_length, invalid_plan, scope_is_active, ReadSelection, Selector};
 use crate::{write_script_safe_json_str, HandlerError, KeyView, ResponseWriter, Result};
@@ -28,7 +29,7 @@ impl<'a> ReadSelection<'a> {
         &self,
         writer: &mut dyn ResponseWriter,
         scratch: &mut Vec<u8>,
-        state: &Value,
+        state: StateRef<'_>,
         whole: KeyView<'_>,
     ) -> Result<()> {
         let Some(source) = state.as_object() else {
@@ -60,13 +61,15 @@ impl<'a> ReadSelection<'a> {
             if name == crate::STATE_INJECT_KEY {
                 continue;
             }
-            if let Some(value) = source.get(name) {
+            if let Some((value, raw)) = source.get_with_raw(name) {
                 write_field(walk.output, &mut first, name)?;
                 if let Some(selectors) = selectors {
                     walk.compact_lengths = self.can_compact_strings(name);
-                    walk.write_value(value, selectors)?;
+                    walk.write_value(value, raw, selectors)?;
+                } else if let Some(raw) = raw {
+                    walk.output.extend_from_slice(raw.as_bytes());
                 } else {
-                    json(walk.output, value)?;
+                    json(walk.output, &value)?;
                 }
             }
         }
@@ -135,13 +138,18 @@ struct Walk<'a, 's, 'o> {
 }
 
 impl<'a, 's> Walk<'a, 's, '_> {
-    fn write_value(&mut self, source: &'s Value, selectors: &[Selector<'a>]) -> Result<()> {
+    fn write_value(
+        &mut self,
+        source: StateRef<'s>,
+        raw: Option<&'s str>,
+        selectors: &[Selector<'a>],
+    ) -> Result<()> {
         self.todo.extend(selectors.iter().copied().map(Read::scope));
-        self.descend(source, 0)?;
+        self.descend(source, raw, 0)?;
         while let Some(frame) = self.frames.last_mut() {
             let start = self.todo.len();
-            if let Some(child) = frame.next(&mut self.todo, self.output)? {
-                self.descend(child, start)?;
+            if let Some((child, child_raw)) = frame.next(&mut self.todo, self.output)? {
+                self.descend(child, child_raw, start)?;
             } else {
                 frame.close(self.output);
                 self.todo.truncate(frame.start);
@@ -212,25 +220,29 @@ impl<'a, 's> Walk<'a, 's, '_> {
         Ok(())
     }
 
-    fn descend(&mut self, value: &'s Value, start: usize) -> Result<()> {
+    fn descend(&mut self, value: StateRef<'s>, raw: Option<&'s str>, start: usize) -> Result<()> {
         let (full, truthy) = self.expand(start)?;
         if full {
             self.todo.truncate(start);
-            return json(self.output, value);
+            if let Some(raw) = raw.or_else(|| value.compact_raw_json()) {
+                self.output.extend_from_slice(raw.as_bytes());
+                return Ok(());
+            }
+            return json(self.output, &value);
         }
         let reads = &mut self.todo[start..];
-        let kind = match value {
-            Value::Object(map) => {
+        let kind = match value.kind() {
+            StateKind::Object(obj) => {
                 reads.sort_unstable_by_key(|read| read.head());
                 self.output.push(b'{');
                 FrameKind::Object {
-                    map,
+                    obj,
                     cursor: start,
                     first: true,
                     truthy,
                 }
             }
-            Value::Array(items) => {
+            StateKind::Array(items) => {
                 if let Some(fields) = flat_item_fields(reads, items)? {
                     self.todo.truncate(start);
                     return json(
@@ -252,20 +264,30 @@ impl<'a, 's> Walk<'a, 's, '_> {
                     index: 0,
                 }
             }
-            Value::String(text) if !truthy && reads.iter().any(Read::reads_length) => {
+            StateKind::Str(text) if !truthy && reads.iter().any(Read::reads_length) => {
                 let compact = self.compact_lengths
                     && compact_string_length(text.len())
                     && reads.iter().all(Read::reads_length);
                 self.todo.truncate(start);
                 return if compact {
                     json(self.output, &StringLength { length: text.len() })
+                } else if let Some(raw) = raw {
+                    self.output.extend_from_slice(raw.as_bytes());
+                    Ok(())
                 } else {
                     json(self.output, text)
                 };
             }
             _ => {
                 self.todo.truncate(start);
-                return json(self.output, if truthy { value } else { &Value::Null });
+                if truthy {
+                    if let Some(raw) = raw {
+                        self.output.extend_from_slice(raw.as_bytes());
+                        return Ok(());
+                    }
+                    return json(self.output, &value);
+                }
+                return json(self.output, &Value::Null);
             }
         };
         self.frames.push(Frame { start, kind });
@@ -279,7 +301,7 @@ fn is_length_read(path: &[HydrationReadField]) -> bool {
 
 fn flat_item_fields<'a>(
     reads: &[Read<'a>],
-    items: &[Value],
+    items: StateArrayRef<'_>,
 ) -> Result<Option<&'a [HydrationReadPath]>> {
     let [read] = reads else {
         return Ok(None);
@@ -303,12 +325,12 @@ fn flat_item_fields<'a>(
             .values
             .iter()
             .all(|read| !read.truthy && read.path.len() == 1)
-        && items.iter().all(|item| !item.is_array()))
+        && items.iter().all(|item| item.as_array().is_none()))
     .then_some(&node.values))
 }
 
 struct FlatItems<'a> {
-    items: &'a [Value],
+    items: StateArrayRef<'a>,
     fields: &'a [HydrationReadPath],
     compact_lengths: bool,
 }
@@ -317,7 +339,7 @@ impl Serialize for FlatItems<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
         let keep_strings = self.fields.iter().any(|read| is_length_read(&read.path));
-        for item in self.items {
+        for item in self.items.iter() {
             seq.serialize_element(&FlatFields {
                 item,
                 fields: self.fields,
@@ -330,7 +352,7 @@ impl Serialize for FlatItems<'_> {
 }
 
 struct FlatFields<'a> {
-    item: &'a Value,
+    item: StateRef<'a>,
     fields: &'a [HydrationReadPath],
     keep_strings: bool,
     compact_lengths: bool,
@@ -338,9 +360,9 @@ struct FlatFields<'a> {
 
 impl Serialize for FlatFields<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let item = match self.item {
-            Value::Object(item) => item,
-            Value::String(text) if self.keep_strings => {
+        let item = match self.item.kind() {
+            StateKind::Object(item) => item,
+            StateKind::Str(text) if self.keep_strings => {
                 return if self.compact_lengths && compact_string_length(text.len()) {
                     StringLength { length: text.len() }.serialize(serializer)
                 } else {
@@ -353,7 +375,7 @@ impl Serialize for FlatFields<'_> {
         for read in self.fields {
             let field = &read.path[0].key;
             if let Some(value) = item.get(field) {
-                map.serialize_entry(field, value)?;
+                map.serialize_entry(field, &value)?;
             }
         }
         map.end()
@@ -367,13 +389,13 @@ struct Frame<'s> {
 
 enum FrameKind<'s> {
     Object {
-        map: &'s Map<String, Value>,
+        obj: StateObjectRef<'s>,
         cursor: usize,
         first: bool,
         truthy: bool,
     },
     Array {
-        items: &'s [Value],
+        items: StateArrayRef<'s>,
         each_end: usize,
         cursor: usize,
         index: usize,
@@ -381,28 +403,32 @@ enum FrameKind<'s> {
 }
 
 impl<'s> Frame<'s> {
-    fn next(&mut self, todo: &mut Vec<Read<'_>>, out: &mut Vec<u8>) -> Result<Option<&'s Value>> {
+    fn next(
+        &mut self,
+        todo: &mut Vec<Read<'_>>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(StateRef<'s>, Option<&'s str>)>> {
         match &mut self.kind {
             FrameKind::Object {
-                map, cursor, first, ..
-            } => next_field(map, cursor, first, todo, out),
+                obj, cursor, first, ..
+            } => next_field(*obj, cursor, first, todo, out),
             FrameKind::Array {
                 items,
                 each_end,
                 cursor,
                 index,
-            } => next_item(items, self.start..*each_end, cursor, index, (todo, out)),
+            } => next_item(*items, self.start..*each_end, cursor, index, (todo, out)),
         }
     }
 
     fn close(&self, out: &mut Vec<u8>) {
         match self.kind {
             FrameKind::Object {
-                map, first, truthy, ..
+                obj, first, truthy, ..
             } => {
                 // The condition evaluator distinguishes an empty object from a
                 // nonempty one. No authored path can read the placeholder key.
-                if truthy && first && !map.is_empty() {
+                if truthy && first && !obj.is_empty() {
                     out.extend_from_slice(br#""":null"#);
                 }
                 out.push(b'}');
@@ -413,12 +439,12 @@ impl<'s> Frame<'s> {
 }
 
 fn next_field<'s>(
-    map: &'s Map<String, Value>,
+    obj: StateObjectRef<'s>,
     cursor: &mut usize,
     first: &mut bool,
     todo: &mut Vec<Read<'_>>,
     out: &mut Vec<u8>,
-) -> Result<Option<&'s Value>> {
+) -> Result<Option<(StateRef<'s>, Option<&'s str>)>> {
     let end = todo.len();
     while *cursor < end {
         let start = *cursor;
@@ -427,26 +453,26 @@ fn next_field<'s>(
         let Some(head) = head else {
             continue;
         };
-        if let Some(value) = map.get(head) {
+        if let Some(entry) = obj.get_with_raw(head) {
             write_field(out, first, head)?;
             for i in start..*cursor {
                 todo.push(todo[i].child());
             }
-            return Ok(Some(value));
+            return Ok(Some(entry));
         }
     }
     Ok(None)
 }
 
 fn next_item<'s>(
-    items: &'s [Value],
+    items: StateArrayRef<'s>,
     each: std::ops::Range<usize>,
     cursor: &mut usize,
     index: &mut usize,
     (todo, out): (&mut Vec<Read<'_>>, &mut Vec<u8>),
-) -> Result<Option<&'s Value>> {
+) -> Result<Option<(StateRef<'s>, Option<&'s str>)>> {
     let end = todo.len();
-    while let Some(value) = items.get(*index) {
+    while let Some(entry) = items.get_with_raw(*index) {
         if *index != 0 {
             out.push(b',');
         }
@@ -467,7 +493,7 @@ fn next_item<'s>(
         for i in start..*cursor {
             todo.push(todo[i].child());
         }
-        return Ok(Some(value));
+        return Ok(Some(entry));
     }
     Ok(None)
 }

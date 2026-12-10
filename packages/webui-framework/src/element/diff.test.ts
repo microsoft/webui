@@ -74,14 +74,26 @@ describe('dotWalk (allocation-free dotted path)', () => {
     // Simulates resolving `item.name` against the `item` scope variable.
     assert.equal(dotWalk({ name: 'A' }, 'item.name', 5), 'A');
   });
+
+  test('walks pre-split segment arrays directly without slicing', () => {
+    const item = { user: { address: { city: 'Seattle' }, title: 'A\u{1F642}' } };
+    assert.equal(dotWalk(item, ['user', 'address', 'city'], 0), 'Seattle');
+    assert.equal(dotWalk(item.user, ['item', 'address', 'city'], 1), 'Seattle');
+    assert.equal(dotWalk(item, ['user', 'title', 'length'], 0), 5);
+    assert.equal(dotWalk(item, ['user', 'missing', 'x'], 0), undefined);
+    assert.equal(dotWalk(item, ['user', 'address', 'city'], 0, true), true);
+    assert.equal(dotWalk(item, ['user', 'address', 'zip'], 0, true), false);
+    assert.equal(dotWalk('abc', ['length'], 0), 3);
+    assert.equal(dotWalk('abc', ['length', 'extra'], 0), undefined);
+  });
 });
 
 function emptyInstance(): TemplateInstance {
   return {
+    meta: { h: '' },
     container: null,
     nodes: [],
-    texts: [],
-    attrs: [],
+    targets: [],
     conds: [],
     repeats: [],
   };

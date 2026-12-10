@@ -16,9 +16,9 @@ use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
 use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError, Protocol,
-    RenderCapacityHints, RenderOptions, SessionOptions, StreamStep as HandlerStreamStep,
-    StreamingSession as HandlerStreamingSession, WebUIHandler,
+    with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
+    HandlerError, Protocol, RenderCapacityHints, RenderOptions, SessionOptions,
+    StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession, WebUIHandler,
 };
 
 // PyO3's exception macro uses `Result::expect` inside its one-time type initializer.
@@ -319,21 +319,23 @@ impl NativeRenderer {
         input: &JsonInput,
         options: &OwnedRenderOptions,
     ) -> Result<Vec<u8>, BindingError> {
-        let state = serde_json::from_slice::<Value>(input.as_bytes())
-            .map_err(|error| BindingError::state(format!("failed to parse state JSON: {error}")))?;
+        let state_str = input.as_str()?;
         let capacity = self
             .output_capacity_hints
             .load(&options.entry_id, &options.request_path);
-        let mut writer = BytesWriter::with_capacity(capacity);
-        self.handler
-            .render(&self.protocol, &state, &options.borrowed(), &mut writer)
-            .map_err(render_binding_error)?;
-        self.output_capacity_hints.store(
-            &options.entry_id,
-            &options.request_path,
-            writer.bytes.len(),
-        );
-        Ok(writer.bytes)
+        with_thread_local_tape(state_str, |tape| {
+            let mut writer = BytesWriter::with_capacity(capacity);
+            self.handler
+                .render(&self.protocol, tape, &options.borrowed(), &mut writer)
+                .map_err(render_binding_error)?;
+            self.output_capacity_hints.store(
+                &options.entry_id,
+                &options.request_path,
+                writer.bytes.len(),
+            );
+            Ok(writer.bytes)
+        })
+        .map_err(|error| BindingError::state(format!("failed to parse state JSON: {error}")))?
     }
 }
 

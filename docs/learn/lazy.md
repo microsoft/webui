@@ -154,10 +154,28 @@ want separate chunks. A dynamic import alone does not force your bundler to
 split. Avoid static imports of lazy-only behavior unless you deliberately want
 it in startup JavaScript.
 
+At build time, WebUI checks eager modules (entry scripts, eager components, and
+their transitive static value imports) for leftover static imports of
+components that only `<if lazy>` regions use, and emits a
+`lazy-static-import-defeat` warning naming the lazy region, component, and
+offending importer location. TypeScript `import type` / `export type`, dynamic
+`import()`, same-region lazy children, and shared components that also appear
+eagerly in entry or `<route>` templates do not trigger this warning. The
+warning is also emitted in `webui build --format json` and returned in Node
+`build()` / `prepareBuild().finish()` warnings.
+
+For multi-route apps using Vite, Rollup, or Rolldown, pass WebUI's derived
+`chunkGroups` (from `prepareBuild().chunkGroups`, `build().chunkGroups`, or
+`webui build --metafile`) to `createManualChunks()` or `createAdvancedChunks()`
+from `@microsoft/webui/chunks.js` (or `@microsoft/webui/build.js`) to coalesce
+co-loaded route and lazy-pack components without crossing `<if lazy>`
+boundaries. See
+[Route and lazy-pack chunk grouping](../build/integrations/node#route-and-lazy-pack-chunk-grouping).
+
 A region loads its pack and its components' scripts in parallel, and renders its body
 only after both have arrived, so the custom elements are defined before they
-are inserted. In development builds the runtime warns when a component that only
-lazy regions use is already defined at startup, which means a static import
+are inserted. In development builds the runtime also warns when a component that
+only lazy regions use is already defined at startup, which means a static import
 pulled it into your startup bundle, and when a region's components have no loader.
 
 A component's script is the `.ts` or `.js` file next to its `.html`. For a
