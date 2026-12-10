@@ -19,7 +19,7 @@
       <ntp-swatch-grid label="Backgrounds" selected="{{selected}}" :items="{{swatches}}" @select="{chooseImage(e)}"></ntp-swatch-grid>
     </div>
     <label class="toggle"><span><strong>Refresh daily</strong><small>Show a new image from this collection every day.</small></span>
-      <input type="checkbox" role="switch" ?checked="{{daily}}" @change="{toggleDaily(e)}"></label>
+      <input type="checkbox" role="switch" :checked="{{daily}}" @change="{toggleDaily(e)}"></label>
     <p class="status" role="status">{{status}}</p>
     <footer class="foot">
       <button type="button" class="link" @click="{shuffle()}">Surprise me</button>

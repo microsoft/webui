@@ -83,6 +83,11 @@ pub const INTEGRATION_BUILDS: &[IntegrationBuild] = &[
             },
             BuildCommand {
                 cmd: "node",
+                args: &["--check", "ntp/controls.test.mjs"],
+                cwd: Some("examples/integration/lazy-ui-bench"),
+            },
+            BuildCommand {
+                cmd: "node",
                 args: &["--test", "responsiveness.test.mjs", "ntp/serve.test.mjs"],
                 cwd: Some("examples/integration/lazy-ui-bench"),
             },

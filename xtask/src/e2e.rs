@@ -195,6 +195,26 @@ const SUITES: &[PlaywrightSuite] = &[
     },
 ];
 
+/// Browser E2E suite driven directly by `node --test` without a `package.json`.
+struct NodeBrowserSuite {
+    name: &'static str,
+    dir: &'static str,
+    files: &'static [&'static str],
+}
+
+const NODE_BROWSER_SUITES: &[NodeBrowserSuite] = &[NodeBrowserSuite {
+    name: "lazy-ui-bench",
+    dir: "examples/integration/lazy-ui-bench",
+    files: &["ntp/controls.test.mjs"],
+}];
+
+struct SuiteJob {
+    name: String,
+    dir: PathBuf,
+    program: &'static str,
+    args: Vec<&'static str>,
+}
+
 struct TestResult {
     name: String,
     success: bool,
@@ -438,7 +458,8 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     // Run tests in parallel with progress tracking
-    let total = suites.len();
+    let node_suites = collect_node_browser_suites();
+    let total = suites.len() + node_suites.len();
     let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     eprintln!(
         "\n{} Running Playwright tests ({} suites in parallel)...\n",
@@ -446,56 +467,50 @@ pub fn run(args: &[String]) -> ExitCode {
         total,
     );
 
-    let handles: Vec<_> = suites
-        .iter()
-        .filter_map(|suite| {
-            let name = suite.name.to_string();
-            let dir = PathBuf::from(suite.dir);
-            let test_script = if update_snapshots {
-                // Skip suites that don't have an update-snapshots script.
-                let pkg_path = dir.join("package.json");
-                let has_update_script = std::fs::read_to_string(&pkg_path)
-                    .ok()
-                    .is_some_and(|json| json.contains(suite.update_snapshots_script));
-                if !has_update_script {
-                    let n = completed.fetch_add(1, Ordering::SeqCst) + 1;
-                    let progress = console::style(format!("[{n}/{total}]")).dim();
-                    eprintln!(
-                        "  {} {progress} {} {}",
-                        console::style("–").dim(),
-                        console::style(&name).bold(),
-                        console::style("(skipped, no update-snapshots script)").dim(),
-                    );
-                    return None;
-                }
-                suite.update_snapshots_script
-            } else {
-                suite.test_script
-            };
-            let done = completed.clone();
-            Some(thread::spawn(move || {
-                let start = Instant::now();
-                let (success, output) = run_test(&name, &dir, test_script);
-                let elapsed = start.elapsed().as_secs_f64();
-                let n = done.fetch_add(1, Ordering::SeqCst) + 1;
-                let icon = if success {
-                    console::style("✔").green().to_string()
-                } else {
-                    console::style("✘").red().bold().to_string()
-                };
-                let progress = console::style(format!("[{n}/{total}]")).dim();
-                eprintln!(
-                    "  {icon} {progress} {} {}",
-                    console::style(&name).bold(),
-                    console::style(format!("({elapsed:.1}s)")).dim(),
-                );
-                TestResult {
-                    name,
-                    success,
-                    output,
-                }
-            }))
-        })
+    let mut jobs = Vec::with_capacity(total);
+    for suite in &suites {
+        let name = suite.name.to_string();
+        let dir = PathBuf::from(suite.dir);
+        let test_script = if update_snapshots {
+            // Skip suites that don't have an update-snapshots script.
+            let pkg_path = dir.join("package.json");
+            let has_update_script = std::fs::read_to_string(&pkg_path)
+                .ok()
+                .is_some_and(|json| json.contains(suite.update_snapshots_script));
+            if !has_update_script {
+                log_skipped_suite(&name, total, &completed);
+                continue;
+            }
+            suite.update_snapshots_script
+        } else {
+            suite.test_script
+        };
+        jobs.push(SuiteJob {
+            name,
+            dir,
+            program: "pnpm",
+            args: vec![test_script],
+        });
+    }
+    for suite in node_suites {
+        if update_snapshots {
+            log_skipped_suite(suite.name, total, &completed);
+            continue;
+        }
+        let mut args = Vec::with_capacity(suite.files.len() + 1);
+        args.push("--test");
+        args.extend_from_slice(suite.files);
+        jobs.push(SuiteJob {
+            name: suite.name.to_string(),
+            dir: PathBuf::from(suite.dir),
+            program: "node",
+            args,
+        });
+    }
+
+    let handles: Vec<_> = jobs
+        .into_iter()
+        .map(|job| spawn_suite_job(job, total, completed.clone()))
         .collect();
 
     let mut results: Vec<TestResult> = Vec::with_capacity(handles.len());
@@ -554,15 +569,65 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_test(name: &str, dir: &Path, script: &str) -> (bool, String) {
-    let mut cmd = util::build_command("pnpm", &[script]);
-    cmd.current_dir(dir)
+fn collect_node_browser_suites() -> Vec<&'static NodeBrowserSuite> {
+    NODE_BROWSER_SUITES
+        .iter()
+        .filter(|suite| {
+            let dir = Path::new(suite.dir);
+            suite.files.iter().all(|file| dir.join(file).exists())
+        })
+        .collect()
+}
+
+fn log_skipped_suite(name: &str, total: usize, completed: &std::sync::atomic::AtomicUsize) {
+    let n = completed.fetch_add(1, Ordering::SeqCst) + 1;
+    let progress = console::style(format!("[{n}/{total}]")).dim();
+    eprintln!(
+        "  {} {progress} {} {}",
+        console::style("–").dim(),
+        console::style(name).bold(),
+        console::style("(skipped, no update-snapshots script)").dim(),
+    );
+}
+
+fn spawn_suite_job(
+    job: SuiteJob,
+    total: usize,
+    completed: Arc<std::sync::atomic::AtomicUsize>,
+) -> thread::JoinHandle<TestResult> {
+    thread::spawn(move || {
+        let start = Instant::now();
+        let (success, output) = run_test(&job);
+        let elapsed = start.elapsed().as_secs_f64();
+        let n = completed.fetch_add(1, Ordering::SeqCst) + 1;
+        let icon = if success {
+            console::style("✔").green().to_string()
+        } else {
+            console::style("✘").red().bold().to_string()
+        };
+        let progress = console::style(format!("[{n}/{total}]")).dim();
+        eprintln!(
+            "  {icon} {progress} {} {}",
+            console::style(&job.name).bold(),
+            console::style(format!("({elapsed:.1}s)")).dim(),
+        );
+        TestResult {
+            name: job.name,
+            success,
+            output,
+        }
+    })
+}
+
+fn run_test(job: &SuiteJob) -> (bool, String) {
+    let mut cmd = util::build_command(job.program, &job.args);
+    cmd.current_dir(&job.dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (false, format!("Failed to spawn pnpm test: {e}")),
+        Err(e) => return (false, format!("Failed to spawn {}: {e}", job.program)),
     };
 
     match child.wait_with_output() {
@@ -576,7 +641,7 @@ fn run_test(name: &str, dir: &Path, script: &str) -> (bool, String) {
             }
             (output.status.success(), combined)
         }
-        Err(e) => (false, format!("Failed to wait for {name}: {e}")),
+        Err(e) => (false, format!("Failed to wait for {}: {e}", job.name)),
     }
 }
 
@@ -626,7 +691,7 @@ fn set_env_var(key: &str, value: impl AsRef<std::ffi::OsStr>) {
 
 #[cfg(test)]
 mod tests {
-    use super::SUITES;
+    use super::{NODE_BROWSER_SUITES, SUITES};
 
     #[test]
     fn press_prepares_shared_binaries_before_servers() -> Result<(), &'static str> {
@@ -636,6 +701,17 @@ mod tests {
             .ok_or("Press suite must be configured")?;
         assert_eq!(press.pre_script, Some("build:e2e"));
         assert_eq!(press.test_script, "test:e2e");
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_ui_bench_browser_regression_suite_is_configured() -> Result<(), &'static str> {
+        let bench = NODE_BROWSER_SUITES
+            .iter()
+            .find(|suite| suite.name == "lazy-ui-bench")
+            .ok_or("lazy-ui-bench browser suite must be configured")?;
+        assert_eq!(bench.dir, "examples/integration/lazy-ui-bench");
+        assert!(bench.files.contains(&"ntp/controls.test.mjs"));
         Ok(())
     }
 }
