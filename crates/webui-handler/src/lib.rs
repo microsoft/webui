@@ -2569,6 +2569,19 @@ fn write_component_asset_style_manifest(
     writer.write("</script>")
 }
 
+#[cold]
+#[inline(never)]
+fn emit_mpa_head_tags(
+    context: &mut WebUIProcessContext<'_, '_, '_>,
+    mpa: &MpaNavigationConfig,
+) -> Result<()> {
+    let mut patterns = mpa::collect_get_route_patterns(context.protocol, context.entry_id);
+    if patterns.is_empty() {
+        patterns.push("/*".to_string());
+    }
+    mpa::write_mpa_head_tags(context.writer, &patterns, mpa, context.nonce)
+}
+
 fn write_component_asset_styles(context: &mut WebUIProcessContext<'_, '_, '_>) -> Result<()> {
     if context.component_asset_styles_emitted {
         return Ok(());
@@ -4358,12 +4371,7 @@ impl WebUIHandler {
             write_component_asset_styles(context)?;
 
             if let Some(mpa) = context.mpa_navigation {
-                let mut patterns =
-                    mpa::collect_get_route_patterns(context.protocol, context.entry_id);
-                if patterns.is_empty() {
-                    patterns.push("/*".to_string());
-                }
-                mpa::write_mpa_head_tags(context.writer, &patterns, mpa, context.nonce)?;
+                emit_mpa_head_tags(context, mpa)?;
             }
 
             // Per-render `head_inject` HTML — image preloads, A/B test

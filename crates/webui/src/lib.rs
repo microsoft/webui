@@ -20,6 +20,7 @@
 //! println!("Built {} fragments in {:?}", result.stats.fragment_count, result.stats.duration);
 //! ```
 
+mod attr_dedup;
 mod chunk_groups;
 mod chunking;
 pub mod component_asset_output;

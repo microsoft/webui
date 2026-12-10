@@ -235,7 +235,12 @@ fn apply_projection(
     }
     raw.protocol.initial_state_strategy = webui_protocol::InitialStateStrategy::Components as i32;
     let Some(merged) = projection::load_and_merge(&options.projection_manifests)? else {
-        source_projection::apply(raw, options);
+        let attr_properties = source_projection::apply(raw, options);
+        crate::attr_dedup::prune_always_reflected_attr_keys(
+            &mut raw.protocol,
+            &attr_properties,
+            &options.component_asset_roots,
+        );
         return Ok(());
     };
     let scripted_tags: Vec<&str> = raw
@@ -247,6 +252,7 @@ fn apply_projection(
         .map(|artifact| artifact.tag_name.as_str())
         .collect();
     projection::validate_coverage(&merged.components, &scripted_tags)?;
+    let mut attr_properties = BTreeMap::new();
     for artifact in &raw.component_templates {
         if !artifact.is_scripted {
             continue;
@@ -262,7 +268,15 @@ fn apply_projection(
         component.navigation_mode = Some(webui_protocol::StateProjectionMode::Keys as i32);
         component.navigation_keys =
             projection::union_keys(&entry.navigation_keys, &artifact.template_roots);
+        if !entry.attr_properties.is_empty() {
+            attr_properties.insert(artifact.tag_name.clone(), entry.attr_properties.clone());
+        }
     }
+    crate::attr_dedup::prune_always_reflected_attr_keys(
+        &mut raw.protocol,
+        &attr_properties,
+        &options.component_asset_roots,
+    );
     let mut preloads = module_preload::resolve(&merged.entry_closures, &raw.module_entry_srcs);
     raw.protocol.module_preloads = preloads.hrefs;
     raw.warnings.append(&mut preloads.warnings);

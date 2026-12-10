@@ -202,7 +202,14 @@ fn commerce_projects_cart_state_without_shipping_unrelated_catalog() {
     let html = render(&protocol, &state, "/");
     let bootstrap = webui_data(&html);
     assert_eq!(bootstrap["state"]["subtotal"], "SENTINEL_HYDRATABLE_mp");
-    assert_eq!(bootstrap["state"]["storeName"], "Test Store");
+    assert!(
+        html.contains(r#"store-name="Test Store""#),
+        "reflected @attr must stay on host element"
+    );
+    assert!(
+        bootstrap["state"].get("storeName").is_none(),
+        "always-passed @attr storeName must be deduplicated from initial #webui-data.state"
+    );
     assert!(!html.contains("serverProductCatalog"));
     assert!(!html.contains(&server_only));
 }

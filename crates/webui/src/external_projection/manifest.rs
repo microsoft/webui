@@ -67,6 +67,7 @@ impl Proof<'_> {
                         outputs: outputs.into_iter().map(str::to_owned).collect(),
                         hydration_keys: surface.hydration_keys.iter().cloned().collect(),
                         navigation_keys: surface.navigation_keys.iter().cloned().collect(),
+                        attr_properties: surface.attr_properties.clone(),
                     },
                 );
             }

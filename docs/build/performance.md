@@ -116,7 +116,10 @@ webui build ./src --out ./dist --plugin webui
 ```
 
 For proven components, WebUI narrows initial state to the `@observable` and
-`@attr` properties. Read the [source requirements](/build/hydration#build-time-state-projection)
+`@attr` properties — and omits non-boolean `@attr` keys from `#webui-data.state`
+when build-time call-site proof shows every call-site already supplies that
+HTML attribute on the host element (preserving `navigation_keys`, boolean
+`@attr`, `:complex` props, and `@observable` state intact). Read the [source requirements](/build/hydration#build-time-state-projection)
 if a build reports a full-state fallback.
 
 Projection is a payload optimization, not a secrecy boundary. Never place

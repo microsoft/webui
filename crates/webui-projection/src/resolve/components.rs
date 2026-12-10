@@ -9,6 +9,7 @@ struct DecoratorUse {
     called: bool,
     literal_arguments: bool,
     static_options: bool,
+    attr_options: analysis::AttrOptionsProof,
 }
 
 impl DecoratorUse {
@@ -61,7 +62,7 @@ impl<'a> Compiler<'a> {
             Identity::Class(target) if target.module == module => target,
             _ => return Err(unproven_definition(module)),
         };
-        let (is_webui, keys, errors) = self.lineage(&target);
+        let (is_webui, keys, attr_properties, errors) = self.lineage(&target);
         if let Some(error) = self.diagnostics.pop().or_else(|| errors.into_iter().next()) {
             return Err(error);
         }
@@ -73,6 +74,7 @@ impl<'a> Compiler<'a> {
             registration_module: module.to_owned(),
             hydration_keys: keys.clone(),
             navigation_keys: keys,
+            attr_properties,
         })
     }
 
@@ -99,7 +101,7 @@ impl<'a> Compiler<'a> {
             }
             _ => return,
         };
-        let (is_webui, keys, errors) = self.lineage(&target);
+        let (is_webui, keys, attr_properties, errors) = self.lineage(&target);
         if !is_webui {
             return;
         }
@@ -142,16 +144,27 @@ impl<'a> Compiler<'a> {
                 registration_module: module.to_owned(),
                 hydration_keys: keys.clone(),
                 navigation_keys: keys,
+                attr_properties,
             },
         );
     }
 
-    fn lineage(&mut self, start: &Target) -> (bool, BTreeSet<String>, Vec<ProjectionDiagnostic>) {
+    fn lineage(
+        &mut self,
+        start: &Target,
+    ) -> (
+        bool,
+        BTreeSet<String>,
+        BTreeMap<String, String>,
+        Vec<ProjectionDiagnostic>,
+    ) {
         let source_only = matches!(self.evidence, Evidence::Source(_));
         let mut current = Some(start.clone());
         let mut seen = HashSet::new();
         let mut source_modules = Vec::new();
         let mut keys = BTreeSet::new();
+        let mut attr_properties = BTreeMap::new();
+        let mut non_attr_keys: HashSet<String> = HashSet::new();
         let mut is_webui = false;
         let mut errors = Vec::new();
         while let Some(target) = current.take() {
@@ -228,6 +241,12 @@ impl<'a> Compiler<'a> {
                             }
                             if let Some(name) = &name {
                                 keys.insert(name.clone());
+                                record_attr_property(
+                                    name,
+                                    &used,
+                                    &mut attr_properties,
+                                    &mut non_attr_keys,
+                                );
                             } else {
                                 errors.push(diagnostic(
                                     &target.module,
@@ -255,6 +274,8 @@ impl<'a> Compiler<'a> {
                     Identity::FormElement => {
                         is_webui = true;
                         keys.insert("disabled".to_owned());
+                        non_attr_keys.insert("disabled".to_owned());
+                        attr_properties.remove("disabled");
                     }
                     Identity::Class(next) => current = Some(next),
                     Identity::Invalid(code) => errors.push(diagnostic(
@@ -279,7 +300,7 @@ impl<'a> Compiler<'a> {
                 errors.push(error);
             }
         }
-        (is_webui, keys, errors)
+        (is_webui, keys, attr_properties, errors)
     }
 
     fn unproven_module_effect(&mut self, modules: &[String]) -> Option<ProjectionDiagnostic> {
@@ -320,20 +341,29 @@ impl<'a> Compiler<'a> {
 
     fn decorator_use(&mut self, target: &Target, decorator: NodeId) -> Option<DecoratorUse> {
         let analysis = self.analyses.get(&target.module)?;
-        let (callee, called, literal_arguments, static_options) =
+        let (callee, called, literal_arguments, static_options, attr_options) =
             match analysis.values.get(&decorator)? {
                 Value::Call {
                     callee,
                     valid,
                     literal_arguments,
                     static_options,
+                    attr_options,
                     ..
-                } if *valid || matches!(self.evidence, Evidence::Bundle(_)) => {
-                    (*callee, true, *literal_arguments, *static_options)
-                }
-                Value::Symbol(_) | Value::Member(_, _) | Value::Global => {
-                    (decorator, false, false, false)
-                }
+                } if *valid || matches!(self.evidence, Evidence::Bundle(_)) => (
+                    *callee,
+                    true,
+                    *literal_arguments,
+                    *static_options,
+                    attr_options.clone(),
+                ),
+                Value::Symbol(_) | Value::Member(_, _) | Value::Global => (
+                    decorator,
+                    false,
+                    false,
+                    false,
+                    analysis::AttrOptionsProof::String { attribute: None },
+                ),
                 _ => return None,
             };
         let identity = self.resolve(Query::Value(Target {
@@ -345,8 +375,88 @@ impl<'a> Compiler<'a> {
             called,
             literal_arguments,
             static_options,
+            attr_options,
         })
     }
+}
+
+fn record_attr_property(
+    name: &str,
+    used: &DecoratorUse,
+    attr_properties: &mut BTreeMap<String, String>,
+    non_attr_keys: &mut HashSet<String>,
+) {
+    if used.identity == Identity::Observable {
+        non_attr_keys.insert(name.to_owned());
+        attr_properties.remove(name);
+        return;
+    }
+    if non_attr_keys.contains(name) {
+        return;
+    }
+    match &used.attr_options {
+        analysis::AttrOptionsProof::String { attribute } => {
+            let attr_name = attribute
+                .clone()
+                .unwrap_or_else(|| to_kebab_case_attr(name));
+            attr_properties.entry(name.to_owned()).or_insert(attr_name);
+        }
+        analysis::AttrOptionsProof::UnprovenOrBoolean => {
+            non_attr_keys.insert(name.to_owned());
+            attr_properties.remove(name);
+        }
+    }
+}
+
+/// Mirror `packages/webui-framework/src/decorators.ts` `toKebabCase()`.
+fn to_kebab_case_attr(prop: &str) -> String {
+    if matches!(
+        prop,
+        "accessKey"
+            | "autoCapitalize"
+            | "contentEditable"
+            | "crossOrigin"
+            | "dirName"
+            | "fetchPriority"
+            | "formAction"
+            | "formEnctype"
+            | "formMethod"
+            | "formNoValidate"
+            | "formTarget"
+            | "inputMode"
+            | "isMap"
+            | "maxLength"
+            | "minLength"
+            | "noModule"
+            | "noValidate"
+            | "readOnly"
+            | "referrerPolicy"
+            | "tabIndex"
+            | "useMap"
+    ) {
+        return prop.to_ascii_lowercase();
+    }
+    let bytes = prop.as_bytes();
+    if bytes.len() > 4 && bytes.starts_with(b"aria") && bytes[4].is_ascii_uppercase() {
+        let mut out = String::with_capacity(prop.len() + 1);
+        out.push_str("aria-");
+        for ch in prop[4..].chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+        return out;
+    }
+    let mut out = String::with_capacity(prop.len() + 4);
+    for (idx, ch) in prop.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cold]

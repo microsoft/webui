@@ -110,17 +110,22 @@ pub struct ProjectionAdapter {
 }
 
 /// One shipped component's exact state surfaces.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectionComponent {
     /// Defining input module key.
     pub module: String,
     /// Output keys containing the component.
     pub outputs: Vec<String>,
-    /// Exact initial `@observable` keys.
+    /// Exact initial `@observable` + `@attr` keys.
     pub hydration_keys: Vec<String>,
     /// Exact navigation `@observable + @attr` keys.
     pub navigation_keys: Vec<String>,
+    /// Optional map of proven non-boolean `@attr` property names to their
+    /// lowercase HTML attribute names (for build-time call-site deduplication).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "deserialize_unique_map")]
+    pub attr_properties: BTreeMap<String, String>,
 }
 
 impl ProjectionManifest {
@@ -250,6 +255,27 @@ impl ProjectionManifest {
                 append_record(&mut canonical, "entryClosure", &fields);
             }
         }
+        let attr_components: Vec<(&str, &BTreeMap<String, String>)> = self
+            .components
+            .iter()
+            .filter(|(_, component)| !component.attr_properties.is_empty())
+            .map(|(tag, component)| (tag.as_str(), &component.attr_properties))
+            .collect();
+        if !attr_components.is_empty() {
+            let count = attr_components.len().to_string();
+            append_record(&mut canonical, "attrProperties", &[&count]);
+            for (tag, attrs) in attr_components {
+                let pair_count = attrs.len().to_string();
+                let mut fields = Vec::with_capacity(2 + attrs.len() * 2);
+                fields.push(tag);
+                fields.push(pair_count.as_str());
+                for (prop, attr_name) in attrs {
+                    fields.push(prop.as_str());
+                    fields.push(attr_name.as_str());
+                }
+                append_record(&mut canonical, "componentAttrs", &fields);
+            }
+        }
         hash_bytes(canonical.as_bytes())
     }
 }
@@ -362,6 +388,17 @@ fn validate_components(manifest: &ProjectionManifest) -> Result<(), ProjectionMa
         {
             return Err(invalid_field(&format!(
                 "component <{tag}> key surfaces are invalid or navigation is not a hydration superset"
+            )));
+        }
+        if component.attr_properties.iter().any(|(prop, attr_name)| {
+            prop.is_empty()
+                || attr_name.is_empty()
+                || has_control(prop)
+                || has_control(attr_name)
+                || component.hydration_keys.binary_search(prop).is_err()
+        }) {
+            return Err(invalid_field(&format!(
+                "component <{tag}> attrProperties entries must reference declared hydration keys with valid attribute names"
             )));
         }
     }
@@ -773,6 +810,7 @@ mod tests {
                     outputs: vec!["dist/a.js".to_string()],
                     hydration_keys: vec!["displayValue".to_string()],
                     navigation_keys: vec!["displayValue".to_string(), "é".to_string()],
+                    ..Default::default()
                 },
             )]),
             entry_closures: BTreeMap::new(),

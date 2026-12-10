@@ -50,6 +50,7 @@ export interface ProjectionManifest {
     outputs: string[];
     hydrationKeys: string[];
     navigationKeys: string[];
+    attrProperties?: Record<string, string>;
   }>;
   entryClosures?: Record<string, string[]>;
 }
