@@ -259,6 +259,11 @@ pub mod codes {
     pub const CONFLICTING_NATIVE_PROPERTY: &str = "conflicting-native-property";
     /// A scriptless component uses a client-only native property (such as `:indeterminate`) that has no SSR attribute.
     pub const SCRIPTLESS_CLIENT_PROPERTY: &str = "scriptless-client-property";
+    /// A native HTML form control binds an HTML attribute (`value`, `?checked`,
+    /// `?selected`) that only updates the default attribute on dirty live
+    /// controls or is not a valid HTML attribute (`<textarea value>`,
+    /// `<select value>`). Severity: warning.
+    pub const NATIVE_CONTROL_ATTRIBUTE: &str = "native-control-attribute";
     /// `<noscript>` appears inside a MathML `<annotation-xml>` whose `encoding`
     /// attribute is dynamically bound, so its HTML vs MathML namespace cannot be
     /// determined statically at compile time.

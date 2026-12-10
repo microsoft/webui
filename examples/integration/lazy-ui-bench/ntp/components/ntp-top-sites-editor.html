@@ -22,9 +22,9 @@
     <form class="add" @submit="{add(e)}">
       <h3>Add a site</h3>
       <label class="field"><span>Name</span>
-        <input name="title" value="{{newTitle}}" placeholder="Optional" maxlength="40" @input="{onTitle(e)}"></label>
+        <input name="title" :value="{{newTitle}}" placeholder="Optional" maxlength="40" @input="{onTitle(e)}"></label>
       <label class="field"><span>URL</span>
-        <input name="url" value="{{newUrl}}" placeholder="example.com" inputmode="url" ?aria-invalid="{{error}}" @input="{onUrl(e)}"></label>
+        <input name="url" :value="{{newUrl}}" placeholder="example.com" inputmode="url" ?aria-invalid="{{error}}" @input="{onUrl(e)}"></label>
       <if condition="error"><p class="error" role="alert">{{error}}</p></if>
       <button type="submit" class="secondary" ?disabled="{{full}}">Add</button>
     </form>

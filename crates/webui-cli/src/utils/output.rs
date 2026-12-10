@@ -307,12 +307,16 @@ pub fn hint(message: &str) {
 /// Print a non-fatal build advisory as a multi-line warning [`Diagnostic`]
 /// (yellow `⚠ build warning:`), mirroring the error layout with its
 /// `--> file:line:col`, source snippet, and `help:` suggestion. A leading
-/// blank line frames it. Projection fallback warnings are also emitted in JSON mode.
+/// blank line frames it. Structured warnings are also emitted in JSON mode.
 pub fn warning_diagnostic(diag: &Diagnostic) {
     if is_json() {
         if matches!(
             diag.error_code(),
-            Some(webui::FULL_STATE_WARNING | webui::LAZY_STATIC_IMPORT_DEFEAT)
+            Some(
+                webui::FULL_STATE_WARNING
+                    | webui::LAZY_STATIC_IMPORT_DEFEAT
+                    | webui::NATIVE_CONTROL_ATTRIBUTE
+            )
         ) {
             let mut map = serde_json::Map::new();
             diagnostic_fields(&mut map, diag);

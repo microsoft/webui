@@ -841,7 +841,7 @@ EmailField.define('email-field');
 <input
   w-ref="{inputEl}"
   type="email"
-  value="{{value}}"
+  :value="{{value}}"
   ?required="{{required}}"
   ?disabled="{{isDisabled}}"
   @input="{onInput(e)}"

@@ -10,7 +10,7 @@
     <label class="search">
       <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4 4" /></svg>
       <input type="search" placeholder="Search languages and regions" aria-label="Search languages and regions"
-        aria-controls="markets" value="{{query}}" @input="{onInput(e)}" w-ref="{searchInput}">
+        aria-controls="markets" :value="{{query}}" @input="{onInput(e)}" w-ref="{searchInput}">
     </label>
     <if condition="recent.length">
       <section class="recent" aria-label="Recently used">
