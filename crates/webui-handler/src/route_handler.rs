@@ -488,14 +488,15 @@ impl Protocol {
             inventory_hex,
             &mut index,
         )?;
-        let asset_base = match crate::StateInject::resolve(&state) {
-            Ok(inject) => PartialAssetBase::Effective(
-                inject
-                    .effective_asset_base(self.protocol())
-                    .map(str::to_owned),
-            ),
-            Err(_) => PartialAssetBase::InvalidRequestOverride,
-        };
+        let asset_base =
+            match crate::StateInject::resolve(webui_state::StateSource::as_state_ref(&state)) {
+                Ok(inject) => PartialAssetBase::Effective(
+                    inject
+                        .effective_asset_base(self.protocol())
+                        .map(str::to_owned),
+                ),
+                Err(_) => PartialAssetBase::InvalidRequestOverride,
+            };
         let state = select_owned_state(state, &state_selection)?;
         let response = PartialResponseWithState::new(response, state)?;
         Ok(PartialNavigation {

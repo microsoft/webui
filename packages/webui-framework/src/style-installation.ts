@@ -55,7 +55,6 @@ function registerStyles(value: unknown, resident?: () => ReadonlyMap<string, HTM
 }
 
 export function installStylesRuntime(): void {
-  setInlineStyleHarvester(harvestInlineStyles);
   installComponentStyleRuntime(runtime);
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
@@ -65,4 +64,5 @@ export function installStylesRuntime(): void {
     installTemplateResourcePreparation(prepareRegisteredLinkStyles);
     window.__webuiRegisterComponentStyles = registerStyles;
   }
+  setInlineStyleHarvester(harvestInlineStyles);
 }

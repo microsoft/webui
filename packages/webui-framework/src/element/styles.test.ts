@@ -3,7 +3,11 @@
 
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
-import { sameComponentStyleResource } from './style-catalog.js';
+import {
+  registerComponentStyleCatalog,
+  sameComponentStyleResource,
+  setInlineStyleHarvester,
+} from './style-catalog.js';
 import {
   captureInlineStylesBeforeRemove,
   COMPONENT_LINKS_EAGER,
@@ -11,6 +15,7 @@ import {
   COMPONENT_LAZY_OWNER,
   documentLinks,
   enableLazyComponentStyles,
+  harvestInlineStyles,
   installComponentStyles,
   installMountedComponentStyles,
   installLazyComponentStyles,
@@ -1831,24 +1836,180 @@ describe('inline style CSSStyleSheet promotion', () => {
     });
   });
 
-  test('falls back to <style> for CSS-escaped @import rules', () => {
+  test('falls back to <style> for CSS-escaped @import rules without blocking escaped selectors in @media', () => {
     withInlineConstructableSheets((counts) => {
       const doc = fakeDocument();
       const host = {} as HTMLElement;
       registerComponentStyles({
         version: 1,
         strategy: 'style',
-        resources: { escaped: { kind: 'style', css: '@\\69mport url("/extra.css"); :host{color:red}' } },
-        closures: { escaped: ['escaped'] },
+        resources: {
+          escStart: { kind: 'style', css: '@\\69mport url("/a.css"); :host{color:red}' },
+          escMid: { kind: 'style', css: '@i\\6dport url("/b.css"); :host{color:red}' },
+          escLate: { kind: 'style', css: '@im\\70ort url("/c.css"); :host{color:red}' },
+          mediaEsc: { kind: 'style', css: '@media (min-width: 1px) { .a\\:b { color: green } }' },
+        },
+        closures: {
+          escStart: ['escStart'],
+          escMid: ['escMid'],
+          escLate: ['escLate'],
+          mediaEsc: ['mediaEsc'],
+        },
       }, doc);
 
-      const root = fakeShadow(doc);
-      Object.defineProperty(root, 'firstChild', { get: () => null });
-      installMountedComponentStyles('escaped', root, host, COMPONENT_ROOT_FRESH);
-      assert.equal(root.adoptedStyleSheets.length, 0);
-      assert.equal((root as unknown as FakeParent).children.length, 1);
-      assert.equal(counts.replaceSync, 0, 'escaped @import must bypass replaceSync');
+      for (const name of ['escStart', 'escMid', 'escLate']) {
+        const root = fakeShadow(doc);
+        Object.defineProperty(root, 'firstChild', { get: () => null });
+        installMountedComponentStyles(name, root, host, COMPONENT_ROOT_FRESH);
+        assert.equal(root.adoptedStyleSheets.length, 0, `${name} must not promote`);
+        assert.equal((root as unknown as FakeParent).children.length, 1);
+      }
+      assert.equal(counts.replaceSync, 0, 'escaped @import variants must bypass replaceSync');
+
+      const mediaRoot = fakeShadow(doc);
+      Object.defineProperty(mediaRoot, 'firstChild', { get: () => null });
+      installMountedComponentStyles('mediaEsc', mediaRoot, host, COMPONENT_ROOT_FRESH);
+      assert.equal(mediaRoot.adoptedStyleSheets.length, 1);
+      assert.equal(counts.replaceSync, 1, 'escaped selectors inside @media still promote');
     });
+  });
+
+  test('defers resolving css:null before harvester installation and catches SSR mismatches once installed', () => {
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    try {
+      setInlineStyleHarvester(undefined);
+      const doc = fakeDocument();
+      const headStyle = new FakeElement('style');
+      headStyle.setAttribute('data-webui-resource', 'prestart');
+      headStyle.setAttribute('data-webui-strategy', 'style');
+      headStyle.textContent = '.prestart{color:red}';
+      (doc.head as unknown as FakeParent).appendChild(headStyle);
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: doc, writable: true });
+
+      // Simulates getTemplate() loading SSR css:null before startRuntime() installs the harvester.
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { prestart: { kind: 'style', css: null } },
+        closures: { prestart: ['prestart'] },
+      }, doc);
+
+      // A pre-start non-null registration records expected CSS without resolving css:null yet.
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { prestart: { kind: 'style', css: '.prestart{color:blue}' } },
+        closures: { prestart: ['prestart'] },
+      }, doc);
+
+      // A second conflicting pre-start registration fails immediately against expected CSS.
+      assert.throws(() => registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { prestart: { kind: 'style', css: '.prestart{color:green}' } },
+        closures: { prestart: ['prestart'] },
+      }, doc), /Conflicting component style resource "prestart"/);
+
+      // Installing the harvester validates deferred expected CSS against the SSR <style> element.
+      assert.throws(
+        () => setInlineStyleHarvester(harvestInlineStyles),
+        /Conflicting component style resource "prestart"/,
+      );
+
+      // Pre-start non-null registration on a non-global Document is also caught on harvester install,
+      // and an earlier Document still catches SSR mismatches on mount if another Document ran later.
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: undefined, writable: true });
+      setInlineStyleHarvester(undefined);
+      const customDoc = fakeDocument();
+      const customStyle = new FakeElement('style');
+      customStyle.setAttribute('data-webui-resource', 'iframe-card');
+      customStyle.setAttribute('data-webui-strategy', 'style');
+      customStyle.textContent = '.iframe-card{color:red}';
+      (customDoc.head as unknown as FakeParent).appendChild(customStyle);
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { 'iframe-card': { kind: 'style', css: null } },
+        closures: { 'iframe-card': ['iframe-card'] },
+      }, customDoc);
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { 'iframe-card': { kind: 'style', css: '.iframe-card{color:blue}' } },
+        closures: { 'iframe-card': ['iframe-card'] },
+      }, customDoc);
+      assert.throws(
+        () => setInlineStyleHarvester(harvestInlineStyles),
+        /Conflicting component style resource "iframe-card"/,
+      );
+
+      // Even if a second Document registers before harvester install, the first still validates on mount.
+      setInlineStyleHarvester(undefined);
+      const firstDoc = fakeDocument();
+      const firstStyle = new FakeElement('style');
+      firstStyle.setAttribute('data-webui-resource', 'first-card');
+      firstStyle.setAttribute('data-webui-strategy', 'style');
+      firstStyle.textContent = '.first-card{color:red}';
+      (firstDoc.head as unknown as FakeParent).appendChild(firstStyle);
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { 'first-card': { kind: 'style', css: null } },
+        closures: { 'first-card': ['first-card'] },
+      }, firstDoc);
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { 'first-card': { kind: 'style', css: '.first-card{color:blue}' } },
+        closures: { 'first-card': ['first-card'] },
+      }, firstDoc);
+      const secondDoc = fakeDocument();
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { 'second-card': { kind: 'style', css: null } },
+        closures: { 'second-card': ['second-card'] },
+      }, secondDoc);
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { 'second-card': { kind: 'style', css: '.second-card{color:green}' } },
+        closures: { 'second-card': ['second-card'] },
+      }, secondDoc);
+      setInlineStyleHarvester(harvestInlineStyles);
+      const firstRoot = fakeShadow(firstDoc);
+      Object.defineProperty(firstRoot, 'firstChild', { get: () => null });
+      assert.throws(
+        () => installMountedComponentStyles('first-card', firstRoot, {} as HTMLElement, COMPONENT_ROOT_FRESH),
+        /Conflicting component style resource "first-card"/,
+      );
+
+      // Pre-start non-null registration with no SSR <style> still resolves on dynamic mount.
+      setInlineStyleHarvester(undefined);
+      const noSsrDoc = fakeDocument();
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { dynamicOnly: { kind: 'style', css: null } },
+        closures: { dynamicOnly: ['dynamicOnly'] },
+      }, noSsrDoc);
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'style',
+        resources: { dynamicOnly: { kind: 'style', css: '.dyn{display:block}' } },
+        closures: { dynamicOnly: ['dynamicOnly'] },
+      }, noSsrDoc);
+      setInlineStyleHarvester(harvestInlineStyles);
+
+      const dynRoot = fakeShadow(noSsrDoc);
+      Object.defineProperty(dynRoot, 'firstChild', { get: () => null });
+      installMountedComponentStyles('dynamicOnly', dynRoot, {} as HTMLElement, COMPONENT_ROOT_FRESH);
+      assert.equal((dynRoot as unknown as FakeParent).children[0]?.textContent, '.dyn{display:block}');
+    } finally {
+      setInlineStyleHarvester(harvestInlineStyles);
+      if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+      else Reflect.deleteProperty(globalThis, 'document');
+    }
   });
 
   test('harvests deferred css:null from <head> before scanning <body> and catches conflicts against pending SSR styles', () => {

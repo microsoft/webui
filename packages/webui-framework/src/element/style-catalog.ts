@@ -4,7 +4,7 @@
 /** One addressable component stylesheet definition. */
 export type ComponentStyleResource = (
   | { kind: 'link'; href: string }
-  | { kind: 'style'; css: string | null; sheet?: CSSStyleSheet | false }
+  | { kind: 'style'; css: string | null; sheet?: CSSStyleSheet | false; pending?: string }
   | { kind: 'module'; specifier: string; css: string }
 ) & {
   /** Component resource IDs whose rules this bundled resource covers. */
@@ -52,17 +52,27 @@ type InlineStyleHarvester = (
 ) => void;
 
 let inlineStyleHarvester: InlineStyleHarvester | undefined;
+let deferred: Document | undefined;
 
 /** Connect the DOM style harvester when the styles runtime is installed. */
-export function setInlineStyleHarvester(harvester: InlineStyleHarvester): void {
+export function setInlineStyleHarvester(harvester?: InlineStyleHarvester): void {
   inlineStyleHarvester = harvester;
+  const doc = harvester && deferred;
+  if (doc) {
+    deferred = undefined;
+    harvester(doc, existingCatalogFor(doc)!);
+  }
 }
 
 /** Populate a deferred inline style resource once harvested from an SSR `<style>` element. */
 export function resolveInlineStyle(catalog: DocumentCatalog, id: string, css: string): void {
   const resource = catalog.resources.get(id);
   if (resource?.kind === 'style' && resource.css === null) {
+    if (resource.pending !== undefined && resource.pending !== css) {
+      failStyle('Conflicting', 'resource', id);
+    }
     resource.css = css;
+    resource.pending = undefined;
     catalog.pendingInline--;
   }
 }
@@ -90,11 +100,14 @@ export function sameComponentStyleResource(
   ) {
     return false;
   }
+  if (current.kind === 'style') {
+    const a = current.css ?? current.pending;
+    const b = (next as typeof current).css;
+    return a == null || b === null || a === b;
+  }
   return current.kind === 'link'
     ? current.href === (next as typeof current).href
-    : current.kind === 'style'
-      ? current.css === (next as typeof current).css || current.css === null || (next as typeof current).css === null
-      : current.specifier === (next as typeof current).specifier && current.css === (next as typeof current).css;
+    : current.specifier === (next as typeof current).specifier && current.css === (next as typeof current).css;
 }
 
 /** Compare closures without allocating serialized copies. */
@@ -108,6 +121,10 @@ export function sameComponentStyleClosure(
 
 export function fail(message: string): never {
   throw new Error(`[WebUI] ${message}`);
+}
+
+function failStyle(prefix: string, kind: string, id: string): never {
+  fail(`${prefix} component style ${kind} "${id}".`);
 }
 
 /** Validate and detach a componentStyles payload before any registry mutation. */
@@ -139,16 +156,16 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
               ? { kind: strategy, specifier, css }
               : undefined;
     }
-    if (!prepared) fail(`Invalid component style resource "${id}".`);
+    if (!prepared) failStyle('Invalid', 'resource', id);
     const rawMembers = (resource as Record<string, unknown>).members;
     if (rawMembers !== undefined) {
       if (
         !Array.isArray(rawMembers) ||
         rawMembers.length < 2 ||
-        rawMembers.some(member => !isNonEmptyString(member)) ||
+        !rawMembers.every(isNonEmptyString) ||
         new Set(rawMembers).size !== rawMembers.length
       ) {
-        fail(`Invalid component style resource members "${id}".`);
+        failStyle('Invalid', 'resource members', id);
       }
       prepared.members = [...rawMembers] as string[];
     }
@@ -159,8 +176,8 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   for (const root in rawClosures) {
     if (!Object.hasOwn(rawClosures, root)) continue;
     const closure = rawClosures[root];
-    if (!root || !Array.isArray(closure) || closure.some(id => !isNonEmptyString(id))) {
-      fail(`Invalid component style closure "${root}".`);
+    if (!root || !Array.isArray(closure) || !closure.every(isNonEmptyString)) {
+      failStyle('Invalid', 'closure', root);
     }
     closures[root] = [...closure] as string[];
   }
@@ -186,14 +203,12 @@ export function validateComponentStylesRegistration(
     if (current.kind === 'style' && current.css === null && next.kind === 'style' && next.css !== null) {
       inlineStyleHarvester?.(document, catalog, current);
     }
-    if (!sameComponentStyleResource(current, next)) {
-      fail(`Conflicting component style resource "${id}".`);
-    }
+    if (!sameComponentStyleResource(current, next)) failStyle('Conflicting', 'resource', id);
   }
   for (const id in styles.closures) {
     const current = catalog.closures.get(id);
     if (current && !sameComponentStyleClosure(current, styles.closures[id])) {
-      fail(`Conflicting component style closure "${id}".`);
+      failStyle('Conflicting', 'closure', id);
     }
   }
 }
@@ -215,7 +230,11 @@ export function registerPreparedComponentStyles(
       catalog.resources.set(id, incoming);
       if (incoming.kind === 'style' && incoming.css === null) catalog.pendingInline++;
     } else if (incoming.kind === 'style' && incoming.css !== null) {
-      resolveInlineStyle(catalog, id, incoming.css);
+      if (inlineStyleHarvester) resolveInlineStyle(catalog, id, incoming.css);
+      else if (current.kind === 'style' && current.css === null) {
+        current.pending = incoming.css;
+        deferred = document;
+      }
     }
   }
   for (const id in styles.closures) {

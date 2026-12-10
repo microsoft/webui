@@ -408,8 +408,8 @@ export function harvestInlineStyles(
   target?: { css: string | null },
 ): void {
   if (!catalog.pendingInline) return;
-  const list = 'nodeType' in roots && roots.nodeType === 9
-    ? [roots.body, roots.head]
+  const list = isDocument(roots as StyleTarget)
+    ? [(roots as Document).body, (roots as Document).head]
     : roots as ArrayLike<Node | null>;
   const stack: ParentNode[] = [];
   for (let i = 0; i < list.length; i++) {
@@ -426,10 +426,10 @@ export function harvestInlineStyles(
       if (id !== null && el.getAttribute('data-webui-strategy') === 'style') {
         resolveInlineStyle(catalog, id, el.textContent ?? '');
       }
-      continue;
+    } else {
+      for (let c = node.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
+      if (el.shadowRoot) stack.push(el.shadowRoot);
     }
-    for (let c = node.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
-    if (el.shadowRoot) stack.push(el.shadowRoot);
   }
 }
 
@@ -440,7 +440,7 @@ export function harvestInlineStyles(
 export function captureInlineStylesBeforeRemove(nodes: ArrayLike<Node>): void {
   const first = nodes[0];
   if (!first || first.isConnected === false) return;
-  const catalog = existingCatalogFor(first.ownerDocument ?? first as Document);
+  const catalog = existingCatalogFor(owningDocument(first as StyleTarget));
   if (catalog) harvestInlineStyles(nodes, catalog);
 }
 
@@ -453,12 +453,14 @@ export function registerComponentStyles(value: unknown, document?: Document): vo
 function resolveStyleCss(
   catalog: DocumentCatalog,
   id: string,
-  resource: { kind: 'style'; css: string | null },
+  resource: Extract<ComponentStyleResource, { kind: 'style' }>,
   owner: Document,
 ): string {
-  if (resource.css === null) harvestInlineStyles(owner, catalog, resource);
-  if (resource.css === null) fail(`Missing component style resource "${id}".`);
-  return resource.css;
+  if (resource.css === null) {
+    harvestInlineStyles(owner, catalog, resource);
+    if (resource.pending !== undefined) resolveInlineStyle(catalog, id, resource.pending);
+  }
+  return resource.css ?? fail(`Missing component style resource "${id}".`);
 }
 
 function createNonced<K extends 'style' | 'script'>(
@@ -483,7 +485,7 @@ function promoteInlineStyle(
   if (resource.sheet !== undefined) return resource.sheet || undefined;
   if (!supportsConstructableStylesheets()) return;
   const css = resolveStyleCss(catalog, id, resource, owner);
-  if (!/@(?:import\b|\\)/i.test(css)) {
+  if (!/@(?:import\b|[a-z]*\\)/i.test(css)) {
     try {
       const sheet = new ((owner.defaultView as typeof globalThis | null)?.CSSStyleSheet ?? CSSStyleSheet)();
       sheet.replaceSync(css);
@@ -493,7 +495,6 @@ function promoteInlineStyle(
     }
   }
   resource.sheet = false;
-  return;
 }
 
 function appendResource(
