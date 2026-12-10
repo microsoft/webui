@@ -14,6 +14,42 @@ use crate::css_scan::{
 };
 use crate::diagnostic::{codes, Diagnostic};
 use crate::{ParserError, Result};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use webui_protocol::{web_ui_fragment::Fragment, FragmentList};
+
+/// Collect the exact sorted, deduplicated list of direct child custom-element
+/// tags referenced inside `tag`'s own template (traversing its local `<if>`
+/// and `<for>` sub-fragments without descending into child components).
+#[must_use]
+pub fn direct_child_component_tags(
+    fragments: &HashMap<String, FragmentList>,
+    tag: &str,
+) -> Vec<String> {
+    let mut children: BTreeSet<String> = BTreeSet::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![tag];
+
+    while let Some(record_id) = stack.pop() {
+        if !visited.insert(record_id) {
+            continue;
+        }
+        let Some(list) = fragments.get(record_id) else {
+            continue;
+        };
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Component(comp)) => {
+                    children.insert(comp.fragment_id.clone());
+                }
+                Some(Fragment::ForLoop(fl)) => stack.push(&fl.fragment_id),
+                Some(Fragment::IfCond(ic)) => stack.push(&ic.fragment_id),
+                _ => {}
+            }
+        }
+    }
+
+    children.into_iter().collect()
+}
 
 /// Reject selectors whose meaning is limited to a ShadowRoot.
 pub(crate) fn validate_global_css(tag_name: &str, source: &str) -> Result<()> {

@@ -211,6 +211,21 @@ webui build ./src --out ./dist --plugin webui --css link --dom light --css-bundl
 webui build ./src --out ./dist-shadow --plugin webui --css link --dom shadow
 ```
 
+For component-level style isolation in Light DOM without Shadow DOM wrapper
+overhead or synthetic HTML attributes, opt into build-time CSS `@scope` donut
+scoping (`--light-css-scope` / `--light-css-scope at-scope`, or
+`css_scope = "at-scope"` with `dom = "light"` in `webui.toml`):
+
+```bash
+webui build ./src --out ./dist --plugin webui --css link --dom light --light-css-scope --css-bundle --minify
+```
+
+Each Light DOM component's paired CSS is wrapped in `@scope (<tag>)` (leaf
+components) or `@scope (<tag>) to (<direct-child-tags>)` (parent components),
+hoisting `@import`, `@keyframes`, `@property`, and `@font-face` cleanly outside
+`@scope` and preserving `@scope` through Pass 2 CSS minification and
+`--css-bundle`. Default Light DOM builds remain global.
+
 A common architecture is a Light DOM application shell with selected Shadow DOM
 widgets where encapsulation provides concrete value.
 

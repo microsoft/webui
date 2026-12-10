@@ -56,6 +56,7 @@ Do not substitute the latest website for a missing guide.
 - **DOM and CSS strategies:** Open Shadow DOM (default) or global Light DOM
   (`--dom light`, bare `<template>`, or explicit `<template shadowrootmode="open">`
   islands); `--css link`, `style`, or `module`; `--css-bundle` chunk grouping;
+  opt-in Light DOM `@scope` donut scoping (`--light-css-scope` / `css_scope = "at-scope"`);
   `--minify` CSS minification for `.css` files and `<style>` tags;
   native `@layer`; and build-time CSS tokens (`--theme`).
 - **Layered hydration, lazy packs, and component assets:** Scriptless islands

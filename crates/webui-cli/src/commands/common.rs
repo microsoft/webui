@@ -125,7 +125,7 @@ impl AppArgs {
                 .cloned()
                 .map(Into::into)
                 .collect(),
-            keep_client_templates: false,
+            ..Default::default()
         })
     }
 

@@ -58,6 +58,13 @@ fn build_options(options: JsBuildOptions) -> napi::Result<webui::BuildOptions> {
         .map_err(NapiError::from_reason)?
         .unwrap_or_default();
 
+    let light_css_scope = options
+        .light_css_scope
+        .map(|s| s.parse::<webui::LightCssScope>())
+        .transpose()
+        .map_err(NapiError::from_reason)?
+        .unwrap_or_default();
+
     let app_dir = std::path::PathBuf::from(&options.app_dir);
     let theme = options
         .theme
@@ -94,6 +101,7 @@ fn build_options(options: JsBuildOptions) -> napi::Result<webui::BuildOptions> {
         theme,
         projection_manifests,
         keep_client_templates: options.keep_client_templates.unwrap_or(false),
+        light_css_scope,
     };
 
     Ok(build_options)

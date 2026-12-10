@@ -69,11 +69,29 @@ pub(super) async fn build_frontend(
     }
     remove_stage(project)?;
     native::ensure_directory(&project.root, Path::new(".webui/build/public"))?;
+    let dom = project
+        .config
+        .dom
+        .as_deref()
+        .map(str::parse::<webui::DomStrategy>)
+        .transpose()
+        .map_err(NativeError::Config)?
+        .unwrap_or_default();
+    let light_css_scope = project
+        .config
+        .css_scope
+        .as_deref()
+        .map(str::parse::<webui::LightCssScope>)
+        .transpose()
+        .map_err(NativeError::Config)?
+        .unwrap_or_default();
     let options = webui::BuildOptions {
         app_dir: project.source(),
         entry: project.config.entry.clone(),
         plugin: Some(webui::Plugin::WebUI),
         css: webui::CssStrategy::Link,
+        dom,
+        light_css_scope,
         asset_base: Some("/assets/".into()),
         modules_out: Some(project.root.join(".webui/modules")),
         minify: !development,

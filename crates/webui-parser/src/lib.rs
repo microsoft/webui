@@ -37,13 +37,16 @@ pub use client_instantiability::{
 };
 pub use component_registry::{Component, ComponentRegistration, ComponentRegistry};
 pub use condition_parser::ConditionParser;
+pub use css_light::direct_child_component_tags;
 pub use css_link::{CssLinkHref, CssLinkOptions, DEFAULT_CSS_FILE_NAME_TEMPLATE};
 pub use css_parser::CssParser;
 pub use diagnostic::{codes, Diagnostic, Severity};
 pub use error::{ParserError, Result};
 pub use handlebars_parser::HandlebarsParser;
 pub use virtual_repeat::VIRTUAL_BASE_CSS;
-pub use webui_css::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};
+pub use webui_css::{
+    minify_css, minify_css_into, scope_light_css, CommentRetention, CssMinifyOptions,
+};
 pub use webui_tokens::CssFallbackChain;
 
 use crate::component_policy::{
@@ -294,6 +297,42 @@ impl std::str::FromStr for DomStrategy {
             "light" => Ok(Self::Light),
             other => Err(format!(
                 "Unknown DOM strategy: {other}. Use \"shadow\" or \"light\"."
+            )),
+        }
+    }
+}
+
+/// CSS scoping mode for effective Light DOM components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum LightCssScope {
+    /// Emit global Light DOM CSS rules as authored (default).
+    #[default]
+    Global,
+    /// Wrap each Light DOM component's paired CSS in native CSS `@scope (<tag>)`
+    /// (with `to (<child-tags>)` donut limits for non-leaf components).
+    #[cfg_attr(feature = "cli", value(name = "at-scope"))]
+    AtScope,
+}
+
+impl std::fmt::Display for LightCssScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Global => write!(f, "global"),
+            Self::AtScope => write!(f, "at-scope"),
+        }
+    }
+}
+
+impl std::str::FromStr for LightCssScope {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "global" => Ok(Self::Global),
+            "at-scope" => Ok(Self::AtScope),
+            other => Err(format!(
+                "Unknown Light CSS scope: {other}. Use \"global\" or \"at-scope\"."
             )),
         }
     }

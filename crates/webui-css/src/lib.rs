@@ -13,5 +13,7 @@
 
 mod minify;
 pub mod scan;
+mod scope;
 
 pub use minify::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};
+pub use scope::scope_light_css;
