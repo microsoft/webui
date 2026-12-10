@@ -234,6 +234,12 @@ declare global {
       hrefs: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
+    /** Installed by the optional lazy runtime: warm one eager/idle lazy region pack and its scripts. */
+    __webuiPrefetchLazy?: (
+      region: string,
+      url: string,
+      styles?: readonly string[],
+    ) => void;
     __webuiCollectTemplates?: (keep?: readonly string[]) => number;
     __webuiRetainTemplate?: (tag: string) => unknown;
   }

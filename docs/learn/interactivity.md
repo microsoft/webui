@@ -1195,6 +1195,30 @@ export class MyCounter extends WebUIElement {
 
 If `count` should already read `3` in the server-rendered HTML, seed it in the SSR state instead of assigning it on the client at all.
 
+For component-level islands that fetch data when mounted (outside a route's
+`static loader()` + `ssrFresh`), check the read-only `this.$hydratedFromSSR`
+property to avoid double-fetching right after initial SSR hydration:
+
+```ts
+export class LivePriceBadge extends WebUIElement {
+  @observable price = '';
+
+  protected override hydratedCallback(): void {
+    // Server already rendered initial price on SSR; only fetch on client-created
+    // or soft-navigated mounts.
+    if (!this.$hydratedFromSSR) {
+      void this.refreshPrice();
+    }
+  }
+}
+```
+
+`$hydratedFromSSR` is `true` for eager, lazy-deferred (`w-hydrate="lazy"` /
+`w-render="lazy"`), and streamed (`<boundary>`) SSR instances (including
+immediately after `super.connectedCallback()` while deferred), `false` for
+client-created mounts (`document.createElement`, `<if>`/`<for>` client
+insertions, soft-navigation mounts), and sticky across disconnect/reconnect.
+
 #### Development warning
 
 Define `__WEBUI_DEV__` as `false` in your production bundler to remove the

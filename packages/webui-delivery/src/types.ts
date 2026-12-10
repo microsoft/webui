@@ -34,6 +34,15 @@ declare global {
       ids: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
+    __webuiPreloadStyles?: (
+      hrefs: readonly string[],
+      priority?: RequestPriority,
+    ) => Promise<void> | undefined;
+    __webuiPrefetchLazy?: (
+      region: string,
+      url: string,
+      styles?: readonly string[],
+    ) => void;
     __webuiCollectTemplates?: (keep?: readonly string[]) => number;
     __webuiRetainTemplate?: (tag: string) => unknown;
   }
@@ -109,12 +118,13 @@ export interface RouterConfig {
   templateEndpoint?: string;
 
   /**
-   * Preload routes on link hover. When enabled, the router listens for
-   * pointer events on internal `<a>` links and speculatively fetches the
-   * JSON partial response. If the user clicks the link, the cached result
-   * is used instantly — eliminating the navigation fetch latency.
+   * Speculatively preload routes on link hover (`pointermove`) and keyboard
+   * focus (`focusin`). When enabled, the router fetches the partial response
+   * and proactively warms the destination route's CSS, eager/idle lazy packs,
+   * and component JS modules before click/activation.
    *
-   * Only mouse pointers trigger preload (touch taps fire too late to benefit).
+   * Mouse pointers and keyboard focus trigger preload (touch taps fire too
+   * late to benefit).
    *
    * @default undefined
    * @example

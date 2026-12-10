@@ -519,16 +519,17 @@ export class TemplateElement extends HTMLElement {
   declare private $rf: Set<TemplateBlockMeta> | undefined;
   private $ready = false;
   private $hydrated = false;
-  private $dm = false;
-  private $rs = false;
+  declare private $dm: boolean | undefined;
+  declare private $rs: boolean | undefined;
   /** Retained across teardown so reconnect is never mistaken for fresh SSR. */
   private $mountPhase = 0;
   private $deferredSSR = false;
-  private $ad = false;
+  declare private $ad: boolean | undefined;
+  declare private $ssr: boolean | undefined;
   /** True once a repeat produced an SSR item scope whose collection state is
    *  absent on the client. Only these instances need the per-binding
    *  scope-known walk; authored components never set this. */
-  private $us = false;
+  declare private $us: boolean | undefined;
   private $templateState: Record<string, unknown> | null = null;
   declare private $pr: Set<string> | undefined;
   declare private $ds: Record<string, unknown> | undefined;
@@ -538,9 +539,9 @@ export class TemplateElement extends HTMLElement {
   /** Observable paths written while connected but before hydration finished
    *  (constructor, `@observable` field initializer, or before
    *  `super.connectedCallback()`). Checked against the SSR DOM at `$ready` to
-   *  surface hydration mismatches (issue #379). Stays `null` for components
-   *  that follow the lifecycle, so the common path allocates nothing. */
-  private $pw: Set<string> | null = null;
+   *  surface hydration mismatches (issue #379). Stays `undefined` for components
+   *  that follow the lifecycle and is stripped from production builds. */
+  declare private $pw: Set<string> | undefined;
   /** State roots written while lazy SSR hydration is deferred. The values live
    *  in normal authored/template state; this set prevents older bootstrap state
    *  from replacing them and requests one synchronous replay after wiring. */
@@ -555,6 +556,23 @@ export class TemplateElement extends HTMLElement {
     | readonly [readonly string[], WeakMap<CompiledDepMap, readonly number[] | null>]
     | null
     | undefined;
+
+  /**
+   * Whether this instance's initial mount hydrated existing server-rendered DOM.
+   *
+   * `true` for instances whose initial mount adopted SSR markup (eager,
+   * visibility-deferred, or streamed), retained across disconnect/reconnect.
+   * `false` for client-created mounts (`document.createElement`, `<if>`/`<for>`
+   * client insertions, and soft-navigation route mounts) and before first
+   * connection.
+   *
+   * For route-level data, prefer `static loader()` with router `ssrFresh`.
+   * Check `$hydratedFromSSR` in component-level islands that fetch data on
+   * mount to avoid double-fetching immediately after SSR hydration.
+   */
+  get $hydratedFromSSR(): boolean {
+    return !!this.$ssr;
+  }
 
   /** Internal single-key state hook used by compiled parent-to-child bindings. */
   [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean {
@@ -594,8 +612,7 @@ export class TemplateElement extends HTMLElement {
     // invoking connectedCallback(). Preserve the same marker-driven dormant
     // state those roots would have entered while connected before activation.
     if (!this.$deferredSSR && this.hasAttribute(STREAMED_HOST_ATTR)) {
-      this.$deferredSSR = true;
-      this.$ready = true;
+      this.$ssr = this.$deferredSSR = this.$ready = true;
     }
     if (!this.$deferredSSR) return ACTIVATION_ACTIVATED;
     // Report missing metadata explicitly. A silent no-op would let the
@@ -634,10 +651,11 @@ export class TemplateElement extends HTMLElement {
   [STREAMING_BOUNDARY_ABANDON](): void {
     clearAncestorDeferral(this);
     abandonDeferredDescendants(this);
+    if (!this.$mountPhase) this.$ssr = false;
     this.$deferredSSR = false;
     this.$ad = false;
     this.$ready = false;
-    this.$pw = null;
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) this.$pw = undefined;
     this.$dw = this.$deferredWrites = undefined;
   }
 
@@ -685,8 +703,7 @@ export class TemplateElement extends HTMLElement {
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
-      this.$deferredSSR = true;
-      this.$ready = true;
+      this.$ssr = this.$deferredSSR = this.$ready = true;
       if (resumeStreamingRoot?.(this)) return;
       this.$didDeferSSRHydration();
       return;
@@ -774,7 +791,7 @@ export class TemplateElement extends HTMLElement {
     this.$root = null;
     this.$wc = undefined;
     this.$dirtyPaths = null;
-    this.$pw = null;
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) this.$pw = undefined;
     this.$hydrated = false;
     this.$dm = false;
     this.$ready = false;
@@ -921,7 +938,7 @@ export class TemplateElement extends HTMLElement {
    *  SSR state supplied by the streaming coordinator; ordinary (non-streaming)
    *  activations omit it and fall back to the global handoff inside `$mount`. */
   protected $activateDeferredSSR(state?: Record<string, unknown>): void {
-    activateDeferredSSRWithState(this, state, this.$ad);
+    activateDeferredSSRWithState(this, state, !!this.$ad);
   }
 
   /**
@@ -1937,7 +1954,7 @@ function wireAttrs(
 function checkHydrationMismatch(host: TemplateElement): void {
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     const writes = host['$pw'];
-    host['$pw'] = null;
+    host['$pw'] = undefined;
     const root = host['$root'];
     if (!writes || writes.size === 0 || !root) return;
     const ctx: MismatchContext = {
@@ -2017,7 +2034,7 @@ function activateDeferredSSRWithState(
   host['$deferredSSR'] = false;
   host['$guardUnknownState'] = true;
   host['$ready'] = false;
-  host['$pw'] = null;
+  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) host['$pw'] = undefined;
   const wasActivating = host['$ad'];
   host['$ad'] = true;
   try {
@@ -2068,6 +2085,8 @@ function mountTemplate(
     if (resetClientShadow) renderShadow.replaceChildren();
     root = renderShadow;
   }
+
+  if ((isSSR || forceSSR) && !reconnecting) host['$ssr'] = true;
 
   installStyles(host, meta, freshShadow, root);
 
@@ -2130,12 +2149,8 @@ function mountTemplate(
       if (hasVirtualPlans(meta) && !(host as { $virtualInstalled?: 1 }).$virtualInstalled) {
         warnMissingVirtualRuntime(host.localName);
       }
-    }
-
-    if (isSSR && (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__)) {
-      checkHydrationMismatch(host);
-    } else {
-      host['$pw'] = null;
+      if (isSSR) checkHydrationMismatch(host);
+      else host['$pw'] = undefined;
     }
 
     if (!isSSR && clientRoot) {

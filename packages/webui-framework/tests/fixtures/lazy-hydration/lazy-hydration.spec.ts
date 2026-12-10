@@ -145,8 +145,25 @@ test.describe('component lazy hydration', () => {
     await expect(page.locator('#near')).toHaveAttribute('data-hydrated', '');
     await expect(page.locator('#offscreen')).not.toHaveAttribute('data-hydrated', '');
 
+    // Both hydrated and still-deferred SSR lazy hosts report $hydratedFromSSR === true.
+    expect(await page.evaluate(() => ({
+      visible: (document.getElementById('visible') as unknown as { $hydratedFromSSR: boolean }).$hydratedFromSSR,
+      offscreenDeferred: (document.getElementById('offscreen') as unknown as { $hydratedFromSSR: boolean }).$hydratedFromSSR,
+    }))).toEqual({ visible: true, offscreenDeferred: true });
+
     await page.evaluate(() => window.scrollTo(0, 1_100));
     await expect(page.locator('#offscreen')).toHaveAttribute('data-hydrated', '');
+
+    expect(await page.evaluate(() => {
+      const offscreenAfter = (document.getElementById('offscreen') as unknown as { $hydratedFromSSR: boolean }).$hydratedFromSSR;
+      const clientEl = document.createElement(document.getElementById('offscreen')!.localName) as HTMLElement & {
+        $hydratedFromSSR: boolean;
+      };
+      document.body.appendChild(clientEl);
+      const clientFlag = clientEl.$hydratedFromSSR;
+      clientEl.remove();
+      return { offscreenAfter, clientFlag };
+    })).toEqual({ offscreenAfter: true, clientFlag: false });
   });
 
   test('uses one observer with viewport and nested-scroll lead margins', async ({ page }) => {

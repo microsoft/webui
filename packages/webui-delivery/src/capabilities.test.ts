@@ -59,7 +59,7 @@ test('a declared preload policy can be disposed after adoption without retaining
     basePath: '', excludePaths: [], currentRequestPath: '/', inventory: '',
     hasCache: () => false, storeCache() {}, fetchPartial: async () => null,
   });
-  assert.equal(count, 1);
+  assert.equal(count, 2);
   policy.destroy();
   dispose();
   assert.equal(count, 0);

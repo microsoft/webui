@@ -959,6 +959,7 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM; pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
 | `protected hydratedCallback()` | Run synchronously once after the first successful hydration or client mount |
+| `this.$hydratedFromSSR` | Read-only boolean: `true` if the instance's initial mount hydrated existing SSR DOM (eager, deferred, or streamed), `false` for client-created mounts; sticky across reconnect |
 | `static define(tagName)` | Register as a custom element |
 | Generated component asset root | Import a stable generated `<tag>.webui.js` payload, then wrap its default export with `defineComponentAsset()` |
 
@@ -1109,6 +1110,14 @@ once after the first successful hydration or mount, and reconnects or callback
 exceptions do not retry it. Once a host has deferred, later state writes
 are retained and replayed; this exception does not make constructor or
 pre-`super.connectedCallback()` writes safe.
+
+For route-level data, prefer `static loader()` with router `ssrFresh` (enabled
+by default). Component-level islands that fetch their own data on mount can
+check the read-only `this.$hydratedFromSSR` flag (in `hydratedCallback()` or
+after `super.connectedCallback()`) to skip redundant initial fetches when the
+server already rendered the component (`true` across eager, lazy-deferred, and
+streamed SSR hydration; `false` on client-created and soft-nav mounts; sticky
+across disconnect and reconnect).
 
 `@attr` reflects immediately once connected and hydrated.
 `nameChanged(oldValue, newValue)` runs after this element's refs are wired:

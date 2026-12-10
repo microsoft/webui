@@ -109,16 +109,45 @@ for (const trustedTypes of [false, true]) {
       expect(await page.evaluate(() => window.__webui?.state)).toBeUndefined();
 
       // Remove both SSR copies before mounting; a later mount cannot read either.
-      await page.evaluate(() => {
+      const hydrationOrigin = await page.evaluate(() => {
         const parent = document.querySelector('test-stream-parent') as HTMLElement & {
           setState(state: Record<string, unknown>): void;
+          $hydratedFromSSR: boolean;
         };
-        parent.shadowRoot?.querySelector('test-stream-counter')?.remove();
-        document.querySelector('test-stream-counter')?.remove();
+        const nestedCounter = parent.shadowRoot?.querySelector('test-stream-counter') as
+          | (HTMLElement & { $hydratedFromSSR: boolean })
+          | null;
+        const outerCounter = document.querySelector('test-stream-counter') as
+          | (HTMLElement & { $hydratedFromSSR: boolean })
+          | null;
+        const ssrFlags = {
+          parent: parent.$hydratedFromSSR,
+          nestedCounter: nestedCounter?.$hydratedFromSSR,
+          outerCounter: outerCounter?.$hydratedFromSSR,
+        };
+        nestedCounter?.remove();
+        outerCounter?.remove();
         parent.setState({ showBadge: true });
-        const counter = document.createElement('test-stream-counter');
+        const counter = document.createElement('test-stream-counter') as HTMLElement & {
+          $hydratedFromSSR: boolean;
+        };
         counter.id = 'client-mount';
         document.body.appendChild(counter);
+        const badge = parent.shadowRoot?.querySelector('test-stream-badge') as
+          | (HTMLElement & { $hydratedFromSSR: boolean })
+          | null;
+        return {
+          ...ssrFlags,
+          clientCounter: counter.$hydratedFromSSR,
+          clientBadge: badge?.$hydratedFromSSR,
+        };
+      });
+      expect(hydrationOrigin).toEqual({
+        parent: true,
+        nestedCounter: true,
+        outerCounter: true,
+        clientCounter: false,
+        clientBadge: false,
       });
       await expect(page.locator('#client-mount button')).toHaveCSS('color', 'rgb(17, 34, 51)');
       await expect(page.locator('test-stream-badge b')).toHaveCSS('color', 'rgb(102, 85, 68)');

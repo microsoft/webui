@@ -79,6 +79,13 @@ const LISTEN = { capture: true, passive: true };
 /** Matches the delivery request deadline. */
 const PACK_TIMEOUT_MS = 10_000;
 const noop = (): void => {};
+function mapEntry<K extends object, V>(map: WeakMap<K, V>, key: K, create: () => V): V;
+function mapEntry<K, V>(map: Map<K, V>, key: K, create: () => V): V;
+function mapEntry(map: Map<unknown, unknown> | WeakMap<object, unknown>, key: unknown, create: () => unknown): unknown {
+  let value = map.get(key as never);
+  if (!value) map.set(key as never, value = create());
+  return value;
+}
 const owners = new WeakMap<TemplateBlockMeta, TemplateMeta>();
 /** Regions with a prefetch trigger, by the block that contains their condition; `undefined` marks scanned roots. */
 const armable = new WeakMap<TemplateBlockMeta, Armed[] | undefined>();
@@ -118,8 +125,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
     throw new Error(`[WebUI] Template fragment "${id}" does not belong to <${owner}>. Reload matching resources.`);
   }
   if (!owners.has(template)) {
-    owners.set(template, template);
-    for (const block of template.b ?? []) owners.set(block, template);
+    for (const block of [template, ...(template.b ?? [])]) owners.set(block, template);
   }
   return template;
 }
@@ -287,15 +293,14 @@ function track(
   key: ActivationKey,
   start: () => Promise<unknown> | undefined,
 ): Activation | undefined {
-  let entries = pending.get(host);
-  const existing = entries?.get(key);
+  const existing = pending.get(host)?.get(key);
   if (existing?.loading) {
     queueRenderTask(existing);
     return existing;
   }
   const work = start();
   if (!work) return;
-  if (!entries) pending.set(host, entries = new Map());
+  const entries = mapEntry(pending, host, () => new Map<ActivationKey, Activation>());
   const entry: Activation = { element: host, instances: existing?.instances };
   entries.set(key, entry);
   queueRenderTask(entry);
@@ -436,9 +441,7 @@ export function blockOwner(meta: TemplateBlockMeta): TemplateMeta | undefined {
     armable.set(meta, undefined);
     regions(meta as TemplateMeta, (block, [, region, , trigger], url, styles) => {
       if (!trigger || trigger === DEMAND) return;
-      let armed = armable.get(block);
-      if (!armed) armable.set(block, armed = []);
-      armed.push([region as string, url, trigger, styles]);
+      (mapEntry(armable, block, () => []) as Armed[]).push([region as string, url, trigger, styles]);
     });
   }
   const triggered = armable.get(meta);
@@ -477,17 +480,31 @@ export function prefetchRegions(template: TemplateMeta | undefined, path?: strin
   });
 }
 
+function backgroundBlocked(region: string): boolean {
+  return released.has(region)
+    || !!(navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
+}
+
+/**
+ * Speculatively warm one eager or idle lazy region at low priority.
+ * Honors Save-Data and released-region guards matching `arm()`, while allowing
+ * resident regions through so `load()` can warm unloaded scripts without
+ * refetching the pack.
+ */
+export function warmTemplatePack(
+  region: string,
+  url: string,
+  styles?: readonly string[],
+): void {
+  if (!backgroundBlocked(region)) prefetch(region, url, styles, true);
+}
+
 function arm(list: readonly Armed[]): void {
   for (const armed of list) {
     const [region, url, trigger] = armed;
     if (resolve(region)) continue;
     const isIntent = trigger === INTENT;
-    if (
-      !isIntent
-      // A region shown and released before is not speculatively pinned again,
-      // and speculative page-level prefetch yields to data-saving preference.
-      && (released.has(region) || (navigator as { connection?: { saveData?: boolean } }).connection?.saveData)
-    ) continue;
+    if (!isIntent && backgroundBlocked(region)) continue;
     if (isIntent && !listening) {
       listening = true;
       listen(document);
@@ -570,9 +587,7 @@ function prefetch(region: string, url: string, styles?: readonly string[], backg
 export function opened(region: string, binding: CondBinding): void {
   if (!registered.has(region)) return;
   // A reopened binding may appear twice until the next idle check prunes closed ones.
-  let bindings = views.get(region);
-  if (!bindings) views.set(region, bindings = new Set());
-  bindings.add(new WeakRef(binding));
+  mapEntry(views, region, () => new Set<WeakRef<CondBinding>>()).add(new WeakRef(binding));
 }
 
 /** After instances are removed, check at idle for regions no binding still shows. */
@@ -596,10 +611,10 @@ function releaseInactive(): void {
     registered.delete(region);
     const template = runtime?.templates?.[region];
     // Template collection already reset this epoch's registry and inventory.
-    if (!runtime || !template || record[1] !== runtime.inventoryEpoch) continue;
-    delete runtime.templates![region];
+    if (!template || record[1] !== runtime!.inventoryEpoch) continue;
+    delete runtime!.templates![region];
     released.set(region, [record[0], new WeakRef(template)]);
-    writeBit(runtime, record[0], false);
+    writeBit(runtime!, record[0], false);
   }
 }
 

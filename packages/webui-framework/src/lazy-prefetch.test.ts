@@ -478,3 +478,94 @@ test('a real gesture during startup prefetches a focused owner at once', async (
   await tick();
   assert.deepEqual(reported, []);
 });
+
+test('warmTemplatePack warms a lazy region at low priority while respecting Save-Data, resident scripts, and released regions', async () => {
+  const preloads: [readonly string[], RequestPriority | undefined][] = [];
+  const target = browser as unknown as Window;
+  target.__webuiPreloadStyles = (hrefs, priority) => { preloads.push([hrefs, priority]); return undefined; };
+  try {
+    runtime.warmTemplatePack(region('route-warm', 0), pack('route-warm', 0), ['eager-route.css']);
+    runtime.warmTemplatePack(region('route-warm', 1), pack('route-warm', 1), ['idle-route.css']);
+    assert.deepEqual(requests, [
+      { url: pack('route-warm', 0), priority: 'low' },
+      { url: pack('route-warm', 1), priority: 'low' },
+    ]);
+    assert.deepEqual(preloads, [
+      [['eager-route.css'], 'low'],
+      [['idle-route.css'], 'low'],
+    ]);
+    await tick();
+
+    // Respect saveData, matching arm() and specs/client-delivery.md.
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { connection: { saveData: true } },
+    });
+    try {
+      runtime.warmTemplatePack(region('route-warm-save', 0), pack('route-warm-save', 0));
+      runtime.warmTemplatePack(region('route-warm-save', 1), pack('route-warm-save', 1));
+      assert.deepEqual(
+        requests.filter(r => r.url.includes('route-warm-save')),
+        [],
+        'Save-Data must suppress speculative warming',
+      );
+      await tick();
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+      else Reflect.deleteProperty(globalThis, 'navigator');
+    }
+
+    // Resident regions skip refetching the pack while still warming unloaded scripts.
+    const residentId = region('route-warm-resident', 0);
+    let residentScriptLoads = 0;
+    registerGeneratedLazyScripts(
+      { [residentId]: ['warm-resident-child'] },
+      { 'warm-resident-child': async () => { residentScriptLoads++; } },
+    );
+    (browser.__webui.templates ??= {})[residentId] = { v: 8, f: residentId, o: 'route-warm-resident', h: '' };
+    runtime.warmTemplatePack(residentId, pack('route-warm-resident', 0));
+    await tick();
+    assert.equal(residentScriptLoads, 1, 'resident region should still warm unloaded generated scripts');
+    assert.deepEqual(
+      requests.filter(r => r.url.includes('route-warm-resident')),
+      [],
+      'resident region must not refetch its pack JSON',
+    );
+
+    // Released regions are skipped rather than revived or refetched.
+    const releasedId = region('route-warm-released', 0);
+    const releasedRequests: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => {
+      releasedRequests.push(url);
+      return new Response(JSON.stringify({
+        type: 'webui-pack',
+        version: 1,
+        fragment: releasedId,
+        templates: { [releasedId]: { v: 8, f: releasedId, o: 'route-warm-released', h: '' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+    try {
+      await runtime.load(releasedId, pack('route-warm-released', 0), 'high');
+      const binding = { instance: {} } as unknown as CondBinding;
+      runtime.opened(releasedId, binding);
+      binding.instance = null;
+      runtime.disposed();
+      runIdle();
+      releasedRequests.length = 0;
+      runtime.warmTemplatePack(releasedId, pack('route-warm-released', 0));
+      await tick();
+      assert.deepEqual(releasedRequests, [], 'released region must not be refetched');
+      assert.equal(
+        browser.__webui.templates?.[releasedId],
+        undefined,
+        'released region must not be revived by warmTemplatePack',
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    delete target.__webuiPreloadStyles;
+  }
+});

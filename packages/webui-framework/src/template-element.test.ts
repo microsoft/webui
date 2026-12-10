@@ -2102,6 +2102,232 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
   });
 });
 
+describe('$hydratedFromSSR hydration-origin flag', () => {
+  test('is false before connect and on client-created mounts, staying false across reconnect', () => {
+    const tag = 'test-origin-client';
+    registerTemplateData({ [tag]: { v: 8, h: '', l: [0] } });
+    const seen: boolean[] = [];
+
+    class ClientEl extends TemplateElement {
+      protected override hydratedCallback(): void {
+        seen.push(this.$hydratedFromSSR);
+      }
+    }
+
+    const el = new ClientEl();
+    const raw = el as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+      ownerDocument: unknown;
+      appendChild(node: unknown): unknown;
+    };
+    raw.tagName = tag.toUpperCase();
+    raw.appendChild = (node: unknown) => {
+      raw.childNodes.push(node);
+      return node;
+    };
+    const fakeDoc = globalThis.document as unknown as {
+      createElement?: () => unknown;
+      createDocumentFragment?: () => unknown;
+      importNode?: () => unknown;
+    };
+    const origCreateElement = fakeDoc.createElement;
+    const origCreateFragment = fakeDoc.createDocumentFragment;
+    const origImportNode = fakeDoc.importNode;
+    const fakeCE = globalThis.customElements as unknown as { upgrade?: () => void };
+    const origUpgrade = fakeCE.upgrade;
+    fakeDoc.createElement = () => ({
+      innerHTML: '',
+      content: {
+        childNodes: [],
+        firstChild: null,
+        cloneNode: () => ({ childNodes: [], firstChild: null }),
+      },
+    });
+    fakeDoc.createDocumentFragment = () => ({ childNodes: [], firstChild: null, appendChild() {} });
+    fakeDoc.importNode = () => ({ childNodes: [], firstChild: null });
+    fakeCE.upgrade = () => {};
+
+    try {
+      assert.equal(el.$hydratedFromSSR, false, 'false before first connection');
+      assert.throws(() => {
+        (el as unknown as { $hydratedFromSSR: boolean }).$hydratedFromSSR = true;
+      }, TypeError, '$hydratedFromSSR must be read-only');
+
+      raw.isConnected = true;
+      el.connectedCallback();
+      assert.equal(el.$hydratedFromSSR, false, 'false after client-created mount');
+      assert.deepEqual(seen, [false], 'hydratedCallback sees false on client-created mount');
+
+      // Simulate client DOM now existing, disconnect, $destroy(), and reconnect.
+      raw.childNodes.push({ nodeType: 1, tagName: 'DIV', childNodes: [] });
+      el.$destroy();
+      assert.equal(el.$hydratedFromSSR, false, 'stays false after $destroy()');
+      el.connectedCallback();
+      assert.equal(
+        el.$hydratedFromSSR,
+        false,
+        'client-created light-DOM element must not flip to true on reconnect',
+      );
+    } finally {
+      fakeDoc.createElement = origCreateElement;
+      fakeDoc.createDocumentFragment = origCreateFragment;
+      fakeDoc.importNode = origImportNode;
+      fakeCE.upgrade = origUpgrade;
+    }
+  });
+
+  test('is true on eager SSR hydration, readable in hydratedCallback and across reconnect', () => {
+    const tag = 'test-origin-ssr';
+    registerTemplateData({ [tag]: { v: 8, h: '', l: [0] } });
+    const seenInHydrated: boolean[] = [];
+
+    class SSREl extends TemplateElement {
+      protected override hydratedCallback(): void {
+        seenInHydrated.push(this.$hydratedFromSSR);
+      }
+    }
+
+    const el = new SSREl();
+    const raw = el as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+    };
+    raw.tagName = tag.toUpperCase();
+    raw.childNodes.push({});
+    assert.equal(el.$hydratedFromSSR, false, 'false before connectedCallback runs');
+
+    raw.isConnected = true;
+    el.connectedCallback();
+    assert.equal(el.$hydratedFromSSR, true, 'true immediately after eager SSR connectedCallback');
+    assert.deepEqual(seenInHydrated, [true], 'hydratedCallback sees true for SSR hydration');
+
+    el.$destroy();
+    assert.equal(el.$hydratedFromSSR, true, 'remains true after $destroy()');
+    el.connectedCallback();
+    assert.equal(el.$hydratedFromSSR, true, 'remains true after reconnect');
+  });
+
+  test('is true while lazy-deferred SSR hydration waits and after activation', () => {
+    const tag = 'test-origin-lazy-ssr';
+    registerTemplateData({ [tag]: { v: 8, h: '', l: [0] } });
+    const seen: boolean[] = [];
+
+    class LazySSREl extends TemplateElement {
+      protected override $shouldDeferSSRHydration(): boolean {
+        return true;
+      }
+
+      protected override hydratedCallback(): void {
+        seen.push(this.$hydratedFromSSR);
+      }
+    }
+
+    const el = new LazySSREl();
+    const raw = el as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+      $deferredSSR: boolean;
+      $activateDeferredSSR(): void;
+    };
+    raw.tagName = tag.toUpperCase();
+    raw.childNodes.push({});
+    raw.isConnected = true;
+
+    el.connectedCallback();
+    assert.equal(raw.$deferredSSR, true, 'lazy SSR element deferred');
+    assert.equal(
+      el.$hydratedFromSSR,
+      true,
+      'true immediately after super.connectedCallback() even while lazy SSR is deferred',
+    );
+    assert.deepEqual(seen, [], 'hydratedCallback has not fired while deferred');
+
+    raw.$activateDeferredSSR();
+    assert.equal(raw.$deferredSSR, false);
+    assert.equal(el.$hydratedFromSSR, true, 'stays true after deferred activation');
+    assert.deepEqual(seen, [true], 'hydratedCallback sees true once activated');
+  });
+
+  test('is true for streamed SSR (data-ws) before and after commit, and clears on fatal abandon', () => {
+    const tag = 'test-origin-streamed-ssr';
+    registerTemplateData({ [tag]: { v: 8, h: '', l: [0] } });
+    const seen: boolean[] = [];
+
+    class StreamedEl extends TemplateElement {
+      protected override hydratedCallback(): void {
+        seen.push(this.$hydratedFromSSR);
+      }
+    }
+
+    // 1. Connected before boundary commits -> deferred with data-ws -> committed
+    const el = new StreamedEl();
+    const raw = el as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+      setAttribute(name: string, value: string): void;
+      [STREAMING_BOUNDARY_ACTIVATE](state?: Record<string, unknown>): number;
+    };
+    raw.tagName = tag.toUpperCase();
+    raw.setAttribute('data-ws', '');
+    raw.isConnected = true;
+
+    el.connectedCallback();
+    assert.equal(
+      el.$hydratedFromSSR,
+      true,
+      'true immediately after super.connectedCallback() on a streamed SSR host',
+    );
+
+    raw.childNodes.push({});
+    const outcome = raw[STREAMING_BOUNDARY_ACTIVATE]({});
+    assert.equal(outcome, ACTIVATION_ACTIVATED);
+    assert.equal(el.$hydratedFromSSR, true, 'remains true after boundary activation');
+    assert.deepEqual(seen, [true]);
+
+    // 2. Destroying a streamed host before boundary commit preserves sticky SSR origin
+    const destroyedEarly = new StreamedEl();
+    const destroyedEarlyRaw = destroyedEarly as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      setAttribute(name: string, value: string): void;
+      $deferredSSR: boolean;
+    };
+    destroyedEarlyRaw.tagName = tag.toUpperCase();
+    destroyedEarlyRaw.setAttribute('data-ws', '');
+    destroyedEarlyRaw.isConnected = true;
+    destroyedEarly.connectedCallback();
+    assert.equal(destroyedEarly.$hydratedFromSSR, true);
+    destroyedEarly.$destroy();
+    assert.equal(destroyedEarlyRaw.$deferredSSR, false);
+    assert.equal(
+      destroyedEarly.$hydratedFromSSR,
+      true,
+      'sticky SSR origin must survive $destroy() before boundary commit',
+    );
+
+    // 3. Fatal abandon before mount resets deferred flag cleanly
+    const abandoned = new StreamedEl();
+    const abandonedRaw = abandoned as unknown as {
+      tagName: string;
+      isConnected: boolean;
+      setAttribute(name: string, value: string): void;
+      [STREAMING_BOUNDARY_ABANDON](): void;
+    };
+    abandonedRaw.tagName = tag.toUpperCase();
+    abandonedRaw.setAttribute('data-ws', '');
+    abandonedRaw.isConnected = true;
+    abandoned.connectedCallback();
+    assert.equal(abandoned.$hydratedFromSSR, true);
+    abandonedRaw[STREAMING_BOUNDARY_ABANDON]();
+    assert.equal(abandoned.$hydratedFromSSR, false, 'cleared when unmounted stream is abandoned');
+  });
+});
+
 describe('TemplateElement — WeakMap member cache and wide/nested dp descent', () => {
   test('caches constructor prototype member names once per class while still detecting own fields', () => {
     class BaseAuthored extends TemplateElement {
