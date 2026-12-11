@@ -348,17 +348,16 @@ function loadWebUIDataBlock(): void {
   const text = el?.textContent;
   let componentStyles: ComponentStyles | undefined;
   if (text) {
-    const componentAssetStyles = window.__webui?.componentAssetStyles;
+    const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
-    if (window.__webui?.buildId && parsed.buildId && window.__webui.buildId !== parsed.buildId) {
+    if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
       throw new Error('[WebUI] Resources use different builds. Reload the document.');
     }
-    if (componentAssetStyles) parsed.componentAssetStyles = componentAssetStyles;
     // Publish before registering styles. A malformed present `componentStyles` throws,
     // and doing it the other way round loses the templates and state that
     // parsed fine — then re-parses the whole block on the next lookup, because
     // nothing recorded that the work was already done.
-    window.__webui = parsed;
+    window.__webui = prev ? Object.assign(prev, parsed) : parsed;
     componentStyles = parsed.componentStyles;
   }
   el?.remove();

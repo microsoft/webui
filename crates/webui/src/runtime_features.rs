@@ -82,7 +82,12 @@ pub fn derive_runtime_features(
     has_component_assets: bool,
 ) -> u32 {
     let scan = scan_protocol(protocol);
-    let mut mask = css_feature_bits(protocol);
+    let has_lazy = !protocol.client_fragments.is_empty();
+    let has_assets = has_component_assets || !protocol.component_asset_style_preloads.is_empty();
+    let needs_client_mount =
+        scan.has_for || scan.has_conditions || scan.has_routes || has_lazy || has_assets;
+
+    let mut mask = css_feature_bits(protocol, needs_client_mount);
     mask |= FEATURE_RENDER_COMPLETION;
 
     if scan.has_for {
@@ -97,12 +102,27 @@ pub fn derive_runtime_features(
     if scan.has_streaming {
         mask |= FEATURE_STREAMING;
     }
-    let has_lazy = !protocol.client_fragments.is_empty();
-    let has_assets = has_component_assets || !protocol.component_asset_style_preloads.is_empty();
-    if scan.has_for || scan.has_conditions || scan.has_routes || has_lazy || has_assets {
+    if needs_client_mount {
         mask |= FEATURE_CLIENT_MOUNT;
     }
-    if scan.has_routes || components.iter().any(|component| !component.is_scripted) {
+    let has_active_static_host = components.iter().any(|component| {
+        if component.is_scripted {
+            return false;
+        }
+        let is_inert_ssr_only = !scan.has_streaming
+            && protocol
+                .components
+                .get(&component.tag_name)
+                .is_some_and(|c| {
+                    c.ssr_only_html
+                        && c.hydration_mode == webui_protocol::StateProjectionMode::None as i32
+                        && c.navigation_mode
+                            == Some(webui_protocol::StateProjectionMode::None as i32)
+                        && is_inert_static_scriptless_json(&c.template_json)
+                });
+        !is_inert_ssr_only
+    });
+    if scan.has_routes || has_active_static_host {
         mask |= FEATURE_STATIC_HOSTS;
     }
     if scan.has_virtual || has_lazy {
@@ -129,7 +149,10 @@ pub fn refine_runtime_features_for_source(
     let scan = scan_protocol(protocol);
     let requires_completion = scan.has_virtual || !protocol.client_fragments.is_empty();
     let Some(summary) = scan_source_scripts(source_dir) else {
-        return mask | FEATURE_RENDER_COMPLETION | FEATURE_CLIENT_MOUNT;
+        return mask
+            | FEATURE_RENDER_COMPLETION
+            | FEATURE_CLIENT_MOUNT
+            | css_feature_bits(protocol, true);
     };
 
     if summary.has_streaming_import {
@@ -137,7 +160,7 @@ pub fn refine_runtime_features_for_source(
     }
     if summary.has_router_import || summary.has_client_create || summary.has_lazy_or_virtual_import
     {
-        mask |= FEATURE_CLIENT_MOUNT;
+        mask |= FEATURE_CLIENT_MOUNT | css_feature_bits(protocol, true);
     }
     if summary.has_router_import {
         mask |= FEATURE_STATIC_HOSTS;
@@ -158,7 +181,7 @@ pub fn runtime_defines(features: u32) -> BTreeMap<String, String> {
     BTreeMap::from([("__WEBUI_FEATURES__".to_string(), features.to_string())])
 }
 
-fn css_feature_bits(protocol: &WebUIProtocol) -> u32 {
+fn css_feature_bits(protocol: &WebUIProtocol, needs_client_mount: bool) -> u32 {
     let has_component_css = !protocol.style_closures.is_empty()
         || !protocol.style_chunks.is_empty()
         || protocol
@@ -172,21 +195,41 @@ fn css_feature_bits(protocol: &WebUIProtocol) -> u32 {
     }
 
     let strategy = CssStrategy::try_from(protocol.css_strategy).unwrap_or(CssStrategy::Link);
+    let has_shadow = protocol.components.values().any(|c| c.uses_shadow_dom);
+
+    // For proven SSR-only Light DOM pages using Link or inline Style CSS (including
+    // `@scope` Light DOM), the server already emits every stylesheet into `<head>`.
+    // When no component can be mounted client-side, the browser owns styling with
+    // zero bytes of client CSS runtime.
+    let all_components_proven_ssr_only = !needs_client_mount
+        && !has_shadow
+        && !has_template_link
+        && protocol.components.values().any(|c| c.ssr_only_html)
+        && protocol
+            .components
+            .values()
+            .all(|c| c.template_json.is_empty() || c.ssr_only_html);
+
     let mut bits = match strategy {
         CssStrategy::Link => {
-            let has_shadow = protocol.components.values().any(|c| c.uses_shadow_dom);
-            if has_shadow || has_template_link {
+            if all_components_proven_ssr_only {
+                0
+            } else if has_shadow || has_template_link {
                 FEATURE_CSS_LIGHT_LINK | FEATURE_CSS_SHADOW_LINK
             } else {
                 FEATURE_CSS_LIGHT_LINK
             }
         }
         CssStrategy::Style => {
-            let mut b = FEATURE_CSS_STYLE;
-            if has_template_link {
-                b |= FEATURE_CSS_SHADOW_LINK;
+            if all_components_proven_ssr_only {
+                0
+            } else {
+                let mut b = FEATURE_CSS_STYLE;
+                if has_template_link {
+                    b |= FEATURE_CSS_SHADOW_LINK;
+                }
+                b
             }
-            b
         }
         CssStrategy::Module => {
             let mut b = FEATURE_CSS_MODULE;
@@ -200,6 +243,22 @@ fn css_feature_bits(protocol: &WebUIProtocol) -> u32 {
         bits = FEATURE_CSS_SHADOW_LINK;
     }
     bits
+}
+
+fn is_inert_static_scriptless_json(json: &str) -> bool {
+    json.contains(r#""th":1"#)
+        && !json.contains(r#""tx":"#)
+        && !json.contains(r#""a":"#)
+        && !json.contains(r#""c":"#)
+        && !json.contains(r#""r":"#)
+        && !json.contains(r#""eg":"#)
+        && !json.contains(r#""re":"#)
+        && !json.contains(r#""rf":"#)
+        && !json.contains(r#""b":"#)
+        && !json.contains(r#""lp":"#)
+        && !json.contains(r#""wp":"#)
+        && !json.contains(r#""tr":"#)
+        && !json.contains(r#""dp":"#)
 }
 
 fn protocol_has_template_link(protocol: &WebUIProtocol) -> bool {
@@ -556,6 +615,61 @@ mod tests {
         )?;
         let with_wait = refine_runtime_features_for_source(&protocol, base, dir.path());
         assert_ne!(with_wait & FEATURE_RENDER_COMPLETION, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn light_dom_ssr_only_drops_client_css_to_zero_and_source_create_element_restores_it(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut protocol = base_protocol(CssStrategy::Link);
+        protocol.components = HashMap::from([(
+            "my-banner".into(),
+            ComponentData {
+                css_href: "/my-banner.css".into(),
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                template_json: r#"{"v":8,"h":"<header>Banner</header>","th":1}"#.into(),
+                hydration_mode: webui_protocol::StateProjectionMode::None as i32,
+                navigation_mode: Some(webui_protocol::StateProjectionMode::None as i32),
+                ..Default::default()
+            },
+        )]);
+        let components = vec![ComponentTemplateArtifact {
+            tag_name: "my-banner".into(),
+            template: String::new(),
+            template_json: r#"{"v":8,"h":"<header>Banner</header>","th":1}"#.into(),
+            hydration: webui_parser::plugin::StateSurface::None,
+            navigation: webui_parser::plugin::StateSurface::None,
+            template_roots: Vec::new(),
+            hydration_reads: None,
+            reactive_read_triggers: None,
+            is_scripted: false,
+            uses_shadow_dom: false,
+            lazy_templates: Vec::new(),
+        }];
+
+        // Light DOM SSR-only with inert scriptless component needs 0 CSS bits and 0 static-host bits.
+        let features = derive_runtime_features(&protocol, &components, false);
+        assert_eq!(
+            features
+                & (FEATURE_CSS_LIGHT_LINK
+                    | FEATURE_CSS_SHADOW_LINK
+                    | FEATURE_CSS_STYLE
+                    | FEATURE_CSS_MODULE
+                    | FEATURE_STATIC_HOSTS),
+            0
+        );
+
+        // If a browser script imperatively calls document.createElement(), restore Light Link CSS + client mount.
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("index.ts"),
+            "document.body.appendChild(document.createElement('my-banner'));\n",
+        )?;
+        let refined = refine_runtime_features_for_source(&protocol, features, dir.path());
+        assert_ne!(refined & FEATURE_CLIENT_MOUNT, 0);
+        assert_ne!(refined & FEATURE_CSS_LIGHT_LINK, 0);
+        assert_eq!(refined & FEATURE_CSS_SHADOW_LINK, 0);
         Ok(())
     }
 }

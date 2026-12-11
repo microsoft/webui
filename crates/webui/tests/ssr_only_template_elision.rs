@@ -168,3 +168,77 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
     );
     Ok(())
 }
+
+#[test]
+fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_data_templates(
+) -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("static-banner"))?;
+    fs::create_dir_all(root.join("live-counter"))?;
+
+    fs::write(
+        root.join("index.html"),
+        "<!doctype html><html><body>\
+         <static-banner></static-banner>\
+         <live-counter></live-counter>\
+         </body></html>",
+    )?;
+    fs::write(
+        root.join("static-banner/static-banner.html"),
+        "<header class=\"hero\"><h1>Welcome</h1><p>Zero bindings, zero script.</p></header>",
+    )?;
+    fs::write(
+        root.join("static-banner/static-banner.css"),
+        ".hero { color: navy; }\n",
+    )?;
+    fs::write(
+        root.join("live-counter/live-counter.html"),
+        "<button @click=\"{inc()}\">{{count}}</button>",
+    )?;
+    fs::write(
+        root.join("live-counter/live-counter.ts"),
+        "import { WebUIElement, observable } from '@microsoft/webui-framework';\n\
+         export class LiveCounter extends WebUIElement {\n\
+           @observable count = 0;\n\
+           inc() { this.count++; }\n\
+         }\n\
+         LiveCounter.define('live-counter');\n",
+    )?;
+
+    let built = build(BuildOptions {
+        app_dir: root.to_path_buf(),
+        entry: "index.html".into(),
+        plugin: Some(Plugin::WebUI),
+        dom: webui::DomStrategy::Light,
+        css: webui::CssStrategy::Link,
+        ..Default::default()
+    })?;
+
+    // Inert static scriptless host needs neither FEATURE_STATIC_HOSTS nor Light Link CSS runtime.
+    assert_eq!(built.runtime_features & webui::FEATURE_STATIC_HOSTS, 0);
+    assert_eq!(built.runtime_features & webui::FEATURE_CSS_LIGHT_LINK, 0);
+
+    // protocol.bin retains full template_json for static-banner.
+    assert!(
+        built.protocol.components["static-banner"]
+            .template_json
+            .contains("Welcome"),
+        "protocol.bin must retain static-banner metadata"
+    );
+
+    // Initial buffered SSR HTML keeps semantic <static-banner> + <link> in <head>,
+    // omits static-banner from #webui-data.templates completely, and keeps live-counter.
+    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let html = render_html(&handler, &protocol, &serde_json::json!({ "count": 5 }))?;
+    assert!(html.contains("<static-banner>"));
+    assert!(html.contains("static-banner"));
+    let data = extract_webui_data(&html)?;
+    assert!(
+        data["templates"].get("static-banner").is_none(),
+        "inert SSR-only scriptless component must be omitted from #webui-data.templates: {data}"
+    );
+    assert!(data["templates"].get("live-counter").is_some());
+    Ok(())
+}

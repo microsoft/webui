@@ -135,6 +135,12 @@
         "default": "./dist/interaction-hydration.js"
       }
     },
+    "./island-delegation.js": {
+      "import": {
+        "types": "./dist/island-delegation.d.ts",
+        "default": "./dist/island-delegation.js"
+      }
+    },
     "./virtual/fixed.js": {
       "import": {
         "types": "./dist/virtual/fixed.d.ts",

@@ -73,6 +73,7 @@ const entries = {
   bufferedNoCompletion: renderer,
   simpleIslandLightLink: renderer,
   simpleIslandNoCss: renderer,
+  islandDelegation: `import { installIslandDelegation } from '@microsoft/webui-framework/island-delegation.js'; installIslandDelegation({ 'like-button': () => import('@microsoft/webui-framework/runtime.js') });`,
 };
 type Profile = keyof typeof entries;
 
@@ -437,6 +438,17 @@ test('compile-time __WEBUI_FEATURES__ tree-shakes unused CSS engines, render-com
   assert.ok(islandNoCss.initialGzip <= 13_000, `islandNoCss gzip ${islandNoCss.initialGzip} > 13000`);
   assert.ok(minimalLight.initialGzip < core.initialGzip - 4_500,
     `minimalLight (${minimalLight.initialGzip}) should save > 4.5 KB gzip over buffered (${core.initialGzip})`);
+
+  // Per-island event-delegated resumability startup stays tiny (~1-2 KB raw / <= 1.2 KB gz)
+  // and pulls in zero core rendering, styling, or registry modules at initial load.
+  const delegation = await bundle('islandDelegation');
+  excludes(delegation.initialInputs, [
+    'template-element.js', 'element.js', 'runtime.js', 'template-registry.js',
+    'style-installation.js', 'element/styles.js', 'element/link-styles.js',
+    'render-completion.js', 'static-host.js', 'element/diff.js',
+  ]);
+  assert.ok(delegation.initialBytes <= 3_200, `islandDelegation raw ${delegation.initialBytes} > 3200`);
+  assert.ok(delegation.initialGzip <= 1_450, `islandDelegation gzip ${delegation.initialGzip} > 1450`);
 });
 
 test('combined delivery reuses shared code and records public bundle measurements', async () => {

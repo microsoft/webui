@@ -363,6 +363,10 @@ function bindingArray<T>(count?: number): T[] {
   return count ? new Array<T>(count) : EMPTY_ARR;
 }
 
+function hasInnerBindings(meta: TemplateBlockMeta): boolean {
+  return !!(meta.tx || meta.a || meta.c || meta.r || meta.eg || meta.rf);
+}
+
 function createTemplateInstance(
   root: Node, meta: TemplateBlockMeta, scope?: ScopeFrame,
 ): TemplateInstance {
@@ -1318,52 +1322,39 @@ export class TemplateElement extends HTMLElement {
     const ownerDocument = this.ownerDocument;
     // A block range snapshots its nodes once its own markers are gone.
     const instance = createTemplateInstance(ssrRoot, meta, scope);
+    const layout = getTemplateSSRLayout(meta);
 
-    // Collect SSR markers for deferred removal.  Closing markers
-    // (<!--/wc-->, <!--/wr-->) and item markers (<!--wi-->) must stay in
-    // the DOM throughout the entire hydration pass so that the index walk
-    // and $findSSRText can correctly skip structural block content when
-    // counting element/text ordinals.  All collected markers are removed
-    // in a single cleanup pass after $finalize() (events + refs).
-    //
-    // Hydration order:  text → attrs → conditionals → repeats → events
-    // Every phase reads the index or the markers, so both must survive to the end.
-    const staleMarkers: Node[] = [];
+    if (hasInnerBindings(meta)) {
+      const hasStructural = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1056))
+        ? !!(meta.c || meta.r)
+        : false;
 
-    // Resolve the whole subtree up front.  Every binding used to walk down
-    // from the root on its own, rescanning each parent's children, which made
-    // hydration cost O(bindings × width).  One pre-order pass pairs template
-    // elements with their SSR counterparts and collects the block markers in
-    // document order, so each binding below is an O(1) lookup.
-    //
-    // Built before any mutation: the phases below insert text nodes and
-    // anchors, but never add or permanently remove elements outside a block
-    // range, so the element pairing stays valid for the whole pass.
-    let rawTextCount = 0;
-    if (meta.tx) for (const entry of meta.tx) if (entry[2] === 1) rawTextCount++;
-    const hasBlocks = !!(meta.c || meta.r || rawTextCount);
-    const ssrIndex = buildSSRIndex(
-      getTemplateSSRLayout(meta),
-      ssrRoot,
-      hasBlocks,
-      rangeStart ? rangeStart.nextSibling : ssrRoot.firstChild,
-      rangeEnd,
-    );
-    const ssrElements = ssrIndex.elements;
-    const textMarkerBoundaries = meta.tx && hasBlocks
-      ? getTextMarkerBoundaries(meta, meta.tx)
-      : EMPTY_ARR;
-    const paths = pathsOf(this, instance);
-    if (meta.tx) {
-      const targets = instance.targets;
-      const rawRanges = ssrIndex.raws.length === rawTextCount ? ssrIndex.raws : null;
-      let rawIndex = 0;
-      for (let i = 0; i < meta.tx.length; i++) {
-        const [slot, parts, raw, textRef] = meta.tx[i];
-        const ssrParent = ssrElements[slot[0]];
-        if (!ssrParent) continue;
-        if (raw === 1) {
-          if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+      let rawTextCount = 0;
+      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && meta.tx) {
+        for (const entry of meta.tx) if (entry[2] === 1) rawTextCount++;
+      }
+      const hasBlocks = hasStructural || rawTextCount > 0;
+      const ssrIndex = buildSSRIndex(
+        layout,
+        ssrRoot,
+        hasBlocks,
+        rangeStart ? rangeStart.nextSibling : ssrRoot.firstChild,
+        rangeEnd,
+      );
+      const ssrElements = ssrIndex.elements;
+      const textMarkerBoundaries = meta.tx && hasBlocks
+        ? getTextMarkerBoundaries(meta, meta.tx)
+        : EMPTY_ARR;
+      const paths = pathsOf(this, instance);
+      if (meta.tx) {
+        const targets = instance.targets;
+        const rawRanges = ssrIndex.raws.length === rawTextCount ? ssrIndex.raws : null;
+        let rawIndex = 0;
+        for (let i = 0; i < meta.tx.length; i++) {
+          const [slot, parts, raw, textRef] = meta.tx[i];
+          const ssrParent = ssrElements[slot[0]];
+          if (!ssrParent) continue;
+          if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && raw === 1) {
             const rawRange = rawRanges?.[rawIndex++];
             if (!rawRange) continue;
             targets[i] = rawRange[0];
@@ -1372,61 +1363,58 @@ export class TemplateElement extends HTMLElement {
               rawState.value = resolveParts(this, parts, paths, scope);
             }
             (instance.raws ??= bindingArray(meta.tx.length))[i] = rawState;
+          } else if (raw !== 1) {
+            const rootStart = ssrParent === ssrRoot ? rangeStart : undefined;
+            const slotEnd = rootStart ? rangeEnd : null;
+            const insertRef = findSSRSlotRef(
+              ssrParent,
+              meta,
+              ssrIndex,
+              textMarkerBoundaries[i] ?? 0,
+              textRef ?? 0,
+              rootStart ? rootStart.nextSibling : ssrParent.firstChild,
+              slotEnd,
+            );
+            const before = insertRef ?? slotEnd;
+            let previous = before ? before.previousSibling : ssrParent.lastChild;
+            if (
+              previous?.nodeType === 8
+              && (previous as Comment).data === ''
+              && previous.previousSibling?.nodeType === 3
+            ) {
+              previous = previous.previousSibling;
+            }
+            let textNode = previous?.nodeType === 3 ? previous as Text : null;
+            if (textNode === null) {
+              textNode = ownerDocument.createTextNode('');
+              ssrParent.insertBefore(textNode, before);
+            }
+            targets[i] = textNode;
           }
-        } else {
-          // A block range bounds its root-level slots, not the shared parent.
-          const rootStart = ssrParent === ssrRoot ? rangeStart : undefined;
-          const slotEnd = rootStart ? rangeEnd : null;
-          const insertRef = findSSRSlotRef(
-            ssrParent,
-            meta,
-            ssrIndex,
-            textMarkerBoundaries[i] ?? 0,
-            textRef ?? 0,
-            rootStart ? rootStart.nextSibling : ssrParent.firstChild,
-            slotEnd,
-          );
-          const before = insertRef ?? slotEnd;
-          let previous = before ? before.previousSibling : ssrParent.lastChild;
-          if (
-            previous?.nodeType === 8
-            && (previous as Comment).data === ''
-            && previous.previousSibling?.nodeType === 3
-          ) {
-            previous = previous.previousSibling;
-          }
-          let textNode = previous?.nodeType === 3 ? previous as Text : null;
-          if (textNode === null) {
-            textNode = ownerDocument.createTextNode('');
-            ssrParent.insertBefore(textNode, before);
-          }
-          targets[i] = textNode;
         }
       }
+
+      wireAttrs(this, instance, meta, ssrElements, !this.$mountPhase);
+
+      let staleMarkers: Node[] | undefined;
+      if (hasStructural) {
+        staleMarkers = [];
+        const context: SSRHydrationContext = {
+          root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkers,
+        };
+        if (meta.c) hydrateConditions(this, instance, meta.c, context);
+        if (meta.r) this.$hydrateRepeats(instance, meta.r, context);
+      }
+
+      this.$finalize(instance, meta, ssrElements);
+      if (staleMarkers) {
+        for (const marker of staleMarkers) marker.parentNode?.removeChild(marker);
+      }
+    } else {
+      // Fast path: binding-free SSR templates skip the DOM index walk and marker array.
+      this.$finalize(instance, meta, [ssrRoot]);
     }
-
-    // Attribute bindings
-    wireAttrs(this, instance, meta, ssrElements, !this.$mountPhase);
-
-    if (meta.c || meta.r) {
-      const context: SSRHydrationContext = {
-        root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkers,
-      };
-      if (meta.c) hydrateConditions(this, instance, meta.c, context);
-      if (meta.r) this.$hydrateRepeats(instance, meta.r, context);
-    }
-
-    // Events + refs - this is the last phase that reads the resolved index.
-    // A block range has no subtree root of its own; its compiled events and
-    // refs resolve through the SSR index.
-    this.$finalize(instance, meta, ssrElements);
-
-    // All path-based resolution is complete. Remove the SSR markers that
-    // were kept alive for structural-block skipping. Repeat starts and starts
-    // for absent conditions remain anchors; visible conditions discard theirs.
-    for (const marker of staleMarkers) marker.parentNode?.removeChild(marker);
     if (rangeStart) {
-      // The parent still holds this range's boundary markers.
       instance.nodes = rangeNodesArray(rangeStart, rangeEnd);
     }
 
@@ -2002,25 +1990,17 @@ function mountTemplate(
 
     if (isSSR) {
       host['$root'] = host['$hydrate'](root, meta);
-    } else if (meta.se) {
-      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-        console.warn(
-          `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML (TemplateMeta.h) was elided from #webui-data. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`,
-        );
-      }
-      host['$root'] = STATIC_CLIENT_VIEW;
-    } else if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+    } else if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) && !meta.se) {
       clientRoot = createStagingRoot(host.ownerDocument, meta);
-      host['$root'] = freshShadow && !meta.tx && !meta.a && !meta.c && !meta.r &&
-          !meta.eg && !meta.re && !meta.rf && !meta.f &&
+      host['$root'] = freshShadow && !hasInnerBindings(meta) && !meta.re && !meta.f &&
           host['$usesDefaultFinalizer']()
         ? STATIC_CLIENT_VIEW
         : host['$wire'](clientRoot, meta);
     } else {
       if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-        console.warn(
-          `[WebUI] <${host.localName}> was created client-side, but FEATURE_CLIENT_MOUNT is disabled in __WEBUI_FEATURES__.`,
-        );
+        console.warn(meta.se
+          ? `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML (TemplateMeta.h) was elided from #webui-data. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`
+          : `[WebUI] <${host.localName}> was created client-side, but FEATURE_CLIENT_MOUNT is disabled in __WEBUI_FEATURES__.`);
       }
       host['$root'] = STATIC_CLIENT_VIEW;
     }

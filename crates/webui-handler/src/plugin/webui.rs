@@ -264,14 +264,19 @@ fn webui_collect_payloads<'a, 'b>(
     protocol: &'a WebUIProtocol,
     tags: impl Iterator<Item = &'b str>,
 ) -> Option<Vec<super::WebUiTemplatePayload<'a>>> {
+    let has_streaming = protocol
+        .fragments
+        .values()
+        .any(|list| list.contains_boundary);
     let mut templates: Vec<super::WebUiTemplatePayload<'a>> = Vec::new();
     for name in tags {
         if let Some(payload) = protocol.client_template(name) {
             if !payload.metadata.is_empty() {
-                let elide_root_html = protocol
-                    .components
-                    .get(payload.id)
-                    .is_some_and(|component| component.ssr_only_html);
+                let comp = protocol.components.get(payload.id);
+                if !has_streaming && comp.is_some_and(is_inert_ssr_only_scriptless) {
+                    continue;
+                }
+                let elide_root_html = comp.is_some_and(|component| component.ssr_only_html);
                 templates.push(super::WebUiTemplatePayload {
                     tag_name: payload.id,
                     template_json: payload.metadata,
@@ -285,6 +290,29 @@ fn webui_collect_payloads<'a, 'b>(
     } else {
         Some(templates)
     }
+}
+
+/// True when a scriptless component is proven SSR-only and carries zero
+/// reactive bindings, events, blocks, or template roots — so omitting it from
+/// initial `#webui-data.templates` avoids both wire bytes and a custom-element
+/// upgrade while leaving its semantic tag intact for CSS `@scope` and selectors.
+fn is_inert_ssr_only_scriptless(component: &webui_protocol::ComponentData) -> bool {
+    component.ssr_only_html
+        && component.hydration_mode == webui_protocol::StateProjectionMode::None as i32
+        && component.navigation_mode == Some(webui_protocol::StateProjectionMode::None as i32)
+        && component.template_json.contains(r#""th":1"#)
+        && !component.template_json.contains(r#""tx":"#)
+        && !component.template_json.contains(r#""a":"#)
+        && !component.template_json.contains(r#""c":"#)
+        && !component.template_json.contains(r#""r":"#)
+        && !component.template_json.contains(r#""eg":"#)
+        && !component.template_json.contains(r#""re":"#)
+        && !component.template_json.contains(r#""rf":"#)
+        && !component.template_json.contains(r#""b":"#)
+        && !component.template_json.contains(r#""lp":"#)
+        && !component.template_json.contains(r#""wp":"#)
+        && !component.template_json.contains(r#""tr":"#)
+        && !component.template_json.contains(r#""dp":"#)
 }
 
 #[cfg(test)]

@@ -203,23 +203,17 @@ async function install(region: string, url: string, priority: Priority): Promise
   const templates = pack.templates ?? {};
   const stale = unready.get(url);
   let fresh: Record<string, TemplateMeta> | undefined;
+  let freshIds: string[] | undefined;
   for (const id of Object.keys(templates)) {
-    // Packs are coarse; the page may already own shared templates. Ones only
-    // the template cache still holds weakly are registered again, so the
-    // merged inventory never names a template the page can lose. A failed
-    // install's templates are registered again so their readiness reruns.
     if (
       !stale?.has(id)
       && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
     ) continue;
     (fresh ??= {})[id] = templates[id];
-    // Registering prepares a template's own stylesheets on paths that pass
-    // the style runtime only the template, so the template carries the speculation.
+    (freshIds ??= []).push(id);
     if (priority === 'low') speculativeTemplates.add(templates[id]);
   }
-  // Published templates are present but not ready until every step below
-  // succeeds. Only their IDs are kept, so template collection can still free them.
-  unready.set(url, new Set(fresh && Object.keys(fresh)));
+  unready.set(url, new Set(freshIds));
   const waits: PromiseLike<unknown>[] = [];
   if (fresh) {
     installTemplateRegistry();
@@ -253,9 +247,10 @@ async function install(region: string, url: string, priority: Priority): Promise
 
 function mismatch(url: string, region: string): Error {
   return new Error(
-    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? `[WebUI] ${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
-      : `[WebUI] ${url} is not the template pack for lazy region "${region}".`,
+    `[WebUI] ${url} is not the template pack for lazy region "${region}".` +
+      (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? ' Serve packs from the same build as the page.'
+        : ''),
   );
 }
 

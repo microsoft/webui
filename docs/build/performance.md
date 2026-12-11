@@ -60,7 +60,8 @@ enforces production bundle ceilings in CI (minified ESM with
 | --- | --- | --- |
 | Scriptless SSR page | No browser runtime required | Omit `@microsoft/webui-framework` on static pages |
 | Default buffered runtime (`startRuntime()` + `WebUIElement`) | Includes Link, Style, and Module CSS handling while keeping optional coordinators separate | Raw and gzip startup ceilings enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
-| Feature-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | Drops unused CSS engines (Shadow Link, Inline Style, CSS Module), `$whenRendered()` tracking, `<for>` diffing, raw HTML, `<if>`, streaming hooks, and dormant static hosts automatically in `webui app build` or via `createRuntimeDefines()` in custom bundlers | Per-profile exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` and Rolldown DCE tests |
+| Feature-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | Drops unused CSS engines (Shadow Link, Inline Style, CSS Module — and **0 B** client CSS on Light DOM SSR-only Link/Style apps), `$whenRendered()` tracking, `<for>` diffing, raw HTML, `<if>`, streaming hooks, and dormant static hosts automatically in `webui app build` or via `createRuntimeDefines()` in custom bundlers | Per-profile exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` and Rolldown DCE tests |
+| Per-island event delegation (`island-delegation.js`) | ~1.4 KB gzip global document-level event delegator (`installIslandDelegation()`) with zero framework core imports, zero `customElements.define()`, and zero `#webui-data` parse at page load; loads and replays clicks per interacted island | Raw/gzip ceilings and core-exclusion assertions enforced in `bundle-boundaries.test.ts` and `island-delegation.spec.ts` |
 | Progressive streaming early bootstrap (`streaming.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing | Raw and gzip bootstrap ceilings enforced in `bundle-boundaries.test.ts` and `streaming-bootstrap.spec.ts` |
 | Optional `<if lazy>` runtime (`lazy.js`) | Added over the buffered runtime only when lazy template packs are used, with no routing dependency | Incremental Brotli ceiling enforced in `bundle-boundaries.test.ts` |
 | Component-assets startup (`--emit-component-assets`) | Startup graph for non-routed deferred UI; deferred component chunks load on demand | Startup and cold-chunk ceilings enforced in `examples/app/component-assets/tests/performance-budget.mjs` |
@@ -74,18 +75,10 @@ hydration coordinators are excluded.
 
 `webui app build` derives a compile-time `__WEBUI_FEATURES__` bitmask from the
 compiled protocol (and bounded source scan of `$whenRendered` usage) and passes
-it to Rolldown automatically — no application code changes are required.
-
-### SSR-only template HTML elision
-
-When a component is proven SSR-only at build time (never referenced inside
-`<for>`, `<if>`, `<route>`, lazy fragments, or `--emit-component-assets`),
-WebUI elides its root `TemplateMeta.h` static HTML string from initial buffered
-`#webui-data` and streaming checkpoints while retaining the full template in
-`protocol.bin` for partial navigation. Nested `<if>`/`<for>` block templates
-inside an SSR-only shell remain intact. Pass `--keep-client-templates` (or
-`keepClientTemplates: true` in `BuildOptions`) if a host imperatively creates
-SSR-only tags via `document.createElement()`.
+it to Rolldown automatically — no application code changes are required. For
+Light DOM SSR-only Link/Style apps (including `@scope`), client CSS runtime
+bytes drop to **0 B** automatically because SSR already emits every stylesheet
+into `<head>`.
 
 For custom Vite, Rollup, Rolldown, or esbuild builds, pass
 `createRuntimeDefines()` from `@microsoft/webui/build.js` (or
@@ -106,6 +99,28 @@ with a single explicit CSS strategy subpath (`styles/light-link.js`,
 `$whenRendered()` via `@microsoft/webui-framework/render-completion.js`.
 Unconfigured `startRuntime()` keeps all built-in strategies enabled for full
 backwards compatibility.
+
+For content/feed pages with scattered interactive islands,
+`installIslandDelegation()` from `@microsoft/webui-framework/island-delegation.js`
+(also re-exported from `interaction-hydration.js`) ships a ~1.4 KB gzip
+document-level delegator with zero framework core code at startup — loading,
+hydrating, and replaying clicks per interacted island tag (plus optional
+`on: 'visible'` / `on: 'idle'` triggers).
+
+### SSR-only template HTML elision & inert static hosts
+
+When a component is proven SSR-only at build time (never referenced inside
+`<for>`, `<if>`, `<route>`, lazy fragments, or `--emit-component-assets`),
+WebUI elides its root `TemplateMeta.h` static HTML string from initial buffered
+`#webui-data` and streaming checkpoints while retaining the full template in
+`protocol.bin` for partial navigation. Completely inert SSR-only scriptless
+components (no script, no bindings, no roots, non-streaming) are omitted from
+initial `#webui-data.templates` altogether — avoiding both wire bytes and
+custom-element upgrades while leaving semantic tags intact for CSS `@scope`.
+Nested `<if>`/`<for>` block templates inside an SSR-only shell remain intact.
+Pass `--keep-client-templates` (or `keepClientTemplates: true` in
+`BuildOptions`) if a host imperatively creates SSR-only tags via
+`document.createElement()`.
 
 ## Project only the state hydration needs
 
