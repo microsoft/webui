@@ -110,6 +110,7 @@
             { "text": "Go", "link": "/build/integrations/go" },
             { "text": "Python", "link": "/build/integrations/python" },
             { "text": ".NET", "link": "/build/integrations/dotnet" },
+            { "text": "Dart", "link": "/build/integrations/dart" },
             { "text": "C / FFI", "link": "/build/integrations/ffi" },
             { "text": "WebAssembly", "link": "/build/integrations/wasm" },
             { "text": "Electron", "link": "/build/integrations/electron" },
