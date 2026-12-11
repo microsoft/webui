@@ -223,6 +223,30 @@ def format_preferences(
     return "\n".join(stanzas)
 
 
+def parse_dpkg_status_stream(
+    lines: Iterable[str], host_arch: str
+) -> tuple[dict[str, str], set[str]]:
+    """Parse `dpkg-query -W` rows for installed host-architecture packages."""
+    installed: dict[str, str] = {}
+    multi_arch_same: set[str] = set()
+    for raw_line in lines:
+        parts = raw_line.rstrip("\r\n").split("\t")
+        if len(parts) != 5:
+            continue
+        status, pkg, arch, ver, multi_arch = parts
+        status_fields = status.split()
+        if (
+            len(status_fields) == 3
+            and status_fields[1] == "ok"
+            and status_fields[2] == "installed"
+            and arch == host_arch
+        ):
+            installed[pkg] = ver
+            if multi_arch == "same":
+                multi_arch_same.add(pkg)
+    return installed, multi_arch_same
+
+
 def read_installed_host_packages(host_arch: str) -> tuple[dict[str, str], set[str]]:
     """Read installed host-architecture packages and Multi-Arch: same flags."""
     output = subprocess.check_output(
@@ -233,18 +257,7 @@ def read_installed_host_packages(host_arch: str) -> tuple[dict[str, str], set[st
         ],
         text=True,
     )
-    installed: dict[str, str] = {}
-    multi_arch_same: set[str] = set()
-    for line in output.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 5:
-            continue
-        status, pkg, arch, ver, multi_arch = parts
-        if status.endswith(" install ok installed") and arch == host_arch:
-            installed[pkg] = ver
-            if multi_arch == "same":
-                multi_arch_same.add(pkg)
-    return installed, multi_arch_same
+    return parse_dpkg_status_stream(output.splitlines(), host_arch)
 
 
 def main(argv: list[str]) -> int:

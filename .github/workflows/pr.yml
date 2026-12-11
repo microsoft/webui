@@ -231,8 +231,9 @@ jobs:
 
   native-ipc-macos-x64:
     name: Native IPC (macOS x64)
-    # Preserve Intel x86_64 WKWebView coverage for the source, packaged, and
-    # no-IPC native flows while Build (macOS) runs on Apple Silicon.
+    # Preserve Intel x86_64 coverage for the opt-in macOS native services tests
+    # and WKWebView source, packaged, and no-IPC flows while Build (macOS) runs
+    # on Apple Silicon.
     runs-on: macos-latest-large
     needs: lint
     steps:
@@ -241,6 +242,11 @@ jobs:
         with:
           skip-build: 'true'
           save-rust-cache: 'false'
+
+      - name: Test opt-in macOS native services
+        run: |
+          cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-picker,native-dialogs,native-clipboard,application-ipc,startup-failure --lib -- --test-threads=1
+          cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-capture,native-dialogs --lib capture_only_owner_revoke_discards_png_before_native_close_wake
 
       - name: Build desktop CLI and fetch native IPC test dependencies
         run: |

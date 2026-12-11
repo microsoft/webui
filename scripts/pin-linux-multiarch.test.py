@@ -144,13 +144,32 @@ Architecture: arm64
 Version: 14.2.0-4ubuntu2~24.04.1
 Multi-Arch: same
 """
+        dpkg_rows = [
+            "install ok installed\tlibgcc-s1\tamd64\t14.2.0-4ubuntu2~24.04.1\tsame\n",
+            "hold ok installed\tlibstdc++6\tamd64\t14.2.0-4ubuntu2~24.04.1\tsame\n",
+            "deinstall ok config-files\told-pkg\tamd64\t1.0-1\tsame\n",
+            "install ok installed\tother-arch\tarm64\t1.0-1\tsame\n",
+        ]
+        installed_host, dpkg_ma_same = pin_multiarch.parse_dpkg_status_stream(
+            dpkg_rows, "amd64"
+        )
+        self.assertEqual(
+            installed_host,
+            {
+                "libgcc-s1": "14.2.0-4ubuntu2~24.04.1",
+                "libstdc++6": "14.2.0-4ubuntu2~24.04.1",
+            },
+        )
+        self.assertEqual(dpkg_ma_same, {"libgcc-s1", "libstdc++6"})
+
         versions, ma_same, pkg_sources, source_pkgs = _parse(packages)
+        ma_same |= dpkg_ma_same
         pins = pin_multiarch.compute_pins(
             versions,
             ma_same,
             pkg_sources,
             source_pkgs,
-            {"libgcc-s1": "14.2.0-4ubuntu2~24.04.1"},
+            installed_host,
             "amd64",
             "arm64",
         )
