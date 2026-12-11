@@ -457,7 +457,7 @@ function rangeNodesArray(start: Node, end: Node | null, owner?: TemplateInstance
   const result: Node[] = [];
   for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
     result.push(node);
-    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && skip && node.nodeType === 8 /* COMMENT_NODE */) {
+    if (skip && node.nodeType === 8 /* COMMENT_NODE */ && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32))) {
       const rep = findRootRepeat(owner!, node);
       const tail = rep && lastRepeatNode(rep);
       if (tail && tail.parentNode === parent) node = tail;
@@ -2457,7 +2457,7 @@ function patchTextAt(
   const scope = instance.scope;
   if (requireKnown && !pathsAreKnown(host, parts, paths, scope)) return;
   const val = resolveParts(host, parts, paths, scope);
-  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && entry[2] === 1) {
+  if (entry[2] === 1 && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64))) {
     const rawState = instance.raws?.[index];
     if (rawState) patchRawText(node as Comment, rawState, val, instance);
   } else if (node.data !== val) {

@@ -382,6 +382,8 @@ impl Protocol {
     ///
     /// Computed at most once per entry for the lifetime of this [`Protocol`];
     /// protocols that never enable MPA navigation allocate nothing.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn mpa_route_patterns(
         &self,
         entry_id: &str,

@@ -1258,9 +1258,6 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// `</body>`), after the built-in template metadata emissions.
     /// Same zero-copy borrow as [`head_inject`](Self::head_inject).
     pub(crate) body_inject: Option<&'protocol str>,
-    /// Optional opt-in zero-JS MPA navigation preset emitted at `head_end`.
-    pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
-    pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
     /// Host HTML resolved once per render from the reserved
     /// [`STATE_INJECT_KEY`] state namespace. Emitted after the built-in
     /// emissions at each structural boundary, and after the corresponding
@@ -1336,6 +1333,10 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     borrowed_scope_pool: Vec<BorrowedScope<'protocol, 'state>>,
     /// Per-render virtualized `<for>` seeds and nonce-scoped spacer CSS.
     pub(crate) virtual_ssr: virtual_ssr::VirtualSsrState,
+    /// Optional opt-in zero-JS MPA navigation preset emitted at `head_end`.
+    /// Placed at the tail of the context so hot-path field offsets stay intact.
+    pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
+    pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
 }
 
 impl WebUIProcessContext<'_, '_, '_> {
@@ -2649,6 +2650,7 @@ fn write_webui_template_json_map(
 ///
 /// Nested `b[i].h` blocks are never touched. If `"h"` is absent or already
 /// empty, the JSON is written verbatim without `"se":1`.
+#[inline(never)]
 fn write_elided_template_json(writer: &mut dyn ResponseWriter, json: &str) -> Result<()> {
     let trimmed = json.trim_end();
     if let (Some((val_start, val_end)), true) =
@@ -5118,9 +5120,11 @@ impl WebUIHandler {
             head_inject: options.head_inject.filter(|s| !s.is_empty()),
             body_inject: options.body_inject.filter(|s| !s.is_empty()),
             mpa_navigation: options.mpa_navigation,
-            mpa_route_patterns: options
-                .mpa_navigation
-                .and_then(|_| protocol.mpa_route_patterns(options.entry_id)),
+            mpa_route_patterns: if options.mpa_navigation.is_some() {
+                protocol.mpa_route_patterns(options.entry_id)
+            } else {
+                None
+            },
             state_inject,
             head_end_emitted: false,
             body_start_emitted: false,
