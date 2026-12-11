@@ -310,16 +310,6 @@ PreparedRenderState prepareRenderStateUtf8(RenderState state) {
   }
 }
 
-/// Serializes [state] to validated UTF-8 JSON bytes without interior `0x00`
-/// bytes.
-Uint8List encodeRenderStateToUtf8(RenderState state) {
-  final prepared = prepareRenderStateUtf8(state);
-  if (prepared.validateNulOnCopy) {
-    validateNoInteriorNulBytes(prepared.bytes, 'utf8Json');
-  }
-  return prepared.bytes;
-}
-
 /// Encodes [value] to UTF-8 JSON bytes using a shared [JsonUtf8Encoder].
 Uint8List encodeJsonToUtf8(Object value) {
   final encoded = _jsonUtf8Encoder.convert(value);

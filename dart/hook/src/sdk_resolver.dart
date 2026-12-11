@@ -316,21 +316,43 @@ bool _defaultIsLinuxMuslHost() {
 }
 
 _ResolvedNativeLibrary _resolveExplicitLibPath(String libPath) {
-  final entityType = FileSystemEntity.typeSync(libPath);
+  final normalizedLibPath = p.normalize(libPath);
+  final entityType = FileSystemEntity.typeSync(normalizedLibPath);
   if (entityType != FileSystemEntityType.file) {
     throw BuildError(
       message:
           'hooks.user_defines.microsoft_webui.lib_path does not point to an '
-          'existing shared library file: $libPath',
+          'existing shared library file: $normalizedLibPath',
     );
   }
-  final digestHex = _computeFileSha256Hex(libPath);
+  final String canonicalLibPath;
+  try {
+    canonicalLibPath = p.normalize(
+      File(normalizedLibPath).resolveSymbolicLinksSync(),
+    );
+  } on FileSystemException catch (error) {
+    throw BuildError(
+      message:
+          'Failed to resolve shared library path $normalizedLibPath: $error',
+      wrappedException: error,
+    );
+  }
+  final digestHex = _computeFileSha256Hex(canonicalLibPath);
+  final dependencySet = <Uri>{
+    p.toUri(normalizedLibPath),
+    p.toUri(canonicalLibPath),
+  };
+  _addSymlinkChainDependencies(
+    dependencySet,
+    normalizedLibPath,
+    isDirectory: false,
+  );
   return _ResolvedNativeLibrary(
     tier: 'lib_path',
     version: 'local-lib',
-    dylibPath: libPath,
+    dylibPath: normalizedLibPath,
     sha256Hex: digestHex,
-    dependencies: <Uri>[p.toUri(libPath)],
+    dependencies: dependencySet.toList(growable: false),
   );
 }
 
@@ -474,7 +496,19 @@ _ResolvedNativeLibrary _resolveSdkDirectory({
     }
   }
 
-  final dependencies = <Uri>[
+  final normalizedSdkDir = p.normalize(sdkDirPath);
+  final dependencySet = <Uri>{
+    Uri.directory(normalizedSdkDir, windows: Platform.isWindows),
+    Uri.directory(p.join(normalizedSdkDir, 'lib'), windows: Platform.isWindows),
+    Uri.directory(
+      p.join(normalizedSdkDir, 'include'),
+      windows: Platform.isWindows,
+    ),
+    p.toUri(p.join(normalizedSdkDir, 'sdk.json')),
+    for (final relative in expectedInventory)
+      p.toUri(
+        p.joinAll(<String>[normalizedSdkDir, ...p.posix.split(relative)]),
+      ),
     Uri.directory(canonicalRoot, windows: Platform.isWindows),
     Uri.directory(p.join(canonicalRoot, 'lib'), windows: Platform.isWindows),
     Uri.directory(
@@ -483,15 +517,52 @@ _ResolvedNativeLibrary _resolveSdkDirectory({
     ),
     p.toUri(metadataPath),
     for (final filePath in verifiedPaths) p.toUri(filePath),
-  ];
+  };
+  _addSymlinkChainDependencies(
+    dependencySet,
+    normalizedSdkDir,
+    isDirectory: true,
+  );
 
   return _ResolvedNativeLibrary(
     tier: tier,
     version: version,
     dylibPath: dylibPath!,
     sha256Hex: dylibSha256!,
-    dependencies: dependencies,
+    dependencies: dependencySet.toList(growable: false),
   );
+}
+
+// Tracks any symlink along `logicalPath` together with its containing parent
+// directory (excluding filesystem roots such as `/` so macOS `/var` ->
+// `/private/var` never registers `/` as a build dependency). Retargeting an SDK
+// or library symlink modifies the parent directory and logical paths even when
+// the new target directory pre-existed with older file timestamps.
+void _addSymlinkChainDependencies(
+  Set<Uri> dependencies,
+  String logicalPath, {
+  required bool isDirectory,
+}) {
+  var current = p.normalize(logicalPath);
+  var isLeaf = true;
+  while (true) {
+    final parent = p.dirname(current);
+    if (parent == current) {
+      break;
+    }
+    final entityType = FileSystemEntity.typeSync(current, followLinks: false);
+    if (entityType == FileSystemEntityType.link) {
+      dependencies.add(p.toUri(current));
+      if (isLeaf && isDirectory) {
+        dependencies.add(Uri.directory(current, windows: Platform.isWindows));
+      }
+      if (p.dirname(parent) != parent) {
+        dependencies.add(Uri.directory(parent, windows: Platform.isWindows));
+      }
+    }
+    current = parent;
+    isLeaf = false;
+  }
 }
 
 // Mirrors `crates/webui-cli/src/commands/sdk/validation.rs`:
@@ -655,7 +726,15 @@ Future<void> _stageSharedLibrary({
       await stagedFile.delete();
     } on FileSystemException {
       if (Platform.isWindows) {
-        await Process.run('attrib', <String>['-R', stagedPath]);
+        final attrib = await Process.run('attrib', <String>['-R', stagedPath]);
+        if (attrib.exitCode != 0) {
+          throw BuildError(
+            message:
+                'Failed to clear read-only attribute on previously staged '
+                'library $stagedPath (attrib exited with ${attrib.exitCode}): '
+                '${attrib.stderr}',
+          );
+        }
       }
       await stagedFile.delete();
     }
@@ -679,7 +758,8 @@ String _formatMissingSdkMessage({
 }
 
 String _sdkSetupInstructions(WebUITargetPlatform platform) {
-  final archiveName = 'webui-sdk-$webuiSdkVersion-${platform.target}.tar.gz';
+  final archiveName =
+      'webui-sdk-$webuiSdkVersion-${platform.os}-${platform.arch}.tar.gz';
   return 'To configure the native SDK offline:\n'
       '  1. Extract the matching release archive into .webui/sdk (use -m to '
       'refresh file timestamps):\n'

@@ -16,12 +16,35 @@ import 'third_party/webui_ffi.g.dart';
 const int _streamingSessionExternalSizeBytes = 16384;
 const int _maxUint32 = 0xFFFFFFFF;
 
+// Single 8-byte aligned out-parameter slot (`sizeOf<Double>() == 8`, which is
+// `>= sizeOf<UintPtr>()` and `>= sizeOf<Uint32>()` on both 64-bit and 32-bit
+// ABIs). Because `outNumberPtr`, `outLenPtr`, and `outU32Ptr` are read
+// sequentially and never alias simultaneously, sharing offset `[0 .. 8)` keeps
+// `statePtr = base + 8` strictly 8-byte aligned for 64-bit word copies.
+const int _stepOutSlotBytes = 8;
+
 final NativeFinalizer _streamingSessionFinalizer = NativeFinalizer(
   Native.addressOf<
         NativeFunction<Void Function(Pointer<webui_streaming_session_t>)>
       >(webui_streaming_session_destroy)
       .cast(),
 );
+
+@pragma('vm:prefer-inline')
+(Pointer<Char>, int) _writePreparedStreamingState(
+  Pointer<Uint8> base,
+  int totalBlockBytes,
+  int offset,
+  PreparedRenderState prepared,
+) => prepared.validateNulOnCopy
+    ? writeValidatedNulTerminatedSlice(
+        base,
+        totalBlockBytes,
+        offset,
+        prepared.bytes,
+        'utf8Json',
+      )
+    : writeNulTerminatedSlice(base, totalBlockBytes, offset, prepared.bytes);
 
 /// Resolution mode when resuming a suspended `<boundary>` slot in a template.
 enum BoundaryMode {
@@ -190,6 +213,9 @@ final class WebUIStreamingSession implements Finalizable {
   Pointer<webui_streaming_session_t> _session;
   final String _entryId;
   final String _requestPath;
+  final NativeScratchBuffer _scratch = NativeScratchBuffer(
+    initialCapacityBytes: 1024,
+  );
   bool _isClosed = false;
 
   /// Whether [close] has been called on this session.
@@ -205,18 +231,17 @@ final class WebUIStreamingSession implements Finalizable {
   /// occurrence or terminal completion.
   WebUIStreamingStep start(RenderState initialState) {
     _ensureOpen();
-    final stateBytes = encodeRenderStateToUtf8(initialState);
+    final preparedState = prepareRenderStateUtf8(initialState);
     _ensureOpen();
 
-    final headerBytes = _stepHeaderByteSize;
-    final totalBytes = headerBytes + stateBytes.length + 1;
-
-    return withContiguousNativeBlock(totalBytes, (base) {
-      final (statePtr, _) = writeNulTerminatedSlice(
+    final maxBytes = _stepOutSlotBytes + preparedState.bytes.length + 1;
+    final base = _scratch.acquire(maxBytes);
+    try {
+      final (statePtr, _) = _writePreparedStreamingState(
         base,
-        totalBytes,
-        headerBytes,
-        stateBytes,
+        maxBytes,
+        _stepOutSlotBytes,
+        preparedState,
       );
       final stepPtr = webui_streaming_session_start(_session, statePtr);
       if (stepPtr == nullptr) {
@@ -227,7 +252,9 @@ final class WebUIStreamingSession implements Finalizable {
         );
       }
       return _consumeAndDestroyStep(stepPtr, base);
-    });
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
   }
 
   /// Commits pending `uint32` [instanceId] (`0..0xFFFFFFFF`) with [state] in
@@ -241,22 +268,21 @@ final class WebUIStreamingSession implements Finalizable {
   }) {
     _ensureOpen();
     RangeError.checkValueInInterval(instanceId, 0, _maxUint32, 'instanceId');
-    final stateBytes = encodeRenderStateToUtf8(state);
+    final preparedState = prepareRenderStateUtf8(state);
     _ensureOpen();
 
     final nativeMode = switch (mode) {
       BoundaryMode.finalMode => WEBUI_BOUNDARY_MODE_FINAL,
       BoundaryMode.updatable => WEBUI_BOUNDARY_MODE_UPDATABLE,
     };
-    final headerBytes = _stepHeaderByteSize;
-    final totalBytes = headerBytes + stateBytes.length + 1;
-
-    return withContiguousNativeBlock(totalBytes, (base) {
-      final (statePtr, _) = writeNulTerminatedSlice(
+    final maxBytes = _stepOutSlotBytes + preparedState.bytes.length + 1;
+    final base = _scratch.acquire(maxBytes);
+    try {
+      final (statePtr, _) = _writePreparedStreamingState(
         base,
-        totalBytes,
-        headerBytes,
-        stateBytes,
+        maxBytes,
+        _stepOutSlotBytes,
+        preparedState,
       );
       final stepPtr = webui_streaming_session_resume(
         _session,
@@ -272,14 +298,17 @@ final class WebUIStreamingSession implements Finalizable {
         );
       }
       return _consumeAndDestroyStep(stepPtr, base);
-    });
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
   }
 
   /// Advances rendering after [resume] to the next `<boundary>` occurrence or
   /// terminal completion.
   WebUIStreamingStep advance() {
     _ensureOpen();
-    return withContiguousNativeBlock(_stepHeaderByteSize, (base) {
+    final base = _scratch.acquire(_stepOutSlotBytes);
+    try {
       final stepPtr = webui_streaming_session_advance(_session);
       if (stepPtr == nullptr) {
         throwLastWebUIError(
@@ -289,7 +318,9 @@ final class WebUIStreamingSession implements Finalizable {
         );
       }
       return _consumeAndDestroyStep(stepPtr, base);
-    });
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
   }
 
   /// Emits an out-of-band UTF-8 HTML patch for an [BoundaryMode.updatable]
@@ -299,19 +330,18 @@ final class WebUIStreamingSession implements Finalizable {
   Uint8List update(int instanceId, RenderState patch) {
     _ensureOpen();
     RangeError.checkValueInInterval(instanceId, 0, _maxUint32, 'instanceId');
-    final patchBytes = encodeRenderStateToUtf8(patch);
+    final preparedPatch = prepareRenderStateUtf8(patch);
     _ensureOpen();
 
-    final headerBytes = sizeOf<UintPtr>();
-    final totalBytes = headerBytes + patchBytes.length + 1;
-
-    return withContiguousNativeBlock(totalBytes, (base) {
+    final maxBytes = _stepOutSlotBytes + preparedPatch.bytes.length + 1;
+    final base = _scratch.acquire(maxBytes);
+    try {
       final outLenPtr = base.cast<UintPtr>();
-      final (patchPtr, _) = writeNulTerminatedSlice(
+      final (patchPtr, _) = _writePreparedStreamingState(
         base,
-        totalBytes,
-        headerBytes,
-        patchBytes,
+        maxBytes,
+        _stepOutSlotBytes,
+        preparedPatch,
       );
       final outPtr = webui_streaming_session_update(
         _session,
@@ -331,7 +361,9 @@ final class WebUIStreamingSession implements Finalizable {
       } finally {
         webui_free(outPtr);
       }
-    });
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
   }
 
   /// Releases the native streaming session handle idempotently.
@@ -341,17 +373,11 @@ final class WebUIStreamingSession implements Finalizable {
     }
     _isClosed = true;
     _streamingSessionFinalizer.detach(this);
+    _scratch.dispose();
     final session = _session;
     _session = nullptr;
     webui_streaming_session_destroy(session);
   }
-
-  // Scratch header packed at offset 0 of each step's 16-byte-aligned `malloc`
-  // block in descending alignment order (`double` 8B -> `uintptr_t` 8/4B ->
-  // `uint32_t` 4B) so every scalar out-pointer is naturally aligned on both
-  // 64-bit and 32-bit ABIs.
-  static int get _stepHeaderByteSize =>
-      sizeOf<Double>() + sizeOf<UintPtr>() + sizeOf<Uint32>();
 
   // Copies step HTML bytes and optional boundary metadata out of `stepPtr` and
   // destroys `stepPtr` unconditionally. Any C-ABI failure reads thread-local
@@ -359,12 +385,11 @@ final class WebUIStreamingSession implements Finalizable {
   // runs in `finally` (which could otherwise clear the TLS error slot).
   WebUIStreamingStep _consumeAndDestroyStep(
     Pointer<webui_streaming_step_t> stepPtr,
-    Pointer<Uint8> headerBase,
+    Pointer<Uint8> outSlotBase,
   ) {
-    final outNumberPtr = headerBase.cast<Double>();
-    final outLenPtr = (headerBase + sizeOf<Double>()).cast<UintPtr>();
-    final outU32Ptr = (headerBase + sizeOf<Double>() + sizeOf<UintPtr>())
-        .cast<Uint32>();
+    final outNumberPtr = outSlotBase.cast<Double>();
+    final outLenPtr = outSlotBase.cast<UintPtr>();
+    final outU32Ptr = outSlotBase.cast<Uint32>();
 
     String? errorOperation;
     String? errorMessage;
@@ -502,42 +527,32 @@ WebUIStreamingSession createWebUIStreamingSession({
   required Pointer<Void> handler,
   required Pointer<webui_protocol_t> protocol,
   required RenderOptions options,
+  required NativeScratchBuffer scratch,
 }) {
-  final entryBytes = encodeValidatedCStringUtf8(
-    options.entryId,
-    'options.entryId',
-  );
-  final pathBytes = encodeValidatedCStringUtf8(
-    options.requestPath,
-    'options.requestPath',
-  );
   final rawNonce = options.nonce;
-  final Uint8List? nonceBytes = rawNonce == null
-      ? null
-      : encodeValidatedCStringUtf8(rawNonce, 'options.nonce');
+  final hasNonce = rawNonce != null && rawNonce.isNotEmpty;
+  final maxBytes =
+      maxNulTerminatedUtf8Bytes(options.entryId) +
+      maxNulTerminatedUtf8Bytes(options.requestPath) +
+      (hasNonce ? maxNulTerminatedUtf8Bytes(rawNonce) : 0);
 
-  final hasNonce = nonceBytes != null && nonceBytes.isNotEmpty;
-  final totalBytes =
-      (entryBytes.length + 1) +
-      (pathBytes.length + 1) +
-      (hasNonce ? nonceBytes.length + 1 : 0);
-
-  final sessionPtr = withContiguousNativeBlock(totalBytes, (base) {
-    var offset = 0;
-    final (entryPtr, o1) = writeNulTerminatedSlice(
+  final base = scratch.acquire(maxBytes);
+  final Pointer<webui_streaming_session_t> sessionPtr;
+  try {
+    final (entryPtr, o1) = writeValidatedCStringSlice(
       base,
-      totalBytes,
-      offset,
-      entryBytes,
+      maxBytes,
+      0,
+      options.entryId,
+      'options.entryId',
     );
-    offset = o1;
-    final (pathPtr, o2) = writeNulTerminatedSlice(
+    final (pathPtr, o2) = writeValidatedCStringSlice(
       base,
-      totalBytes,
-      offset,
-      pathBytes,
+      maxBytes,
+      o1,
+      options.requestPath,
+      'options.requestPath',
     );
-    offset = o2;
 
     if (!hasNonce) {
       final created = webui_streaming_session_create(
@@ -553,42 +568,45 @@ WebUIStreamingSession createWebUIStreamingSession({
           requestPath: options.requestPath,
         );
       }
-      return created;
-    }
-
-    final (noncePtr, _) = writeNulTerminatedSlice(
-      base,
-      totalBytes,
-      offset,
-      nonceBytes,
-    );
-    String? errorMessage;
-    Pointer<webui_streaming_session_t> created = nullptr;
-    webui_handler_set_nonce(handler, noncePtr);
-    try {
-      created = webui_streaming_session_create(
-        handler,
-        protocol,
-        entryPtr,
-        pathPtr,
+      sessionPtr = created;
+    } else {
+      final (noncePtr, _) = writeValidatedCStringSlice(
+        base,
+        maxBytes,
+        o2,
+        rawNonce,
+        'options.nonce',
       );
-      if (created == nullptr) {
-        // Capture thread-local error before finally clears it via set_nonce.
-        errorMessage = readLastWebUIErrorMessage();
+      String? errorMessage;
+      Pointer<webui_streaming_session_t> created = nullptr;
+      webui_handler_set_nonce(handler, noncePtr);
+      try {
+        created = webui_streaming_session_create(
+          handler,
+          protocol,
+          entryPtr,
+          pathPtr,
+        );
+        if (created == nullptr) {
+          // Capture thread-local error before finally clears it via set_nonce.
+          errorMessage = readLastWebUIErrorMessage();
+        }
+      } finally {
+        webui_handler_set_nonce(handler, nullptr);
       }
-    } finally {
-      webui_handler_set_nonce(handler, nullptr);
+      if (created == nullptr) {
+        throw WebUIException(
+          operation: 'webui_streaming_session_create',
+          message: errorMessage ?? unknownNativeWebUIError,
+          entryId: options.entryId,
+          requestPath: options.requestPath,
+        );
+      }
+      sessionPtr = created;
     }
-    if (created == nullptr) {
-      throw WebUIException(
-        operation: 'webui_streaming_session_create',
-        message: errorMessage ?? unknownNativeWebUIError,
-        entryId: options.entryId,
-        requestPath: options.requestPath,
-      );
-    }
-    return created;
-  });
+  } finally {
+    scratch.releaseIfTemporary(base);
+  }
 
   return WebUIStreamingSession._(
     sessionPtr,
@@ -602,19 +620,22 @@ WebUIStreamingSession createWebUIStreamingSession({
 ///
 /// Backpressure & lifecycle invariants:
 /// - No native session is opened until a subscriber attaches (`onListen`).
-/// - After each non-empty `controller.add(bytes)`, `_yieldMicrotask()` yields
-///   one turn to the Dart event loop so downstream consumers (such as
-///   `HttpResponse.addStream`) can signal `onPause` backpressure before the
-///   next synchronous FFI render step executes.
+/// - After each non-empty `controller.add(bytes)`, `_yieldToEventQueue()`
+///   yields through Dart's event queue (`Timer.run`) so socket disconnects,
+///   timeout timers, concurrent HTTP requests, and `HttpResponse.addStream`
+///   `onPause` backpressure signals execute even when `onBoundary` resolves
+///   synchronously.
 /// - `onCancel` (for example an early HTTP client disconnect) marks
-///   `isCancelled = true`, wakes any paused `resumeCompleter` immediately so
-///   `pump()` cannot hang forever, closes `session` idempotently, and
-///   suppresses late `onBoundary` async errors.
+///   `isCancelled = true`, completes `cancelCompleter` and any paused
+///   `resumeCompleter` immediately so `pump()` tears down without waiting on a
+///   hanging `onBoundary` future, closes `session` idempotently, and swallows
+///   any late `onBoundary` async rejection.
 Stream<Uint8List> streamWebUIBytes(
   WebUIRenderer renderer,
   RenderState initialState, {
   RenderOptions options = const RenderOptions(),
   required BoundaryResolver onBoundary,
+  void Function()? onPumpExit,
 }) {
   if (renderer.isClosed) {
     throw StateError('WebUIRenderer is closed.');
@@ -623,6 +644,7 @@ Stream<Uint8List> streamWebUIBytes(
   late final StreamController<Uint8List> controller;
   WebUIStreamingSession? session;
   Completer<void>? resumeCompleter;
+  final cancelCompleter = Completer<void>();
   var isCancelled = false;
 
   Future<void> waitIfPaused() async {
@@ -637,7 +659,7 @@ Stream<Uint8List> streamWebUIBytes(
     }
     if (bytes.isNotEmpty) {
       controller.add(bytes);
-      await _yieldMicrotask();
+      await _yieldToEventQueue();
     }
     return !isCancelled;
   }
@@ -668,7 +690,25 @@ Stream<Uint8List> streamWebUIBytes(
           }
           final RenderState resolvedState;
           try {
-            resolvedState = await onBoundary(boundary);
+            final boundaryOutcome = onBoundary(boundary);
+            if (boundaryOutcome is RenderState) {
+              resolvedState = boundaryOutcome;
+            } else {
+              if (isCancelled) {
+                // Suppress unhandled Zone errors on the orphaned Future if
+                // cancellation triggered inside synchronous `onBoundary` setup.
+                boundaryOutcome.ignore();
+                return;
+              }
+              final raced = await _awaitBoundaryOrCancel(
+                boundaryOutcome,
+                cancelCompleter.future,
+              );
+              if (raced == null) {
+                return;
+              }
+              resolvedState = raced;
+            }
           } catch (error, stackTrace) {
             if (isCancelled) {
               return;
@@ -713,7 +753,12 @@ Stream<Uint8List> streamWebUIBytes(
       }
     } finally {
       session?.close();
-      await controller.close();
+      if (!isCancelled) {
+        await controller.close();
+      } else if (!controller.isClosed) {
+        unawaited(controller.close());
+      }
+      onPumpExit?.call();
     }
   }
 
@@ -733,6 +778,9 @@ Stream<Uint8List> streamWebUIBytes(
     },
     onCancel: () {
       isCancelled = true;
+      if (!cancelCompleter.isCompleted) {
+        cancelCompleter.complete();
+      }
       final pending = resumeCompleter;
       resumeCompleter = null;
       if (pending != null && !pending.isCompleted) {
@@ -745,8 +793,33 @@ Stream<Uint8List> streamWebUIBytes(
   return controller.stream;
 }
 
-Future<void> _yieldMicrotask() {
+Future<RenderState?> _awaitBoundaryOrCancel(
+  Future<RenderState> boundaryFuture,
+  Future<void> cancelFuture,
+) {
+  final race = Completer<RenderState?>();
+  boundaryFuture.then<void>(
+    (value) {
+      if (!race.isCompleted) {
+        race.complete(value);
+      }
+    },
+    onError: (Object error, StackTrace stackTrace) {
+      if (!race.isCompleted) {
+        race.completeError(error, stackTrace);
+      }
+    },
+  );
+  cancelFuture.then<void>((_) {
+    if (!race.isCompleted) {
+      race.complete(null);
+    }
+  });
+  return race.future;
+}
+
+Future<void> _yieldToEventQueue() {
   final completer = Completer<void>();
-  scheduleMicrotask(completer.complete);
+  Timer.run(completer.complete);
   return completer.future;
 }

@@ -3,6 +3,7 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:code_assets/code_assets.dart';
@@ -25,7 +26,13 @@ void main() {
   tearDown(() async {
     if (tempDir.existsSync()) {
       // Restore write permissions on any read-only test directories/files.
-      if (!Platform.isWindows) {
+      if (Platform.isWindows) {
+        await Process.run('attrib', <String>[
+          '-R',
+          p.join(tempDir.path, '*'),
+          '/S',
+        ]);
+      } else {
         await Process.run('chmod', <String>['-R', 'u+w', tempDir.path]);
       }
       await tempDir.delete(recursive: true);
@@ -257,7 +264,13 @@ void main() {
           final staged = File.fromUri(asset.file!);
           expect(staged.existsSync(), isTrue);
           expect(staged.readAsBytesSync(), equals(libBytes));
-          expect(output.dependencies, equals(<Uri>[p.toUri(libFile.path)]));
+          expect(
+            output.dependencies,
+            containsAll(<Uri>{
+              p.toUri(libFile.path),
+              p.toUri(p.normalize(libFile.resolveSymbolicLinksSync())),
+            }),
+          );
         },
       );
 
@@ -283,25 +296,32 @@ void main() {
     });
 
     test(
-      're-stages cleanly when pre-existing staged dylib is read-only (0444)',
+      're-stages cleanly when pre-existing staged dylib is read-only',
       () async {
-        final libFile = File(p.join(tempDir.path, 'libwebui_ffi.so'))
+        final dylibName = OS.current.dylibFileName('webui_ffi');
+        final libFile = File(p.join(tempDir.path, dylibName))
           ..writeAsBytesSync(utf8.encode('updated-binary'));
         final input = _createCodeBuildInput(
           tempDir: tempDir,
-          targetOS: OS.linux,
-          targetArchitecture: Architecture.x64,
+          targetOS: OS.current,
+          targetArchitecture: Architecture.current,
           defines: <String, Object?>{'lib_path': libFile.path},
         );
 
         final preExistingStaged = File(
-          p.join(p.fromUri(input.outputDirectory), 'libwebui_ffi.so'),
+          p.join(p.fromUri(input.outputDirectory), dylibName),
         );
         await preExistingStaged.parent.create(recursive: true);
         await preExistingStaged.writeAsBytes(
           utf8.encode('old-readonly-binary'),
         );
-        if (!Platform.isWindows) {
+        if (Platform.isWindows) {
+          final attrib = await Process.run('attrib', <String>[
+            '+R',
+            preExistingStaged.path,
+          ]);
+          expect(attrib.exitCode, 0);
+        } else {
           final chmod = await Process.run('chmod', <String>[
             '0444',
             preExistingStaged.path,
@@ -649,16 +669,146 @@ void main() {
               contains('hooks:'),
               contains('user_defines:'),
               contains('microsoft_webui:'),
-              contains(
-                'tar -xzmf webui-sdk-$webuiSdkVersion-x86_64-unknown-linux-gnu.tar.gz',
-              ),
+              contains('tar -xzmf webui-sdk-$webuiSdkVersion-linux-x64.tar.gz'),
             ),
           ),
         ),
       );
     });
+
+    test('tracks logical symlink paths and parent directory so retargeting .webui/sdk invalidates and stages new target', () async {
+      final sdkA = Directory(p.join(tempDir.path, 'sdk-a'));
+      final sdkB = Directory(p.join(tempDir.path, 'sdk-b'));
+      final bytesA = await _writeValidSdk(
+        sdkDir: sdkA,
+        targetOS: OS.linux,
+        targetArch: Architecture.x64,
+        payloadTag: 'variant-A',
+      );
+      final bytesB = await _writeValidSdk(
+        sdkDir: sdkB,
+        targetOS: OS.linux,
+        targetArch: Architecture.x64,
+        payloadTag: 'variant-B',
+      );
+      expect(bytesA, isNot(equals(bytesB)));
+
+      final workspaceDir = Directory(p.join(tempDir.path, 'symlink-workspace'))
+        ..createSync(recursive: true);
+      final dotWebuiDir = Directory(p.join(workspaceDir.path, '.webui'))
+        ..createSync(recursive: true);
+      final sdkLinkPath = p.join(dotWebuiDir.path, 'sdk');
+      try {
+        Link(sdkLinkPath).createSync(sdkA.path);
+      } on FileSystemException catch (error) {
+        if (Platform.isWindows) {
+          // Skip only on unprivileged local Windows hosts without symlink
+          // creation rights (GitHub Actions Windows runners enable Developer Mode).
+          stdout.writeln(
+            'Skipping symlink test on unprivileged Windows: $error',
+          );
+          return;
+        }
+        rethrow;
+      }
+
+      final input1 = _createCodeBuildInput(
+        tempDir: tempDir,
+        workspaceRootForHooksRunner: workspaceDir.path,
+        targetOS: OS.linux,
+        targetArchitecture: Architecture.x64,
+      );
+      final output1 = BuildOutputBuilder();
+      await runWebUIBuildHook(
+        input1,
+        output1,
+        out: StringBuffer(),
+        isLinuxMuslHost: () => false,
+      );
+
+      final built1 = BuildOutput(output1.json);
+      final staged1 = File.fromUri(built1.assets.code.single.file!);
+      expect(staged1.readAsBytesSync(), equals(bytesA));
+
+      final canonicalSdkA = p.normalize(sdkA.resolveSymbolicLinksSync());
+      expect(
+        built1.dependencies,
+        containsAll(<Uri>[
+          // Logical symlink path, symlink parent directory, and logical inventory files:
+          p.toUri(sdkLinkPath),
+          Uri.directory(sdkLinkPath, windows: Platform.isWindows),
+          Uri.directory(dotWebuiDir.path, windows: Platform.isWindows),
+          p.toUri(p.join(sdkLinkPath, 'sdk.json')),
+          p.toUri(p.join(sdkLinkPath, 'lib', 'libwebui_ffi.so')),
+          // Canonical target directory & inventory:
+          Uri.directory(canonicalSdkA, windows: Platform.isWindows),
+          p.toUri(p.join(canonicalSdkA, 'lib', 'libwebui_ffi.so')),
+        ]),
+      );
+
+      // Retarget `.webui/sdk` symlink from `sdkA` to `sdkB`; logical dependency
+      // paths now resolve to `sdkB` and re-running stages `bytesB`.
+      Link(sdkLinkPath).updateSync(sdkB.path);
+      expect(
+        File.fromUri(p.toUri(p.join(sdkLinkPath, 'lib', 'libwebui_ffi.so')))
+            .readAsBytesSync(),
+        equals(bytesB),
+      );
+
+      final input2 = _createCodeBuildInput(
+        tempDir: tempDir,
+        workspaceRootForHooksRunner: workspaceDir.path,
+        targetOS: OS.linux,
+        targetArchitecture: Architecture.x64,
+      );
+      final output2 = BuildOutputBuilder();
+      await runWebUIBuildHook(
+        input2,
+        output2,
+        out: StringBuffer(),
+        isLinuxMuslHost: () => false,
+      );
+
+      final built2 = BuildOutput(output2.json);
+      final staged2 = File.fromUri(built2.assets.code.single.file!);
+      expect(staged2.readAsBytesSync(), equals(bytesB));
+    });
+  });
+
+  group('package version synchronization', () {
+    test('dart/pubspec.yaml version matches webuiSdkVersion mapping', () {
+      expect(_expectedPubVersionForSdk('3.5.1'), '3.5.1');
+      expect(_expectedPubVersionForSdk('3.5.1-hotfix.2'), '3.5.1+hotfix.2');
+
+      final libEntryUri = Isolate.resolvePackageUriSync(
+        Uri.parse('package:microsoft_webui/microsoft_webui.dart'),
+      );
+      expect(libEntryUri, isNotNull);
+      final pubspecFile = File.fromUri(libEntryUri!.resolve('../pubspec.yaml'));
+      expect(pubspecFile.existsSync(), isTrue);
+
+      String? pubspecVersion;
+      for (final line in pubspecFile.readAsLinesSync()) {
+        if (line.startsWith('version:')) {
+          pubspecVersion = line.substring('version:'.length).trim();
+          break;
+        }
+      }
+      expect(
+        pubspecVersion,
+        equals(_expectedPubVersionForSdk(webuiSdkVersion)),
+        reason:
+            'dart/pubspec.yaml version ($pubspecVersion) drifted from '
+            'webuiSdkVersion ($webuiSdkVersion); run `cargo xtask version`',
+      );
+    });
   });
 }
+
+String _expectedPubVersionForSdk(String sdkVersion) =>
+    sdkVersion.contains('-hotfix.')
+    ? sdkVersion.replaceFirst('-hotfix.', '+hotfix.')
+    : sdkVersion;
 
 BuildInput _createCodeBuildInput({
   required Directory tempDir,
@@ -736,6 +886,7 @@ Future<Uint8List> _writeValidSdk({
   required Directory sdkDir,
   required OS targetOS,
   required Architecture targetArch,
+  String payloadTag = 'default',
 }) async {
   final platform = resolveTargetPlatform(targetOS, targetArch);
   final includeDir = Directory(p.join(sdkDir.path, 'include'));
@@ -744,7 +895,9 @@ Future<Uint8List> _writeValidSdk({
   await libDir.create(recursive: true);
 
   final headerBytes = utf8.encode('/* webui_ffi.h */\n');
-  final dylibBytes = utf8.encode('dylib:${platform.target}:$webuiSdkVersion');
+  final dylibBytes = utf8.encode(
+    'dylib:${platform.target}:$webuiSdkVersion:$payloadTag',
+  );
   final licenseBytes = utf8.encode('MIT License\n');
 
   final headerFile = File(p.join(includeDir.path, 'webui_ffi.h'));

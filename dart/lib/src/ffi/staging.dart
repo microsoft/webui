@@ -183,12 +183,6 @@ void validateNoInteriorNulBytes(Uint8List bytes, String name) {
   }
 }
 
-/// Validates [value] for interior NUL characters and encodes it as UTF-8 bytes.
-Uint8List encodeValidatedCStringUtf8(String value, String name) {
-  validateNoInteriorNul(value, name);
-  return utf8.encode(value);
-}
-
 /// Upper bound on the byte count needed to stage [value] as a NUL-terminated
 /// UTF-8 C string (at most 3 UTF-8 bytes per UTF-16 code unit plus 1 NUL byte).
 @pragma('vm:prefer-inline')

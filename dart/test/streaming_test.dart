@@ -611,41 +611,96 @@ void main() {
       expect(spy.lastSession!.isClosed, isTrue);
     });
 
-    test('early subscription.cancel() closes session immediately and suppresses late onBoundary error', () async {
+    test('early subscription.cancel() wakes and tears down pump immediately even when onBoundary never resolves', () async {
       final boundaryEntered = Completer<void>();
-      final releaseBoundary = Completer<RenderState>();
+      final hangingBoundary = Completer<RenderState>();
+      final pumpExited = Completer<void>();
       final streamErrors = <Object>[];
 
-      final sub = spy
-          .streamBytes(
-            RenderState.fromMap(<String, Object?>{
-              'title': 'Cancel Mid-Flight',
-              'heading': 'CancelHead',
-              'userKey': 'u',
-              'rankKey': 1,
-            }),
-            options: streamOptions,
-            onBoundary: (_) {
-              if (!boundaryEntered.isCompleted) {
-                boundaryEntered.complete();
-              }
-              return releaseBoundary.future;
-            },
-          )
-          .listen((_) {}, onError: streamErrors.add);
+      final stream = streamWebUIBytes(
+        spy,
+        RenderState.fromMap(<String, Object?>{
+          'title': 'Cancel Mid-Flight',
+          'heading': 'CancelHead',
+          'userKey': 'u',
+          'rankKey': 1,
+        }),
+        options: streamOptions,
+        onBoundary: (_) {
+          if (!boundaryEntered.isCompleted) {
+            boundaryEntered.complete();
+          }
+          return hangingBoundary.future;
+        },
+        onPumpExit: () {
+          if (!pumpExited.isCompleted) {
+            pumpExited.complete();
+          }
+        },
+      );
+      final sub = stream.listen((_) {}, onError: streamErrors.add);
 
       await boundaryEntered.future;
       expect(spy.lastSession, isNotNull);
       expect(spy.lastSession!.isClosed, isFalse);
 
       await sub.cancel();
-      // Native session must be closed synchronously inside onCancel.
+      // Native session must be closed synchronously inside onCancel, and
+      // pump() must exit immediately without waiting for hangingBoundary.
       expect(spy.lastSession!.isClosed, isTrue);
+      await pumpExited.future.timeout(const Duration(seconds: 1));
+      expect(hangingBoundary.isCompleted, isFalse);
 
-      // Complete pending boundary with a late error after cancel; must not surface.
-      releaseBoundary.completeError(StateError('late rejected boundary'));
+      // Complete orphaned boundary with a late error after pump teardown; must
+      // not trigger unhandled Zone errors or surface on streamErrors.
+      hangingBoundary.completeError(StateError('late rejected boundary'));
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(streamErrors, isEmpty);
+    });
+
+    test('yields to the event queue between chunks so Timer callbacks can cancel synchronous boundary resolvers', () async {
+      var boundaryCalls = 0;
+      var timerScheduled = false;
+      var timerFired = false;
+      final cancelDone = Completer<void>();
+
+      late final StreamSubscription<Uint8List> sub;
+      sub = spy
+          .streamBytes(
+            RenderState.fromMap(<String, Object?>{
+              'title': 'Event Queue Yield',
+              'heading': 'ShellFirst',
+              'userKey': 'sync-u',
+              'rankKey': 1,
+            }),
+            options: streamOptions,
+            onBoundary: (boundary) {
+              boundaryCalls++;
+              return RenderState.fromMap(<String, Object?>{
+                'label': 'Sync-${boundary.name}',
+              });
+            },
+          )
+          .listen((_) {
+            if (!timerScheduled) {
+              timerScheduled = true;
+              // Schedule an event-queue Timer (not a microtask) when the
+              // initial shell chunk arrives. Under microtask-only yielding all
+              // 3 synchronous boundaries would finish before any Timer ran;
+              // with event-queue yielding this Timer fires at the next chunk
+              // checkpoint (after boundary 1) and cancels boundaries 2 and 3.
+              Timer.run(() async {
+                timerFired = true;
+                await sub.cancel();
+                cancelDone.complete();
+              });
+            }
+          });
+
+      await cancelDone.future.timeout(const Duration(seconds: 2));
+      expect(timerFired, isTrue);
+      expect(boundaryCalls, lessThan(3));
+      expect(spy.lastSession!.isClosed, isTrue);
     });
   });
 }

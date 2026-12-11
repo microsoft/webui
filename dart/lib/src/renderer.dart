@@ -615,6 +615,7 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
       handler: _handler,
       protocol: _protocol,
       options: options,
+      scratch: _scratch,
     );
   }
 
