@@ -1,0 +1,197 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import 'dart:io';
+
+import 'package:ffigen/ffigen.dart';
+import 'package:path/path.dart' as p;
+
+// Dart FFI `@Native(..., isLeaf: true)` vs `isLeaf: false`:
+// - `isLeaf: true` emits a direct C call without transitioning the thread out
+//   of the Dart VM's generated-code execution state (~15-30 ns faster). Leaf
+//   calls MUST finish quickly, must not block on I/O, and must never invoke
+//   Dart callbacks. We mark O(1) field/slice readers, thread-local helpers,
+//   and O(1) destructors as leaf calls.
+// - `isLeaf: false` transitions the OS thread into a Dart VM GC safepoint
+//   before entering Rust so long renders, protobuf indexing, or O(N)
+//   `Arc<Protocol>` drops never stall garbage collection on sibling isolates.
+const Set<String> _leafFunctions = <String>{
+  // 11 slice and field getters.
+  'webui_render_bytes',
+  'webui_streaming_step_bytes',
+  'webui_streaming_step_done',
+  'webui_streaming_step_has_boundary',
+  'webui_streaming_step_boundary_instance_id',
+  'webui_streaming_step_boundary_declaration_id',
+  'webui_streaming_step_boundary_owner',
+  'webui_streaming_step_boundary_name',
+  'webui_streaming_step_boundary_key_type',
+  'webui_streaming_step_boundary_key_string',
+  'webui_streaming_step_boundary_key_number',
+  // 2 thread-local and field helpers.
+  'webui_last_error',
+  'webui_handler_set_nonce',
+  // 4 O(1) destructors.
+  'webui_free',
+  'webui_render_free',
+  'webui_streaming_step_destroy',
+  'webui_handler_destroy',
+};
+
+const Set<String> _nonLeafFunctions = <String>{
+  // 2 O(N) Arc<Protocol> destructors.
+  'webui_protocol_destroy',
+  'webui_streaming_session_destroy',
+  // 3 constructors.
+  'webui_protocol_create',
+  'webui_handler_create',
+  'webui_handler_create_with_plugin',
+  // 5 buffered and partial operations.
+  'webui_protocol_tokens',
+  'webui_handler_render',
+  'webui_handler_render_with_options',
+  'webui_protocol_render_partial',
+  'webui_protocol_render_component_templates',
+  // 5 streaming session operations.
+  'webui_streaming_session_create',
+  'webui_streaming_session_start',
+  'webui_streaming_session_resume',
+  'webui_streaming_session_advance',
+  'webui_streaming_session_update',
+};
+
+/// Generates `lib/src/third_party/webui_ffi.g.dart` from `webui_ffi.h`.
+Future<void> main(List<String> args) async {
+  final packageRoot = p.normalize(p.fromUri(Platform.script.resolve('../')));
+  var headerPath = p.normalize(
+    p.join(packageRoot, '..', 'crates', 'webui-ffi', 'include', 'webui_ffi.h'),
+  );
+  var outputPath = p.normalize(
+    p.join(packageRoot, 'lib', 'src', 'third_party', 'webui_ffi.g.dart'),
+  );
+
+  for (var i = 0; i < args.length; i++) {
+    final arg = args[i];
+    if (arg == '--header') {
+      if (i + 1 >= args.length) {
+        _reportUsageError('Missing value for --header.');
+        return;
+      }
+      headerPath = p.normalize(p.absolute(args[++i]));
+    } else if (arg.startsWith('--header=')) {
+      headerPath = p.normalize(p.absolute(arg.substring('--header='.length)));
+    } else if (arg == '--output') {
+      if (i + 1 >= args.length) {
+        _reportUsageError('Missing value for --output.');
+        return;
+      }
+      outputPath = p.normalize(p.absolute(args[++i]));
+    } else if (arg.startsWith('--output=')) {
+      outputPath = p.normalize(p.absolute(arg.substring('--output='.length)));
+    } else if (arg == '--help' || arg == '-h') {
+      stdout.writeln(
+        'Usage: dart run tool/ffigen.dart [--header <path>] [--output <path>]',
+      );
+      return;
+    } else {
+      _reportUsageError('Unknown option: $arg');
+      return;
+    }
+  }
+
+  if (!File(headerPath).existsSync()) {
+    stderr.writeln('C header not found: $headerPath');
+    exitCode = 66;
+    return;
+  }
+
+  await Directory(p.dirname(outputPath)).create(recursive: true);
+
+  final headerBasename = p.basename(headerPath);
+  final visitedFunctions = <String>{};
+  final uncategorizedFunctions = <String>[];
+
+  final generator = FfiGenerator(
+    input: Input(
+      entryPoints: <Uri>[p.toUri(headerPath)],
+      include: (Uri header) => p.basename(p.fromUri(header)) == headerBasename,
+    ),
+    output: Output(
+      dart: DartOutput(path: p.toUri(outputPath)),
+      // `@DefaultAsset` binds every `@Native` external function in the
+      // generated file to the logical asset ID registered by `hook/build.dart`,
+      // allowing the Dart VM and `dart build cli` AOT linker to resolve
+      // `libwebui_ffi` without manual `DynamicLibrary.open` path lookups.
+      style: const NativeExternalBindings(
+        assetId: 'package:microsoft_webui/src/third_party/webui_ffi.g.dart',
+      ),
+      preamble: '''
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+// ignore_for_file: type=lint''',
+    ),
+    visitors: <Visitor>[
+      Visitor(
+        func: (Func node) {
+          final name = node.originalName;
+          if (!name.startsWith('webui_')) {
+            return;
+          }
+          if (_leafFunctions.contains(name)) {
+            node.isIncluded = true;
+            node.isLeaf = true;
+            visitedFunctions.add(name);
+          } else if (_nonLeafFunctions.contains(name)) {
+            node.isIncluded = true;
+            node.isLeaf = false;
+            visitedFunctions.add(name);
+          } else {
+            uncategorizedFunctions.add(name);
+          }
+        },
+        struct: (Struct node) {
+          if (node.originalName.startsWith('webui_')) {
+            node.isIncluded = true;
+          }
+        },
+        typealias: (Typealias node) {
+          if (node.originalName.startsWith('webui_')) {
+            node.isIncluded = TypealiasInclude.always;
+          }
+        },
+        macroConstant: (MacroConstant node) {
+          if (node.originalName.startsWith('WEBUI_BOUNDARY_')) {
+            node.isIncluded = true;
+          }
+        },
+      ),
+    ],
+  );
+
+  await generator.generate();
+
+  if (uncategorizedFunctions.isNotEmpty) {
+    throw StateError(
+      'Uncategorized webui_* functions in $headerPath: '
+      '${uncategorizedFunctions.join(', ')}',
+    );
+  }
+  final expectedFunctions = <String>{..._leafFunctions, ..._nonLeafFunctions};
+  final missingFunctions = expectedFunctions.difference(visitedFunctions);
+  if (missingFunctions.isNotEmpty) {
+    throw StateError(
+      'Expected webui_* functions missing from $headerPath: '
+      '${missingFunctions.join(', ')}',
+    );
+  }
+}
+
+void _reportUsageError(String message) {
+  stderr
+    ..writeln(message)
+    ..writeln(
+      'Usage: dart run tool/ffigen.dart [--header <path>] [--output <path>]',
+    );
+  exitCode = 64;
+}
