@@ -3913,7 +3913,7 @@ impl WebUIHandler {
         target: Option<usize>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        if let Some(vcfg) = for_loop.virtual_config.as_ref() {
+        if let Some(vcfg) = for_loop.virtual_config.as_deref() {
             return self.process_virtual_for_loop(
                 virtual_ssr::VirtualForSpec {
                     for_loop,
