@@ -264,7 +264,7 @@ impl WebUiFragment {
                 item: item.into(),
                 collection: collection.into(),
                 fragment_id: fragment_id.into(),
-                virtual_config,
+                virtual_config: virtual_config.map(Box::new),
             })),
         }
     }
@@ -2561,5 +2561,63 @@ mod tests {
 
         assert_eq!(decoded.tokens, tokens);
         assert!(decoded.fragments.contains_key("index.html"));
+    }
+
+    #[test]
+    fn test_fragment_size_stays_compact_with_boxed_virtual_config() {
+        // Optional rare sub-configs (such as `WebUiFragmentFor.virtual_config`) must stay boxed so
+        // they do not inflate every fragment in every decoded protocol.
+        assert!(
+            std::mem::size_of::<WebUIFragment>() <= 224,
+            "WebUIFragment grew to {} bytes (expected <= 224)",
+            std::mem::size_of::<WebUIFragment>()
+        );
+    }
+
+    #[test]
+    fn test_virtual_config_protobuf_and_json_roundtrip() {
+        let vcfg = VirtualRepeatConfig {
+            row_size: 48.0,
+            table_cols: 3,
+            count_path: "totalCount".to_string(),
+            start_path: "windowStart".to_string(),
+            row_unit: "px".to_string(),
+            ..Default::default()
+        };
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "main".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::for_loop_with_virtual("row", "rows", "for-virtual", Some(vcfg)),
+                    WebUIFragment::for_loop("item", "items", "for-plain"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "for-virtual".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>row</div>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "for-plain".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<li>item</li>")],
+                contains_boundary: false,
+            },
+        );
+
+        let protocol = WebUIProtocol::new(fragments);
+
+        let bytes = protocol.to_protobuf().expect("protobuf encode failed");
+        let decoded_pb = WebUIProtocol::from_protobuf(&bytes).expect("protobuf decode failed");
+        assert_eq!(protocol, decoded_pb);
+
+        let json = protocol.to_json_pretty().expect("json encode failed");
+        let decoded_json: WebUIProtocol = serde_json::from_str(&json).expect("json decode failed");
+        assert_eq!(protocol, decoded_json);
     }
 }
