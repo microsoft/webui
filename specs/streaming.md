@@ -25,8 +25,11 @@ keys unique within that declaration.
 
 `start(initialState)` writes the shell up to the first occurrence or through
 terminal when none exists. `resume(pendingInstanceId, state, mode)` writes and
-flushes **only** the pending occurrence and its checkpoint. `advance()`
-writes the following parent bytes until another occurrence or terminal.
+flushes **only** the pending occurrence and its checkpoint.
+`resume_current(pendingInstanceId, mode)` (exposed as `resumeCurrent` in Node)
+commits the pending occurrence against the session's retained state without
+merging a new state payload. `advance()` writes the following parent bytes
+until another occurrence or terminal.
 `update(committedUpdatableId, state)` writes a markerless state record for
 that occurrence; it never rerenders its HTML. `Final` releases roots after
 hydration, while `Updatable` retains them until terminal. A session has one

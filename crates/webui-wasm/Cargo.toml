@@ -27,7 +27,7 @@ parser = ["dep:microsoft-webui-parser", "microsoft-webui-protocol/projection-man
 
 [dependencies]
 microsoft-webui-parser = { path = "../webui-parser", version = "3.5.1", default-features = false, optional = true }
-microsoft-webui-handler = { path = "../webui-handler", version = "3.5.1", optional = true }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.5.1", default-features = false, optional = true }
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.1" }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true }

@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value};
 use webui_protocol::{HydrationReadField, HydrationReadPlan, HydrationReadScope, WebUIProtocol};
+#[cfg(feature = "streaming-tape")]
+use webui_state::{StateKind, StateRef};
 
 use crate::{HandlerError, KeyView, Result, STATE_INJECT_KEY};
 
@@ -123,6 +125,21 @@ impl FrozenEventRoot {
         }
         self.paths.iter().enumerate().all(|(index, path)| {
             path_matches(
+                input,
+                frozen,
+                path,
+                self.compact_lengths && sole_length_path(&self.paths, index),
+            )
+        })
+    }
+
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn unchanged_state_ref(&self, input: StateRef<'_>, frozen: StateRef<'_>) -> bool {
+        if self.is_whole() {
+            return input.json_equals(frozen);
+        }
+        self.paths.iter().enumerate().all(|(index, path)| {
+            path_matches_state_ref(
                 input,
                 frozen,
                 path,
@@ -275,6 +292,14 @@ impl SnapshotInput<'_> {
         }
     }
 
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn into_owned(self) -> Value {
+        match self {
+            Self::Borrowed(value) => value.clone(),
+            Self::Owned(value) => value.take(),
+        }
+    }
+
     fn copy_path(mut self, path: &[HydrationReadField], mut target: &mut Value, compact: bool) {
         for (position, field) in path.iter().enumerate() {
             match self.value() {
@@ -349,6 +374,49 @@ fn path_matches(
         }
     }
     input == frozen
+}
+
+#[cfg(feature = "streaming-tape")]
+fn path_matches_state_ref(
+    mut input: StateRef<'_>,
+    mut frozen: StateRef<'_>,
+    path: &[HydrationReadField],
+    compact: bool,
+) -> bool {
+    for (position, field) in path.iter().enumerate() {
+        let (next, prior) = match (input.kind(), frozen.kind()) {
+            (StateKind::Object(a), StateKind::Object(b)) => (a.get(&field.key), b.get(&field.key)),
+            (StateKind::Array(a), StateKind::Array(b)) if a.len() == b.len() => {
+                let Some(index) = field.array_index else {
+                    return true;
+                };
+                (a.get(index as usize), b.get(index as usize))
+            }
+            (StateKind::Array(_) | StateKind::Object(_), _) => return false,
+            (StateKind::Str(text), _) if field.key == "length" && position + 1 == path.len() => {
+                if compact && compact_string_length(text.len()) {
+                    return match frozen.kind() {
+                        StateKind::Str(prior_text) => prior_text.len() == text.len(),
+                        StateKind::Object(prior_obj) => prior_obj
+                            .get("length")
+                            .and_then(StateRef::as_u64)
+                            .is_some_and(|len| len == text.len() as u64),
+                        _ => false,
+                    };
+                }
+                return input.json_equals(frozen);
+            }
+            _ => {
+                return frozen.is_null() || (input.as_str().is_some() && input.json_equals(frozen))
+            }
+        };
+        match (next, prior) {
+            (Some(a), Some(b)) => (input, frozen) = (a, b),
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+    input.json_equals(frozen)
 }
 
 pub(crate) fn has_narrow_roots<'a>(

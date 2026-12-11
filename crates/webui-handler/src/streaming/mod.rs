@@ -9,6 +9,7 @@ mod inventory;
 mod owned;
 mod root;
 mod session;
+mod snapshot;
 mod state;
 mod vm;
 
@@ -126,44 +127,117 @@ fn marker_overflow_error() -> HandlerError {
 
 struct StreamingSink<'w, W: FlushWriter + ?Sized> {
     transport: &'w mut W,
-    component_opening: Option<ComponentOpening>,
-    written: usize,
-    flushed: usize,
+    opening_buf: String,
+    opening_active: bool,
+    opening_root_offset: Option<usize>,
+    dirty: bool,
 }
 
-struct ComponentOpening {
-    bytes: String,
-    root_offset: Option<usize>,
+impl<'w, W: FlushWriter + ?Sized> StreamingSink<'w, W> {
+    const INITIAL_OPENING_CAPACITY: usize = 128;
+    const MAX_RETAINED_OPENING_CAPACITY: usize = 4096;
+
+    fn new(transport: &'w mut W) -> Self {
+        Self::with_opening_buf(transport, String::new())
+    }
+
+    fn with_opening_buf(transport: &'w mut W, mut opening_buf: String) -> Self {
+        opening_buf.clear();
+        Self {
+            transport,
+            opening_buf,
+            opening_active: false,
+            opening_root_offset: None,
+            dirty: false,
+        }
+    }
+
+    fn into_opening_buf(mut self) -> String {
+        self.opening_buf.clear();
+        if self.opening_buf.capacity() > Self::MAX_RETAINED_OPENING_CAPACITY {
+            self.opening_buf.shrink_to(Self::INITIAL_OPENING_CAPACITY);
+        }
+        self.opening_buf
+    }
+
+    #[inline]
+    fn write_direct(&mut self, content: &str) -> Result<()> {
+        if !content.is_empty() {
+            self.dirty = true;
+        }
+        self.transport.write(content)
+    }
 }
 
 impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
     fn write(&mut self, content: &str) -> Result<()> {
-        if let Some(opening) = self.component_opening.as_mut() {
-            opening.bytes.push_str(content);
+        if self.opening_active {
+            self.opening_buf.push_str(content);
             return Ok(());
         }
-        self.written = self.written.wrapping_add(content.len());
-        self.transport.write(content)
+        self.write_direct(content)
+    }
+
+    fn write_escaped(&mut self, content: &str) -> Result<()> {
+        if self.opening_active {
+            crate::append_escaped_to_string(&mut self.opening_buf, content);
+            return Ok(());
+        }
+        if !content.is_empty() {
+            self.dirty = true;
+        }
+        self.transport.write_escaped(content)
+    }
+
+    fn write_escaped_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        if self.opening_active {
+            self.opening_buf.push(' ');
+            self.opening_buf.push_str(name);
+            self.opening_buf.push_str("=\"");
+            crate::append_escaped_to_string(&mut self.opening_buf, value);
+            self.opening_buf.push('"');
+            return Ok(());
+        }
+        self.dirty = true;
+        self.transport.write_escaped_attribute(name, value)
     }
 
     fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
-        if let Some(opening) = self.component_opening.as_mut() {
-            crate::response_writer::append_attribute_to_string(&mut opening.bytes, name, value);
+        if self.opening_active {
+            crate::response_writer::append_attribute_to_string(&mut self.opening_buf, name, value);
             return Ok(());
         }
-        self.written = self
-            .written
-            .wrapping_add(name.len().wrapping_add(value.len()).wrapping_add(4));
+        self.dirty = true;
         self.transport.write_attribute(name, value)
     }
 
     fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
-        if let Some(opening) = self.component_opening.as_mut() {
-            crate::response_writer::append_boolean_attribute_to_string(&mut opening.bytes, name);
+        if self.opening_active {
+            crate::response_writer::append_boolean_attribute_to_string(&mut self.opening_buf, name);
             return Ok(());
         }
-        self.written = self.written.wrapping_add(name.len().wrapping_add(1));
+        self.dirty = true;
         self.transport.write_boolean_attribute(name)
+    }
+
+    fn write_component_style_link(
+        &mut self,
+        base: Option<&str>,
+        href: &str,
+        resource: &str,
+    ) -> Result<()> {
+        if self.opening_active {
+            crate::response_writer::append_component_style_link_to_string(
+                &mut self.opening_buf,
+                base,
+                href,
+                resource,
+            );
+            return Ok(());
+        }
+        self.dirty = true;
+        self.transport
+            .write_component_style_link(base, href, resource)
     }
 
     fn end(&mut self) -> Result<()> {
@@ -171,7 +245,7 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
     }
 
     fn stream_flush(&mut self) -> Result<()> {
-        if self.component_opening.is_some() {
+        if self.opening_active {
             return Err(HandlerError::Invariant(
                 "streaming flush attempted while a component opening was buffered".to_string(),
             ));
@@ -179,33 +253,39 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         // A flush at a position already delivered would cost a syscall without
         // releasing a byte, so semantic steps that produced no output between
         // two checkpoints collapse into the earlier flush.
-        if self.written == self.flushed {
+        if !self.dirty {
             return Ok(());
         }
-        self.flushed = self.written;
+        self.dirty = false;
         self.transport.flush()
     }
 
     fn stream_begin_component(&mut self) -> Result<()> {
-        if self.component_opening.is_some() {
+        if self.opening_active {
             return Err(HandlerError::Invariant(
                 "nested component opening buffers are not valid".to_string(),
             ));
         }
-        self.component_opening = Some(ComponentOpening {
-            bytes: String::with_capacity(128),
-            root_offset: None,
-        });
+        self.opening_buf.clear();
+        if self.opening_buf.capacity() == 0 {
+            self.opening_buf.reserve(Self::INITIAL_OPENING_CAPACITY);
+        }
+        self.opening_active = true;
+        self.opening_root_offset = None;
         Ok(())
     }
 
     fn stream_mark_component_root(&mut self) -> Result<()> {
-        let Some(opening) = self.component_opening.as_mut() else {
+        if !self.opening_active {
             return Err(HandlerError::Invariant(
                 "component root marker has no buffered opening".to_string(),
             ));
-        };
-        if opening.root_offset.replace(opening.bytes.len()).is_some() {
+        }
+        if self
+            .opening_root_offset
+            .replace(self.opening_buf.len())
+            .is_some()
+        {
             return Err(HandlerError::Invariant(
                 "component opening contains duplicate root markers".to_string(),
             ));
@@ -219,53 +299,51 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         enclosing_span_id: Option<u32>,
         deferred: bool,
     ) -> Result<()> {
-        let Some(opening) = self.component_opening.take() else {
+        if !self.opening_active {
             return Err(HandlerError::Invariant(
                 "component opening commit has no buffered bytes".to_string(),
             ));
-        };
-        let Some(root_offset) = opening.root_offset else {
+        }
+        self.opening_active = false;
+        let Some(root_offset) = self.opening_root_offset.take() else {
+            self.opening_buf.clear();
             return Err(HandlerError::Invariant(
                 "buffered component opening has no compiler root marker".to_string(),
             ));
         };
         if let Some(id) = span_id {
-            write_range_marker(self, "<!--ws:", id)?;
+            write_range_marker(self.transport, "<!--ws:", id)?;
+            self.dirty = true;
         }
-        self.write(&opening.bytes[..root_offset])?;
+        let head = &self.opening_buf[..root_offset];
+        if !head.is_empty() {
+            self.dirty = true;
+            self.transport.write(head)?;
+        }
         if deferred {
-            self.write(" data-ws")?;
+            let mut marker = MarkerBuffer::new();
+            marker.push_str(" data-ws")?;
             if let Some(id) = span_id {
-                self.write(" data-ws-span=\"")?;
-                write_u32(self, id)?;
-                self.write("\"")?;
+                marker.push_str(" data-ws-span=\"")?;
+                marker.push_usize(usize::try_from(id).map_err(|_| marker_overflow_error())?)?;
+                marker.push_str("\"")?;
             }
             if let Some(id) = enclosing_span_id {
-                self.write(" data-ws-enclosing=\"")?;
-                write_u32(self, id)?;
-                self.write("\"")?;
+                marker.push_str(" data-ws-enclosing=\"")?;
+                marker.push_usize(usize::try_from(id).map_err(|_| marker_overflow_error())?)?;
+                marker.push_str("\"")?;
             }
+            self.dirty = true;
+            marker.flush_to(self.transport)?;
         }
-        self.write(&opening.bytes[root_offset..])
+        let tail = &self.opening_buf[root_offset..];
+        if !tail.is_empty() {
+            self.dirty = true;
+            self.transport.write(tail)?;
+        }
+        self.opening_buf.clear();
+        Ok(())
     }
-}
-
-fn write_u32<W: ResponseWriter + ?Sized>(writer: &mut W, mut value: u32) -> Result<()> {
-    if value == 0 {
-        return writer.write("0");
-    }
-    let mut digits = [0u8; 10];
-    let mut offset = digits.len();
-    while value != 0 {
-        offset -= 1;
-        let digit = u8::try_from(value % 10)
-            .map_err(|_| HandlerError::Invariant("invalid decimal digit".to_string()))?;
-        digits[offset] = b'0' + digit;
-        value /= 10;
-    }
-    let value = std::str::from_utf8(&digits[offset..])
-        .map_err(|_| HandlerError::Invariant("invalid decimal ID bytes".to_string()))?;
-    writer.write(value)
 }
 
 pub(super) fn streaming_state<'a, 'data>(

@@ -826,6 +826,43 @@ describe('streamResponse', () => {
     assert.equal(byteDone.done, true);
     assert.equal(byteDone.bytes.toString('utf8'), expectedDone.bytes.toString('utf8'));
   });
+
+  test('accepts PreparedState in start/resume and supports resumeCurrent with byte-identical output', () => {
+    const protocol = streamingProtocol();
+    const initialState = { firstLabel: 'alpha', secondLabel: 'beta' };
+    const updatedSecond = { secondLabel: 'beta-updated' };
+
+    const expected = protocol.streamResponse(streamOptions);
+    const eStart = expected.start(initialState);
+    const eFirst = boundaryOf(eStart);
+    const eResume1 = expected.resume(eFirst.instanceId, initialState, 'final');
+    const eAdv1 = expected.advance();
+    const eSecond = boundaryOf(eAdv1);
+    const eResume2 = expected.resume(eSecond.instanceId, updatedSecond, 'final');
+    const eDone = expected.advance();
+
+    const preparedInitial = protocol.prepareState(initialState);
+    const preparedSecond = protocol.prepareState(updatedSecond);
+    const session = protocol.streamResponse(streamOptions);
+
+    const pStart = session.start(preparedInitial);
+    const pFirst = boundaryOf(pStart);
+    assert.equal(pStart.bytes.toString('utf8'), eStart.bytes.toString('utf8'));
+
+    const pResume1 = session.resumeCurrent(pFirst.instanceId, 'final');
+    assert.equal(pResume1.bytes.toString('utf8'), eResume1.bytes.toString('utf8'));
+
+    const pAdv1 = session.advance();
+    const pSecond = boundaryOf(pAdv1);
+    assert.equal(pAdv1.bytes.toString('utf8'), eAdv1.bytes.toString('utf8'));
+
+    const pResume2 = session.resume(pSecond.instanceId, preparedSecond, 'final');
+    assert.equal(pResume2.bytes.toString('utf8'), eResume2.bytes.toString('utf8'));
+
+    const pDone = session.advance();
+    assert.equal(pDone.done, true);
+    assert.equal(pDone.bytes.toString('utf8'), eDone.bytes.toString('utf8'));
+  });
 });
 
 describe('streamResponse over node:http', () => {

@@ -130,6 +130,12 @@ pub trait StateObject {
     #[must_use]
     fn state_get(&self, key: &str) -> Option<StateRef<'_>>;
 
+    /// Look up a field/entry along with its compact validated raw JSON span when available.
+    #[must_use]
+    fn state_get_with_raw(&self, key: &str) -> Option<(StateRef<'_>, Option<&str>)> {
+        self.state_get(key).map(|value| (value, None))
+    }
+
     /// Returns `true` when `key` is present on this object.
     #[must_use]
     fn state_contains_key(&self, key: &str) -> bool {
@@ -755,6 +761,20 @@ fn strict_shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool
             Some(u64::try_from(a).is_ok_and(|u| u == b))
         }
         (StateRefRepr::Float(a), StateRefRepr::Float(b)) => Some(a == b),
+        (StateRefRepr::TapeArray(a), StateRefRepr::TapeArray(b)) => {
+            if raw_json_eq(a.raw_json(), b.raw_json()) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        (StateRefRepr::TapeObject(a), StateRefRepr::TapeObject(b)) => {
+            if raw_json_eq(a.raw_json(), b.raw_json()) {
+                Some(true)
+            } else {
+                None
+            }
+        }
         (
             StateRefRepr::JsonArray(_) | StateRefRepr::TapeArray(_) | StateRefRepr::DynArray(_),
             StateRefRepr::JsonArray(_) | StateRefRepr::TapeArray(_) | StateRefRepr::DynArray(_),
@@ -765,6 +785,14 @@ fn strict_shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool
         ) => None,
         _ => Some(false),
     }
+}
+
+#[inline]
+fn raw_json_eq(left: Option<&str>, right: Option<&str>) -> bool {
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    left.len() == right.len() && (std::ptr::eq(left.as_ptr(), right.as_ptr()) || left == right)
 }
 
 #[inline]
@@ -1033,7 +1061,10 @@ impl<'a> StateObjectRef<'a> {
     pub fn get_with_raw(self, key: &str) -> Option<(StateRef<'a>, Option<&'a str>)> {
         match self.0 {
             StateObjectRepr::Tape(obj) => obj.get_with_raw(key),
-            _ => self.get(key).map(|v| (v, None)),
+            StateObjectRepr::Dyn(obj) => obj.state_get_with_raw(key),
+            StateObjectRepr::Json(map) => {
+                json_object_member(map, key).map(|v| (StateRef::from_json_value(v), None))
+            }
         }
     }
 
@@ -1043,7 +1074,8 @@ impl<'a> StateObjectRef<'a> {
     pub fn get_compact_raw_json(self, key: &str) -> Option<&'a str> {
         match self.0 {
             StateObjectRepr::Tape(obj) => obj.get_compact_raw_json(key),
-            _ => None,
+            StateObjectRepr::Dyn(obj) => obj.state_get_with_raw(key).and_then(|(_, raw)| raw),
+            StateObjectRepr::Json(_) => None,
         }
     }
 

@@ -170,13 +170,16 @@ export interface PreparedState {
   readonly [preparedStateBrand]: never;
 }
 
+type NativeStreamingState = PreparedState | NativeStateJson;
+
 interface NativeStreamingSession {
-  start(stateJson: NativeStateJson): NativeStreamStep;
+  start(stateJson: NativeStreamingState): NativeStreamStep;
   resume(
     instanceId: number,
-    stateJson: NativeStateJson,
+    stateJson: NativeStreamingState,
     mode?: BoundaryMode,
   ): NativeStreamStep;
+  resumeCurrent(instanceId: number, mode?: BoundaryMode): NativeStreamStep;
   advance(): NativeStreamStep;
   update(instanceId: number, patchJson: NativeStateJson): Buffer;
 }
@@ -214,6 +217,15 @@ function encodeStateInput(state: object | string | Uint8Array): NativeStateJson 
     return state;
   }
   return JSON.stringify(state);
+}
+
+function encodeStreamingStateInput(
+  state: PreparedState | object | string | Uint8Array,
+): NativeStreamingState {
+  if (types.isExternal(state)) {
+    return state as PreparedState;
+  }
+  return encodeStateInput(state);
 }
 
 /**
@@ -364,19 +376,27 @@ export class StreamingSession {
   }
 
   /** Render until the first runtime boundary occurrence or terminal. */
-  start(state: object | string | Uint8Array): StreamStep {
-    return toStreamStep(this.#native.start(encodeStateInput(state)));
+  start(state: PreparedState | object | string | Uint8Array): StreamStep {
+    return toStreamStep(this.#native.start(encodeStreamingStateInput(state)));
   }
 
   /** Commit the pending occurrence through its checkpoint, then stop. */
   resume(
     instanceId: number,
-    state: object | string | Uint8Array,
+    state: PreparedState | object | string | Uint8Array,
     mode: BoundaryMode = "final",
   ): StreamStep {
     return toStreamStep(
-      this.#native.resume(instanceId, encodeStateInput(state), mode),
+      this.#native.resume(instanceId, encodeStreamingStateInput(state), mode),
     );
+  }
+
+  /**
+   * Commit the pending occurrence against the session's retained state without
+   * supplying a new state payload.
+   */
+  resumeCurrent(instanceId: number, mode: BoundaryMode = "final"): StreamStep {
+    return toStreamStep(this.#native.resumeCurrent(instanceId, mode));
   }
 
   /** Write following parent bytes and discover the next boundary or terminal. */

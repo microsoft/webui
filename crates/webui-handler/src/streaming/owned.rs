@@ -31,6 +31,12 @@ impl BufferSink {
         self.bytes.clear();
         self.last_flush = 0;
     }
+
+    fn reserve_initial(&mut self, capacity: usize) {
+        if capacity > self.bytes.capacity() {
+            self.bytes.reserve(capacity);
+        }
+    }
 }
 
 impl ResponseWriter for BufferSink {
@@ -39,15 +45,7 @@ impl ResponseWriter for BufferSink {
         Ok(())
     }
 
-    fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
-        crate::append_attribute_to_bytes(&mut self.bytes, name, value);
-        Ok(())
-    }
-
-    fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
-        crate::append_boolean_attribute_to_bytes(&mut self.bytes, name);
-        Ok(())
-    }
+    crate::bytes_response_writer_methods!(bytes);
 
     fn end(&mut self) -> Result<()> {
         Ok(())
@@ -118,9 +116,14 @@ pub struct StreamingSession {
     options: SessionOptions,
     core: SessionCore,
     sink: BufferSink,
+    opening_buf: String,
 }
 
 impl StreamingSession {
+    const INITIAL_START_CAPACITY: usize = 2048;
+    const INITIAL_RESUME_CAPACITY: usize = 4096;
+    const INITIAL_UPDATE_CAPACITY: usize = 512;
+
     /// Create an unstarted owned session.
     pub fn new(
         handler: Arc<WebUIHandler>,
@@ -134,6 +137,7 @@ impl StreamingSession {
             options,
             core,
             sink: BufferSink::default(),
+            opening_buf: String::new(),
         })
     }
 
@@ -145,12 +149,10 @@ impl StreamingSession {
         &mut self,
         state: impl Into<StreamingState<'state>>,
     ) -> Result<StreamStep> {
-        match state.into() {
-            StreamingState::Borrowed(state) => self.step(|core, call| core.start(call, state)),
-            StreamingState::Owned(state) => {
-                self.step(move |core, call| core.start_owned(call, state))
-            }
-        }
+        let state = state.into();
+        self.step(Self::INITIAL_START_CAPACITY, move |core, call| {
+            core.start(call, state)
+        })
     }
 
     /// Commit the pending occurrence through its checkpoint, then stop.
@@ -171,14 +173,10 @@ impl StreamingSession {
         state: impl Into<StreamingState<'state>>,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
-        match state.into() {
-            StreamingState::Borrowed(state) => {
-                self.step(|core, call| core.resume(call, instance_id, state, mode))
-            }
-            StreamingState::Owned(state) => {
-                self.step(move |core, call| core.resume_owned(call, instance_id, state, mode))
-            }
-        }
+        let state = state.into();
+        self.step(Self::INITIAL_RESUME_CAPACITY, move |core, call| {
+            core.resume(call, instance_id, state, mode)
+        })
     }
 
     /// Commit the pending occurrence against the session's retained state.
@@ -191,14 +189,16 @@ impl StreamingSession {
         instance_id: BoundaryInstanceId,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
-        self.step(|core, call| core.resume_current(call, instance_id, mode))
+        self.step(Self::INITIAL_RESUME_CAPACITY, |core, call| {
+            core.resume_current(call, instance_id, mode)
+        })
     }
 
     /// Write the ordinary parent bytes that follow a committed occurrence.
     ///
     /// Valid only after [`Self::resume`].
     pub fn advance(&mut self) -> Result<StreamStep> {
-        self.step(SessionCore::advance)
+        self.step(0, SessionCore::advance)
     }
 
     /// Emit an update for one committed updatable runtime occurrence.
@@ -207,13 +207,10 @@ impl StreamingSession {
     /// revise the occurrence it just committed while the response stays open.
     pub fn update(&mut self, instance_id: BoundaryInstanceId, patch: &Value) -> Result<Vec<u8>> {
         self.sink.reset();
+        self.sink.reserve_initial(Self::INITIAL_UPDATE_CAPACITY);
         let options = render_options(&self.options);
-        let mut sink = StreamingSink {
-            transport: &mut self.sink,
-            component_opening: None,
-            written: 0,
-            flushed: 0,
-        };
+        let mut sink =
+            StreamingSink::with_opening_buf(&mut self.sink, std::mem::take(&mut self.opening_buf));
         let result = self.core.update(
             SessionCall {
                 handler: &self.handler,
@@ -224,6 +221,7 @@ impl StreamingSession {
             instance_id,
             patch,
         );
+        self.opening_buf = sink.into_opening_buf();
         match result {
             Ok(()) => {
                 verify_flush_boundary(&self.sink)?;
@@ -244,16 +242,16 @@ impl StreamingSession {
 
     fn step(
         &mut self,
+        initial_capacity: usize,
         operation: impl FnOnce(&mut SessionCore, SessionCall<'_, '_>) -> Result<StreamStatus>,
     ) -> Result<StreamStep> {
         self.sink.reset();
+        if initial_capacity > 0 {
+            self.sink.reserve_initial(initial_capacity);
+        }
         let options = render_options(&self.options);
-        let mut sink = StreamingSink {
-            transport: &mut self.sink,
-            component_opening: None,
-            written: 0,
-            flushed: 0,
-        };
+        let mut sink =
+            StreamingSink::with_opening_buf(&mut self.sink, std::mem::take(&mut self.opening_buf));
         let status = operation(
             &mut self.core,
             SessionCall {
@@ -263,6 +261,7 @@ impl StreamingSession {
                 writer: &mut sink,
             },
         );
+        self.opening_buf = sink.into_opening_buf();
         match status {
             Ok(status) => {
                 verify_flush_boundary(&self.sink)?;
@@ -344,6 +343,75 @@ mod tests {
         assert!(super::verify_flush_boundary(&sink).is_err());
         sink.reset();
         assert!(super::verify_flush_boundary(&sink).is_ok());
+    }
+
+    #[test]
+    fn streaming_sink_escapes_directly_tracks_flushes_and_bounds_opening_buffer() {
+        let mut transport = BufferSink::default();
+
+        // Empty escaped write must not mark transport dirty.
+        let mut opening_buf = {
+            let mut sink = super::StreamingSink::new(&mut transport);
+            sink.write_escaped("").expect("empty escaped write");
+            sink.stream_flush().expect("no-op flush");
+            sink.into_opening_buf()
+        };
+        assert_eq!(transport.last_flush, 0);
+
+        // Escaped text, attribute, and style-link writes mark dirty and escape directly.
+        opening_buf = {
+            let mut sink = super::StreamingSink::with_opening_buf(&mut transport, opening_buf);
+            sink.write_escaped("a&<b>").expect("escaped text");
+            sink.write_escaped_attribute("title", "x\"y'z/w")
+                .expect("escaped attr");
+            sink.write_component_style_link(Some("/cdn/"), "a&b.css", "r<1>")
+                .expect("style link");
+            sink.stream_flush().expect("flush");
+            sink.into_opening_buf()
+        };
+        assert_eq!(transport.last_flush, transport.bytes.len());
+        let first = String::from_utf8(std::mem::take(&mut transport.bytes)).expect("utf8");
+        assert_eq!(
+            first,
+            "a&amp;&lt;b&gt; title=\"x&quot;y&#x27;z&#x2F;w\"<link rel=\"stylesheet\" href=\"&#x2F;cdn&#x2F;a&amp;b.css\" data-webui-resource=\"r&lt;1&gt;\" data-webui-strategy=\"link\">"
+        );
+
+        // Buffered component opening escapes attributes, injects deferred attrs, and reuses capacity.
+        opening_buf = {
+            let mut sink = super::StreamingSink::with_opening_buf(&mut transport, opening_buf);
+            sink.stream_begin_component().expect("begin");
+            sink.write("<x-card").expect("open");
+            sink.write_escaped_attribute("label", "a&b")
+                .expect("buffered escaped attr");
+            sink.stream_mark_component_root().expect("mark root");
+            sink.write(">").expect("close open");
+            sink.stream_commit_component(Some(3), Some(1), true)
+                .expect("commit");
+            sink.stream_flush().expect("flush component");
+            sink.into_opening_buf()
+        };
+        let second = String::from_utf8(std::mem::take(&mut transport.bytes)).expect("utf8");
+        assert_eq!(
+            second,
+            "<!--ws:3--><x-card label=\"a&amp;b\" data-ws data-ws-span=\"3\" data-ws-enclosing=\"1\">"
+        );
+
+        // Outlier opening buffer shrinks back to bounded capacity on step completion.
+        let retained = {
+            let mut sink = super::StreamingSink::with_opening_buf(&mut transport, opening_buf);
+            sink.stream_begin_component().expect("begin huge");
+            sink.write(&"a".repeat(8192)).expect("huge open");
+            sink.stream_mark_component_root().expect("mark huge root");
+            sink.write(">").expect("close huge");
+            sink.stream_commit_component(None, None, false)
+                .expect("commit huge");
+            sink.into_opening_buf()
+        };
+        assert!(retained.is_empty());
+        assert!(
+            retained.capacity()
+                <= super::StreamingSink::<BufferSink>::MAX_RETAINED_OPENING_CAPACITY
+        );
     }
 
     #[test]

@@ -165,11 +165,16 @@ pub(crate) struct TapeNode {
 
 impl TapeNode {
     #[inline]
+    pub(crate) fn raw_json(self, input: &str) -> Option<&str> {
+        let start = self.raw_start as usize;
+        let end = (self.raw_end_and_flags & NODE_RAW_END_MASK) as usize;
+        input.get(start..end)
+    }
+
+    #[inline]
     pub(crate) fn compact_raw_json(self, input: &str) -> Option<&str> {
         if (self.raw_end_and_flags & NODE_NON_COMPACT) == 0 {
-            let start = self.raw_start as usize;
-            let end = (self.raw_end_and_flags & NODE_RAW_END_MASK) as usize;
-            input.get(start..end)
+            self.raw_json(input)
         } else {
             None
         }
@@ -476,6 +481,13 @@ impl OwnedJsonTape {
         }
     }
 
+    /// Borrow the exact UTF-8 JSON source text retained by this tape.
+    #[must_use]
+    #[inline]
+    pub fn raw_json(&self) -> &str {
+        &self.input
+    }
+
     /// Estimated total heap bytes owned by this snapshot (for GC external memory hints).
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
@@ -541,6 +553,15 @@ impl<'a> TapeSeq<'a> {
     }
 
     #[inline]
+    pub(crate) fn raw_json(self) -> Option<&'a str> {
+        self.tape
+            .arena
+            .nodes
+            .get(self.node_index as usize)?
+            .raw_json(self.tape.input)
+    }
+
+    #[inline]
     pub(crate) fn compact_raw_json(self) -> Option<&'a str> {
         self.tape.node_compact_raw(self.node_index)
     }
@@ -586,6 +607,16 @@ impl<'a> TapeObj<'a> {
     pub(crate) fn has_webui_key(self) -> bool {
         self.header()
             .is_some_and(|h| (h.index_mask_and_flags & OBJ_HAS_WEBUI_KEY) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn raw_json(self) -> Option<&'a str> {
+        let header = self.header()?;
+        self.tape
+            .arena
+            .nodes
+            .get(header.node_index as usize)?
+            .raw_json(self.tape.input)
     }
 
     #[inline]
