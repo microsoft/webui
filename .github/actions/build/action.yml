@@ -26,6 +26,10 @@ inputs:
     description: Install Go for native binding tests (for example 1.25.x)
     required: false
     default: ''
+  dart:
+    description: Install Dart SDK for native binding tests (for example 3.14)
+    required: false
+    default: ''
   protoc-version:
     description: Protobuf compiler version to install
     required: false
@@ -118,6 +122,33 @@ runs:
       with:
         go-version: ${{ inputs.go }}
         cache: false
+
+    - name: Setup Dart
+      if: inputs.dart != ''
+      uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+      with:
+        sdk: ${{ inputs.dart }}
+
+    - name: Configure Dart PUB_CACHE
+      if: inputs.dart != ''
+      shell: bash
+      run: echo "PUB_CACHE=${{ runner.temp }}/pub-cache" >> "$GITHUB_ENV"
+
+    - name: Cache Dart packages
+      if: inputs.dart != ''
+      id: dart-pub-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/pub-cache
+        key: dart-pub-${{ runner.os }}-${{ hashFiles('dart/pubspec.yaml') }}
+
+    - name: Populate Dart PUB_CACHE
+      if: inputs.dart != '' && steps.dart-pub-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/dart-pub-bootstrap"
+        cp dart/pubspec.yaml "$RUNNER_TEMP/dart-pub-bootstrap/pubspec.yaml"
+        (cd "$RUNNER_TEMP/dart-pub-bootstrap" && dart pub get)
 
     - name: Generate desktop browser assets
       shell: bash

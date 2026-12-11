@@ -4,6 +4,7 @@
 mod build_examples;
 mod build_wasm;
 mod cargo_artifacts;
+mod dart_tests;
 mod desktop_acceptance;
 mod desktop_assets;
 #[path = "../../crates/webui-desktop/runtime/deployment.rs"]
@@ -86,6 +87,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Go binding tests failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("test-dart") => match dart_tests::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Dart binding tests failed: {error}");
                 ExitCode::FAILURE
             }
         },
@@ -189,6 +197,7 @@ fn usage() -> ExitCode {
            deny    Run cargo-deny license/advisory checks\n  \
            test    Run all tests\n  \
            test-go  Run native Go binding race tests and vet with a compiled fixture\n  \
+           test-dart  Run native Dart binding format, analyzer, FFI, and standalone SDK consumer tests\n  \
            test-desktop  Run desktop SDK feature combinations and isolated Windows native tests\n  \
            desktop-acceptance  Run desktop SDK, binding, and browser contracts\n  \
            native-ipc [--timeout SECONDS] [--fail-fast] [--plan darwin|win32|linux]  Run native IPC source/package and no-IPC contracts\n  \
@@ -861,6 +870,11 @@ impl Step {
             node_tests::run()?;
             if go_available {
                 go_tests::run_suite()?;
+            }
+            if dart_tests::available()? {
+                dart_tests::run_suite()?;
+            } else {
+                eprintln!("\x1b[33mSkipping Dart binding tests (Dart 3.14+ not found)\x1b[0m");
             }
             run_command_quiet(
                 "node",

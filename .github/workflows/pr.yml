@@ -91,6 +91,7 @@ jobs:
           shared-cache-key: ubuntu-build
           skip-build: 'true'
           go: '1.25.x'
+          dart: '3.14'
 
       - name: Install desktop contract browsers
         run: pnpm exec playwright install --with-deps chromium firefox webkit
@@ -105,6 +106,9 @@ jobs:
 
       - name: Test native Go binding
         run: cargo xtask test-go
+
+      - name: Test native Dart binding
+        run: cargo xtask test-dart
 
       - name: Install native IPC test display
         run: sudo apt-get install -y -qq apparmor dbus-x11 xvfb xauth
@@ -155,6 +159,7 @@ jobs:
         with:
           skip-build: 'true'
           go: '1.25.x'
+          dart: '3.14'
 
       - name: Install desktop contract browsers
         run: pnpm exec playwright install --with-deps chromium firefox webkit
@@ -172,6 +177,9 @@ jobs:
 
       - name: Test native Go binding
         run: cargo xtask test-go
+
+      - name: Test native Dart binding
+        run: cargo xtask test-dart
 
       - name: Test native desktop SDK
         run: |
@@ -210,6 +218,7 @@ jobs:
         with:
           skip-build: 'true'
           go: '1.25.x'
+          dart: '3.14'
 
       - name: Install Windows App Runtime 1.8
         shell: pwsh
@@ -261,6 +270,9 @@ jobs:
 
       - name: Test native Go binding
         run: cargo xtask test-go
+
+      - name: Test native Dart binding
+        run: cargo xtask test-dart
 
       - name: Fetch native IPC test dependencies
         run: cargo fetch --locked

@@ -24,12 +24,14 @@ enum VersionFormat {
     Release,
     Python,
     PythonCargo,
+    Dart,
 }
 
 struct VersionValues {
     release: String,
     python: String,
     python_cargo: String,
+    dart: String,
     npm_dist_tag: String,
 }
 
@@ -39,6 +41,7 @@ impl VersionValues {
             release: parsed.to_string(),
             python: parsed.python_version(),
             python_cargo: parsed.python_cargo_version(),
+            dart: parsed.dart_version(),
             npm_dist_tag: parsed.npm_dist_tag(),
         }
     }
@@ -48,6 +51,7 @@ impl VersionValues {
             VersionFormat::Release => &self.release,
             VersionFormat::Python => &self.python,
             VersionFormat::PythonCargo => &self.python_cargo,
+            VersionFormat::Dart => &self.dart,
         }
     }
 }
@@ -79,6 +83,10 @@ enum UpdateStrategy {
     },
     /// Replace the public Go binding's release version.
     GoVersion,
+    /// Replace column-0 `version:` in `dart/pubspec.yaml`.
+    DartPubspec(VersionFormat),
+    /// Replace `webuiSdkVersion` in `dart/lib/src/version.dart`.
+    DartVersionConst,
 }
 
 /// A single file whose version must be updated.
@@ -169,6 +177,24 @@ fn discover_targets(root: &Path) -> Vec<VersionTarget> {
         });
     }
 
+    let dart_pubspec = root.join("dart/pubspec.yaml");
+    if dart_pubspec.exists() {
+        targets.push(VersionTarget {
+            path: dart_pubspec,
+            strategy: UpdateStrategy::DartPubspec(VersionFormat::Dart),
+            required: true,
+        });
+    }
+
+    let dart_version = root.join("dart/lib/src/version.dart");
+    if dart_version.exists() {
+        targets.push(VersionTarget {
+            path: dart_version,
+            strategy: UpdateStrategy::DartVersionConst,
+            required: true,
+        });
+    }
+
     let python_cargo_manifest = root.join("crates").join("webui-python").join("Cargo.toml");
     for toml in find_crate_cargo_tomls(root) {
         let package_format = (toml == python_cargo_manifest).then_some(VersionFormat::PythonCargo);
@@ -216,8 +242,17 @@ fn execute_update(target: &VersionTarget, versions: &VersionValues) -> Result<bo
             update_rust_string_const(&target.path, name, versions.get(*format))
         }
         UpdateStrategy::GoVersion => {
-            update_quoted_const(&target.path, "const Version = \"", &versions.release)
+            update_quoted_const(&target.path, "const Version = \"", '"', &versions.release)
         }
+        UpdateStrategy::DartPubspec(format) => {
+            update_dart_pubspec_version(&target.path, versions.get(*format))
+        }
+        UpdateStrategy::DartVersionConst => update_quoted_const(
+            &target.path,
+            "const String webuiSdkVersion = '",
+            '\'',
+            &versions.release,
+        ),
     }
 }
 
@@ -611,22 +646,31 @@ fn update_pyproject_version(path: &Path, version: &str) -> Result<bool, String> 
 /// Update a `pub(crate) const NAME: &str = "value";` declaration.
 fn update_rust_string_const(path: &Path, name: &str, version: &str) -> Result<bool, String> {
     let prefix = format!("pub(crate) const {name}: &str = \"");
-    update_quoted_const(path, &prefix, version)
+    update_quoted_const(path, &prefix, '"', version)
 }
 
-fn update_quoted_const(path: &Path, prefix: &str, version: &str) -> Result<bool, String> {
+fn update_quoted_const(
+    path: &Path,
+    prefix: &str,
+    quote: char,
+    version: &str,
+) -> Result<bool, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let Some(start) = content.find(prefix) else {
         return Ok(false);
     };
     let value_start = start + prefix.len();
-    let Some(end) = content[value_start..].find('"') else {
+    let Some(end) = content[value_start..].find(quote) else {
         return Err(format!(
             "Could not find the closing quote for {prefix} in {}",
             path.display()
         ));
     };
+
+    if &content[value_start..value_start + end] == version {
+        return Ok(true);
+    }
 
     let mut result = String::with_capacity(content.len());
     result.push_str(&content[..value_start]);
@@ -634,6 +678,37 @@ fn update_quoted_const(path: &Path, prefix: &str, version: &str) -> Result<bool,
     result.push_str(&content[value_start + end..]);
     fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     Ok(true)
+}
+
+/// Update column-0 `version: <semver>` in `dart/pubspec.yaml`.
+fn update_dart_pubspec_version(path: &Path, version: &str) -> Result<bool, String> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let mut result = String::with_capacity(content.len());
+    let mut matched = false;
+    let mut changed = false;
+
+    for line in content.lines() {
+        if !matched && line.starts_with("version:") {
+            matched = true;
+            let current = line["version:".len()..].trim();
+            if current != version {
+                changed = true;
+            }
+            result.push_str("version: ");
+            result.push_str(version);
+            result.push('\n');
+        } else {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+
+    if matched && changed {
+        fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    }
+
+    Ok(matched)
 }
 
 /// Find all package.json files under `packages/`.
@@ -1163,6 +1238,48 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
         assert!(content.starts_with("// Keep package release identity aligned."));
         fs::write(root.join("go/version.go"), "package webui\n").unwrap();
         assert!(apply_update(execute_update(&target, &versions), &target).is_err());
+    }
+
+    #[test]
+    fn bumps_dart_pubspec_and_sdk_version_with_hotfix_and_idempotency() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join("dart/lib/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"3.5.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/pubspec.yaml"),
+            "name: microsoft_webui\nversion: 3.5.0\ndependencies:\n  foo:\n    version: ^1.0.0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/lib/src/version.dart"),
+            "// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\nconst String webuiSdkVersion = '3.5.0';\n",
+        )
+        .unwrap();
+
+        let updated = update_workspace(root, "3.6.0-hotfix.2").unwrap();
+        assert_eq!(updated.len(), 3);
+        let pubspec = fs::read_to_string(root.join("dart/pubspec.yaml")).unwrap();
+        assert!(pubspec.contains("\nversion: 3.6.0+hotfix.2\n"));
+        // Nested indented `version:` keys must not be touched.
+        assert!(pubspec.contains("    version: ^1.0.0\n"));
+        let dart_ver = fs::read_to_string(root.join("dart/lib/src/version.dart")).unwrap();
+        assert!(dart_ver.contains("const String webuiSdkVersion = '3.6.0-hotfix.2';"));
+
+        // Re-running the same version must succeed idempotently (`Ok(true)`).
+        let idempotent = update_workspace(root, "3.6.0-hotfix.2").unwrap();
+        assert!(idempotent.iter().any(|p| p.ends_with("dart/pubspec.yaml")));
+        assert!(idempotent
+            .iter()
+            .any(|p| p.ends_with("dart/lib/src/version.dart")));
+
+        // Missing column-0 `version:` in pubspec must fail closed (`required: true`).
+        fs::write(root.join("dart/pubspec.yaml"), "name: microsoft_webui\n").unwrap();
+        assert!(update_workspace(root, "3.6.1").is_err());
     }
 
     #[test]
