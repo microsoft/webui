@@ -38,11 +38,13 @@ should depend on truthiness. Mixed attributes keep their static text.
 
 ### Missing Component Inputs During SSR
 
-When a parent binds a component attribute (`href="{{missingUrl}}"`) or property
-(`:items="{{missingItems}}"`) whose source does not resolve during SSR, the
-binding stays absent inside the component and shadows any outer state key with
-the same name. An explicit empty string (`""`) stays present and forwards as
-`""`.
+When a parent binds a forwarded whole-value component attribute
+(`href="{{missingUrl}}"`) or property (`:items="{{missingItems}}"`) whose
+source does not resolve during SSR, the binding stays absent inside the
+component and shadows any outer state key with the same name. An explicit empty
+string (`""`) stays present and forwards as `""`. Ordinary host-only attributes
+(`class`, `style`, `role`, and `data-*`) stay on the host element and do not
+enter or shadow component state.
 
 Component (`my-link.html`):
 ```html

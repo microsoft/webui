@@ -193,12 +193,14 @@ static HTML still has transfer, parsing, layout, paint, and memory costs.
    template uses `{{title}}`, the server must provide `{ "title": "..." }`.
    Missing text paths render empty. Whole-binding attributes are omitted for
    missing or `null` values; `""`, `0`, and `false` remain attribute values.
-   Mixed attributes retain their static text. When a parent explicitly binds a
-   component attribute (`href="{{missing}}"`) or property
+   Mixed attributes retain their static text. When a parent binds a forwarded
+   whole-value component attribute (`href="{{missing}}"`) or property
    (`:items="{{missing}}"`) whose source does not resolve during SSR, the
    binding stays absent inside the component (shadowing any colliding global
-   key) rather than forwarding `""`. A missing condition identifier is falsy,
-   so `path` is false and `!path` is true. No error is raised.
+   key) rather than forwarding `""`; ordinary host-only attributes (`class`,
+   `style`, `role`, and `data-*`) stay on the host. A missing condition
+   identifier is falsy, so `path` is false and `!path` is true. No error is
+   raised.
 2. **Derived state belongs in the template or the server.** Use expressions like
    `items.length` or `status == 'active'`. Compute complex values server-side.
 3. **The server is the source of truth for the initial render.** The client

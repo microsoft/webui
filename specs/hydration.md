@@ -259,8 +259,9 @@ attributes retain their static text. Omitting an attribute does not remove an
 element or change its compiled index. FAST attribute markers count compiled
 bindings, not the attributes emitted for a particular state. Component property
 collection remains independent of whether its host attribute is emitted: an
-unresolved parent host binding shadows outer state as absent rather than
-forwarding an empty string.
+unresolved forwarded whole-value host attribute or `:prop` input shadows outer
+state as absent rather than forwarding an empty string (ordinary host-only
+attributes such as `class`, `style`, `role`, and `data-*` remain on the host).
 
 Ordinary and conditional attribute bindings reconcile content attributes,
 not live form properties. SSR encodes carriage returns in whole-value
