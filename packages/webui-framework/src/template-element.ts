@@ -105,6 +105,9 @@ import type { ActivationOutcome } from './streaming-mode.js';
 import {
   createRepeatKeyState,
   clearRepeatKeyState,
+  findRootRepeat,
+  lastInstanceNode,
+  lastRepeatNode,
   seedHydratedRepeatKeys,
   syncRepeat,
   dotWalk,
@@ -435,15 +438,24 @@ function childNodesArray(parent: Node): Node[] {
   return result;
 }
 
-/** Snapshot the siblings strictly between two block range boundaries. */
-function rangeNodesArray(start: Node, end: Node | null): Node[] {
+/** Snapshot the siblings strictly between two block range boundaries, excluding descendant repeat items. */
+function rangeNodesArray(start: Node, end: Node | null, owner?: TemplateInstance): Node[] {
   const first = start.nextSibling;
   if (!first || first === end) return [];
+  const skip = !!owner && (owner.repeats.length > 0 || owner.conds.length > 0);
   const second = first.nextSibling;
-  if (second === end) return [first];
-  if (second?.nextSibling === end) return [first, second];
-  const result: Node[] = [first];
-  for (let node = second; node && node !== end; node = node.nextSibling) result.push(node);
+  if (!skip) {
+    if (second === end) return [first];
+    if (second?.nextSibling === end) return [first, second];
+  }
+  const result: Node[] = [];
+  for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
+    result.push(node);
+    if (skip && node.nodeType === 8 /* COMMENT_NODE */) {
+      const rep = findRootRepeat(owner, node);
+      if (rep) node = lastRepeatNode(rep) ?? node;
+    }
+  }
   return result;
 }
 
@@ -1296,7 +1308,6 @@ export class TemplateElement extends HTMLElement {
           keyState: keyPathRef !== undefined
             ? createRepeatKeyState(paths![keyPathRef])
             : undefined,
-          fixed: !hasRootStructuralSlot(this.$block(blockIndex, instance.fragment)),
         };
       }
     }
@@ -1434,7 +1445,7 @@ export class TemplateElement extends HTMLElement {
     for (const marker of staleMarkers) marker.parentNode?.removeChild(marker);
     if (rangeStart) {
       // The parent still holds this range's boundary markers.
-      instance.nodes = rangeNodesArray(rangeStart, rangeEnd);
+      instance.nodes = rangeNodesArray(rangeStart, rangeEnd, instance);
     }
 
     return instance;
@@ -1498,7 +1509,6 @@ export class TemplateElement extends HTMLElement {
         start: anchor,
         scope, owner: instance, instances, keyState,
         synced: hasCollectionState,
-        fixed: !hasRootStructuralSlot(blockMeta),
       };
       if (count) {
         if (!this.$ad && hasCollectionState && count !== items.length) {
@@ -1618,8 +1628,6 @@ export class TemplateElement extends HTMLElement {
       this.$changeStructure();
     } else if (c.instance) {
       const instance = c.instance;
-      const block = this.$block(c.blockIndex, c.owner.fragment);
-      const compactOwners = !!block && hasRootStructuralSlot(block);
       const first = instance.nodes[0] ?? null;
       const container = first?.parentNode as (ParentNode & Node) | null;
       if (first && container) {
@@ -1630,7 +1638,7 @@ export class TemplateElement extends HTMLElement {
       }
       this.$removeInstance(instance);
       c.instance = null;
-      this.$changeStructure(compactOwners ? c.owner : undefined);
+      this.$changeStructure();
     } else if (c.instance === undefined) {
       c.instance = null;
     }
@@ -1698,8 +1706,9 @@ export class TemplateElement extends HTMLElement {
     const context = container.nodeType === 1 ? container as Element : undefined;
     const staging = createStagingRoot(this.ownerDocument, bm, context);
     const inst = this.$wire(staging, bm, scope);
-    this.$updateInstance(inst, false);
+    // Snapshot own root nodes before initial updates expand nested repeats.
     inst.nodes = childNodesArray(staging);
+    this.$updateInstance(inst, false);
     if (inst.repeats.length || inst.conds.length) {
       replaceInstanceContainer(inst, staging, container);
     } else {
@@ -1740,24 +1749,28 @@ export class TemplateElement extends HTMLElement {
     }
   }
 
-  $changeStructure(current?: TemplateInstance): void {
-    for (; current; current = current.parent) compactNodeArray(current);
-  }
+  $changeStructure(): void {}
 
   $insertInstanceAfter(cursor: Node | null, container: ParentNode & Node, instance: TemplateInstance): Node | null {
     replaceInstanceContainer(instance, instance.container, container);
     const nodes = instance.nodes;
     if (nodes.length === 0) return cursor;
+    const first = nodes[0];
+    const last = lastInstanceNode(instance)!;
     const ref = cursor ? cursor.nextSibling : container.firstChild;
-    if (nodes[0] === ref) return nodes[nodes.length - 1];
+    if (first === ref) return last;
     const previous = activeBootstrapState;
     activeBootstrapState = this.$ds;
     try {
-      for (let i = 0; i < nodes.length; i++) container.insertBefore(nodes[i], ref);
+      for (let node: Node | null = first; node;) {
+        const next: Node | null = node === last ? null : node.nextSibling;
+        container.insertBefore(node, ref);
+        node = next;
+      }
     } finally {
       activeBootstrapState = previous;
     }
-    return nodes[nodes.length - 1];
+    return last;
   }
 }
 
@@ -2775,19 +2788,6 @@ function replaceInstanceContainer(
   });
 }
 
-function hasRootStructuralSlot(meta: TemplateBlockMeta | undefined): boolean {
-  // Index 0 is the section root. Nodes a nested block later inserts there
-  // can be missing from this block's node snapshot, so owners compact after
-  // removing it.
-  if (!meta) return true;
-  for (const binding of meta.c ?? EMPTY_ARR) if (binding[2][0] === 0) return true;
-  for (const binding of meta.r ?? EMPTY_ARR) if (binding[3][0] === 0) return true;
-  for (const binding of meta.tx ?? EMPTY_ARR) {
-    if (binding[2] === 1 && binding[0][0] === 0) return true;
-  }
-  return false;
-}
-
 function findSSRSlotRef(
   ssrParent: Node,
   meta: TemplateBlockMeta,
@@ -2882,19 +2882,4 @@ function swapOwnedRange(
     }
     instance = instance.parent;
   }
-}
-
-function compactNodeArray(instance: TemplateInstance): void {
-  const container = instance.container;
-  if (!container) return;
-  const nodes = instance.nodes;
-  let write = 0;
-  for (let read = 0; read < nodes.length; read++) {
-    const node = nodes[read];
-    if (node.parentNode === container) {
-      nodes[write] = node;
-      write++;
-    }
-  }
-  nodes.length = write;
 }

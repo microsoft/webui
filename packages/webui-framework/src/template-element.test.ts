@@ -2548,3 +2548,302 @@ describe('TemplateElement — WeakMap member cache and wide/nested dp descent', 
     }
   });
 });
+
+describe('TemplateElement — nested root structural block placement and movement', () => {
+  interface FakeNode {
+    nodeType: number;
+    data?: string;
+    label: string;
+    parentNode: FakeContainer | null;
+    nextSibling: FakeNode | null;
+    remove(): void;
+  }
+
+  class FakeContainer {
+    nodeType = 11;
+    childNodes: FakeNode[] = [];
+    existingMoves = 0;
+    newInserts = 0;
+
+    get firstChild(): FakeNode | null {
+      return this.childNodes[0] ?? null;
+    }
+
+    private relink(): void {
+      for (let i = 0; i < this.childNodes.length; i++) {
+        this.childNodes[i].parentNode = this;
+        this.childNodes[i].nextSibling = this.childNodes[i + 1] ?? null;
+      }
+    }
+
+    insertBefore(node: FakeNode, ref: FakeNode | null): FakeNode {
+      if (node.parentNode === this) {
+        this.existingMoves += 1;
+        const idx = this.childNodes.indexOf(node);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+      } else {
+        this.newInserts += 1;
+        node.parentNode?.removeChild(node);
+      }
+      const refIdx = ref ? this.childNodes.indexOf(ref) : -1;
+      if (refIdx >= 0) this.childNodes.splice(refIdx, 0, node);
+      else this.childNodes.push(node);
+      this.relink();
+      return node;
+    }
+
+    removeChild(node: FakeNode): FakeNode {
+      const idx = this.childNodes.indexOf(node);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      node.parentNode = null;
+      node.nextSibling = null;
+      this.relink();
+      return node;
+    }
+
+    labels(): string[] {
+      return this.childNodes.filter((n) => n.nodeType === 1).map((n) => n.label);
+    }
+  }
+
+  function fakeNode(nodeType: number, label: string, data?: string): FakeNode {
+    return {
+      nodeType,
+      data,
+      label,
+      parentNode: null,
+      nextSibling: null,
+      remove() {
+        this.parentNode?.removeChild(this);
+      },
+    };
+  }
+
+  test('$insertInstanceAfter moves all live nested root <for> children and returns the true tail node', () => {
+    const host = new TemplateElement();
+    const container = new FakeContainer();
+    const outerStart = fakeNode(8, 'wr-outer', 'wr');
+    const row0Head = fakeNode(1, 'R0');
+    const row0InnerStart = fakeNode(8, 'wr-r0', 'wr');
+    const c0 = fakeNode(1, 'C0');
+    const c1 = fakeNode(1, 'C1');
+    const row1Head = fakeNode(1, 'R1');
+    const row1InnerStart = fakeNode(8, 'wr-r1', 'wr');
+    const d0 = fakeNode(1, 'D0');
+
+    for (const n of [outerStart, row0Head, row0InnerStart, c0, c1, row1Head, row1InnerStart, d0]) {
+      container.insertBefore(n, null);
+    }
+
+    const emptyMeta: TemplateBlockMeta = { h: '' };
+    const mk = (node: FakeNode): TemplateInstance => ({
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [node as unknown as Node], targets: [], conds: [], repeats: [],
+    });
+    const row0: TemplateInstance = {
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [row0Head as unknown as Node, row0InnerStart as unknown as Node],
+      targets: [], conds: [], repeats: [],
+    };
+    row0.repeats.push({
+      collection: 'items', itemVar: 'item', blockIndex: 1,
+      container: container as unknown as ParentNode & Node,
+      start: row0InnerStart as unknown as Comment,
+      owner: row0, instances: [mk(c0), mk(c1)], synced: true,
+    });
+    const row1: TemplateInstance = {
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [row1Head as unknown as Node, row1InnerStart as unknown as Node],
+      targets: [], conds: [], repeats: [],
+    };
+    row1.repeats.push({
+      collection: 'items', itemVar: 'item', blockIndex: 1,
+      container: container as unknown as ParentNode & Node,
+      start: row1InnerStart as unknown as Comment,
+      owner: row1, instances: [mk(d0)], synced: true,
+    });
+
+    // Stationary row0 right after outerStart: 0 moves and cursor must advance to C1 (not wr-r0).
+    container.existingMoves = 0;
+    const cursor0 = host.$insertInstanceAfter(
+      outerStart as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row0,
+    );
+    assert.equal(cursor0, c1 as unknown as Node, 'cursor must land on true last nested child C1');
+    const cursor1 = host.$insertInstanceAfter(
+      cursor0,
+      container as unknown as ParentNode & Node,
+      row1,
+    );
+    assert.equal(cursor1, d0 as unknown as Node, 'cursor must land on true last nested child D0');
+    assert.equal(container.existingMoves, 0, 'stationary rows must cause 0 insertBefore moves');
+
+    // Swap order to [row1, row0]: moving row1 before row0 carries D0; row0 stays untouched.
+    const movedCursor1 = host.$insertInstanceAfter(
+      outerStart as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row1,
+    );
+    assert.equal(movedCursor1, d0 as unknown as Node);
+    const movedCursor0 = host.$insertInstanceAfter(
+      movedCursor1,
+      container as unknown as ParentNode & Node,
+      row0,
+    );
+    assert.equal(movedCursor0, c1 as unknown as Node);
+    assert.deepEqual(container.labels(), ['R1', 'D0', 'R0', 'C0', 'C1']);
+
+    // Move row0 back to front: must carry both C0 and C1 even though row0.nodes only holds [R0, wr-r0].
+    const backCursor0 = host.$insertInstanceAfter(
+      outerStart as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row0,
+    );
+    assert.equal(backCursor0, c1 as unknown as Node);
+    assert.deepEqual(container.labels(), ['R0', 'C0', 'C1', 'R1', 'D0']);
+  });
+
+  test('$insertInstanceAfter walks through nested <if> -> <for> and sibling root <for>s', () => {
+    const host = new TemplateElement();
+    const container = new FakeContainer();
+    const outerStart = fakeNode(8, 'wr-outer', 'wr');
+    const r0Head = fakeNode(1, 'R0');
+    const r0ForA = fakeNode(8, 'wr-a', 'wr');
+    const a0 = fakeNode(1, 'A0');
+    const a1 = fakeNode(1, 'A1');
+    const r0CondForB = fakeNode(8, 'wr-b', 'wr');
+    const b0 = fakeNode(1, 'B0');
+    const b1 = fakeNode(1, 'B1');
+    const r1Head = fakeNode(1, 'R1');
+
+    for (const n of [outerStart, r0Head, r0ForA, a0, a1, r0CondForB, b0, b1, r1Head]) {
+      container.insertBefore(n, null);
+    }
+
+    const emptyMeta: TemplateBlockMeta = { h: '' };
+    const mk = (node: FakeNode): TemplateInstance => ({
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [node as unknown as Node], targets: [], conds: [], repeats: [],
+    });
+    const row0: TemplateInstance = {
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [r0Head as unknown as Node, r0ForA as unknown as Node, r0CondForB as unknown as Node],
+      targets: [], conds: [], repeats: [],
+    };
+    const condInst: TemplateInstance = {
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      parent: row0,
+      nodes: [r0CondForB as unknown as Node], targets: [], conds: [], repeats: [],
+    };
+    condInst.repeats.push({
+      collection: 'bs', itemVar: 'b', blockIndex: 2,
+      container: container as unknown as ParentNode & Node,
+      start: r0CondForB as unknown as Comment,
+      owner: condInst, instances: [mk(b0), mk(b1)], synced: true,
+    });
+    row0.repeats.push({
+      collection: 'as', itemVar: 'a', blockIndex: 1,
+      container: container as unknown as ParentNode & Node,
+      start: r0ForA as unknown as Comment,
+      owner: row0, instances: [mk(a0), mk(a1)], synced: true,
+    });
+    row0.conds.push({
+      condition: [() => true, []], blockIndex: 3, anchor: null, owner: row0, instance: condInst,
+    });
+    const row1 = mk(r1Head);
+
+    const c1 = host.$insertInstanceAfter(
+      outerStart as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row1,
+    );
+    assert.equal(c1, r1Head as unknown as Node);
+    assert.deepEqual(container.labels(), ['R1', 'R0', 'A0', 'A1', 'B0', 'B1']);
+
+    const c0 = host.$insertInstanceAfter(
+      outerStart as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row0,
+    );
+    assert.equal(c0, b1 as unknown as Node);
+    assert.deepEqual(container.labels(), ['R0', 'A0', 'A1', 'B0', 'B1', 'R1']);
+  });
+
+  test('$hydrate excludes descendant root <for> items from owner.nodes and keeps <if><for> teardown clean', () => {
+    // Build an SSR tree:
+    // <!--wi--><span R0></span><!--wc--><!--wr--><!--wi--><em X0></em><!--wi--><em X1></em><!--/wr--><!--/wc--><!--/wr-->
+    const container = new FakeContainer();
+    const outerWi = fakeNode(8, 'outer-wi', 'wi');
+    const r0Span = Object.assign(fakeNode(1, 'R0'), { localName: 'span', firstChild: null, childNodes: [] });
+    const condStart = fakeNode(8, 'wc', 'wc');
+    const innerWr = fakeNode(8, 'inner-wr', 'wr');
+    const innerWi0 = fakeNode(8, 'wi0', 'wi');
+    const x0Em = Object.assign(fakeNode(1, 'X0'), { localName: 'em', firstChild: null, childNodes: [] });
+    const innerWi1 = fakeNode(8, 'wi1', 'wi');
+    const x1Em = Object.assign(fakeNode(1, 'X1'), { localName: 'em', firstChild: null, childNodes: [] });
+    const innerEnd = fakeNode(8, '/wr', '/wr');
+    const condEnd = fakeNode(8, '/wc', '/wc');
+    const outerEnd = fakeNode(8, 'outer-/wr', '/wr');
+
+    for (const n of [
+      outerWi, r0Span, condStart, innerWr, innerWi0, x0Em, innerWi1, x1Em, innerEnd, condEnd, outerEnd,
+    ]) {
+      container.insertBefore(n, null);
+    }
+
+    const leafBlock: TemplateBlockMeta = { h: '<em></em>', l: [2, 0] };
+    const condBlock: TemplateBlockMeta = {
+      h: '',
+      l: [0],
+      r: [[1, 'x', 0, [0, 0]]],
+    };
+    const rowBlock: TemplateBlockMeta = {
+      h: '<span></span>',
+      l: [2, 0],
+      c: [[[() => true, [0]], 1, [0, 1]]],
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      l: [0],
+      p: ['show', 'xs'],
+      b: [leafBlock, condBlock, rowBlock],
+    };
+
+    const host = Object.assign(new TemplateElement(), { show: true, xs: ['x0', 'x1'] });
+    Object.defineProperty(host, '$meta', { value: meta });
+
+    const hydrate = host as unknown as {
+      $hydrate(
+        ssrRoot: Node,
+        blockMeta: TemplateBlockMeta,
+        scope?: unknown,
+        rangeStart?: Node,
+        rangeEnd?: Node | null,
+      ): TemplateInstance;
+    };
+    const rowInst = hydrate.$hydrate(
+      container as unknown as Node,
+      rowBlock,
+      undefined,
+      outerWi as unknown as Node,
+      outerEnd as unknown as Node,
+    );
+
+    // owner.nodes and condInst.nodes must hold ONLY their own root nodes (not X0/X1).
+    const condInst = rowInst.conds[0].instance!;
+    assert.ok(condInst);
+    assert.deepEqual(condInst.nodes, [innerWr as unknown as Node]);
+    assert.deepEqual(rowInst.nodes, [r0Span as unknown as Node, innerWr as unknown as Node]);
+    assert.equal(condInst.repeats[0].instances.length, 2);
+
+    // Removing the outer row must still remove R0, innerWr, X0, AND X1 cleanly.
+    host.$removeInstance(rowInst);
+    assert.deepEqual(container.labels(), []);
+    assert.deepEqual(
+      container.childNodes.map((n) => n.label),
+      ['outer-wi', 'outer-/wr'],
+    );
+  });
+});

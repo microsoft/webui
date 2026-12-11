@@ -80,6 +80,48 @@ function setItemScope(instance: TemplateInstance, item: unknown, partial?: boole
   instance.scope.partial = partial;
 }
 
+function lastNonEmpty(items: readonly TemplateInstance[], count: number): TemplateInstance | undefined {
+  while (count > 0) if (items[--count].nodes.length) return items[count];
+  return undefined;
+}
+
+/** Return the root-container repeat owning `start`, descending only through active root conditionals. */
+export function findRootRepeat(root: TemplateInstance, start: Node): RepeatBinding | undefined {
+  const container = root.container;
+  let cur: TemplateInstance | undefined = root;
+  let stack: TemplateInstance[] | undefined;
+  while (cur) {
+    for (const rep of cur.repeats) if (rep.start === start) return rep;
+    for (const cond of cur.conds) {
+      if (cond.instance?.container === container) (stack ??= []).push(cond.instance);
+    }
+    cur = stack?.pop();
+  }
+  return undefined;
+}
+
+/** Return the last live DOM node owned by `instance` in its container, or `null` if empty. */
+export function lastInstanceNode(instance: TemplateInstance): Node | null {
+  let cur: TemplateInstance | undefined = instance;
+  let last: Node | null = null;
+  while (cur) {
+    const nodes = cur.nodes;
+    if (!nodes.length) return last;
+    last = nodes[nodes.length - 1];
+    if (last.nodeType !== 8 /* COMMENT_NODE */) return last;
+    const rep = findRootRepeat(cur, last);
+    if (!rep) return last;
+    cur = lastNonEmpty(rep.instances, rep.instances.length);
+  }
+  return last;
+}
+
+/** Return the last live DOM node in `rep.instances[0..count - 1]`, or `rep.start`. */
+export function lastRepeatNode(rep: RepeatBinding, count = rep.instances.length): Node | null {
+  const inst = lastNonEmpty(rep.instances, count);
+  return inst ? lastInstanceNode(inst) : rep.start;
+}
+
 function syncPositional(
   host: RepeatHost,
   rep: RepeatBinding,
@@ -112,21 +154,17 @@ function syncPositional(
     host.$removeInstance(instances[i]);
   }
   instances.length = nextCount;
-  const removed = oldLength > reuseCount;
 
-  let cursor: Node | null = rep.start;
-  const placed = rep.fixed ? reuseCount : 0;
-  if (placed) {
-    const nodes = instances[placed - 1].nodes;
-    cursor = nodes[nodes.length - 1] ?? cursor;
-  }
-  for (let i = placed; i < instances.length; i += 1) {
-    cursor = host.$insertInstanceAfter(cursor, container, instances[i]);
+  if (nextCount > reuseCount) {
+    let cursor = lastRepeatNode(rep, reuseCount);
+    for (let i = reuseCount; i < nextCount; i += 1) {
+      cursor = host.$insertInstanceAfter(cursor, container, instances[i]);
+    }
   }
   for (let i = 0; i < reuseCount; i += 1) {
     host.$updateInstance(instances[i], rep.partial || undefined);
   }
-  if (created || removed) host.$changeStructure(removed ? rep.owner : undefined);
+  if (created || oldLength > reuseCount) host.$changeStructure();
 }
 
 function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 | 1 | 2 {
@@ -240,7 +278,7 @@ function reconcileByKey(
 
   instances.length = nextCount;
   commitKeyIdentity(state);
-  if (created || removed) host.$changeStructure(removed ? rep.owner : undefined);
+  if (created || removed) host.$changeStructure();
 }
 
 function syncKeyed(

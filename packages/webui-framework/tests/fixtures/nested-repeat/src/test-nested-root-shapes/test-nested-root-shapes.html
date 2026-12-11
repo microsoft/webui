@@ -1,0 +1,37 @@
+<template shadowrootmode="open">
+<div class="if-for-box">
+  <for each="row in ifForRows">
+    <span class="if-for-head" key="{{row.id}}">{{row.id}}</span>
+    <if condition="row.show">
+      <for each="x in row.xs">
+        <em class="if-for-item" key="{{x.id}}">{{x.v}}</em>
+      </for>
+    </if>
+  </for>
+</div>
+<div class="if-end-box">
+  <for each="row in ifEndRows">
+    <span class="if-end-head" key="{{row.id}}">{{row.id}}</span>
+    <if condition="row.flag"><b class="if-end-tag">{{row.tag}}</b></if>
+  </for>
+</div>
+<div class="raw-end-box">
+  <for each="row in rawEndRows">
+    <span class="raw-end-head" key="{{row.id}}">{{row.id}}</span>
+    {{{row.html}}}
+  </for>
+</div>
+<div class="sibling-for-box">
+  <for each="row in siblingForRows">
+    <span class="sib-head" key="{{row.id}}">{{row.id}}</span>
+    <for each="a in row.as"><i class="sib-a" key="{{a.id}}">{{a.v}}</i></for>
+    <for each="b in row.bs"><b class="sib-b" key="{{b.id}}">{{b.v}}</b></for>
+  </for>
+</div>
+<div class="recursive-root-box">
+  <for id="flat-node" each="node in flatTree">
+    <span class="rnode" key="{{node.id}}">{{node.label}}</span>
+    <for id="flat-node" each="node in node.children" />
+  </for>
+</div>
+</template>

@@ -128,8 +128,6 @@ export interface RepeatBinding {
   owner: TemplateInstance;
   instances: TemplateInstance[];
   keyState?: RepeatKeyState;
-  /** Compiled row topology has no top-level structural or raw-HTML ranges. */
-  fixed?: boolean;
   /** Set to true once the collection has been explicitly set by client code. */
   synced?: boolean;
   /** True while reconciling a partial SSR bootstrap collection. */
@@ -155,6 +153,6 @@ export interface RepeatHost {
   ): TemplateInstance | null;
   $updateInstance(instance: TemplateInstance, requireKnownState?: boolean): void;
   $removeInstance(instance: TemplateInstance): void;
-  $changeStructure(removedFrom?: TemplateInstance): void;
+  $changeStructure(): void;
   $insertInstanceAfter(cursor: Node | null, container: ParentNode & Node, instance: TemplateInstance): Node | null;
 }

@@ -6,7 +6,7 @@
  * `@microsoft/webui-framework/virtual/*`.
  */
 
-import { dotWalk } from '../element/diff.js';
+import { dotWalk, lastInstanceNode } from '../element/diff.js';
 import type { RepeatKey, TemplateInstance } from '../element/types.js';
 import { getTemplateFragment } from '../template-content.js';
 import type { PathSpec, TemplateBlockMeta, TemplateMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
@@ -154,16 +154,24 @@ export function moveInstanceAfter(
 ): Node | null {
   const nodes = instance.nodes;
   if (!nodes.length) return cursor;
+  const first = nodes[0];
+  const last = lastInstanceNode(instance)!;
   const ref = cursor ? cursor.nextSibling : container.firstChild;
-  if (nodes[0] !== ref || nodes[0].parentNode !== container) {
-    for (const n of nodes) moveNodeBefore(container, n, ref);
+  if (first !== ref || first.parentNode !== container) {
+    for (let node: Node | null = first; node;) {
+      const next: Node | null = node === last ? null : node.nextSibling;
+      moveNodeBefore(container, node, ref);
+      node = next;
+    }
   }
-  return nodes[nodes.length - 1];
+  return last;
 }
 
 export function firstRowElement(instance: TemplateInstance): Element | null {
-  for (const n of instance.nodes) if (n.nodeType === 1) return n as Element;
-  return null;
+  let node: Node | null = instance.nodes[0] ?? null;
+  const end = lastInstanceNode(instance);
+  while (node && node.nodeType !== 1) node = node === end ? null : node.nextSibling;
+  return node as Element | null;
 }
 
 export function extractItemKey(

@@ -8,6 +8,9 @@ import {
   createRepeatKeyState,
   clearRepeatKeyState,
   dotWalk,
+  findRootRepeat,
+  lastInstanceNode,
+  lastRepeatNode,
   seedHydratedRepeatKeys,
   syncRepeat,
 } from './diff.js';
@@ -179,7 +182,6 @@ describe('syncRepeat', () => {
     const items = [{ id: 'a', value: 1 }, { id: 'b', value: 2 }];
     const instances = items.map(itemInstance);
     const repeat = keyedRepeatBinding(items, instances, 'id', ['a', 'b']);
-    repeat.fixed = true;
     const updated: TemplateInstance[] = [];
     const inserted: TemplateInstance[] = [];
     const host = repeatHost(items, [], updated, [], inserted);
@@ -233,7 +235,7 @@ describe('syncRepeat', () => {
     assert.deepEqual(created, []);
     assert.deepEqual(updated, oldInstances.slice(0, 2));
     assert.deepEqual(removed, [oldInstances[2]]);
-    assert.deepEqual(inserted, oldInstances.slice(0, 2));
+    assert.deepEqual(inserted, []);
     assert.equal(repeat.instances.length, 2);
     assert.equal(repeat.instances[0], oldInstances[0]);
     assert.equal(repeat.instances[1], oldInstances[1]);
@@ -265,7 +267,7 @@ describe('syncRepeat', () => {
     assert.equal(repeat.instances.length, 3);
     assert.equal(repeat.instances[0], firstInstance);
     assert.deepEqual(repeat.instances.slice(1), created);
-    assert.deepEqual(inserted, repeat.instances);
+    assert.deepEqual(inserted, created);
     assert.equal(created[0].scope?.value, newItems[1]);
     assert.equal(created[1].scope?.value, newItems[2]);
   });
@@ -437,5 +439,447 @@ describe('syncRepeat', () => {
     seedHydratedRepeatKeys(repeat, items);
 
     assert.deepEqual(repeat.keyState.keys, []);
+  });
+});
+
+interface LinkedNode {
+  nodeType: number;
+  label: string;
+  parentNode: LinkedContainer | null;
+  nextSibling: LinkedNode | null;
+}
+
+class LinkedContainer {
+  childNodes: LinkedNode[] = [];
+  existingMoves = 0;
+  newInserts = 0;
+
+  get firstChild(): LinkedNode | null {
+    return this.childNodes[0] ?? null;
+  }
+
+  private relink(): void {
+    for (let i = 0; i < this.childNodes.length; i++) {
+      this.childNodes[i].parentNode = this;
+      this.childNodes[i].nextSibling = this.childNodes[i + 1] ?? null;
+    }
+  }
+
+  insertBefore(node: LinkedNode, ref: LinkedNode | null): LinkedNode {
+    if (node.parentNode === this) {
+      this.existingMoves += 1;
+      const oldIdx = this.childNodes.indexOf(node);
+      if (oldIdx >= 0) this.childNodes.splice(oldIdx, 1);
+    } else {
+      this.newInserts += 1;
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }
+    const idx = ref ? this.childNodes.indexOf(ref) : -1;
+    if (idx >= 0) this.childNodes.splice(idx, 0, node);
+    else this.childNodes.push(node);
+    this.relink();
+    return node;
+  }
+
+  removeChild(node: LinkedNode): LinkedNode {
+    const idx = this.childNodes.indexOf(node);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    node.parentNode = null;
+    node.nextSibling = null;
+    this.relink();
+    return node;
+  }
+
+  labels(): string[] {
+    return this.childNodes.filter((n) => n.nodeType === 1).map((n) => n.label);
+  }
+}
+
+function makeLinkedNode(nodeType: number, label: string): LinkedNode {
+  return { nodeType, label, parentNode: null, nextSibling: null };
+}
+
+describe('syncRepeat nested root <for> reconciliation', () => {
+  test('positional and keyed outer repeats do zero existing-node moves when row 0 ends in a growing nested <for>', () => {
+    for (const keyed of [false, true]) {
+      const container = new LinkedContainer();
+      const outerStart = makeLinkedNode(8, 'wr-outer');
+      container.insertBefore(outerStart, null);
+
+      type ChildItem = { id: string; text: string };
+      type RowItem = { id: string; title: string; children: ChildItem[] };
+      let rows: RowItem[] = [
+        { id: 'r0', title: 'R0', children: [{ id: 'c0', text: 'C0' }] },
+        { id: 'r1', title: 'R1', children: [{ id: 'd0', text: 'D0' }] },
+        { id: 'r2', title: 'R2', children: [{ id: 'e0', text: 'E0' }] },
+      ];
+
+      let insertCalls = 0;
+      const host: RepeatHost = {
+        $resolveValue: (path, scope) => (
+          path === 'rows'
+            ? rows
+            : (scope?.value as RowItem).children
+        ),
+        $hasStateRoot: () => true,
+        $createBlockInstance: (blockIndex, scope, parent, targetContainer) => {
+          const staging = new LinkedContainer();
+          const inst: TemplateInstance = {
+            meta: { h: '' },
+            scope,
+            parent,
+            container: staging as unknown as ParentNode & Node,
+            nodes: [],
+            targets: [],
+            conds: [],
+            repeats: [],
+          };
+          if (blockIndex === 0) {
+            const row = scope!.value as RowItem;
+            const head = makeLinkedNode(1, row.title);
+            const innerStart = makeLinkedNode(8, `wr-${row.id}`);
+            staging.insertBefore(head, null);
+            staging.insertBefore(innerStart, null);
+            inst.nodes = [head as unknown as Node, innerStart as unknown as Node];
+            const innerRep: RepeatBinding = {
+              collection: 'children',
+              itemVar: 'child',
+              blockIndex: 1,
+              container: staging as unknown as ParentNode & Node,
+              start: innerStart as unknown as Comment,
+              scope,
+              owner: inst,
+              instances: [],
+              synced: true,
+              keyState: keyed ? createRepeatKeyState('id') : undefined,
+            };
+            inst.repeats.push(innerRep);
+            syncRepeat(host, innerRep);
+            innerRep.container = targetContainer;
+            inst.container = targetContainer;
+          } else {
+            const child = scope!.value as ChildItem;
+            const el = makeLinkedNode(1, child.text);
+            staging.insertBefore(el, null);
+            inst.nodes = [el as unknown as Node];
+            inst.container = targetContainer;
+          }
+          return inst;
+        },
+        $updateInstance: (inst) => {
+          for (const rep of inst.repeats) syncRepeat(host, rep);
+        },
+        $removeInstance: (inst) => {
+          for (const rep of inst.repeats) {
+            for (const child of rep.instances) host.$removeInstance(child);
+            rep.instances.length = 0;
+          }
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+        $changeStructure: () => {},
+        $insertInstanceAfter: (cursor, target, inst) => {
+          insertCalls += 1;
+          if (!inst.nodes.length) return cursor;
+          const c = target as unknown as LinkedContainer;
+          const cur = cursor as unknown as LinkedNode | null;
+          const first = inst.nodes[0] as unknown as LinkedNode;
+          let last = inst.nodes[inst.nodes.length - 1] as unknown as LinkedNode;
+          if (last.nodeType === 8) {
+            const rep = inst.repeats.find((r) => (r.start as unknown as LinkedNode) === last);
+            const lastChild = rep?.instances[rep.instances.length - 1];
+            if (lastChild?.nodes.length) {
+              last = lastChild.nodes[lastChild.nodes.length - 1] as unknown as LinkedNode;
+            }
+          }
+          const ref = cur ? cur.nextSibling : c.firstChild;
+          if (first === ref) return last as unknown as Node;
+          for (let node: LinkedNode | null = first; node;) {
+            const next: LinkedNode | null = node === last ? null : node.nextSibling;
+            c.insertBefore(node, ref);
+            node = next;
+          }
+          return last as unknown as Node;
+        },
+      };
+
+      const outerRep: RepeatBinding = {
+        collection: 'rows',
+        itemVar: 'row',
+        blockIndex: 0,
+        container: container as unknown as ParentNode & Node,
+        start: outerStart as unknown as Comment,
+        owner: emptyInstance(),
+        instances: [],
+        synced: true,
+        keyState: keyed ? createRepeatKeyState('id') : undefined,
+      };
+
+      syncRepeat(host, outerRep);
+      assert.deepEqual(container.labels(), ['R0', 'C0', 'R1', 'D0', 'R2', 'E0']);
+
+      // Reset counters; now grow row 0 across 4 consecutive updates (only 1 new child inserted per step).
+      container.existingMoves = 0;
+      container.newInserts = 0;
+      insertCalls = 0;
+      for (let step = 1; step <= 4; step++) {
+        rows = [
+          {
+            id: 'r0',
+            title: 'R0',
+            children: Array.from({ length: step + 1 }, (_, i) => ({ id: `c${i}`, text: `C${i}` })),
+          },
+          rows[1],
+          rows[2],
+        ];
+        syncRepeat(host, outerRep);
+        assert.deepEqual(
+          container.labels(),
+          ['R0', ...Array.from({ length: step + 1 }, (_, i) => `C${i}`), 'R1', 'D0', 'R2', 'E0'],
+          `DOM order must stay exact on step ${step} (keyed=${keyed})`,
+        );
+      }
+      assert.equal(
+        insertCalls,
+        4,
+        `only the 4 newly created inner children should call $insertInstanceAfter (keyed=${keyed})`,
+      );
+      assert.equal(
+        container.existingMoves,
+        0,
+        `expected 0 existing-node moves during nested growth (keyed=${keyed})`,
+      );
+
+      // Shrink row 0's nested list to 0, re-grow, then append a new outer tail row r3
+      rows = [
+        { id: 'r0', title: 'R0', children: [] },
+        rows[1],
+        rows[2],
+      ];
+      syncRepeat(host, outerRep);
+      assert.deepEqual(container.labels(), ['R0', 'R1', 'D0', 'R2', 'E0']);
+
+      rows = [
+        { id: 'r0', title: 'R0', children: [{ id: 'c9', text: 'C9' }] },
+        rows[1],
+        { id: 'r2', title: 'R2', children: [{ id: 'e0', text: 'E0' }, { id: 'e1', text: 'E1' }] },
+        { id: 'r3', title: 'R3', children: [{ id: 'f0', text: 'F0' }] },
+      ];
+      syncRepeat(host, outerRep);
+      assert.deepEqual(
+        container.labels(),
+        ['R0', 'C9', 'R1', 'D0', 'R2', 'E0', 'E1', 'R3', 'F0'],
+        `appending tail row after last row's nested repeat grew must land at the true end (keyed=${keyed})`,
+      );
+      assert.equal(
+        container.existingMoves,
+        0,
+        `shrinking, re-growing, and appending tail row must move 0 existing nodes (keyed=${keyed})`,
+      );
+    }
+  });
+
+  test('keyed outer reorder moves grown nested root <for> children with their row', () => {
+    const container = new LinkedContainer();
+    const outerStart = makeLinkedNode(8, 'wr-outer');
+    container.insertBefore(outerStart, null);
+
+    type RowItem = { id: string; children: Array<{ id: string; text: string }> };
+    let rows: RowItem[] = [
+      { id: 'r0', children: [{ id: 'a0', text: 'A0' }] },
+      { id: 'r1', children: [{ id: 'b0', text: 'B0' }] },
+    ];
+
+    const host: RepeatHost = {
+      $resolveValue: (path, scope) => (
+        path === 'rows' ? rows : (scope?.value as RowItem).children
+      ),
+      $hasStateRoot: () => true,
+      $createBlockInstance: (blockIndex, scope, parent, targetContainer) => {
+        const staging = new LinkedContainer();
+        const inst: TemplateInstance = {
+          meta: { h: '' },
+          scope,
+          parent,
+          container: staging as unknown as ParentNode & Node,
+          nodes: [],
+          targets: [],
+          conds: [],
+          repeats: [],
+        };
+        if (blockIndex === 0) {
+          const row = scope!.value as RowItem;
+          const head = makeLinkedNode(1, row.id.toUpperCase());
+          const innerStart = makeLinkedNode(8, `wr-${row.id}`);
+          staging.insertBefore(head, null);
+          staging.insertBefore(innerStart, null);
+          inst.nodes = [head as unknown as Node, innerStart as unknown as Node];
+          const innerRep: RepeatBinding = {
+            collection: 'children',
+            itemVar: 'child',
+            blockIndex: 1,
+            container: staging as unknown as ParentNode & Node,
+            start: innerStart as unknown as Comment,
+            scope,
+            owner: inst,
+            instances: [],
+            synced: true,
+            keyState: createRepeatKeyState('id'),
+          };
+          inst.repeats.push(innerRep);
+          syncRepeat(host, innerRep);
+          innerRep.container = targetContainer;
+          inst.container = targetContainer;
+        } else {
+          const child = scope!.value as { id: string; text: string };
+          const el = makeLinkedNode(1, child.text);
+          staging.insertBefore(el, null);
+          inst.nodes = [el as unknown as Node];
+          inst.container = targetContainer;
+        }
+        return inst;
+      },
+      $updateInstance: (inst) => {
+        for (const rep of inst.repeats) syncRepeat(host, rep);
+      },
+      $removeInstance: (inst) => {
+        for (const rep of inst.repeats) {
+          for (const child of rep.instances) host.$removeInstance(child);
+          rep.instances.length = 0;
+        }
+        for (const n of inst.nodes) {
+          const ln = n as unknown as LinkedNode;
+          ln.parentNode?.removeChild(ln);
+        }
+      },
+      $changeStructure: () => {},
+      $insertInstanceAfter: (cursor, target, inst) => {
+        if (!inst.nodes.length) return cursor;
+        const c = target as unknown as LinkedContainer;
+        const cur = cursor as unknown as LinkedNode | null;
+        const first = inst.nodes[0] as unknown as LinkedNode;
+        const last = lastInstanceNode(inst) as unknown as LinkedNode;
+        const ref = cur ? cur.nextSibling : c.firstChild;
+        if (first === ref) return last as unknown as Node;
+        for (let node: LinkedNode | null = first; node;) {
+          const next: LinkedNode | null = node === last ? null : node.nextSibling;
+          c.insertBefore(node, ref);
+          node = next;
+        }
+        return last as unknown as Node;
+      },
+    };
+
+    const outerRep: RepeatBinding = {
+      collection: 'rows',
+      itemVar: 'row',
+      blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: outerStart as unknown as Comment,
+      owner: emptyInstance(),
+      instances: [],
+      synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+
+    syncRepeat(host, outerRep);
+    assert.deepEqual(container.labels(), ['R0', 'A0', 'R1', 'B0']);
+
+    // Grow row 0 and reverse its inner items.
+    rows = [
+      { id: 'r0', children: [{ id: 'a0', text: 'A0' }, { id: 'a1', text: 'A1' }, { id: 'a2', text: 'A2' }] },
+      rows[1],
+    ];
+    syncRepeat(host, outerRep);
+    rows = [
+      { id: 'r0', children: [{ id: 'a2', text: 'A2' }, { id: 'a0', text: 'A0' }, { id: 'a1', text: 'A1' }] },
+      rows[1],
+    ];
+    syncRepeat(host, outerRep);
+    assert.deepEqual(container.labels(), ['R0', 'A2', 'A0', 'A1', 'R1', 'B0']);
+
+    // Swap keyed outer rows to [r1, r0] — only r1's 3 nodes move; r0 stays intact with A2, A0, A1.
+    container.existingMoves = 0;
+    rows = [rows[1], rows[0]];
+    syncRepeat(host, outerRep);
+    assert.deepEqual(container.labels(), ['R1', 'B0', 'R0', 'A2', 'A0', 'A1']);
+    assert.equal(container.existingMoves, 3, 'only R1 (head, wr-r1, B0) should move; stationary R0 stays put');
+
+    // Swap back to [r0, r1] — R0 carries A2, A0, A1 in their live reordered order.
+    container.existingMoves = 0;
+    rows = [rows[1], rows[0]];
+    syncRepeat(host, outerRep);
+    assert.deepEqual(container.labels(), ['R0', 'A2', 'A0', 'A1', 'R1', 'B0']);
+    assert.equal(container.existingMoves, 5, 'R0 (head, wr-r0, A2, A0, A1) moves together; R1 stays put');
+  });
+
+  test('lastInstanceNode, lastRepeatNode, and findRootRepeat handle deep chains, empty items, raw comments, and sibling repeats', () => {
+    const container = {} as ParentNode & Node;
+    const otherContainer = {} as ParentNode & Node;
+    const mkInst = (nodes: LinkedNode[], c = container): TemplateInstance => ({
+      meta: { h: '' },
+      container: c,
+      nodes: nodes as unknown as Node[],
+      targets: [],
+      conds: [],
+      repeats: [],
+    });
+
+    // Empty instance -> null.
+    assert.equal(lastInstanceNode(mkInst([])), null);
+
+    // Non-repeat trailing comment (e.g. raw HTML <!--/w0--> or hidden <if> anchor) returns itself.
+    const rawEnd = makeLinkedNode(8, '/w0');
+    assert.equal(lastInstanceNode(mkInst([makeLinkedNode(1, 'head'), rawEnd])), rawEnd as unknown as Node);
+
+    // Sibling root repeats: repA has items, trailing repB is empty -> must return repB.start.
+    const wrA = makeLinkedNode(8, 'wrA');
+    const wrB = makeLinkedNode(8, 'wrB');
+    const aEl = makeLinkedNode(1, 'A');
+    const row = mkInst([wrA, wrB]);
+    const repA: RepeatBinding = {
+      collection: 'as', itemVar: 'a', blockIndex: 0, container,
+      start: wrA as unknown as Comment, owner: row, instances: [mkInst([aEl])],
+    };
+    const repB: RepeatBinding = {
+      collection: 'bs', itemVar: 'b', blockIndex: 1, container,
+      start: wrB as unknown as Comment, owner: row, instances: [],
+    };
+    row.repeats.push(repA, repB);
+    assert.equal(lastInstanceNode(row), wrB as unknown as Node);
+
+    // Populate repB with a 3-level deep chain ending in an active <if> -> <for> plus trailing empty row.
+    const wrDeep = makeLinkedNode(8, 'wrDeep');
+    const leaf = makeLinkedNode(1, 'LEAF');
+    const condChild = mkInst([wrDeep]);
+    const repDeep: RepeatBinding = {
+      collection: 'deep', itemVar: 'd', blockIndex: 2, container,
+      start: wrDeep as unknown as Comment, owner: condChild,
+      instances: [mkInst([leaf]), mkInst([])],
+    };
+    condChild.repeats.push(repDeep);
+    const bItem = mkInst([wrDeep]);
+    bItem.conds.push({
+      condition: [() => true, []], blockIndex: 3, anchor: null, owner: bItem, instance: condChild,
+    });
+    // Also add a wrapped non-root <if> with another container to confirm findRootRepeat skips it.
+    const wrappedComment = makeLinkedNode(8, 'wrWrapped');
+    const wrappedCond = mkInst([wrappedComment], otherContainer);
+    wrappedCond.repeats.push({
+      collection: 'w', itemVar: 'w', blockIndex: 4, container: otherContainer,
+      start: wrappedComment as unknown as Comment, owner: wrappedCond, instances: [],
+    });
+    bItem.conds.push({
+      condition: [() => true, []], blockIndex: 5, anchor: null, owner: bItem, instance: wrappedCond,
+    });
+    repB.instances.push(bItem, mkInst([]));
+
+    assert.equal(findRootRepeat(bItem, wrappedComment as unknown as Node), undefined);
+    assert.equal(findRootRepeat(bItem, wrDeep as unknown as Node), repDeep);
+    assert.equal(lastInstanceNode(row), leaf as unknown as Node);
+    assert.equal(lastRepeatNode(repB), leaf as unknown as Node);
+    assert.equal(lastRepeatNode(repB, 0), wrB as unknown as Node);
   });
 });
