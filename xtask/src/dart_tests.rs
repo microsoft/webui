@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use crate::cargo_artifacts::{self, Kind};
+use crate::native_sdk_test_support::{
+    build_native_test_artifacts, checked, stage_and_verify_standalone_sdk, BuiltNativeTestArtifacts,
+};
 use crate::util::build_command;
 use std::ffi::OsString;
 use std::fs;
@@ -10,94 +12,6 @@ use std::process::Command;
 
 const MIN_DART_MAJOR: u64 = 3;
 const MIN_DART_MINOR: u64 = 14;
-
-struct BuiltNativeTestArtifacts {
-    cli: PathBuf,
-    library: PathBuf,
-}
-
-fn build_native_test_artifacts() -> Result<BuiltNativeTestArtifacts, String> {
-    let output = build_command(
-        "cargo",
-        &[
-            "build",
-            "--locked",
-            "-p",
-            "microsoft-webui-cli",
-            "-p",
-            "microsoft-webui-ffi",
-            "--message-format=json-render-diagnostics",
-        ],
-    )
-    .output()
-    .map_err(|error| format!("cannot build Dart test native artifacts: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "Dart native artifact build failed:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let cli = cargo_artifacts::find(&output.stdout, "webui", Kind::Executable)?;
-    let library = cargo_artifacts::find(&output.stdout, "webui_ffi", Kind::Cdylib)?;
-    Ok(BuiltNativeTestArtifacts { cli, library })
-}
-
-fn stage_and_verify_standalone_sdk(
-    workspace: &Path,
-    staging: &Path,
-    sdk_dir: &Path,
-    cli: &Path,
-    library_dir: &Path,
-) -> Result<(), String> {
-    let header = staging.join("crates/webui-ffi/include");
-    fs::create_dir_all(&header).map_err(|error| error.to_string())?;
-    for (source, destination) in [
-        (workspace.join("Cargo.toml"), staging.join("Cargo.toml")),
-        (workspace.join("LICENSE"), staging.join("LICENSE")),
-        (
-            workspace.join("crates/webui-ffi/include/webui_ffi.h"),
-            header.join("webui_ffi.h"),
-        ),
-    ] {
-        fs::copy(source, destination).map_err(|error| error.to_string())?;
-    }
-    let archive = crate::publish::stage_sdk_archive(
-        staging,
-        &crate::publish::detect_host_triple(),
-        library_dir,
-    )?;
-    fs::create_dir_all(sdk_dir).map_err(|error| error.to_string())?;
-    checked(
-        Command::new("tar")
-            .arg("-xzf")
-            .arg(archive)
-            .arg("-C")
-            .arg(sdk_dir),
-        "extract standalone SDK",
-    )?;
-    checked(
-        Command::new(cli)
-            .args(["--format", "json", "sdk", "check"])
-            .env("WEBUI_SDK_DIR", sdk_dir)
-            .env("PATH", ""),
-        "validate genuine standalone SDK without Node or npm",
-    )
-}
-
-fn checked(command: &mut Command, label: &str) -> Result<(), String> {
-    let output = command
-        .output()
-        .map_err(|error| format!("cannot run {label}: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{label} failed:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(())
-}
 
 pub(crate) fn available() -> Result<bool, String> {
     let output = match build_command("dart", &["--version"]).output() {
@@ -136,7 +50,7 @@ pub(crate) fn run() -> Result<(), String> {
 pub(crate) fn run_suite() -> Result<(), String> {
     check_formatting()?;
 
-    let BuiltNativeTestArtifacts { cli, library } = build_native_test_artifacts()?;
+    let BuiltNativeTestArtifacts { cli, library } = build_native_test_artifacts("Dart")?;
     let temporary = tempfile::Builder::new()
         .prefix("webui-dart-tests-")
         .tempdir()
@@ -525,11 +439,9 @@ fn has_host_libclang() -> bool {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
-                    if line.contains("libclang") {
-                        if let Some((_, path)) = line.split_once(" => ") {
-                            if Path::new(path.trim()).is_file() {
-                                return true;
-                            }
+                    if let Some(path) = ldconfig_line_c_api_libclang_path(line) {
+                        if Path::new(path).is_file() {
+                            return true;
                         }
                     }
                 }
@@ -580,6 +492,36 @@ fn has_host_libclang() -> bool {
     }
 
     false
+}
+
+/// Extract the resolved library path from an `ldconfig -p` line only when the
+/// entry's soname is the `libclang` C API (`libclang.so*` or `libclang-<ver>.so*`),
+/// excluding C++ or compiler-rt libraries such as `libclang-cpp.so*` and `libclang_rt*`.
+fn ldconfig_line_c_api_libclang_path(line: &str) -> Option<&str> {
+    let (lhs, rhs) = line.split_once(" => ")?;
+    let soname = lhs
+        .trim_start()
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .next()?;
+    is_c_api_libclang_soname(soname).then(|| rhs.trim())
+}
+
+fn is_c_api_libclang_soname(soname: &str) -> bool {
+    if soname == "libclang.so" || soname.starts_with("libclang.so.") {
+        return true;
+    }
+    let Some(rest) = soname.strip_prefix("libclang-") else {
+        return false;
+    };
+    let Some((version_part, so_tail)) = rest.split_once(".so") else {
+        return false;
+    };
+    !version_part.is_empty()
+        && version_part
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && version_part.bytes().any(|byte| byte.is_ascii_digit())
+        && (so_tail.is_empty() || so_tail.starts_with('.'))
 }
 
 #[cfg(test)]
@@ -635,5 +577,59 @@ mod tests {
             "explicit Dart checks must still require Dart 3.14+"
         );
         Ok(())
+    }
+
+    #[test]
+    fn ldconfig_probe_accepts_only_libclang_c_api_sonames() {
+        assert_eq!(
+            ldconfig_line_c_api_libclang_path(
+                "\tlibclang.so.1 (libc6,x86-64) => /usr/lib/llvm-18/lib/libclang.so.1"
+            ),
+            Some("/usr/lib/llvm-18/lib/libclang.so.1")
+        );
+        assert_eq!(
+            ldconfig_line_c_api_libclang_path(
+                "\tlibclang.so (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libclang.so"
+            ),
+            Some("/usr/lib/x86_64-linux-gnu/libclang.so")
+        );
+        assert_eq!(
+            ldconfig_line_c_api_libclang_path(
+                "\tlibclang-18.so.18 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libclang-18.so.18"
+            ),
+            Some("/usr/lib/x86_64-linux-gnu/libclang-18.so.18")
+        );
+        assert_eq!(
+            ldconfig_line_c_api_libclang_path(
+                "\tlibclang-18.1.so.1 (libc6,x86-64) => /usr/lib/llvm-18/lib/libclang-18.1.so.1"
+            ),
+            Some("/usr/lib/llvm-18/lib/libclang-18.1.so.1")
+        );
+
+        // Must reject C++ frontend and compiler-rt libraries.
+        assert_eq!(
+            ldconfig_line_c_api_libclang_path(
+                "\tlibclang-cpp.so.18.1 (libc6,x86-64) => /usr/lib/llvm-18/lib/libclang-cpp.so.18.1"
+            ),
+            None
+        );
+        assert_eq!(
+            ldconfig_line_c_api_libclang_path(
+                "\tlibclang-18-cpp.so (libc6,x86-64) => /usr/lib/llvm-18/lib/libclang-18-cpp.so"
+            ),
+            None
+        );
+        assert_eq!(
+            ldconfig_line_c_api_libclang_path(
+                "\tlibclang_rt.asan-x86_64.so (libc6,x86-64) => /usr/lib/clang/18/lib/linux/libclang_rt.asan-x86_64.so"
+            ),
+            None
+        );
+        assert_eq!(
+            ldconfig_line_c_api_libclang_path(
+                "\tlibclangFormat.so.18 (libc6,x86-64) => /usr/lib/libclangFormat.so.18"
+            ),
+            None
+        );
     }
 }

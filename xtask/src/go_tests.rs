@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use crate::cargo_artifacts::{self, Kind};
+use crate::native_sdk_test_support::{
+    build_native_test_artifacts, checked, stage_and_verify_standalone_sdk, BuiltNativeTestArtifacts,
+};
 use crate::util::build_command;
 use std::ffi::OsString;
 use std::fs;
@@ -31,29 +33,7 @@ pub(crate) fn run() -> Result<(), String> {
 
 pub(crate) fn run_suite() -> Result<(), String> {
     check_formatting()?;
-    let output = build_command(
-        "cargo",
-        &[
-            "build",
-            "--locked",
-            "-p",
-            "microsoft-webui-cli",
-            "-p",
-            "microsoft-webui-ffi",
-            "--message-format=json-render-diagnostics",
-        ],
-    )
-    .output()
-    .map_err(|error| format!("cannot build Go test native artifacts: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "Go native artifact build failed:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let cli = cargo_artifacts::find(&output.stdout, "webui", Kind::Executable)?;
-    let library = cargo_artifacts::find(&output.stdout, "webui_ffi", Kind::Cdylib)?;
+    let BuiltNativeTestArtifacts { cli, library } = build_native_test_artifacts("Go")?;
     let temporary = tempfile::Builder::new()
         .prefix("webui-go-tests-")
         .tempdir()
@@ -140,20 +120,6 @@ fn check_generated_consumer(
     )
 }
 
-fn checked(command: &mut Command, label: &str) -> Result<(), String> {
-    let output = command
-        .output()
-        .map_err(|error| format!("cannot run {label}: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{label} failed:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(())
-}
-
 fn check_external_consumer(
     workspace: &Path,
     root: &Path,
@@ -166,41 +132,8 @@ fn check_external_consumer(
     let module_version = crate::release_version::ReleaseVersion::parse(&version)
         .and_then(crate::release_version::ReleaseVersion::go_version)
         .ok_or_else(|| format!("cannot map native SDK version {version} to a Go module version"))?;
-    let staging = root.join("release");
-    let header = staging.join("crates/webui-ffi/include");
-    fs::create_dir_all(&header).map_err(|error| error.to_string())?;
-    for (source, destination) in [
-        (workspace.join("Cargo.toml"), staging.join("Cargo.toml")),
-        (workspace.join("LICENSE"), staging.join("LICENSE")),
-        (
-            workspace.join("crates/webui-ffi/include/webui_ffi.h"),
-            header.join("webui_ffi.h"),
-        ),
-    ] {
-        fs::copy(source, destination).map_err(|error| error.to_string())?;
-    }
-    let archive = crate::publish::stage_sdk_archive(
-        &staging,
-        &crate::publish::detect_host_triple(),
-        library_dir,
-    )?;
     let sdk = root.join("SDK with spaces");
-    fs::create_dir_all(&sdk).map_err(|error| error.to_string())?;
-    checked(
-        Command::new("tar")
-            .arg("-xzf")
-            .arg(archive)
-            .arg("-C")
-            .arg(&sdk),
-        "extract standalone SDK",
-    )?;
-    checked(
-        Command::new(cli)
-            .args(["--format", "json", "sdk", "check"])
-            .env("WEBUI_SDK_DIR", &sdk)
-            .env("PATH", ""),
-        "validate genuine standalone SDK without Node or npm",
-    )?;
+    stage_and_verify_standalone_sdk(workspace, &root.join("release"), &sdk, cli, library_dir)?;
     let app = root.join("consumer");
     fs::create_dir_all(&app).map_err(|error| error.to_string())?;
     fs::write(

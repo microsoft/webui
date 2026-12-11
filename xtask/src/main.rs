@@ -18,6 +18,7 @@ mod hotfix;
 mod license_headers;
 mod native_assets;
 mod native_ipc;
+mod native_sdk_test_support;
 mod native_toolchain;
 mod native_toolchain_command;
 mod node_addons;
@@ -133,6 +134,9 @@ fn main() -> ExitCode {
             e2e_approve::run(run_id)
         }
         Some("version") => {
+            if args.len() > 3 {
+                return version::run(None);
+            }
             let ver = args.get(2).map(|s| s.as_str());
             version::run(ver)
         }
@@ -215,7 +219,7 @@ fn usage() -> ExitCode {
            dev <app>  Run example app in dev mode (server + client watch concurrently)\n  \
            e2e [--update-snapshots]  Run Playwright E2E tests for all example apps\n  \
            e2e-approve [run-id]  Download CI screenshot baselines and apply locally\n  \
-           version <semver>  Update version across all Cargo.toml and package.json files\n  \
+           version (<semver> | --check)  Update or verify versions across workspace manifests and bindings\n  \
            hotfix <commit> <oldest-tag> [--dry-run] [--support-commit <commit>]  Backport a commit and publish incremented hotfix branches\n  \
            publish-build --target <triple> [--profile release|debug] [--output <dir>] [--native-only|--python-only|--portable-only]  Build, stage, and optionally export one target's native artifacts and Python wheel\n  \
            sdk-stage [--target <triple|all>]  Stage already-built SDK and Go module artifacts without publishing\n  \
@@ -707,6 +711,7 @@ fn check() -> ExitCode {
     eprintln!("\n{} Phase 1 — lint", console::style("▸").cyan().bold());
     if run_steps(&[
         Step::LICENSE_HEADERS,
+        Step::VERSION_CHECK,
         Step::FMT,
         Step::CLIPPY,
         Step::PROTO_CHECK,
@@ -808,6 +813,10 @@ impl Step {
     const LICENSE_HEADERS: Self = Self {
         name: "license-headers",
         run: license_headers::check,
+    };
+    const VERSION_CHECK: Self = Self {
+        name: "version (drift check)",
+        run: version::check,
     };
     const FMT: Self = Self {
         name: "fmt",

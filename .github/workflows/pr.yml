@@ -25,6 +25,9 @@ jobs:
       - name: License headers
         run: cargo xtask license-headers
 
+      - name: Check version sync
+        run: cargo xtask version --check
+
       - name: Format
         run: cargo fmt --all --check
 
