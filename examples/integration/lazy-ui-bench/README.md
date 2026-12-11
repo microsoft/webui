@@ -12,7 +12,7 @@ cargo xtask build-node-addons --release
 pnpm --filter @microsoft/webui --filter @microsoft/webui-framework build
 $env:WEBUI_ADDON_PATH = Join-Path (Get-Location) 'target\release\webui_node.dll'
 $env:WEBUI_BUILD_ADDON_PATH = Join-Path (Get-Location) 'target\node-build\release\webui_node.dll'
-node examples\integration\lazy-ui-bench\ntp.mjs
+node examples\integration\lazy-ui-bench\portal.mjs
 node examples\integration\lazy-ui-bench\triggers.mjs
 node examples\integration\lazy-ui-bench\bench.mjs
 cargo bench -p microsoft-webui --bench lazy_bench
@@ -22,9 +22,9 @@ On macOS/Linux point `WEBUI_ADDON_PATH` at the release `libwebui_node.dylib` /
 `libwebui_node.so` under `target/release`, and `WEBUI_BUILD_ADDON_PATH` at
 the same library filename under `target/node-build/release`.
 Build APIs use `@microsoft/webui/build.js`; `Protocol` uses `@microsoft/webui`.
-Playwright Chromium must be installed; `ntp.mjs` and
+Playwright Chromium must be installed; `portal.mjs` and
 `triggers.mjs` use Microsoft Edge when available (`WEBUI_BENCH_CHANNEL`
-overrides it). With their defaults, `ntp.mjs` takes about 75 minutes and
+overrides it). With their defaults, `portal.mjs` takes about 75 minutes and
 `triggers.mjs` about 26. Run one benchmark at a time on an otherwise idle machine.
 
 ## Plain renderer ownership follow-up
@@ -260,7 +260,7 @@ after close/release it is 3,012,480 versus 3,015,628. Demand is 2,763,372 versus
 Two separate all-dialog memory contexts retain 2,468,680 bytes plain and
 2,328,532 demand after three cycles, versus 2,469,276 / 2,323,488 before.
 No lazy region remains registered after release. These remain bounded laboratory
-observations, not a full NTP/mobile rerun or a claim that JavaScript unloads.
+observations, not a full portal/mobile rerun or a claim that JavaScript unloads.
 The earlier demand contexts differed by 7,944 bytes, larger than the cycle delta;
 the final demand median is actually 5,044 bytes higher. These small independent
 samples do not establish a long-run memory improvement.
@@ -311,12 +311,12 @@ before benchmarking; do not rely on stale `dist` or incremental build metadata.
 Use `--probe true` for separate stage attribution and native-fetch controls, or
 `--snapshots target\heaps` for separate heap attribution, not timed comparisons.
 Reports include useful-work proof, individual samples, conditions, byte counts,
-and post-GC memory cycles. Historical NTP results below remain historical.
+and post-GC memory cycles. Historical portal results below remain historical.
 
-## NTP-shaped comparison
+## Portal-shaped comparison
 
-`ntp.mjs` builds a page shaped like a new tab page in three ways, to compare
-`<if lazy>` with component assets, which is how MSN loads on-demand UI today.
+`portal.mjs` builds a portal-shaped page in three ways, to compare
+`<if lazy>` with component assets for loading on-demand UI.
 Results come from two runs: the full run of 2026-10-29 at `f4e24c25`, and a
 bounded rerun of 2026-10-30 at `d6970af6`, which changed how intent and initial
 focus are detected. Rows the rerun did not repeat are marked as historical.
@@ -337,7 +337,7 @@ top-sites grid, and ten on-demand UIs:
 Variants:
 
 - **eager**: everything in the startup bundle, with plain `<if>` and static imports.
-- **assets** (MSN today): the four dialogs are component assets
+- **assets**: the four dialogs are component assets
   (`build({ componentAssetRoots })`). Their owners start `import()` when the
   pointer enters or focus reaches a dialog's button, or on click, and create the
   dialog with `asset.create()`. The menus are plain `<if>` in their owners.
@@ -494,7 +494,7 @@ Speculative loading:
 
 - Before `load`, page loads made no speculative request, and the priority probe's
   hovers fetched only packs, all at low priority: 9 per run in lazy builds and 8
-  in probe builds, up from 6 and 7 because hovers inside `ntp-app` now count.
+  in probe builds, up from 6 and 7 because hovers inside `portal-app` now count.
   Their scripts and stylesheets started at `load`. Component assets again
   requested 12 scripts at high priority and, in link builds, 12 stylesheets at
   very high priority before `load`.
@@ -601,9 +601,9 @@ before:
 | Pointer came from the tile menu | 134 (165) | 329 (368) | 145 (181) | 334 (342) |
 
 At `f4e24c25`, the runtime detected intent only with `pointerover` and `focusin`
-listeners on the document. Both buttons sit inside `ntp-app`'s shadow tree, so
+listeners on the document. Both buttons sit inside `portal-app`'s shadow tree, so
 when the pointer moved from one to the other, the event's target and related
-target both retargeted to `ntp-app`, and the browser did not dispatch it past
+target both retargeted to `portal-app`, and the browser did not dispatch it past
 that shadow root. This is specified DOM behavior; a page without WebUI
 reproduces it in Edge 156 and Chromium 153. The document never saw the hover, and
 the open took as long as a click-only open. The asset loader and the tile grid's
@@ -769,9 +769,9 @@ paint segments.
 ### Post-fix demand check: 2026-10-30
 
 Source `d6970af6`, Edge 156.0.4314.58, with the machine, Node, and addon of the
-NTP rerun. This check is bounded to plain and demand, cold, s1 and s30, with 20
+portal rerun. This check is bounded to plain and demand, cold, s1 and s30, with 20
 samples after one warmup and no memory runs. It started about a minute after the
-NTP rerun finished and took 4 minutes, with no failures. Startup JavaScript:
+portal rerun finished and took 4 minutes, with no failures. Startup JavaScript:
 plain 26,242 / 26,846 bytes for s1 / s30, demand 28,556 / 29,114 (+2,314 /
 +2,268).
 
