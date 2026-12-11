@@ -100,7 +100,14 @@ fn main() -> ExitCode {
         Some("native-ipc") => with_desktop_assets(|| native_ipc::run(&args[2..])),
         Some("build") => with_desktop_assets(|| run_steps(&[Step::BUILD, Step::BUILD_EXAMPLES])),
         Some("build-examples") => run_steps(&[Step::BUILD_EXAMPLES]),
-        Some("build-wasm") => run_steps(&[Step::BUILD_WASM]),
+        Some("build-wasm") => match args.get(2).map(|s| s.as_str()) {
+            None => run_steps(&[Step::BUILD_WASM]),
+            Some("--handler") if args.len() == 3 => run_steps(&[Step::BUILD_WASM_HANDLER]),
+            _ => {
+                eprintln!("Usage: cargo xtask build-wasm [--handler]");
+                ExitCode::FAILURE
+            }
+        },
         Some("docs") => run_steps(&[Step::DOCS]),
         Some("bench") => with_desktop_assets(|| {
             let target = args.get(2).map(|s| s.as_str());
@@ -195,7 +202,7 @@ fn usage() -> ExitCode {
            build   Build the workspace\n  \
            build-examples  Build all example integrations and apps\n  \
            build-node-addons [--release] [-- COMMAND [ARG...]]  Build Node addons and optionally run a command with their paths\n  \
-           build-wasm  Build WASM playground module\n  \
+           build-wasm [--handler]  Build WASM playground modules (or only handler)\n  \
            docs    Build the documentation site\n  \
            bench <target> [-- <extra>] [--save-baseline NAME | --baseline NAME]\n  \
                        Criterion: parser, handler, protocol, expressions, state, contact-book, streaming, all\n  \
@@ -935,6 +942,10 @@ impl Step {
     const BUILD_WASM: Self = Self {
         name: "build (wasm)",
         run: build_wasm::run,
+    };
+    const BUILD_WASM_HANDLER: Self = Self {
+        name: "build (wasm handler)",
+        run: build_wasm::run_handler,
     };
     const DOCS: Self = Self {
         name: "docs",

@@ -288,24 +288,30 @@ fn ensure_example_deps() -> Result<(), String> {
     .map_err(|message| format!("shared example dependency build failed: {message}"))
 }
 
-/// Build the WASM bundles once, before the parallel app builds, when they are
-/// not already present.
+/// Build the handler-only WASM bundle once, before the parallel app builds,
+/// when it is not already present.
 ///
-/// Some example apps (e.g. `service-worker`) copy the compiled handler bundle
-/// during their own build and otherwise spawn a nested `cargo xtask build-wasm`.
+/// Example apps (e.g. `service-worker`) copy only the handler bundle during
+/// their own build and otherwise spawn a nested `cargo xtask build-wasm --handler`.
 /// Running that nested build inside the parallel app builds races the other
 /// apps for the Cargo target-directory lock and fails in CI, where no earlier
-/// step has produced the bundle. Building it here first keeps `build-examples`
-/// self-contained. Locally the gate builds WASM in an earlier phase, so this
-/// check is a no-op and adds no cost.
+/// step has produced the bundle. Building only the handler variant here keeps
+/// `build-examples` self-contained while avoiding redundant `all` and `parser`
+/// compiles that are covered by `cargo xtask build-wasm` and the dedicated WASM
+/// CI job. Locally the gate builds all WASM variants in an earlier phase, so
+/// this check is a no-op and adds no cost.
 fn ensure_example_wasm() -> Result<(), String> {
     let handler_dir = Path::new(crate::build_wasm::WASM_OUTPUT_DIR).join("handler");
-    let js = handler_dir.join("webui_wasm_handler.js");
-    let wasm = handler_dir.join("webui_wasm_handler_bg.wasm");
-    if js.is_file() && wasm.is_file() {
+    if has_handler_wasm(&handler_dir) {
         return Ok(());
     }
-    crate::build_wasm::run()
+    crate::build_wasm::run_handler()
+}
+
+fn has_handler_wasm(handler_dir: &Path) -> bool {
+    crate::build_wasm::HANDLER_OUTPUT_FILES
+        .iter()
+        .all(|file| handler_dir.join(file).is_file())
 }
 
 fn run_app_build_script(app_dir: &Path, addons: &Addons, cli: &Path) -> Result<(), String> {
@@ -429,7 +435,8 @@ fn available_apps() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_example_app_dir;
+    use super::{has_handler_wasm, is_example_app_dir};
+    use crate::build_wasm::HANDLER_OUTPUT_FILES;
     use std::fs;
 
     #[test]
@@ -452,6 +459,24 @@ mod tests {
         fs::write(app_dir.join("package.json"), "{}\n")?;
 
         assert!(is_example_app_dir(&app_dir));
+        Ok(())
+    }
+
+    #[test]
+    fn handler_wasm_check_requires_all_runtime_files() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let handler_dir = temp.path().join("handler");
+        assert!(!has_handler_wasm(&handler_dir));
+
+        fs::create_dir(&handler_dir)?;
+        for file in &HANDLER_OUTPUT_FILES[..HANDLER_OUTPUT_FILES.len() - 1] {
+            fs::write(handler_dir.join(file), b"content")?;
+        }
+        assert!(!has_handler_wasm(&handler_dir));
+
+        let last = HANDLER_OUTPUT_FILES[HANDLER_OUTPUT_FILES.len() - 1];
+        fs::write(handler_dir.join(last), b"content")?;
+        assert!(has_handler_wasm(&handler_dir));
         Ok(())
     }
 }

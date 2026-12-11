@@ -1,6 +1,12 @@
 name: 'Setup and Build WASM'
 description: 'Install WASM toolchain, build webui-wasm, and verify output'
 
+inputs:
+  save-cache:
+    description: Save Rust cache at the end of the job
+    required: false
+    default: 'true'
+
 runs:
   using: 'composite'
   steps:
@@ -12,12 +18,44 @@ runs:
 
     - name: Rust Cache
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      with:
+        save-if: ${{ inputs.save-cache }}
 
-    - name: Install wasm-pack and protoc
+    - name: Install wasm-pack
       shell: bash
       run: |
-        cargo install --locked wasm-pack
-        sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+        set -euo pipefail
+        version="0.15.1"
+        case "${{ runner.arch }}" in
+          X64)
+            target="x86_64-unknown-linux-musl"
+            expected_sha256="410101009739b9d01c7d5affaaad6e9c9a24b4cba6791a4805db8e89b9bf7af2"
+            ;;
+          ARM64)
+            target="aarch64-unknown-linux-musl"
+            expected_sha256="7004853c7925ae1984033b5f25866ec604bbc921ef956d5e6c5595bc5af6d30c"
+            ;;
+          *)
+            echo "::error::Unsupported wasm-pack Linux arch '${{ runner.arch }}'" >&2
+            exit 1
+            ;;
+        esac
+        url="https://github.com/wasm-bindgen/wasm-pack/releases/download/v${version}/wasm-pack-v${version}-${target}.tar.gz"
+        archive="$RUNNER_TEMP/wasm-pack.tar.gz"
+        dest="$RUNNER_TEMP/wasm-pack"
+        curl -fsSL --retry 3 --retry-all-errors "$url" -o "$archive"
+        actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
+        if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+          rm -f "$archive"
+          echo "::error::wasm-pack archive SHA-256 mismatch: expected $expected_sha256, received $actual_sha256" >&2
+          exit 1
+        fi
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        tar -xzf "$archive" --strip-components=1 -C "$dest"
+        rm -f "$archive"
+        chmod +x "$dest/wasm-pack"
+        echo "$dest" >> "$GITHUB_PATH"
 
     - name: Build WASM
       shell: bash
