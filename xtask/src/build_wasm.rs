@@ -13,12 +13,28 @@ use std::process::Command;
 
 pub(crate) const WASM_OUTPUT_DIR: &str = "docs/.webui-press/public/wasm";
 
+/// Files emitted by `wasm-pack` for the handler-only bundle.
+pub(crate) const HANDLER_OUTPUT_FILES: &[&str] = &[
+    "webui_wasm_handler.js",
+    "webui_wasm_handler_bg.wasm",
+    "webui_wasm_handler.d.ts",
+    "webui_wasm_handler_bg.wasm.d.ts",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WasmVariant {
     label: &'static str,
     out_dir: &'static str,
     out_name: &'static str,
     features: &'static str,
 }
+
+const HANDLER_VARIANT: WasmVariant = WasmVariant {
+    label: "handler",
+    out_dir: "handler",
+    out_name: "webui_wasm_handler",
+    features: "handler",
+};
 
 const WASM_VARIANTS: &[WasmVariant] = &[
     WasmVariant {
@@ -27,12 +43,7 @@ const WASM_VARIANTS: &[WasmVariant] = &[
         out_name: "webui_wasm_all",
         features: "all",
     },
-    WasmVariant {
-        label: "handler",
-        out_dir: "handler",
-        out_name: "webui_wasm_handler",
-        features: "handler",
-    },
+    HANDLER_VARIANT,
     WasmVariant {
         label: "parser",
         out_dir: "parser",
@@ -41,29 +52,44 @@ const WASM_VARIANTS: &[WasmVariant] = &[
     },
 ];
 
-/// Build the webui-wasm packages for docs and release artifacts.
+/// Build all webui-wasm packages (`all`, `handler`, `parser`) for docs and release artifacts.
 pub fn run() -> Result<(), String> {
     let crate_dir = Path::new("crates/webui-wasm");
     let out_dir = Path::new(WASM_OUTPUT_DIR);
 
-    // 1. Ensure wasm-pack is installed (auto-install if missing)
-    ensure_cargo_install("wasm-pack", "wasm-pack")?;
+    prepare_wasm_toolchain()?;
 
-    // 2. Ensure wasm32-unknown-unknown target is installed
-    ensure_rustup_target("wasm32-unknown-unknown")?;
-
-    // 3. Clean output directory
     if out_dir.exists() {
         fs::remove_dir_all(out_dir)
             .map_err(|e| format!("Failed to clean {}: {}", out_dir.display(), e))?;
     }
 
-    // 4. Run wasm-pack build for each feature set
     for variant in WASM_VARIANTS {
         build_variant(crate_dir, out_dir, variant)?;
     }
 
     Ok(())
+}
+
+/// Build only the `handler` webui-wasm package without disturbing sibling variants.
+pub fn run_handler() -> Result<(), String> {
+    let crate_dir = Path::new("crates/webui-wasm");
+    let out_dir = Path::new(WASM_OUTPUT_DIR);
+    let handler_out_dir = out_dir.join(HANDLER_VARIANT.out_dir);
+
+    prepare_wasm_toolchain()?;
+
+    if handler_out_dir.exists() {
+        fs::remove_dir_all(&handler_out_dir)
+            .map_err(|e| format!("Failed to clean {}: {}", handler_out_dir.display(), e))?;
+    }
+
+    build_variant(crate_dir, out_dir, &HANDLER_VARIANT)
+}
+
+fn prepare_wasm_toolchain() -> Result<(), String> {
+    ensure_cargo_install("wasm-pack", "wasm-pack")?;
+    ensure_rustup_target("wasm32-unknown-unknown")
 }
 
 fn build_variant(crate_dir: &Path, out_root: &Path, variant: &WasmVariant) -> Result<(), String> {
@@ -128,4 +154,28 @@ fn build_variant(crate_dir: &Path, out_root: &Path, variant: &WasmVariant) -> Re
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_build_includes_handler_variant() {
+        assert_eq!(WASM_VARIANTS.len(), 3);
+        assert!(WASM_VARIANTS.contains(&HANDLER_VARIANT));
+        assert_eq!(HANDLER_VARIANT.label, "handler");
+        assert_eq!(HANDLER_VARIANT.features, "handler");
+        assert_eq!(HANDLER_VARIANT.out_name, "webui_wasm_handler");
+    }
+
+    #[test]
+    fn handler_output_files_match_variant_name() {
+        for file in HANDLER_OUTPUT_FILES {
+            assert!(
+                file.starts_with(HANDLER_VARIANT.out_name),
+                "unexpected handler output file: {file}"
+            );
+        }
+    }
 }

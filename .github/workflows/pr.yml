@@ -21,6 +21,7 @@ jobs:
         with:
           skip-build: 'true'
           rust-components: clippy, rustfmt
+          save-rust-cache: 'false'
 
       - name: License headers
         run: cargo xtask license-headers
@@ -36,7 +37,25 @@ jobs:
 
       - name: Deny (licenses & advisories)
         run: |
-          cargo install --locked cargo-deny || true
+          set -euo pipefail
+          version="0.22.3"
+          expected_sha256="f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-x86_64-unknown-linux-musl.tar.gz"
+          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+          dest="$RUNNER_TEMP/cargo-deny"
+          curl -fsSL --retry 3 --retry-all-errors "$url" -o "$archive"
+          actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
+          if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+            rm -f "$archive"
+            echo "::error::cargo-deny archive SHA-256 mismatch: expected $expected_sha256, received $actual_sha256" >&2
+            exit 1
+          fi
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          tar -xzf "$archive" --strip-components=1 -C "$dest"
+          rm -f "$archive"
+          chmod +x "$dest/cargo-deny"
+          export PATH="$dest:$PATH"
           cargo deny check
           cargo deny --locked --manifest-path examples/integration/tauri/Cargo.toml --config examples/integration/tauri/deny.toml check
 
@@ -51,6 +70,7 @@ jobs:
         with:
           skip-build: 'true'
           go: '1.25.x'
+          save-rust-cache: 'false'
 
       - name: Test
         run: cargo xtask test
@@ -91,6 +111,8 @@ jobs:
           shared-cache-key: ubuntu-build
           skip-build: 'true'
           go: '1.25.x'
+          rust-targets: wasm32-unknown-unknown
+          install-wasm-pack: 'true'
 
       - name: Install desktop contract browsers
         run: pnpm exec playwright install --with-deps chromium firefox webkit
@@ -147,7 +169,9 @@ jobs:
 
   build-macos:
     name: Build (macOS)
-    runs-on: macos-latest-large
+    # Use Apple Silicon (M2 Pro, 5 vCPU + GPU, 14 GB RAM) instead of the
+    # deprecated Intel x64 runner for faster native Rust/LTO/WKWebView builds.
+    runs-on: macos-latest-xlarge
     needs: lint
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -155,6 +179,9 @@ jobs:
         with:
           skip-build: 'true'
           go: '1.25.x'
+          rust-targets: wasm32-unknown-unknown
+          install-wasm-pack: 'true'
+          save-rust-cache: 'false'
 
       - name: Install desktop contract browsers
         run: pnpm exec playwright install --with-deps chromium firefox webkit
@@ -210,6 +237,9 @@ jobs:
         with:
           skip-build: 'true'
           go: '1.25.x'
+          rust-targets: wasm32-unknown-unknown
+          install-wasm-pack: 'true'
+          save-rust-cache: 'false'
 
       - name: Install Windows App Runtime 1.8
         shell: pwsh
@@ -292,7 +322,7 @@ jobs:
           # Match the release pipeline's AMD64-to-ARM64 cross-build path.
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04, package: webui-desktop-linux-arm64, consumer: false, profile: release }
           - { target: x86_64-apple-darwin, os: macos-latest-large, package: webui-desktop-darwin-x64, consumer: true }
-          - { target: aarch64-apple-darwin, os: macos-latest-large, package: webui-desktop-darwin-arm64, consumer: false }
+          - { target: aarch64-apple-darwin, os: macos-latest, package: webui-desktop-darwin-arm64, consumer: true }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, package: webui-desktop-win32-x64, consumer: true }
           - { target: aarch64-pc-windows-msvc, os: windows-latest, package: webui-desktop-win32-arm64, consumer: false }
     steps:
@@ -302,6 +332,7 @@ jobs:
           skip-build: 'true'
           rust-targets: ${{ matrix.platform.target }}
           install-linux-desktop-dependencies: ${{ matrix.platform.target != 'aarch64-unknown-linux-gnu' }}
+          save-rust-cache: 'false'
 
       - name: Cross-check opt-in Windows ARM64 native services
         if: matrix.platform.target == 'aarch64-pc-windows-msvc'
@@ -413,7 +444,9 @@ jobs:
       - uses: ./.github/actions/build
         with:
           shared-cache-key: ubuntu-build
-          cache-on-failure: 'true'
+          save-rust-cache: 'false'
+          rust-targets: wasm32-unknown-unknown
+          install-wasm-pack: 'true'
 
       - name: Install Playwright browsers
         run: pnpm exec playwright install --with-deps chromium
@@ -453,6 +486,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-wasm
+        with:
+          save-cache: 'false'
 
   # ── Phase 2: Docs ─────────────────────────────────────────────────
   docs:
@@ -464,9 +499,15 @@ jobs:
       - uses: ./.github/actions/build
         with:
           shared-cache-key: ubuntu-build
+          skip-build: 'true'
+          install-linux-desktop-dependencies: 'false'
+          generate-desktop-assets: 'false'
+          save-rust-cache: 'false'
 
       - name: Build docs
-        run: pnpm --filter @webui/docs... build
+        run: |
+          cargo build -p microsoft-webui-cli -p microsoft-webui-press
+          pnpm --filter @webui/docs... build
 
   # ── Phase 3: FFI bindings (after Linux build) ──────────────────────
   # Exercises the C ABI from Python, Go, and C#. Depends on build-linux and
@@ -483,6 +524,9 @@ jobs:
         with:
           skip-build: 'true'
           shared-cache-key: ubuntu-build
+          install-linux-desktop-dependencies: 'false'
+          generate-desktop-assets: 'false'
+          save-rust-cache: 'false'
           dotnet: '8.0.x'
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -519,10 +563,10 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
 
   # ── Phase 2: Python wheels ─────────────────────────────────────────
-  # Build every wheel in the release contract. The x64 wheels feed python-test
-  # below; the ARM64 wheels are cross-compiled exactly as the release pipeline
-  # cross-compiles them, so an ARM64 build break surfaces on the PR that causes
-  # it. They are never installed here - that needs ARM64 hardware.
+  # Build every wheel in the release contract. The x64 wheels and the macOS
+  # ARM64 wheel feed python-test below; Linux and Windows ARM64 wheels are
+  # cross-compiled exactly as the release pipeline cross-compiles them, so an
+  # ARM64 build break surfaces on the PR that causes it.
   python-wheel:
     name: Python wheel (${{ matrix.platform.label }})
     runs-on: ${{ matrix.platform.os }}
@@ -554,10 +598,10 @@ jobs:
             image: messense/manylinux2014-cross:aarch64@sha256:32c92568ebee8db53e0598c21bcd06a6dd1649d45d507646a8a49313c50325f8
             artifact: ''
           - label: macOS ARM64
-            os: macos-latest-large
+            os: macos-latest
             target: aarch64-apple-darwin
             platform_tag: macosx_11_0_arm64
-            artifact: ''
+            artifact: python-wheel-macos-arm64
           - label: Windows ARM64
             os: windows-latest
             target: aarch64-pc-windows-msvc
@@ -573,7 +617,8 @@ jobs:
         with:
           skip-build: 'true'
           rust-targets: ${{ matrix.platform.target }}
-          shared-cache-key: python-${{ matrix.platform.target }}
+          generate-desktop-assets: 'false'
+          save-rust-cache: 'false'
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -641,6 +686,11 @@ jobs:
               artifact: python-wheel-macos-x64
             python: '3.11'
           - platform:
+              label: macOS ARM64
+              os: macos-latest
+              artifact: python-wheel-macos-arm64
+            python: '3.11'
+          - platform:
               label: Windows x64
               os: windows-latest
               artifact: python-wheel-windows-x64
@@ -692,6 +742,9 @@ jobs:
         with:
           skip-build: 'true'
           shared-cache-key: ubuntu-build
+          install-linux-desktop-dependencies: 'false'
+          generate-desktop-assets: 'false'
+          save-rust-cache: 'false'
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

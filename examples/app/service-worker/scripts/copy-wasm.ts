@@ -33,20 +33,21 @@ async function main(): Promise<void> {
 
 async function ensureHandlerWasm(): Promise<void> {
   try {
-    await access(resolve(sourceDir, "webui_wasm_handler.js"));
-    await access(resolve(sourceDir, "webui_wasm_handler_bg.wasm"));
+    await Promise.all(
+      runtimeFiles.map((file) => access(resolve(sourceDir, file))),
+    );
     return;
   } catch {
     const result: SpawnSyncReturns<Buffer> = spawnSync(
       "cargo",
-      ["xtask", "build-wasm"],
+      ["xtask", "build-wasm", "--handler"],
       {
         cwd: repoRoot,
         stdio: "inherit",
       },
     );
     if (result.status !== 0) {
-      throw new Error("cargo xtask build-wasm failed");
+      throw new Error("cargo xtask build-wasm --handler failed");
     }
   }
 }
