@@ -37,6 +37,7 @@ Future<void> main(List<String> args) async {
   final serverDone = Completer<void>();
 
   Future<void> handleRequest(HttpRequest request) async {
+    var responseCommitted = false;
     try {
       request.response
         ..statusCode = HttpStatus.ok
@@ -44,6 +45,7 @@ Future<void> main(List<String> args) async {
 
       if (request.uri.path == '/stream') {
         request.response.bufferOutput = false;
+        responseCommitted = true;
         await request.response.addStream(
           renderer.streamBytes(
             RenderState.fromMap(<String, Object?>{
@@ -70,13 +72,20 @@ Future<void> main(List<String> args) async {
         request.response.add(htmlBytes);
       }
     } catch (error) {
-      request.response
-        ..statusCode = HttpStatus.internalServerError
-        ..write(error.toString());
+      stderr.writeln(error);
+      if (!responseCommitted) {
+        try {
+          request.response
+            ..statusCode = HttpStatus.internalServerError
+            ..write(error.toString());
+        } on Object {
+          // Headers were already committed or the socket closed.
+        }
+      }
     } finally {
       try {
         await request.response.close();
-      } on IOException {
+      } on Object {
         // Client closed before the response stream finished closing.
       }
     }

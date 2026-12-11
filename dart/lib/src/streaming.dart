@@ -752,6 +752,9 @@ Stream<Uint8List> streamWebUIBytes(
         controller.addError(error, stackTrace);
       }
     } finally {
+      if (!cancelCompleter.isCompleted) {
+        cancelCompleter.complete();
+      }
       session?.close();
       if (!isCancelled) {
         await controller.close();
@@ -797,25 +800,35 @@ Future<RenderState?> _awaitBoundaryOrCancel(
   Future<RenderState> boundaryFuture,
   Future<void> cancelFuture,
 ) {
-  final race = Completer<RenderState?>();
+  // Null out `race` upon first resolution so the listener retained on
+  // `cancelFuture` for the remainder of the stream does not keep earlier
+  // boundaries' `Completer`s or resolved `RenderState` payloads alive.
+  Completer<RenderState?>? race = Completer<RenderState?>();
+  final future = race.future;
   boundaryFuture.then<void>(
     (value) {
-      if (!race.isCompleted) {
-        race.complete(value);
+      final pending = race;
+      if (pending != null) {
+        race = null;
+        pending.complete(value);
       }
     },
     onError: (Object error, StackTrace stackTrace) {
-      if (!race.isCompleted) {
-        race.completeError(error, stackTrace);
+      final pending = race;
+      if (pending != null) {
+        race = null;
+        pending.completeError(error, stackTrace);
       }
     },
   );
   cancelFuture.then<void>((_) {
-    if (!race.isCompleted) {
-      race.complete(null);
+    final pending = race;
+    if (pending != null) {
+      race = null;
+      pending.complete(null);
     }
   });
-  return race.future;
+  return future;
 }
 
 Future<void> _yieldToEventQueue() {

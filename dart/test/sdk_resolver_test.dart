@@ -772,6 +772,36 @@ void main() {
       final built2 = BuildOutput(output2.json);
       final staged2 = File.fromUri(built2.assets.code.single.file!);
       expect(staged2.readAsBytesSync(), equals(bytesB));
+
+      // Also verify 2-hop symlink chains (`.webui/sdk -> versions/current -> sdkA`),
+      // ensuring intermediate symlink + parent directory are registered too.
+      final versionsDir = Directory(p.join(tempDir.path, 'versions'))
+        ..createSync(recursive: true);
+      final currentLinkPath = p.join(versionsDir.path, 'current');
+      Link(currentLinkPath).createSync(sdkA.path);
+      Link(sdkLinkPath).updateSync(currentLinkPath);
+
+      final output3 = BuildOutputBuilder();
+      await runWebUIBuildHook(
+        _createCodeBuildInput(
+          tempDir: tempDir,
+          workspaceRootForHooksRunner: workspaceDir.path,
+          targetOS: OS.linux,
+          targetArchitecture: Architecture.x64,
+        ),
+        output3,
+        out: StringBuffer(),
+        isLinuxMuslHost: () => false,
+      );
+      final built3 = BuildOutput(output3.json);
+      expect(
+        built3.dependencies,
+        containsAll(<Uri>{
+          p.toUri(currentLinkPath),
+          Uri.directory(currentLinkPath, windows: Platform.isWindows),
+          Uri.directory(versionsDir.path, windows: Platform.isWindows),
+        }),
+      );
     });
   });
 

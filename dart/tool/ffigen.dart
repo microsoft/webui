@@ -74,6 +74,7 @@ Future<void> main(List<String> args) async {
   var outputPath = p.normalize(
     p.join(packageRoot, 'lib', 'src', 'third_party', 'webui_ffi.g.dart'),
   );
+  String? libclangPath;
 
   for (var i = 0; i < args.length; i++) {
     final arg = args[i];
@@ -93,9 +94,20 @@ Future<void> main(List<String> args) async {
       outputPath = p.normalize(p.absolute(args[++i]));
     } else if (arg.startsWith('--output=')) {
       outputPath = p.normalize(p.absolute(arg.substring('--output='.length)));
+    } else if (arg == '--libclang') {
+      if (i + 1 >= args.length) {
+        _reportUsageError('Missing value for --libclang.');
+        return;
+      }
+      libclangPath = p.normalize(p.absolute(args[++i]));
+    } else if (arg.startsWith('--libclang=')) {
+      libclangPath = p.normalize(
+        p.absolute(arg.substring('--libclang='.length)),
+      );
     } else if (arg == '--help' || arg == '-h') {
       stdout.writeln(
-        'Usage: dart run tool/ffigen.dart [--header <path>] [--output <path>]',
+        'Usage: dart run tool/ffigen.dart '
+        '[--header <path>] [--output <path>] [--libclang <path>]',
       );
       return;
     } else {
@@ -106,6 +118,11 @@ Future<void> main(List<String> args) async {
 
   if (!File(headerPath).existsSync()) {
     stderr.writeln('C header not found: $headerPath');
+    exitCode = 66;
+    return;
+  }
+  if (libclangPath != null && !File(libclangPath).existsSync()) {
+    stderr.writeln('libclang shared library not found: $libclangPath');
     exitCode = 66;
     return;
   }
@@ -174,7 +191,9 @@ Future<void> main(List<String> args) async {
     ],
   );
 
-  await generator.generate();
+  await generator.generate(
+    libclangDylib: libclangPath != null ? p.toUri(libclangPath) : null,
+  );
 
   if (uncategorizedFunctions.isNotEmpty) {
     throw StateError(

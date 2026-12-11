@@ -350,7 +350,7 @@ _ResolvedNativeLibrary _resolveExplicitLibPath(String libPath) {
   return _ResolvedNativeLibrary(
     tier: 'lib_path',
     version: 'local-lib',
-    dylibPath: normalizedLibPath,
+    dylibPath: canonicalLibPath,
     sha256Hex: digestHex,
     dependencies: dependencySet.toList(growable: false),
   );
@@ -533,9 +533,10 @@ _ResolvedNativeLibrary _resolveSdkDirectory({
   );
 }
 
-// Tracks any symlink along `logicalPath` together with its containing parent
-// directory (excluding filesystem roots such as `/` so macOS `/var` ->
-// `/private/var` never registers `/` as a build dependency). Retargeting an SDK
+// Tracks every symlink along `logicalPath` (including multi-hop intermediate
+// symlinks) together with its containing parent directory (excluding filesystem
+// roots such as `/` so macOS `/var` -> `/private/var` never registers `/` as a
+// build dependency). Retargeting an SDK, intermediate version-manager symlink,
 // or library symlink modifies the parent directory and logical paths even when
 // the new target directory pre-existed with older file timestamps.
 void _addSymlinkChainDependencies(
@@ -543,25 +544,48 @@ void _addSymlinkChainDependencies(
   String logicalPath, {
   required bool isDirectory,
 }) {
-  var current = p.normalize(logicalPath);
-  var isLeaf = true;
-  while (true) {
-    final parent = p.dirname(current);
-    if (parent == current) {
-      break;
-    }
-    final entityType = FileSystemEntity.typeSync(current, followLinks: false);
-    if (entityType == FileSystemEntityType.link) {
-      dependencies.add(p.toUri(current));
-      if (isLeaf && isDirectory) {
-        dependencies.add(Uri.directory(current, windows: Platform.isWindows));
+  final normalizedStart = p.normalize(logicalPath);
+  final visited = <String>{normalizedStart};
+  final queue = <({String path, bool isDirectoryLeaf})>[
+    (path: normalizedStart, isDirectoryLeaf: isDirectory),
+  ];
+
+  while (queue.isNotEmpty) {
+    final item = queue.removeLast();
+    var current = item.path;
+    var isLeaf = true;
+    while (true) {
+      final parent = p.dirname(current);
+      if (parent == current) {
+        break;
       }
-      if (p.dirname(parent) != parent) {
-        dependencies.add(Uri.directory(parent, windows: Platform.isWindows));
+      final entityType = FileSystemEntity.typeSync(current, followLinks: false);
+      if (entityType == FileSystemEntityType.link) {
+        dependencies.add(p.toUri(current));
+        if (isLeaf && item.isDirectoryLeaf) {
+          dependencies.add(Uri.directory(current, windows: Platform.isWindows));
+        }
+        if (p.dirname(parent) != parent) {
+          dependencies.add(Uri.directory(parent, windows: Platform.isWindows));
+        }
+        try {
+          final rawTarget = Link(current).targetSync();
+          final resolvedTarget = p.normalize(
+            p.isAbsolute(rawTarget) ? rawTarget : p.join(parent, rawTarget),
+          );
+          if (visited.add(resolvedTarget)) {
+            queue.add((
+              path: resolvedTarget,
+              isDirectoryLeaf: isLeaf && item.isDirectoryLeaf,
+            ));
+          }
+        } on FileSystemException {
+          // Best-effort if the symlink disappears concurrently.
+        }
       }
+      current = parent;
+      isLeaf = false;
     }
-    current = parent;
-    isLeaf = false;
   }
 }
 
@@ -728,11 +752,12 @@ Future<void> _stageSharedLibrary({
       if (Platform.isWindows) {
         final attrib = await Process.run('attrib', <String>['-R', stagedPath]);
         if (attrib.exitCode != 0) {
+          final details = '${attrib.stderr}${attrib.stdout}'.trim();
           throw BuildError(
             message:
                 'Failed to clear read-only attribute on previously staged '
                 'library $stagedPath (attrib exited with ${attrib.exitCode}): '
-                '${attrib.stderr}',
+                '$details',
           );
         }
       }

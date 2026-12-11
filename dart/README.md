@@ -13,8 +13,8 @@ installation, SDK setup, CSP nonce, partial navigation, and streaming examples.
 
 Until `package:microsoft_webui` is published to `pub.dev`, depend on the `dart`
 subdirectory via a Pub `git:` dependency pinned to a release tag that includes
-`dart/` (starting with `v3.6.0`) or a commit SHA on `main`, paired with the
-standalone native SDK matching `webuiSdkVersion`:
+`dart/` or a commit SHA on `main`, paired with the standalone native SDK
+matching `webuiSdkVersion`:
 
 ```yaml
 dependencies:
@@ -22,7 +22,7 @@ dependencies:
     git:
       url: https://github.com/microsoft/webui.git
       path: dart
-      ref: v3.6.0
+      ref: v3.6.0 # replace with a release tag containing dart/ or a main commit SHA
 ```
 
 Compile your HTML and CSS templates ahead of time with the version-matched
@@ -72,11 +72,13 @@ Future<void> main() async {
   final serverDone = Completer<void>();
 
   Future<void> handleRequest(HttpRequest request) async {
+    var responseCommitted = false;
     try {
       if (request.uri.path == '/stream') {
         request.response
           ..bufferOutput = false
           ..headers.contentType = ContentType.html;
+        responseCommitted = true;
         await request.response.addStream(
           renderer.streamBytes(
             RenderState.fromMap({'title': 'Streaming', 'heading': 'Live'}),
@@ -103,15 +105,21 @@ Future<void> main() async {
         ..add(htmlBytes);
     } on WebUIException catch (error) {
       stderr.writeln(error);
-      request.response
-        ..statusCode = HttpStatus.internalServerError
-        ..write('Internal Server Error');
+      if (!responseCommitted) {
+        try {
+          request.response
+            ..statusCode = HttpStatus.internalServerError
+            ..write('Internal Server Error');
+        } on Object {
+          // Headers were already committed or the client disconnected.
+        }
+      }
     } catch (error) {
       stderr.writeln(error);
     } finally {
       try {
         await request.response.close();
-      } on IOException {
+      } on Object {
         // Client disconnected before the response finished closing.
       }
     }

@@ -23,7 +23,7 @@ Dart's Native Assets hook bundles the prebuilt shared library directly without
 requiring a host C compiler at build time.
 
 Add the `git:` dependency to your application's `pubspec.yaml`, pinned to a
-release tag or commit SHA:
+release tag that includes `dart/` or a commit SHA on `main`:
 
 ```yaml
 dependencies:
@@ -31,7 +31,7 @@ dependencies:
     git:
       url: https://github.com/microsoft/webui.git
       path: dart
-      ref: v3.6.0
+      ref: v3.6.0 # replace with a release tag containing dart/ or a main commit SHA
 ```
 
 Select the native SDK archive using `webuiSdkVersion` (exported by
@@ -128,15 +128,19 @@ Future<void> main() async {
         ..add(htmlBytes);
     } on WebUIException catch (error) {
       stderr.writeln(error);
-      request.response
-        ..statusCode = HttpStatus.internalServerError
-        ..write('Internal Server Error');
+      try {
+        request.response
+          ..statusCode = HttpStatus.internalServerError
+          ..write('Internal Server Error');
+      } on Object {
+        // Headers were already committed or the client disconnected.
+      }
     } catch (error) {
       stderr.writeln(error);
     } finally {
       try {
         await request.response.close();
-      } on IOException {
+      } on Object {
         // Client disconnected before the response finished closing.
       }
     }

@@ -112,7 +112,7 @@ fn check_package_tests(
 
     resolve_dart_packages(&dart_pkg)?;
 
-    if has_host_libclang() {
+    if let Some(libclang_path) = find_host_libclang() {
         let generated_out = root.join("webui_ffi.g.dart");
         let header_path = workspace.join("crates/webui-ffi/include/webui_ffi.h");
         let header_str = header_path
@@ -121,6 +121,9 @@ fn check_package_tests(
         let out_str = generated_out
             .to_str()
             .ok_or("Temporary ffigen output path must be valid UTF-8")?;
+        let libclang_str = libclang_path
+            .to_str()
+            .ok_or("Resolved libclang path must be valid UTF-8")?;
         checked(
             build_command(
                 "dart",
@@ -131,6 +134,8 @@ fn check_package_tests(
                     header_str,
                     "--output",
                     out_str,
+                    "--libclang",
+                    libclang_str,
                 ],
             )
             .current_dir(&dart_pkg),
@@ -401,7 +406,7 @@ fn minimal_system_path() -> OsString {
     }
 }
 
-fn has_host_libclang() -> bool {
+fn find_host_libclang() -> Option<PathBuf> {
     let dylib_name = if cfg!(windows) {
         "libclang.dll"
     } else if cfg!(target_os = "macos") {
@@ -413,12 +418,15 @@ fn has_host_libclang() -> bool {
     for var in ["LIBCLANG_PATH", "LLVM_PATH"] {
         if let Some(raw) = std::env::var_os(var) {
             let p = PathBuf::from(raw);
-            if p.is_file()
-                || p.join(dylib_name).is_file()
-                || p.join("lib").join(dylib_name).is_file()
-                || p.join("bin").join(dylib_name).is_file()
-            {
-                return true;
+            for candidate in [
+                p.clone(),
+                p.join(dylib_name),
+                p.join("lib").join(dylib_name),
+                p.join("bin").join(dylib_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -432,7 +440,7 @@ fn has_host_libclang() -> bool {
             "/usr/lib/aarch64-linux-gnu/libclang.so",
         ] {
             if Path::new(candidate).is_file() {
-                return true;
+                return Some(PathBuf::from(candidate));
             }
         }
         if let Ok(out) = Command::new("ldconfig").arg("-p").output() {
@@ -441,7 +449,7 @@ fn has_host_libclang() -> bool {
                 for line in text.lines() {
                     if let Some(path) = ldconfig_line_c_api_libclang_path(line) {
                         if Path::new(path).is_file() {
-                            return true;
+                            return Some(PathBuf::from(path));
                         }
                     }
                 }
@@ -454,7 +462,7 @@ fn has_host_libclang() -> bool {
             "/usr/local/opt/llvm/lib/libclang.dylib",
         ] {
             if Path::new(candidate).is_file() {
-                return true;
+                return Some(PathBuf::from(candidate));
             }
         }
         if let Ok(out) = Command::new("xcode-select").arg("-print-path").output() {
@@ -463,7 +471,7 @@ fn has_host_libclang() -> bool {
                 let candidate = Path::new(xcode.trim())
                     .join("Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib");
                 if candidate.is_file() {
-                    return true;
+                    return Some(candidate);
                 }
             }
         }
@@ -474,7 +482,7 @@ fn has_host_libclang() -> bool {
             r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\ARM64\bin\libclang.dll",
         ] {
             if Path::new(candidate).is_file() {
-                return true;
+                return Some(PathBuf::from(candidate));
             }
         }
     }
@@ -485,13 +493,14 @@ fn has_host_libclang() -> bool {
     {
         if out.status.success() {
             let printed = String::from_utf8_lossy(&out.stdout);
-            if Path::new(printed.trim()).is_file() {
-                return true;
+            let candidate = Path::new(printed.trim());
+            if candidate.is_file() {
+                return Some(candidate.to_path_buf());
             }
         }
     }
 
-    false
+    None
 }
 
 /// Extract the resolved library path from an `ldconfig -p` line only when the
