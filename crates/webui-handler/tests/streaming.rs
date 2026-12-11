@@ -2265,6 +2265,178 @@ fn streaming_open_span_and_nested_boundary_emit_single_inline_style_source() {
 }
 
 #[test]
+fn streaming_missing_host_binding_forwards_as_shadowed_absent_across_boundary() {
+    let protocol = parsed_protocol(
+        &document(
+            r#"<outer-link href="{{missingUrl}}" download="{{missingDownload}}"></outer-link>"#,
+        ),
+        &[
+            (
+                "outer-link",
+                concat!(
+                    "<section>",
+                    r#"<boundary name="inside">"#,
+                    r#"<inner-link href="{{href}}" download="{{download}}"></inner-link>"#,
+                    "</boundary>",
+                    r#"<p><a href="{{href}}">{{href}}</a></p>"#,
+                    "</section>",
+                ),
+            ),
+            (
+                "inner-link",
+                concat!(
+                    r#"<a href="{{href}}" download="{{download}}">{{href}}</a>"#,
+                    r#"<if condition="href">YES</if>"#,
+                    r#"<if condition="!href">NO</if>"#,
+                    r#"<if condition="href == ''">EQ_EMPTY</if>"#,
+                ),
+            ),
+        ],
+    );
+
+    let run_streaming = |start_state: &serde_json::Value, resume_state: &serde_json::Value| {
+        let mut session = new_session(Arc::clone(&protocol), "/");
+        let mut html = String::new();
+        let mut step = session.start(start_state).unwrap();
+        html.push_str(&String::from_utf8(step.bytes).unwrap());
+        while !step.done {
+            let boundary = step.boundary.unwrap();
+            let committed = session
+                .resume(boundary.instance_id, resume_state, BoundaryMode::Final)
+                .unwrap();
+            html.push_str(&String::from_utf8(committed.bytes).unwrap());
+            if committed.done {
+                break;
+            }
+            step = session.advance().unwrap();
+            html.push_str(&String::from_utf8(step.bytes).unwrap());
+        }
+        html
+    };
+
+    // Missing parent bindings must stay shadowed-absent across boundary suspension
+    // even when both start and resumed global state provide colliding `href`/`download`.
+    let html_missing = run_streaming(
+        &test_json!({
+            "href": "https://global.example",
+            "download": "global.txt"
+        }),
+        &test_json!({
+            "href": "https://resumed.example",
+            "download": "resumed.txt"
+        }),
+    );
+    assert!(
+        !html_missing.contains("href="),
+        "missing host binding must omit href across boundary: {html_missing}"
+    );
+    assert!(
+        !html_missing.contains("download="),
+        "missing host binding must omit download across boundary: {html_missing}"
+    );
+    assert!(
+        html_missing.contains(concat!(
+            r#"<outer-link data-ws data-ws-span="0"><template shadowrootmode="open"><section>"#,
+            r#"<!--wb:0--><inner-link data-ws data-ws-enclosing="0"><template shadowrootmode="open">"#,
+            "<a></a>NO",
+            "</template></inner-link><!--/wb:0-->",
+        )),
+        "missing host binding must shadow outer/resumed global state across boundary: {html_missing}"
+    );
+    assert!(
+        !html_missing.contains("YES") && !html_missing.contains("EQ_EMPTY"),
+        "child inside boundary must see missing (not empty string or truthy): {html_missing}"
+    );
+    assert!(
+        html_missing.contains("<p><a></a></p>"),
+        "post-boundary outer template must also retain shadowed-absent: {html_missing}"
+    );
+
+    // Explicit `""` still forwards and renders empty attributes + EQ_EMPTY.
+    let html_empty = run_streaming(
+        &test_json!({"missingUrl": "", "missingDownload": ""}),
+        &test_json!({}),
+    );
+    assert!(
+        html_empty.contains(r#"<outer-link href="" download="" "#),
+        "explicit empty string must remain on host: {html_empty}"
+    );
+    assert!(
+        html_empty.contains(r#"<a href="" download=""></a>NOEQ_EMPTY"#),
+        "explicit empty string must forward to inner link: {html_empty}"
+    );
+
+    // Explicit `0` and `false` remain rendered; explicit `null` omits attributes and prints "null".
+    let html_falsy = run_streaming(
+        &test_json!({"missingUrl": 0, "missingDownload": false}),
+        &test_json!({}),
+    );
+    assert!(
+        html_falsy.contains(r#"<a href="0" download="false">0</a>NO"#),
+        "explicit 0 and false must forward unchanged: {html_falsy}"
+    );
+
+    let html_null = run_streaming(
+        &test_json!({"missingUrl": null, "missingDownload": null}),
+        &test_json!({}),
+    );
+    assert!(
+        !html_null.contains("href=") && !html_null.contains("download="),
+        "explicit null must omit attributes: {html_null}"
+    );
+    assert!(
+        html_null.contains("<a>null</a>NO"),
+        "explicit null must preserve text formatting: {html_null}"
+    );
+}
+
+#[test]
+fn streaming_boundary_free_missing_host_binding_parity() {
+    let protocol = parsed_protocol(
+        &document(concat!(
+            r#"<boundary name="slot">"#,
+            r#"<mai-link href="{{missingUrl}}" download="{{missingDownload}}"></mai-link>"#,
+            "</boundary>",
+        )),
+        &[(
+            "mai-link",
+            r#"<a href="{{href}}" download="{{download}}">{{href}}</a><if condition="!href">ACTION</if>"#,
+        )],
+    );
+
+    let mut session = new_session(Arc::clone(&protocol), "/");
+    let mut streamed = String::new();
+    let mut step = session
+        .start(&test_json!({"href": "https://global.example"}))
+        .unwrap();
+    streamed.push_str(&String::from_utf8(step.bytes).unwrap());
+    while !step.done {
+        let boundary = step.boundary.unwrap();
+        let committed = session
+            .resume(
+                boundary.instance_id,
+                &test_json!({"href": "https://global.example"}),
+                BoundaryMode::Final,
+            )
+            .unwrap();
+        streamed.push_str(&String::from_utf8(committed.bytes).unwrap());
+        if committed.done {
+            break;
+        }
+        step = session.advance().unwrap();
+        streamed.push_str(&String::from_utf8(step.bytes).unwrap());
+    }
+    assert!(
+        !streamed.contains("href=") && !streamed.contains("download="),
+        "boundary-free component in streaming mode must omit unresolved attrs: {streamed}"
+    );
+    assert!(
+        streamed.contains("<a></a>ACTION"),
+        "boundary-free component in streaming mode must render empty text and falsy condition: {streamed}"
+    );
+}
+
+#[test]
 fn fixed_entry_plan_and_name_table_are_absent() {
     let route_handler = include_str!("../src/route_handler.rs");
     let streaming_module = include_str!("../src/streaming/mod.rs");
