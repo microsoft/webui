@@ -9,7 +9,7 @@
             type="radio"
             name="install-manager"
             value="{{option.id}}"
-            ?checked="{{option.selected}}"
+            :checked="{{option.selected}}"
             ?disabled="{{!installReady}}"
             @change="{selectManager(option.id)}"
           />

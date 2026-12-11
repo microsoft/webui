@@ -49,6 +49,7 @@ pub use webui_handler::lazy_packs::{
     PACK_OUTPUT_DIR,
 };
 pub use webui_parser::codes::LAZY_STATIC_IMPORT_DEFEAT;
+pub use webui_parser::codes::NATIVE_CONTROL_ATTRIBUTE;
 pub use webui_parser::component_modules::validate_component_module;
 pub use webui_protocol::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 

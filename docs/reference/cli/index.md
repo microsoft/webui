@@ -1400,8 +1400,9 @@ webui build ./my-app --out ./dist --format json
 ```
 
 Fields that don't apply to a diagnostic are `null`. Native browser build warnings,
-state projection warnings (`PROJ-B003`), and lazy static-import defeat warnings
-(`lazy-static-import-defeat`) use `"severity": "warning"` and an empty `chain`.
+state projection warnings (`PROJ-B003`), lazy static-import defeat warnings
+(`lazy-static-import-defeat`), and native form-control attribute warnings
+(`native-control-attribute`) use `"severity": "warning"` and an empty `chain`.
 The `code` is stable across releases. Branch on it rather than on the
 human-readable `message`.
 

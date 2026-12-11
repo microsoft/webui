@@ -30,10 +30,7 @@ import {
   STREAMED_HOST_ATTR,
   STREAMING_BOUNDARY_ACTIVATE,
 } from './streaming-mode.js';
-import {
-  TEMPLATES_REGISTERED_EVENT,
-  templateRegistrationDetail,
-} from './template-events.js';
+import { onTemplatesRegistered } from './template-events.js';
 import type { TemplateMeta } from './template.js';
 import { templateCacheHooks } from './template-cache-contract.js';
 import { runHydrationBatch } from './hydration-batch.js';
@@ -186,15 +183,8 @@ export function installTemplateElementRuntime(): void {
     runtimeInstalled = true;
     installTemplateDefinitionPreparation(null);
 
-    window.addEventListener(TEMPLATES_REGISTERED_EVENT, (event: Event) => {
-      const detail = templateRegistrationDetail(event);
-      if (!detail) return;
-      try {
-        defineTemplateHosts(detail.templates);
-      } catch (error) {
-        if (!detail.waitUntil) throw error;
-        detail.waitUntil(Promise.reject(error));
-      }
+    onTemplatesRegistered((detail) => {
+      defineTemplateHosts(detail.templates);
     });
 
     // Claim whatever templates are already registered immediately — streamed
