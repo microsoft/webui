@@ -420,6 +420,28 @@ impl<'a> JsonTape<'a> {
         }
     }
 
+    /// Borrow the exact UTF-8 JSON source text backing this tape.
+    #[must_use]
+    #[inline]
+    pub fn raw_json(&self) -> &'a str {
+        self.input
+    }
+
+    /// Borrow the root value's compact, validated raw JSON span when canonical.
+    #[must_use]
+    #[inline]
+    pub fn root_compact_raw_json(&'a self) -> Option<&'a str> {
+        self.node_compact_raw(0)
+    }
+
+    #[inline]
+    pub(crate) fn node_raw(&'a self, node_index: u32) -> Option<&'a str> {
+        self.arena
+            .nodes
+            .get(node_index as usize)?
+            .raw_json(self.input)
+    }
+
     #[inline]
     pub(crate) fn node_compact_raw(&'a self, node_index: u32) -> Option<&'a str> {
         self.arena
@@ -756,6 +778,12 @@ impl<'a> TapeObj<'a> {
     pub(crate) fn get_compact_raw_json(self, key: &str) -> Option<&'a str> {
         let node = self.find_value_node(key)?;
         self.tape.node_compact_raw(node)
+    }
+
+    #[inline]
+    pub(crate) fn get_raw_json(self, key: &str) -> Option<&'a str> {
+        let node = self.find_value_node(key)?;
+        self.tape.node_raw(node)
     }
 
     #[inline]

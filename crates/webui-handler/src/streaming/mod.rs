@@ -152,11 +152,16 @@ impl<'w, W: FlushWriter + ?Sized> StreamingSink<'w, W> {
         }
     }
 
-    fn into_opening_buf(mut self) -> String {
+    #[inline]
+    fn reset_opening_buf(&mut self) {
         self.opening_buf.clear();
         if self.opening_buf.capacity() > Self::MAX_RETAINED_OPENING_CAPACITY {
             self.opening_buf.shrink_to(Self::INITIAL_OPENING_CAPACITY);
         }
+    }
+
+    fn into_opening_buf(mut self) -> String {
+        self.reset_opening_buf();
         self.opening_buf
     }
 
@@ -306,7 +311,7 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         }
         self.opening_active = false;
         let Some(root_offset) = self.opening_root_offset.take() else {
-            self.opening_buf.clear();
+            self.reset_opening_buf();
             return Err(HandlerError::Invariant(
                 "buffered component opening has no compiler root marker".to_string(),
             ));
@@ -341,7 +346,7 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
             self.dirty = true;
             self.transport.write(tail)?;
         }
-        self.opening_buf.clear();
+        self.reset_opening_buf();
         Ok(())
     }
 }
@@ -454,5 +459,60 @@ impl WebUIHandler {
     ) -> Result<()> {
         self.stream_response(protocol, options, writer)?
             .render_all(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Sink(String);
+
+    impl ResponseWriter for Sink {
+        fn write(&mut self, content: &str) -> Result<()> {
+            self.0.push_str(content);
+            Ok(())
+        }
+
+        fn end(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FlushWriter for Sink {
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streaming_sink_caps_opening_buffer_on_commit_and_error() -> Result<()> {
+        let mut out = Sink::default();
+        let mut sink = StreamingSink::new(&mut out);
+        sink.stream_begin_component()?;
+        let large_opening = format!("<div data-pad=\"{}\">", "x".repeat(8192));
+        sink.write(&large_opening)?;
+        sink.stream_mark_component_root()?;
+        assert!(sink.opening_buf.capacity() > StreamingSink::<Sink>::MAX_RETAINED_OPENING_CAPACITY);
+
+        sink.stream_commit_component(None, None, false)?;
+        assert!(sink.opening_buf.is_empty());
+        assert!(
+            sink.opening_buf.capacity() <= StreamingSink::<Sink>::MAX_RETAINED_OPENING_CAPACITY,
+            "expected opening_buf capacity to shrink after commit, got {}",
+            sink.opening_buf.capacity()
+        );
+
+        // Missing root marker also clears and caps the opening buffer on error.
+        sink.stream_begin_component()?;
+        sink.write(&large_opening)?;
+        assert!(sink.stream_commit_component(None, None, false).is_err());
+        assert!(sink.opening_buf.is_empty());
+        assert!(
+            sink.opening_buf.capacity() <= StreamingSink::<Sink>::MAX_RETAINED_OPENING_CAPACITY
+        );
+        assert_eq!(out.0, large_opening);
+        Ok(())
     }
 }

@@ -136,7 +136,7 @@ impl FrozenEventRoot {
     #[cfg(feature = "streaming-tape")]
     pub(crate) fn unchanged_state_ref(&self, input: StateRef<'_>, frozen: StateRef<'_>) -> bool {
         if self.is_whole() {
-            return input.json_equals(frozen);
+            return input.value_equals(frozen);
         }
         self.paths.iter().enumerate().all(|(index, path)| {
             path_matches_state_ref(
@@ -146,6 +146,23 @@ impl FrozenEventRoot {
                 self.compact_lengths && sole_length_path(&self.paths, index),
             )
         })
+    }
+
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn snapshot_state_ref(&self, input: StateRef<'_>) -> Value {
+        if self.is_whole() {
+            return input.to_value();
+        }
+        let mut projected = Value::Null;
+        for (index, path) in self.paths.iter().enumerate() {
+            copy_state_ref_path(
+                input,
+                path,
+                &mut projected,
+                self.compact_lengths && sole_length_path(&self.paths, index),
+            );
+        }
+        projected
     }
 }
 
@@ -377,6 +394,52 @@ fn path_matches(
 }
 
 #[cfg(feature = "streaming-tape")]
+fn copy_state_ref_path(
+    mut current: StateRef<'_>,
+    path: &[HydrationReadField],
+    mut target: &mut Value,
+    compact: bool,
+) {
+    for (position, field) in path.iter().enumerate() {
+        match current.kind() {
+            StateKind::Object(obj) => {
+                if target.is_null() {
+                    *target = Value::Object(Map::new());
+                }
+                let Some(child) = obj.get(&field.key) else {
+                    return;
+                };
+                current = child;
+                target = &mut target[field.key.as_str()];
+            }
+            StateKind::Array(items) => {
+                if target.is_null() {
+                    *target = Value::Array(vec![Value::Null; items.len()]);
+                }
+                let Some(index) = field.array_index.map(|i| i as usize) else {
+                    return;
+                };
+                let Some(child) = items.get(index) else {
+                    return;
+                };
+                current = child;
+                target = &mut target[index];
+            }
+            StateKind::Str(text) if field.key == "length" && position + 1 == path.len() => {
+                if compact && compact_string_length(text.len()) {
+                    *target = string_length_shape(text.len());
+                } else {
+                    *target = Value::String(text.to_owned());
+                }
+                return;
+            }
+            _ => return,
+        }
+    }
+    *target = current.to_value();
+}
+
+#[cfg(feature = "streaming-tape")]
 fn path_matches_state_ref(
     mut input: StateRef<'_>,
     mut frozen: StateRef<'_>,
@@ -404,10 +467,16 @@ fn path_matches_state_ref(
                         _ => false,
                     };
                 }
-                return input.json_equals(frozen);
+                return input.value_equals(frozen);
             }
             _ => {
-                return frozen.is_null() || (input.as_str().is_some() && input.json_equals(frozen))
+                return match frozen.kind() {
+                    StateKind::Array(_) | StateKind::Object(_) => false,
+                    StateKind::Str(_) if field.key == "length" && position + 1 == path.len() => {
+                        false
+                    }
+                    _ => true,
+                };
             }
         };
         match (next, prior) {
@@ -416,7 +485,7 @@ fn path_matches_state_ref(
             _ => return false,
         }
     }
-    input.json_equals(frozen)
+    input.value_equals(frozen)
 }
 
 pub(crate) fn has_narrow_roots<'a>(

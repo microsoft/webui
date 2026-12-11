@@ -413,10 +413,7 @@ impl Protocol {
             session_options,
         )
         .map_err(streaming_error)?;
-        Ok(StreamingSession {
-            inner,
-            base_tape: None,
-        })
+        Ok(StreamingSession { inner })
     }
 }
 
@@ -476,7 +473,6 @@ pub struct JsStreamOptions {
 #[napi]
 pub struct StreamingSession {
     inner: HandlerStreamingSession,
-    base_tape: Option<Arc<OwnedJsonTape>>,
 }
 
 /// Runtime boundary occurrence returned by a streaming step.
@@ -513,14 +509,14 @@ impl StreamingSession {
         &mut self,
         state: Either<&External<Arc<OwnedJsonTape>>, StateJsonInput<'_>>,
     ) -> napi::Result<JsStreamStep> {
-        let tape = resolve_streaming_tape(state, None)?;
-        let step = self
-            .inner
-            .start(Arc::clone(&tape))
+        let tape = match state {
+            Either::A(prepared) => Arc::clone(prepared),
+            Either::B(json_input) => parse_state_tape(json_input)?,
+        };
+        self.inner
+            .start_tape(tape)
             .and_then(stream_step)
-            .map_err(streaming_error)?;
-        self.base_tape = Some(tape);
-        Ok(step)
+            .map_err(streaming_error)
     }
 
     /// Commit the pending occurrence through its checkpoint, then stop.
@@ -534,12 +530,34 @@ impl StreamingSession {
         state: Either<&External<Arc<OwnedJsonTape>>, StateJsonInput<'_>>,
         mode: Option<String>,
     ) -> napi::Result<JsStreamStep> {
-        let tape = resolve_streaming_tape(state, self.base_tape.as_ref())?;
         let mode = parse_boundary_mode(mode.as_deref())?;
-        self.inner
-            .resume(BoundaryInstanceId::from_raw(instance_id), tape, mode)
-            .and_then(stream_step)
-            .map_err(streaming_error)
+        let id = BoundaryInstanceId::from_raw(instance_id);
+        match state {
+            Either::A(prepared) => self
+                .inner
+                .resume_tape(id, Arc::clone(prepared), mode)
+                .and_then(stream_step)
+                .map_err(streaming_error),
+            Either::B(json_input) => {
+                if let Some(base) = self.inner.retained_base_tape() {
+                    if base.raw_json().as_bytes() == json_input.as_bytes() {
+                        let base = Arc::clone(base);
+                        return self
+                            .inner
+                            .resume_tape(id, base, mode)
+                            .and_then(stream_step)
+                            .map_err(streaming_error);
+                    }
+                }
+                let text = json_input.as_utf8_str()?;
+                with_thread_local_tape(text, |tape| {
+                    self.inner.resume_borrowed_tape(id, *tape, mode)
+                })
+                .map_err(state_tape_error)?
+                .and_then(stream_step)
+                .map_err(streaming_error)
+            }
+        }
     }
 
     /// Commit the pending occurrence against the session's retained state.
@@ -663,23 +681,6 @@ fn parse_state_tape(state_json: StateJsonInput<'_>) -> napi::Result<Arc<OwnedJso
     }
     .map_err(state_tape_error)?;
     Ok(Arc::new(tape))
-}
-
-fn resolve_streaming_tape(
-    state: Either<&External<Arc<OwnedJsonTape>>, StateJsonInput<'_>>,
-    base_tape: Option<&Arc<OwnedJsonTape>>,
-) -> napi::Result<Arc<OwnedJsonTape>> {
-    match state {
-        Either::A(prepared) => Ok(Arc::clone(prepared)),
-        Either::B(json_input) => {
-            if let Some(base) = base_tape {
-                if base.raw_json().as_bytes() == json_input.as_bytes() {
-                    return Ok(Arc::clone(base));
-                }
-            }
-            parse_state_tape(json_input)
-        }
-    }
 }
 
 fn create_handler(plugin: Option<String>) -> napi::Result<WebUIHandler> {
@@ -861,21 +862,47 @@ mod tests {
     }
 
     #[test]
-    fn resolve_streaming_tape_reuses_base_arc_on_identical_bytes() -> napi::Result<()> {
-        let raw = r#"{"feed":[{"id":1}],"weather":{"temp":72}}"#;
-        let base =
-            resolve_streaming_tape(Either::B(StateJsonInput::Borrowed(raw.as_bytes())), None)?;
-        let reused = resolve_streaming_tape(
-            Either::B(StateJsonInput::Borrowed(raw.as_bytes())),
-            Some(&base),
+    fn streaming_session_reuses_retained_tape_and_handles_borrowed_patch() -> napi::Result<()> {
+        let bytes = build_protocol(concat!(
+            "<html><head></head><body>",
+            r#"<boundary name="a"><p>{{title}}</p></boundary>"#,
+            r#"<boundary name="b"><p>{{weather.temp}}</p></boundary>"#,
+            "</body></html>",
+        ));
+        let protocol = Protocol::new(Buffer::from(bytes), None)?;
+        let mut session =
+            protocol.stream_response("index.html".to_string(), "/".to_string(), None)?;
+        let base_json = r#"{"title":"Hello","weather":{"temp":60}}"#;
+        let step0 = session.start(Either::B(StateJsonInput::Borrowed(base_json.as_bytes())))?;
+        let retained_ptr = session
+            .inner
+            .retained_base_tape()
+            .map(Arc::as_ptr)
+            .expect("start should retain base tape");
+        let b0 = step0.boundary.expect("first boundary");
+        let _ = session.resume(
+            b0.instance_id,
+            Either::B(StateJsonInput::Borrowed(base_json.as_bytes())),
+            None,
         )?;
-        assert!(Arc::ptr_eq(&base, &reused));
-
-        let different = resolve_streaming_tape(
-            Either::B(StateJsonInput::Borrowed(br#"{"weather":{"temp":68}}"#)),
-            Some(&base),
+        assert_eq!(
+            session.inner.retained_base_tape().map(Arc::as_ptr),
+            Some(retained_ptr),
+            "identical JSON resume should reuse the retained base tape"
+        );
+        let b1 = session.advance()?.boundary.expect("second boundary");
+        let step1 = session.resume(
+            b1.instance_id,
+            Either::B(StateJsonInput::Borrowed(br#"{"weather":{"temp":72}}"#)),
+            None,
         )?;
-        assert!(!Arc::ptr_eq(&base, &different));
+        assert!(
+            std::str::from_utf8(step1.bytes.as_ref())
+                .expect("utf8")
+                .contains("<p>72</p>"),
+            "borrowed tape patch should render updated weather"
+        );
+        assert!(session.advance()?.done);
         Ok(())
     }
 

@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Number, Value};
-#[cfg(feature = "streaming-tape")]
-use webui_state::OwnedJsonTape;
 use webui_state::StateRef;
+#[cfg(feature = "streaming-tape")]
+use webui_state::{JsonTape, OwnedJsonTape};
 
 use super::error::{boundary_order_error, state_update_type_error};
 use super::snapshot::SessionState;
@@ -115,18 +115,15 @@ impl BoundaryKey {
     }
 }
 
-/// Borrowed, owned, or immutable tape-backed JSON state supplied to a streaming step.
+/// Borrowed or owned JSON state supplied to a streaming step.
 ///
-/// `Value`, `&Value`, `&Arc<Value>`, and `Arc<OwnedJsonTape>` convert
-/// implicitly, so callers use one method name without losing ownership control.
+/// `Value`, `&Value`, and `&Arc<Value>` convert implicitly, so callers use one
+/// method name without losing ownership control.
 pub enum StreamingState<'a> {
     /// State retained by the caller; the session clones only its projection.
     Borrowed(&'a Value),
     /// State transferred to the session so changed subtrees can move.
     Owned(Value),
-    /// Immutable parsed JSON tape shared by reference count without cloning.
-    #[cfg(feature = "streaming-tape")]
-    Tape(Arc<OwnedJsonTape>),
 }
 
 impl<'a, T> From<&'a T> for StreamingState<'a>
@@ -153,10 +150,22 @@ impl From<Value> for StreamingState<'_> {
     }
 }
 
-#[cfg(feature = "streaming-tape")]
-impl From<Arc<OwnedJsonTape>> for StreamingState<'_> {
-    fn from(state: Arc<OwnedJsonTape>) -> Self {
-        Self::Tape(state)
+/// Internal state input covering both public `StreamingState` and tape-backed inputs.
+pub(crate) enum SessionStateInput<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+    #[cfg(feature = "streaming-tape")]
+    Tape(Arc<OwnedJsonTape>),
+    #[cfg(feature = "streaming-tape")]
+    BorrowedTape(JsonTape<'a>),
+}
+
+impl<'a> From<StreamingState<'a>> for SessionStateInput<'a> {
+    fn from(state: StreamingState<'a>) -> Self {
+        match state {
+            StreamingState::Borrowed(value) => Self::Borrowed(value),
+            StreamingState::Owned(value) => Self::Owned(value),
+        }
     }
 }
 
@@ -257,7 +266,15 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         state: impl Into<StreamingState<'state>>,
     ) -> Result<StreamStatus> {
         let (core, call) = self.parts();
-        core.start(call, state)
+        core.start(call, state.into().into())
+    }
+
+    /// Render until the first runtime boundary occurrence or terminal using an
+    /// immutable parsed JSON tape without allocating a `serde_json::Value` tree.
+    #[cfg(feature = "streaming-tape")]
+    pub fn start_tape(&mut self, state: Arc<OwnedJsonTape>) -> Result<StreamStatus> {
+        let (core, call) = self.parts();
+        core.start(call, SessionStateInput::Tape(state))
     }
 
     /// Commit the pending occurrence through its checkpoint, then stop.
@@ -279,7 +296,39 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         mode: BoundaryMode,
     ) -> Result<StreamStatus> {
         let (core, call) = self.parts();
-        core.resume(call, instance_id, state, mode)
+        core.resume(call, instance_id, state.into().into(), mode)
+    }
+
+    /// Commit the pending occurrence using an immutable parsed JSON tape.
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: Arc<OwnedJsonTape>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
+        let (core, call) = self.parts();
+        core.resume(call, instance_id, SessionStateInput::Tape(state), mode)
+    }
+
+    /// Commit the pending occurrence using a borrowed JSON tape.
+    ///
+    /// Allows callers backed by a reusable scratch tape buffer to diff and
+    /// overlay state changes without allocating a per-call [`OwnedJsonTape`].
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_borrowed_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: JsonTape<'_>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
+        let (core, call) = self.parts();
+        core.resume(
+            call,
+            instance_id,
+            SessionStateInput::BorrowedTape(state),
+            mode,
+        )
     }
 
     /// Commit the pending occurrence against the retained state snapshot.
@@ -429,10 +478,10 @@ impl SessionCore {
         })
     }
 
-    pub(crate) fn start<'s>(
+    pub(crate) fn start(
         &mut self,
         call: SessionCall<'_, '_>,
-        state: impl Into<StreamingState<'s>>,
+        state: SessionStateInput<'_>,
     ) -> Result<StreamStatus> {
         self.require_usable("start")?;
         if self.started {
@@ -464,26 +513,31 @@ impl SessionCore {
         // requiring full projection pay for at most one response-local clone on
         // JSON inputs and zero clones on immutable tapes.
         self.frozen_state
-            .init(state.into(), &self.state_plan, self.route_callback)?;
+            .init(state, &self.state_plan, self.route_callback)?;
         self.started = true;
         self.run_step(call, StepGoal::NextBoundary, None)
     }
 
-    pub(crate) fn resume<'s>(
+    pub(crate) fn resume(
         &mut self,
         call: SessionCall<'_, '_>,
         instance_id: BoundaryInstanceId,
-        state: impl Into<StreamingState<'s>>,
+        state: SessionStateInput<'_>,
         mode: BoundaryMode,
     ) -> Result<StreamStatus> {
         self.require_resumable()?;
         self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
-        let changed =
-            self.frozen_state
-                .overlay(state.into(), &self.state_plan, self.route_callback)?;
+        let changed = self
+            .frozen_state
+            .overlay(state, &self.state_plan, self.route_callback)?;
         self.record_state_change(changed)?;
         self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
+    }
+
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn retained_base_tape(&self) -> Option<&Arc<OwnedJsonTape>> {
+        self.frozen_state.retained_base_tape()
     }
 
     pub(crate) fn resume_current(

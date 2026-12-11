@@ -11,8 +11,8 @@ use webui_protocol::{ComponentData, InitialStateStrategy, StateProjectionMode, W
 use webui_state::{JsonTape, OwnedJsonTape};
 
 use super::overlay::TapeSessionState;
-use super::SessionStateView;
-use crate::streaming::session::StreamingState;
+use super::{SessionState, SessionStateView};
+use crate::streaming::session::{SessionStateInput, StreamingState};
 use crate::streaming::vm::ContinuationStatePlan;
 use crate::streaming::BoundaryMode;
 use crate::{Protocol, RenderOptions, ResponseWriter, Result, WebUIHandler};
@@ -127,16 +127,16 @@ fn tape_streaming_matches_value_across_reuse_overlay_and_revert() -> Result<()> 
     let mut tape_sink = StringSink::default();
     {
         let mut stream = handler.stream_response(&protocol, &options, &mut tape_sink)?;
-        let b0 = stream.start(Arc::clone(&base_tape))?.boundary.unwrap();
-        stream.resume(b0.instance_id, Arc::clone(&base_tape), BoundaryMode::Final)?;
+        let b0 = stream.start_tape(Arc::clone(&base_tape))?.boundary.unwrap();
+        stream.resume_tape(b0.instance_id, Arc::clone(&base_tape), BoundaryMode::Final)?;
         let b1 = stream.advance()?.boundary.unwrap();
-        stream.resume(
+        stream.resume_tape(
             b1.instance_id,
             Arc::clone(&weather_tape),
             BoundaryMode::Final,
         )?;
         let b2 = stream.advance()?.boundary.unwrap();
-        stream.resume(b2.instance_id, Arc::clone(&base_tape), BoundaryMode::Final)?;
+        stream.resume_tape(b2.instance_id, Arc::clone(&base_tape), BoundaryMode::Final)?;
         assert!(stream.advance()?.done);
     }
 
@@ -160,7 +160,9 @@ fn tape_overlay_extra_keys_match_serde_json_entry_order() {
         keys: Box::new([]),
         events: Box::new([]),
     };
-    assert!(state.overlay(StreamingState::Tape(extra), &plan, false));
+    assert!(state
+        .overlay(SessionStateInput::Tape(extra), &plan, false)
+        .unwrap());
 
     let view = state.view();
     let obj = view.as_state_ref().as_object().unwrap();
@@ -190,9 +192,13 @@ fn tape_overlay_preserves_compact_raw_json_spans() {
     let base = Arc::new(
         OwnedJsonTape::parse_str(r#"{"a":{"x":1},"b":2}"#).expect("base tape should parse"),
     );
-    let extra = Arc::new(
-        OwnedJsonTape::parse_str(r#"{"b":{"y":3},"c":[4,5]}"#).expect("overlay tape should parse"),
-    );
+    let single_key =
+        Arc::new(OwnedJsonTape::parse_str(r#"{"b":{"y":3}}"#).expect("single-key tape"));
+    let large_val = format!(r#"{{"payload":"{}"}}"#, "z".repeat(2500));
+    let multi_key_json = format!(r#"{{"c":{large_val},"d":5}}"#);
+    let multi_key = Arc::new(OwnedJsonTape::parse_str(&multi_key_json).expect("multi-key tape"));
+    let multi_weak = Arc::downgrade(&multi_key);
+
     let mut state = TapeSessionState::new(base);
     let plan = ContinuationStatePlan {
         requires_full_state: true,
@@ -200,13 +206,20 @@ fn tape_overlay_preserves_compact_raw_json_spans() {
         keys: Box::new([]),
         events: Box::new([]),
     };
-    assert!(state.overlay(StreamingState::Tape(extra), &plan, false));
+    assert!(state
+        .overlay(SessionStateInput::Tape(single_key), &plan, false)
+        .unwrap());
+    assert!(state
+        .overlay(SessionStateInput::Tape(multi_key), &plan, false)
+        .unwrap());
+    // Multi-key incoming tape must not be pinned by the overlay.
+    assert!(multi_weak.upgrade().is_none());
 
     let view = state.view();
     let obj = view.as_state_ref().as_object().unwrap();
     assert_eq!(obj.get_compact_raw_json("a"), Some(r#"{"x":1}"#));
     assert_eq!(obj.get_compact_raw_json("b"), Some(r#"{"y":3}"#));
-    assert_eq!(obj.get_compact_raw_json("c"), Some("[4,5]"));
+    assert_eq!(obj.get_compact_raw_json("c"), Some(large_val.as_str()));
     assert_eq!(obj.get_compact_raw_json("missing"), None);
 }
 
@@ -241,10 +254,10 @@ fn tape_streaming_preserves_state_ref_on_unchanged_and_unread_event_siblings() -
 
     let mut sink = StringSink::default();
     let mut stream = handler.stream_response(&protocol, &options, &mut sink)?;
-    let a = stream.start(Arc::clone(&s1))?.boundary.unwrap();
+    let a = stream.start_tape(Arc::clone(&s1))?.boundary.unwrap();
     stream.resume_current(a.instance_id, BoundaryMode::Final)?;
     let b = stream.advance()?.boundary.unwrap();
-    stream.resume(b.instance_id, s2, BoundaryMode::Final)?;
+    stream.resume_tape(b.instance_id, s2, BoundaryMode::Final)?;
     assert!(stream.advance()?.done);
 
     assert!(
@@ -268,7 +281,9 @@ fn tape_raw_json_fast_path_reverts_overrides_for_distinct_identical_arcs() {
         events: Box::new([]),
     };
 
-    assert!(state.overlay(StreamingState::Tape(patched), &plan, false));
+    assert!(state
+        .overlay(SessionStateInput::Tape(patched), &plan, false)
+        .unwrap());
     assert_eq!(
         state
             .view()
@@ -281,7 +296,9 @@ fn tape_raw_json_fast_path_reverts_overrides_for_distinct_identical_arcs() {
         Some("temp")
     );
     // Distinct Arc with identical raw JSON must still revert the temporary override.
-    assert!(state.overlay(StreamingState::Tape(distinct_same), &plan, false));
+    assert!(state
+        .overlay(SessionStateInput::Tape(distinct_same), &plan, false)
+        .unwrap());
     assert_eq!(
         state
             .view()
@@ -294,5 +311,357 @@ fn tape_raw_json_fast_path_reverts_overrides_for_distinct_identical_arcs() {
         Some("orig")
     );
     // Re-applying identical JSON when no overrides remain reports no change.
-    assert!(!state.overlay(StreamingState::Tape(base), &plan, false));
+    assert!(!state
+        .overlay(SessionStateInput::Tape(base), &plan, false)
+        .unwrap());
+}
+
+#[test]
+fn tape_projection_drops_unprojected_keys_and_unread_event_siblings() -> Result<()> {
+    let protocol = build_event_protocol(
+        concat!(
+            "<html><head></head><body>",
+            r#"<boundary name="a"><state-island></state-island></boundary>"#,
+            r#"<boundary name="b"><state-island></state-island></boundary>"#,
+            "</body></html>",
+        ),
+        r#"<p>{{shown}}</p><button @click="{open(selection.id)}">Go</button>"#,
+    );
+    let handler = WebUIHandler::new();
+    let options = RenderOptions::new("index.html", "/");
+    let raw_json = json!({
+        "shown": "hello",
+        "secret": "do-not-retain-or-emit",
+        "selection": { "id": 7, "privateToken": "drop-me" }
+    });
+    let tape = Arc::new(OwnedJsonTape::from_string(raw_json.to_string()).unwrap());
+    let weak_source = Arc::downgrade(&tape);
+
+    let mut value_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&protocol, &options, &mut value_sink)?;
+        let a = stream.start(&raw_json)?.boundary.unwrap();
+        stream.resume(a.instance_id, &raw_json, BoundaryMode::Final)?;
+        let b = stream.advance()?.boundary.unwrap();
+        stream.resume_current(b.instance_id, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    let mut tape_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&protocol, &options, &mut tape_sink)?;
+        let a = stream.start_tape(tape)?.boundary.unwrap();
+        // Original unprojected Arc was projected and dropped immediately.
+        assert!(weak_source.upgrade().is_none());
+        stream.resume_current(a.instance_id, BoundaryMode::Final)?;
+        let b = stream.advance()?.boundary.unwrap();
+        stream.resume_current(b.instance_id, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    assert_eq!(tape_sink.0, value_sink.0);
+    assert!(!tape_sink.0.contains("do-not-retain-or-emit"));
+    assert!(!tape_sink.0.contains("drop-me"));
+    Ok(())
+}
+
+#[test]
+fn non_object_tape_base_normalizes_on_json_and_tape_object_overlay() {
+    let plan = ContinuationStatePlan {
+        requires_full_state: true,
+        has_route_host: false,
+        keys: Box::new([]),
+        events: Box::new([]),
+    };
+    let null_tape = Arc::new(OwnedJsonTape::parse_str("null").unwrap());
+
+    let mut state = SessionState::empty();
+    state
+        .init(
+            SessionStateInput::Tape(Arc::clone(&null_tape)),
+            &plan,
+            false,
+        )
+        .unwrap();
+    let empty_obj = json!({});
+    // Matches `overlay_full_state`: normalizing `null` -> `{}` reports changed=true.
+    assert!(state
+        .overlay(SessionStateInput::Borrowed(&empty_obj), &plan, false)
+        .unwrap());
+    assert_eq!(state.view().as_state_ref().to_value(), json!({}));
+
+    let mut state2 = SessionState::empty();
+    state2
+        .init(SessionStateInput::Tape(null_tape), &plan, false)
+        .unwrap();
+    let patch_a = json!({"a": 1});
+    assert!(state2
+        .overlay(SessionStateInput::Borrowed(&patch_a), &plan, false)
+        .unwrap());
+    let patch_b = Arc::new(OwnedJsonTape::parse_str(r#"{"b":2}"#).unwrap());
+    assert!(state2
+        .overlay(SessionStateInput::Tape(patch_b), &plan, false)
+        .unwrap());
+    assert_eq!(
+        state2.view().as_state_ref().to_value(),
+        json!({"a": 1, "b": 2})
+    );
+}
+
+#[test]
+fn tape_value_equals_distinguishes_int_and_float_across_overlays() {
+    let plan = ContinuationStatePlan {
+        requires_full_state: true,
+        has_route_host: false,
+        keys: Box::new([]),
+        events: Box::new([]),
+    };
+    let int_tape = Arc::new(OwnedJsonTape::parse_str(r#"{"n":1}"#).unwrap());
+    let float_tape = Arc::new(OwnedJsonTape::parse_str(r#"{"n":1.0}"#).unwrap());
+
+    let mut tape_state = SessionState::empty();
+    tape_state
+        .init(SessionStateInput::Tape(Arc::clone(&int_tape)), &plan, false)
+        .unwrap();
+    assert!(tape_state
+        .overlay(
+            SessionStateInput::Tape(Arc::clone(&float_tape)),
+            &plan,
+            false
+        )
+        .unwrap());
+    assert!(!tape_state
+        .overlay(
+            SessionStateInput::Tape(Arc::clone(&float_tape)),
+            &plan,
+            false
+        )
+        .unwrap());
+    let int_json = json!({"n": 1});
+    assert!(tape_state
+        .overlay(SessionStateInput::Borrowed(&int_json), &plan, false)
+        .unwrap());
+
+    let mut json_state = SessionState::empty();
+    json_state
+        .init(SessionStateInput::Borrowed(&int_json), &plan, false)
+        .unwrap();
+    assert!(json_state
+        .overlay(SessionStateInput::Tape(float_tape), &plan, false)
+        .unwrap());
+}
+
+#[test]
+fn tape_overlay_rebases_superseding_full_resumes_without_pinning_prior_tapes() {
+    let plan = ContinuationStatePlan {
+        requires_full_state: true,
+        has_route_host: false,
+        keys: Box::new([]),
+        events: Box::new([]),
+    };
+    let s1 = Arc::new(OwnedJsonTape::parse_str(r#"{"a":1,"b":2}"#).unwrap());
+    let s2 = Arc::new(OwnedJsonTape::parse_str(r#"{"a":10,"b":20}"#).unwrap());
+    let s3 = Arc::new(OwnedJsonTape::parse_str(r#"{"a":100,"b":200}"#).unwrap());
+    let w1 = Arc::downgrade(&s1);
+    let w2 = Arc::downgrade(&s2);
+
+    let mut state = SessionState::empty();
+    state
+        .init(SessionStateInput::Tape(s1), &plan, false)
+        .unwrap();
+    assert!(state
+        .overlay(SessionStateInput::Tape(s2), &plan, false)
+        .unwrap());
+    assert!(
+        w1.upgrade().is_none(),
+        "s1 must be dropped after rebase onto s2"
+    );
+    assert!(state
+        .overlay(SessionStateInput::Tape(s3), &plan, false)
+        .unwrap());
+    assert!(
+        w2.upgrade().is_none(),
+        "s2 must be dropped after rebase onto s3"
+    );
+    assert_eq!(
+        state.view().as_state_ref().to_value(),
+        json!({"a": 100, "b": 200})
+    );
+}
+
+#[test]
+fn unreadable_scalar_event_root_stays_unchanged_on_resume() -> Result<()> {
+    let protocol = build_event_protocol(
+        concat!(
+            "<html><head></head><body>",
+            r#"<boundary name="a"><state-island></state-island></boundary>"#,
+            r#"<boundary name="b"><state-island></state-island></boundary>"#,
+            "</body></html>",
+        ),
+        r#"<button @click="{open(user.name)}">Go</button>"#,
+    );
+    let handler = WebUIHandler::new();
+    let options = RenderOptions::new("index.html", "/");
+    let raw = json!({"user": false});
+
+    let mut value_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&protocol, &options, &mut value_sink)?;
+        let a = stream.start(&raw)?.boundary.unwrap();
+        stream.resume(a.instance_id, &raw, BoundaryMode::Final)?;
+        let b = stream.advance()?.boundary.unwrap();
+        stream.resume(b.instance_id, &raw, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    let tape1 = Arc::new(OwnedJsonTape::from_string(raw.to_string()).unwrap());
+    let tape2 = Arc::new(OwnedJsonTape::from_string(raw.to_string()).unwrap());
+    let mut tape_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&protocol, &options, &mut tape_sink)?;
+        let a = stream.start_tape(tape1)?.boundary.unwrap();
+        stream.resume_tape(a.instance_id, tape2, BoundaryMode::Final)?;
+        let b = stream.advance()?.boundary.unwrap();
+        stream.resume_current(b.instance_id, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    assert_eq!(tape_sink.0, value_sink.0);
+    assert!(
+        tape_sink.0.contains(r#""stateRef":0"#),
+        "unreadable scalar event root must stay unchanged on resume: {}",
+        tape_sink.0
+    );
+    Ok(())
+}
+
+#[test]
+fn filtered_base_hides_small_unprojected_keys_and_supports_overrides_and_reuse() {
+    let plan = ContinuationStatePlan {
+        requires_full_state: false,
+        has_route_host: false,
+        keys: Box::new([Box::from("feed"), Box::from("header"), Box::from("weather")]),
+        events: Box::new([]),
+    };
+    let large_feed = "x".repeat(12 * 1024);
+    let initial = json!({
+        "pageTitle": "Shell only",
+        "secret": "hidden-scalar",
+        "feed": large_feed,
+        "weather": "cloudy",
+    });
+    let base_tape = Arc::new(OwnedJsonTape::from_string(initial.to_string()).unwrap());
+    let mut state = SessionState::empty();
+    state
+        .init(
+            SessionStateInput::Tape(Arc::clone(&base_tape)),
+            &plan,
+            false,
+        )
+        .unwrap();
+
+    // Small unprojected keys are retained zero-copy (<= 4 KiB and <= 20%) so
+    // the base Arc is reused without re-parsing the large projected payload,
+    // while the view strictly hides every unprojected key. Under
+    // `serde_json/preserve_order`, projection materializes to match plan key
+    // insertion order.
+    let preserves_order = webui_state::serde_json_preserves_order();
+    if preserves_order {
+        assert!(!Arc::ptr_eq(
+            state.retained_base_tape().unwrap(),
+            &base_tape
+        ));
+    } else {
+        assert!(Arc::ptr_eq(state.retained_base_tape().unwrap(), &base_tape));
+    }
+    {
+        let view = state.view();
+        let obj = view.as_state_ref().as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert!(obj.get("pageTitle").is_none());
+        assert!(obj.get("secret").is_none());
+        assert!(!obj.contains_key("pageTitle"));
+        assert!(!obj.contains_key("secret"));
+        assert!(obj.contains_key("feed"));
+        assert_eq!(obj.get("weather").unwrap().to_value(), json!("cloudy"));
+        let mut keys = Vec::new();
+        obj.for_each_entry(&mut |k, _| keys.push(k.to_string()));
+        assert_eq!(keys, vec!["feed", "weather"]);
+        assert_eq!(obj.entry_at(0).unwrap().0, "feed");
+        assert_eq!(obj.entry_at(1).unwrap().0, "weather");
+        assert!(obj.entry_at(2).is_none());
+    }
+
+    // Adding an extra projected key ("header") and updating "weather" keeps
+    // expected key order and preserves hidden keys as absent.
+    let patch = json!({ "header": "Morning", "weather": "sunny", "secret": "still-hidden" });
+    let patch_tape = Arc::new(OwnedJsonTape::from_string(patch.to_string()).unwrap());
+    assert!(state
+        .overlay(SessionStateInput::Tape(patch_tape), &plan, false)
+        .unwrap());
+    {
+        let view = state.view();
+        let obj = view.as_state_ref().as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert!(obj.get("secret").is_none());
+        let expected_keys = if preserves_order {
+            vec!["feed", "weather", "header"]
+        } else {
+            vec!["feed", "header", "weather"]
+        };
+        let mut keys = Vec::new();
+        obj.for_each_entry(&mut |k, _| keys.push(k.to_string()));
+        assert_eq!(keys, expected_keys);
+        assert_eq!(obj.entry_at(0).unwrap().0, expected_keys[0]);
+        assert_eq!(obj.entry_at(1).unwrap().0, expected_keys[1]);
+        assert_eq!(obj.entry_at(2).unwrap().0, expected_keys[2]);
+        assert_eq!(obj.get("weather").unwrap().to_value(), json!("sunny"));
+    }
+
+    // Re-passing the base tape reverts "weather" to "cloudy" and preserves the
+    // omitted extra key "header" while keeping "pageTitle"/"secret" hidden.
+    assert!(state
+        .overlay(
+            SessionStateInput::Tape(Arc::clone(&base_tape)),
+            &plan,
+            false
+        )
+        .unwrap());
+    {
+        let view = state.view();
+        let obj = view.as_state_ref().as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert!(obj.get("pageTitle").is_none());
+        assert_eq!(obj.get("header").unwrap().to_value(), json!("Morning"));
+        assert_eq!(obj.get("weather").unwrap().to_value(), json!("cloudy"));
+    }
+
+    // A large unprojected payload (> 4 KiB) still materializes and drops the
+    // unprojected source tape immediately.
+    let big_unread = "z".repeat(8 * 1024);
+    let oversized = json!({
+        "feed": large_feed,
+        "unreadBlob": big_unread,
+    });
+    let oversized_tape = Arc::new(OwnedJsonTape::from_string(oversized.to_string()).unwrap());
+    let weak = Arc::downgrade(&oversized_tape);
+    let mut materialized = SessionState::empty();
+    materialized
+        .init(SessionStateInput::Tape(oversized_tape), &plan, false)
+        .unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "oversized unprojected payload must be materialized and dropped"
+    );
+}
+
+#[test]
+fn streaming_state_enum_remains_two_variants_with_streaming_tape_enabled() {
+    let val = json!({});
+    let state = StreamingState::Borrowed(&val);
+    let matched = match state {
+        StreamingState::Borrowed(_) => true,
+        StreamingState::Owned(_) => false,
+    };
+    assert!(matched);
 }

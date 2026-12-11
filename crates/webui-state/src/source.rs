@@ -484,12 +484,26 @@ impl<'a> StateRef<'a> {
 
     /// Compare two state values using exact JSON equality semantics iteratively.
     ///
-    /// Numeric equality compares integers and finite floats without rounding
-    /// 64-bit integers through `f64`.
+    /// Top-level numeric equality compares integers and finite floats without
+    /// rounding 64-bit integers through `f64`, while nested containers follow
+    /// `serde_json::Value::eq` (no integer/float coercion).
     #[must_use]
     #[inline]
     pub fn json_equals(self, other: StateRef<'_>) -> bool {
-        if let Some(result) = shallow_equals(self, other) {
+        if let Some(result) = shallow_equals::<true>(self, other) {
+            return result;
+        }
+        deep_equals(self, other)
+    }
+
+    /// Compare two state values using exact `serde_json::Value` equality semantics.
+    ///
+    /// Unlike [`Self::json_equals`], integer and floating-point representations do
+    /// not coerce even at top level (`1 != 1.0`), matching `serde_json::Value::eq`.
+    #[must_use]
+    #[inline]
+    pub fn value_equals(self, other: StateRef<'_>) -> bool {
+        if let Some(result) = strict_shallow_equals::<true>(self, other) {
             return result;
         }
         deep_equals(self, other)
@@ -563,12 +577,6 @@ fn deep_equals<'l, 'r>(left: StateRef<'l>, right: StateRef<'r>) -> bool {
     let mut worklist: Vec<(StateRef<'l>, StateRef<'r>)> = Vec::with_capacity(8);
     worklist.push((left, right));
     while let Some((left, right)) = worklist.pop() {
-        if let Some(result) = strict_shallow_equals(left, right) {
-            if !result {
-                return false;
-            }
-            continue;
-        }
         match (left.kind(), right.kind()) {
             (StateKind::Array(a), StateKind::Array(b)) => {
                 if a.len() != b.len() {
@@ -576,7 +584,7 @@ fn deep_equals<'l, 'r>(left: StateRef<'l>, right: StateRef<'r>) -> bool {
                 }
                 for index in 0..a.len() {
                     match (a.get(index), b.get(index)) {
-                        (Some(lv), Some(rv)) => match strict_shallow_equals(lv, rv) {
+                        (Some(lv), Some(rv)) => match strict_shallow_equals::<false>(lv, rv) {
                             Some(true) => {}
                             Some(false) => return false,
                             None => worklist.push((lv, rv)),
@@ -598,7 +606,7 @@ fn deep_equals<'l, 'r>(left: StateRef<'l>, right: StateRef<'r>) -> bool {
                         all_matched = false;
                         return;
                     };
-                    match strict_shallow_equals(lv, rv) {
+                    match strict_shallow_equals::<false>(lv, rv) {
                         Some(true) => {}
                         Some(false) => all_matched = false,
                         None => worklist.push((lv, rv)),
@@ -744,12 +752,18 @@ fn drain_to_value_stack(mut stack: Vec<BuildFrame<'_>>) -> Value {
     completed.unwrap_or(Value::Null)
 }
 
-/// Structural equality used inside nested arrays and objects.
+/// Structural equality matching `serde_json::Value::eq`.
 ///
-/// Matches `serde_json::Value::eq`: integers and floats do not coerce inside
-/// containers (`[1] != [1.0]`, `{"a": 1} != {"a": 1.0}`).
+/// Integers and floats do not coerce (`1 != 1.0`, `[1] != [1.0]`,
+/// `{"a": 1} != {"a": 1.0}`). When `ALLOW_RAW_SCAN` is `true` (top-level calls),
+/// identical tape container slices short-circuit in a single byte comparison;
+/// nested calls (`ALLOW_RAW_SCAN = false`) only check pointer identity so a
+/// deep mismatch cannot rescan raw JSON `O(depth * payload)`.
 #[inline]
-fn strict_shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool> {
+fn strict_shallow_equals<const ALLOW_RAW_SCAN: bool>(
+    left: StateRef<'_>,
+    right: StateRef<'_>,
+) -> Option<bool> {
     match (left.0, right.0) {
         (StateRefRepr::Null, StateRefRepr::Null) => Some(true),
         (StateRefRepr::Bool(a), StateRefRepr::Bool(b)) => Some(a == b),
@@ -762,14 +776,14 @@ fn strict_shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool
         }
         (StateRefRepr::Float(a), StateRefRepr::Float(b)) => Some(a == b),
         (StateRefRepr::TapeArray(a), StateRefRepr::TapeArray(b)) => {
-            if raw_json_eq(a.raw_json(), b.raw_json()) {
+            if tape_raw_eq::<ALLOW_RAW_SCAN>(a.raw_json(), b.raw_json()) {
                 Some(true)
             } else {
                 None
             }
         }
         (StateRefRepr::TapeObject(a), StateRefRepr::TapeObject(b)) => {
-            if raw_json_eq(a.raw_json(), b.raw_json()) {
+            if tape_raw_eq::<ALLOW_RAW_SCAN>(a.raw_json(), b.raw_json()) {
                 Some(true)
             } else {
                 None
@@ -788,21 +802,30 @@ fn strict_shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool
 }
 
 #[inline]
-fn raw_json_eq(left: Option<&str>, right: Option<&str>) -> bool {
+fn tape_raw_eq<const ALLOW_RAW_SCAN: bool>(left: Option<&str>, right: Option<&str>) -> bool {
     let (Some(left), Some(right)) = (left, right) else {
         return false;
     };
-    left.len() == right.len() && (std::ptr::eq(left.as_ptr(), right.as_ptr()) || left == right)
+    if left.len() != right.len() {
+        return false;
+    }
+    if std::ptr::eq(left.as_ptr(), right.as_ptr()) {
+        return true;
+    }
+    ALLOW_RAW_SCAN && left == right
 }
 
 #[inline]
-fn shallow_equals(left: StateRef<'_>, right: StateRef<'_>) -> Option<bool> {
+fn shallow_equals<const ALLOW_RAW_SCAN: bool>(
+    left: StateRef<'_>,
+    right: StateRef<'_>,
+) -> Option<bool> {
     match (left.0, right.0) {
         (StateRefRepr::Float(f), StateRefRepr::Int(i))
         | (StateRefRepr::Int(i), StateRefRepr::Float(f)) => Some(float_equals_i64(f, i)),
         (StateRefRepr::Float(f), StateRefRepr::Uint(u))
         | (StateRefRepr::Uint(u), StateRefRepr::Float(f)) => Some(float_equals_u64(f, u)),
-        _ => strict_shallow_equals(left, right),
+        _ => strict_shallow_equals::<ALLOW_RAW_SCAN>(left, right),
     }
 }
 
@@ -1076,6 +1099,19 @@ impl<'a> StateObjectRef<'a> {
             StateObjectRepr::Tape(obj) => obj.get_compact_raw_json(key),
             StateObjectRepr::Dyn(obj) => obj.state_get_with_raw(key).and_then(|(_, raw)| raw),
             StateObjectRepr::Json(_) => None,
+        }
+    }
+
+    /// Look up a member's raw JSON value slice when backed by a [`crate::JsonTape`].
+    ///
+    /// Unlike [`Self::get_compact_raw_json`], this returns the validated JSON slice
+    /// even when the source contained formatting whitespace or duplicate keys.
+    #[must_use]
+    #[inline]
+    pub fn get_raw_json(self, key: &str) -> Option<&'a str> {
+        match self.0 {
+            StateObjectRepr::Tape(obj) => obj.get_raw_json(key),
+            _ => None,
         }
     }
 

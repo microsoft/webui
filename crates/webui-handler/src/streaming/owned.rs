@@ -6,10 +6,12 @@
 use std::sync::Arc;
 
 use serde_json::Value;
+#[cfg(feature = "streaming-tape")]
+use webui_state::{JsonTape, OwnedJsonTape};
 
 use super::session::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryMode, SessionCall, SessionCore, StreamStatus,
-    StreamingState,
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryMode, SessionCall, SessionCore,
+    SessionStateInput, StreamStatus, StreamingState,
 };
 use super::StreamingSink;
 use crate::route_handler::Protocol;
@@ -149,9 +151,18 @@ impl StreamingSession {
         &mut self,
         state: impl Into<StreamingState<'state>>,
     ) -> Result<StreamStep> {
-        let state = state.into();
+        let state: SessionStateInput<'state> = state.into().into();
         self.step(Self::INITIAL_START_CAPACITY, move |core, call| {
             core.start(call, state)
+        })
+    }
+
+    /// Render until the first runtime boundary occurrence or terminal using an
+    /// immutable parsed JSON tape without allocating a `serde_json::Value` tree.
+    #[cfg(feature = "streaming-tape")]
+    pub fn start_tape(&mut self, state: Arc<OwnedJsonTape>) -> Result<StreamStep> {
+        self.step(Self::INITIAL_START_CAPACITY, move |core, call| {
+            core.start(call, SessionStateInput::Tape(state))
         })
     }
 
@@ -173,10 +184,51 @@ impl StreamingSession {
         state: impl Into<StreamingState<'state>>,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
-        let state = state.into();
+        let state: SessionStateInput<'state> = state.into().into();
         self.step(Self::INITIAL_RESUME_CAPACITY, move |core, call| {
             core.resume(call, instance_id, state, mode)
         })
+    }
+
+    /// Commit the pending occurrence using an immutable parsed JSON tape.
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: Arc<OwnedJsonTape>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStep> {
+        self.step(Self::INITIAL_RESUME_CAPACITY, move |core, call| {
+            core.resume(call, instance_id, SessionStateInput::Tape(state), mode)
+        })
+    }
+
+    /// Commit the pending occurrence using a borrowed JSON tape.
+    ///
+    /// Allows callers backed by a reusable scratch tape buffer to diff and
+    /// overlay state changes without allocating a per-call [`OwnedJsonTape`].
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_borrowed_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: JsonTape<'_>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStep> {
+        self.step(Self::INITIAL_RESUME_CAPACITY, move |core, call| {
+            core.resume(
+                call,
+                instance_id,
+                SessionStateInput::BorrowedTape(state),
+                mode,
+            )
+        })
+    }
+
+    /// Borrow the session's currently retained base tape, if any.
+    #[cfg(feature = "streaming-tape")]
+    #[must_use]
+    pub fn retained_base_tape(&self) -> Option<&Arc<OwnedJsonTape>> {
+        self.core.retained_base_tape()
     }
 
     /// Commit the pending occurrence against the session's retained state.

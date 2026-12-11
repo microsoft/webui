@@ -7,8 +7,13 @@
 mod overlay;
 #[cfg(feature = "streaming-tape")]
 mod overlay_view;
+#[cfg(feature = "streaming-tape")]
+mod project;
 #[cfg(all(test, feature = "streaming-tape"))]
 mod tests;
+
+#[cfg(feature = "streaming-tape")]
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use webui_state::StateRef;
@@ -19,7 +24,9 @@ use webui_state::{JsonTape, OwnedJsonTape};
 use self::overlay::{event_root_unchanged, TapeSessionState};
 #[cfg(feature = "streaming-tape")]
 use self::overlay_view::TapeOverlayView;
-use super::session::StreamingState;
+#[cfg(feature = "streaming-tape")]
+use self::project::{classify_tape_projection, project_tape_to_owned, TapeProjectionPlan};
+use super::session::SessionStateInput;
 use super::state::{overlay_full_state, overlay_full_state_owned, overlay_selected_state};
 use super::vm::ContinuationStatePlan;
 use crate::hydration_reads::SnapshotInput;
@@ -50,6 +57,14 @@ impl SessionState {
         }
     }
 
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn retained_base_tape(&self) -> Option<&Arc<OwnedJsonTape>> {
+        match self {
+            Self::Tape(tape_state) => Some(tape_state.retained_base_tape()),
+            Self::Json(_) => None,
+        }
+    }
+
     #[cfg(test)]
     #[allow(clippy::panic)]
     pub(crate) fn as_json(&self) -> &Value {
@@ -62,22 +77,18 @@ impl SessionState {
 
     pub(crate) fn init(
         &mut self,
-        state: StreamingState<'_>,
+        state: SessionStateInput<'_>,
         plan: &ContinuationStatePlan,
         route_callback: bool,
     ) -> Result<()> {
         match state {
             #[cfg(feature = "streaming-tape")]
-            StreamingState::Tape(tape) => {
-                let is_object = tape.as_tape().root().as_object().is_some();
-                if plan.requires_full_state || is_object {
-                    *self = Self::Tape(TapeSessionState::new(tape));
-                } else {
-                    *self = Self::empty();
-                }
-                Ok(())
+            SessionStateInput::Tape(tape) => self.init_tape(tape, plan, route_callback),
+            #[cfg(feature = "streaming-tape")]
+            SessionStateInput::BorrowedTape(tape) => {
+                self.init_borrowed_tape(tape, plan, route_callback)
             }
-            StreamingState::Borrowed(value) => {
+            SessionStateInput::Borrowed(value) => {
                 if plan.requires_full_state {
                     *self = Self::Json(value.clone());
                     Ok(())
@@ -93,7 +104,7 @@ impl SessionState {
                     Ok(())
                 }
             }
-            StreamingState::Owned(mut value) => {
+            SessionStateInput::Owned(mut value) => {
                 if plan.requires_full_state {
                     *self = Self::Json(value);
                     Ok(())
@@ -112,35 +123,143 @@ impl SessionState {
         }
     }
 
+    #[cfg(feature = "streaming-tape")]
+    fn init_tape(
+        &mut self,
+        tape: Arc<OwnedJsonTape>,
+        plan: &ContinuationStatePlan,
+        route_callback: bool,
+    ) -> Result<()> {
+        if plan.requires_full_state {
+            *self = Self::Tape(TapeSessionState::new(tape));
+            return Ok(());
+        }
+        let tape_view = tape.as_tape();
+        let Some(source) = tape_view.root().as_object() else {
+            *self = Self::empty();
+            return Ok(());
+        };
+        match classify_tape_projection(source, tape.raw_json().len(), plan, route_callback) {
+            TapeProjectionPlan::Exact => {
+                *self = Self::Tape(TapeSessionState::new(tape));
+            }
+            TapeProjectionPlan::Filtered { allowed_keys } => {
+                *self = Self::Tape(TapeSessionState::with_allowed_keys(tape, allowed_keys));
+            }
+            TapeProjectionPlan::Materialize => {
+                *self = match project_tape_to_owned(source, plan, route_callback)? {
+                    Some(projected) => Self::Tape(TapeSessionState::with_source(
+                        projected,
+                        Arc::downgrade(&tape),
+                    )),
+                    None => Self::empty(),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "streaming-tape")]
+    fn init_borrowed_tape(
+        &mut self,
+        tape: JsonTape<'_>,
+        plan: &ContinuationStatePlan,
+        route_callback: bool,
+    ) -> Result<()> {
+        if plan.requires_full_state {
+            let owned =
+                OwnedJsonTape::parse_str(tape.raw_json()).map_err(borrowed_tape_parse_error)?;
+            *self = Self::Tape(TapeSessionState::new(Arc::new(owned)));
+            return Ok(());
+        }
+        let Some(source) = tape.root().as_object() else {
+            *self = Self::empty();
+            return Ok(());
+        };
+        *self = match project_tape_to_owned(source, plan, route_callback)? {
+            Some(projected) => Self::Tape(TapeSessionState::new(projected)),
+            None => Self::empty(),
+        };
+        Ok(())
+    }
+
     pub(crate) fn overlay(
         &mut self,
-        state: StreamingState<'_>,
+        state: SessionStateInput<'_>,
         plan: &ContinuationStatePlan,
         route_callback: bool,
     ) -> Result<bool> {
         match self {
             #[cfg(feature = "streaming-tape")]
-            Self::Tape(tape_state) => Ok(tape_state.overlay(state, plan, route_callback)),
+            Self::Tape(tape_state) => {
+                if tape_state.base_is_non_object() {
+                    return self.overlay_non_object_tape(state, plan);
+                }
+                tape_state.overlay(state, plan, route_callback)
+            }
             Self::Json(frozen) => overlay_into_json(frozen, state, plan, route_callback),
+        }
+    }
+
+    #[cfg(feature = "streaming-tape")]
+    fn overlay_non_object_tape(
+        &mut self,
+        state: SessionStateInput<'_>,
+        plan: &ContinuationStatePlan,
+    ) -> Result<bool> {
+        if !plan.requires_full_state {
+            return Ok(false);
+        }
+        match state {
+            SessionStateInput::Borrowed(Value::Object(source)) => {
+                *self = Self::Json(Value::Object(source.clone()));
+                Ok(true)
+            }
+            SessionStateInput::Owned(Value::Object(source)) => {
+                *self = Self::Json(Value::Object(source));
+                Ok(true)
+            }
+            SessionStateInput::Tape(tape) => {
+                if tape.as_tape().root().as_object().is_some() {
+                    *self = Self::Tape(TapeSessionState::new(tape));
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            SessionStateInput::BorrowedTape(tape) => {
+                let Some(obj) = tape.root().as_object() else {
+                    return Ok(false);
+                };
+                if obj.is_empty() {
+                    *self = Self::empty();
+                } else {
+                    let owned = OwnedJsonTape::parse_str(tape.raw_json())
+                        .map_err(borrowed_tape_parse_error)?;
+                    *self = Self::Tape(TapeSessionState::new(Arc::new(owned)));
+                }
+                Ok(true)
+            }
+            SessionStateInput::Borrowed(_) | SessionStateInput::Owned(_) => Ok(false),
         }
     }
 }
 
 fn overlay_into_json(
     frozen: &mut Value,
-    state: StreamingState<'_>,
+    state: SessionStateInput<'_>,
     plan: &ContinuationStatePlan,
     route_callback: bool,
 ) -> Result<bool> {
     match state {
-        StreamingState::Borrowed(value) => {
+        SessionStateInput::Borrowed(value) => {
             if plan.requires_full_state {
                 Ok(overlay_full_state(frozen, value))
             } else {
                 overlay_selected_json(frozen, SnapshotInput::Borrowed(value), plan, route_callback)
             }
         }
-        StreamingState::Owned(mut value) => {
+        SessionStateInput::Owned(mut value) => {
             if plan.requires_full_state {
                 Ok(overlay_full_state_owned(frozen, value))
             } else {
@@ -153,7 +272,13 @@ fn overlay_into_json(
             }
         }
         #[cfg(feature = "streaming-tape")]
-        StreamingState::Tape(tape) => overlay_tape_into_json(frozen, &tape, plan, route_callback),
+        SessionStateInput::Tape(tape) => {
+            overlay_tape_into_json(frozen, tape.as_tape(), plan, route_callback)
+        }
+        #[cfg(feature = "streaming-tape")]
+        SessionStateInput::BorrowedTape(tape) => {
+            overlay_tape_into_json(frozen, tape, plan, route_callback)
+        }
     }
 }
 
@@ -206,11 +331,10 @@ impl SessionStateView<'_> {
 #[cfg(feature = "streaming-tape")]
 fn overlay_tape_into_json(
     frozen: &mut Value,
-    tape: &OwnedJsonTape,
+    tape_view: JsonTape<'_>,
     plan: &ContinuationStatePlan,
     route_callback: bool,
 ) -> Result<bool> {
-    let tape_view = tape.as_tape();
     let Some(source) = tape_view.root().as_object() else {
         return Ok(false);
     };
@@ -227,7 +351,7 @@ fn overlay_tape_into_json(
         };
         let same = target
             .get(key.as_ref())
-            .is_some_and(|slot| StateRef::from_json_value(slot).json_equals(incoming));
+            .is_some_and(|slot| StateRef::from_json_value(slot).value_equals(incoming));
         if !same {
             target.insert(key.to_string(), incoming.to_value());
             changed = true;
@@ -246,11 +370,10 @@ fn overlay_tape_into_json(
             )
         });
         if !same {
-            let mut materialized = incoming.to_value();
             let projected = if route_callback || root.is_whole() {
-                materialized
+                incoming.to_value()
             } else {
-                root.snapshot(SnapshotInput::Owned(&mut materialized))
+                root.snapshot_state_ref(incoming)
             };
             target.insert(root.key.to_string(), projected);
             changed = true;
@@ -278,7 +401,7 @@ fn overlay_full_tape_into_json(
         };
         let same = target
             .get(key)
-            .is_some_and(|slot| StateRef::from_json_value(slot).json_equals(incoming));
+            .is_some_and(|slot| StateRef::from_json_value(slot).value_equals(incoming));
         if !same {
             target.insert(key.to_owned(), incoming.to_value());
             changed = true;
@@ -291,4 +414,13 @@ fn overlay_full_tape_into_json(
 #[inline(never)]
 fn non_object_snapshot_error() -> HandlerError {
     HandlerError::Invariant("selected continuation snapshot is not an object".to_owned())
+}
+
+#[cfg(feature = "streaming-tape")]
+#[cold]
+#[inline(never)]
+fn borrowed_tape_parse_error(error: webui_state::TapeError) -> HandlerError {
+    HandlerError::Invariant(format!(
+        "failed to materialize streaming state tape: {error}"
+    ))
 }
