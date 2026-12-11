@@ -69,12 +69,13 @@ R withContiguousNativeBlock<R>(
 /// `dst.asTypedList(n).setRange(0, n, bytes)`?
 /// 1. `Pointer.asTypedList` allocates a heap `_ExternalUint8Array` wrapper on
 ///    every slice write.
-/// 2. In Dart 3.14.0's x64 JIT VM, `_TypedListBase._setRange` crashes with
-///    `SIGSEGV` (`SI_KERNEL`) if JIT-specialized on `_Uint8List` +
-///    `_ExternalUint8Array` and later called with a `TypedDataView`
-///    (`_Uint8ArrayView`, which `JsonUtf8Encoder().convert()` and
-///    `Uint8List.sublistView()` both return). `ByteData.sublistView` is always
-///    monomorphic (`_ByteDataView`) and handles non-zero view offsets cleanly.
+/// 2. In Dart 3.14.0's JIT VM, allocation-sunk `ExternalTypedData` views
+///    created via `Pointer.asTypedList` corrupt `PointerBase.data` when
+///    materialized on deoptimization (for example when switching from
+///    `_Uint8List` to `JsonUtf8Encoder`'s `_Uint8ArrayView`), causing a
+///    `SIGSEGV` (`SI_KERNEL`): https://github.com/dart-lang/sdk/issues/65243.
+///    Keep this manual `ByteData` copy until `pubspec.yaml`'s minimum Dart SDK
+///    constraint is raised to a release containing that fix.
 /// 3. Advancing byte-by-byte until `(dst.address + i) & 7 == 0` guarantees
 ///    every `Pointer<Uint64>` store is strictly 8-byte aligned on all CPUs.
 void copyBytesToNative(Pointer<Uint8> dst, Uint8List bytes) {

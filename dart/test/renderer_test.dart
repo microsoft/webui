@@ -565,7 +565,8 @@ void main() {
           7 + directBytes.length,
         );
 
-        // Warm JIT past optimization threshold on _Uint8List, then switch to
+        // Regression check for https://github.com/dart-lang/sdk/issues/65243:
+        // warm JIT past optimization threshold on _Uint8List, then switch to
         // non-zero-offset _Uint8ArrayView and JsonUtf8Encoder _Uint8ArrayView.
         for (var i = 0; i < 4000; i++) {
           renderer.renderBytes(RenderState.fromUtf8(directBytes));
