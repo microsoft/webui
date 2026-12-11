@@ -119,7 +119,8 @@ export class WebUIFormElement extends WebUIElement {
   #clearNativeValidity: (() => void) | undefined;
   #probeAnchor: HTMLElement | undefined;
   #clearProbe: ((restore: boolean) => void) | undefined;
-  #reportTimer: ReturnType<typeof setTimeout> | undefined;
+  #probeTimer: ReturnType<typeof setTimeout> | undefined;
+  #reportSeq = 0;
 
   /**
    * Effective disabled state: `true` when either the authored `disabled`
@@ -459,6 +460,8 @@ export class WebUIFormElement extends WebUIElement {
   #applyValidity(): void {
     this.#clearNativeValidity?.();
     if (this.isDisabled || (this.#customValidity === '' && !this.#validityFlags)) {
+      this.#flags &= ~FLAG_POPUP_QUEUED;
+      ++this.#reportSeq;
       this.#clearProbe?.(false);
       this.internals.setValidity({});
       return;
@@ -490,21 +493,76 @@ export class WebUIFormElement extends WebUIElement {
   }
 
   #schedulePopupReport(event: Event, confirmed: boolean): void {
-    if (this.#reportTimer !== undefined) {
-      clearTimeout(this.#reportTimer);
-    }
+    const seq = ++this.#reportSeq;
     if (confirmed) this.#flags |= FLAG_POPUP_QUEUED;
     else this.#flags &= ~FLAG_POPUP_QUEUED;
-    this.#reportTimer = setTimeout(() => {
-      this.#reportTimer = undefined;
+    queueMicrotask(() => {
+      if (seq !== this.#reportSeq) return;
       this.#flags &= ~FLAG_POPUP_QUEUED;
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented) {
+        this.#clearProbe?.(false);
+        return;
+      }
       const control = this.#currentValidationControl();
-      if (!control || !this.isConnected || this.internals.validity.valid) return;
+      if (!control || !this.isConnected || this.internals.validity.valid) {
+        this.#clearProbe?.(false);
+        return;
+      }
       if (this.#isControlFocused(control)) {
+        this.#clearProbe?.(true);
         this.#showNativePopup(control);
       }
-    }, 0);
+    });
+  }
+
+  #focusContainer(control: NativeValidationControl): Node | undefined {
+    if (!this.isConnected || !control.isConnected) return undefined;
+    if (!isShadowIncludingDescendant(this, control)) return undefined;
+    const hostRoot = this.getRootNode();
+    const controlRoot = typeof control.getRootNode === 'function'
+      ? control.getRootNode()
+      : this.shadowRoot;
+    const container: Node =
+      controlRoot && controlRoot !== hostRoot && 'host' in controlRoot
+        ? controlRoot
+        : this;
+    return typeof container.addEventListener === 'function' ? container : undefined;
+  }
+
+  /**
+   * Watch for Blink focusing the unfocused inner control during native submit
+   * clicks or Enter-key submits, where microtasks drain after `invalid` before
+   * `ValidateInteractively()` focuses the anchor. When `focus` lands on the
+   * control, disarm immediately and report via `queueMicrotask()`.
+   */
+  #armFocusWatch(event: Event, control: NativeValidationControl): void {
+    const container = this.#focusContainer(control);
+    if (!container) return;
+
+    const clearWatch = (): void => {
+      if (this.#clearProbe !== clearWatch) return;
+      this.#clearProbe = undefined;
+      if (this.#probeTimer !== undefined) {
+        clearTimeout(this.#probeTimer);
+        this.#probeTimer = undefined;
+      }
+      container.removeEventListener('focus', onFocus, true);
+    };
+
+    const onFocus = (focusEvent: Event): void => {
+      if (focusEvent.target !== control) return;
+      clearWatch();
+      if (!event.defaultPrevented && this.isConnected && !this.internals.validity.valid) {
+        this.#schedulePopupReport(event, true);
+      }
+    };
+
+    this.#clearProbe = clearWatch;
+    container.addEventListener('focus', onFocus, true);
+    if (this.#probeTimer !== undefined) {
+      clearTimeout(this.#probeTimer);
+    }
+    this.#probeTimer = setTimeout(clearWatch, 0);
   }
 
   /**
@@ -517,25 +575,10 @@ export class WebUIFormElement extends WebUIElement {
    * undisturbed.
    */
   #armFocusProbe(event: Event, control: NativeValidationControl): void {
-    if (!this.isConnected || !control.isConnected) return;
-    if (!isShadowIncludingDescendant(this, control)) return;
+    const container = this.#focusContainer(control);
+    if (!container || typeof (container as ParentNode).appendChild !== 'function') return;
     const doc = this.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
     if (!doc || typeof doc.createElement !== 'function') return;
-
-    const hostRoot = this.getRootNode();
-    const controlRoot = typeof control.getRootNode === 'function'
-      ? control.getRootNode()
-      : this.shadowRoot;
-    const container: Node =
-      controlRoot && controlRoot !== hostRoot && 'host' in controlRoot
-        ? controlRoot
-        : this;
-    if (
-      typeof (container as ParentNode).appendChild !== 'function' ||
-      typeof container.addEventListener !== 'function'
-    ) {
-      return;
-    }
 
     const probe = doc.createElement('span');
     probe.tabIndex = -1;
@@ -549,9 +592,9 @@ export class WebUIFormElement extends WebUIElement {
       if (this.#clearProbe !== clearProbe) return;
       this.#clearProbe = undefined;
       if (this.#probeAnchor === probe) this.#probeAnchor = undefined;
-      if (this.#reportTimer !== undefined && (this.#flags & FLAG_POPUP_QUEUED) === 0) {
-        clearTimeout(this.#reportTimer);
-        this.#reportTimer = undefined;
+      if (this.#probeTimer !== undefined) {
+        clearTimeout(this.#probeTimer);
+        this.#probeTimer = undefined;
       }
       for (let i = 0; i < PROBE_FOCUS_EVENTS.length; i++) {
         container.removeEventListener(PROBE_FOCUS_EVENTS[i], onFocusEvent, true);
@@ -598,11 +641,14 @@ export class WebUIFormElement extends WebUIElement {
       return;
     }
 
-    if (this.#reportTimer !== undefined) {
-      clearTimeout(this.#reportTimer);
+    if (this.#probeTimer !== undefined) {
+      clearTimeout(this.#probeTimer);
     }
-    this.#reportTimer = setTimeout(() => {
-      this.#reportTimer = undefined;
+    // Keep the untriggered probe armed through the current task so native
+    // submit clicks (whose microtasks drain before Blink focuses the anchor)
+    // still observe the probe focus transition.
+    this.#probeTimer = setTimeout(() => {
+      this.#probeTimer = undefined;
       clearProbe(true);
     }, 0);
   }
@@ -616,15 +662,15 @@ export class WebUIFormElement extends WebUIElement {
       ) {
         return;
       }
-      if (this.#reportTimer !== undefined) {
-        clearTimeout(this.#reportTimer);
-        this.#reportTimer = undefined;
-      }
+      ++this.#reportSeq;
       this.#clearProbe?.(true);
       const initialControl = this.#currentValidationControl();
       if (initialControl && this.#isControlFocused(initialControl)) {
         this.#armFocusProbe(event, initialControl);
         return;
+      }
+      if (initialControl) {
+        this.#armFocusWatch(event, initialControl);
       }
       this.#schedulePopupReport(event, false);
     };
@@ -636,6 +682,10 @@ export class WebUIFormElement extends WebUIElement {
     if (!this.isConnected || !control.isConnected) return;
     if (!isShadowIncludingDescendant(this, control)) return;
     const message = this.internals.validationMessage;
+    const liveFlags =
+      this.#customValidity === '' && !this.#validityFlags
+        ? extractValidityFlags(this.internals.validity)
+        : undefined;
     if (message && control.validationMessage !== message) {
       this.#clearNativeValidity?.();
       const priorCustom = control.validity.customError ? control.validationMessage : '';
@@ -659,16 +709,36 @@ export class WebUIFormElement extends WebUIElement {
       this.#clearNativeValidity = clear;
       captureTarget.addEventListener('input', onInput, true);
     }
-    control.reportValidity();
+    // Dismiss Blink's silent FACE validation bubble before calling
+    // control.reportValidity() so Chromium reliably emits the inner control's
+    // native role="alert" AX node, then restore FACE validity immediately.
+    const wasInvalid = !this.internals.validity.valid;
+    if (wasInvalid) {
+      this.internals.setValidity({});
+    }
+    try {
+      control.reportValidity();
+    } finally {
+      if (wasInvalid && !this.isDisabled && this.internals.validity.valid) {
+        if (this.#customValidity !== '' || this.#validityFlags) {
+          this.#syncValidityAnchor(this.#resolveAnchor(), false);
+        } else if (liveFlags && message) {
+          const anchor = this.#resolveAnchor();
+          if (anchor) this.internals.setValidity(liveFlags, message, anchor);
+          else this.internals.setValidity(liveFlags, message);
+        }
+      }
+    }
   }
 
   #teardownValidation(releaseNode: boolean): void {
     this.#flags &= ~FLAG_POPUP_QUEUED;
-    if (this.#reportTimer !== undefined) {
-      clearTimeout(this.#reportTimer);
-      this.#reportTimer = undefined;
-    }
+    ++this.#reportSeq;
     this.#clearProbe?.(this.isConnected);
+    if (this.#probeTimer !== undefined) {
+      clearTimeout(this.#probeTimer);
+      this.#probeTimer = undefined;
+    }
     if (this.#invalidListener) {
       this.removeEventListener('invalid', this.#invalidListener);
       this.#invalidListener = undefined;

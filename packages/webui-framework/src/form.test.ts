@@ -1459,4 +1459,226 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(nestedInput.reportValidityCalls, 1);
   });
+
+  test('#showNativePopup dismisses FACE validity before control.reportValidity() and restores flags, custom message, direct internals, and anchor', () => {
+    class DismissRestoreControl extends WebUIFormElement {
+      inputEl!: HTMLInputElement;
+      setup(control: HTMLInputElement): void {
+        this.inputEl = control;
+        this.$delegateNativeValidation(control);
+      }
+      setConstraint(flags: ValidityStateFlags, message?: string): void {
+        this.$setValidity(flags, message, this.inputEl);
+      }
+      setDirectInvalid(flags: ValidityStateFlags, message: string): void {
+        this.internals.setValidity(flags, message, this.inputEl);
+      }
+    }
+
+    const el = new DismissRestoreControl();
+    const host = el as unknown as FakeHTMLElement;
+    const shadow = new FakeShadowRoot(host);
+    const inner = new FakeNativeControl();
+    host.shadowRoot = shadow;
+    shadow.append(inner);
+    markHydrated(el);
+    el.setup(inner as unknown as HTMLInputElement);
+    const internals = getFakeInternals(el);
+
+    const observedDuringReport: Array<{
+      internalsValid: boolean;
+      internalsMessage: string;
+      innerMessage: string;
+    }> = [];
+    const origReport = inner.reportValidity.bind(inner);
+    inner.reportValidity = () => {
+      observedDuringReport.push({
+        internalsValid: internals.validity.valid,
+        internalsMessage: internals.validationMessage,
+        innerMessage: inner.validationMessage,
+      });
+      return origReport();
+    };
+
+    // 1. Native constraint validity where control already has matching validationMessage.
+    inner.validity.update({ valueMissing: true });
+    inner.validationMessage = 'Please fill out this field.';
+    el.setConstraint({ valueMissing: true }, 'Please fill out this field.');
+    assert.equal(el.reportValidity(), false);
+    assert.deepEqual(observedDuringReport.at(-1), {
+      internalsValid: true,
+      internalsMessage: '',
+      innerMessage: 'Please fill out this field.',
+    });
+    assert.equal(el.validity.valueMissing, true);
+    assert.equal(el.validity.valid, false);
+    assert.equal(el.validationMessage, 'Please fill out this field.');
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+    assert.deepEqual(inner.customValidityHistory, [], 'matching native message must not call setCustomValidity');
+
+    // 2. Host custom validity preserves temporary control.setCustomValidity() across FACE restoration.
+    inner.validity.update({});
+    inner.validationMessage = '';
+    el.setConstraint({});
+    el.setCustomValidity('Username is taken.');
+    assert.equal(el.reportValidity(), false);
+    assert.deepEqual(observedDuringReport.at(-1), {
+      internalsValid: true,
+      internalsMessage: '',
+      innerMessage: 'Username is taken.',
+    });
+    assert.equal(el.validity.customError, true);
+    assert.equal(el.validationMessage, 'Username is taken.');
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+    assert.equal(inner.validationMessage, 'Username is taken.', 'restoring FACE validity must not clear inner popup validity');
+    inner.fire('input');
+    assert.equal(inner.validationMessage, '', 'typing still clears temporary native custom validity');
+
+    // 2b. Host custom validity overriding an already-natively-invalid inner control restores cleanly.
+    inner.validity.update({ valueMissing: true });
+    inner.validationMessage = 'Please fill out this field.';
+    el.setConstraint({ valueMissing: true }, 'Please fill out this field.');
+    el.setCustomValidity('Custom required override.');
+    assert.equal(el.reportValidity(), false);
+    assert.deepEqual(observedDuringReport.at(-1), {
+      internalsValid: true,
+      internalsMessage: '',
+      innerMessage: 'Custom required override.',
+    });
+    assert.equal(el.validity.valueMissing, true);
+    assert.equal(el.validity.customError, true);
+    assert.equal(el.validationMessage, 'Custom required override.');
+    assert.equal(inner.validationMessage, 'Custom required override.');
+    // Clearing custom validity via setCustomValidity('') clears temporary inner override
+    // and preserves native valueMissing on host.
+    el.setCustomValidity('');
+    assert.equal(el.validity.valueMissing, true);
+    assert.equal(el.validity.customError, false);
+    assert.equal(el.validationMessage, 'Please fill out this field.');
+    assert.equal(inner.validity.customError, false);
+
+    // 3. Direct internals.setValidity() (bypassing $setValidity) is restored cleanly.
+    el.setConstraint({});
+    el.setCustomValidity('');
+    el.setDirectInvalid({ patternMismatch: true }, 'Digits only');
+    assert.equal(el.reportValidity(), false);
+    assert.deepEqual(observedDuringReport.at(-1), {
+      internalsValid: true,
+      internalsMessage: '',
+      innerMessage: 'Digits only',
+    });
+    assert.equal(el.validity.patternMismatch, true);
+    assert.equal(el.validationMessage, 'Digits only');
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+    inner.fire('input');
+
+    // 4. Exception thrown inside control.reportValidity() still restores FACE validity via finally.
+    el.setConstraint({ valueMissing: true }, 'Required field');
+    inner.reportValidity = () => {
+      assert.equal(internals.validity.valid, true, 'FACE validity must be dismissed before throwing');
+      throw new Error('synthetic invalid listener failure');
+    };
+    assert.throws(() => el.reportValidity(), /synthetic invalid listener failure/);
+    assert.equal(el.validity.valueMissing, true);
+    assert.equal(el.validationMessage, 'Required field');
+    assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
+
+    // 5. Re-entrant mutation inside control.reportValidity() (clearing validity) is respected.
+    inner.reportValidity = () => {
+      el.setConstraint({});
+      return origReport();
+    };
+    assert.equal(el.reportValidity(), false);
+    assert.equal(el.validity.valid, true, 'clearing validity during reportValidity must not be overwritten');
+    assert.equal(el.validationMessage, '');
+  });
+
+  test('schedules popup reporting via queueMicrotask before macrotasks and guards against stale/superseded runs', async () => {
+    class MicrotaskControl extends WebUIFormElement {
+      inputEl!: HTMLInputElement;
+      setup(control: HTMLInputElement): void {
+        this.inputEl = control;
+        this.$delegateNativeValidation(control);
+        this.$setValidity({ valueMissing: true }, 'Required', control);
+      }
+      clearValidity(): void {
+        this.$setValidity({});
+      }
+      setInvalid(msg: string): void {
+        this.$setValidity({ valueMissing: true }, msg, this.inputEl);
+      }
+    }
+
+    const el = new MicrotaskControl();
+    const host = el as unknown as FakeHTMLElement;
+    const shadow = new FakeShadowRoot(host);
+    const inner = new FakeNativeControl();
+    host.shadowRoot = shadow;
+    shadow.append(inner);
+    markHydrated(el);
+    el.setup(inner as unknown as HTMLInputElement);
+    const internals = getFakeInternals(el);
+
+    const flushMicrotasks = async (): Promise<void> => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    // 1. Unfocused interactive validation runs in a microtask BEFORE any macrotask.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    fakeRoot.activeElement = host;
+    shadow.activeElement = inner;
+    assert.equal(inner.reportValidityCalls, 0, 'must not run synchronously inside invalid');
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 1, 'unfocused validation must run in microtask without waiting for setTimeout');
+    assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0, 'focus watcher must disarm on microtask report');
+
+    // 2. Focused interactive probe validation runs in a microtask BEFORE any macrotask.
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    const probe = internals.validityCalls.at(-1)?.anchor as unknown as FakeProbeElement;
+    assert.ok(probe instanceof FakeProbeElement);
+    probe.focus();
+    assert.equal(inner.reportValidityCalls, 1, 'probe focus defers reportValidity to microtask');
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 2, 'focused validation must run in microtask without waiting for setTimeout');
+
+    // 3. Empty-JS-stack native submit click: initial unfocused microtask drains BEFORE focus lands,
+    // then Blink focuses inner control, and the focus watcher triggers reportValidity in the next microtask.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 2, 'must not report while control is still unfocused');
+    assert.equal(shadow.captureListeners.get('focus')?.size, 1, 'focus watcher remains armed for native submit focus');
+    inner.focus();
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 3, 'focus landing on control triggers microtask popup report');
+    assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0, 'focus watcher cleans up immediately');
+
+    // 4. Generation guard cancels stale microtask when validity is cleared and re-invalidated synchronously.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    fakeRoot.activeElement = host;
+    shadow.activeElement = inner;
+    el.clearValidity();
+    el.setInvalid('Fresh error');
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 3, 'clearing validity cancels pending popup microtask');
+
+    // 5. Generation guard cancels stale microtask across synchronous disconnect + reconnect.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    fakeRoot.activeElement = host;
+    shadow.activeElement = inner;
+    host.isConnected = false;
+    el.disconnectedCallback();
+    host.isConnected = true;
+    el.connectedCallback();
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 3, 'disconnected microtask must no-op even after synchronous reconnect');
+  });
 });
