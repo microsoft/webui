@@ -2548,3 +2548,537 @@ describe('TemplateElement — WeakMap member cache and wide/nested dp descent', 
     }
   });
 });
+
+describe('TemplateElement — nested root structural block placement and movement', () => {
+  interface FakeNode {
+    nodeType: number;
+    data?: string;
+    label: string;
+    parentNode: FakeContainer | null;
+    nextSibling: FakeNode | null;
+    remove(): void;
+  }
+
+  class FakeContainer {
+    nodeType = 11;
+    childNodes: FakeNode[] = [];
+    existingMoves = 0;
+    newInserts = 0;
+
+    get firstChild(): FakeNode | null {
+      return this.childNodes[0] ?? null;
+    }
+
+    private relink(): void {
+      for (let i = 0; i < this.childNodes.length; i++) {
+        this.childNodes[i].parentNode = this;
+        this.childNodes[i].nextSibling = this.childNodes[i + 1] ?? null;
+      }
+    }
+
+    insertBefore(node: FakeNode, ref: FakeNode | null): FakeNode {
+      if (node.parentNode === this) {
+        this.existingMoves += 1;
+        const idx = this.childNodes.indexOf(node);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+      } else {
+        this.newInserts += 1;
+        node.parentNode?.removeChild(node);
+      }
+      const refIdx = ref ? this.childNodes.indexOf(ref) : -1;
+      if (refIdx >= 0) this.childNodes.splice(refIdx, 0, node);
+      else this.childNodes.push(node);
+      this.relink();
+      return node;
+    }
+
+    removeChild(node: FakeNode): FakeNode {
+      const idx = this.childNodes.indexOf(node);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      node.parentNode = null;
+      node.nextSibling = null;
+      this.relink();
+      return node;
+    }
+
+    labels(): string[] {
+      return this.childNodes.filter((n) => n.nodeType === 1).map((n) => n.label);
+    }
+  }
+
+  function fakeNode(nodeType: number, label: string, data?: string): FakeNode {
+    return {
+      nodeType,
+      data,
+      label,
+      parentNode: null,
+      nextSibling: null,
+      remove() {
+        this.parentNode?.removeChild(this);
+      },
+    };
+  }
+
+  test('$insertInstanceBefore moves all live nested root <for> children and skips stationary rows', () => {
+    const host = new TemplateElement();
+    const container = new FakeContainer();
+    const outerStart = fakeNode(8, 'wr-outer', 'wr');
+    const row0Head = fakeNode(1, 'R0');
+    const row0InnerStart = fakeNode(8, 'wr-r0', 'wr');
+    const c0 = fakeNode(1, 'C0');
+    const c1 = fakeNode(1, 'C1');
+    const row1Head = fakeNode(1, 'R1');
+    const row1InnerStart = fakeNode(8, 'wr-r1', 'wr');
+    const d0 = fakeNode(1, 'D0');
+
+    for (const n of [outerStart, row0Head, row0InnerStart, c0, c1, row1Head, row1InnerStart, d0]) {
+      container.insertBefore(n, null);
+    }
+
+    const emptyMeta: TemplateBlockMeta = { h: '' };
+    const mk = (node: FakeNode): TemplateInstance => ({
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [node as unknown as Node], targets: [], conds: [], repeats: [],
+    });
+    const row0: TemplateInstance = {
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [row0Head as unknown as Node, row0InnerStart as unknown as Node],
+      targets: [], conds: [], repeats: [],
+    };
+    row0.repeats.push({
+      collection: 'items', itemVar: 'item', blockIndex: 1,
+      container: container as unknown as ParentNode & Node,
+      start: row0InnerStart as unknown as Comment,
+      owner: row0, instances: [mk(c0), mk(c1)], synced: true,
+    });
+    const row1: TemplateInstance = {
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [row1Head as unknown as Node, row1InnerStart as unknown as Node],
+      targets: [], conds: [], repeats: [],
+    };
+    row1.repeats.push({
+      collection: 'items', itemVar: 'item', blockIndex: 1,
+      container: container as unknown as ParentNode & Node,
+      start: row1InnerStart as unknown as Comment,
+      owner: row1, instances: [mk(d0)], synced: true,
+    });
+
+    // Stationary row0 already sits immediately before row1Head (via C1.nextSibling === row1Head): 0 moves!
+    container.existingMoves = 0;
+    host.$insertInstanceBefore(
+      row1Head as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row0,
+    );
+    host.$insertInstanceBefore(
+      null,
+      container as unknown as ParentNode & Node,
+      row1,
+    );
+    assert.equal(container.existingMoves, 0, 'stationary rows must cause 0 insertBefore moves');
+
+    // Move row1 before row0Head: carries D0, leaving row0 + C0 + C1 intact.
+    host.$insertInstanceBefore(
+      row0Head as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row1,
+    );
+    assert.deepEqual(container.labels(), ['R1', 'D0', 'R0', 'C0', 'C1']);
+
+    // Move row0 before row1Head: carries both C0 and C1 even though row0.nodes only holds [R0, wr-r0].
+    host.$insertInstanceBefore(
+      row1Head as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row0,
+    );
+    assert.deepEqual(container.labels(), ['R0', 'C0', 'C1', 'R1', 'D0']);
+  });
+
+  test('$insertInstanceBefore walks through nested <if> -> <for> and sibling root <for>s', () => {
+    const host = new TemplateElement();
+    const container = new FakeContainer();
+    const outerStart = fakeNode(8, 'wr-outer', 'wr');
+    const r0Head = fakeNode(1, 'R0');
+    const r0ForA = fakeNode(8, 'wr-a', 'wr');
+    const a0 = fakeNode(1, 'A0');
+    const a1 = fakeNode(1, 'A1');
+    const r0CondForB = fakeNode(8, 'wr-b', 'wr');
+    const b0 = fakeNode(1, 'B0');
+    const b1 = fakeNode(1, 'B1');
+    const r1Head = fakeNode(1, 'R1');
+
+    for (const n of [outerStart, r0Head, r0ForA, a0, a1, r0CondForB, b0, b1, r1Head]) {
+      container.insertBefore(n, null);
+    }
+
+    const emptyMeta: TemplateBlockMeta = { h: '' };
+    const mk = (node: FakeNode): TemplateInstance => ({
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [node as unknown as Node], targets: [], conds: [], repeats: [],
+    });
+    const row0: TemplateInstance = {
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [r0Head as unknown as Node, r0ForA as unknown as Node, r0CondForB as unknown as Node],
+      targets: [], conds: [], repeats: [],
+    };
+    const condInst: TemplateInstance = {
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      parent: row0,
+      nodes: [r0CondForB as unknown as Node], targets: [], conds: [], repeats: [],
+    };
+    condInst.repeats.push({
+      collection: 'bs', itemVar: 'b', blockIndex: 2,
+      container: container as unknown as ParentNode & Node,
+      start: r0CondForB as unknown as Comment,
+      owner: condInst, instances: [mk(b0), mk(b1)], synced: true,
+    });
+    row0.repeats.push({
+      collection: 'as', itemVar: 'a', blockIndex: 1,
+      container: container as unknown as ParentNode & Node,
+      start: r0ForA as unknown as Comment,
+      owner: row0, instances: [mk(a0), mk(a1)], synced: true,
+    });
+    row0.conds.push({
+      condition: [() => true, []], blockIndex: 3, anchor: null, owner: row0, instance: condInst,
+    });
+    const row1 = mk(r1Head);
+
+    host.$insertInstanceBefore(
+      r0Head as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row1,
+    );
+    assert.deepEqual(container.labels(), ['R1', 'R0', 'A0', 'A1', 'B0', 'B1']);
+
+    host.$insertInstanceBefore(
+      r1Head as unknown as Node,
+      container as unknown as ParentNode & Node,
+      row0,
+    );
+    assert.deepEqual(container.labels(), ['R0', 'A0', 'A1', 'B0', 'B1', 'R1']);
+  });
+
+  test('$hydrate excludes descendant root <for> items from owner.nodes and keeps <if><for> teardown clean', () => {
+    // Build an SSR tree:
+    // <!--wi--><span R0></span><!--wc--><!--wr--><!--wi--><em X0></em><!--wi--><em X1></em><!--/wr--><!--/wc--><!--/wr-->
+    const container = new FakeContainer();
+    const outerWi = fakeNode(8, 'outer-wi', 'wi');
+    const r0Span = Object.assign(fakeNode(1, 'R0'), { localName: 'span', firstChild: null, childNodes: [] });
+    const condStart = fakeNode(8, 'wc', 'wc');
+    const innerWr = fakeNode(8, 'inner-wr', 'wr');
+    const innerWi0 = fakeNode(8, 'wi0', 'wi');
+    const x0Em = Object.assign(fakeNode(1, 'X0'), { localName: 'em', firstChild: null, childNodes: [] });
+    const innerWi1 = fakeNode(8, 'wi1', 'wi');
+    const x1Em = Object.assign(fakeNode(1, 'X1'), { localName: 'em', firstChild: null, childNodes: [] });
+    const innerEnd = fakeNode(8, '/wr', '/wr');
+    const condEnd = fakeNode(8, '/wc', '/wc');
+    const outerEnd = fakeNode(8, 'outer-/wr', '/wr');
+
+    for (const n of [
+      outerWi, r0Span, condStart, innerWr, innerWi0, x0Em, innerWi1, x1Em, innerEnd, condEnd, outerEnd,
+    ]) {
+      container.insertBefore(n, null);
+    }
+
+    const leafBlock: TemplateBlockMeta = { h: '<em></em>', l: [2, 0] };
+    const condBlock: TemplateBlockMeta = {
+      h: '',
+      l: [0],
+      r: [[1, 'x', 0, [0, 0]]],
+    };
+    const rowBlock: TemplateBlockMeta = {
+      h: '<span></span>',
+      l: [2, 0],
+      c: [[[() => true, [0]], 1, [0, 1]]],
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      l: [0],
+      p: ['show', 'xs'],
+      b: [leafBlock, condBlock, rowBlock],
+    };
+
+    const host = Object.assign(new TemplateElement(), { show: true, xs: ['x0', 'x1'] });
+    Object.defineProperty(host, '$meta', { value: meta });
+
+    const hydrate = host as unknown as {
+      $hydrate(
+        ssrRoot: Node,
+        blockMeta: TemplateBlockMeta,
+        scope?: unknown,
+        rangeStart?: Node,
+        rangeEnd?: Node | null,
+      ): TemplateInstance;
+    };
+    const rowInst = hydrate.$hydrate(
+      container as unknown as Node,
+      rowBlock,
+      undefined,
+      outerWi as unknown as Node,
+      outerEnd as unknown as Node,
+    );
+
+    // owner.nodes and condInst.nodes must hold ONLY their own root nodes (not X0/X1).
+    const condInst = rowInst.conds[0].instance!;
+    assert.ok(condInst);
+    assert.deepEqual(condInst.nodes, [innerWr as unknown as Node]);
+    assert.deepEqual(rowInst.nodes, [r0Span as unknown as Node, innerWr as unknown as Node]);
+    assert.equal(condInst.repeats[0].instances.length, 2);
+
+    // Removing the outer row must still remove R0, innerWr, X0, AND X1 cleanly.
+    host.$removeInstance(rowInst);
+    assert.deepEqual(container.labels(), []);
+    assert.deepEqual(
+      container.childNodes.map((n) => n.label),
+      ['outer-wi', 'outer-/wr'],
+    );
+  });
+
+  test('$insertInstanceBefore uses atomic moveBefore() for connected moves and falls back to insertBefore()', () => {
+    const host = new TemplateElement();
+    const container = new FakeContainer() as FakeContainer & {
+      isConnected: boolean;
+      moveBefore?: (node: FakeNode, ref: FakeNode | null) => void;
+    };
+    container.isConnected = true;
+
+    const a = Object.assign(fakeNode(1, 'A'), { isConnected: true });
+    const b = Object.assign(fakeNode(1, 'B'), { isConnected: true });
+    const c = Object.assign(fakeNode(1, 'C'), { isConnected: false });
+    container.insertBefore(a, null);
+    container.insertBefore(b, null);
+
+    let atomicCalls = 0;
+    let shouldThrow = false;
+    container.moveBefore = (node: FakeNode, ref: FakeNode | null) => {
+      if (shouldThrow) throw new Error('HierarchyRequestError');
+      atomicCalls += 1;
+      const idx = container.childNodes.indexOf(node);
+      if (idx >= 0) container.childNodes.splice(idx, 1);
+      const refIdx = ref ? container.childNodes.indexOf(ref) : -1;
+      if (refIdx >= 0) container.childNodes.splice(refIdx, 0, node);
+      else container.childNodes.push(node);
+      for (let i = 0; i < container.childNodes.length; i++) {
+        container.childNodes[i].parentNode = container;
+        container.childNodes[i].nextSibling = container.childNodes[i + 1] ?? null;
+      }
+    };
+
+    const emptyMeta: TemplateBlockMeta = { h: '' };
+    const mk = (node: FakeNode): TemplateInstance => ({
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [node as unknown as Node], targets: [], conds: [], repeats: [],
+    });
+
+    // 1. Connected same-tree move uses moveBefore() without calling insertBefore().
+    container.existingMoves = 0;
+    host.$insertInstanceBefore(a as unknown as Node, container as unknown as ParentNode & Node, mk(b));
+    assert.equal(atomicCalls, 1);
+    assert.equal(container.existingMoves, 0);
+    assert.deepEqual(container.labels(), ['B', 'A']);
+
+    // 2. Detached (newly staged) node skips moveBefore() and uses insertBefore().
+    container.newInserts = 0;
+    host.$insertInstanceBefore(a as unknown as Node, container as unknown as ParentNode & Node, mk(c));
+    assert.equal(atomicCalls, 1);
+    assert.equal(container.newInserts, 1);
+    assert.deepEqual(container.labels(), ['B', 'C', 'A']);
+
+    // 3. When moveBefore() throws, falls back cleanly to insertBefore() and restores focus if lost.
+    shouldThrow = true;
+    container.existingMoves = 0;
+    let focusedOptions: unknown;
+    const fakeDoc = { activeElement: a as unknown as Element | null };
+    Object.assign(a, {
+      ownerDocument: fakeDoc,
+      focus(opts: unknown) {
+        focusedOptions = opts;
+        fakeDoc.activeElement = a as unknown as Element;
+      },
+    });
+    const origInsertBefore = container.insertBefore.bind(container);
+    container.insertBefore = (node: FakeNode, ref: FakeNode | null) => {
+      if (node === a) fakeDoc.activeElement = null; // Simulate Safari/iOS losing focus on insertBefore
+      return origInsertBefore(node, ref);
+    };
+    host.$insertInstanceBefore(b as unknown as Node, container as unknown as ParentNode & Node, mk(a));
+    assert.equal(atomicCalls, 1);
+    assert.equal(container.existingMoves, 1);
+    assert.deepEqual(container.labels(), ['A', 'B', 'C']);
+    assert.deepEqual(focusedOptions, { preventScroll: true }, 'insertBefore fallback must restore focus without scrolling');
+    assert.equal(fakeDoc.activeElement, a as unknown as Element);
+  });
+
+  test('$hydrate keeps trailing siblings when a root repeat wraps cells in a child container (ARIA virtual grid shape)', () => {
+    const container = new FakeContainer();
+    const condStart = fakeNode(8, 'wc', 'wc');
+    const gridStart = fakeNode(8, 'grid-wr', 'wr');
+    const rowWrapper = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+    rowWrapper.nodeType = 1;
+    rowWrapper.localName = 'div';
+    rowWrapper.label = 'row-wrapper';
+    rowWrapper.parentNode = null;
+    rowWrapper.nextSibling = null;
+    rowWrapper.remove = function () { this.parentNode?.removeChild(this); };
+    const cell0 = Object.assign(fakeNode(1, 'CELL0'), { localName: 'div', firstChild: null, childNodes: [] });
+    rowWrapper.insertBefore(cell0, null);
+    const trailing = Object.assign(fakeNode(1, 'AFTER'), { localName: 'span', firstChild: null, childNodes: [] });
+    const condEnd = fakeNode(8, '/wc', '/wc');
+
+    for (const n of [condStart, gridStart, rowWrapper, trailing, condEnd]) {
+      container.insertBefore(n, null);
+    }
+
+    const cellBlock: TemplateBlockMeta = { h: '<div></div>', l: [2, 0] };
+    const condBlock: TemplateBlockMeta = {
+      h: '<span></span>',
+      l: [2, 0],
+      r: [[0, 'cell', 0, [0, 0]]],
+    };
+    const meta: TemplateMeta = {
+      v: 8, h: '', l: [0], p: ['cells'], b: [cellBlock, condBlock],
+    };
+
+    const host = Object.assign(new TemplateElement(), { cells: ['c0'] });
+    Object.defineProperty(host, '$meta', { value: meta });
+    Object.defineProperty(host, '$hydrateRepeats', {
+      value(instance: TemplateInstance, repeats: NonNullable<TemplateBlockMeta['r']>): void {
+        const cellInst: TemplateInstance = {
+          meta: cellBlock,
+          container: rowWrapper as unknown as ParentNode & Node,
+          parent: instance,
+          nodes: [cell0 as unknown as Node],
+          targets: [],
+          conds: [],
+          repeats: [],
+        };
+        instance.repeats[0] = {
+          collection: 'cells',
+          itemVar: 'cell',
+          blockIndex: repeats[0][2],
+          container: container as unknown as ParentNode & Node,
+          start: gridStart as unknown as Comment,
+          owner: instance,
+          instances: [cellInst],
+          synced: true,
+        };
+      },
+    });
+    const hydrate = host as unknown as {
+      $hydrate(
+        ssrRoot: Node,
+        blockMeta: TemplateBlockMeta,
+        scope?: unknown,
+        rangeStart?: Node,
+        rangeEnd?: Node | null,
+      ): TemplateInstance;
+    };
+
+    const condInst = hydrate.$hydrate(
+      container as unknown as Node,
+      condBlock,
+      undefined,
+      condStart as unknown as Node,
+      condEnd as unknown as Node,
+    );
+
+    assert.equal(
+      condInst.nodes.includes(trailing as unknown as Node),
+      true,
+      'trailing outer sibling must not be truncated when repeat instances live inside a wrapper element',
+    );
+    host.$removeInstance(condInst);
+    assert.equal(trailing.parentNode, null, 'hiding the conditional must remove its trailing sibling');
+  });
+
+  test('$hydrate preserves exact-size 1-node and non-comment 2-node fast paths when nested structural bindings exist', () => {
+    const emptyBlock: TemplateBlockMeta = { h: '', l: [0] };
+    const oneNodeRowBlock: TemplateBlockMeta = {
+      h: '<div></div>',
+      l: [2, 1],
+      r: [[0, 'x', 0, [1, 0]]],
+    };
+    const twoNodeRowBlock: TemplateBlockMeta = {
+      h: '<span></span><em></em>',
+      l: [4, 1, 0],
+      r: [[0, 'x', 0, [1, 0]]],
+    };
+    const meta: TemplateMeta = {
+      v: 8, h: '', l: [0], p: ['xs'], b: [emptyBlock, oneNodeRowBlock, twoNodeRowBlock],
+    };
+
+    const runHydrate = (block: TemplateBlockMeta, nodes: FakeNode[]): { inst: TemplateInstance; pushCalls: number } => {
+      const container = new FakeContainer();
+      const start = fakeNode(8, 'wi', 'wi');
+      const end = fakeNode(8, '/wr', '/wr');
+      container.insertBefore(start, null);
+      for (const n of nodes) container.insertBefore(n, null);
+      container.insertBefore(end, null);
+
+      const host = Object.assign(new TemplateElement(), { xs: [] as string[] });
+      Object.defineProperty(host, '$meta', { value: meta });
+      const hydrate = host as unknown as {
+        $hydrate(
+          ssrRoot: Node,
+          blockMeta: TemplateBlockMeta,
+          scope?: unknown,
+          rangeStart?: Node,
+          rangeEnd?: Node | null,
+        ): TemplateInstance;
+      };
+
+      const origPush = Array.prototype.push;
+      let pushCalls = 0;
+      Array.prototype.push = function (this: unknown[], ...args: unknown[]): number {
+        if (args.length === 1 && args[0] === nodes[0]) pushCalls += 1;
+        return origPush.apply(this, args);
+      };
+      try {
+        const inst = hydrate.$hydrate(
+          container as unknown as Node,
+          block,
+          undefined,
+          start as unknown as Node,
+          end as unknown as Node,
+        );
+        return { inst, pushCalls };
+      } finally {
+        Array.prototype.push = origPush;
+      }
+    };
+
+    // 1-node row with an inner nested <for> inside the <div> wrapper -> hits [first] fast path (0 push calls).
+    const wrapDiv = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+    wrapDiv.nodeType = 1;
+    wrapDiv.localName = 'div';
+    wrapDiv.label = 'wrap';
+    wrapDiv.parentNode = null;
+    wrapDiv.nextSibling = null;
+    wrapDiv.remove = function () { this.parentNode?.removeChild(this); };
+    wrapDiv.insertBefore(fakeNode(8, 'wr', 'wr'), null);
+    wrapDiv.insertBefore(fakeNode(8, '/wr', '/wr'), null);
+
+    const one = runHydrate(oneNodeRowBlock, [wrapDiv]);
+    assert.deepEqual(one.inst.nodes, [wrapDiv as unknown as Node]);
+    assert.equal(one.inst.repeats.length, 1);
+    assert.equal(one.pushCalls, 0, 'single-node hydrated row must use exact [first] literal');
+
+    // 2-node row starting with a non-comment element -> hits [first, second] fast path (0 push calls).
+    const spanEl = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+    spanEl.nodeType = 1;
+    spanEl.localName = 'span';
+    spanEl.label = 'span';
+    spanEl.parentNode = null;
+    spanEl.nextSibling = null;
+    spanEl.remove = function () { this.parentNode?.removeChild(this); };
+    spanEl.insertBefore(fakeNode(8, 'wr', 'wr'), null);
+    spanEl.insertBefore(fakeNode(8, '/wr', '/wr'), null);
+    const emEl = Object.assign(fakeNode(1, 'em'), { localName: 'em', firstChild: null, childNodes: [] });
+
+    const two = runHydrate(twoNodeRowBlock, [spanEl, emEl]);
+    assert.deepEqual(two.inst.nodes, [spanEl as unknown as Node, emEl as unknown as Node]);
+    assert.equal(two.inst.repeats.length, 1);
+    assert.equal(two.pushCalls, 0, 'two-node row with non-comment first node must use exact [first, second] literal');
+  });
+});

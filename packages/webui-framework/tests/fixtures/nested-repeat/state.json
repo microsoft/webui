@@ -50,5 +50,56 @@
         }
       ]
     }
+  ],
+  "trailingRows": [
+    {
+      "id": "r0",
+      "title": "Row 0",
+      "blocks": []
+    },
+    {
+      "id": "r1",
+      "title": "Row 1",
+      "blocks": [
+        { "id": "b1-0", "text": "B1-0", "cite": "[1]" }
+      ]
+    },
+    {
+      "id": "r2",
+      "title": "Row 2",
+      "blocks": [
+        { "id": "b2-0", "text": "B2-0", "cite": "" }
+      ]
+    }
+  ],
+  "ifForRows": [
+    { "id": "r0", "show": true, "xs": [] },
+    { "id": "r1", "show": true, "xs": [{ "id": "x1", "v": "X1" }] }
+  ],
+  "ifEndRows": [
+    { "id": "e0", "flag": true, "tag": "T0" },
+    { "id": "e1", "flag": false, "tag": "T1" }
+  ],
+  "rawEndRows": [
+    { "id": "w0", "html": "<em class=\"raw-piece\">W0-A</em>" },
+    { "id": "w1", "html": "<em class=\"raw-piece\">W1-A</em>" }
+  ],
+  "siblingForRows": [
+    { "id": "s0", "as": [{ "id": "a0", "v": "A0" }], "bs": [] },
+    { "id": "s1", "as": [], "bs": [{ "id": "b0", "v": "B0" }] }
+  ],
+  "flatTree": [
+    {
+      "id": "n0",
+      "label": "N0",
+      "children": [
+        { "id": "n0-0", "label": "N0-0", "children": [] }
+      ]
+    },
+    {
+      "id": "n1",
+      "label": "N1",
+      "children": []
+    }
   ]
 }

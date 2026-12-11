@@ -56,6 +56,13 @@ export class TestLifecycleStyleChild extends WebUIElement {
   }
 }
 
+export class TestLinkRepeatChild extends WebUIElement {
+  @observable items: Array<{ id: string; label: string }> = [
+    { id: 'a', label: 'Alpha' },
+    { id: 'b', label: 'Beta' },
+  ];
+}
+
 TestLinkHost.define('test-link-host');
 TestLinkChild.define('test-link-child');
 TestLinkDynamicChild.define('test-link-dynamic-child');
@@ -64,3 +71,4 @@ TestLinkAttributesChild.define('test-link-attributes-child');
 TestLinkEventChild.define('test-link-event-child');
 TestStyleBlockChild.define('test-style-block-child');
 TestLifecycleStyleChild.define('test-lifecycle-style-child');
+TestLinkRepeatChild.define('test-link-repeat-child');

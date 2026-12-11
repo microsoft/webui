@@ -105,6 +105,10 @@ import type { ActivationOutcome } from './streaming-mode.js';
 import {
   createRepeatKeyState,
   clearRepeatKeyState,
+  findRootRepeat,
+  lastInstanceNode,
+  lastRepeatNode,
+  moveInstanceBefore,
   seedHydratedRepeatKeys,
   syncRepeat,
   dotWalk,
@@ -435,15 +439,26 @@ function childNodesArray(parent: Node): Node[] {
   return result;
 }
 
-/** Snapshot the siblings strictly between two block range boundaries. */
-function rangeNodesArray(start: Node, end: Node | null): Node[] {
+/** Snapshot the siblings strictly between two block range boundaries, excluding descendant repeat items. */
+function rangeNodesArray(start: Node, end: Node | null, owner?: TemplateInstance): Node[] {
   const first = start.nextSibling;
   if (!first || first === end) return [];
   const second = first.nextSibling;
   if (second === end) return [first];
-  if (second?.nextSibling === end) return [first, second];
-  const result: Node[] = [first];
-  for (let node = second; node && node !== end; node = node.nextSibling) result.push(node);
+  const skip = !!owner && (owner.repeats.length > 0 || owner.conds.length > 0);
+  if ((!skip || first.nodeType !== 8 /* COMMENT_NODE */) && second?.nextSibling === end) {
+    return [first, second];
+  }
+  const parent = start.parentNode;
+  const result: Node[] = [];
+  for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
+    result.push(node);
+    if (skip && node.nodeType === 8 /* COMMENT_NODE */) {
+      const rep = findRootRepeat(owner, node);
+      const tail = rep && lastRepeatNode(rep);
+      if (tail && tail.parentNode === parent) node = tail;
+    }
+  }
   return result;
 }
 
@@ -759,6 +774,9 @@ export class TemplateElement extends HTMLElement {
       });
     }
   }
+
+  /** Preserve live template, listener, and form state across atomic `moveBefore()` reorders. */
+  connectedMoveCallback(): void {}
 
   /**
    * Permanently destroy this component's own bindings and DOM references.
@@ -1296,7 +1314,6 @@ export class TemplateElement extends HTMLElement {
           keyState: keyPathRef !== undefined
             ? createRepeatKeyState(paths![keyPathRef])
             : undefined,
-          fixed: !hasRootStructuralSlot(this.$block(blockIndex, instance.fragment)),
         };
       }
     }
@@ -1434,7 +1451,7 @@ export class TemplateElement extends HTMLElement {
     for (const marker of staleMarkers) marker.parentNode?.removeChild(marker);
     if (rangeStart) {
       // The parent still holds this range's boundary markers.
-      instance.nodes = rangeNodesArray(rangeStart, rangeEnd);
+      instance.nodes = rangeNodesArray(rangeStart, rangeEnd, instance);
     }
 
     return instance;
@@ -1498,7 +1515,6 @@ export class TemplateElement extends HTMLElement {
         start: anchor,
         scope, owner: instance, instances, keyState,
         synced: hasCollectionState,
-        fixed: !hasRootStructuralSlot(blockMeta),
       };
       if (count) {
         if (!this.$ad && hasCollectionState && count !== items.length) {
@@ -1609,7 +1625,7 @@ export class TemplateElement extends HTMLElement {
       if (!instance) return;
       c.instance = instance;
       const nodes = instance.nodes;
-      this.$insertInstanceAfter(anchor, container, instance);
+      this.$insertInstanceBefore(anchor.nextSibling, container, instance);
       if (nodes.length > 0) {
         swapOwnedRange(c.owner, anchor, nodes);
         anchor.remove();
@@ -1618,19 +1634,17 @@ export class TemplateElement extends HTMLElement {
       this.$changeStructure();
     } else if (c.instance) {
       const instance = c.instance;
-      const block = this.$block(c.blockIndex, c.owner.fragment);
-      const compactOwners = !!block && hasRootStructuralSlot(block);
       const first = instance.nodes[0] ?? null;
       const container = first?.parentNode as (ParentNode & Node) | null;
       if (first && container) {
         const anchor = this.ownerDocument.createComment('');
         container.insertBefore(anchor, first);
-        swapOwnedRange(c.owner, instance.nodes, anchor);
+        swapOwnedRange(c.owner, instance.nodes, anchor, lastInstanceNode(instance));
         c.anchor = anchor;
       }
       this.$removeInstance(instance);
       c.instance = null;
-      this.$changeStructure(compactOwners ? c.owner : undefined);
+      this.$changeStructure();
     } else if (c.instance === undefined) {
       c.instance = null;
     }
@@ -1698,8 +1712,9 @@ export class TemplateElement extends HTMLElement {
     const context = container.nodeType === 1 ? container as Element : undefined;
     const staging = createStagingRoot(this.ownerDocument, bm, context);
     const inst = this.$wire(staging, bm, scope);
-    this.$updateInstance(inst, false);
+    // Snapshot own root nodes before initial updates expand nested repeats.
     inst.nodes = childNodesArray(staging);
+    this.$updateInstance(inst, false);
     if (inst.repeats.length || inst.conds.length) {
       replaceInstanceContainer(inst, staging, container);
     } else {
@@ -1740,24 +1755,17 @@ export class TemplateElement extends HTMLElement {
     }
   }
 
-  $changeStructure(current?: TemplateInstance): void {
-    for (; current; current = current.parent) compactNodeArray(current);
-  }
+  $changeStructure(): void {}
 
-  $insertInstanceAfter(cursor: Node | null, container: ParentNode & Node, instance: TemplateInstance): Node | null {
+  $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void {
     replaceInstanceContainer(instance, instance.container, container);
-    const nodes = instance.nodes;
-    if (nodes.length === 0) return cursor;
-    const ref = cursor ? cursor.nextSibling : container.firstChild;
-    if (nodes[0] === ref) return nodes[nodes.length - 1];
     const previous = activeBootstrapState;
     activeBootstrapState = this.$ds;
     try {
-      for (let i = 0; i < nodes.length; i++) container.insertBefore(nodes[i], ref);
+      moveInstanceBefore(ref, container, instance);
     } finally {
       activeBootstrapState = previous;
     }
-    return nodes[nodes.length - 1];
   }
 }
 
@@ -2204,18 +2212,20 @@ function mountClientTemplate(
   stagingRoot: Element | DocumentFragment,
   instance: TemplateInstance,
 ): boolean {
-  if (instance !== STATIC_CLIENT_VIEW) host.$updateInstance(instance);
-  const structural = instance.repeats.length || instance.conds.length;
-  if (componentStyleRuntime?.hasTemplateLinks(meta)) {
+  const hasLinks = !!componentStyleRuntime?.hasTemplateLinks(meta);
+  if (hasLinks) {
     if (instance === STATIC_CLIENT_VIEW) {
       instance = host['$root'] = createTemplateInstance(stagingRoot, meta);
     }
+    // Snapshot own root nodes before initial updates expand root repeats.
     instance.nodes = childNodesArray(stagingRoot);
-    if (deferClientTemplate(host, meta, root, stagingRoot, instance)) {
-      host['$dm'] = true;
-      host['$ready'] = false;
-      return true;
-    }
+  }
+  if (instance !== STATIC_CLIENT_VIEW) host.$updateInstance(instance);
+  const structural = instance.repeats.length || instance.conds.length;
+  if (hasLinks && deferClientTemplate(host, meta, root, stagingRoot, instance)) {
+    host['$dm'] = true;
+    host['$ready'] = false;
+    return true;
   }
   if (structural) replaceInstanceContainer(instance, stagingRoot, root);
   appendStagedChildren(root, stagingRoot, host);
@@ -2256,9 +2266,6 @@ function deferClientTemplate(
       beforeAppend: () => {
         if (host['$root'] !== instance || !host['$hydrated']) return;
         host.$updateInstance(instance);
-        if (instance.repeats.length !== 0 || instance.conds.length !== 0) {
-          instance.nodes = childNodesArray(stagingRoot);
-        }
       },
       afterAppend: () => {
         if (host['$root'] !== instance || !host['$hydrated']) return;
@@ -2775,19 +2782,6 @@ function replaceInstanceContainer(
   });
 }
 
-function hasRootStructuralSlot(meta: TemplateBlockMeta | undefined): boolean {
-  // Index 0 is the section root. Nodes a nested block later inserts there
-  // can be missing from this block's node snapshot, so owners compact after
-  // removing it.
-  if (!meta) return true;
-  for (const binding of meta.c ?? EMPTY_ARR) if (binding[2][0] === 0) return true;
-  for (const binding of meta.r ?? EMPTY_ARR) if (binding[3][0] === 0) return true;
-  for (const binding of meta.tx ?? EMPTY_ARR) {
-    if (binding[2] === 1 && binding[0][0] === 0) return true;
-  }
-  return false;
-}
-
 function findSSRSlotRef(
   ssrParent: Node,
   meta: TemplateBlockMeta,
@@ -2862,6 +2856,7 @@ function swapOwnedRange(
   owner: TemplateInstance,
   current: Node | readonly Node[],
   replacement: Node | readonly Node[],
+  rangeLast?: Node | null,
 ): void {
   const currentIsRange = Array.isArray(current);
   const first = currentIsRange ? current[0] : current as Node;
@@ -2873,28 +2868,17 @@ function swapOwnedRange(
   while (container && instance && instance.container === container) {
     const nodes = instance.nodes;
     const index = nodes.indexOf(first);
-    if (index >= 0 && nodes[index + count - 1] === last) {
-      if (Array.isArray(replacement)) {
-        nodes.splice(index, count, ...replacement);
-      } else {
-        nodes.splice(index, count, replacement as Node);
+    if (index >= 0) {
+      const end = rangeLast && rangeLast !== last ? nodes.indexOf(rangeLast, index) : -1;
+      const span = end >= index ? end - index + 1 : nodes[index + count - 1] === last ? count : 0;
+      if (span > 0) {
+        if (Array.isArray(replacement)) {
+          nodes.splice(index, span, ...replacement);
+        } else {
+          nodes.splice(index, span, replacement as Node);
+        }
       }
     }
     instance = instance.parent;
   }
-}
-
-function compactNodeArray(instance: TemplateInstance): void {
-  const container = instance.container;
-  if (!container) return;
-  const nodes = instance.nodes;
-  let write = 0;
-  for (let read = 0; read < nodes.length; read++) {
-    const node = nodes[read];
-    if (node.parentNode === container) {
-      nodes[write] = node;
-      write++;
-    }
-  }
-  nodes.length = write;
 }

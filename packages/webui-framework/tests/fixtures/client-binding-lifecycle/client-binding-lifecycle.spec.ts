@@ -569,4 +569,212 @@ test.describe('client binding lifecycle', () => {
     );
     expect(sequence).toEqual(['group:b', 'child:B1', 'child:B2', 'group:a', 'child:A1']);
   });
+
+  test('consecutive nested <for> growth keeps exact DOM order and moves zero existing nodes (positional, keyed, and 3-level deep)', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const flush = () => new Promise<void>((r) => queueMicrotask(() => queueMicrotask(r)));
+
+      function instrument(root: ShadowRoot) {
+        let existingMoves = 0;
+        let removedFollowing = 0;
+        const origInsert = root.insertBefore.bind(root);
+        const movable = root as ShadowRoot & { moveBefore?: (node: Node, ref: Node | null) => void };
+        const origMove = movable.moveBefore?.bind(root);
+        root.insertBefore = function <T extends Node>(node: T, ref: Node | null): T {
+          if (node.parentNode === root) existingMoves += 1;
+          return origInsert(node, ref);
+        };
+        if (origMove) {
+          movable.moveBefore = function (node: Node, ref: Node | null): void {
+            if (node.parentNode === root) existingMoves += 1;
+            return origMove(node, ref);
+          };
+        }
+        const observer = new MutationObserver((records) => {
+          for (const rec of records) {
+            for (const removed of rec.removedNodes) {
+              if (removed.nodeType === 1 && (removed as Element).getAttribute('data-id') === 'b') {
+                removedFollowing += 1;
+              }
+            }
+          }
+        });
+        observer.observe(root, { childList: true });
+        return {
+          read() { return { existingMoves, removedFollowing }; },
+          stop() {
+            observer.disconnect();
+            root.insertBefore = origInsert;
+            if (origMove) movable.moveBefore = origMove;
+          },
+        };
+      }
+
+      const mount = document.querySelector('#mount')!;
+      const readSeq = (root: ShadowRoot) => Array.from(root.children).map((el) => {
+        if (el.classList.contains('group-label')) return `g:${el.textContent}`;
+        if (el.classList.contains('section-label')) return `s:${el.textContent}`;
+        return `c:${(el as HTMLElement & { value?: string }).value}`;
+      });
+
+      // 1. Positional AND keyed outer <for> ending in leaf nested <for>
+      const flatResults: Record<string, { existingMoves: number; removedFollowing: number; seqs: string[][] }> = {};
+      for (const tag of [
+        'test-lifecycle-positional-nested-repeat-parent',
+        'test-lifecycle-keyed-nested-repeat-parent',
+      ]) {
+        const el = document.createElement(tag) as HTMLElement & {
+          setGroups(g: Array<{ id: string; items: Array<{ id: string; value?: string }> }>): void;
+        };
+        mount.appendChild(el);
+        el.setGroups([
+          { id: 'a', items: [{ id: 'a0', value: 'A0' }] },
+          { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+          { id: 'c', items: [{ id: 'c0', value: 'C0' }] },
+        ]);
+        await flush();
+
+        const probe = instrument(el.shadowRoot!);
+        const seqs: string[][] = [];
+        // 4 consecutive growth cycles (bug manifested on update #2+!)
+        for (let step = 1; step <= 4; step++) {
+          el.setGroups([
+            {
+              id: 'a',
+              items: Array.from({ length: step + 1 }, (_, i) => ({ id: `a${i}`, value: `A${i}` })),
+            },
+            { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+            { id: 'c', items: [{ id: 'c0', value: 'C0' }] },
+          ]);
+          await flush();
+          seqs.push(readSeq(el.shadowRoot!));
+        }
+        // Shrink row 0 to 0, re-grow, and append outer tail row d
+        el.setGroups([
+          { id: 'a', items: [] },
+          { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+          { id: 'c', items: [{ id: 'c0', value: 'C0' }] },
+        ]);
+        await flush();
+        seqs.push(readSeq(el.shadowRoot!));
+        el.setGroups([
+          { id: 'a', items: [{ id: 'a9', value: 'A9' }] },
+          { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+          { id: 'c', items: [{ id: 'c0', value: 'C0' }, { id: 'c1', value: 'C1' }] },
+          { id: 'd', items: [{ id: 'd0', value: 'D0' }] },
+        ]);
+        await flush();
+        seqs.push(readSeq(el.shadowRoot!));
+
+        const counts = probe.read();
+        probe.stop();
+        flatResults[tag] = { ...counts, seqs };
+      }
+
+      // 2. Keyed outer reorder after inner growth + inner reorder (preserves element identity)
+      const keyedEl = document.createElement('test-lifecycle-keyed-nested-repeat-parent') as HTMLElement & {
+        setGroups(g: Array<{ id: string; items: Array<{ id: string; value?: string }> }>): void;
+      };
+      mount.appendChild(keyedEl);
+      keyedEl.setGroups([
+        { id: 'a', items: [{ id: 'a0', value: 'A0' }] },
+        { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+      ]);
+      await flush();
+      keyedEl.setGroups([
+        { id: 'a', items: [{ id: 'a0', value: 'A0' }, { id: 'a1', value: 'A1' }, { id: 'a2', value: 'A2' }] },
+        { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+      ]);
+      await flush();
+      keyedEl.setGroups([
+        { id: 'a', items: [{ id: 'a2', value: 'A2' }, { id: 'a0', value: 'A0' }, { id: 'a1', value: 'A1' }] },
+        { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+      ]);
+      await flush();
+      const beforeChildren = Array.from(keyedEl.shadowRoot!.querySelectorAll('test-lifecycle-child')) as Array<
+        HTMLElement & { connectCalls: number; disconnectCalls: number }
+      >;
+      const beforeLifecycleTotal = beforeChildren.reduce((sum, c) => sum + c.connectCalls + c.disconnectCalls, 0);
+      const hasMoveBefore = typeof (keyedEl.shadowRoot as ShadowRoot & { moveBefore?: unknown }).moveBefore === 'function';
+      keyedEl.setGroups([
+        { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+        { id: 'a', items: [{ id: 'a2', value: 'A2' }, { id: 'a0', value: 'A0' }, { id: 'a1', value: 'A1' }] },
+      ]);
+      await flush();
+      const afterSwap1 = readSeq(keyedEl.shadowRoot!);
+      keyedEl.setGroups([
+        { id: 'a', items: [{ id: 'a2', value: 'A2' }, { id: 'a0', value: 'A0' }, { id: 'a1', value: 'A1' }] },
+        { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
+      ]);
+      await flush();
+      const afterSwap2 = readSeq(keyedEl.shadowRoot!);
+      const afterChildren = Array.from(keyedEl.shadowRoot!.querySelectorAll('test-lifecycle-child')) as Array<
+        HTMLElement & { connectCalls: number; disconnectCalls: number }
+      >;
+      const lifecycleChurn = afterChildren.reduce((sum, c) => sum + c.connectCalls + c.disconnectCalls, 0) - beforeLifecycleTotal;
+      const identityPreserved = beforeChildren.length === afterChildren.length
+        && beforeChildren.every((node, i) => afterChildren[i] === node);
+
+      // 3. 3-level deep <for><for><for> move-storm shape
+      const deep = document.createElement('test-lifecycle-deep-keyed-nested-repeat-parent') as HTMLElement & {
+        setGroups(g: Array<{ id: string; sections: Array<{ id: string; items: Array<{ id: string; value?: string }> }> }>): void;
+      };
+      mount.appendChild(deep);
+      const makeDeep = (count: number) => [
+        {
+          id: 'g0',
+          sections: [
+            { id: 's0', items: Array.from({ length: count }, (_, i) => ({ id: `i${i}`, value: `I${i}` })) },
+            { id: 's1', items: [{ id: 'j0', value: 'J0' }] },
+          ],
+        },
+        {
+          id: 'g1',
+          sections: [{ id: 's2', items: [{ id: 'k0', value: 'K0' }] }],
+        },
+      ];
+      deep.setGroups(makeDeep(1));
+      await flush();
+      const deepProbe = instrument(deep.shadowRoot!);
+      for (let count = 2; count <= 6; count++) {
+        deep.setGroups(makeDeep(count));
+        await flush();
+      }
+      const deepCounts = deepProbe.read();
+      deepProbe.stop();
+      const deepSeq = readSeq(deep.shadowRoot!);
+
+      return {
+        flatResults, afterSwap1, afterSwap2, identityPreserved,
+        hasMoveBefore, lifecycleChurn, deepCounts, deepSeq,
+      };
+    });
+
+    for (const tag of [
+      'test-lifecycle-positional-nested-repeat-parent',
+      'test-lifecycle-keyed-nested-repeat-parent',
+    ]) {
+      const r = result.flatResults[tag];
+      expect(r.existingMoves).toBe(0);
+      expect(r.removedFollowing).toBe(0);
+      expect(r.seqs[0]).toEqual(['g:a', 'c:A0', 'c:A1', 'g:b', 'c:B0', 'g:c', 'c:C0']);
+      expect(r.seqs[1]).toEqual(['g:a', 'c:A0', 'c:A1', 'c:A2', 'g:b', 'c:B0', 'g:c', 'c:C0']);
+      expect(r.seqs[2]).toEqual(['g:a', 'c:A0', 'c:A1', 'c:A2', 'c:A3', 'g:b', 'c:B0', 'g:c', 'c:C0']);
+      expect(r.seqs[3]).toEqual(['g:a', 'c:A0', 'c:A1', 'c:A2', 'c:A3', 'c:A4', 'g:b', 'c:B0', 'g:c', 'c:C0']);
+      expect(r.seqs[4]).toEqual(['g:a', 'g:b', 'c:B0', 'g:c', 'c:C0']);
+      expect(r.seqs[5]).toEqual(['g:a', 'c:A9', 'g:b', 'c:B0', 'g:c', 'c:C0', 'c:C1', 'g:d', 'c:D0']);
+    }
+
+    expect(result.afterSwap1).toEqual(['g:b', 'c:B0', 'g:a', 'c:A2', 'c:A0', 'c:A1']);
+    expect(result.afterSwap2).toEqual(['g:a', 'c:A2', 'c:A0', 'c:A1', 'g:b', 'c:B0']);
+    expect(result.identityPreserved).toBe(true);
+    if (result.hasMoveBefore) {
+      expect(result.lifecycleChurn).toBe(0);
+    }
+    expect(result.deepCounts.existingMoves).toBe(0);
+    expect(result.deepSeq).toEqual([
+      'g:g0', 's:s0', 'c:I0', 'c:I1', 'c:I2', 'c:I3', 'c:I4', 'c:I5',
+      's:s1', 'c:J0', 'g:g1', 's:s2', 'c:K0',
+    ]);
+  });
 });

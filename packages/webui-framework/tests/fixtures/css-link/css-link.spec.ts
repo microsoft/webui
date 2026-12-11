@@ -939,6 +939,89 @@ test.describe('css link fixture', () => {
     });
   });
 
+  test('stylesheet-gated client mounts render full staged root repeats without retaining cleared rows in $root.nodes', async ({ page }) => {
+    await page.route('**/css-link/fixture.html', async route => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        headers: {
+          ...response.headers(),
+          'content-security-policy':
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'",
+        },
+      });
+    });
+    let releaseLink!: () => void;
+    let linkRequested!: () => void;
+    const linkGate = new Promise<void>(resolve => { releaseLink = resolve; });
+    const requestSeen = new Promise<void>(resolve => { linkRequested = resolve; });
+    await page.route('**/child.css', async route => {
+      linkRequested();
+      await linkGate;
+      await route.continue();
+    });
+    await openFixture(page);
+
+    await page.evaluate(() => {
+      const child = document.createElement('test-link-repeat-child') as HTMLElement & {
+        items: Array<{ id: string; label: string }>;
+      };
+      child.id = 'deferred-link-repeat';
+      document.body.appendChild(child);
+    });
+    await requestSeen;
+
+    // Update items while stylesheet is still pending to exercise deferClientTemplate.beforeAppend too.
+    await page.evaluate(() => {
+      const child = document.querySelector('#deferred-link-repeat') as HTMLElement & {
+        items: Array<{ id: string; label: string }>;
+      };
+      child.items = [
+        { id: 'a', label: 'Alpha' },
+        { id: 'b', label: 'Beta' },
+        { id: 'c', label: 'Gamma' },
+      ];
+    });
+    releaseLink();
+
+    await expect.poll(async () => page.evaluate(() => {
+      const child = document.querySelector('#deferred-link-repeat') as (HTMLElement & { $ready?: boolean }) | null;
+      return {
+        ready: child?.$ready ?? false,
+        items: Array.from(child?.shadowRoot?.querySelectorAll('.repeat-item') ?? []).map(el => el.textContent),
+        footer: child?.shadowRoot?.querySelector('.repeat-footer')?.textContent ?? null,
+      };
+    })).toEqual({
+      ready: true,
+      items: ['Alpha', 'Beta', 'Gamma'],
+      footer: 'Footer',
+    });
+
+    const cleared = await page.evaluate(async () => {
+      const child = document.querySelector('#deferred-link-repeat') as HTMLElement & {
+        items: Array<{ id: string; label: string }>;
+        $root?: { nodes: Node[] };
+      };
+      const rowsBefore = Array.from(child.shadowRoot!.querySelectorAll('.repeat-item'));
+      const footer = child.shadowRoot!.querySelector('.repeat-footer');
+      child.items = [];
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
+      return {
+        rendered: child.shadowRoot!.querySelectorAll('.repeat-item').length,
+        anyConnected: rowsBefore.some(el => el.isConnected),
+        anyRetained: rowsBefore.some(el => child.$root?.nodes.includes(el)),
+        footerTracked: !!footer && !!child.$root?.nodes.includes(footer),
+      };
+    });
+
+    expect(cleared).toEqual({
+      rendered: 0,
+      anyConnected: false,
+      anyRetained: false,
+      footerTracked: true,
+    });
+  });
+
   test('keeps dynamically bound stylesheet links native', async ({ page }) => {
     await openFixture(page);
 
