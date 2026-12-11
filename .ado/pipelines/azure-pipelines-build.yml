@@ -188,7 +188,7 @@ stages:
           rustup default 1.100.0
           export PNPM_HOME="$HOME/.local/share/pnpm"
           export PATH="$PNPM_HOME/bin:$PATH"
-          curl -fsSL https://get.pnpm.io/install.sh | env PNPM_VERSION=12.3.4 PNPM_HOME="$PNPM_HOME" sh -
+          curl -fsSL https://get.pnpm.io/install.sh | env PNPM_VERSION=12.26.0 PNPM_HOME="$PNPM_HOME" sh -
           pnpm install --frozen-lockfile --store-dir "$PNPM_STORE_PATH"
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo xtask check
@@ -736,7 +736,7 @@ stages:
           rustup toolchain install 1.100.0 --profile minimal
           export PNPM_HOME="$HOME/.local/share/pnpm"
           export PATH="$PNPM_HOME/bin:$PATH"
-          curl -fsSL https://get.pnpm.io/install.sh | env PNPM_VERSION=12.3.4 PNPM_HOME="$PNPM_HOME" sh -
+          curl -fsSL https://get.pnpm.io/install.sh | env PNPM_VERSION=12.26.0 PNPM_HOME="$PNPM_HOME" sh -
           pnpm install --frozen-lockfile --store-dir "$PNPM_STORE_PATH"
           # Needed for the `cargo xtask publish-stage --pack-only` sdist step
           # below; the six pre-built wheels were already downloaded above.
