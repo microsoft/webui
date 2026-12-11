@@ -117,24 +117,23 @@ export function createPreloadLink(
   return link;
 }
 
-/** Append a preload `<link>` to `document.head` and settle on load (`0`), error (`1`), timeout (`2`), or throw. */
+/** Append a preload `<link>` to `document.head` and settle on load, error, timeout, or throw. */
 export function awaitPreloadLink<T>(
   link: HTMLLinkElement,
-  finish: (status: number | string) => T,
-  timeoutMs = 3_000,
+  finish: (reason?: string) => T,
 ): Promise<T> {
   return new Promise(resolve => {
     let settled = false;
-    const done = (status: number | string): void => {
+    const done = (reason?: string): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       link.onload = link.onerror = null;
-      resolve(finish(status));
+      resolve(finish(reason));
     };
-    const timer = setTimeout(() => done(2), timeoutMs);
-    link.onload = () => done(0);
-    link.onerror = () => done(1);
+    const timer = setTimeout(() => done('preload timeout'), 3_000);
+    link.onload = () => done();
+    link.onerror = () => done('preload failed');
     try {
       document.head.appendChild(link);
     } catch (error) {

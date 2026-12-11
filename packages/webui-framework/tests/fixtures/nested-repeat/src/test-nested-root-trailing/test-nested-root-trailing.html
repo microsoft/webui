@@ -1,0 +1,9 @@
+<template shadowrootmode="open">
+<for each="row in trailingRows">
+  <div class="row-head" tabindex="0" key="{{row.id}}" data-row="{{row.id}}">{{row.title}}</div>
+  <for each="blk in row.blocks">
+    <p class="blk" key="{{blk.id}}" data-blk="{{blk.id}}">{{blk.text}}</p>
+    <if condition="blk.cite"><span class="cite">{{blk.cite}}</span></if>
+  </for>
+</for>
+</template>

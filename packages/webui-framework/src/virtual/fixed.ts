@@ -1302,7 +1302,6 @@ function installVirtualRuntime(): void {
       const binding: RepeatBinding = {
         collection, itemVar, blockIndex, container: el, start: anchor,
         scope: instance.scope, owner: instance, instances: [], synced: true,
-        fixed: (plan.fl & FLAG_PURE_FLAT_ROW) !== 0,
       };
       if (keyPathRef !== undefined) {
         binding.keyState = createRepeatKeyState(paths![keyPathRef]);

@@ -28,29 +28,26 @@ import { installConfiguredMountedStyles, setActiveStyleOps } from './styles.js';
 
 export { documentLinks } from './style-common.js';
 
-let lightPreloads: Set<string> | undefined;
+const lightPreloads = new Set<string>();
 
 /** Lightweight preload hints for Light-DOM Link builds (`routePreload`, lazy packs). */
 export function preloadLightLinkStyles(
   hrefs: readonly string[],
   priority?: RequestPriority,
 ): Promise<void> | undefined {
-  if (typeof document < 'u' && document.head && hrefs.length) {
-    const preloads = lightPreloads ??= new Set();
-    let pending: Promise<void>[] | undefined;
-    for (const raw of hrefs) {
-      const resolved = resolveAsset(raw, document);
-      if (preloads.has(resolved)) continue;
-      preloads.add(resolved);
-      const link = createPreloadLink(resolved, priority);
-      (pending ??= []).push(awaitPreloadLink(link, () => {
-        preloads.delete(resolved);
-        link.remove();
-      }));
-    }
-    return pending && Promise.all(pending).then(() => {});
+  if (typeof document > 'u' || !document.head) return;
+  let pending: Promise<void>[] | undefined;
+  for (const raw of hrefs) {
+    const href = resolveAsset(raw, document);
+    if (lightPreloads.has(href)) continue;
+    lightPreloads.add(href);
+    const link = createPreloadLink(href, priority);
+    (pending ??= []).push(awaitPreloadLink(link, () => {
+      lightPreloads.delete(href);
+      link.remove();
+    }));
   }
-  return undefined;
+  return pending && Promise.all(pending).then(() => {});
 }
 
 export function prepareLightLinkRoots(

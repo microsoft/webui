@@ -419,13 +419,19 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
 }
 
 /** Join upgrades inside an SSR-open fragment to its existing lazy work. */
-export function joinHydratedMount(host: LazyHost): boolean {
+export function joinHydratedMount(
+  host: LazyHost,
+  lastNode: (instance: TemplateInstance) => Node | null,
+): boolean {
   if (!observingRender || !hydrating.size) return false;
   let associated = false;
   for (const entry of hydrating) {
     if (entry.element === host) continue;
     for (const instance of entry.i ?? []) {
-      if (instance.nodes.some(node => inScope(host, node))) {
+      let node: Node | null = instance.nodes[0] ?? null;
+      const end = lastNode(instance);
+      while (node && !inScope(host, node)) node = node === end ? null : node.nextSibling;
+      if (node) {
         associated = associateRenderTask(entry, host) || associated;
         break;
       }

@@ -392,12 +392,8 @@ export function releaseSSRBootstrapState(): void {
 export function releaseNonRoutedSSRBootstrapState(): void {
   const runtime = window.__webui;
   if (!runtime || runtime.chain !== undefined) return;
-  if (runtime.templateHostExclusions !== undefined) {
-    runtime._rb = releaseNonRoutedSSRBootstrapState;
-    return;
-  }
-  delete runtime._rb;
-  releaseSSRBootstrapState();
+  if (runtime.templateHostExclusions) runtime._rb = releaseNonRoutedSSRBootstrapState;
+  else { delete runtime._rb; releaseSSRBootstrapState(); }
 }
 
 function invalidTemplate(message: string): never {

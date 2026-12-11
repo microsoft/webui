@@ -58,9 +58,10 @@ export function performanceNow(): number {
 
 export function listenLink(
   link: HTMLLinkElement,
-  listener: EventListener,
+  listener?: EventListener,
   remove = false,
 ): void {
+  if (!listener) return;
   const method = remove ? 'removeEventListener' : 'addEventListener';
   link[method]('load', listener);
   link[method]('error', listener);

@@ -6,7 +6,16 @@
  * `@microsoft/webui-framework/virtual/*`.
  */
 
-import { dotWalk } from '../element/diff.js';
+import {
+  containsAcrossShadow,
+  deepActiveElement,
+  dotWalk,
+  lastInstanceNode,
+  moveInstanceBefore,
+  moveNodeBefore,
+  parentAcrossShadow,
+} from '../element/diff.js';
+export { containsAcrossShadow, deepActiveElement, moveNodeBefore, parentAcrossShadow };
 import type { RepeatKey, TemplateInstance } from '../element/types.js';
 import { getTemplateFragment } from '../template-content.js';
 import type { PathSpec, TemplateBlockMeta, TemplateMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
@@ -69,29 +78,6 @@ export function ensureVirtualBaseCss(node: Node): void {
   target.appendChild(style);
 }
 
-/** Cross-realm ShadowRoot-safe deep activeElement lookup. */
-export function deepActiveElement(doc: Document): Element | null {
-  let active: Element | null = doc.activeElement;
-  while (active && active.shadowRoot?.activeElement) {
-    active = active.shadowRoot.activeElement;
-  }
-  return active;
-}
-
-export function parentAcrossShadow(node: Node): Node | null {
-  return node.parentNode ?? (node.nodeType === 11 ? (node as ShadowRoot).host : null);
-}
-
-/** Cross-realm ShadowRoot-safe ancestry check (`nodeType === 11` + `.host`). */
-export function containsAcrossShadow(ancestor: Node, descendant: Node | null): boolean {
-  let cur: Node | null = descendant;
-  while (cur) {
-    if (cur === ancestor) return true;
-    cur = parentAcrossShadow(cur);
-  }
-  return false;
-}
-
 /** Cross-ShadowRoot ancestor lookup by static element `id`. */
 export function findEnclosingById(el: HTMLElement, id: string): HTMLElement | null {
   let cur = parentAcrossShadow(el);
@@ -131,39 +117,20 @@ export function setSpacerHeight(spacer: Element, plan: VirtualPlanV1, px: number
   if (spacer.hasAttribute('data-wv-s')) spacer.removeAttribute('data-wv-s');
 }
 
-/** Progressive `Element.prototype.moveBefore()` with safe `insertBefore` fallback. */
-export function moveNodeBefore(container: ParentNode & Node, node: Node, ref: Node | null): void {
-  if (node.parentNode === container && node.nextSibling === ref) return;
-  const parent = container as ParentNode & { moveBefore?: (n: Node, r: Node | null) => void };
-  if (typeof parent.moveBefore === 'function' && node.isConnected && container.isConnected) {
-    try {
-      parent.moveBefore(node, ref);
-      return;
-    } catch {
-      // Fall through to insertBefore.
-    }
-  }
-  container.insertBefore(node, ref);
-}
-
 /** Move all top-level nodes of a `TemplateInstance` immediately after `cursor`. */
 export function moveInstanceAfter(
   cursor: Node | null,
   container: ParentNode & Node,
   instance: TemplateInstance,
 ): Node | null {
-  const nodes = instance.nodes;
-  if (!nodes.length) return cursor;
-  const ref = cursor ? cursor.nextSibling : container.firstChild;
-  if (nodes[0] !== ref || nodes[0].parentNode !== container) {
-    for (const n of nodes) moveNodeBefore(container, n, ref);
-  }
-  return nodes[nodes.length - 1];
+  return moveInstanceBefore(cursor ? cursor.nextSibling : container.firstChild, container, instance) ?? cursor;
 }
 
 export function firstRowElement(instance: TemplateInstance): Element | null {
-  for (const n of instance.nodes) if (n.nodeType === 1) return n as Element;
-  return null;
+  let node: Node | null = instance.nodes[0] ?? null;
+  const end = lastInstanceNode(instance);
+  while (node && node.nodeType !== 1) node = node === end ? null : node.nextSibling;
+  return node as Element | null;
 }
 
 export function extractItemKey(

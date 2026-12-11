@@ -207,7 +207,9 @@ test('normal bootstrap includes styling once and keeps optional coordinators sep
     'form.js', 'route-links.js', 'router-core.js',
   ]);
   for (const [encoding, bytes, limit] of [
-    ['raw', core.initialBytes, 89_350], ['gzip', core.initialGzip, 30_150],
+    // Includes nested <for> live-range bounds, LIS keyed reconciliation,
+    // progressive moveBefore() + connectedMoveCallback(), and Safari focus fallback.
+    ['raw', core.initialBytes, 89_350], ['gzip', core.initialGzip, 30_950],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -428,12 +430,12 @@ test('compile-time __WEBUI_FEATURES__ tree-shakes unused CSS engines, render-com
     'element/module-styles.js', 'static-host.js',
   ]);
 
-  // Tight gzip ceilings protecting the achieved reductions
-  assert.ok(lightLink.initialGzip <= 25_000, `lightLink gzip ${lightLink.initialGzip} > 25000`);
-  assert.ok(styleOnly.initialGzip <= 25_500, `styleOnly gzip ${styleOnly.initialGzip} > 25500`);
-  assert.ok(moduleOnly.initialGzip <= 25_500, `moduleOnly gzip ${moduleOnly.initialGzip} > 25500`);
-  assert.ok(noStyles.initialGzip <= 21_500, `noStyles gzip ${noStyles.initialGzip} > 21500`);
-  assert.ok(noCompletion.initialGzip <= 28_500, `noCompletion gzip ${noCompletion.initialGzip} > 28500`);
+  // Tight gzip ceilings protecting the achieved reductions (accounting for PR #744 LIS + moveBefore in diff.ts)
+  assert.ok(lightLink.initialGzip <= 25_600, `lightLink gzip ${lightLink.initialGzip} > 25600`);
+  assert.ok(styleOnly.initialGzip <= 26_100, `styleOnly gzip ${styleOnly.initialGzip} > 26100`);
+  assert.ok(moduleOnly.initialGzip <= 26_100, `moduleOnly gzip ${moduleOnly.initialGzip} > 26100`);
+  assert.ok(noStyles.initialGzip <= 22_200, `noStyles gzip ${noStyles.initialGzip} > 22200`);
+  assert.ok(noCompletion.initialGzip <= 29_200, `noCompletion gzip ${noCompletion.initialGzip} > 29200`);
   assert.ok(islandLight.initialGzip <= 17_500, `islandLight gzip ${islandLight.initialGzip} > 17500`);
   assert.ok(islandNoCss.initialGzip <= 13_000, `islandNoCss gzip ${islandNoCss.initialGzip} > 13000`);
   assert.ok(minimalLight.initialGzip < core.initialGzip - 4_500,

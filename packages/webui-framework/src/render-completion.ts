@@ -346,11 +346,11 @@ export function whenRendered<T>(
     }
     return renderState.complete(element, callback) as Promise<Awaited<T> | undefined | void>;
   }
-  return Promise.reject(new Error(
+  return Promise.reject(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? '[WebUI] $whenRendered() disabled by __WEBUI_FEATURES__; enable FEATURE_RENDER_COMPLETION (16).'
-      : '',
-  ));
+      ? new Error('[WebUI] $whenRendered() disabled by __WEBUI_FEATURES__; enable FEATURE_RENDER_COMPLETION (16).')
+      : undefined,
+  );
 }
 
 function createRenderObserver() {

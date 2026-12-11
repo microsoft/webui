@@ -30,6 +30,7 @@ import {
 } from './lazy-runtime.js';
 import { installRenderTaskRetry, renderWork } from './render-completion.js';
 import { evalCondition, TemplateElement } from './template-element.js';
+import { lastInstanceNode } from './element/diff.js';
 import { requireComponentStyleRuntime, styleTargetFor } from './element/style-runtime.js';
 import { enableLazyComponentStyles } from './element/style-common.js';
 import { installConfiguredLazyStyles } from './element/styles.js';
@@ -69,7 +70,7 @@ declare global {
 interface Host extends HTMLElement {
   $toggleCond(binding: CondBinding, requireKnown?: boolean, cascade?: boolean): void;
   $meta?: TemplateMeta;
-  $changeStructure(removedFrom?: TemplateInstance): void;
+  $changeStructure(): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
   $mount(...args: unknown[]): void;
   $prefetch(path?: string): void;
@@ -80,7 +81,6 @@ const {
   $toggleCond: toggle,
   $disposeInstance: dispose,
   $mount: mount,
-  $changeStructure: change,
 } = element;
 /** The host whose template is hydrating or mounting. */
 let mounting: Host | undefined;
@@ -105,7 +105,7 @@ Object.assign(element, {
   },
   $mount(this: Host, ...args: unknown[]): void {
     const previous = mounting;
-    const associated = joinHydratedMount(this);
+    const associated = joinHydratedMount(this, lastInstanceNode);
     const previousRender = associated ? renderWork?.enter(this) : undefined;
     mounting = this;
     try {
@@ -118,8 +118,7 @@ Object.assign(element, {
   },
   // Conditionals and repeats report each batch of blocks they render after the
   // host mounted; a block may arm intent regions.
-  $changeStructure(this: Host, removedFrom?: TemplateInstance): void {
-    change.call(this, removedFrom);
+  $changeStructure(this: Host): void {
     watch(this);
   },
   $disposeInstance(

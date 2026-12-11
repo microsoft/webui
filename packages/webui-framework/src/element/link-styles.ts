@@ -128,7 +128,6 @@ const NO_LINK_STYLE_STATE: TemplateLinkStyleState = {
   ready: READY,
 };
 const CSS_IMPORT_RULE = 3;
-const STYLESHEET_PREPARATION_TIMEOUT_MS = 3_000;
 const SPECULATIVE_PRELOAD_TTL_MS = 3_000;
 const GUARD_CSS =
   '@layer{:host{transition:none!important;visibility:hidden!important}}';
@@ -348,7 +347,7 @@ export function installComponentLinkStyles(
   // Memory-cached links expose their native sheets on insertion. Settle them
   // before the template is wired: nothing paints in between, so no guard or
   // load wait is needed, and later mounts in this pass can share the result.
-  if (preloadsSettled && hasLoadedSheets(links)) {
+  if (preloadsSettled && links.every(link => !requiresNativeLoad(link) || !!link.sheet)) {
     if (!preloadFailed) {
       authorizeLoadedLinks(links, records, timingStartedAt);
       if (share) {
@@ -410,7 +409,7 @@ export function installComponentLinkStyles(
     if (cancelled || settled[index] !== 0) return;
     settled[index] = 1;
     remaining -= 1;
-    removeLinkListener(links[index], listeners[index]);
+    listenLink(links[index], listeners[index], true);
     finish();
   };
 
@@ -476,8 +475,8 @@ export function installTemplateLinkStyles(
   activeStyleMounts.get(root)?.();
   const state = getTemplateLinkStyleState(meta);
   let nativeOnly =
-    hasBoundStylesheetLink(links, targets) ||
-    hasEventStylesheetLink(meta, state.d);
+    targets.some(node => links.includes(node as HTMLLinkElement)) ||
+    (meta.eg?.some(g => g[1].some(b => state.d.some(d => d.idx === b[2]))) ?? false);
   if (
     !nativeOnly &&
     state.sh &&
@@ -521,7 +520,7 @@ export function installTemplateLinkStyles(
     if (cancelled || failed || settled[index] !== 0) return;
     settled[index] = 1;
     remaining -= 1;
-    removeLinkListener(links[index], listeners[index]);
+    listenLink(links[index], listeners[index], true);
     if (remaining === 0) finishMount(true);
   };
 
@@ -539,7 +538,7 @@ export function installTemplateLinkStyles(
     let rearmed = false;
     for (let i = 0; i < links.length; i++) {
       if (previousKeys[i] === nativeLoadKey(links[i])) continue;
-      removeLinkListener(links[i], listeners[i]);
+      listenLink(links[i], listeners[i], true);
       if (!requiresNativeLoad(links[i])) {
         settled[i] = 1;
         continue;
@@ -563,7 +562,7 @@ export function installTemplateLinkStyles(
 
   function commitMount(reconcileLinks: boolean): void {
     if (deferContent && !contentAppended) {
-      const loadKeys = reconcileLinks ? captureNativeLoadKeys(links) : undefined;
+      const loadKeys = reconcileLinks ? links.map(nativeLoadKey) : undefined;
       deferredCallbacks?.beforeAppend?.();
       if (loadKeys && rearmChangedLinks(loadKeys)) return;
       contentAppended = true;
@@ -804,13 +803,7 @@ function waitForStylesheetPreload(
   preload: HTMLLinkElement,
   href: string,
 ): Promise<LinkStyleFailure | undefined> {
-  return awaitPreloadLink(
-    preload,
-    status => status
-      ? { href, r: typeof status === 'string' ? status : status === 2 ? 'preload timeout' : 'preload failed' }
-      : undefined,
-    STYLESHEET_PREPARATION_TIMEOUT_MS,
-  );
+  return awaitPreloadLink(preload, r => (r ? { href, r } : undefined));
 }
 
 function trackStylesheetPreload(
@@ -819,17 +812,13 @@ function trackStylesheetPreload(
   startedAt: number,
 ): void {
   (state.p ??= []).push(preload);
-  state.t = state.t === undefined
-    ? startedAt
-    : Math.min(state.t, startedAt);
+  state.t = state.t === undefined ? startedAt : Math.min(state.t, startedAt);
 }
 
 function releaseStylesheetPreload(preload: HTMLLinkElement): void {
   const speculative = speculativeStylesheetPreloads?.get(preload.href);
   if (speculative?.l === preload) {
-    if (speculative.tm !== undefined) {
-      clearTimeout(speculative.tm);
-    }
+    clearTimeout(speculative.tm);
     speculativeStylesheetPreloads?.delete(preload.href);
   }
   preload.remove();
@@ -906,12 +895,8 @@ function addLinkListener(
   return listener;
 }
 
-function removeLinkListener(link: HTMLLinkElement, listener?: EventListener): void {
-  if (listener) listenLink(link, listener, true);
-}
-
 function unlistenLinks(links: readonly HTMLLinkElement[], listeners: readonly EventListener[]): void {
-  for (let i = 0; i < links.length; i++) removeLinkListener(links[i], listeners[i]);
+  for (let i = 0; i < links.length; i++) listenLink(links[i], listeners[i], true);
 }
 
 function requiresNativeLoad(link: HTMLLinkElement): boolean {
@@ -924,32 +909,12 @@ function isStylesheetLink(link: HTMLLinkElement): boolean {
   return isStylesheetRelation(link) && link.hasAttribute('href');
 }
 
-function captureNativeLoadKeys(links: readonly HTMLLinkElement[]): readonly string[] {
-  return links.map(nativeLoadKey);
-}
-
 function nativeLoadKey(link: HTMLLinkElement): string {
   return `${+link.disabled}\0${link.rel}\0${link.href}\0${link.type}\0${link.crossOrigin ?? ''}\0${link.integrity}\0${link.referrerPolicy}`;
 }
 
 function deactivatePromotedLinks(links: readonly HTMLLinkElement[]): void {
   for (const link of links) link.disabled = true;
-}
-
-function hasBoundStylesheetLink(
-  links: readonly HTMLLinkElement[],
-  targets: readonly (Node | undefined)[],
-): boolean {
-  return targets.some(node => links.includes(node as HTMLLinkElement));
-}
-
-function hasEventStylesheetLink(
-  meta: TemplateMeta,
-  descriptors: readonly TemplateStylesheetDescriptor[],
-): boolean {
-  return meta.eg?.some(group =>
-    group[1].some(binding => descriptors.some(d => d.idx === binding[2])),
-  ) ?? false;
 }
 
 function constructNativeStylesheets(
@@ -967,10 +932,6 @@ function constructNativeStylesheets(
     sheets[i] = sheet;
   }
   return sheets;
-}
-
-function hasLoadedSheets(links: readonly HTMLLinkElement[]): boolean {
-  return links.every(link => !requiresNativeLoad(link) || !!link.sheet);
 }
 
 function componentLinkRecordsFor(

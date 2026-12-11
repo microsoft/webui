@@ -17,7 +17,12 @@ import {
   COMPONENT_ROOT_FRESH,
 } from './sheet-adopt.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
-import { catalogFor, fail, registerComponentStyleCatalog } from './style-catalog.js';
+import {
+  catalogFor,
+  fail,
+  registerComponentStyleCatalog,
+  type DocumentCatalog,
+} from './style-catalog.js';
 import {
   createNonced,
   markClosureComplete,
@@ -145,6 +150,27 @@ export async function finishModuleLoads(
   if (rootId !== undefined) markClosureComplete(styleState, rootId);
 }
 
+export function installModuleClosure(
+  target: StyleTarget,
+  catalog: DocumentCatalog,
+  modules: ReadonlySet<string>,
+  rootId: string | undefined,
+  state: TargetStyleState,
+): Promise<void> {
+  const order = state.mo ??= new Map();
+  const ids: string[] = [];
+  const loads: Promise<CSSStyleSheet>[] = [];
+  for (const id of modules) {
+    const resource = catalog.resources.get(id);
+    if (resource?.kind === 'module') {
+      if (!order.has(id)) order.set(id, undefined);
+      ids.push(id);
+      loads.push(loadModule(target, resource));
+    }
+  }
+  return finishModuleLoads(target, rootId, ids, loads, state);
+}
+
 const moduleStyleRuntime: ComponentStyleRuntime = {
   install: (tag, target, host, freshShadow, meta) => installConfiguredMountedStyles(
     tag,
@@ -161,7 +187,7 @@ function registerModuleStyles(value: unknown): undefined {
 
 /** Install only the CSS Modules (`--css module`) component stylesheet engine. */
 export function installModuleStylesRuntime(): void {
-  setActiveStyleOps(false, undefined, undefined, [loadModule, finishModuleLoads]);
+  setActiveStyleOps(false, undefined, undefined, installModuleClosure);
   installComponentStyleRuntime(moduleStyleRuntime);
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiRegisterComponentStyles = registerModuleStyles;

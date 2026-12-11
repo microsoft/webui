@@ -29,14 +29,15 @@ const BASELINE = {
 
 const BUDGETS = {
   // Include the one-time condition-plan validator, partial-bootstrap guards,
-  // `$hydratedFromSSR` tracking (#736), and SSR inline CSS deduplication (#737)
-  // in the startup graph.
+  // `$hydratedFromSSR` tracking (#736), SSR inline CSS deduplication (#737),
+  // and nested `<for>` live-range bounds, LIS keyed reconciliation, progressive
+  // `moveBefore()` / `connectedMoveCallback()`, and Safari focus fallback.
   startupRaw: 94_500,
-  startupGzip: 30_450,
-  startupBrotli: 27_050,
+  startupGzip: 31_050,
+  startupBrotli: 27_700,
   totalRaw: 96_650,
-  totalGzip: 31_600,
-  totalBrotli: 28_000,
+  totalGzip: 32_200,
+  totalBrotli: 28_650,
   coldRaw: Math.ceil(BASELINE.coldRaw * 1.1),
   coldGzip: Math.ceil(BASELINE.coldGzip * 1.1),
   coldBrotli: Math.ceil(BASELINE.coldBrotli * 1.1),

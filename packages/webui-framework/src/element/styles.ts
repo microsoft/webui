@@ -55,10 +55,7 @@ import {
   promoteInlineStyle,
   type InlineStyleResource,
 } from './inline-styles.js';
-import {
-  finishModuleLoads,
-  loadModule,
-} from './module-styles.js';
+import { installModuleClosure } from './module-styles.js';
 
 export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
 export {
@@ -98,22 +95,19 @@ export type InlineStyleOps = readonly [
     flags: number,
   ) => CSSStyleSheet | undefined,
 ];
-export type ModuleStyleOps = readonly [
-  load: typeof loadModule,
-  finish: typeof finishModuleLoads,
-];
+export type ModuleStyleOp = typeof installModuleClosure;
 
 let opLink = false;
 let opShadow: ShadowLinkOps | undefined;
 let opStyle: InlineStyleOps | undefined;
-let opMod: ModuleStyleOps | undefined;
+let opMod: ModuleStyleOp | undefined;
 
 /** Register the active strategy handlers for configured runtime mounts. */
 export function setActiveStyleOps(
   link: boolean,
   shadowLink?: ShadowLinkOps,
   style?: InlineStyleOps,
-  module?: ModuleStyleOps,
+  module?: ModuleStyleOp,
 ): void {
   opLink = link;
   opShadow = shadowLink;
@@ -127,7 +121,7 @@ function ensureDefaultOps(): void {
       true,
       [isNativeOnlyComponentLink, isSettledNativeComponentLink, promotedComponentLinkSheet, installComponentLinkStyles],
       [appendStyleResource, promoteInlineStyle],
-      [loadModule, finishModuleLoads],
+      installModuleClosure,
     );
   }
 }
@@ -414,21 +408,9 @@ function installStyles(
 
   state.dl?.record(host, closure);
 
-  let ready: Promise<void> | undefined;
-  if (modules && opMod) {
-    const order = state.mo ??= new Map();
-    const ids: string[] = [];
-    const loads: Promise<CSSStyleSheet>[] = [];
-    for (const id of modules) {
-      const resource = catalog.resources.get(id);
-      if (resource?.kind === 'module') {
-        if (!order.has(id)) order.set(id, undefined);
-        ids.push(id);
-        loads.push(opMod[0](target, resource));
-      }
-    }
-    ready = opMod[1](target, onLazy ? undefined : rootId, ids, loads, state);
-  }
+  const ready = modules && opMod
+    ? opMod(target, catalog, modules, onLazy ? undefined : rootId, state)
+    : undefined;
   if (onLazy) {
     const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!, linkElements);
     return ready ? ready.then(finish) : finish();

@@ -127,10 +127,9 @@ export function appendStyleResource(
   target: StyleTarget,
   catalog: DocumentCatalog,
   id: string,
-  resource: ComponentStyleResource,
+  resource: InlineStyleResource,
   before: Element | null = null,
-): Element | undefined {
-  if (resource.kind !== 'style') return undefined;
+): Element {
   const document = owningDocument(target);
   const style = createNonced(document, 'style');
   style.textContent = resolveStyleCss(catalog, id, resource, document);

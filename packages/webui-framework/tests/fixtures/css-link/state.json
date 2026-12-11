@@ -4,5 +4,6 @@
   "showEventChild": false,
   "showAttributesChild": false,
   "showStyleBlockChild": false,
-  "showLifecycleStyleChild": false
+  "showLifecycleStyleChild": false,
+  "showRepeatChild": false
 }

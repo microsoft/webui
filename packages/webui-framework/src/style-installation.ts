@@ -14,7 +14,7 @@ import {
   harvestInlineStyles,
   promoteInlineStyle,
 } from './element/inline-styles.js';
-import { finishModuleLoads, loadModule } from './element/module-styles.js';
+import { installModuleClosure } from './element/module-styles.js';
 import { preloadLightLinkStyles } from './element/light-link-styles.js';
 import {
   collectRootLinkHrefs,
@@ -25,7 +25,7 @@ import {
   installConfiguredMountedStyles,
   setActiveStyleOps,
   type InlineStyleOps,
-  type ModuleStyleOps,
+  type ModuleStyleOp,
   type ShadowLinkOps,
 } from './element/styles.js';
 import {
@@ -60,7 +60,7 @@ export function installStylesRuntime(): void {
   let link = false;
   let shadowLink: ShadowLinkOps | undefined;
   let style: InlineStyleOps | undefined;
-  let moduleOps: ModuleStyleOps | undefined;
+  let moduleOp: ModuleStyleOp | undefined;
   let checkAuthor: typeof templateMayContainAuthorStyles | undefined;
   let preload: typeof preloadComponentAssetStyles | undefined;
 
@@ -99,21 +99,22 @@ export function installStylesRuntime(): void {
     setInlineStyleHarvester(harvestInlineStyles);
   }
   if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
-    moduleOps = [loadModule, finishModuleLoads];
+    moduleOp = installModuleClosure;
   }
-  setActiveStyleOps(link, shadowLink, style, moduleOps);
+  setActiveStyleOps(link, shadowLink, style, moduleOp);
   installComponentStyleRuntime(installedRuntime = runtime);
   if (hasWin) {
-    const run = (hrefs: string[] | undefined, priority?: RequestPriority) =>
-      hrefs && preload!(hrefs, priority);
     if (preload) {
-      window.__webuiPrepareResources = (roots, priority) => run(collectRootLinkHrefs(roots), priority);
+      window.__webuiPrepareResources = (roots, priority) => {
+        const hrefs = collectRootLinkHrefs(roots);
+        return hrefs && preload!(hrefs, priority);
+      };
       window.__webuiPreloadStyles = preload;
       window.__webuiDocumentLinks = documentLinks;
     }
     window.__webuiRegisterComponentStyles = (value, resident) => {
-      const styles = registerComponentStyleCatalog(value);
-      return preload && run(collectStyleLinkHrefs(styles, resident));
+      const hrefs = collectStyleLinkHrefs(registerComponentStyleCatalog(value), resident);
+      return preload && hrefs && preload(hrefs);
     };
   }
 }

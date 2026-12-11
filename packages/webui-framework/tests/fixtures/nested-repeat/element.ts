@@ -149,8 +149,63 @@ export class TestRepeatAfterConditional extends WebUIElement {
   }
 }
 
+export interface TrailingBlock {
+  id: string;
+  text: string;
+  cite: string;
+}
+
+export interface TrailingRow {
+  id: string;
+  title: string;
+  blocks: TrailingBlock[];
+}
+
+export class TestNestedRootTrailing extends WebUIElement {
+  @observable trailingRows: TrailingRow[] = [];
+}
+
+export interface IfForRow {
+  id: string;
+  show: boolean;
+  xs: Array<{ id: string; v: string }>;
+}
+
+export interface IfEndRow {
+  id: string;
+  flag: boolean;
+  tag: string;
+}
+
+export interface RawEndRow {
+  id: string;
+  html: string;
+}
+
+export interface SiblingForRow {
+  id: string;
+  as: Array<{ id: string; v: string }>;
+  bs: Array<{ id: string; v: string }>;
+}
+
+export interface FlatTreeNode {
+  id: string;
+  label: string;
+  children: FlatTreeNode[];
+}
+
+export class TestNestedRootShapes extends WebUIElement {
+  @observable ifForRows: IfForRow[] = [];
+  @observable ifEndRows: IfEndRow[] = [];
+  @observable rawEndRows: RawEndRow[] = [];
+  @observable siblingForRows: SiblingForRow[] = [];
+  @observable flatTree: FlatTreeNode[] = [];
+}
+
 TestNestedRepeat.define('test-nested-repeat');
 TestRepeatSiblings.define('test-repeat-siblings');
 TestNestedRepeatKeyedChain.define('test-nested-repeat-keyed-chain');
 TestRepeatInterleaved.define('test-repeat-interleaved');
 TestRepeatAfterConditional.define('test-repeat-after-conditional');
+TestNestedRootTrailing.define('test-nested-root-trailing');
+TestNestedRootShapes.define('test-nested-root-shapes');
