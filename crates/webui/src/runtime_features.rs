@@ -115,6 +115,15 @@ pub fn derive_runtime_features(
                 .get(&component.tag_name)
                 .is_some_and(|c| {
                     c.ssr_only_html
+                        && !c.uses_shadow_dom
+                        && c.css.is_empty()
+                        && c.css_href.is_empty()
+                        && protocol
+                            .style_closures
+                            .get(&component.tag_name)
+                            .is_none_or(|closure| {
+                                closure.component_tags.is_empty() && closure.style_chunks.is_empty()
+                            })
                         && c.hydration_mode == webui_protocol::StateProjectionMode::None as i32
                         && c.navigation_mode
                             == Some(webui_protocol::StateProjectionMode::None as i32)
@@ -648,10 +657,30 @@ mod tests {
             lazy_templates: Vec::new(),
         }];
 
-        // Light DOM SSR-only with inert scriptless component needs 0 CSS bits and 0 static-host bits.
+        // Styled Light DOM SSR-only scriptless host drops all client CSS bits (0 B CSS runtime)
+        // while keeping FEATURE_STATIC_HOSTS so StaticTemplateHost exposes $ready / claims styles.
         let features = derive_runtime_features(&protocol, &components, false);
         assert_eq!(
             features
+                & (FEATURE_CSS_LIGHT_LINK
+                    | FEATURE_CSS_SHADOW_LINK
+                    | FEATURE_CSS_STYLE
+                    | FEATURE_CSS_MODULE),
+            0
+        );
+        assert_ne!(features & FEATURE_STATIC_HOSTS, 0);
+
+        // When the inert scriptless Light DOM component has no CSS, FEATURE_STATIC_HOSTS drops too.
+        let mut styleless = protocol.clone();
+        styleless
+            .components
+            .get_mut("my-banner")
+            .unwrap()
+            .css_href
+            .clear();
+        let styleless_features = derive_runtime_features(&styleless, &components, false);
+        assert_eq!(
+            styleless_features
                 & (FEATURE_CSS_LIGHT_LINK
                     | FEATURE_CSS_SHADOW_LINK
                     | FEATURE_CSS_STYLE

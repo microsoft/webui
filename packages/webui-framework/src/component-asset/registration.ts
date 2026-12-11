@@ -6,6 +6,7 @@ import {
   prepareAssetTemplateData,
   registerTemplateData,
 } from '../template.js';
+import { fail } from '../fail.js';
 import {
   registerPreparedComponentStyles,
   validateComponentStylesRegistration,
@@ -88,8 +89,8 @@ function validateExternalTemplates(external: readonly string[]): void {
     if (!getTemplate(external[i])) missing.push(external[i]);
   }
   if (missing.length > 0) {
-    throw new Error(
-      `[WebUI] Component asset requires entr${missing.length === 1 ? 'y template' : 'y templates'} ${missing.map(tag => `<${tag}>`).join(', ')}. Load the application entry bundle and protocol before deferred component assets.`,
+    fail(
+      `Component asset requires entr${missing.length === 1 ? 'y template' : 'y templates'} ${missing.map(tag => `<${tag}>`).join(', ')}. Load the application entry bundle and protocol before deferred component assets.`,
     );
   }
 }

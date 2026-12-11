@@ -180,6 +180,53 @@ For client-created custom element trees, initial property bindings are applied
 before the child's `connectedCallback`. Later parent updates flow through the
 same binding. See [Property Bindings](/learn/interactivity#property-bindings).
 
+### Build-Time Warning: `native-control-attribute`
+
+To catch native form-control attribute bindings that silently stop updating once
+a user edits a control - or attributes that are not valid HTML - the parser
+emits a non-fatal `native-control-attribute` build warning (also emitted in
+`webui build --format json`) for:
+
+- `<input value="{{expr}}">` paired with `@input` or `@change` on editable
+  input types (omitted `type` or static types other than `hidden`, `radio`,
+  `checkbox`, `file`, `button`, `submit`, `reset`, and `image`) - switch to
+  `:value="{{expr}}"` for controlled live updates, or keep the input
+  uncontrolled and read/clear it with `FormData` and `form.reset()`.
+- `<input type="checkbox">` or `<input type="radio">` with `?checked="{{expr}}"`
+  paired with `@change` or `@input` - switch to `:checked="{{expr}}"`.
+- `<option ?selected="{{expr}}">` inside an ancestor `<select>` that listens to
+  `@change` or `@input` - switch to `:selected="{{expr}}"`.
+- `<textarea value="{{expr}}">` - `value` is not a valid HTML attribute on
+  `<textarea>`; use `<textarea :value="{{expr}}"></textarea>` for live updates
+  or `<textarea>{{expr}}</textarea>` for an HTML default.
+- `<select value="{{expr}}">` - `value` is not a valid HTML attribute on
+  `<select>`; remove it and bind `:selected="{{option == expr}}"` on each
+  `<option>`.
+
+```html
+<!-- ⚠️ Warns (native-control-attribute) -->
+<input type="text" value="{{query}}" @input="{onInput(e)}" />
+<input type="checkbox" ?checked="{{isDone}}" @change="{onToggle(e)}" />
+<select value="{{choice}}" @change="{onSelect(e)}">
+  <option value="a" ?selected="{{choice == 'a'}}">A</option>
+</select>
+<textarea value="{{notes}}"></textarea>
+
+<!-- ✅ Recommended -->
+<input type="text" :value="{{query}}" @input="{onInput(e)}" />
+<input type="checkbox" :checked="{{isDone}}" @change="{onToggle(e)}" />
+<select @change="{onSelect(e)}">
+  <option value="a" :selected="{{choice == 'a'}}">A</option>
+</select>
+<textarea :value="{{notes}}"></textarea>
+```
+
+Valid non-interactive and non-editable patterns remain warning-free:
+uncontrolled defaults without `@input`/`@change`, constant `value` attributes on
+radio/checkbox/option elements, `type="hidden"` / `file` / `button` / `submit` /
+`reset` / `image`, mixed static+dynamic attributes, dynamic `type="{{...}}"`,
+and custom elements.
+
 ## Mixed Attributes
 
 When an attribute value contains a mix of static text and dynamic expressions, each part is resolved independently:

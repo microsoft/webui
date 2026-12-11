@@ -4043,7 +4043,7 @@ impl WebUIHandler {
         target: Option<usize>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        if let Some(vcfg) = for_loop.virtual_config.as_ref() {
+        if let Some(vcfg) = for_loop.virtual_config.as_deref() {
             return self.process_virtual_for_loop(
                 virtual_ssr::VirtualForSpec {
                     for_loop,
@@ -17753,8 +17753,9 @@ mod tests {
         fragments.insert("save-page".to_string(), FragmentList::default());
         let protocol = WebUIProtocol::new(fragments);
         let mpa = MpaNavigationConfig::default();
+        let nonce = std::process::id().to_string();
         let options = RenderOptions::new("index.html", "/docs/intro")
-            .with_nonce("csp-abc")
+            .with_nonce(&nonce)
             .with_mpa_navigation(&mpa);
         let mut writer = TestWriter::new();
         handle(&protocol, &test_json!({}), &options, &mut writer).unwrap();
@@ -17762,7 +17763,9 @@ mod tests {
         let head_close = html.find("</head>").unwrap();
         let head = &html[..head_close];
         assert!(
-            head.contains(r#"<script type="speculationrules" nonce="csp-abc">"#),
+            head.contains(&format!(
+                r#"<script type="speculationrules" nonce="{nonce}">"#
+            )),
             "head missing nonced speculationrules: {head}"
         );
         assert!(
@@ -17774,7 +17777,9 @@ mod tests {
             "mutating route leaked: {head}"
         );
         assert!(
-            head.contains(r#"<style nonce="csp-abc">@view-transition{navigation:auto}</style>"#),
+            head.contains(&format!(
+                r#"<style nonce="{nonce}">@view-transition{{navigation:auto}}</style>"#
+            )),
             "head missing nonced view-transition: {head}"
         );
     }

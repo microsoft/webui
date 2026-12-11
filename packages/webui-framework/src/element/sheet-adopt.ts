@@ -34,6 +34,12 @@ export const COMPONENT_LAZY_OWNER = 4;
  */
 export const COMPONENT_LINKS_APPEND = 8;
 
+/**
+ * `adoptPreparedSheets` flag: rethrow `adoptedStyleSheets` assignment errors
+ * instead of swallowing them for element-fallback callers.
+ */
+export const COMPONENT_LINKS_STRICT = 16;
+
 export function supportsConstructableStylesheets(): boolean {
   return (
     typeof CSSStyleSheet === 'function' &&
@@ -61,7 +67,7 @@ export function listenLink(
 }
 
 export function adoptPreparedSheets(
-  root: ShadowRoot,
+  root: Document | ShadowRoot,
   sheets: CSSStyleSheet[],
   flags = 0,
 ): boolean {
@@ -83,7 +89,8 @@ export function adoptPreparedSheets(
   try {
     root.adoptedStyleSheets = next;
     return true;
-  } catch {
+  } catch (error) {
+    if (flags & COMPONENT_LINKS_STRICT) throw error;
     return false;
   }
 }

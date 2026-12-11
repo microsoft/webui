@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { fail } from '../fail.js';
+export { fail };
+
 /** One addressable component stylesheet definition. */
 declare const __WEBUI_FEATURES__: number | undefined;
 
@@ -125,10 +128,6 @@ export function sameComponentStyleClosure(
 ): boolean {
   return current === next ||
     (current.length === next.length && current.every((id, index) => id === next[index]));
-}
-
-export function fail(message: string): never {
-  throw new Error(`[WebUI] ${message}`);
 }
 
 function failStyle(prefix: string, kind: string, id: string): never {

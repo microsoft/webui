@@ -47,9 +47,9 @@ export type {
 } from './template-types.js';
 import {
   dispatchTemplatesRegistered,
-  templateRegistrationDetail,
-  TEMPLATES_REGISTERED_EVENT,
+  onTemplatesRegistered,
 } from './template-events.js';
+import { fail } from './fail.js';
 import {
   prepareComponentStyles,
   registerComponentStyleCatalog,
@@ -157,24 +157,17 @@ export function installTemplateRegistry(): void {
   if (window.__webui?.componentStyles) {
     registerComponentStyleCatalog(window.__webui.componentStyles);
   }
-  window.addEventListener(TEMPLATES_REGISTERED_EVENT, (event: Event) => {
-    const detail = templateRegistrationDetail(event);
-    if (!detail) return;
-    try {
-      const styles = prepareComponentStyles(detail.componentStyles);
-      const templates = detail.templates;
-      const names = acceptTemplateData(templates, styles);
-      const definitions = detail.waitUntil
-        ? prepareDefinitions?.(templates, names)
-        : undefined;
-      const ready = definitions
-        ? definitions.then(() => prepareResources?.(templates))
-        : prepareResources?.(templates);
-      if (ready) detail.waitUntil?.(ready);
-    } catch (error) {
-      if (!detail.waitUntil) throw error;
-      detail.waitUntil(Promise.reject(error));
-    }
+  onTemplatesRegistered((detail) => {
+    const styles = prepareComponentStyles(detail.componentStyles);
+    const templates = detail.templates;
+    const names = acceptTemplateData(templates, styles);
+    const definitions = detail.waitUntil
+      ? prepareDefinitions?.(templates, names)
+      : undefined;
+    const ready = definitions
+      ? definitions.then(() => prepareResources?.(templates))
+      : prepareResources?.(templates);
+    if (ready) detail.waitUntil?.(ready);
   });
   window.__webuiPrepareTemplates = (values) => {
     const templates = values as Record<string, TemplateMeta>;
@@ -286,7 +279,7 @@ export function registerTemplateData(
   componentStylesValue?: ComponentStyles | unknown,
   removed?: never,
 ): void {
-  if (removed !== undefined) throw new Error('[WebUI] Pass component styles as the second argument.');
+  if (removed !== undefined) fail('Pass component styles as the second argument.');
   const componentStyles = prepareComponentStyles(componentStylesValue);
   if (acceptTemplateData(templates, componentStyles).length > 0) {
     // Styles were already accepted above; listeners only need the templates.
@@ -327,7 +320,7 @@ export function deferTemplateDefinition(
 ): void {
   const pending = pendingTemplateDefinitions.get(tagName);
   if (pending) {
-    throw new Error(`[WebUI] <${tagName}> ${pending[0] === ctor
+    fail(`<${tagName}> ${pending[0] === ctor
       ? 'is already pending definition.'
       : 'already has a pending authored definition.'}`);
   }
@@ -351,7 +344,7 @@ function loadWebUIDataBlock(): void {
     const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
     if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
-      throw new Error('[WebUI] Resources use different builds. Reload the document.');
+      fail('Resources use different builds. Reload the document.');
     }
     // Publish before registering styles. A malformed present `componentStyles` throws,
     // and doing it the other way round loses the templates and state that
@@ -406,20 +399,20 @@ export function releaseNonRoutedSSRBootstrapState(): void {
   }
 }
 
-function invalidTemplateError(message: string): Error {
-  return new Error(`[WebUI] ${message}. Rebuild matching artifacts.`);
+function invalidTemplate(message: string): never {
+  fail(`${message}. Rebuild matching artifacts.`);
 }
 
 function normalizeTemplate(name: string, meta: TemplateMeta): void {
   if (meta?.f && (meta.f !== name || typeof meta.o !== 'string' || meta.sd || meta.th)) {
-    throw invalidTemplateError(`Invalid fragment "${name}"`);
+    invalidTemplate(`Invalid fragment "${name}"`);
   }
   if (normalizedTemplates.has(meta)) return;
   if (typeof meta !== 'object' || typeof meta?.h !== 'string') {
-    throw invalidTemplateError(`Invalid compiled template <${name}>`);
+    invalidTemplate(`Invalid compiled template <${name}>`);
   }
   if (meta.v !== TEMPLATE_META_VERSION) {
-    throw invalidTemplateError(`Unsupported template metadata version for <${name}>`);
+    invalidTemplate(`Unsupported template metadata version for <${name}>`);
   }
   if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
   registerTrustedTemplateBlock(meta);

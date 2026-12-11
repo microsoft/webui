@@ -726,6 +726,39 @@ fn css_selector_history_bench(c: &mut Criterion) {
     group.finish();
 }
 
+fn build_warning_heavy_controls_template(controls: usize) -> String {
+    let mut html = String::with_capacity(controls * 64 + 32);
+    html.push_str("<form>");
+    for _ in 0..controls {
+        html.push_str(r#"<input type="text" value="{{q}}" @input="{onInput(e)}" />"#);
+    }
+    html.push_str("</form>");
+    html
+}
+
+fn parser_native_control_warnings_bench(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parser_native_control_warnings");
+    for &controls in &[100usize, 500] {
+        let input = build_warning_heavy_controls_template(controls);
+        group.throughput(Throughput::Bytes(input.len() as u64));
+        group.bench_with_input(BenchmarkId::new("siblings", controls), &input, |b, html| {
+            b.iter_batched(
+                HtmlParser::new,
+                |mut parser| {
+                    parser
+                        .parse("index.html", black_box(html))
+                        .unwrap_or_else(|error| {
+                            panic!("warning-heavy parse failed for {controls}: {error}")
+                        });
+                    black_box(parser.take_warnings())
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     parser_parse_reuse_bench,
@@ -736,6 +769,7 @@ criterion_group!(
     parser_realistic_bench,
     parser_text_vs_directive_bench,
     parser_adversarial_bench,
+    parser_native_control_warnings_bench,
     client_template_directives_bench,
     client_template_whitespace_bench,
     parser_isolated_bench,

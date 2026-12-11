@@ -12,6 +12,7 @@
 
 import type { TemplateMeta } from './template-types.js';
 import { hasPendingTemplateDefinition } from './template-registry.js';
+import { fail } from './fail.js';
 import { afterLoad } from './speculation.js';
 
 // Development tracking is removed from production bundles.
@@ -68,7 +69,7 @@ export function loadScripts(region: string): Promise<unknown> | undefined {
 async function startScript(tag: string, loader: LazyScriptLoader | undefined): Promise<void> {
   await loader?.();
   if (!declared(tag)) {
-    throw new Error(`[WebUI] Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`);
+    fail(`Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`);
   }
 }
 

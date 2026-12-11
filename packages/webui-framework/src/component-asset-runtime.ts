@@ -5,6 +5,7 @@ import type { ComponentAsset } from './component-asset/asset.js';
 import { registerComponentAssetGraph } from './component-asset/registration.js';
 import { takeGeneratedComponentAssetStyles } from './component-asset/generated-manifest.js';
 import { preloadComponentAssetStyles as preloadComponentAssetStylesInternal } from './element/link-styles.js';
+import { fail } from './fail.js';
 
 /** Runtime facade for an imported compiler-generated component asset root. */
 export interface GeneratedComponentAsset {
@@ -25,7 +26,7 @@ export function preloadComponentAssetStyles(root: string): void {
 /** Return one shared runtime facade for an imported generated root payload. */
 export function defineComponentAsset(asset: ComponentAsset): GeneratedComponentAsset {
   if (asset.type !== 'webui-component-asset' || asset.version !== 4) {
-    throw new Error('[WebUI] Expected a version 4 component asset root. Rebuild generated inputs with a compatible compiler.');
+    fail('Expected a version 4 component asset root. Rebuild generated inputs with a compatible compiler.');
   }
   const existing = facades.get(asset);
   if (existing) return existing;

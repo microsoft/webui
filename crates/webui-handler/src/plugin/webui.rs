@@ -273,7 +273,9 @@ fn webui_collect_payloads<'a, 'b>(
         if let Some(payload) = protocol.client_template(name) {
             if !payload.metadata.is_empty() {
                 let comp = protocol.components.get(payload.id);
-                if !has_streaming && comp.is_some_and(is_inert_ssr_only_scriptless) {
+                if !has_streaming
+                    && comp.is_some_and(|c| is_inert_ssr_only_scriptless(protocol, payload.id, c))
+                {
                     continue;
                 }
                 let elide_root_html = comp.is_some_and(|component| component.ssr_only_html);
@@ -292,12 +294,24 @@ fn webui_collect_payloads<'a, 'b>(
     }
 }
 
-/// True when a scriptless component is proven SSR-only and carries zero
-/// reactive bindings, events, blocks, or template roots — so omitting it from
+/// True when a scriptless Light DOM component is proven SSR-only and carries
+/// zero reactive bindings, events, blocks, template roots, or component styles
+/// — matching `static-host.ts`'s noop-host criteria so omitting it from
 /// initial `#webui-data.templates` avoids both wire bytes and a custom-element
-/// upgrade while leaving its semantic tag intact for CSS `@scope` and selectors.
-fn is_inert_ssr_only_scriptless(component: &webui_protocol::ComponentData) -> bool {
+/// upgrade while preserving `$ready` and style-claiming behavior on styled or
+/// Shadow DOM static hosts.
+fn is_inert_ssr_only_scriptless(
+    protocol: &WebUIProtocol,
+    tag: &str,
+    component: &webui_protocol::ComponentData,
+) -> bool {
     component.ssr_only_html
+        && !component.uses_shadow_dom
+        && component.css.is_empty()
+        && component.css_href.is_empty()
+        && protocol.style_closures.get(tag).is_none_or(|closure| {
+            closure.component_tags.is_empty() && closure.style_chunks.is_empty()
+        })
         && component.hydration_mode == webui_protocol::StateProjectionMode::None as i32
         && component.navigation_mode == Some(webui_protocol::StateProjectionMode::None as i32)
         && component.template_json.contains(r#""th":1"#)

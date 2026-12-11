@@ -186,15 +186,15 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
     )?;
     fs::write(
         root.join("static-banner/static-banner.html"),
-        "<header class=\"hero\"><h1>Welcome</h1><p>Zero bindings, zero script.</p></header>",
-    )?;
-    fs::write(
-        root.join("static-banner/static-banner.css"),
-        ".hero { color: navy; }\n",
+        "<header class=\"hero\"><h1>Welcome</h1><p>Zero bindings, zero script, zero CSS.</p></header>",
     )?;
     fs::write(
         root.join("live-counter/live-counter.html"),
         "<button @click=\"{inc()}\">{{count}}</button>",
+    )?;
+    fs::write(
+        root.join("live-counter/live-counter.css"),
+        "button { color: navy; }\n",
     )?;
     fs::write(
         root.join("live-counter/live-counter.ts"),
@@ -215,7 +215,7 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
         ..Default::default()
     })?;
 
-    // Inert static scriptless host needs neither FEATURE_STATIC_HOSTS nor Light Link CSS runtime.
+    // Styleless inert static scriptless host needs neither FEATURE_STATIC_HOSTS nor Light Link CSS runtime.
     assert_eq!(built.runtime_features & webui::FEATURE_STATIC_HOSTS, 0);
     assert_eq!(built.runtime_features & webui::FEATURE_CSS_LIGHT_LINK, 0);
 
@@ -227,13 +227,12 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
         "protocol.bin must retain static-banner metadata"
     );
 
-    // Initial buffered SSR HTML keeps semantic <static-banner> + <link> in <head>,
-    // omits static-banner from #webui-data.templates completely, and keeps live-counter.
+    // Initial buffered SSR HTML keeps semantic <static-banner>, omits it from
+    // #webui-data.templates completely, and keeps live-counter.
     let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let html = render_html(&handler, &protocol, &serde_json::json!({ "count": 5 }))?;
     assert!(html.contains("<static-banner>"));
-    assert!(html.contains("static-banner"));
     let data = extract_webui_data(&html)?;
     assert!(
         data["templates"].get("static-banner").is_none(),

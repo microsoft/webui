@@ -105,29 +105,28 @@ export function isStylesheetRelation(link: HTMLLinkElement): boolean {
   return link.relList.contains('stylesheet') && !link.relList.contains('alternate');
 }
 
+/** Whether `code` is an HTML/CSS ASCII whitespace code unit. */
+export function isAsciiWhitespace(code: number): boolean {
+  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
+}
+
+/** Match `text` at `start` against an ASCII-lowercase `name` without allocating. */
+export function matchesAsciiLower(text: string, start: number, name: string): boolean {
+  for (let i = 0; i < name.length; i++) {
+    let code = text.charCodeAt(start + i);
+    if (code >= 65 && code <= 90) code += 32;
+    if (code !== name.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
 /** Find an ASCII case-insensitive start tag; `name` must be lowercase. */
 function htmlMayContainStartTag(html: string, name: string): boolean {
-  const nextOffset = name.length + 1;
-  for (let i = 0; i <= html.length - nextOffset; i++) {
-    if (html.charCodeAt(i) !== 60) continue;
-    let matches = true;
-    for (let j = 0; j < name.length; j++) {
-      if (asciiLower(html.charCodeAt(i + 1 + j)) === name.charCodeAt(j)) continue;
-      matches = false;
-      break;
-    }
-    if (!matches) continue;
-    const next = html.charCodeAt(i + nextOffset);
-    if (
-      i + nextOffset === html.length ||
-      next === 9 ||
-      next === 10 ||
-      next === 12 ||
-      next === 13 ||
-      next === 32 ||
-      next === 47 ||
-      next === 62
-    ) {
+  const len = name.length;
+  for (let i = html.indexOf('<'); i >= 0; i = html.indexOf('<', i + 1)) {
+    if (!matchesAsciiLower(html, i + 1, name)) continue;
+    const next = html.charCodeAt(i + 1 + len);
+    if (isNaN(next) || isAsciiWhitespace(next) || next === 47 || next === 62) {
       return true;
     }
   }
@@ -226,10 +225,6 @@ function collectStylesheetDescriptors(
     });
   }
   return stylesheets ?? (hasLink ? EMPTY_STYLESHEETS : undefined);
-}
-
-function asciiLower(code: number): number {
-  return code >= 65 && code <= 90 ? code + 32 : code;
 }
 
 function containsUnsupportedAttributes(link: HTMLLinkElement): boolean {

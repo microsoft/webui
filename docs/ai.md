@@ -495,6 +495,20 @@ while client-only `:indeterminate` primes on hydration and requires an authored
 `.ts`/`.js` component file. For `<select>` selection, bind `:selected` on each
 `<option>`.
 
+Builds emit a non-fatal `native-control-attribute` warning when a native form
+control binds an attribute that silently stops updating dirty live controls or
+is invalid HTML: `<input value="{{...}}">` with `@input`/`@change` on editable
+types (use `:value="{{...}}"` or keep an uncontrolled input with `FormData` +
+`form.reset()`), `<input type="checkbox|radio" ?checked="{{...}}">` with
+`@change`/`@input` (use `:checked="{{...}}"`), `<option ?selected="{{...}}">`
+inside an interactive `<select>` (use `:selected="{{...}}"`),
+`<textarea value="{{...}}">` (use `<textarea :value="{{...}}"></textarea>` or
+`<textarea>{{...}}</textarea>`), and `<select value="{{...}}">` (bind
+`:selected` on each `<option>`). Uncontrolled defaults without
+`@input`/`@change`, constant `value` attributes on radio/checkbox/option,
+`type="hidden"` / `file` / `button` / `submit` / `reset` / `image`, mixed
+attributes, dynamic `type="{{...}}"`, and custom elements stay warning-free.
+
 Unkeyed `<for>` loops keep edits at their DOM positions, so removing or
 reordering items can leave an unsaved edit on another item. Use
 [explicit keys](/learn/directives/for#explicit-keys) to keep edits with their
@@ -1721,7 +1735,8 @@ other addon. CLI installation stays the same. See
 Authoring mistakes fail the build with a structured diagnostic carrying a stable
 code, source location, snippet, and a `help:` fix. Branch on the `code`, never
 the message. `--format json` emits one JSON object per error, starter browser
-build warning, or state-projection fallback warning on stdout.
+build warning, state-projection fallback warning, `lazy-static-import-defeat`
+warning, or `native-control-attribute` warning on stdout.
 
 ### Desktop apps
 

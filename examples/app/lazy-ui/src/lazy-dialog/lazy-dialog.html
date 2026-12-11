@@ -33,14 +33,14 @@
         <fieldset>
           <legend>Reading layout</legend>
           <label class="field-label" for="density">Item spacing</label>
-          <select id="density" value="{{densityDraft}}" @change="{changeDensity(e)}">
+          <select id="density" @change="{changeDensity(e)}">
             <for each="option in layoutOptions">
-              <option value="{{option.value}}" ?selected="{{option.value == densityDraft}}">{{option.label}}</option>
+              <option value="{{option.value}}" :selected="{{option.value == densityDraft}}">{{option.label}}</option>
             </for>
           </select>
           <p class="field-description">Choose more breathing room or fit more items on screen.</p>
           <label class="check-control preference">
-            <input type="checkbox" ?checked="{{highlightDraft}}" @change="{changeHighlight(e)}" />
+            <input type="checkbox" :checked="{{highlightDraft}}" @change="{changeHighlight(e)}" />
             <span><strong>Highlight pinned items</strong><small>Keep your next read easy to spot.</small></span>
           </label>
           <layout-preview density="{{densityDraft}}" ?highlight="{{highlightDraft}}"></layout-preview>

@@ -12,13 +12,12 @@
         <label for="benchmark-metric-select">Measurement to plot</label>
         <select
           id="benchmark-metric-select"
-          value="{{benchmarks.selectedMetric}}"
           ?disabled="{{!ready}}"
           aria-describedby="benchmark-control-help"
           @change="{selectMetricFromInput(e)}"
         >
           <for each="metric in benchmarks.metrics">
-            <option value="{{metric.id}}" ?selected="{{metric.selected}}">{{metric.label}} ({{metric.unit}})</option>
+            <option value="{{metric.id}}" :selected="{{metric.selected}}">{{metric.label}} ({{metric.unit}})</option>
           </for>
         </select>
       </div>

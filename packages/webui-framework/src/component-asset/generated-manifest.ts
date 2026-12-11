@@ -11,27 +11,17 @@ export function takeGeneratedComponentAssetStyles(
   tag: string,
 ): readonly string[] | undefined {
   if (typeof window !== 'object' || typeof document !== 'object') return undefined;
-  const existing = window.__webui?.componentAssetStyles;
-  if (existing) {
-    const styles = existing[tag];
-    if (styles) delete existing[tag];
-    return styles;
-  }
-  if (manifestLoaded) return undefined;
-
-  const element = document.getElementById(COMPONENT_ASSET_MANIFEST_ID);
-  if (!element) {
+  let manifest = window.__webui?.componentAssetStyles;
+  if (!manifest) {
+    if (manifestLoaded) return undefined;
     manifestLoaded = true;
-    return undefined;
+    const element = document.getElementById(COMPONENT_ASSET_MANIFEST_ID);
+    if (!element) return undefined;
+    const text = element.textContent;
+    element.remove();
+    manifest = text ? JSON.parse(text) as GeneratedComponentAssetStyleManifest : {};
+    (window.__webui ??= {}).componentAssetStyles = manifest;
   }
-  const text = element.textContent;
-  element.remove();
-  const manifest = text
-    ? JSON.parse(text) as GeneratedComponentAssetStyleManifest
-    : {};
-  const runtime = window.__webui ?? (window.__webui = {});
-  runtime.componentAssetStyles = manifest;
-  manifestLoaded = true;
   const styles = manifest[tag];
   if (styles) delete manifest[tag];
   return styles;

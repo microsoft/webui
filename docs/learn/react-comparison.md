@@ -230,7 +230,7 @@ function SearchBox() {
 ```html
 <label>
   Filter
-  <input value="{{query}}" @input="{onInput(e)}">
+  <input :value="{{query}}" @input="{onInput(e)}">
   <span>{{query}}</span>
 </label>
 ```
@@ -277,7 +277,9 @@ complex values. An authored component can expose them as:
 ```
 
 Boolean attributes use presence/absence; `disabled="false"` is still present.
-Property bindings use the `:` prefix on custom elements, not native inputs.
+Property bindings use the `:` prefix on custom elements and supported native
+form-control properties (`:value`, `:checked`, `:indeterminate`, `:selected`,
+`:disabled`, `:readOnly`, `:multiple`).
 
 **Intent up:** a React child might call `onDelete(id)`. A WebUI child can emit:
 

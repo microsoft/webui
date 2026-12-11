@@ -90,26 +90,30 @@ function parentConstructor(ctor: Function): Function | null {
   return typeof parent === 'function' && parent !== Function.prototype ? parent : null;
 }
 
+/** Walk a constructor prototype chain for the nearest registered metadata entry. */
+function lookupRegistry<T>(
+  registry: WeakMap<Function, T>,
+  ctor: Function | null,
+): T | undefined {
+  for (let current = ctor; current; current = parentConstructor(current)) {
+    const entry = registry.get(current);
+    if (entry) return entry;
+  }
+  return undefined;
+}
+
 /** Per-class registry of @observable property names. */
 const observableRegistry = new WeakMap<Function, Set<string>>();
 
 /** Get the set of @observable property names registered for a class. */
 export function getObservableNames(ctor: Function): Set<string> {
-  let current: Function | null = ctor;
-  while (current) {
-    const names = observableRegistry.get(current);
-    if (names) return names;
-    current = parentConstructor(current);
-  }
-  return EMPTY_SET;
+  return lookupRegistry(observableRegistry, ctor) ?? EMPTY_SET;
 }
 
 function registerObservableProperty(ctor: Function, name: string): void {
   let names = observableRegistry.get(ctor);
   if (!names) {
-    const parent = parentConstructor(ctor);
-    const inherited = parent ? getObservableNames(parent) : EMPTY_SET;
-    names = inherited.size > 0 ? new Set(inherited) : new Set();
+    names = new Set(lookupRegistry(observableRegistry, parentConstructor(ctor)));
     observableRegistry.set(ctor, names);
   }
   names.add(name);
@@ -122,34 +126,22 @@ const attrByAttribute = new WeakMap<Function, Map<string, AttrDefinition>>();
 /** Registry of property-name → attribute metadata, used for mount-time sync. */
 const attrByProperty = new WeakMap<Function, Map<string, AttrDefinition>>();
 
-function attrMapFor(
+function setAttrEntry(
   registry: WeakMap<Function, Map<string, AttrDefinition>>,
-  ctor: Function | null,
-): Map<string, AttrDefinition> | undefined {
-  let current = ctor;
-  while (current) {
-    const map = registry.get(current);
-    if (map) return map;
-    current = parentConstructor(current);
-  }
-  return undefined;
-}
-
-function attrDefinitionFor(
   ctor: Function,
-  attribute: string,
-): AttrDefinition | undefined {
-  let current: Function | null = ctor;
-  while (current) {
-    const definition = attrByAttribute.get(current)?.get(attribute);
-    if (definition) return definition;
-    current = parentConstructor(current);
+  key: string,
+  definition: AttrDefinition,
+): void {
+  let map = registry.get(ctor);
+  if (!map) {
+    map = new Map(lookupRegistry(registry, parentConstructor(ctor)));
+    registry.set(ctor, map);
   }
-  return undefined;
+  map.set(key, definition);
 }
 
 export function isAttributeProperty(ctor: Function, property: string): boolean {
-  return attrMapFor(attrByProperty, ctor)?.has(property) === true;
+  return lookupRegistry(attrByProperty, ctor)?.has(property) === true;
 }
 
 /** Return the reflected HTML attribute name for an `@attr` property. */
@@ -157,7 +149,7 @@ export function attributeNameForProperty(
   ctor: Function,
   property: string,
 ): string | undefined {
-  return attrMapFor(attrByProperty, ctor)?.get(property)?.a;
+  return lookupRegistry(attrByProperty, ctor)?.get(property)?.a;
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +187,7 @@ function reflectPropertyToAttribute(
 
 /** Reflect every @attr property of an instance to its attribute at mount. */
 export function syncAttrProperties(instance: object, ctor: Function): void {
-  const attrs = attrMapFor(attrByProperty, ctor);
+  const attrs = lookupRegistry(attrByProperty, ctor);
   if (!attrs) return;
 
   const reactiveInstance = instance as ReactiveInstance;
@@ -334,21 +326,8 @@ function applyAttr(
   createReactiveProperty(proto, name, definition);
 
   // 2. Register the attribute mapping.
-  let byAttribute = attrByAttribute.get(ctor);
-  if (!byAttribute) {
-    const inherited = attrMapFor(attrByAttribute, parentConstructor(ctor));
-    byAttribute = inherited ? new Map(inherited) : new Map();
-    attrByAttribute.set(ctor, byAttribute);
-  }
-  byAttribute.set(attrName, definition);
-
-  let byProperty = attrByProperty.get(ctor);
-  if (!byProperty) {
-    const inherited = attrMapFor(attrByProperty, parentConstructor(ctor));
-    byProperty = inherited ? new Map(inherited) : new Map();
-    attrByProperty.set(ctor, byProperty);
-  }
-  byProperty.set(name, definition);
+  setAttrEntry(attrByAttribute, ctor, attrName, definition);
+  setAttrEntry(attrByProperty, ctor, name, definition);
 
   // 3. Accumulate observed attributes on the constructor.
   if (!Object.hasOwn(ctor, '_observedAttrs')) {
@@ -375,7 +354,7 @@ function applyAttr(
       newVal: string | null,
     ) {
       // Route the attribute change to the corresponding property.
-      const definition = attrDefinitionFor(this.constructor as Function, attribute);
+      const definition = lookupRegistry(attrByAttribute, this.constructor as Function)?.get(attribute);
       if (
         definition !== undefined &&
         (this as ReactiveInstance)[reflectingAttribute] !== attribute

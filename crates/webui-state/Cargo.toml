@@ -20,13 +20,13 @@ default = ["derive"]
 derive = ["dep:microsoft-webui-state-derive"]
 
 [dependencies]
-microsoft-webui-state-derive = { path = "../webui-state-derive", version = "3.5.0", optional = true }
+microsoft-webui-state-derive = { path = "../webui-state-derive", version = "3.5.1", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.5.0" }
+microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.5.1" }
 criterion = { workspace = true }
 
 [[bench]]

@@ -500,9 +500,11 @@ pub struct WebUiFragmentFor {
     pub collection: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub fragment_id: ::prost::alloc::string::String,
-    #[prost(message, optional, tag = "4")]
+    #[prost(message, optional, boxed, tag = "4")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub virtual_config: ::core::option::Option<VirtualRepeatConfig>,
+    pub virtual_config: ::core::option::Option<
+        ::prost::alloc::boxed::Box<VirtualRepeatConfig>,
+    >,
 }
 /// Dynamic data binding via signal.
 #[derive(serde::Serialize, serde::Deserialize)]

@@ -2,7 +2,8 @@
 // Licensed under the MIT license.
 
 import { registerTemplateData } from './template-registry.js';
-import { fail, isPendingInline, registerComponentStyleCatalog } from './element/style-catalog.js';
+import { fail } from './fail.js';
+import { isPendingInline, registerComponentStyleCatalog } from './element/style-catalog.js';
 import { MAX_MARKER_SCAN_NODES } from './streaming-dom.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
