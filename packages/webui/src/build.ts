@@ -169,8 +169,6 @@ export interface BuildOptions {
    * streaming checkpoints even for components proven SSR-only.
    */
   keepClientTemplates?: boolean;
-  /** Light DOM CSS scoping mode: "global" (default) or "at-scope" donut scoping. */
-  lightCssScope?: "global" | "at-scope";
 }
 
 /** Native compilation statistics. */

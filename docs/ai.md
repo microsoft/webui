@@ -56,9 +56,8 @@ Do not substitute the latest website for a missing guide.
 - **DOM and CSS strategies:** Open Shadow DOM (default) or global Light DOM
   (`--dom light`, bare `<template>`, or explicit `<template shadowrootmode="open">`
   islands); `--css link`, `style`, or `module`; `--css-bundle` chunk grouping;
-  opt-in Light DOM `@scope` donut scoping (`--light-css-scope` / `css_scope = "at-scope"`);
   `--minify` CSS minification for `.css` files and `<style>` tags;
-  native `@layer`; and build-time CSS tokens (`--theme`).
+  native `@layer` and author-written `@scope`; and build-time CSS tokens (`--theme`).
 - **Layered hydration, lazy packs, and component assets:** Scriptless islands
   (no browser JavaScript required), visibility deferral (`w-hydrate="lazy"`),
   offscreen rendering + hydration deferral (`w-render="lazy"`), interaction
@@ -675,6 +674,22 @@ my-component[variant="primary"] {
 - Light DOM preserves normal inheritance and global cascade. Parent rules can
   reach Light descendants and matching selectors can affect other Light
   components in the same CSS tree.
+- **Recommended for Light DOM scoping: author native CSS `@scope` directly in
+  your component `.css`.** `@scope` is a standard web platform feature — WebUI
+  does not rewrite or generate scoping wrappers, and preserves `@scope` cleanly
+  through `--minify` and `--css-bundle` with zero runtime JS or synthetic HTML
+  attributes. Use `@scope (my-card) { ... }` to confine rules to a component, or
+  add a lower boundary such as `@scope (my-card) to (my-child) { ... }` (donut
+  scoping) when you want parent rules to stop before nested components.
+  Keep `@keyframes`, `@property`, `@font-face`, and `@import` outside `@scope`.
+
+  ```css
+  /* my-card.css (Light DOM with native @scope) */
+  @scope (my-card) to (my-badge) {
+    :scope { display: block; padding: 1rem; }
+    .title { font-weight: 600; }
+  }
+  ```
 - Paired CSS exclusive to an inactive `<if lazy>` body stays deferred, even
   with CSS bundling. Active SSR bodies are styled without JavaScript; browser
   activation installs styles before showing the body. Shared eager styles stay

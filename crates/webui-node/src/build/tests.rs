@@ -69,7 +69,6 @@ fn projection_build_options(app_dir: &std::path::Path) -> JsBuildOptions {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     }
 }
 
@@ -205,7 +204,6 @@ fn test_build_simple_app() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options).unwrap();
@@ -241,7 +239,6 @@ fn test_build_with_custom_entry() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options).unwrap();
@@ -271,7 +268,6 @@ fn test_build_missing_app_dir() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options);
@@ -304,7 +300,6 @@ fn test_build_invalid_css() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options);
@@ -337,7 +332,6 @@ fn test_build_invalid_dom_strategy() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     assert!(build(options).is_err());
@@ -371,7 +365,6 @@ fn test_build_with_components_css() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options).unwrap();
@@ -416,7 +409,6 @@ fn test_build_with_theme_missing_token_errors() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let Err(err) = build(options) else {
@@ -461,7 +453,6 @@ fn test_build_reports_lazy_packs_and_the_generated_scripts_module() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options(true, None)).unwrap();
@@ -562,7 +553,6 @@ fn test_build_returns_component_asset_files() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options).unwrap();
@@ -619,7 +609,6 @@ fn test_build_legal_comments_none_strips_legal_css() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options).unwrap();
@@ -651,7 +640,6 @@ fn test_build_invalid_legal_comments() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options);
@@ -685,7 +673,6 @@ fn test_build_with_unwrapped_component_defaults_to_shadow() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options).unwrap();
@@ -720,7 +707,6 @@ fn test_build_with_light_dom_omits_generated_shadow_root() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options).unwrap();
@@ -759,7 +745,6 @@ fn test_build_with_authored_shadow_dom_preserves_shadow_root_template() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options).unwrap();
@@ -800,7 +785,6 @@ fn test_build_rejects_invalid_shadow_wrapper() {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
-        light_css_scope: None,
     };
 
     let result = build(options);

@@ -82,12 +82,10 @@ pub use webui_parser::plugin::{ComponentTemplateArtifact, StateSurface};
 pub use webui_parser::CssStrategy;
 pub use webui_parser::DomStrategy;
 pub use webui_parser::LegalComments;
-pub use webui_parser::LightCssScope;
 pub use webui_parser::ParserError;
 pub use webui_parser::ParserOptions;
 pub use webui_parser::Plugin;
 pub use webui_parser::DEFAULT_CSS_FILE_NAME_TEMPLATE;
-pub use webui_parser::{direct_child_component_tags, scope_light_css};
 pub use webui_parser::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};
 pub use webui_parser::{
     AssetFileNameTemplate, AssetFileNameTemplateError, DEFAULT_ASSET_FILE_NAME_TEMPLATE,
@@ -390,12 +388,6 @@ pub struct BuildOptions {
     /// Opt-out for hosts that imperatively instantiate SSR-only components via
     /// `document.createElement()` on the client.
     pub keep_client_templates: bool,
-    /// Optional build-time CSS scoping for effective Light DOM components.
-    ///
-    /// Defaults to [`LightCssScope::Global`]. Setting [`LightCssScope::AtScope`]
-    /// wraps each Light DOM component's paired CSS in `@scope (<tag>)` (with
-    /// `to (<direct-child-tags>)` donut boundaries on non-leaf components).
-    pub light_css_scope: LightCssScope,
 }
 
 impl Default for BuildOptions {
@@ -419,7 +411,6 @@ impl Default for BuildOptions {
             theme: None,
             projection_manifests: Vec::new(),
             keep_client_templates: false,
-            light_css_scope: LightCssScope::Global,
         }
     }
 }
@@ -866,28 +857,9 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     let mut css_files: Vec<(String, String)> = Vec::new();
     let mut emitted_names: HashSet<String> = HashSet::new();
     let mut bundle_inputs: Vec<(String, String)> = Vec::new();
-    let preserve_legal_comments = options.legal_comments == LegalComments::Inline;
-    for (tag, mut css) in css_snapshot {
+    for (tag, css) in css_snapshot {
         if !protocol.fragments.contains_key(&tag) {
             continue;
-        }
-        let is_light_component = !protocol
-            .components
-            .get(&tag)
-            .is_some_and(|component| component.uses_shadow_dom);
-        if options.light_css_scope == LightCssScope::AtScope && is_light_component {
-            let child_tags = direct_child_component_tags(&protocol.fragments, &tag);
-            let child_refs: Vec<&str> = child_tags.iter().map(String::as_str).collect();
-            css = scope_light_css(&tag, &child_refs, &css);
-            if options.minify && !css.is_empty() {
-                css = minify_css(
-                    &css,
-                    CssMinifyOptions {
-                        preserve_legal_comments,
-                        ..CssMinifyOptions::default()
-                    },
-                );
-            }
         }
         if options.css_bundle {
             bundle_inputs.push((tag.clone(), css.clone()));

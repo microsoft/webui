@@ -189,6 +189,4 @@ pub struct JsBuildOptions {
     /// Preserve root `TemplateMeta.h` static HTML in initial `#webui-data`
     /// even for components proven SSR-only.
     pub keep_client_templates: Option<bool>,
-    /// Light DOM CSS scoping mode: "global" (default) or "at-scope".
-    pub light_css_scope: Option<String>,
 }

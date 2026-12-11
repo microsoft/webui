@@ -18,10 +18,9 @@ interface DomDownloadPaintSummary {
 }
 
 interface PaintBenchCase {
-  id: 'shadow-link' | 'shadow-style' | 'light-link' | 'light-link-scoped' | 'light-style';
+  id: 'shadow-link' | 'shadow-style' | 'light-link' | 'light-style';
   dom: 'shadow' | 'light';
   css: 'link' | 'style';
-  scoped?: boolean;
   label: string;
 }
 
@@ -29,7 +28,6 @@ const MATRIX: readonly PaintBenchCase[] = [
   { id: 'shadow-link', dom: 'shadow', css: 'link', label: 'Shadow DOM + link stylesheet' },
   { id: 'shadow-style', dom: 'shadow', css: 'style', label: 'Shadow DOM + inline style' },
   { id: 'light-link', dom: 'light', css: 'link', label: 'Light DOM + link stylesheet' },
-  { id: 'light-link-scoped', dom: 'light', css: 'link', scoped: true, label: 'Light DOM + @scope link stylesheet' },
   { id: 'light-style', dom: 'light', css: 'style', label: 'Light DOM + inline style' },
 ];
 
@@ -177,14 +175,6 @@ test.describe('DOM Download + Paint time bench fixture', () => {
           expect(domCheck.perfMarkCount).toBe(40);
           if (variant.dom === 'light' && variant.css === 'link') {
             expect(domCheck.headLinks).toBeGreaterThan(0);
-            if (variant.scoped) {
-              const cssText = await page.evaluate(async () => {
-                const links = Array.from(document.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'));
-                const bodies = await Promise.all(links.map(l => fetch(l.href).then(r => r.text())));
-                return bodies.join('\n');
-              });
-              expect(cssText).toContain('@scope (test-paint-card)');
-            }
           } else if (variant.dom === 'light' && variant.css === 'style') {
             expect(domCheck.headStyles).toBeGreaterThan(0);
           } else if (variant.dom === 'shadow' && variant.css === 'link') {

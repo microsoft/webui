@@ -22,12 +22,6 @@ pub(super) struct Config {
     pub manifest: PathBuf,
     pub target: String,
     pub host: PathBuf,
-    /// Optional fallback DOM strategy (`"shadow"` or `"light"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dom: Option<String>,
-    /// Optional Light DOM CSS scoping mode (`"global"` or `"at-scope"`).
-    #[serde(default, alias = "css_scope", skip_serializing_if = "Option::is_none")]
-    pub css_scope: Option<String>,
 }
 
 pub(super) fn starter(server: Server) -> Config {
@@ -50,8 +44,6 @@ pub(super) fn starter(server: Server) -> Config {
         manifest: manifest.into(),
         target: target.into(),
         host: host.into(),
-        dom: None,
-        css_scope: None,
     }
 }
 
@@ -96,15 +88,6 @@ impl Project {
                 "target must be one native target name, not a path or option".into(),
             )
             .into());
-        }
-        if let Some(dom) = config.dom.as_deref() {
-            dom.parse::<webui::DomStrategy>()
-                .map_err(NativeError::Config)?;
-        }
-        if let Some(scope) = config.css_scope.as_deref() {
-            scope
-                .parse::<webui::LightCssScope>()
-                .map_err(NativeError::Config)?;
         }
         Ok(Self { root, config })
     }

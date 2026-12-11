@@ -53,20 +53,6 @@ pub struct BuildArgs {
     /// streaming checkpoints even for components proven SSR-only.
     #[arg(long)]
     pub keep_client_templates: bool,
-
-    /// Opt-in build-time CSS scoping for effective Light DOM components.
-    ///
-    /// Pass `--light-css-scope` (or `--light-css-scope at-scope`) to wrap each
-    /// Light DOM component's paired CSS in `@scope (<tag>)` with donut limits
-    /// `to (<direct-child-tags>)` on non-leaf components.
-    #[arg(
-        long,
-        value_enum,
-        default_missing_value = "at-scope",
-        num_args = 0..=1,
-        default_value_t = webui::LightCssScope::Global
-    )]
-    pub light_css_scope: webui::LightCssScope,
 }
 
 /// Resolve the `--out` argument into `(output_directory, protocol_filename)`.
@@ -242,7 +228,6 @@ fn run(args: &BuildArgs) -> Result<()> {
     build_options.metafile = metafile.is_some();
     build_options.modules_out = Some(modules_out.to_path_buf());
     build_options.keep_client_templates = args.keep_client_templates;
-    build_options.light_css_scope = args.light_css_scope;
     build_options.theme = args
         .theme
         .as_deref()
@@ -400,7 +385,6 @@ pub fn build(app: &std::path::Path, out: &std::path::Path, entry: &str) -> Resul
         metafile: None,
         theme: None,
         keep_client_templates: false,
-        light_css_scope: webui::LightCssScope::Global,
     })
 }
 
@@ -492,7 +476,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -525,7 +508,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         }
     }
 
@@ -608,7 +590,6 @@ mod tests {
             metafile: Some(out_dir.path().join("component-assets.meta.json")),
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -686,7 +667,6 @@ mod tests {
             metafile: Some(metafile.clone()),
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -741,7 +721,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         });
 
         assert!(result.is_err());
@@ -781,7 +760,6 @@ mod tests {
             metafile: Some(collision.clone()),
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         });
 
         assert!(result.is_err());
@@ -828,7 +806,6 @@ mod tests {
             metafile: Some(real_out.join("protocol.bin")),
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         });
 
         assert!(result.is_err());
@@ -875,7 +852,6 @@ mod tests {
             metafile: Some(target.join("protocol.bin")),
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         });
 
         assert!(result.is_err());
@@ -921,7 +897,6 @@ mod tests {
             metafile: Some(metafile_alias),
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         });
 
         assert!(result.is_err());
@@ -965,7 +940,6 @@ mod tests {
             metafile: Some(metafile),
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         });
 
         assert!(result.is_err());
@@ -1000,7 +974,6 @@ mod tests {
             metafile: Some(out_dir.path().join("meta.json")),
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -1037,7 +1010,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         }
     }
 
@@ -1219,7 +1191,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         });
 
         let error = result.unwrap_err();
@@ -1260,7 +1231,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -1391,7 +1361,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -1468,7 +1437,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -1550,7 +1518,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -1624,7 +1591,6 @@ mod tests {
                     .to_string(),
             ),
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         });
 
         let err = result.expect_err("missing theme token must fail");
@@ -1670,7 +1636,6 @@ mod tests {
             metafile: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         })
         .unwrap();
 
@@ -1765,7 +1730,6 @@ mod tests {
             modules_out: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         };
         execute(&link_args).unwrap();
 
@@ -1818,7 +1782,6 @@ mod tests {
             modules_out: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         };
         execute(&style_args).unwrap();
         let style_proto =
@@ -1853,7 +1816,6 @@ mod tests {
             modules_out: None,
             theme: None,
             keep_client_templates: false,
-            light_css_scope: webui::LightCssScope::Global,
         };
         execute(&module_args).unwrap();
         let module_proto = WebUIProtocol::from_protobuf(

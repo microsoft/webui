@@ -72,15 +72,6 @@ for (const dom of ['shadow', 'light'] as const) {
     }
   }
 }
-const scopedLightLink = renderFixtureVariant({
-  fixturePath: resolve(fixturesRoot, 'dom-download-paint-bench'),
-  name: 'dom-download-paint-bench',
-  projectionManifest,
-  overrides: { dom: 'light', css: 'link', lightCssScope: 'at-scope', retainProtocol: true },
-});
-if (scopedLightLink) {
-  paintBenchVariants.set('light-link-scoped', scopedLightLink);
-}
 
 startFixtureServer({
   name: 'webui-framework',
@@ -93,7 +84,7 @@ startFixtureServer({
     if (handleFastAssets(context)) return true;
     const { url, send, serveStatic } = context;
     const paintBenchMatch = url.pathname.match(
-      /^\/dom-download-paint-bench\/(shadow-link|shadow-style|light-link|light-link-scoped|light-style)\/([^/]+)$/,
+      /^\/dom-download-paint-bench\/(shadow-link|shadow-style|light-link|light-style)\/([^/]+)$/,
     );
     if (paintBenchMatch) {
       const variant = paintBenchVariants.get(paintBenchMatch[1]);

@@ -57,7 +57,6 @@ export interface FixtureConfigOverrides {
   cssBundle?: boolean;
   retainProtocol?: boolean;
   keepClientTemplates?: boolean;
-  lightCssScope?: 'global' | 'at-scope';
 }
 
 /** Build and render a single fixture from its src/ directory. */
@@ -102,9 +101,6 @@ function renderOne(
   }
   if (fixtureConfig.dom === 'shadow' || fixtureConfig.dom === 'light') {
     buildOptions.dom = fixtureConfig.dom;
-  }
-  if (fixtureConfig.lightCssScope === 'global' || fixtureConfig.lightCssScope === 'at-scope') {
-    buildOptions.lightCssScope = fixtureConfig.lightCssScope;
   }
   if (typeof fixtureConfig.cssBundle === 'boolean') {
     buildOptions.cssBundle = fixtureConfig.cssBundle;
