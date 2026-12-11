@@ -1790,17 +1790,44 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(inner.reportValidityCalls, 4, 'uncanceled mid-dispatch focus reports once dispatch completes');
 
+    // 9c. Confirmed mid-dispatch focus that moves away before dispatch ends still releases FLAG_POPUP_QUEUED
+    // (leaving unconfirmed focus watchers intact when unfocused), so later native submits keep delegating.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    const midDispatchBounce = createFakeEvent('invalid', host);
+    midDispatchBounce.eventPhase = 2;
+    host.dispatchEvent(midDispatchBounce);
+    // Initial unconfirmed microtask drains while still unfocused and mid-dispatch -> focus watcher stays armed.
+    await flushMicrotasks();
+    assert.equal(shadow.captureListeners.get('focus')?.size, 1, 'unconfirmed focus watcher must stay armed');
+    // Later invalid listener focuses inner control (arming confirmed report) then moves focus back away.
+    inner.focus();
+    fakeRoot.activeElement = { id: 'submit-btn' };
+    shadow.activeElement = null;
+    await flushMicrotasks();
+    midDispatchBounce.eventPhase = 0;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 4, 'unfocused control after bounce must not show popup');
+    // Subsequent native submit of the still-invalid field must not be blocked by a leaked FLAG_POPUP_QUEUED.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    await flushMicrotasks();
+    inner.focus();
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 5, 'subsequent native submit must still delegate after mid-dispatch focus bounce');
+
     // 10. Stopped focus propagation fallback: after initial microtask drains unfocused,
     // focus moves to inner without delivering a capture focus event to shadowRoot.
     fakeRoot.activeElement = null;
     shadow.activeElement = null;
     host.dispatchEvent(createFakeEvent('invalid', host));
     await flushMicrotasks();
-    assert.equal(inner.reportValidityCalls, 4);
+    assert.equal(inner.reportValidityCalls, 5);
     fakeRoot.activeElement = host;
     shadow.activeElement = inner;
     await new Promise(resolve => setTimeout(resolve, 20));
-    assert.equal(inner.reportValidityCalls, 5, 'guarded fallback timeout must report when focus propagation was stopped');
+    assert.equal(inner.reportValidityCalls, 6, 'guarded fallback timeout must report when focus propagation was stopped');
     assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0);
 
     // 11. Focus watcher recognizes replacement w-ref control mounted during invalid dispatch.

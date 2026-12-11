@@ -519,12 +519,19 @@ export class WebUIFormElement extends WebUIElement {
     };
     queueMicrotask(() => {
       if (seq !== this.#reportSeq) return;
+      if (event.defaultPrevented) {
+        this.#flags &= ~FLAG_POPUP_QUEUED;
+        this.#clearProbe?.(false);
+        return;
+      }
       if (event.eventPhase) {
         // Still inside `invalid` dispatch (e.g. a listener focused the control
         // during a native submit). Wait for dispatch to complete before checking
-        // `event.defaultPrevented` so later listeners can cancel the popup.
-        const control = this.#currentValidationControl();
-        if (control && this.#isControlFocused(control)) {
+        // `event.defaultPrevented` so later listeners can cancel the popup, and
+        // always defer confirmed reports so FLAG_POPUP_QUEUED is released even
+        // if focus moved away before dispatch finished.
+        const control = confirmed ? undefined : this.#currentValidationControl();
+        if (confirmed || (control && this.#isControlFocused(control))) {
           this.#clearProbe?.(false);
           if (this.#probeTimer !== undefined) clearTimeout(this.#probeTimer);
           this.#probeTimer = setTimeout(() => {
