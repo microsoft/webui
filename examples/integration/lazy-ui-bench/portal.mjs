@@ -29,7 +29,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildExampleClient } from '../../../packages/webui-test-support/src/esbuild-client.mjs';
 import { STATE, UIS } from './portal/app.mjs';
 import { buildFixture } from './portal/build.mjs';
-import { PERF_INIT, load, memoryCycles, prerenderProbe, prime, priorityProbe, visit } from './portal/measure.mjs';
+import { PERF_INIT, memoryCycles, prerenderProbe, prime, priorityProbe, visit } from './portal/measure.mjs';
 import { backgroundImage, serve } from './portal/serve.mjs';
 import { compare, stats, verdict } from './portal/stats.mjs';
 
