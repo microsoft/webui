@@ -191,7 +191,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
     }
     return { version: 1, strategy, resources, closures };
   }
-  return undefined;
+  return value as ComponentStyles | undefined;
 }
 
 /** Validate a required componentStyles payload. */

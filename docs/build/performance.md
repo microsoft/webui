@@ -102,25 +102,26 @@ backwards compatibility.
 
 For content/feed pages with scattered interactive islands,
 `installIslandDelegation()` from `@microsoft/webui-framework/island-delegation.js`
-(also re-exported from `interaction-hydration.js`) ships a ~1.4 KB gzip
+(also re-exported from `interaction-hydration.js`) ships a ~1.7 KB gzip
 document-level delegator with zero framework core code at startup — loading,
-hydrating, and replaying clicks per interacted island tag (plus optional
-`on: 'visible'` / `on: 'idle'` triggers).
+hydrating (ancestor-first for nested islands), and replaying clicks per
+interacted island tag (plus optional `on: 'visible'` / `on: 'idle'` triggers).
 
 ### SSR-only template HTML elision & inert static hosts
 
 When a component is proven SSR-only at build time (never referenced inside
-`<for>`, `<if>`, `<route>`, lazy fragments, or `--emit-component-assets`),
-WebUI elides its root `TemplateMeta.h` static HTML string from initial buffered
-`#webui-data` and streaming checkpoints while retaining the full template in
-`protocol.bin` for partial navigation. Completely inert SSR-only scriptless
-components (no script, no bindings, no roots, non-streaming) are omitted from
-initial `#webui-data.templates` altogether — avoiding both wire bytes and
-custom-element upgrades while leaving semantic tags intact for CSS `@scope`.
-Nested `<if>`/`<for>` block templates inside an SSR-only shell remain intact.
-Pass `--keep-client-templates` (or `keepClientTemplates: true` in
-`BuildOptions`) if a host imperatively creates SSR-only tags via
-`document.createElement()`.
+`<for>`, `<if>`, `<route>`, lazy fragments, or `--emit-component-assets`, and
+owning no `<if>`/`<for>` structural blocks), WebUI elides its root
+`TemplateMeta.h` static HTML string from initial buffered `#webui-data` and
+streaming checkpoints while retaining the full template in `protocol.bin` for
+partial navigation. Completely inert styleless Light DOM SSR-only scriptless
+components (no script, no CSS, no bindings, no roots, non-streaming) are
+omitted from initial `#webui-data.templates` altogether — avoiding both wire
+bytes and custom-element upgrades while leaving semantic tags intact for CSS
+`@scope`. Pass `--keep-client-templates` to `webui build` or `webui serve` (or
+`keepClientTemplates: true` in `BuildOptions`) if a host imperatively creates
+SSR-only tags via `document.createElement()`; `webui app build` enables this
+automatically when source scripts reference `createElement`.
 
 ## Project only the state hydration needs
 
@@ -132,9 +133,11 @@ webui build ./src --out ./dist --plugin webui
 
 For proven components, WebUI narrows initial state to the `@observable` and
 `@attr` properties — and omits non-boolean `@attr` keys from `#webui-data.state`
-when build-time call-site proof shows every call-site already supplies that
-HTML attribute on the host element (preserving `navigation_keys`, boolean
-`@attr`, `:complex` props, and `@observable` state intact). Read the [source requirements](/build/hydration#build-time-state-projection)
+when build-time call-site proof shows every call-site unconditionally
+serializes that HTML attribute on the host element (static literals and mixed
+template attributes; bare dynamic `attr="{{expr}}"` stays in state so `null`
+values are preserved, along with `navigation_keys`, boolean `@attr`, `:complex`
+props, and `@observable` state). Read the [source requirements](/build/hydration#build-time-state-projection)
 if a build reports a full-state fallback.
 
 Projection is a payload optimization, not a secrecy boundary. Never place

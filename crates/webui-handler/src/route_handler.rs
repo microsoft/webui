@@ -85,6 +85,7 @@ pub struct Protocol {
     route_index: CompiledRouteIndex,
     boundary_declarations: OnceLock<HashMap<u32, BoundaryDeclaration>>,
     continuation_state_plans: OnceLock<Box<[OnceLock<PreparedContinuationStatePlan>]>>,
+    mpa_route_patterns: OnceLock<Box<[OnceLock<crate::mpa::MpaRoutePatterns>]>>,
     // Validate static opening placement once, only when this artifact streams.
     // A suspect artifact still checks each opening at its original render step.
     misplaced_streaming_root_openings: OnceLock<bool>,
@@ -233,6 +234,7 @@ impl Protocol {
             route_index,
             boundary_declarations: OnceLock::new(),
             continuation_state_plans: OnceLock::new(),
+            mpa_route_patterns: OnceLock::new(),
             misplaced_streaming_root_openings: OnceLock::new(),
             template_metadata_cache: RwLock::new(HashMap::new()),
         }
@@ -374,6 +376,25 @@ impl Protocol {
             .get(index)
             .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
         Ok(cell.get_or_init(|| PreparedContinuationStatePlan::new(&self.protocol, entry_id)))
+    }
+
+    /// Borrow memoized MPA safe/excluded `<route>` patterns for `entry_id`.
+    ///
+    /// Computed at most once per entry for the lifetime of this [`Protocol`];
+    /// protocols that never enable MPA navigation allocate nothing.
+    pub(crate) fn mpa_route_patterns(
+        &self,
+        entry_id: &str,
+    ) -> Option<&crate::mpa::MpaRoutePatterns> {
+        let slot = self.fragment_slot(entry_id)?;
+        let index = usize::try_from(slot).ok()?;
+        let table = self.mpa_route_patterns.get_or_init(|| {
+            (0..self.fragment_ids.len())
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        let cell = table.get(index)?;
+        Some(cell.get_or_init(|| crate::mpa::collect_mpa_route_patterns(&self.protocol, entry_id)))
     }
 
     /// Borrow the build-time CSS token list.

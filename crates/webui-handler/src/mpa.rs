@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashSet};
 use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtocol};
 
 use crate::html_encode::encode_safe;
+use crate::route_matcher::resolve_route_path_cow;
 use crate::{ResponseWriter, Result};
 
 /// Browser speculation action for MPA document navigation.
@@ -87,15 +88,25 @@ impl Default for MpaNavigationConfig {
     }
 }
 
-/// Collect sorted, deduplicated URLPattern `href_matches` globs for all
-/// declared non-mutating GET `<route>` definitions reachable from `entry_id`.
-///
-/// Routes with non-empty `invalidates` (mutation routes) or action-like path
-/// segments (`action`, `logout`, `signout`, `delete`, `edit`, `add`, `new`)
-/// are excluded automatically so speculation never triggers side-effecting URLs.
+/// Safe GET route patterns and auto-excluded mutating/action route patterns
+/// collected from a compiled protocol's `<route>` tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MpaRoutePatterns {
+    /// Allowed non-mutating GET URLPattern `href_matches` globs.
+    pub allow: Vec<String>,
+    /// Auto-excluded mutating/action URLPattern `href_matches` globs emitted as
+    /// explicit negative conditions so broader parameterized/splat allow
+    /// patterns (e.g. `/contacts/*`) never speculate mutating routes
+    /// (e.g. `/contacts/add`, `/contacts/*/edit`).
+    pub exclude: Vec<String>,
+}
+
+/// Collect sorted, deduplicated safe GET route patterns AND auto-excluded
+/// mutating/action route patterns reachable from `entry_id`.
 #[must_use]
-pub fn collect_get_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> Vec<String> {
-    let mut patterns: BTreeSet<String> = BTreeSet::new();
+pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> MpaRoutePatterns {
+    let mut allow: BTreeSet<String> = BTreeSet::new();
+    let mut exclude: BTreeSet<String> = BTreeSet::new();
     let mut visited_records: HashSet<&str> = HashSet::new();
     let mut record_stack: Vec<&str> = vec![entry_id];
 
@@ -109,7 +120,7 @@ pub fn collect_get_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> V
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
                 Some(Fragment::Route(route)) => {
-                    collect_route_patterns_iterative(route, &mut patterns);
+                    collect_route_patterns_iterative(route, &mut allow, &mut exclude);
                 }
                 Some(Fragment::Component(comp)) => record_stack.push(&comp.fragment_id),
                 Some(Fragment::IfCond(ic)) => record_stack.push(&ic.fragment_id),
@@ -119,46 +130,45 @@ pub fn collect_get_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> V
         }
     }
 
-    patterns.into_iter().collect()
-}
-
-fn collect_route_patterns_iterative(root: &WebUIFragmentRoute, out: &mut BTreeSet<String>) {
-    let mut stack: Vec<(String, &WebUIFragmentRoute)> = vec![(String::new(), root)];
-    while let Some((prefix, route)) = stack.pop() {
-        let joined = join_route_path(&prefix, &route.path);
-        let is_mutating = !route.invalidates.is_empty() || path_looks_mutating(&joined);
-        if !is_mutating {
-            if let Some(pattern) = route_path_to_url_pattern(&joined) {
-                // Only add leaf routes or exact routes so a catch-all "/" shell
-                // does not silently match excluded child mutation routes.
-                if route.exact || route.children.is_empty() {
-                    out.insert(pattern);
-                }
-            }
-        }
-        for child in &route.children {
-            stack.push((joined.clone(), child));
-        }
+    MpaRoutePatterns {
+        allow: allow.into_iter().collect(),
+        exclude: exclude.into_iter().collect(),
     }
 }
 
-fn join_route_path(prefix: &str, segment: &str) -> String {
-    let p = prefix.trim_end_matches('/');
-    let s = segment.trim_start_matches('/');
-    if p.is_empty() && s.is_empty() {
-        "/".to_string()
-    } else if s.is_empty() {
-        if p.starts_with('/') {
-            p.to_string()
-        } else {
-            format!("/{p}")
+/// Collect sorted, deduplicated URLPattern `href_matches` globs for all
+/// declared non-mutating GET `<route>` definitions reachable from `entry_id`.
+///
+/// Routes with non-empty `invalidates` (mutation routes) or action-like path
+/// segments (`action`, `logout`, `signout`, `delete`, `edit`, `add`, `new`)
+/// are excluded automatically so speculation never triggers side-effecting URLs.
+#[must_use]
+pub fn collect_get_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> Vec<String> {
+    collect_mpa_route_patterns(protocol, entry_id).allow
+}
+
+fn collect_route_patterns_iterative(
+    root: &WebUIFragmentRoute,
+    allow: &mut BTreeSet<String>,
+    exclude: &mut BTreeSet<String>,
+) {
+    let mut stack: Vec<(String, bool, &WebUIFragmentRoute)> = vec![("/".to_string(), false, root)];
+    while let Some((prefix, parent_mutating, route)) = stack.pop() {
+        let joined = resolve_route_path_cow(&route.path, &prefix).into_owned();
+        let is_mutating =
+            parent_mutating || !route.invalidates.is_empty() || path_looks_mutating(&joined);
+        if let Some(pattern) = route_path_to_url_pattern(&joined) {
+            if is_mutating {
+                exclude.insert(pattern);
+            } else if route.exact || route.children.is_empty() {
+                // Only add leaf routes or exact routes so a catch-all "/" shell
+                // does not silently match excluded child mutation routes.
+                allow.insert(pattern);
+            }
         }
-    } else if p.is_empty() {
-        format!("/{s}")
-    } else if p.starts_with('/') {
-        format!("{p}/{s}")
-    } else {
-        format!("/{p}/{s}")
+        for child in &route.children {
+            stack.push((joined.clone(), is_mutating, child));
+        }
     }
 }
 
@@ -209,6 +219,19 @@ pub fn write_mpa_head_tags(
     config: &MpaNavigationConfig,
     nonce: Option<&str>,
 ) -> Result<()> {
+    write_mpa_head_tags_with_excludes(writer, patterns, &[], config, nonce)
+}
+
+/// Write CSP-nonced `<script type="speculationrules">` (combining explicit
+/// auto-excluded mutating route patterns and `config.exclude_patterns`) plus
+/// optional `<style>@view-transition{navigation:auto}</style>` directly to `writer`.
+pub fn write_mpa_head_tags_with_excludes(
+    writer: &mut dyn ResponseWriter,
+    patterns: &[String],
+    auto_excludes: &[String],
+    config: &MpaNavigationConfig,
+    nonce: Option<&str>,
+) -> Result<()> {
     if !patterns.is_empty() {
         writer.write("<script type=\"speculationrules\"")?;
         write_nonce_attr(writer, nonce)?;
@@ -219,10 +242,22 @@ pub fn write_mpa_head_tags(
         writer.write(
             "},{\"not\":{\"selector_matches\":\"[data-no-speculate], [rel~=nofollow], [download]\"}}",
         )?;
-        if !config.exclude_patterns.is_empty() {
-            writer.write(",{\"not\":{\"href_matches\":")?;
-            write_json_string_array(writer, &config.exclude_patterns)?;
-            writer.write("}}")?;
+        if !auto_excludes.is_empty() || !config.exclude_patterns.is_empty() {
+            let mut merged: BTreeSet<&str> = BTreeSet::new();
+            for pat in auto_excludes {
+                merged.insert(pat.as_str());
+            }
+            for pat in &config.exclude_patterns {
+                merged.insert(pat.as_str());
+            }
+            writer.write(",{\"not\":{\"href_matches\":[")?;
+            for (idx, item) in merged.into_iter().enumerate() {
+                if idx > 0 {
+                    writer.write(",")?;
+                }
+                write_script_safe_json_string(writer, item)?;
+            }
+            writer.write("]}}")?;
         }
         writer.write("]},\"eagerness\":\"")?;
         writer.write(config.eagerness.as_str())?;
@@ -345,6 +380,15 @@ mod tests {
                 route("contacts/:id/edit", true, vec!["contacts"], vec![]),
                 route("logout", true, vec![], vec![]),
                 route("save", true, vec!["items"], vec![]),
+                route(
+                    "account",
+                    false,
+                    vec![],
+                    vec![
+                        route("./profile", true, vec![], vec![]),
+                        route("/help", true, vec![], vec![]),
+                    ],
+                ),
             ],
         );
         let protocol = WebUIProtocol {
@@ -360,8 +404,41 @@ mod tests {
             ..Default::default()
         };
 
-        let patterns = collect_get_route_patterns(&protocol, "index.html");
-        assert_eq!(patterns, vec!["/", "/contacts", "/contacts/*"]);
+        let collected = collect_mpa_route_patterns(&protocol, "index.html");
+        assert_eq!(
+            collected.allow,
+            vec!["/", "/account/profile", "/contacts", "/contacts/*", "/help"]
+        );
+        assert_eq!(
+            collected.exclude,
+            vec!["/contacts/*/edit", "/contacts/add", "/logout", "/save"]
+        );
+
+        let mut buf = String::new();
+        struct StrWriter<'a>(&'a mut String);
+        impl ResponseWriter for StrWriter<'_> {
+            fn write(&mut self, content: &str) -> Result<()> {
+                self.0.push_str(content);
+                Ok(())
+            }
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        write_mpa_head_tags_with_excludes(
+            &mut StrWriter(&mut buf),
+            &collected.allow,
+            &collected.exclude,
+            &MpaNavigationConfig::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            buf.contains(
+                r#""not":{"href_matches":["/contacts/*/edit","/contacts/add","/logout","/save"]}"#
+            ),
+            "overlapping mutating routes must be emitted as negative href_matches: {buf}"
+        );
     }
 
     #[test]

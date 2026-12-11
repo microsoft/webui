@@ -46,10 +46,11 @@ pub use external_projection::{compile_projection, ExternalProjection, ExternalPr
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule};
 pub use prepared_build::{prepare_build, PreparedBuild};
 pub use runtime_features::{
-    derive_runtime_features, refine_runtime_features_for_source, runtime_defines, FEATURE_ALL,
-    FEATURE_CLIENT_MOUNT, FEATURE_CONDITIONS, FEATURE_CSS_LIGHT_LINK, FEATURE_CSS_MODULE,
-    FEATURE_CSS_SHADOW_LINK, FEATURE_CSS_STYLE, FEATURE_FOR, FEATURE_RAW_HTML,
-    FEATURE_RENDER_COMPLETION, FEATURE_STATIC_HOSTS, FEATURE_STREAMING,
+    derive_runtime_features, refine_runtime_features_for_source, runtime_defines,
+    source_may_create_client_elements, FEATURE_ALL, FEATURE_CLIENT_MOUNT, FEATURE_CONDITIONS,
+    FEATURE_CSS_LIGHT_LINK, FEATURE_CSS_MODULE, FEATURE_CSS_SHADOW_LINK, FEATURE_CSS_STYLE,
+    FEATURE_FOR, FEATURE_RAW_HTML, FEATURE_RENDER_COMPLETION, FEATURE_STATIC_HOSTS,
+    FEATURE_STREAMING,
 };
 pub use source_projection::FULL_STATE_WARNING;
 pub use webui_handler::lazy_packs::{
@@ -616,6 +617,7 @@ struct RawBuildOutput {
     /// Source modules selected by discovery for compiled client components.
     component_scripts: lazy_scripts::ComponentScripts,
     component_templates: Vec<ComponentTemplateArtifact>,
+    runtime_features: u32,
     warnings: Vec<Diagnostic>,
     fragment_count: usize,
     component_count: usize,
@@ -950,16 +952,53 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         &options.component_asset_roots,
         options.metafile,
     )?;
-    component_asset_graph.retain_entry_protocol(&mut protocol)?;
+
+    // Classify SSR-only / inert components and derive runtime features on the
+    // unpruned protocol BEFORE `retain_entry_protocol` strips asset-only closures,
+    // so external components shared with `--emit-component-assets` roots keep
+    // their root `h` and asset-only `<for>`/raw/Shadow CSS features stay enabled.
     let ssr_only_tags = webui_parser::compute_ssr_only_html_components(
         &protocol,
         &options.entry,
         &options.component_asset_roots,
         options.keep_client_templates,
     );
+    let has_streaming = protocol
+        .fragments
+        .values()
+        .any(|list| list.contains_boundary);
+    let scripted_tags: std::collections::HashSet<&str> = component_templates
+        .iter()
+        .filter(|artifact| artifact.is_scripted)
+        .map(|artifact| artifact.tag_name.as_str())
+        .collect();
+    let style_closures = &protocol.style_closures;
     for (tag, component) in &mut protocol.components {
         component.ssr_only_html = ssr_only_tags.contains(tag);
+        let style_closure_empty = style_closures.get(tag).is_none_or(|closure| {
+            closure.component_tags.is_empty() && closure.style_chunks.is_empty()
+        });
+        component.inert_ssr_only = !has_streaming
+            && component.ssr_only_html
+            && !scripted_tags.contains(tag.as_str())
+            && !component.uses_shadow_dom
+            && component.css.is_empty()
+            && component.css_href.is_empty()
+            && style_closure_empty
+            && component.hydration_mode == webui_protocol::StateProjectionMode::None as i32
+            && component.navigation_mode == Some(webui_protocol::StateProjectionMode::None as i32)
+            && runtime_features::is_inert_static_scriptless_json(&component.template_json);
     }
+    let mut derived_runtime_features = runtime_features::derive_runtime_features(
+        &protocol,
+        &component_templates,
+        !component_asset_graph.files.is_empty(),
+    );
+    if options.keep_client_templates {
+        derived_runtime_features |= runtime_features::FEATURE_CLIENT_MOUNT;
+    }
+
+    component_asset_graph.retain_entry_protocol(&mut protocol)?;
     let fragment_count = protocol
         .fragments
         .values()
@@ -975,6 +1014,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         asset_metafile,
         component_scripts,
         component_templates,
+        runtime_features: derived_runtime_features,
         warnings,
         fragment_count,
         component_count,

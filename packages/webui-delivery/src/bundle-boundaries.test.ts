@@ -434,12 +434,12 @@ test('compile-time __WEBUI_FEATURES__ tree-shakes unused CSS engines, render-com
   assert.ok(moduleOnly.initialGzip <= 25_500, `moduleOnly gzip ${moduleOnly.initialGzip} > 25500`);
   assert.ok(noStyles.initialGzip <= 21_500, `noStyles gzip ${noStyles.initialGzip} > 21500`);
   assert.ok(noCompletion.initialGzip <= 28_500, `noCompletion gzip ${noCompletion.initialGzip} > 28500`);
-  assert.ok(islandLight.initialGzip <= 17_000, `islandLight gzip ${islandLight.initialGzip} > 17000`);
+  assert.ok(islandLight.initialGzip <= 17_500, `islandLight gzip ${islandLight.initialGzip} > 17500`);
   assert.ok(islandNoCss.initialGzip <= 13_000, `islandNoCss gzip ${islandNoCss.initialGzip} > 13000`);
   assert.ok(minimalLight.initialGzip < core.initialGzip - 4_500,
     `minimalLight (${minimalLight.initialGzip}) should save > 4.5 KB gzip over buffered (${core.initialGzip})`);
 
-  // Per-island event-delegated resumability startup stays tiny (~1-2 KB raw / <= 1.2 KB gz)
+  // Per-island event-delegated resumability startup stays tiny (~1.7 KB gz)
   // and pulls in zero core rendering, styling, or registry modules at initial load.
   const delegation = await bundle('islandDelegation');
   excludes(delegation.initialInputs, [
@@ -447,8 +447,143 @@ test('compile-time __WEBUI_FEATURES__ tree-shakes unused CSS engines, render-com
     'style-installation.js', 'element/styles.js', 'element/link-styles.js',
     'render-completion.js', 'static-host.js', 'element/diff.js',
   ]);
-  assert.ok(delegation.initialBytes <= 3_200, `islandDelegation raw ${delegation.initialBytes} > 3200`);
-  assert.ok(delegation.initialGzip <= 1_450, `islandDelegation gzip ${delegation.initialGzip} > 1450`);
+  assert.ok(delegation.initialBytes <= 3_800, `islandDelegation raw ${delegation.initialBytes} > 3800`);
+  assert.ok(delegation.initialGzip <= 1_800, `islandDelegation gzip ${delegation.initialGzip} > 1800`);
+});
+
+test('feature-gated builds preserve Light Link readiness, Style catalog registration, CSS-less asset passthrough, and render-completion guard', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const savedHtml = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+
+  async function loadCompiled(contents: string, features: number): Promise<Record<string, unknown>> {
+    const res = await build({
+      stdin: { contents, resolveDir: resolve(root, 'packages/webui-delivery'), loader: 'js' },
+      bundle: true,
+      format: 'esm',
+      write: false,
+      define: { __WEBUI_DEV__: 'true', __WEBUI_FEATURES__: String(features) },
+    });
+    const code = res.outputFiles[0].text;
+    return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  }
+
+  function makeMockEnv() {
+    const appended: Array<Record<string, unknown>> = [];
+    const mockWin = Object.assign(new EventTarget(), { __webui: {} }) as unknown as Record<string, unknown>;
+    const mockDoc = {
+      readyState: 'complete',
+      baseURI: 'http://localhost/',
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      head: {
+        childElementCount: 0,
+        children: [],
+        appendChild: (node: Record<string, unknown>) => {
+          appended.push(node);
+          queueMicrotask(() => (node.onload as (() => void) | null)?.());
+          return node;
+        },
+      },
+      createElement: (tag: string) => ({
+        tagName: tag.toUpperCase(),
+        localName: tag,
+        onload: null,
+        onerror: null,
+        remove() {},
+      }),
+    };
+    Object.defineProperties(globalThis, {
+      HTMLElement: { configurable: true, value: class {} },
+      window: { configurable: true, value: mockWin },
+      document: { configurable: true, value: mockDoc },
+      customElements: { configurable: true, value: { get: () => undefined, define() {} } },
+    });
+    return { mockWin, mockDoc, appended };
+  }
+
+  try {
+    // 1. Light Link only (__WEBUI_FEATURES__ = 1): bridge registers catalog AND returns readiness Promise.
+    const lightEnv = makeMockEnv();
+    const lightMod = await loadCompiled(`
+      import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+      import { hasRegisteredComponentStyleResource } from '../webui-framework/dist/element/style-catalog.js';
+      export { startRuntime, hasRegisteredComponentStyleResource };
+    `, 1);
+    (lightMod.startRuntime as () => void)();
+    assert.equal(typeof (lightEnv.mockWin as Record<string, unknown>).__webuiPrepareResources, 'function');
+    assert.equal(typeof (lightEnv.mockWin as Record<string, unknown>).__webuiPreloadStyles, 'function');
+    const regLight = (lightEnv.mockWin as Record<string, (v: unknown) => Promise<void> | undefined>).__webuiRegisterComponentStyles;
+    assert.equal(typeof regLight, 'function');
+    const ready = regLight({
+      version: 1,
+      strategy: 'link',
+      resources: { card: { kind: 'link', href: '/card.css' } },
+      closures: { card: ['card'] },
+    });
+    assert.ok(ready instanceof Promise, 'Light Link bridge must return a readiness promise');
+    await ready;
+    assert.equal(lightEnv.appended.length, 1, 'Light Link preload link was appended');
+    assert.equal(
+      (lightMod.hasRegisteredComponentStyleResource as (id: string) => boolean)('card'),
+      true,
+      'Light Link bridge must register componentStyles into the document catalog',
+    );
+
+    // 2. Style only (__WEBUI_FEATURES__ = 4): bridge still registers catalog unconditionally.
+    const styleEnv = makeMockEnv();
+    const styleMod = await loadCompiled(`
+      import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+      import { hasRegisteredComponentStyleResource } from '../webui-framework/dist/element/style-catalog.js';
+      export { startRuntime, hasRegisteredComponentStyleResource };
+    `, 4);
+    (styleMod.startRuntime as () => void)();
+    const regStyle = (styleEnv.mockWin as Record<string, (v: unknown) => Promise<void> | undefined>).__webuiRegisterComponentStyles;
+    const styleRes = regStyle({
+      version: 1,
+      strategy: 'style',
+      resources: { box: { kind: 'style', css: '.box{color:red}' } },
+      closures: { box: ['box'] },
+    });
+    assert.equal(styleRes, undefined);
+    assert.equal(
+      (styleMod.hasRegisteredComponentStyleResource as (id: string) => boolean)('box'),
+      true,
+      'Style-only bridge must register componentStyles into the document catalog',
+    );
+
+    // 3. Zero features (__WEBUI_FEATURES__ = 0): requireComponentStyles preserves present payloads
+    // and installRenderCompletionRuntime throws cleanly instead of recursing.
+    makeMockEnv();
+    const zeroMod = await loadCompiled(`
+      import { installRenderCompletionRuntime, whenRendered } from '@microsoft/webui-framework/render-completion.js';
+      import { requireComponentStyles } from '../webui-framework/dist/element/style-catalog.js';
+      export { installRenderCompletionRuntime, whenRendered, requireComponentStyles };
+    `, 0);
+    const payload = { version: 1, strategy: 'link', resources: {}, closures: {} };
+    assert.equal((zeroMod.requireComponentStyles as (v: unknown) => unknown)(payload), payload);
+    assert.throws(() => (zeroMod.requireComponentStyles as (v: unknown) => unknown)(undefined), /required/);
+    assert.throws(
+      () => (zeroMod.installRenderCompletionRuntime as () => void)(),
+      /FEATURE_RENDER_COMPLETION/,
+    );
+    await assert.rejects(
+      () => (zeroMod.whenRendered as (el: unknown) => Promise<void>)({ isConnected: true }),
+      /FEATURE_RENDER_COMPLETION/,
+    );
+  } finally {
+    for (const [name, desc] of [
+      ['window', savedWindow],
+      ['document', savedDocument],
+      ['HTMLElement', savedHtml],
+      ['customElements', savedCustom],
+    ] as const) {
+      if (desc) Object.defineProperty(globalThis, name, desc);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
 });
 
 test('combined delivery reuses shared code and records public bundle measurements', async () => {

@@ -1260,6 +1260,7 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     pub(crate) body_inject: Option<&'protocol str>,
     /// Optional opt-in zero-JS MPA navigation preset emitted at `head_end`.
     pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
+    pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
     /// Host HTML resolved once per render from the reserved
     /// [`STATE_INJECT_KEY`] state namespace. Emitted after the built-in
     /// emissions at each structural boundary, and after the corresponding
@@ -2575,11 +2576,23 @@ fn emit_mpa_head_tags(
     context: &mut WebUIProcessContext<'_, '_, '_>,
     mpa: &MpaNavigationConfig,
 ) -> Result<()> {
-    let mut patterns = mpa::collect_get_route_patterns(context.protocol, context.entry_id);
-    if patterns.is_empty() {
-        patterns.push("/*".to_string());
+    if let Some(cached) = context.mpa_route_patterns {
+        return mpa::write_mpa_head_tags_with_excludes(
+            context.writer,
+            &cached.allow,
+            &cached.exclude,
+            mpa,
+            context.nonce,
+        );
     }
-    mpa::write_mpa_head_tags(context.writer, &patterns, mpa, context.nonce)
+    let collected = mpa::collect_mpa_route_patterns(context.protocol, context.entry_id);
+    mpa::write_mpa_head_tags_with_excludes(
+        context.writer,
+        &collected.allow,
+        &collected.exclude,
+        mpa,
+        context.nonce,
+    )
 }
 
 fn write_component_asset_styles(context: &mut WebUIProcessContext<'_, '_, '_>) -> Result<()> {
@@ -5105,6 +5118,9 @@ impl WebUIHandler {
             head_inject: options.head_inject.filter(|s| !s.is_empty()),
             body_inject: options.body_inject.filter(|s| !s.is_empty()),
             mpa_navigation: options.mpa_navigation,
+            mpa_route_patterns: options
+                .mpa_navigation
+                .and_then(|_| protocol.mpa_route_patterns(options.entry_id)),
             state_inject,
             head_end_emitted: false,
             body_start_emitted: false,
@@ -17773,14 +17789,68 @@ mod tests {
             "head: {head}"
         );
         assert!(
-            !head.contains("settings/save"),
-            "mutating route leaked: {head}"
+            head.contains(r#""not":{"href_matches":["/settings/save"]}"#),
+            "mutating route must be emitted as explicit negative href_matches: {head}"
         );
         assert!(
             head.contains(&format!(
                 r#"<style nonce="{nonce}">@view-transition{{navigation:auto}}</style>"#
             )),
             "head missing nonced view-transition: {head}"
+        );
+
+        // Cached Protocol::render path emits the exact same nonced tags without re-walking.
+        let indexed = Protocol::new(protocol);
+        let handler = WebUIHandler::new();
+        let mut cached_writer = TestWriter::new();
+        handler
+            .render(&indexed, &test_json!({}), &options, &mut cached_writer)
+            .unwrap();
+        assert_eq!(cached_writer.get_content(), html);
+
+        // A protocol declaring only mutating routes must NOT fall back to allow-all "/*".
+        let mut mutating_only = HashMap::new();
+        mutating_only.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    structural_fragment("head_end"),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                            webui_protocol::WebUIFragmentRoute {
+                                path: "/logout".into(),
+                                fragment_id: "logout-page".into(),
+                                exact: true,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw("</body></html>"),
+                ],
+            },
+        );
+        mutating_only.insert("logout-page".to_string(), FragmentList::default());
+        let mutating_proto = Protocol::new(WebUIProtocol::new(mutating_only));
+        let mut mutating_writer = TestWriter::new();
+        handler
+            .render(
+                &mutating_proto,
+                &test_json!({}),
+                &options,
+                &mut mutating_writer,
+            )
+            .unwrap();
+        let mutating_html = mutating_writer.get_content();
+        assert!(
+            !mutating_html.contains("speculationrules"),
+            "empty safe-route set must not emit allow-all speculationrules: {mutating_html}"
+        );
+        assert!(
+            mutating_html.contains("@view-transition{navigation:auto}"),
+            "view-transition style still emits when enabled: {mutating_html}"
         );
     }
 }

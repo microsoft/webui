@@ -446,11 +446,9 @@ fn to_kebab_case_attr(prop: &str) -> String {
         return out;
     }
     let mut out = String::with_capacity(prop.len() + 4);
-    for (idx, ch) in prop.chars().enumerate() {
+    for ch in prop.chars() {
         if ch.is_ascii_uppercase() {
-            if idx > 0 {
-                out.push('-');
-            }
+            out.push('-');
             out.push(ch.to_ascii_lowercase());
         } else {
             out.push(ch);

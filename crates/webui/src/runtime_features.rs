@@ -84,8 +84,16 @@ pub fn derive_runtime_features(
     let scan = scan_protocol(protocol);
     let has_lazy = !protocol.client_fragments.is_empty();
     let has_assets = has_component_assets || !protocol.component_asset_style_preloads.is_empty();
-    let needs_client_mount =
-        scan.has_for || scan.has_conditions || scan.has_routes || has_lazy || has_assets;
+    let has_preserved_client_template = protocol
+        .components
+        .values()
+        .any(|c| !c.template_json.is_empty() && !c.ssr_only_html);
+    let needs_client_mount = scan.has_for
+        || scan.has_conditions
+        || scan.has_routes
+        || has_lazy
+        || has_assets
+        || has_preserved_client_template;
 
     let mut mask = css_feature_bits(protocol, needs_client_mount);
     mask |= FEATURE_RENDER_COMPLETION;
@@ -109,27 +117,10 @@ pub fn derive_runtime_features(
         if component.is_scripted {
             return false;
         }
-        let is_inert_ssr_only = !scan.has_streaming
-            && protocol
-                .components
-                .get(&component.tag_name)
-                .is_some_and(|c| {
-                    c.ssr_only_html
-                        && !c.uses_shadow_dom
-                        && c.css.is_empty()
-                        && c.css_href.is_empty()
-                        && protocol
-                            .style_closures
-                            .get(&component.tag_name)
-                            .is_none_or(|closure| {
-                                closure.component_tags.is_empty() && closure.style_chunks.is_empty()
-                            })
-                        && c.hydration_mode == webui_protocol::StateProjectionMode::None as i32
-                        && c.navigation_mode
-                            == Some(webui_protocol::StateProjectionMode::None as i32)
-                        && is_inert_static_scriptless_json(&c.template_json)
-                });
-        !is_inert_ssr_only
+        !protocol
+            .components
+            .get(&component.tag_name)
+            .is_some_and(|c| c.inert_ssr_only)
     });
     if scan.has_routes || has_active_static_host {
         mask |= FEATURE_STATIC_HOSTS;
@@ -138,6 +129,15 @@ pub fn derive_runtime_features(
         mask |= FEATURE_RENDER_COMPLETION | FEATURE_CLIENT_MOUNT;
     }
     mask
+}
+
+/// Conservatively report whether authored browser scripts under `source_dir`
+/// may instantiate custom elements imperatively (`createElement` /
+/// `defineComponentAsset`), so callers like `webui app build` can preserve
+/// client template HTML (`keep_client_templates = true`) before compilation.
+#[must_use]
+pub fn source_may_create_client_elements(source_dir: &Path) -> bool {
+    scan_source_scripts(source_dir).is_none_or(|summary| summary.has_client_create)
 }
 
 /// Narrow a protocol-derived bitmask using bounded static inspection of authored
@@ -254,7 +254,7 @@ fn css_feature_bits(protocol: &WebUIProtocol, needs_client_mount: bool) -> u32 {
     bits
 }
 
-fn is_inert_static_scriptless_json(json: &str) -> bool {
+pub(crate) fn is_inert_static_scriptless_json(json: &str) -> bool {
     json.contains(r#""th":1"#)
         && !json.contains(r#""tx":"#)
         && !json.contains(r#""a":"#)
@@ -427,24 +427,124 @@ fn inspect_script_text(text: &str, summary: &mut SourceScanSummary) {
     scan_external_specifiers(text, summary);
 }
 
+fn is_known_safe_specifier(specifier: &str) -> bool {
+    specifier.starts_with('.')
+        || specifier.starts_with('/')
+        || specifier.starts_with('#')
+        || specifier.starts_with("@microsoft/webui-framework")
+        || specifier.starts_with("@microsoft/webui-delivery")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingModuleStmt {
+    None,
+    Import,
+    ExportReexport,
+}
+
 fn scan_external_specifiers(text: &str, summary: &mut SourceScanSummary) {
+    let mut state = PendingModuleStmt::None;
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if !trimmed.starts_with("import") && !trimmed.starts_with("export") {
+        if trimmed.starts_with("//") {
             continue;
         }
-        let Some(specifier) = extract_quoted_specifier(trimmed) else {
-            continue;
-        };
-        if specifier.starts_with('.')
-            || specifier.starts_with('/')
-            || specifier.starts_with("@microsoft/webui-framework")
-            || specifier.starts_with("@microsoft/webui-delivery")
-        {
-            continue;
+        // Check inline dynamic `import(...)` anywhere on the line.
+        if let Some(pos) = trimmed.find("import(") {
+            let valid_boundary = pos == 0
+                || !trimmed.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                    && trimmed.as_bytes()[pos - 1] != b'_'
+                    && trimmed.as_bytes()[pos - 1] != b'.';
+            if valid_boundary {
+                let after = &trimmed[pos + "import(".len()..];
+                if !extract_quoted_specifier(after).is_some_and(is_known_safe_specifier) {
+                    summary.has_unknown_external_import = true;
+                    return;
+                }
+            }
         }
+
+        if state == PendingModuleStmt::None {
+            if is_import_statement_start(trimmed) {
+                state = PendingModuleStmt::Import;
+            } else if is_export_reexport_start(trimmed) {
+                state = PendingModuleStmt::ExportReexport;
+            } else {
+                continue;
+            }
+        }
+
+        if let Some(specifier) = extract_module_specifier(trimmed, state) {
+            if !is_known_safe_specifier(specifier) {
+                summary.has_unknown_external_import = true;
+                return;
+            }
+            state = PendingModuleStmt::None;
+        } else if trimmed.contains(';') {
+            if state == PendingModuleStmt::Import {
+                // Unresolved `import` statement (e.g. non-literal or malformed): stay conservative.
+                summary.has_unknown_external_import = true;
+                return;
+            }
+            // Local `export { a, b };` without `from` is not an external import.
+            state = PendingModuleStmt::None;
+        }
+    }
+    if state != PendingModuleStmt::None {
+        // Unterminated import/re-export statement: stay conservative.
         summary.has_unknown_external_import = true;
     }
+}
+
+fn is_import_statement_start(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("import") else {
+        return false;
+    };
+    matches!(
+        rest.as_bytes().first(),
+        Some(b' ' | b'\t' | b'{' | b'*' | b'\'' | b'"')
+    )
+}
+
+fn is_export_reexport_start(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("export") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.starts_with('{') || rest.starts_with('*')
+}
+
+fn extract_module_specifier(line: &str, state: PendingModuleStmt) -> Option<&str> {
+    if let Some(idx) = find_from_keyword(line) {
+        return extract_quoted_specifier(&line[idx + 4..]);
+    }
+    // Side-effect import (`import 'pkg'` / `import "pkg"`) has no `from` keyword.
+    if state == PendingModuleStmt::Import {
+        if let Some(rest) = line.strip_prefix("import") {
+            let rest = rest.trim_start();
+            if rest.starts_with('\'') || rest.starts_with('"') {
+                return extract_quoted_specifier(rest);
+            }
+        }
+    }
+    None
+}
+
+fn find_from_keyword(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"from" {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let after_ok =
+                i + 4 == bytes.len() || matches!(bytes[i + 4], b' ' | b'\t' | b'\'' | b'"');
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_quoted_specifier(line: &str) -> Option<&str> {
@@ -624,6 +724,26 @@ mod tests {
         )?;
         let with_wait = refine_runtime_features_for_source(&protocol, base, dir.path());
         assert_ne!(with_wait & FEATURE_RENDER_COMPLETION, 0);
+
+        // Multiline external import must keep FEATURE_RENDER_COMPLETION conservatively.
+        let ext_dir = tempfile::tempdir()?;
+        fs::write(
+            ext_dir.path().join("index.ts"),
+            "import {\n  helper,\n} from 'third-party-pkg';\nexport const x = helper();\n",
+        )?;
+        let with_multiline_ext =
+            refine_runtime_features_for_source(&protocol, base, ext_dir.path());
+        assert_ne!(with_multiline_ext & FEATURE_RENDER_COMPLETION, 0);
+
+        // Multiline framework import + local export stays safe and drops render completion.
+        let safe_dir = tempfile::tempdir()?;
+        fs::write(
+            safe_dir.path().join("index.ts"),
+            "import {\n  startRuntime,\n} from '@microsoft/webui-framework/runtime.js';\nexport {\n  startRuntime,\n};\n",
+        )?;
+        let with_multiline_safe =
+            refine_runtime_features_for_source(&protocol, base, safe_dir.path());
+        assert_eq!(with_multiline_safe & FEATURE_RENDER_COMPLETION, 0);
         Ok(())
     }
 
@@ -637,6 +757,7 @@ mod tests {
                 css_href: "/my-banner.css".into(),
                 uses_shadow_dom: false,
                 ssr_only_html: true,
+                inert_ssr_only: false,
                 template_json: r#"{"v":8,"h":"<header>Banner</header>","th":1}"#.into(),
                 hydration_mode: webui_protocol::StateProjectionMode::None as i32,
                 navigation_mode: Some(webui_protocol::StateProjectionMode::None as i32),
@@ -672,12 +793,9 @@ mod tests {
 
         // When the inert scriptless Light DOM component has no CSS, FEATURE_STATIC_HOSTS drops too.
         let mut styleless = protocol.clone();
-        styleless
-            .components
-            .get_mut("my-banner")
-            .unwrap()
-            .css_href
-            .clear();
+        let banner = styleless.components.get_mut("my-banner").unwrap();
+        banner.css_href.clear();
+        banner.inert_ssr_only = true;
         let styleless_features = derive_runtime_features(&styleless, &components, false);
         assert_eq!(
             styleless_features

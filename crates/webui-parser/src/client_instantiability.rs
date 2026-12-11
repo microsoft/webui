@@ -7,6 +7,9 @@
 //! mount a fresh instance of it after initial SSR:
 //! - Referenced inside any `<for>` body (directly or transitively).
 //! - Referenced inside any `<if>` body, eager or `<if lazy>` (directly or transitively).
+//! - Owns top-level `<for>` or `<if>` structural blocks in its own root
+//!   template (or is transitively reachable from such an owner), because
+//!   reconnecting after `$destroy()` clears DOM and remounts from root `h`.
 //! - Referenced inside any `<route>` (`fragment_id`, `content_fragment_id`,
 //!   `pending_component`, `error_component`, nested `children`, `keep_alive`),
 //!   directly or transitively.
@@ -36,16 +39,29 @@ pub fn compute_client_instantiable_components(
     let mut seeds: Vec<&str> = Vec::new();
     let mut dynamic_records: Vec<&str> = Vec::new();
 
-    for list in protocol.fragments.values() {
+    for (record_id, list) in &protocol.fragments {
+        let mut owns_structural_block = false;
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
-                Some(Fragment::ForLoop(fl)) => dynamic_records.push(&fl.fragment_id),
-                Some(Fragment::IfCond(ic)) => dynamic_records.push(&ic.fragment_id),
+                Some(Fragment::ForLoop(fl)) => {
+                    owns_structural_block = true;
+                    dynamic_records.push(&fl.fragment_id);
+                }
+                Some(Fragment::IfCond(ic)) => {
+                    owns_structural_block = true;
+                    dynamic_records.push(&ic.fragment_id);
+                }
                 Some(Fragment::Route(route)) => {
                     collect_route_seeds(route, &mut seeds, &mut dynamic_records);
                 }
                 _ => {}
             }
+        }
+        // A component owning top-level `<if>` or `<for>` blocks clears and
+        // remounts from root `h` on reconnect after teardown (`remountStructuralTemplate`),
+        // so both it and its statically nested descendants must retain root `h`.
+        if owns_structural_block && protocol.components.contains_key(record_id.as_str()) {
+            seeds.push(record_id.as_str());
         }
     }
 
@@ -316,7 +332,7 @@ mod tests {
                 "index.html".into(),
                 FragmentList {
                     contains_boundary: false,
-                    fragments: vec![comp_frag("app-shell")],
+                    fragments: vec![comp_frag("static-header"), comp_frag("app-shell")],
                 },
             ),
             (
@@ -324,7 +340,7 @@ mod tests {
                 FragmentList {
                     contains_boundary: false,
                     fragments: vec![
-                        comp_frag("static-header"),
+                        comp_frag("shell-banner"),
                         WebUIFragment {
                             fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
                                 item: "item".into(),
@@ -345,6 +361,13 @@ mod tests {
             ),
             (
                 "static-header".into(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![],
+                },
+            ),
+            (
+                "shell-banner".into(),
                 FragmentList {
                     contains_boundary: false,
                     fragments: vec![],
@@ -389,6 +412,7 @@ mod tests {
         for tag in [
             "app-shell",
             "static-header",
+            "shell-banner",
             "row-card",
             "row-badge",
             "alert-banner",
@@ -404,8 +428,12 @@ mod tests {
         }
 
         let ssr_only = compute_ssr_only_html_components(&protocol, "index.html", &[], false);
-        assert!(ssr_only.contains("app-shell"));
+        // Non-structural top-level component is SSR-only.
         assert!(ssr_only.contains("static-header"));
+        // Structural-block owner (`app-shell` owns <for>/<if>) and its descendants
+        // retain root `h` so reconnect after $destroy() can remount cleanly.
+        assert!(!ssr_only.contains("app-shell"));
+        assert!(!ssr_only.contains("shell-banner"));
         assert!(!ssr_only.contains("row-card"));
         assert!(!ssr_only.contains("row-badge"));
         assert!(!ssr_only.contains("alert-banner"));

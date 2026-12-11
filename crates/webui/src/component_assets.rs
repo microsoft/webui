@@ -135,9 +135,16 @@ pub fn render_component_assets(
     emit_metafile: bool,
 ) -> Result<ComponentAssetGraph, WebUIError> {
     let (mut graph, metafile) = render_graph(protocol, entry, roots, emit_metafile)?;
-    let features = crate::runtime_features::derive_runtime_features(protocol, &[], true);
     graph.metafile = metafile
-        .map(|metafile| metafile::render_metafile(Some(&metafile), &[], &[], features))
+        .map(|metafile| {
+            // Component-asset-only builds lack ComponentTemplateArtifact
+            // script metadata; keep FEATURE_STATIC_HOSTS set conservatively so
+            // scriptless asset roots registered via registerTemplateData still
+            // receive dormant host definitions.
+            let features = crate::runtime_features::derive_runtime_features(protocol, &[], true)
+                | crate::runtime_features::FEATURE_STATIC_HOSTS;
+            metafile::render_metafile(Some(&metafile), &[], &[], features)
+        })
         .transpose()?;
     Ok(graph)
 }

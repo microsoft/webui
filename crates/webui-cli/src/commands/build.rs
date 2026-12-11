@@ -48,11 +48,6 @@ pub struct BuildArgs {
     /// Missing unresolved CSS tokens fail the build.
     #[arg(long)]
     pub theme: Option<String>,
-
-    /// Preserve root `TemplateMeta.h` static HTML in initial `#webui-data` and
-    /// streaming checkpoints even for components proven SSR-only.
-    #[arg(long)]
-    pub keep_client_templates: bool,
 }
 
 /// Resolve the `--out` argument into `(output_directory, protocol_filename)`.
@@ -227,7 +222,6 @@ fn run(args: &BuildArgs) -> Result<()> {
     build_options.component_asset_roots = args.emit_component_assets.clone();
     build_options.metafile = metafile.is_some();
     build_options.modules_out = Some(modules_out.to_path_buf());
-    build_options.keep_client_templates = args.keep_client_templates;
     build_options.theme = args
         .theme
         .as_deref()
@@ -378,13 +372,13 @@ pub fn build(app: &std::path::Path, out: &std::path::Path, entry: &str) -> Resul
             legal_comments: LegalComments::Inline,
 
             minify: false,
+            keep_client_templates: false,
         },
         out: out.to_path_buf(),
         emit_component_assets: Vec::new(),
         modules_out: None,
         metafile: None,
         theme: None,
-        keep_client_templates: false,
     })
 }
 
@@ -469,13 +463,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -501,13 +495,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out.to_path_buf(),
             emit_component_assets: Vec::new(),
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         }
     }
 
@@ -583,13 +577,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string()],
             modules_out: Some(asset_dir.path().to_path_buf()),
             metafile: Some(out_dir.path().join("component-assets.meta.json")),
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -660,13 +654,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["component-mail-card".to_string()],
             modules_out: Some(asset_dir.path().to_path_buf()),
             metafile: Some(metafile.clone()),
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -714,13 +708,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string(), "mail-thread".to_string()],
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         });
 
         assert!(result.is_err());
@@ -753,13 +747,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["lazy-panel".to_string()],
             modules_out: None,
             metafile: Some(collision.clone()),
             theme: None,
-            keep_client_templates: false,
         });
 
         assert!(result.is_err());
@@ -799,13 +793,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: linked_out,
             emit_component_assets: vec!["lazy-panel".to_string()],
             modules_out: None,
             metafile: Some(real_out.join("protocol.bin")),
             theme: None,
-            keep_client_templates: false,
         });
 
         assert!(result.is_err());
@@ -845,13 +839,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: linked.join(".."),
             emit_component_assets: vec!["lazy-panel".to_string()],
             modules_out: None,
             metafile: Some(target.join("protocol.bin")),
             theme: None,
-            keep_client_templates: false,
         });
 
         assert!(result.is_err());
@@ -890,13 +884,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out,
             emit_component_assets: vec!["lazy-panel".to_string()],
             modules_out: None,
             metafile: Some(metafile_alias),
             theme: None,
-            keep_client_templates: false,
         });
 
         assert!(result.is_err());
@@ -933,13 +927,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out,
             emit_component_assets: vec!["lazy-panel".to_string()],
             modules_out: None,
             metafile: Some(metafile),
             theme: None,
-            keep_client_templates: false,
         });
 
         assert!(result.is_err());
@@ -967,13 +961,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
             modules_out: None,
             metafile: Some(out_dir.path().join("meta.json")),
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -1003,13 +997,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out.to_path_buf(),
             emit_component_assets: Vec::new(),
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         }
     }
 
@@ -1184,13 +1178,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["fast-card".to_string()],
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         });
 
         let error = result.unwrap_err();
@@ -1224,13 +1218,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string()],
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -1354,13 +1348,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -1430,13 +1424,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -1511,13 +1505,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -1578,6 +1572,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1590,7 +1585,6 @@ mod tests {
                     .to_string_lossy()
                     .to_string(),
             ),
-            keep_client_templates: false,
         });
 
         let err = result.expect_err("missing theme token must fail");
@@ -1629,13 +1623,13 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: custom_path.clone(),
             emit_component_assets: Vec::new(),
             modules_out: None,
             metafile: None,
             theme: None,
-            keep_client_templates: false,
         })
         .unwrap();
 
@@ -1723,13 +1717,13 @@ mod tests {
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
                 minify: true,
+                keep_client_templates: false,
             },
             out: link_out.path().to_path_buf(),
             emit_component_assets: Vec::new(),
             metafile: None,
             modules_out: None,
             theme: None,
-            keep_client_templates: false,
         };
         execute(&link_args).unwrap();
 
@@ -1775,13 +1769,13 @@ mod tests {
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::None,
                 minify: true,
+                keep_client_templates: false,
             },
             out: style_out.path().to_path_buf(),
             emit_component_assets: Vec::new(),
             metafile: None,
             modules_out: None,
             theme: None,
-            keep_client_templates: false,
         };
         execute(&style_args).unwrap();
         let style_proto =
@@ -1809,13 +1803,13 @@ mod tests {
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::None,
                 minify: true,
+                keep_client_templates: false,
             },
             out: module_out.path().to_path_buf(),
             emit_component_assets: Vec::new(),
             metafile: None,
             modules_out: None,
             theme: None,
-            keep_client_templates: false,
         };
         execute(&module_args).unwrap();
         let module_proto = WebUIProtocol::from_protobuf(

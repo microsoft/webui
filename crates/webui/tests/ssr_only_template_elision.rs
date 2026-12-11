@@ -58,6 +58,7 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
 ) -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
+    fs::create_dir_all(root.join("hero-header"))?;
     fs::create_dir_all(root.join("page-shell"))?;
     fs::create_dir_all(root.join("row-card"))?;
     fs::create_dir_all(root.join("route-detail"))?;
@@ -65,16 +66,20 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
     fs::write(
         root.join("index.html"),
         "<!doctype html><html><body>\
+         <hero-header title=\"{{title}}\"></hero-header>\
          <page-shell></page-shell>\
          <route path=\"/detail\" component=\"route-detail\"></route>\
          </body></html>",
     )?;
     fs::write(
-        root.join("page-shell/page-shell.html"),
-        "<main class=\"shell-banner\"><h1>{{title}}</h1>\
+        root.join("hero-header/hero-header.html"),
+        "<header class=\"shell-banner\"><h1>{{title}}</h1>\
          <p>Static marketing copy that should never duplicate in #webui-data.</p>\
-         <for each=\"item in items\"><row-card name=\"{{item.name}}\"></row-card></for>\
-         </main>",
+         </header>",
+    )?;
+    fs::write(
+        root.join("page-shell/page-shell.html"),
+        "<main><for each=\"item in items\"><row-card name=\"{{item.name}}\"></row-card></for></main>",
     )?;
     fs::write(
         root.join("row-card/row-card.html"),
@@ -94,8 +99,12 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
 
     // Build-time classification:
     assert!(
-        built.protocol.components["page-shell"].ssr_only_html,
-        "top-level static SSR shell must be proven SSR-only"
+        built.protocol.components["hero-header"].ssr_only_html,
+        "non-structural top-level SSR component must be proven SSR-only"
+    );
+    assert!(
+        !built.protocol.components["page-shell"].ssr_only_html,
+        "structural-block owner (<for>) must keep root h for reconnect remounts"
     );
     assert!(
         !built.protocol.components["row-card"].ssr_only_html,
@@ -107,16 +116,16 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
     );
 
     // Protocol.bin still retains full `h` for partial navigation / tooling.
-    let proto_shell: serde_json::Value =
-        serde_json::from_str(&built.protocol.components["page-shell"].template_json)?;
+    let proto_hero: serde_json::Value =
+        serde_json::from_str(&built.protocol.components["hero-header"].template_json)?;
     assert!(
-        proto_shell["h"]
+        proto_hero["h"]
             .as_str()
             .is_some_and(|h| h.contains("Static marketing copy")),
         "protocol.bin must keep full template HTML"
     );
 
-    // Initial buffered SSR `#webui-data` elides `page-shell.h`, keeps nested block `b[0].h`
+    // Initial buffered SSR `#webui-data` elides `hero-header.h`, keeps structural owner `page-shell.h`
     // and keeps `row-card.h` intact.
     let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
@@ -126,13 +135,13 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
     });
     let html = render_html(&handler, &protocol, &state)?;
     let data = extract_webui_data(&html)?;
-    assert_eq!(data["templates"]["page-shell"]["h"], "");
-    assert_eq!(data["templates"]["page-shell"]["se"], 1);
+    assert_eq!(data["templates"]["hero-header"]["h"], "");
+    assert_eq!(data["templates"]["hero-header"]["se"], 1);
     assert!(
-        data["templates"]["page-shell"]["b"][0]["h"]
+        data["templates"]["page-shell"]["h"]
             .as_str()
-            .is_some_and(|h| h.contains("row-card")),
-        "nested <for> block HTML inside SSR-only shell must be preserved"
+            .is_some_and(|h| h.contains("<main>")),
+        "structural <for> owner must retain root h for reconnects"
     );
     assert!(
         data["templates"]["row-card"]["h"]
@@ -141,7 +150,7 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
         "client-instantiable <row-card> must keep full h"
     );
 
-    // Explicit opt-out (`keep_client_templates: true`) keeps root `h` in initial SSR.
+    // Explicit opt-out (`keep_client_templates: true`) keeps root `h` AND enables FEATURE_CLIENT_MOUNT.
     let kept = build(BuildOptions {
         app_dir: root.to_path_buf(),
         entry: "index.html".into(),
@@ -149,22 +158,83 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
         keep_client_templates: true,
         ..Default::default()
     })?;
-    assert!(!kept.protocol.components["page-shell"].ssr_only_html);
+    assert!(!kept.protocol.components["hero-header"].ssr_only_html);
+    assert_ne!(kept.runtime_features & webui::FEATURE_CLIENT_MOUNT, 0);
     let kept_protocol = Protocol::from_protobuf(&kept.protocol_bytes)?;
     let kept_html = render_html(&handler, &kept_protocol, &state)?;
     let kept_data = extract_webui_data(&kept_html)?;
     assert!(
-        kept_data["templates"]["page-shell"]["h"]
+        kept_data["templates"]["hero-header"]["h"]
             .as_str()
             .is_some_and(|h| h.contains("Static marketing copy")),
         "--keep-client-templates opt-out must retain root h"
     );
-    assert!(kept_data["templates"]["page-shell"].get("se").is_none());
+    assert!(kept_data["templates"]["hero-header"].get("se").is_none());
     assert!(
         html.len() < kept_html.len(),
         "elided SSR HTML ({}) must be smaller than kept HTML ({})",
         html.len(),
         kept_html.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn component_asset_root_sharing_static_entry_component_keeps_external_template_and_asset_features(
+) -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("shared-badge"))?;
+    fs::create_dir_all(root.join("deferred-dialog"))?;
+
+    fs::write(
+        root.join("index.html"),
+        "<!doctype html><html><body><shared-badge></shared-badge></body></html>",
+    )?;
+    fs::write(
+        root.join("shared-badge/shared-badge.html"),
+        "<span class=\"badge\">Shared</span>",
+    )?;
+    fs::write(
+        root.join("deferred-dialog/deferred-dialog.html"),
+        "<section><shared-badge></shared-badge>\
+         <for each=\"x in items\"><p>{{x}}</p></for></section>",
+    )?;
+
+    let built = build(BuildOptions {
+        app_dir: root.to_path_buf(),
+        entry: "index.html".into(),
+        plugin: Some(Plugin::WebUI),
+        dom: webui::DomStrategy::Light,
+        component_asset_roots: vec!["deferred-dialog".into()],
+        ..Default::default()
+    })?;
+
+    // Shared external component must NOT be marked ssr_only_html or inert_ssr_only
+    // because deferred-dialog instantiates it client-side via externalComponents.
+    let shared = &built.protocol.components["shared-badge"];
+    assert!(
+        !shared.ssr_only_html,
+        "shared external asset dep must keep root h"
+    );
+    assert!(
+        !shared.inert_ssr_only,
+        "shared external asset dep must not be dropped from #webui-data"
+    );
+
+    // Asset-only `<for>` must be captured in runtime_features before entry pruning.
+    assert_ne!(built.runtime_features & webui::FEATURE_FOR, 0);
+    assert_ne!(built.runtime_features & webui::FEATURE_CLIENT_MOUNT, 0);
+
+    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let html = render_html(&handler, &protocol, &serde_json::json!({}))?;
+    let data = extract_webui_data(&html)?;
+    assert!(
+        data["templates"]["shared-badge"]["h"]
+            .as_str()
+            .is_some_and(|h| h.contains("Shared")),
+        "external component must keep full h in entry #webui-data.templates: {data}"
     );
     Ok(())
 }

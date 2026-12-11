@@ -14,6 +14,7 @@ import { resolveAsset } from '../asset-base.js';
 import {
   catalogFor,
   resolveInlineStyle,
+  type ComponentStyles,
   type ComponentStyleResource,
   type DocumentCatalog,
 } from './style-catalog.js';
@@ -103,7 +104,78 @@ function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCat
   };
 }
 
-/** Open the normal document installer for a routed Link build. */
+/** Create a `<link rel="preload" as="style">` element. */
+export function createPreloadLink(
+  href: string,
+  priority?: RequestPriority,
+): HTMLLinkElement {
+  const link = document.createElement('link');
+  link.rel = 'preload';
+  link.as = 'style';
+  link.href = href;
+  if (priority) link.fetchPriority = priority;
+  return link;
+}
+
+/** Append a preload `<link>` to `document.head` and settle on load (`0`), error (`1`), timeout (`2`), or throw. */
+export function awaitPreloadLink<T>(
+  link: HTMLLinkElement,
+  finish: (status: number | string) => T,
+  timeoutMs = 3_000,
+): Promise<T> {
+  return new Promise(resolve => {
+    let settled = false;
+    const done = (status: number | string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      link.onload = link.onerror = null;
+      resolve(finish(status));
+    };
+    const timer = setTimeout(() => done(2), timeoutMs);
+    link.onload = () => done(0);
+    link.onerror = () => done(1);
+    try {
+      document.head.appendChild(link);
+    } catch (error) {
+      done(error instanceof Error ? error.message : String(error));
+    }
+  });
+}
+
+/** Collect deduplicated Link hrefs for a list of style closure roots. */
+export function collectRootLinkHrefs(
+  roots: readonly string[],
+  owner: Document = document,
+): string[] | undefined {
+  const { closures, resources } = catalogFor(owner);
+  let hrefs: Set<string> | undefined;
+  for (const root of roots) {
+    const closure = closures.get(root);
+    if (closure) {
+      for (const id of closure) {
+        const resource = resources.get(id);
+        if (resource?.kind === 'link') (hrefs ??= new Set()).add(resource.href);
+      }
+    }
+  }
+  return hrefs && [...hrefs];
+}
+
+/** Collect deduplicated Link hrefs for non-resident entries in a registered catalog. */
+export function collectStyleLinkHrefs(
+  styles: ComponentStyles,
+  resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
+): string[] | undefined {
+  if (styles.strategy !== 'link') return undefined;
+  const installed = resident?.();
+  let hrefs: Set<string> | undefined;
+  for (const id in styles.resources) {
+    const resource = styles.resources[id];
+    if (resource.kind === 'link' && !installed?.has(id)) (hrefs ??= new Set()).add(resource.href);
+  }
+  return hrefs && [...hrefs];
+}
 export function documentLinks(doc: Document, refresh = false): DocumentLinks {
   const catalog = catalogFor(doc);
   const state = targetStyleState(doc, catalog);
@@ -150,7 +222,7 @@ export function styleGlobal(owner: Document): WebUIStyleGlobal | undefined {
 /** Read the owning document's configured CSP nonce for dynamic resources. */
 export function readNonce(owner: Document): string {
   return styleGlobal(owner)?.nonce ||
-    owner.querySelector<HTMLMetaElement>('meta[name="webui-nonce"]')?.content ||
+    owner.querySelector?.<HTMLMetaElement>('meta[name="webui-nonce"]')?.content ||
     '';
 }
 

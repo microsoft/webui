@@ -31,7 +31,13 @@ import {
 } from '../template-content.js';
 import type { TemplateBlockMeta, TemplateMeta } from '../template-types.js';
 import type { ComponentStyles } from './styles.js';
-import { catalogFor } from './style-catalog.js';
+import {
+  awaitPreloadLink,
+  collectRootLinkHrefs,
+  collectStyleLinkHrefs,
+  createNonced,
+  createPreloadLink,
+} from './style-common.js';
 import { resolveAsset } from '../asset-base.js';
 import { speculativeTemplates, waitForLoad } from '../speculation.js';
 
@@ -114,17 +120,8 @@ export function prepareComponentStyleRoots(
   roots: readonly string[],
   priority?: RequestPriority,
 ): Promise<void> | undefined {
-  const catalog = catalogFor(document);
-  let hrefs: Set<string> | undefined;
-  for (let i = 0; i < roots.length; i++) {
-    const closure = catalog.closures.get(roots[i]);
-    if (!closure) continue;
-    for (let j = 0; j < closure.length; j++) {
-      const resource = catalog.resources.get(closure[j]);
-      if (resource?.kind === 'link') (hrefs ??= new Set()).add(resource.href);
-    }
-  }
-  return hrefs ? preloadComponentAssetStyles([...hrefs], priority) : undefined;
+  const hrefs = collectRootLinkHrefs(roots);
+  return hrefs ? preloadComponentAssetStyles(hrefs, priority) : undefined;
 }
 const NO_LINK_STYLE_STATE: TemplateLinkStyleState = {
   d: NO_DESCRIPTORS,
@@ -206,14 +203,8 @@ export function prepareComponentStyleLinks(
   styles: ComponentStyles,
   resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
 ): Promise<void> | undefined {
-  if (styles.strategy !== 'link') return undefined;
-  const installed = resident?.();
-  let hrefs: Set<string> | undefined;
-  for (const id in styles.resources) {
-    const resource = styles.resources[id];
-    if (resource.kind === 'link' && !installed?.has(id)) (hrefs ??= new Set()).add(resource.href);
-  }
-  return hrefs ? preloadComponentAssetStyles([...hrefs]) : undefined;
+  const hrefs = collectStyleLinkHrefs(styles, resident);
+  return hrefs ? preloadComponentAssetStyles(hrefs) : undefined;
 }
 
 /**
@@ -797,12 +788,8 @@ function createStylesheetPreload(
   descriptor?: TemplateStylesheetDescriptor,
   priority?: RequestPriority,
 ): HTMLLinkElement {
-  const preload = document.createElement('link');
-  preload.rel = 'preload';
-  preload.as = 'style';
-  preload.href = href;
   // Speculative preloads must not compete with the page's own requests.
-  if (priority === 'low') preload.fetchPriority = priority;
+  const preload = createPreloadLink(href, priority === 'low' ? priority : undefined);
   if (descriptor?.co !== null && descriptor?.co !== undefined) {
     preload.crossOrigin = descriptor.co;
   }
@@ -817,27 +804,13 @@ function waitForStylesheetPreload(
   preload: HTMLLinkElement,
   href: string,
 ): Promise<LinkStyleFailure | undefined> {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = (reason?: string): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      preload.onload = null;
-      preload.onerror = null;
-      resolve(reason ? { href, r: reason } : undefined);
-    };
-    const timeout = setTimeout(() => {
-      finish('preload timeout');
-    }, STYLESHEET_PREPARATION_TIMEOUT_MS);
-    preload.onload = () => finish();
-    preload.onerror = () => finish('preload failed');
-    try {
-      document.head.appendChild(preload);
-    } catch (error) {
-      finish(error instanceof Error ? error.message : String(error));
-    }
-  });
+  return awaitPreloadLink(
+    preload,
+    status => status
+      ? { href, r: typeof status === 'string' ? status : status === 2 ? 'preload timeout' : 'preload failed' }
+      : undefined,
+    STYLESHEET_PREPARATION_TIMEOUT_MS,
+  );
 }
 
 function trackStylesheetPreload(
@@ -1169,9 +1142,7 @@ function hasAuthorStyle(
 }
 
 function installGuard(host: HTMLElement, root: ShadowRoot): InstalledGuard {
-  const style = document.createElement('style');
-  const nonce = window.__webui?.nonce;
-  if (typeof nonce === 'string' && nonce) style.nonce = nonce;
+  const style = createNonced(document, 'style');
   style.textContent = GUARD_CSS;
   root.prepend(style);
   let effective = false;

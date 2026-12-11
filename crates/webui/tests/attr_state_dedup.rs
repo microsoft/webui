@@ -39,7 +39,7 @@ fn extract_webui_data(html: &str) -> Result<serde_json::Value, Box<dyn std::erro
 }
 
 #[test]
-fn always_passed_attr_keys_are_omitted_from_initial_state_while_observable_boolean_and_navigation_keys_stay(
+fn always_passed_attr_keys_are_omitted_from_initial_state_while_nullable_dynamic_observable_boolean_and_navigation_keys_stay(
 ) -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -48,12 +48,14 @@ fn always_passed_attr_keys_are_omitted_from_initial_state_while_observable_boole
     fs::write(
         root.join("index.html"),
         "<!doctype html><html><body>\
-         <hero-card heading=\"{{heading}}\" cta-href=\"{{ctaHref}}\" ?featured=\"{{featured}}\"></hero-card>\
+         <hero-card heading=\"Static Enterprise Hero\" cta-href=\"/enterprise/{{slug}}?ref=hero-banner\" \
+         subtitle=\"{{subtitle}}\" ?featured=\"{{featured}}\"></hero-card>\
          </body></html>",
     )?;
     fs::write(
         root.join("hero-card/hero-card.html"),
-        "<article><h1>{{heading}}</h1><a href=\"{{ctaHref}}\">{{summary}}</a><span>{{featured}}</span></article>",
+        "<article><h1>{{heading}}</h1><a href=\"{{ctaHref}}\">{{summary}}</a>\
+         <p>{{subtitle}}</p><span>{{featured}}</span></article>",
     )?;
     fs::write(
         root.join("hero-card/hero-card.ts"),
@@ -61,6 +63,7 @@ fn always_passed_attr_keys_are_omitted_from_initial_state_while_observable_boole
          export class HeroCard extends WebUIElement {\n\
            @attr heading = '';\n\
            @attr({ attribute: 'cta-href' }) ctaHref = '/';\n\
+           @attr subtitle: string | null = 'fallback';\n\
            @attr({ mode: 'boolean' }) featured = false;\n\
            @observable summary = '';\n\
          }\n\
@@ -75,20 +78,22 @@ fn always_passed_attr_keys_are_omitted_from_initial_state_while_observable_boole
     })?;
 
     let comp = &built.protocol.components["hero-card"];
-    // `heading` and `ctaHref` are always passed via HTML attributes -> omitted from hydration_keys.
-    // `featured` (boolean @attr) and `summary` (@observable) stay in hydration_keys.
-    assert_eq!(comp.hydration_keys, vec!["featured", "summary"]);
+    // `heading` (static literal) and `ctaHref` (mixed template) always serialize -> omitted from hydration_keys.
+    // `subtitle` (bare dynamic `{{subtitle}}`, omitted when null), `featured` (boolean), and `summary` (@observable) stay.
+    assert_eq!(comp.hydration_keys, vec!["featured", "subtitle", "summary"]);
     // Navigation keys remain complete for partial navigation.
     assert_eq!(
         comp.navigation_keys,
-        vec!["ctaHref", "featured", "heading", "summary"]
+        vec!["ctaHref", "featured", "heading", "subtitle", "summary"]
     );
 
     let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let state = serde_json::json!({
-        "heading": "A very long SSR hero heading that should live only in the HTML attribute",
-        "ctaHref": "/enterprise/pricing?ref=hero-banner",
+        "heading": "State heading that must not duplicate static attribute",
+        "ctaHref": "/ignored-when-attr-serialized",
+        "slug": "pricing",
+        "subtitle": null,
         "featured": true,
         "summary": "Observable body copy",
     });
@@ -102,22 +107,23 @@ fn always_passed_attr_keys_are_omitted_from_initial_state_while_observable_boole
     let data = extract_webui_data(&writer.0)?;
     assert!(
         data["state"].get("heading").is_none(),
-        "attribute-reflected heading must not duplicate in #webui-data.state: {}",
+        "static reflected heading must not duplicate in #webui-data.state: {}",
         data["state"]
     );
     assert!(
         data["state"].get("ctaHref").is_none(),
-        "attribute-reflected ctaHref must not duplicate in #webui-data.state: {}",
+        "template-serialized ctaHref must not duplicate in #webui-data.state: {}",
         data["state"]
     );
+    // Null bare-dynamic subtitle is preserved in state because the handler omitted the HTML attribute.
+    assert_eq!(data["state"]["subtitle"], serde_json::Value::Null);
     assert_eq!(data["state"]["featured"], true);
     assert_eq!(data["state"]["summary"], "Observable body copy");
-    // Host element carries the reflected attributes in SSR HTML.
-    assert!(writer.0.contains(
-        r#"heading="A very long SSR hero heading that should live only in the HTML attribute""#
-    ));
+    assert!(writer.0.contains(r#"heading="Static Enterprise Hero""#));
     assert!(
-        writer.0.contains("cta-href=\"") && writer.0.contains("hero-banner"),
+        writer.0.contains("cta-href=\"")
+            && writer.0.contains("enterprise")
+            && writer.0.contains("pricing?ref=hero-banner"),
         "expected reflected cta-href attribute in SSR HTML: {}",
         writer.0
     );
@@ -133,7 +139,7 @@ fn pure_attr_component_omits_webui_data_state_object_completely() -> TestResult 
     fs::write(
         root.join("index.html"),
         "<!doctype html><html><body>\
-         <stat-pill label=\"{{label}}\" value=\"{{value}}\"></stat-pill>\
+         <stat-pill label=\"Throughput\" value=\"{{rate}} GiB/s\"></stat-pill>\
          </body></html>",
     )?;
     fs::write(
@@ -165,7 +171,7 @@ fn pure_attr_component_omits_webui_data_state_object_completely() -> TestResult 
 
     let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
-    let state = serde_json::json!({ "label": "Throughput", "value": "1.8 GiB/s" });
+    let state = serde_json::json!({ "label": "Throughput", "value": "1.8 GiB/s", "rate": "1.8" });
     let mut writer = CaptureWriter::default();
     handler.render(
         &protocol,
@@ -178,6 +184,90 @@ fn pure_attr_component_omits_webui_data_state_object_completely() -> TestResult 
         data["state"],
         serde_json::json!({}),
         "pure @attr component must serialize empty #webui-data.state: {data}"
+    );
+    Ok(())
+}
+
+#[test]
+fn attr_dedup_preserves_reactive_if_branch_template_reads_and_leading_uppercase_kebab_name(
+) -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("expand-box"))?;
+
+    // `expanded="no"` is guaranteed to serialize, so `expanded` is pruned from hydration_keys,
+    // yet `expanded` is still a reactive `@attr` controlling `<if condition="expanded">` — so
+    // `message` inside the closed branch MUST stay in initial state!
+    // Meanwhile `title="Static"` does NOT match `@attr Title` (whose runtime attribute is `-title`),
+    // so `Title` MUST stay in hydration_keys.
+    fs::write(
+        root.join("index.html"),
+        "<!doctype html><html><body>\
+         <expand-box expanded=\"\" title=\"WrongCase\"></expand-box>\
+         </body></html>",
+    )?;
+    fs::write(
+        root.join("expand-box/expand-box.html"),
+        "<section><button @click=\"{toggle()}\">{{Title}}</button>\
+         <if condition=\"expanded\"><p>{{message}}</p></if></section>",
+    )?;
+    fs::write(
+        root.join("expand-box/expand-box.ts"),
+        "import { WebUIElement, attr } from '@microsoft/webui-framework';\n\
+         export class ExpandBox extends WebUIElement {\n\
+           @attr expanded = '';\n\
+           @attr Title = '';\n\
+           toggle() { this.expanded = this.expanded ? '' : 'open'; }\n\
+         }\n\
+         ExpandBox.define('expand-box');\n",
+    )?;
+
+    let built = build(BuildOptions {
+        app_dir: root.to_path_buf(),
+        entry: "index.html".into(),
+        plugin: Some(Plugin::WebUI),
+        ..Default::default()
+    })?;
+    let comp = &built.protocol.components["expand-box"];
+    // `expanded` was deduplicated from hydration_keys, while `Title` stayed (runtime attr is `-title`).
+    assert!(
+        !comp.hydration_keys.iter().any(|k| k == "expanded"),
+        "static expanded attr should be deduplicated: {:?}",
+        comp.hydration_keys
+    );
+    assert!(
+        comp.hydration_keys.iter().any(|k| k == "Title"),
+        "@attr Title maps to -title (not title) so Title must stay: {:?}",
+        comp.hydration_keys
+    );
+
+    // Rendering proves `message` (inside the closed `<if condition="expanded">` branch)
+    // survived in the hydration read plan because `finalize_hydration_reads` ran BEFORE `attr_dedup`!
+    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let state = serde_json::json!({
+        "expanded": "",
+        "Title": "Heading",
+        "message": "Deferred panel copy",
+    });
+    let mut writer = CaptureWriter::default();
+    handler.render(
+        &protocol,
+        &state,
+        &RenderOptions::new("index.html", "/"),
+        &mut writer,
+    )?;
+    let data = extract_webui_data(&writer.0)?;
+    assert!(
+        data["state"].get("expanded").is_none(),
+        "static expanded attr must not duplicate in #webui-data.state: {}",
+        data["state"]
+    );
+    assert_eq!(data["state"]["Title"], "Heading");
+    assert_eq!(
+        data["state"]["message"], "Deferred panel copy",
+        "reactive <if> branch read `message` must stay in initial #webui-data.state: {}",
+        data["state"]
     );
     Ok(())
 }

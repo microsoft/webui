@@ -6,14 +6,18 @@
  *
  * Pass `installRenderCompletionRuntime` to `startMinimalRuntime({ renderCompletion })`
  * or import `whenRendered` directly when using minimal runtime composition.
+ * When using compile-time `__WEBUI_FEATURES__`, enable `FEATURE_RENDER_COMPLETION`
+ * (`16`) so both `$whenRendered()` and render-work tracking are compiled in.
  */
 
-import { installWhenRenderedHook } from './render-completion-contract.js';
-import { whenRendered } from './render-completion.js';
-
+import { fail } from './fail.js';
 export { whenRendered } from './render-completion.js';
 
-/** Install `$whenRendered()` support for minimal runtime builds. */
+declare const __WEBUI_FEATURES__: number | undefined;
+
+/** Verify `$whenRendered()` support is compiled into minimal runtime builds. */
 export function installRenderCompletionRuntime(): void {
-  installWhenRenderedHook(whenRendered);
+  if (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 16)) {
+    fail('Render completion was stripped by __WEBUI_FEATURES__; include FEATURE_RENDER_COMPLETION (16).');
+  }
 }

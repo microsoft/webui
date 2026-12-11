@@ -735,6 +735,9 @@ impl SessionCore {
             head_inject: options.head_inject.filter(|html| !html.is_empty()),
             body_inject: options.body_inject.filter(|html| !html.is_empty()),
             mpa_navigation: options.mpa_navigation,
+            mpa_route_patterns: options
+                .mpa_navigation
+                .and_then(|_| protocol.mpa_route_patterns(options.entry_id)),
             state_inject,
             head_end_emitted: self.head_end_emitted,
             body_start_emitted: self.body_start_emitted,

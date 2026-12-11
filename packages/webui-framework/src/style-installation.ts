@@ -15,7 +15,12 @@ import {
   promoteInlineStyle,
 } from './element/inline-styles.js';
 import { finishModuleLoads, loadModule } from './element/module-styles.js';
-import { documentLinks } from './element/style-common.js';
+import { preloadLightLinkStyles } from './element/light-link-styles.js';
+import {
+  collectRootLinkHrefs,
+  collectStyleLinkHrefs,
+  documentLinks,
+} from './element/style-common.js';
 import {
   installConfiguredMountedStyles,
   setActiveStyleOps,
@@ -30,8 +35,6 @@ import {
   isNativeOnlyComponentLink,
   isSettledNativeComponentLink,
   preloadComponentAssetStyles,
-  prepareComponentStyleLinks,
-  prepareComponentStyleRoots,
   prepareRegisteredLinkStyles,
   prepareTemplateLinkStyles,
   promotedComponentLinkSheet,
@@ -59,7 +62,7 @@ export function installStylesRuntime(): void {
   let style: InlineStyleOps | undefined;
   let moduleOps: ModuleStyleOps | undefined;
   let checkAuthor: typeof templateMayContainAuthorStyles | undefined;
-  let prepareLinks: typeof prepareComponentStyleLinks | undefined;
+  let preload: typeof preloadComponentAssetStyles | undefined;
 
   const runtime: { -readonly [K in keyof ComponentStyleRuntime]: ComponentStyleRuntime[K] } = {
     install: (tag, target, host, freshShadow, meta) => installConfiguredMountedStyles(
@@ -78,21 +81,16 @@ export function installStylesRuntime(): void {
     link = true;
     shadowLink = [isNativeOnlyComponentLink, isSettledNativeComponentLink, promotedComponentLinkSheet, installComponentLinkStyles];
     checkAuthor = templateMayContainAuthorStyles;
-    prepareLinks = prepareComponentStyleLinks;
+    preload = preloadComponentAssetStyles;
     runtime.prepareTemplate = prepareTemplateLinkStyles;
     runtime.hasTemplateLinks = templateMayContainLinkStyles;
     runtime.installTemplateLinks = installTemplateLinkStyles;
     runtime.cancelTemplateMount = cancelTemplateLinkStyleMount;
     runtime.observeLinkGuard = setLinkGuardHook;
-    if (hasWin) {
-      window.__webuiPrepareResources = prepareComponentStyleRoots;
-      window.__webuiPreloadStyles = preloadComponentAssetStyles;
-      window.__webuiDocumentLinks = documentLinks;
-      installTemplateResourcePreparation(prepareRegisteredLinkStyles);
-    }
+    if (hasWin) installTemplateResourcePreparation(prepareRegisteredLinkStyles);
   } else if (__WEBUI_FEATURES__ & 1) {
     link = true;
-    if (hasWin) window.__webuiDocumentLinks = documentLinks;
+    preload = preloadLightLinkStyles;
   }
   if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) {
     style = [appendStyleResource, promoteInlineStyle];
@@ -106,7 +104,16 @@ export function installStylesRuntime(): void {
   setActiveStyleOps(link, shadowLink, style, moduleOps);
   installComponentStyleRuntime(installedRuntime = runtime);
   if (hasWin) {
-    window.__webuiRegisterComponentStyles = (value, resident) =>
-      prepareLinks?.(registerComponentStyleCatalog(value), resident);
+    const run = (hrefs: string[] | undefined, priority?: RequestPriority) =>
+      hrefs && preload!(hrefs, priority);
+    if (preload) {
+      window.__webuiPrepareResources = (roots, priority) => run(collectRootLinkHrefs(roots), priority);
+      window.__webuiPreloadStyles = preload;
+      window.__webuiDocumentLinks = documentLinks;
+    }
+    window.__webuiRegisterComponentStyles = (value, resident) => {
+      const styles = registerComponentStyleCatalog(value);
+      return preload && run(collectStyleLinkHrefs(styles, resident));
+    };
   }
 }

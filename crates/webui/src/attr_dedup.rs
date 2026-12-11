@@ -169,7 +169,14 @@ fn collect_call_site_attrs(frags: &[WebUIFragment], comp_idx: usize, tag: &str) 
                 break;
             }
             Some(Fragment::Attribute(attr)) if saw_close_gt => {
-                if !attr.complex && attr.condition_tree.is_none() {
+                // Only attributes guaranteed to serialize unconditionally (static
+                // literals and mixed template strings) prove the host attribute
+                // will be present in SSR HTML; bare dynamic `attr="{{expr}}"` is
+                // omitted when its value is null.
+                if !attr.complex
+                    && attr.condition_tree.is_none()
+                    && (attr.raw_value || !attr.template.is_empty())
+                {
                     attrs.insert(attr.name.to_ascii_lowercase());
                 }
             }
@@ -199,12 +206,21 @@ mod tests {
         }
     }
 
-    fn attr_frag(name: &str, value: &str, complex: bool, boolean: bool) -> WebUIFragment {
+    fn attr_frag(
+        name: &str,
+        value: &str,
+        complex: bool,
+        boolean: bool,
+        raw_value: bool,
+        template: &str,
+    ) -> WebUIFragment {
         WebUIFragment {
             fragment: Some(Fragment::Attribute(WebUIFragmentAttribute {
                 name: name.into(),
                 value: value.into(),
                 complex,
+                raw_value,
+                template: template.into(),
                 condition_tree: boolean.then(|| ConditionExpr::identifier(value)),
                 ..Default::default()
             })),
@@ -221,24 +237,30 @@ mod tests {
     }
 
     #[test]
-    fn omits_always_passed_attr_keys_and_preserves_missing_complex_boolean_and_observable_keys() {
+    fn omits_guaranteed_serialized_attr_keys_and_preserves_nullable_dynamic_complex_boolean_and_observable_keys(
+    ) {
         let mut protocol = WebUIProtocol::default();
         protocol.fragments.insert(
             "index.html".into(),
             FragmentList {
                 contains_boundary: false,
                 fragments: vec![
-                    // Call-site 1 passes title, cta-href, :payload, ?disabled
+                    // Call-site 1 passes static title, template href, bare nullable dynamic subtitle,
+                    // omitted cta-href, :payload, ?disabled
                     raw_frag("<my-card"),
-                    attr_frag("title", "title", false, false),
-                    attr_frag("cta-href", "ctaHref", false, false),
-                    attr_frag("payload", "payload", true, false),
-                    attr_frag("disabled", "disabled", false, true),
+                    attr_frag("title", "Static Title", false, false, true, ""),
+                    attr_frag("href", "", false, false, false, "attr_0"),
+                    attr_frag("subtitle", "subtitle", false, false, false, ""),
+                    attr_frag("cta-href", "/cta", false, false, true, ""),
+                    attr_frag("payload", "payload", true, false, false, ""),
+                    attr_frag("disabled", "disabled", false, true, false, ""),
                     raw_frag(">"),
                     comp_frag("my-card"),
                     raw_frag("</my-card><my-card"),
-                    // Call-site 2 passes title, omits cta-href
-                    attr_frag("title", "otherTitle", false, false),
+                    // Call-site 2 passes static title, template href, bare subtitle, omits cta-href
+                    attr_frag("title", "Second Title", false, false, true, ""),
+                    attr_frag("href", "", false, false, false, "attr_1"),
+                    attr_frag("subtitle", "subtitle", false, false, false, ""),
                     raw_frag(">"),
                     comp_frag("my-card"),
                     raw_frag("</my-card>"),
@@ -253,7 +275,9 @@ mod tests {
                     "count".into(),
                     "ctaHref".into(),
                     "disabled".into(),
+                    "href".into(),
                     "payload".into(),
+                    "subtitle".into(),
                     "title".into(),
                 ],
                 navigation_mode: Some(StateProjectionMode::Keys as i32),
@@ -261,7 +285,9 @@ mod tests {
                     "count".into(),
                     "ctaHref".into(),
                     "disabled".into(),
+                    "href".into(),
                     "payload".into(),
+                    "subtitle".into(),
                     "title".into(),
                 ],
                 ..Default::default()
@@ -272,6 +298,8 @@ mod tests {
             "my-card".into(),
             BTreeMap::from([
                 ("title".into(), "title".into()),
+                ("href".into(), "href".into()),
+                ("subtitle".into(), "subtitle".into()),
                 ("ctaHref".into(), "cta-href".into()),
                 ("payload".into(), "payload".into()),
             ]),
@@ -279,19 +307,20 @@ mod tests {
         prune_always_reflected_attr_keys(&mut protocol, &attrs, &[]);
 
         let comp = &protocol.components["my-card"];
-        // `title` was passed on BOTH call-sites -> elided!
+        // `title` (raw_value) and `href` (template) always serialize on BOTH call-sites -> elided!
+        // `subtitle` is bare dynamic `{{subtitle}}` (omitted if null) -> preserved!
         // `ctaHref` was omitted on call-site 2 -> preserved!
         // `payload` was `:payload` complex -> preserved!
         // `disabled` was `?disabled` boolean -> preserved!
         // `count` is `@observable` -> preserved!
         assert_eq!(
             comp.hydration_keys,
-            vec!["count", "ctaHref", "disabled", "payload"]
+            vec!["count", "ctaHref", "disabled", "payload", "subtitle"]
         );
         // navigation_keys must never be pruned.
         assert_eq!(
             comp.navigation_keys,
-            vec!["count", "ctaHref", "disabled", "payload", "title"]
+            vec!["count", "ctaHref", "disabled", "href", "payload", "subtitle", "title"]
         );
     }
 
@@ -304,7 +333,7 @@ mod tests {
                 contains_boundary: false,
                 fragments: vec![
                     raw_frag("<my-badge"),
-                    attr_frag("label", "label", false, false),
+                    attr_frag("label", "Throughput", false, false, true, ""),
                     raw_frag(">"),
                     comp_frag("my-badge"),
                     raw_frag("</my-badge>"),

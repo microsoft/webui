@@ -55,6 +55,15 @@ export interface IslandDelegationHandle {
 
 const WAKE = ['pointerdown', 'focusin', 'keydown'] as const;
 const replayed = new WeakSet<Event>();
+// Maps an exclusions Set to ref-counts per tag; key '' === 1 marks a delegator-created Set.
+const exclCounts = new WeakMap<Set<string>, Map<string, number>>();
+
+type GlobalBag = { templateHostExclusions?: Set<string>; _rb?: () => void };
+
+function pushTag(tags: string[], pending: Map<string, IslandSpec>, node: unknown): void {
+  const tag = (node as Element | null)?.localName;
+  if (tag && pending.has(tag) && !tags.includes(tag)) tags.push(tag);
+}
 
 /** Return whether an event was replayed after per-island delegation hydrated its target. */
 export function isIslandReplay(event: Event): boolean {
@@ -82,20 +91,21 @@ export function installIslandDelegation(
   }
   if (!root || !pending.size) return { dispose() {}, wake: () => Promise.resolve() };
 
-  // Reserve pending tags on `window.__webui.templateHostExclusions` so earlier
-  // island wakes keep SSR bootstrap state and do not overwrite later islands.
-  const win = typeof window < 'u'
-    ? (window as unknown as { __webui?: { templateHostExclusions?: Set<string> } })
-    : undefined;
-  let ownsExcl = false;
+  // Ref-count exclusions so overlapping delegators or external owners (e.g. router) stay intact.
+  const win = typeof window < 'u' ? (window as unknown as { __webui?: GlobalBag }) : undefined;
+  let excl: Set<string> | undefined;
+  let counts: Map<string, number> | undefined;
   if (win) {
     const bag = (win.__webui ??= {});
-    if (!bag.templateHostExclusions) {
-      bag.templateHostExclusions = new Set();
-      ownsExcl = true;
-    }
+    const created = !bag.templateHostExclusions;
+    excl = created ? (bag.templateHostExclusions = new Set()) : bag.templateHostExclusions!;
+    counts = exclCounts.get(excl) ?? (exclCounts.set(excl, counts = new Map()), counts);
+    if (created) counts.set('', 1);
     for (const tag of pending.keys()) {
-      bag.templateHostExclusions.add(tag);
+      const n = counts.get(tag) ?? 0;
+      if (!n && excl.has(tag)) continue;
+      excl.add(tag);
+      counts.set(tag, n + 1);
       reserved.add(tag);
     }
   }
@@ -108,10 +118,19 @@ export function installIslandDelegation(
   const events: readonly string[] = options.events?.length ? [...WAKE, ...options.events] : WAKE;
 
   const release = (tag: string): void => {
-    if (!reserved.delete(tag)) return;
-    const excl = win?.__webui?.templateHostExclusions;
-    excl?.delete(tag);
-    if (ownsExcl && excl && !excl.size) delete win!.__webui!.templateHostExclusions;
+    if (!reserved.delete(tag) || !excl || !counts) return;
+    const next = (counts.get(tag) ?? 1) - 1;
+    if (next > 0) {
+      counts.set(tag, next);
+      return;
+    }
+    counts.delete(tag);
+    excl.delete(tag);
+    const bag = win?.__webui;
+    if (bag?.templateHostExclusions === excl && !excl.size && counts.has('')) {
+      delete bag.templateHostExclusions;
+      bag._rb?.();
+    }
   };
 
   const teardown = (): void => {
@@ -156,55 +175,69 @@ export function installIslandDelegation(
     return p;
   };
 
-  const match = (event: Event): [string, EventTarget | null] | undefined => {
+  const loadChain = (tags: readonly string[]): Promise<void> =>
+    tags.reduce((p, t) => p.then(() => loadTag(t)), Promise.resolve());
+
+  const matchChain = (event: Event): [string[], EventTarget | null] | undefined => {
     const path = event.composedPath ? event.composedPath() : [event.target];
-    for (let i = 0; i < path.length; i++) {
-      const tag = (path[i] as Element | null)?.localName;
-      if (tag && pending.has(tag)) return [tag, path[0] ?? event.target];
-    }
-    return undefined;
+    const tags: string[] = [];
+    for (let i = 0; i < path.length; i++) pushTag(tags, pending, path[i]);
+    return tags.length ? [tags.reverse(), path[0] ?? event.target] : undefined;
   };
 
   const onWake = (event: Event): void => {
-    const hit = listening ? match(event) : undefined;
-    if (hit) void loadTag(hit[0]).catch(() => {});
+    const hit = listening ? matchChain(event) : undefined;
+    if (hit) void loadChain(hit[0]).catch(() => {});
   };
 
   const onClick = (event: Event): void => {
     if (!listening || replayed.has(event)) return;
-    const hit = match(event);
+    const hit = matchChain(event);
     if (!hit) return;
-    const [tag, target] = hit;
+    const [tags, target] = hit;
     const clone = target ? cloneClick(event, target) : null;
     if (!target || !clone) {
-      void loadTag(tag).catch(() => {});
+      void loadChain(tags).catch(() => {});
       return;
     }
     event.preventDefault();
     event.stopImmediatePropagation();
     const replay = (): void => { if (!disposed) target.dispatchEvent(clone); };
-    void loadTag(tag).then(replay, replay);
+    void loadChain(tags).then(replay, replay);
   };
 
   for (const type of events) root.addEventListener(type, onWake, true);
   root.addEventListener('click', onClick, true);
 
-  const visible: string[] = [];
+  const visible = new Set<string>();
   const idle: string[] = [];
   for (const [tag, spec] of pending) {
-    if (spec.on === 'visible') visible.push(tag);
+    if (spec.on === 'visible') visible.add(tag);
     else if (spec.on === 'idle') idle.push(tag);
   }
 
-  if (visible.length && typeof IntersectionObserver === 'function' && 'querySelectorAll' in root) {
-    const nodes = root.querySelectorAll(visible.join(','));
+  if (visible.size && typeof IntersectionObserver === 'function' && 'querySelectorAll' in root) {
+    const nodes: Element[] = [];
+    const stack: ParentNode[] = [root];
+    while (stack.length) {
+      const all = stack.pop()!.querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        const el = all[i];
+        if (visible.has(el.localName)) nodes.push(el);
+        if (el.shadowRoot) stack.push(el.shadowRoot);
+      }
+    }
     if (nodes.length) {
       io = new IntersectionObserver(
         (entries) => {
           for (const e of entries) {
             if (!e.isIntersecting) continue;
             io?.unobserve(e.target);
-            void loadTag(e.target.localName).catch(() => {});
+            const tags: string[] = [];
+            for (let n: Node | null = e.target; n; n = (n as Element).assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host ?? null : null)) {
+              pushTag(tags, pending, n);
+            }
+            void loadChain(tags.length ? tags.reverse() : [e.target.localName]).catch(() => {});
           }
         },
         { rootMargin: options.rootMargin ?? '200px' },

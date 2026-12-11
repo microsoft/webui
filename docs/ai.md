@@ -1125,15 +1125,19 @@ Inline Style, CSS Module — and **0 B** client CSS runtime on Light DOM SSR-onl
 Link/Style apps), `$whenRendered()` tracking, `<for>` diffing, raw
 HTML patching, `<if>`, streaming hooks, and dormant static hosts with zero
 application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
-`<route>`, lazy fragments, or `--emit-component-assets`) also elide their root
-`TemplateMeta.h` static HTML from initial `#webui-data` and streaming
-checkpoints (and completely inert SSR-only scriptless components omit their
+`<route>`, lazy fragments, or `--emit-component-assets`, and owning no
+`<if>`/`<for>` structural blocks) also elide their root `TemplateMeta.h` static
+HTML from initial `#webui-data` and streaming checkpoints (and completely inert
+styleless Light DOM SSR-only scriptless components omit their
 `#webui-data.templates` entry altogether) while preserving full templates in
-`protocol.bin` for partial navigation (opt out with `--keep-client-templates`).
+`protocol.bin` for partial navigation (opt out with `--keep-client-templates`
+on `webui build`/`webui serve`; `webui app build` preserves them automatically
+when source calls `createElement`).
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
-from `@microsoft/webui-framework/island-delegation.js` (~1.4 KB gzip) defers
-loading and hydrating each island until first interaction (with click replay and
-optional `visible`/`idle` triggers). Custom Vite/Rollup/Rolldown/esbuild builds get the same
+from `@microsoft/webui-framework/island-delegation.js` (~1.7 KB gzip) defers
+loading and hydrating each island until first interaction (with ancestor-first
+nested hydration, click replay, and optional `visible`/`idle` triggers). Custom
+Vite/Rollup/Rolldown/esbuild builds get the same
 pruning via `createRuntimeDefines(prepared)` from `@microsoft/webui/build.js`
 (or `@microsoft/webui/chunks.js`), and standalone consumers without defines can
 use `startMinimalRuntime({ styles })` with explicit strategy subpaths

@@ -129,7 +129,12 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
-    fail(`Template fragment "${id}" does not belong to <${owner}>. Reload matching resources.`);
+    fail(
+      `Template fragment "${id}" does not belong to <${owner}>.` +
+        (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+          ? ' Reload matching resources.'
+          : ''),
+    );
   }
   if (!owners.has(template)) {
     forEachBlock(template, block => owners.set(block, template));

@@ -391,12 +391,13 @@ export function releaseSSRBootstrapState(): void {
 /** Release only on non-routed pages; the router owns routed startup state. */
 export function releaseNonRoutedSSRBootstrapState(): void {
   const runtime = window.__webui;
-  if (
-    runtime?.chain === undefined &&
-    runtime?.templateHostExclusions === undefined
-  ) {
-    releaseSSRBootstrapState();
+  if (!runtime || runtime.chain !== undefined) return;
+  if (runtime.templateHostExclusions !== undefined) {
+    runtime._rb = releaseNonRoutedSSRBootstrapState;
+    return;
   }
+  delete runtime._rb;
+  releaseSSRBootstrapState();
 }
 
 function invalidTemplate(message: string): never {

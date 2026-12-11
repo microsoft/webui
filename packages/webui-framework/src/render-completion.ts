@@ -10,7 +10,6 @@ import {
   RENDER_PENDING,
   type RenderTarget,
 } from './render-scheduler.js';
-import { whenRenderedHook } from './render-completion-contract.js';
 
 declare const __WEBUI_DEV__: boolean;
 declare const __WEBUI_FEATURES__: number | undefined;
@@ -347,10 +346,9 @@ export function whenRendered<T>(
     }
     return renderState.complete(element, callback) as Promise<Awaited<T> | undefined | void>;
   }
-  if (whenRenderedHook) return whenRenderedHook(element, unavailable, callback);
   return Promise.reject(new Error(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? '[WebUI] $whenRendered() disabled by __WEBUI_FEATURES__; enable FEATURE_RENDER_COMPLETION or import "@microsoft/webui-framework/render-completion.js".'
+      ? '[WebUI] $whenRendered() disabled by __WEBUI_FEATURES__; enable FEATURE_RENDER_COMPLETION (16).'
       : '',
   ));
 }

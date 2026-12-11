@@ -18,7 +18,6 @@ import {
   FEATURE_STATIC_HOSTS,
   FEATURE_STREAMING,
 } from './features.js';
-import { whenRenderedHook } from './render-completion-contract.js';
 import { installRenderCompletionRuntime, whenRendered } from './render-completion-entry.js';
 import { lightLinkStyles } from './styles/light-link.js';
 import { linkStyles } from './styles/link.js';
@@ -94,7 +93,7 @@ test('explicit CSS strategy subpaths and startMinimalRuntime install cleanly wit
   }
 });
 
-test('render-completion subpath registers whenRendered hook', () => {
+test('render-completion subpath exports whenRendered and installs cleanly when enabled', () => {
   installRenderCompletionRuntime();
-  assert.equal(whenRenderedHook, whenRendered);
+  assert.equal(typeof whenRendered, 'function');
 });

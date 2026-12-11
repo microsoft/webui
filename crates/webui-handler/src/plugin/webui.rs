@@ -264,18 +264,12 @@ fn webui_collect_payloads<'a, 'b>(
     protocol: &'a WebUIProtocol,
     tags: impl Iterator<Item = &'b str>,
 ) -> Option<Vec<super::WebUiTemplatePayload<'a>>> {
-    let has_streaming = protocol
-        .fragments
-        .values()
-        .any(|list| list.contains_boundary);
     let mut templates: Vec<super::WebUiTemplatePayload<'a>> = Vec::new();
     for name in tags {
         if let Some(payload) = protocol.client_template(name) {
             if !payload.metadata.is_empty() {
                 let comp = protocol.components.get(payload.id);
-                if !has_streaming
-                    && comp.is_some_and(|c| is_inert_ssr_only_scriptless(protocol, payload.id, c))
-                {
+                if comp.is_some_and(|component| component.inert_ssr_only) {
                     continue;
                 }
                 let elide_root_html = comp.is_some_and(|component| component.ssr_only_html);
@@ -292,41 +286,6 @@ fn webui_collect_payloads<'a, 'b>(
     } else {
         Some(templates)
     }
-}
-
-/// True when a scriptless Light DOM component is proven SSR-only and carries
-/// zero reactive bindings, events, blocks, template roots, or component styles
-/// — matching `static-host.ts`'s noop-host criteria so omitting it from
-/// initial `#webui-data.templates` avoids both wire bytes and a custom-element
-/// upgrade while preserving `$ready` and style-claiming behavior on styled or
-/// Shadow DOM static hosts.
-fn is_inert_ssr_only_scriptless(
-    protocol: &WebUIProtocol,
-    tag: &str,
-    component: &webui_protocol::ComponentData,
-) -> bool {
-    component.ssr_only_html
-        && !component.uses_shadow_dom
-        && component.css.is_empty()
-        && component.css_href.is_empty()
-        && protocol.style_closures.get(tag).is_none_or(|closure| {
-            closure.component_tags.is_empty() && closure.style_chunks.is_empty()
-        })
-        && component.hydration_mode == webui_protocol::StateProjectionMode::None as i32
-        && component.navigation_mode == Some(webui_protocol::StateProjectionMode::None as i32)
-        && component.template_json.contains(r#""th":1"#)
-        && !component.template_json.contains(r#""tx":"#)
-        && !component.template_json.contains(r#""a":"#)
-        && !component.template_json.contains(r#""c":"#)
-        && !component.template_json.contains(r#""r":"#)
-        && !component.template_json.contains(r#""eg":"#)
-        && !component.template_json.contains(r#""re":"#)
-        && !component.template_json.contains(r#""rf":"#)
-        && !component.template_json.contains(r#""b":"#)
-        && !component.template_json.contains(r#""lp":"#)
-        && !component.template_json.contains(r#""wp":"#)
-        && !component.template_json.contains(r#""tr":"#)
-        && !component.template_json.contains(r#""dp":"#)
 }
 
 #[cfg(test)]

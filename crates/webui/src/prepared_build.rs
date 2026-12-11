@@ -77,11 +77,7 @@ pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError>
         component_scripts: &raw.component_scripts,
         component_modules: &options.component_modules,
     });
-    let runtime_features = runtime_features::derive_runtime_features(
-        &raw.protocol,
-        &raw.component_templates,
-        !raw.component_asset_files.is_empty(),
-    );
+    let runtime_features = raw.runtime_features;
     Ok(PreparedBuild {
         options,
         raw,
@@ -175,8 +171,18 @@ impl PreparedBuild {
         self.options
             .projection_manifests
             .extend(projection_manifests);
-        apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
+        let attr_properties =
+            apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
         finalize_hydration_reads(&mut self.raw);
+        // Prune always-serialized `@attr` keys AFTER `finalize_hydration_reads`
+        // so reactive read seeds retain the full authored `@attr` surface (e.g.
+        // an `@attr` toggling an `<if>` branch keeps that branch's template-only
+        // reads in initial state).
+        crate::attr_dedup::prune_always_reflected_attr_keys(
+            &mut self.raw.protocol,
+            &attr_properties,
+            &self.options.component_asset_roots,
+        );
         inherit_fragment_state(&mut self.raw);
         self.raw.protocol.asset_base = self.options.asset_base.unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
@@ -225,10 +231,10 @@ fn apply_projection(
     raw: &mut RawBuildOutput,
     options: &BuildOptions,
     lazy_pack_files: &[LazyPackFile],
-) -> Result<(), WebUIError> {
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, WebUIError> {
     if options.plugin != Some(Plugin::WebUI) {
         return if options.projection_manifests.is_empty() {
-            Ok(())
+            Ok(BTreeMap::new())
         } else {
             Err(projection::incompatible_plugin_error())
         };
@@ -236,12 +242,7 @@ fn apply_projection(
     raw.protocol.initial_state_strategy = webui_protocol::InitialStateStrategy::Components as i32;
     let Some(merged) = projection::load_and_merge(&options.projection_manifests)? else {
         let attr_properties = source_projection::apply(raw, options);
-        crate::attr_dedup::prune_always_reflected_attr_keys(
-            &mut raw.protocol,
-            &attr_properties,
-            &options.component_asset_roots,
-        );
-        return Ok(());
+        return Ok(attr_properties);
     };
     let scripted_tags: Vec<&str> = raw
         .component_templates
@@ -272,11 +273,6 @@ fn apply_projection(
             attr_properties.insert(artifact.tag_name.clone(), entry.attr_properties.clone());
         }
     }
-    crate::attr_dedup::prune_always_reflected_attr_keys(
-        &mut raw.protocol,
-        &attr_properties,
-        &options.component_asset_roots,
-    );
     let mut preloads = module_preload::resolve(&merged.entry_closures, &raw.module_entry_srcs);
     raw.protocol.module_preloads = preloads.hrefs;
     raw.warnings.append(&mut preloads.warnings);
@@ -290,7 +286,7 @@ fn apply_projection(
         },
         &mut raw.warnings,
     );
-    Ok(())
+    Ok(attr_properties)
 }
 
 fn finalize_hydration_reads(raw: &mut RawBuildOutput) {
