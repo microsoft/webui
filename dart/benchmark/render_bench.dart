@@ -62,13 +62,16 @@ void main(List<String> args) {
     ),
   ];
 
+  final encoder = JsonUtf8Encoder();
+
   stdout.writeln(
     'WebUI Dart FFI Render Benchmark '
     '(SDK $webuiSdkVersion, Dart ${Platform.version.split(' ').first})',
   );
   stdout.writeln(
     'protocol=${protocolBytes.length} bytes '
-    'rss_initial=${_formatMib(ProcessInfo.currentRss)} MiB',
+    'rss_initial=${_formatMib(ProcessInfo.currentRss)} MiB '
+    'max_rss_initial=${_formatMib(ProcessInfo.maxRss)} MiB',
   );
   stdout.writeln('');
 
@@ -78,15 +81,16 @@ void main(List<String> args) {
       'message': workload.message,
       'cardLabel': 'Bench',
     };
-    final utf8Bytes = Uint8List.fromList(JsonUtf8Encoder().convert(stateMap));
+    final utf8Bytes = Uint8List.fromList(encoder.convert(stateMap));
     final stateDigest = sha256.convert(utf8Bytes);
+    final prebuiltUtf8State = RenderState.fromUtf8(utf8Bytes);
 
     _runCase(
       protocolBytes: protocolBytes,
       workload: workload,
       modeName: 'fromUtf8',
       stateBytesLength: utf8Bytes.length,
-      buildState: () => RenderState.fromUtf8(utf8Bytes),
+      fixedState: prebuiltUtf8State,
       verifyCallerBufferUnchanged: () {
         if (sha256.convert(utf8Bytes) != stateDigest) {
           throw StateError('renderBytes mutated caller-owned utf8Json buffer');
@@ -118,12 +122,18 @@ void _runCase({
   required _Workload workload,
   required String modeName,
   required int stateBytesLength,
-  required RenderState Function() buildState,
+  RenderState? fixedState,
+  RenderState Function()? buildState,
   required void Function() verifyCallerBufferUnchanged,
 }) {
+  assert((fixedState != null) ^ (buildState != null));
   final renderer = WebUIRenderer.fromBytes(protocolBytes);
   try {
-    final initialOutput = renderer.renderBytes(buildState());
+    final initialState = fixedState ?? buildState!();
+    final initialOutput = renderer.renderBytes(initialState);
+    if (initialOutput.isEmpty) {
+      throw StateError('Empty output produced for ${workload.name}/$modeName');
+    }
     final initialHtml = utf8.decode(initialOutput);
     final expectedSnippets = <String>[
       '<title>Dart benchmark</title>',
@@ -141,20 +151,79 @@ void _runCase({
     }
     final expectedOutputDigest = sha256.convert(initialOutput);
 
+    var checksum = 0;
     var lastOutput = initialOutput;
-    for (var i = 0; i < workload.warmupIterations; i++) {
-      lastOutput = renderer.renderBytes(buildState());
+    if (fixedState != null) {
+      for (var i = 0; i < workload.warmupIterations; i++) {
+        final out = renderer.renderBytes(fixedState);
+        checksum =
+            ((checksum * 31) + (out.length ^ out[0] ^ out[out.length - 1])) &
+            0xFFFFFFFF;
+        lastOutput = out;
+      }
+    } else {
+      final makeState = buildState!;
+      for (var i = 0; i < workload.warmupIterations; i++) {
+        final out = renderer.renderBytes(makeState());
+        checksum =
+            ((checksum * 31) + (out.length ^ out[0] ^ out[out.length - 1])) &
+            0xFFFFFFFF;
+        lastOutput = out;
+      }
     }
 
+    // Pass 1: Clean throughput measurement using a single outer Stopwatch with
+    // zero per-iteration clock queries.
     final iterations = workload.timedIterations;
-    final latenciesUs = Int64List(iterations);
-    final stopwatch = Stopwatch()..start();
-    for (var i = 0; i < iterations; i++) {
-      final startUs = stopwatch.elapsedMicroseconds;
-      lastOutput = renderer.renderBytes(buildState());
-      latenciesUs[i] = stopwatch.elapsedMicroseconds - startUs;
+    final throughputWatch = Stopwatch()..start();
+    if (fixedState != null) {
+      for (var i = 0; i < iterations; i++) {
+        final out = renderer.renderBytes(fixedState);
+        checksum =
+            ((checksum * 31) + (out.length ^ out[0] ^ out[out.length - 1])) &
+            0xFFFFFFFF;
+        lastOutput = out;
+      }
+    } else {
+      final makeState = buildState!;
+      for (var i = 0; i < iterations; i++) {
+        final out = renderer.renderBytes(makeState());
+        checksum =
+            ((checksum * 31) + (out.length ^ out[0] ^ out[out.length - 1])) &
+            0xFFFFFFFF;
+        lastOutput = out;
+      }
     }
-    stopwatch.stop();
+    throughputWatch.stop();
+
+    // Pass 2: Per-iteration latency distribution recording raw `elapsedTicks`
+    // once per iteration and converting to microseconds after the loop.
+    final tickDeltas = Int64List(iterations);
+    final latencyWatch = Stopwatch()..start();
+    var prevTicks = latencyWatch.elapsedTicks;
+    if (fixedState != null) {
+      for (var i = 0; i < iterations; i++) {
+        final out = renderer.renderBytes(fixedState);
+        checksum =
+            ((checksum * 31) + (out.length ^ out[0] ^ out[out.length - 1])) &
+            0xFFFFFFFF;
+        final nowTicks = latencyWatch.elapsedTicks;
+        tickDeltas[i] = nowTicks - prevTicks;
+        prevTicks = nowTicks;
+      }
+    } else {
+      final makeState = buildState!;
+      for (var i = 0; i < iterations; i++) {
+        final out = renderer.renderBytes(makeState());
+        checksum =
+            ((checksum * 31) + (out.length ^ out[0] ^ out[out.length - 1])) &
+            0xFFFFFFFF;
+        final nowTicks = latencyWatch.elapsedTicks;
+        tickDeltas[i] = nowTicks - prevTicks;
+        prevTicks = nowTicks;
+      }
+    }
+    latencyWatch.stop();
 
     if (sha256.convert(lastOutput) != expectedOutputDigest) {
       throw StateError(
@@ -163,28 +232,41 @@ void _runCase({
     }
     verifyCallerBufferUnchanged();
 
-    final sortedUs = List<int>.from(latenciesUs)..sort();
-    final p50Us = sortedUs[(iterations * 0.50).floor()];
-    final p95Us = sortedUs[(iterations * 0.95).floor()];
-    final totalSeconds = stopwatch.elapsedMicroseconds / 1e6;
+    final sortedTicks = List<int>.from(tickDeltas)..sort();
+    final tickFreq = latencyWatch.frequency;
+    final p50Us = (sortedTicks[(iterations * 0.50).floor()] * 1e6) / tickFreq;
+    final p95Us = (sortedTicks[(iterations * 0.95).floor()] * 1e6) / tickFreq;
+    final p99Us = (sortedTicks[(iterations * 0.99).floor()] * 1e6) / tickFreq;
+
+    final totalSeconds =
+        throughputWatch.elapsedTicks / throughputWatch.frequency;
+    final meanUs = (totalSeconds * 1e6) / iterations;
     final rendersPerSec = iterations / totalSeconds;
     final stateMibPerSec =
         (stateBytesLength * iterations) / (1024 * 1024) / totalSeconds;
     final outputMibPerSec =
         (lastOutput.length * iterations) / (1024 * 1024) / totalSeconds;
     final rssMib = _formatMib(ProcessInfo.currentRss);
+    final maxRssMib = _formatMib(ProcessInfo.maxRss);
+    final checksumHex = (checksum & 0xFFFFFFFF)
+        .toRadixString(16)
+        .padLeft(8, '0');
 
     stdout.writeln(
       '[${workload.name}/$modeName] '
       'iters=$iterations '
       'state=${stateBytesLength}B '
       'out=${lastOutput.length}B '
-      'p50=${p50Us}us '
-      'p95=${p95Us}us '
+      'mean=${meanUs.toStringAsFixed(1)}us '
+      'p50=${p50Us.toStringAsFixed(1)}us '
+      'p95=${p95Us.toStringAsFixed(1)}us '
+      'p99=${p99Us.toStringAsFixed(1)}us '
       'rate=${rendersPerSec.toStringAsFixed(1)} renders/sec '
       'state_bw=${stateMibPerSec.toStringAsFixed(2)} MiB/s '
       'out_bw=${outputMibPerSec.toStringAsFixed(2)} MiB/s '
       'rss=${rssMib}MiB '
+      'max_rss=${maxRssMib}MiB '
+      'checksum=0x$checksumHex '
       'sha256=${expectedOutputDigest.toString().substring(0, 12)}',
     );
   } finally {
