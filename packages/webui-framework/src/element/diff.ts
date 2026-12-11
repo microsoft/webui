@@ -80,8 +80,17 @@ function setItemScope(instance: TemplateInstance, item: unknown, partial?: boole
   instance.scope.partial = partial;
 }
 
-function lastNonEmpty(items: readonly TemplateInstance[], count: number): TemplateInstance | undefined {
-  while (count > 0) if (items[--count].nodes.length) return items[count];
+function lastNonEmpty(
+  items: readonly TemplateInstance[],
+  count: number,
+  parent?: Node | null,
+): TemplateInstance | undefined {
+  while (count > 0) {
+    const inst = items[--count];
+    if (inst.nodes.length && (parent === undefined || inst.nodes[0].parentNode === parent)) {
+      return inst;
+    }
+  }
   return undefined;
 }
 
@@ -111,14 +120,14 @@ export function lastInstanceNode(instance: TemplateInstance): Node | null {
     if (last.nodeType !== 8 /* COMMENT_NODE */) return last;
     const rep = findRootRepeat(cur, last);
     if (!rep) return last;
-    cur = lastNonEmpty(rep.instances, rep.instances.length);
+    cur = lastNonEmpty(rep.instances, rep.instances.length, last.parentNode);
   }
   return last;
 }
 
 /** Return the last live DOM node in `rep.instances[0..count - 1]`, or `rep.start`. */
 export function lastRepeatNode(rep: RepeatBinding, count = rep.instances.length): Node | null {
-  const inst = lastNonEmpty(rep.instances, count);
+  const inst = lastNonEmpty(rep.instances, count, rep.start?.parentNode);
   return inst ? lastInstanceNode(inst) : rep.start;
 }
 

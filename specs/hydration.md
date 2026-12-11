@@ -700,21 +700,35 @@ identity semantics. Unkeyed repeat bindings do not allocate key state.
 
 Explicit keys must resolve to unique strings or finite numbers. The runtime
 validates the complete next key set before changing DOM, scopes, or instances.
-Stable order, append, and truncate use the positional/prefix fast path. A real
-order change fills one reusable map from old keys to instances, reorders the
-instances, and then clears the map and scratch arrays.
+Stable order, append, and truncate use the positional fast path, which skips
+re-placing reused rows and appends only newly created tail rows after the
+repeat's live end boundary. A real order change skips unchanged leading and
+trailing keys, maps only the changed middle keys to old indices in one reusable
+map, computes a longest increasing subsequence when surviving keys actually
+reordered so only the minimum out-of-order subset moves, and clears the map and
+scratch arrays afterward.
 Every key is read on every reconciliation, including in-place mutations.
 An unchanged prefix inherits its prior uniqueness proof without populating the
-scratch map. Compiler metadata also proves when a row's top-level nodes cannot
-change; those rows need no placement check in an unchanged positional prefix.
-Root-level conditionals, repeats, and raw ranges retain general placement.
+scratch map.
+Connected DOM moves use atomic `ParentNode.prototype.moveBefore()` when
+supported (with `TemplateElement.connectedMoveCallback()` preventing
+`disconnectedCallback()`/`connectedCallback()` churn on moved WebUI elements),
+falling back to `insertBefore()` with cross-shadow focus restoration on
+browsers without `moveBefore()` (where custom elements still run disconnect and
+connect callbacks).
 
 Instances use stable binding-field shapes and share empty binding arrays.
-Single-node adopted ranges retain an exactly sized node array rather than a
-growable backing store.
-Client wiring captures its node list after inserting binding slots. Its caller
-performs the initial binding pass, including conditional creation, once while
-detached; structural reconciliation refreshes the owned range afterward.
+Each instance's `nodes` array retains only its own root nodes (excluding
+descendant root-repeat item ranges), while live boundaries for movement,
+appending, and range scans are resolved iteratively from the instance tree via
+`lastInstanceNode()` / `lastRepeatNode()` within the same DOM parent.
+Single-node adopted ranges and two-node adopted ranges whose first node cannot
+start a repeat range retain an exactly sized node array rather than a growable
+backing store.
+Client wiring and stylesheet-gated client mounts snapshot own-root `nodes`
+before running the initial binding pass (including conditional and repeat
+expansion) while detached; conditional and raw-HTML swaps maintain those
+own-root snapshots in place without retaining removed repeat subtrees.
 Repeat records retain no consumed marker ordinal or closing marker. Wiring and
 relocation always supply the live container; disposal clears it rather than
 rediscovering ownership from historical nodes.

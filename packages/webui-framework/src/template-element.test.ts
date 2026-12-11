@@ -2909,4 +2909,176 @@ describe('TemplateElement — nested root structural block placement and movemen
     assert.deepEqual(focusedOptions, { preventScroll: true }, 'insertBefore fallback must restore focus without scrolling');
     assert.equal(fakeDoc.activeElement, a as unknown as Element);
   });
+
+  test('$hydrate keeps trailing siblings when a root repeat wraps cells in a child container (ARIA virtual grid shape)', () => {
+    const container = new FakeContainer();
+    const condStart = fakeNode(8, 'wc', 'wc');
+    const gridStart = fakeNode(8, 'grid-wr', 'wr');
+    const rowWrapper = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+    rowWrapper.nodeType = 1;
+    rowWrapper.localName = 'div';
+    rowWrapper.label = 'row-wrapper';
+    rowWrapper.parentNode = null;
+    rowWrapper.nextSibling = null;
+    rowWrapper.remove = function () { this.parentNode?.removeChild(this); };
+    const cell0 = Object.assign(fakeNode(1, 'CELL0'), { localName: 'div', firstChild: null, childNodes: [] });
+    rowWrapper.insertBefore(cell0, null);
+    const trailing = Object.assign(fakeNode(1, 'AFTER'), { localName: 'span', firstChild: null, childNodes: [] });
+    const condEnd = fakeNode(8, '/wc', '/wc');
+
+    for (const n of [condStart, gridStart, rowWrapper, trailing, condEnd]) {
+      container.insertBefore(n, null);
+    }
+
+    const cellBlock: TemplateBlockMeta = { h: '<div></div>', l: [2, 0] };
+    const condBlock: TemplateBlockMeta = {
+      h: '<span></span>',
+      l: [2, 0],
+      r: [[0, 'cell', 0, [0, 0]]],
+    };
+    const meta: TemplateMeta = {
+      v: 8, h: '', l: [0], p: ['cells'], b: [cellBlock, condBlock],
+    };
+
+    const host = Object.assign(new TemplateElement(), { cells: ['c0'] });
+    Object.defineProperty(host, '$meta', { value: meta });
+    Object.defineProperty(host, '$hydrateRepeats', {
+      value(instance: TemplateInstance, repeats: NonNullable<TemplateBlockMeta['r']>): void {
+        const cellInst: TemplateInstance = {
+          meta: cellBlock,
+          container: rowWrapper as unknown as ParentNode & Node,
+          parent: instance,
+          nodes: [cell0 as unknown as Node],
+          targets: [],
+          conds: [],
+          repeats: [],
+        };
+        instance.repeats[0] = {
+          collection: 'cells',
+          itemVar: 'cell',
+          blockIndex: repeats[0][2],
+          container: container as unknown as ParentNode & Node,
+          start: gridStart as unknown as Comment,
+          owner: instance,
+          instances: [cellInst],
+          synced: true,
+        };
+      },
+    });
+    const hydrate = host as unknown as {
+      $hydrate(
+        ssrRoot: Node,
+        blockMeta: TemplateBlockMeta,
+        scope?: unknown,
+        rangeStart?: Node,
+        rangeEnd?: Node | null,
+      ): TemplateInstance;
+    };
+
+    const condInst = hydrate.$hydrate(
+      container as unknown as Node,
+      condBlock,
+      undefined,
+      condStart as unknown as Node,
+      condEnd as unknown as Node,
+    );
+
+    assert.equal(
+      condInst.nodes.includes(trailing as unknown as Node),
+      true,
+      'trailing outer sibling must not be truncated when repeat instances live inside a wrapper element',
+    );
+    host.$removeInstance(condInst);
+    assert.equal(trailing.parentNode, null, 'hiding the conditional must remove its trailing sibling');
+  });
+
+  test('$hydrate preserves exact-size 1-node and non-comment 2-node fast paths when nested structural bindings exist', () => {
+    const emptyBlock: TemplateBlockMeta = { h: '', l: [0] };
+    const oneNodeRowBlock: TemplateBlockMeta = {
+      h: '<div></div>',
+      l: [2, 1],
+      r: [[0, 'x', 0, [1, 0]]],
+    };
+    const twoNodeRowBlock: TemplateBlockMeta = {
+      h: '<span></span><em></em>',
+      l: [4, 1, 0],
+      r: [[0, 'x', 0, [1, 0]]],
+    };
+    const meta: TemplateMeta = {
+      v: 8, h: '', l: [0], p: ['xs'], b: [emptyBlock, oneNodeRowBlock, twoNodeRowBlock],
+    };
+
+    const runHydrate = (block: TemplateBlockMeta, nodes: FakeNode[]): { inst: TemplateInstance; pushCalls: number } => {
+      const container = new FakeContainer();
+      const start = fakeNode(8, 'wi', 'wi');
+      const end = fakeNode(8, '/wr', '/wr');
+      container.insertBefore(start, null);
+      for (const n of nodes) container.insertBefore(n, null);
+      container.insertBefore(end, null);
+
+      const host = Object.assign(new TemplateElement(), { xs: [] as string[] });
+      Object.defineProperty(host, '$meta', { value: meta });
+      const hydrate = host as unknown as {
+        $hydrate(
+          ssrRoot: Node,
+          blockMeta: TemplateBlockMeta,
+          scope?: unknown,
+          rangeStart?: Node,
+          rangeEnd?: Node | null,
+        ): TemplateInstance;
+      };
+
+      const origPush = Array.prototype.push;
+      let pushCalls = 0;
+      Array.prototype.push = function (this: unknown[], ...args: unknown[]): number {
+        if (args.length === 1 && args[0] === nodes[0]) pushCalls += 1;
+        return origPush.apply(this, args);
+      };
+      try {
+        const inst = hydrate.$hydrate(
+          container as unknown as Node,
+          block,
+          undefined,
+          start as unknown as Node,
+          end as unknown as Node,
+        );
+        return { inst, pushCalls };
+      } finally {
+        Array.prototype.push = origPush;
+      }
+    };
+
+    // 1-node row with an inner nested <for> inside the <div> wrapper -> hits [first] fast path (0 push calls).
+    const wrapDiv = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+    wrapDiv.nodeType = 1;
+    wrapDiv.localName = 'div';
+    wrapDiv.label = 'wrap';
+    wrapDiv.parentNode = null;
+    wrapDiv.nextSibling = null;
+    wrapDiv.remove = function () { this.parentNode?.removeChild(this); };
+    wrapDiv.insertBefore(fakeNode(8, 'wr', 'wr'), null);
+    wrapDiv.insertBefore(fakeNode(8, '/wr', '/wr'), null);
+
+    const one = runHydrate(oneNodeRowBlock, [wrapDiv]);
+    assert.deepEqual(one.inst.nodes, [wrapDiv as unknown as Node]);
+    assert.equal(one.inst.repeats.length, 1);
+    assert.equal(one.pushCalls, 0, 'single-node hydrated row must use exact [first] literal');
+
+    // 2-node row starting with a non-comment element -> hits [first, second] fast path (0 push calls).
+    const spanEl = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+    spanEl.nodeType = 1;
+    spanEl.localName = 'span';
+    spanEl.label = 'span';
+    spanEl.parentNode = null;
+    spanEl.nextSibling = null;
+    spanEl.remove = function () { this.parentNode?.removeChild(this); };
+    spanEl.insertBefore(fakeNode(8, 'wr', 'wr'), null);
+    spanEl.insertBefore(fakeNode(8, '/wr', '/wr'), null);
+    const emEl = Object.assign(fakeNode(1, 'em'), { localName: 'em', firstChild: null, childNodes: [] });
+
+    const two = runHydrate(twoNodeRowBlock, [spanEl, emEl]);
+    assert.deepEqual(two.inst.nodes, [spanEl as unknown as Node, emEl as unknown as Node]);
+    assert.equal(two.inst.repeats.length, 1);
+    assert.equal(two.pushCalls, 0, 'two-node row with non-comment first node must use exact [first, second] literal');
+  });
 });

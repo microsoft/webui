@@ -157,11 +157,14 @@ input value remains associated with its position.
 ### Explicit keys
 
 Use an explicit key when reordered, prepended, or removed items must retain
-their existing DOM and component-local state. Keyed updates skip unchanged
-prefixes and suffixes, move only the minimal out-of-order subset of items, and
-use atomic `moveBefore()` when supported by the browser (falling back to
-focus-preserving `insertBefore()` on browsers such as iOS/Safari) so live state
-such as focus and connected custom elements stays intact across reorders:
+their existing DOM and component-local state. Keyed updates move only the
+minimum out-of-order subset of items. On browsers that support atomic
+`moveBefore()`, moved items stay connected without firing
+`disconnectedCallback()` or `connectedCallback()`, preserving live DOM state
+such as focus and active custom elements. When `moveBefore()` is unavailable or
+falls back to `insertBefore()`, WebUI still retains node identity and restores
+focus when possible, though custom elements run `disconnectedCallback()` and
+`connectedCallback()` during the move:
 
 ```html
 <for each="item in items">

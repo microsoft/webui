@@ -443,18 +443,20 @@ function childNodesArray(parent: Node): Node[] {
 function rangeNodesArray(start: Node, end: Node | null, owner?: TemplateInstance): Node[] {
   const first = start.nextSibling;
   if (!first || first === end) return [];
-  const skip = !!owner && (owner.repeats.length > 0 || owner.conds.length > 0);
   const second = first.nextSibling;
-  if (!skip) {
-    if (second === end) return [first];
-    if (second?.nextSibling === end) return [first, second];
+  if (second === end) return [first];
+  const skip = !!owner && (owner.repeats.length > 0 || owner.conds.length > 0);
+  if ((!skip || first.nodeType !== 8 /* COMMENT_NODE */) && second?.nextSibling === end) {
+    return [first, second];
   }
+  const parent = start.parentNode;
   const result: Node[] = [];
   for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
     result.push(node);
     if (skip && node.nodeType === 8 /* COMMENT_NODE */) {
       const rep = findRootRepeat(owner, node);
-      if (rep) node = lastRepeatNode(rep) ?? node;
+      const tail = rep && lastRepeatNode(rep);
+      if (tail && tail.parentNode === parent) node = tail;
     }
   }
   return result;
@@ -2210,18 +2212,20 @@ function mountClientTemplate(
   stagingRoot: Element | DocumentFragment,
   instance: TemplateInstance,
 ): boolean {
-  if (instance !== STATIC_CLIENT_VIEW) host.$updateInstance(instance);
-  const structural = instance.repeats.length || instance.conds.length;
-  if (componentStyleRuntime?.hasTemplateLinks(meta)) {
+  const hasLinks = !!componentStyleRuntime?.hasTemplateLinks(meta);
+  if (hasLinks) {
     if (instance === STATIC_CLIENT_VIEW) {
       instance = host['$root'] = createTemplateInstance(stagingRoot, meta);
     }
+    // Snapshot own root nodes before initial updates expand root repeats.
     instance.nodes = childNodesArray(stagingRoot);
-    if (deferClientTemplate(host, meta, root, stagingRoot, instance)) {
-      host['$dm'] = true;
-      host['$ready'] = false;
-      return true;
-    }
+  }
+  if (instance !== STATIC_CLIENT_VIEW) host.$updateInstance(instance);
+  const structural = instance.repeats.length || instance.conds.length;
+  if (hasLinks && deferClientTemplate(host, meta, root, stagingRoot, instance)) {
+    host['$dm'] = true;
+    host['$ready'] = false;
+    return true;
   }
   if (structural) replaceInstanceContainer(instance, stagingRoot, root);
   appendStagedChildren(root, stagingRoot, host);
@@ -2262,9 +2266,6 @@ function deferClientTemplate(
       beforeAppend: () => {
         if (host['$root'] !== instance || !host['$hydrated']) return;
         host.$updateInstance(instance);
-        if (instance.repeats.length !== 0 || instance.conds.length !== 0) {
-          instance.nodes = childNodesArray(stagingRoot);
-        }
       },
       afterAppend: () => {
         if (host['$root'] !== instance || !host['$hydrated']) return;
