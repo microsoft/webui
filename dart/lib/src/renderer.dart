@@ -176,6 +176,26 @@ abstract interface class WebUIRenderer implements Finalizable {
   void close();
 }
 
+@pragma('vm:prefer-inline')
+(Pointer<Char>, int) _writePreparedState(
+  Pointer<Uint8> base,
+  int totalBlockBytes,
+  int offset,
+  PreparedRenderState prepared,
+) => prepared.validateNulOnCopy
+    ? writeValidatedNulTerminatedSlice(
+        base,
+        totalBlockBytes,
+        offset,
+        prepared.bytes,
+        'utf8Json',
+      )
+    : writeNulTerminatedSlice(base, totalBlockBytes, offset, prepared.bytes);
+
+/// Exposes [renderer]'s internal [NativeScratchBuffer] for package unit tests.
+NativeScratchBuffer debugRendererScratchBuffer(WebUIRenderer renderer) =>
+    (renderer as _NativeWebUIRenderer)._scratch;
+
 final class _NativeWebUIRenderer implements WebUIRenderer {
   _NativeWebUIRenderer._({
     required Pointer<webui_protocol_t> protocol,
@@ -217,42 +237,34 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
     });
 
     final Pointer<Void> handlerPtr;
-    final pluginId = plugin._nativePluginId;
-    if (pluginId == null) {
-      final created = webui_handler_create();
-      if (created == nullptr) {
-        final message = readLastWebUIErrorMessage();
-        webui_protocol_destroy(protocolPtr);
-        throw WebUIException(
-          operation: 'webui_handler_create',
-          message: message,
-        );
-      }
-      handlerPtr = created;
-    } else {
-      final pluginBytes = encodeValidatedCStringUtf8(pluginId, 'pluginId');
-      String? failureMessage;
-      Pointer<Void> created = nullptr;
-      withContiguousNativeBlock(pluginBytes.length + 1, (base) {
-        final (pluginPtr, _) = writeNulTerminatedSlice(
-          base,
-          pluginBytes.length + 1,
-          0,
-          pluginBytes,
-        );
-        created = webui_handler_create_with_plugin(pluginPtr);
+    try {
+      final pluginId = plugin._nativePluginId;
+      if (pluginId == null) {
+        final created = webui_handler_create();
         if (created == nullptr) {
-          failureMessage = readLastWebUIErrorMessage();
+          throwLastWebUIError('webui_handler_create');
         }
-      });
-      if (created == nullptr) {
-        webui_protocol_destroy(protocolPtr);
-        throw WebUIException(
-          operation: 'webui_handler_create_with_plugin',
-          message: failureMessage ?? unknownNativeWebUIError,
-        );
+        handlerPtr = created;
+      } else {
+        final maxPluginBytes = maxNulTerminatedUtf8Bytes(pluginId);
+        handlerPtr = withContiguousNativeBlock(maxPluginBytes, (base) {
+          final (pluginPtr, _) = writeValidatedCStringSlice(
+            base,
+            maxPluginBytes,
+            0,
+            pluginId,
+            'pluginId',
+          );
+          final created = webui_handler_create_with_plugin(pluginPtr);
+          if (created == nullptr) {
+            throwLastWebUIError('webui_handler_create_with_plugin');
+          }
+          return created;
+        });
       }
-      handlerPtr = created;
+    } catch (_) {
+      webui_protocol_destroy(protocolPtr);
+      rethrow;
     }
 
     return _NativeWebUIRenderer._(
@@ -265,6 +277,7 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
 
   Pointer<webui_protocol_t> _protocol;
   Pointer<Void> _handler;
+  final NativeScratchBuffer _scratch = NativeScratchBuffer();
   bool _isClosed = false;
 
   @override
@@ -303,56 +316,45 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
     RenderOptions options = const RenderOptions(),
   }) {
     _ensureOpen();
-    final entryBytes = encodeValidatedCStringUtf8(
-      options.entryId,
-      'options.entryId',
-    );
-    final pathBytes = encodeValidatedCStringUtf8(
-      options.requestPath,
-      'options.requestPath',
-    );
-    final rawNonce = options.nonce;
-    final Uint8List? nonceBytes = rawNonce == null
-        ? null
-        : encodeValidatedCStringUtf8(rawNonce, 'options.nonce');
-    final stateBytes = encodeRenderStateToUtf8(state);
+    final preparedState = prepareRenderStateUtf8(state);
     // Re-verify `_isClosed` after JSON encoding because a user-supplied custom
     // `toJson()` method could have invoked `renderer.close()` re-entrantly.
     _ensureOpen();
 
-    if (nonceBytes == null || nonceBytes.isEmpty) {
-      // Contiguous block layout (16-byte aligned `malloc` base):
+    final rawNonce = options.nonce;
+    if (rawNonce == null || rawNonce.isEmpty) {
+      // Contiguous scratch layout (8/16-byte aligned base):
       //   [0 .. sizeOf<UintPtr>()) : `size_t out_len` scalar out-parameter
       //   [headerBytes .. end)     : NUL-terminated `state`, `entry`, `path`
       final headerBytes = sizeOf<UintPtr>();
-      final totalBytes =
+      final maxBytes =
           headerBytes +
-          (stateBytes.length + 1) +
-          (entryBytes.length + 1) +
-          (pathBytes.length + 1);
+          (preparedState.bytes.length + 1) +
+          maxNulTerminatedUtf8Bytes(options.entryId) +
+          maxNulTerminatedUtf8Bytes(options.requestPath);
 
-      return withContiguousNativeBlock(totalBytes, (base) {
+      final base = _scratch.acquire(maxBytes);
+      try {
         final outLenPtr = base.cast<UintPtr>();
-        var offset = headerBytes;
-        final (statePtr, o1) = writeNulTerminatedSlice(
+        final (statePtr, o1) = _writePreparedState(
           base,
-          totalBytes,
-          offset,
-          stateBytes,
+          maxBytes,
+          headerBytes,
+          preparedState,
         );
-        offset = o1;
-        final (entryPtr, o2) = writeNulTerminatedSlice(
+        final (entryPtr, o2) = writeValidatedCStringSlice(
           base,
-          totalBytes,
-          offset,
-          entryBytes,
+          maxBytes,
+          o1,
+          options.entryId,
+          'options.entryId',
         );
-        offset = o2;
-        final (pathPtr, _) = writeNulTerminatedSlice(
+        final (pathPtr, _) = writeValidatedCStringSlice(
           base,
-          totalBytes,
-          offset,
-          pathBytes,
+          maxBytes,
+          o2,
+          options.requestPath,
+          'options.requestPath',
         );
 
         final resultPtr = webui_handler_render(
@@ -375,52 +377,54 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
           entryId: options.entryId,
           requestPath: options.requestPath,
         );
-      });
+      } finally {
+        _scratch.releaseIfTemporary(base);
+      }
     }
 
-    // Contiguous block layout for nonced renders (natural pointer alignment):
+    // Contiguous scratch layout for nonced renders (natural pointer alignment):
     //   [0 .. optionsStructBytes)            : `webui_render_options_t` struct
     //   [optionsStructBytes .. headerBytes)  : `size_t out_len` out-parameter
-    //   [headerBytes .. totalBytes)          : NUL-terminated C strings
+    //   [headerBytes .. end)                 : NUL-terminated C strings
     final optionsStructBytes = sizeOf<webui_render_options_t>();
     final headerBytes = optionsStructBytes + sizeOf<UintPtr>();
-    final totalBytes =
+    final maxBytes =
         headerBytes +
-        (stateBytes.length + 1) +
-        (entryBytes.length + 1) +
-        (pathBytes.length + 1) +
-        (nonceBytes.length + 1);
+        (preparedState.bytes.length + 1) +
+        maxNulTerminatedUtf8Bytes(options.entryId) +
+        maxNulTerminatedUtf8Bytes(options.requestPath) +
+        maxNulTerminatedUtf8Bytes(rawNonce);
 
-    return withContiguousNativeBlock(totalBytes, (base) {
+    final base = _scratch.acquire(maxBytes);
+    try {
       final optionsPtr = base.cast<webui_render_options_t>();
       final outLenPtr = (base + optionsStructBytes).cast<UintPtr>();
-      var offset = headerBytes;
-      final (statePtr, o1) = writeNulTerminatedSlice(
+      final (statePtr, o1) = _writePreparedState(
         base,
-        totalBytes,
-        offset,
-        stateBytes,
+        maxBytes,
+        headerBytes,
+        preparedState,
       );
-      offset = o1;
-      final (entryPtr, o2) = writeNulTerminatedSlice(
+      final (entryPtr, o2) = writeValidatedCStringSlice(
         base,
-        totalBytes,
-        offset,
-        entryBytes,
+        maxBytes,
+        o1,
+        options.entryId,
+        'options.entryId',
       );
-      offset = o2;
-      final (pathPtr, o3) = writeNulTerminatedSlice(
+      final (pathPtr, o3) = writeValidatedCStringSlice(
         base,
-        totalBytes,
-        offset,
-        pathBytes,
+        maxBytes,
+        o2,
+        options.requestPath,
+        'options.requestPath',
       );
-      offset = o3;
-      final (noncePtr, _) = writeNulTerminatedSlice(
+      final (noncePtr, _) = writeValidatedCStringSlice(
         base,
-        totalBytes,
-        offset,
-        nonceBytes,
+        maxBytes,
+        o3,
+        rawNonce,
+        'options.nonce',
       );
 
       optionsPtr.ref
@@ -447,7 +451,9 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
         entryId: options.entryId,
         requestPath: options.requestPath,
       );
-    });
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
   }
 
   Uint8List _extractAndFreeRenderResult(
@@ -489,49 +495,43 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
     String inventoryHex = '',
   }) {
     _ensureOpen();
-    final entryBytes = encodeValidatedCStringUtf8(entryId, 'entryId');
-    final pathBytes = encodeValidatedCStringUtf8(requestPath, 'requestPath');
-    final inventoryBytes = encodeValidatedCStringUtf8(
-      inventoryHex,
-      'inventoryHex',
-    );
-    final stateBytes = encodeRenderStateToUtf8(state);
+    final preparedState = prepareRenderStateUtf8(state);
     _ensureOpen();
 
-    final totalBytes =
-        (stateBytes.length + 1) +
-        (entryBytes.length + 1) +
-        (pathBytes.length + 1) +
-        (inventoryBytes.length + 1);
+    final maxBytes =
+        (preparedState.bytes.length + 1) +
+        maxNulTerminatedUtf8Bytes(entryId) +
+        maxNulTerminatedUtf8Bytes(requestPath) +
+        maxNulTerminatedUtf8Bytes(inventoryHex);
 
-    return withContiguousNativeBlock(totalBytes, (base) {
-      var offset = 0;
-      final (statePtr, o1) = writeNulTerminatedSlice(
+    final base = _scratch.acquire(maxBytes);
+    try {
+      final (statePtr, o1) = _writePreparedState(
         base,
-        totalBytes,
-        offset,
-        stateBytes,
+        maxBytes,
+        0,
+        preparedState,
       );
-      offset = o1;
-      final (entryPtr, o2) = writeNulTerminatedSlice(
+      final (entryPtr, o2) = writeValidatedCStringSlice(
         base,
-        totalBytes,
-        offset,
-        entryBytes,
+        maxBytes,
+        o1,
+        entryId,
+        'entryId',
       );
-      offset = o2;
-      final (pathPtr, o3) = writeNulTerminatedSlice(
+      final (pathPtr, o3) = writeValidatedCStringSlice(
         base,
-        totalBytes,
-        offset,
-        pathBytes,
+        maxBytes,
+        o2,
+        requestPath,
+        'requestPath',
       );
-      offset = o3;
-      final (inventoryPtr, _) = writeNulTerminatedSlice(
+      final (inventoryPtr, _) = writeValidatedCStringSlice(
         base,
-        totalBytes,
-        offset,
-        inventoryBytes,
+        maxBytes,
+        o3,
+        inventoryHex,
+        'inventoryHex',
       );
 
       final outPtr = webui_protocol_render_partial(
@@ -553,7 +553,9 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
       } finally {
         webui_free(outPtr);
       }
-    });
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
   }
 
   @override
@@ -565,30 +567,25 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
     for (var i = 0; i < componentTags.length; i++) {
       validateNoInteriorNul(componentTags[i], 'componentTags[$i]');
     }
-    final inventoryBytes = encodeValidatedCStringUtf8(
-      inventoryHex,
-      'inventoryHex',
-    );
-    final encodedTags = JsonUtf8Encoder().convert(componentTags);
-    final tagsBytes = encodedTags is Uint8List
-        ? encodedTags
-        : Uint8List.fromList(encodedTags);
-    validateNoInteriorNulBytes(tagsBytes, 'componentTags');
+    final tagsBytes = encodeJsonToUtf8(componentTags);
     _ensureOpen();
 
-    final totalBytes = (tagsBytes.length + 1) + (inventoryBytes.length + 1);
-    return withContiguousNativeBlock(totalBytes, (base) {
+    final maxBytes =
+        (tagsBytes.length + 1) + maxNulTerminatedUtf8Bytes(inventoryHex);
+    final base = _scratch.acquire(maxBytes);
+    try {
       final (tagsPtr, nextOffset) = writeNulTerminatedSlice(
         base,
-        totalBytes,
+        maxBytes,
         0,
         tagsBytes,
       );
-      final (inventoryPtr, _) = writeNulTerminatedSlice(
+      final (inventoryPtr, _) = writeValidatedCStringSlice(
         base,
-        totalBytes,
+        maxBytes,
         nextOffset,
-        inventoryBytes,
+        inventoryHex,
+        'inventoryHex',
       );
 
       final outPtr = webui_protocol_render_component_templates(
@@ -604,7 +601,9 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
       } finally {
         webui_free(outPtr);
       }
-    });
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
   }
 
   @override
@@ -641,6 +640,7 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
     // can never double-free `_handler` or `_protocol`.
     _handlerFinalizer.detach(this);
     _protocolFinalizer.detach(this);
+    _scratch.dispose();
     final handler = _handler;
     final protocol = _protocol;
     _handler = nullptr;

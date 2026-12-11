@@ -2,11 +2,16 @@
 // Licensed under the MIT license.
 
 import 'dart:convert';
+import 'dart:ffi' show nullptr;
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:microsoft_webui/microsoft_webui.dart';
+import 'package:microsoft_webui/src/ffi/staging.dart'
+    show validateNoInteriorNulBytes;
+import 'package:microsoft_webui/src/renderer.dart'
+    show debugRendererScratchBuffer;
 import 'package:test/test.dart';
 
 String _requireProtocolPath() {
@@ -302,7 +307,9 @@ void main() {
     test('rejects interior NUL across all string and byte inputs and propagates JsonUnsupportedObjectError', () {
       expect(() => RenderState.fromJson('{"a":"b\x00c"}'), throwsArgumentError);
       expect(
-        () => RenderState.fromUtf8(Uint8List.fromList(<int>[0x7b, 0x00, 0x7d])),
+        () => renderer.renderBytes(
+          RenderState.fromUtf8(Uint8List.fromList(<int>[0x7b, 0x00, 0x7d])),
+        ),
         throwsArgumentError,
       );
       expect(
@@ -379,6 +386,118 @@ void main() {
         ),
         throwsA(isA<JsonUnsupportedObjectError>()),
       );
+
+      // Non-ASCII option strings with and without interior NULs exercise the
+      // UTF-8 fallback branch of `writeValidatedCStringSlice`.
+      final nonAsciiRouteHtml = renderer.renderHtml(
+        RenderState.fromMap(<String, Object?>{
+          'title': 'Unicode Path',
+          'message': 'Ok',
+          'cardLabel': 'C',
+        }),
+        options: const RenderOptions(requestPath: '/café'),
+      );
+      expect(nonAsciiRouteHtml, contains('<title>Unicode Path</title>'));
+      expect(
+        () => renderer.renderBytes(
+          const RenderState.empty(),
+          options: const RenderOptions(requestPath: '/café\x00bad'),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('detects interior 0x00 across all 64-bit SWAR byte lanes, lengths, sublistViews, and post-construction mutations', () {
+      // Verify zero false positives across SWAR boundary bytes (0x01, 0x7F,
+      // 0x80, 0xFF) and multi-byte UTF-8 high-bit sequences.
+      for (var len = 1; len <= 33; len++) {
+        final boundaryBytes = Uint8List.fromList(
+          List<int>.generate(
+            len,
+            (i) => const <int>[
+              0x01,
+              0x02,
+              0x7e,
+              0x7f,
+              0x80,
+              0x81,
+              0xfe,
+              0xff,
+            ][i & 7],
+          ),
+        );
+        expect(
+          () => validateNoInteriorNulBytes(boundaryBytes, 'boundaryBytes'),
+          returnsNormally,
+        );
+      }
+
+      final highBitPayload = utf8.encode(
+        '{"title":"\x7f café 世界 🚀","message":"ok","cardLabel":"c"}',
+      );
+      final highBitHtml = renderer.renderHtml(
+        RenderState.fromUtf8(highBitPayload),
+      );
+      expect(highBitHtml, contains('café 世界 🚀'));
+
+      // Raw 0x01 passes Dart SWAR NUL checks (reaching Rust's JSON parser as
+      // WebUIException rather than a false-positive Dart ArgumentError).
+      expect(
+        () => renderer.renderBytes(
+          RenderState.fromUtf8(Uint8List.fromList(utf8.encode('{"a":"\x01"}'))),
+        ),
+        throwsA(isA<WebUIException>()),
+      );
+
+      // Sweep payload lengths covering <8-byte direct loops, exact 8-byte
+      // words, and multi-word + tail slices, injecting 0x00 at every byte
+      // offset both at construction time and via post-construction mutation.
+      for (final fillerLen in <int>[0, 1, 7, 8, 9, 15, 16, 23, 31]) {
+        final validJson = '{"a":"${'x' * fillerLen}"}';
+        final baseBytes = utf8.encode(validJson);
+
+        for (var pos = 0; pos < baseBytes.length; pos++) {
+          final corrupted = Uint8List.fromList(baseBytes);
+          corrupted[pos] = 0;
+          expect(
+            () => renderer.renderBytes(RenderState.fromUtf8(corrupted)),
+            throwsArgumentError,
+            reason:
+                'renderBytes must reject 0x00 at pos=$pos len=${baseBytes.length}',
+          );
+          expect(
+            () => RenderState.fromUtf8(
+              corrupted,
+            ).withInjection(const WebUIDocumentInjection(headEnd: '<!--h-->')),
+            throwsArgumentError,
+            reason:
+                'withInjection must reject 0x00 at pos=$pos len=${baseBytes.length}',
+          );
+
+          // Non-zero sublistView offset (`offset = 3`) with post-construction
+          // mutation exercises misaligned + word-aligned fused SWAR copy.
+          final backing = Uint8List(baseBytes.length + 11);
+          backing.setRange(3, 3 + baseBytes.length, baseBytes);
+          final view = Uint8List.sublistView(backing, 3, 3 + baseBytes.length);
+          final prevalidated = RenderState.fromUtf8(view);
+          view[pos] = 0;
+          expect(
+            () => renderer.renderBytes(prevalidated),
+            throwsArgumentError,
+            reason:
+                'renderBytes fused SWAR copy must reject mutated 0x00 at pos=$pos len=${baseBytes.length}',
+          );
+          expect(
+            () => renderer.renderPartialBytes(
+              prevalidated,
+              requestPath: '/about',
+            ),
+            throwsArgumentError,
+            reason:
+                'renderPartialBytes fused SWAR copy must reject mutated 0x00 at pos=$pos len=${baseBytes.length}',
+          );
+        }
+      }
     });
   });
 
@@ -534,6 +653,65 @@ void main() {
         }),
       );
       expect(largeHtml, contains(largeMessage));
+    });
+
+    test('reuses native scratch buffer up to 64 KiB cap, frees >64 KiB one-shot blocks, and disposes on close', () {
+      final localRenderer = WebUIRenderer.fromBytes(protocolBytes);
+      final scratch = debugRendererScratchBuffer(localRenderer);
+      expect(scratch.debugRetainedCapacity, 0);
+      expect(scratch.debugRetainedPointer, nullptr);
+
+      // First small render allocates the 4 KiB initial scratch buffer.
+      localRenderer.renderBytes(
+        RenderState.fromMap(const <String, Object?>{
+          'title': 'Small-1',
+          'message': 'Hello',
+          'cardLabel': 'C',
+        }),
+      );
+      expect(scratch.debugRetainedCapacity, 4096);
+      final firstPtr = scratch.debugRetainedPointer;
+      expect(firstPtr, isNot(equals(nullptr)));
+
+      // Subsequent small render reuses the exact same native block pointer.
+      localRenderer.renderBytes(
+        RenderState.fromMap(const <String, Object?>{
+          'title': 'Small-2',
+          'message': 'World',
+          'cardLabel': 'C',
+        }),
+      );
+      expect(scratch.debugRetainedCapacity, 4096);
+      expect(scratch.debugRetainedPointer, equals(firstPtr));
+
+      // 20 KiB payload grows scratch capacity by powers of two to 32 KiB.
+      localRenderer.renderBytes(
+        RenderState.fromMap(<String, Object?>{
+          'title': 'Medium',
+          'message': 'M' * (20 * 1024),
+          'cardLabel': 'C',
+        }),
+      );
+      expect(scratch.debugRetainedCapacity, 32768);
+      final mediumPtr = scratch.debugRetainedPointer;
+
+      // >64 KiB (140 KiB) payload uses a temporary one-shot block without
+      // expanding retained scratch memory past the 64 KiB cap.
+      final oversizedOut = localRenderer.renderHtml(
+        RenderState.fromMap(<String, Object?>{
+          'title': 'Oversized',
+          'message': 'O' * (140 * 1024),
+          'cardLabel': 'C',
+        }),
+      );
+      expect(oversizedOut, contains('Oversized'));
+      expect(scratch.debugRetainedCapacity, 32768);
+      expect(scratch.debugRetainedPointer, equals(mediumPtr));
+
+      // Closing the renderer deterministically releases the retained buffer.
+      localRenderer.close();
+      expect(scratch.debugRetainedCapacity, 0);
+      expect(scratch.debugRetainedPointer, nullptr);
     });
 
     test('does not retain or mutate caller Uint8List buffers', () {

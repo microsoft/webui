@@ -9,14 +9,17 @@ import 'package:path/path.dart' as p;
 // Dart FFI `@Native(..., isLeaf: true)` vs `isLeaf: false`:
 // - `isLeaf: true` emits a direct C call without transitioning the thread out
 //   of the Dart VM's generated-code execution state (~15-30 ns faster). Leaf
-//   calls MUST finish quickly, must not block on I/O, and must never invoke
-//   Dart callbacks. We mark O(1) field/slice readers, thread-local helpers,
-//   and O(1) destructors as leaf calls.
+//   calls MUST finish in bounded O(1) time, must not block on I/O, and must
+//   never invoke Dart callbacks. We mark only O(1) field/slice readers, the
+//   thread-local error pointer getter, and O(1) fixed-size struct destructors
+//   as leaf calls.
 // - `isLeaf: false` transitions the OS thread into a Dart VM GC safepoint
-//   before entering Rust so long renders, protobuf indexing, or O(N)
-//   `Arc<Protocol>` drops never stall garbage collection on sibling isolates.
+//   before entering Rust so renders, protobuf indexing, O(N) `Arc<Protocol>`
+//   drops, and unbounded C-string `strlen`/copy helpers (`webui_free` via
+//   `CString::from_raw`, `webui_handler_set_nonce` via `CStr::from_ptr`) never
+//   stall stop-the-world garbage collection on sibling worker isolates.
 const Set<String> _leafFunctions = <String>{
-  // 11 slice and field getters.
+  // 11 O(1) slice and field getters.
   'webui_render_bytes',
   'webui_streaming_step_bytes',
   'webui_streaming_step_done',
@@ -28,20 +31,22 @@ const Set<String> _leafFunctions = <String>{
   'webui_streaming_step_boundary_key_type',
   'webui_streaming_step_boundary_key_string',
   'webui_streaming_step_boundary_key_number',
-  // 2 thread-local and field helpers.
+  // 1 O(1) thread-local pointer reader.
   'webui_last_error',
-  'webui_handler_set_nonce',
-  // 4 O(1) destructors.
-  'webui_free',
+  // 3 O(1) fixed-size handle destructors.
   'webui_render_free',
   'webui_streaming_step_destroy',
   'webui_handler_destroy',
 };
 
 const Set<String> _nonLeafFunctions = <String>{
-  // 2 O(N) Arc<Protocol> destructors.
+  // 3 O(N) destructors (`webui_free` runs `CString::from_raw` `strlen`;
+  // protocol and session drops release `Arc<Protocol>` graphs).
+  'webui_free',
   'webui_protocol_destroy',
   'webui_streaming_session_destroy',
+  // 1 O(N) C-string mutator (`CStr::from_ptr` + UTF-8 check + allocation).
+  'webui_handler_set_nonce',
   // 3 constructors.
   'webui_protocol_create',
   'webui_handler_create',

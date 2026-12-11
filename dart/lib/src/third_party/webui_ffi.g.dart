@@ -23,7 +23,7 @@ import 'dart:ffi' as ffi;
 /// `string_ptr` must be a pointer returned by a WebUI FFI function such as
 /// [`webui_protocol_render_partial`], or `NULL`
 /// (in which case this function is a no-op).
-@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Char>)>(isLeaf: true)
+@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Char>)>()
 external void webui_free(ffi.Pointer<ffi.Char> string_ptr);
 
 /// Create a new WebUI handler instance.
@@ -145,9 +145,7 @@ external ffi.Pointer<webui_render_t> webui_handler_render_with_options(
 /// * `handler_ptr` must be a valid pointer returned by [`webui_handler_create`].
 /// * `nonce` must be a valid null-terminated UTF-8 string, or `NULL`.
 /// * Caller must ensure exclusive access to `handler_ptr` (no concurrent calls).
-@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Char>)>(
-  isLeaf: true,
-)
+@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Char>)>()
 external void webui_handler_set_nonce(
   ffi.Pointer<ffi.Void> handler_ptr,
   ffi.Pointer<ffi.Char> nonce,

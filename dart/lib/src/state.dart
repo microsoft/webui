@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'ffi/staging.dart';
 
 const String _reservedWebUIKey = r'$webui';
+final JsonUtf8Encoder _jsonUtf8Encoder = JsonUtf8Encoder();
 final Uint8List _emptyJsonObjectBytes = Uint8List.fromList(const <int>[
   0x7b,
   0x7d,
@@ -63,9 +64,9 @@ final class WebUIDocumentInjection {
   int get hashCode => Object.hash(headEnd, bodyStart, bodyEnd, assetBase);
 }
 
-/// Validates [injection] fields for interior NUL characters and returns the
-/// `"$webui"` wire map omitting `null` fields.
-Map<String, String> encodeInjectionWireMap(WebUIDocumentInjection injection) {
+/// Validates [injection] fields for interior NUL characters without allocating
+/// a wire [Map].
+void validateInjection(WebUIDocumentInjection injection) {
   final headEnd = injection.headEnd;
   final bodyStart = injection.bodyStart;
   final bodyEnd = injection.bodyEnd;
@@ -82,11 +83,17 @@ Map<String, String> encodeInjectionWireMap(WebUIDocumentInjection injection) {
   if (assetBase != null) {
     validateNoInteriorNul(assetBase, 'injection.assetBase');
   }
+}
+
+/// Validates [injection] fields for interior NUL characters and returns the
+/// `"$webui"` wire map omitting `null` fields.
+Map<String, String> encodeInjectionWireMap(WebUIDocumentInjection injection) {
+  validateInjection(injection);
   return <String, String>{
-    'headEnd': ?headEnd,
-    'bodyStart': ?bodyStart,
-    'bodyEnd': ?bodyEnd,
-    'assetBase': ?assetBase,
+    'headEnd': ?injection.headEnd,
+    'bodyStart': ?injection.bodyStart,
+    'bodyEnd': ?injection.bodyEnd,
+    'assetBase': ?injection.assetBase,
   };
 }
 
@@ -127,7 +134,7 @@ final class RenderOptions {
 /// slots.
 ///
 /// Declared as a Dart 3 `sealed class` (closed algebraic sum type) so callers
-/// construct typed variants while [encodeRenderStateToUtf8] switches
+/// construct typed variants while [prepareRenderStateUtf8] switches
 /// exhaustively over the four private representations at compile time.
 sealed class RenderState {
   const RenderState._();
@@ -145,7 +152,7 @@ sealed class RenderState {
   }) {
     _rejectReservedWebUIKey(data);
     if (injection != null) {
-      encodeInjectionWireMap(injection);
+      validateInjection(injection);
     }
     return _MapRenderState(data, injection: injection);
   }
@@ -161,12 +168,11 @@ sealed class RenderState {
   /// to `libwebui_ffi` without Dart UTF-8 decoding, cloning, or `"$webui"` key
   /// filtering.
   ///
-  /// Callers must treat [utf8Json] as immutable until the render or stream
-  /// session start consuming this [RenderState] has completed.
-  factory RenderState.fromUtf8(Uint8List utf8Json) {
-    validateNoInteriorNulBytes(utf8Json, 'utf8Json');
-    return _Utf8RenderState(utf8Json);
-  }
+  /// Wraps [utf8Json] in `O(1)` and fuses interior-`0x00` validation into the
+  /// single native staging copy pass at render time (or in [withInjection]),
+  /// throwing an [ArgumentError] if any `0x00` byte is present. Callers must
+  /// treat [utf8Json] as immutable while a render or streaming step is active.
+  const factory RenderState.fromUtf8(Uint8List utf8Json) = _Utf8RenderState;
 
   /// Returns a [RenderState] attaching [injection] across all variants.
   ///
@@ -185,7 +191,7 @@ final class _EmptyRenderState extends RenderState {
 
   @override
   RenderState withInjection(WebUIDocumentInjection injection) {
-    encodeInjectionWireMap(injection);
+    validateInjection(injection);
     if (injection.isEmpty) {
       return this;
     }
@@ -201,7 +207,7 @@ final class _MapRenderState extends RenderState {
 
   @override
   RenderState withInjection(WebUIDocumentInjection injection) {
-    encodeInjectionWireMap(injection);
+    validateInjection(injection);
     _rejectReservedWebUIKey(data);
     if (injection.isEmpty) {
       return this;
@@ -217,7 +223,7 @@ final class _JsonRenderState extends RenderState {
 
   @override
   RenderState withInjection(WebUIDocumentInjection injection) {
-    encodeInjectionWireMap(injection);
+    validateInjection(injection);
     if (injection.isEmpty) {
       return this;
     }
@@ -233,7 +239,7 @@ final class _Utf8RenderState extends RenderState {
 
   @override
   RenderState withInjection(WebUIDocumentInjection injection) {
-    encodeInjectionWireMap(injection);
+    validateInjection(injection);
     if (injection.isEmpty) {
       return this;
     }
@@ -254,23 +260,29 @@ final class _Utf8RenderState extends RenderState {
   }
 }
 
-/// Serializes [state] to validated UTF-8 JSON bytes ready for contiguous FFI
-/// staging without interior `0x00` bytes.
-Uint8List encodeRenderStateToUtf8(RenderState state) {
+/// UTF-8 JSON bytes paired with whether native staging must scan for interior
+/// `0x00` bytes during the copy (needed only for caller-owned mutable
+/// [RenderState.fromUtf8] buffers).
+typedef PreparedRenderState = ({Uint8List bytes, bool validateNulOnCopy});
+
+/// Prepares [state] for native staging without redundant NUL scans on freshly
+/// serialized JSON or immutable [String] payloads.
+PreparedRenderState prepareRenderStateUtf8(RenderState state) {
   switch (state) {
     case _EmptyRenderState(:final injection):
       if (injection == null || injection.isEmpty) {
-        return _emptyJsonObjectBytes;
+        return (bytes: _emptyJsonObjectBytes, validateNulOnCopy: false);
       }
-      final bytes = _encodeJsonToUtf8(<String, Object?>{
+      // `JsonUtf8Encoder` always escapes U+0000 to `\u0000` (ASCII bytes), so
+      // serialized bytes cannot contain interior 0x00 bytes.
+      final bytes = encodeJsonToUtf8(<String, Object?>{
         _reservedWebUIKey: encodeInjectionWireMap(injection),
       });
-      validateNoInteriorNulBytes(bytes, 'state');
-      return bytes;
+      return (bytes: bytes, validateNulOnCopy: false);
 
     case _MapRenderState(:final data, :final injection):
       // Guard before serialization (avoiding a defensive `Map.of` clone when
-      // `injection` is empty), then re-check after `_encodeJsonToUtf8` in case
+      // `injection` is empty), then re-check after `encodeJsonToUtf8` in case
       // a nested custom object's `toJson()` callback mutated `data` in-flight.
       _rejectReservedWebUIKey(data);
       final Object payload;
@@ -282,21 +294,36 @@ Uint8List encodeRenderStateToUtf8(RenderState state) {
           _reservedWebUIKey: encodeInjectionWireMap(injection),
         };
       }
-      final bytes = _encodeJsonToUtf8(payload);
+      final bytes = encodeJsonToUtf8(payload);
       _rejectReservedWebUIKey(data);
-      validateNoInteriorNulBytes(bytes, 'state');
-      return bytes;
+      return (bytes: bytes, validateNulOnCopy: false);
 
     case _JsonRenderState(:final json):
-      validateNoInteriorNul(json, 'json');
-      return utf8.encode(json);
+      // `RenderState.fromJson` already validated immutable `json` at
+      // construction time.
+      return (bytes: utf8.encode(json), validateNulOnCopy: false);
 
     case _Utf8RenderState(:final utf8Json):
-      // Zero-Dart-copy fast path: verify absence of interior C-string NUL
-      // terminators and return the caller's slice for direct native staging.
-      validateNoInteriorNulBytes(utf8Json, 'utf8Json');
-      return utf8Json;
+      // Caller-owned `Uint8List` may be mutated after `fromUtf8` construction;
+      // fuse SWAR NUL detection directly into the native staging copy pass.
+      return (bytes: utf8Json, validateNulOnCopy: true);
   }
+}
+
+/// Serializes [state] to validated UTF-8 JSON bytes without interior `0x00`
+/// bytes.
+Uint8List encodeRenderStateToUtf8(RenderState state) {
+  final prepared = prepareRenderStateUtf8(state);
+  if (prepared.validateNulOnCopy) {
+    validateNoInteriorNulBytes(prepared.bytes, 'utf8Json');
+  }
+  return prepared.bytes;
+}
+
+/// Encodes [value] to UTF-8 JSON bytes using a shared [JsonUtf8Encoder].
+Uint8List encodeJsonToUtf8(Object value) {
+  final encoded = _jsonUtf8Encoder.convert(value);
+  return encoded is Uint8List ? encoded : Uint8List.fromList(encoded);
 }
 
 void _rejectReservedWebUIKey(Map<String, Object?> data) {
@@ -339,9 +366,4 @@ Map<String, Object?> _decodeJsonObjectForInjection(
     );
   }
   return decoded;
-}
-
-Uint8List _encodeJsonToUtf8(Object value) {
-  final encoded = JsonUtf8Encoder().convert(value);
-  return encoded is Uint8List ? encoded : Uint8List.fromList(encoded);
 }
