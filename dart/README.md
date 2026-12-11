@@ -12,7 +12,9 @@ installation, SDK setup, CSP nonce, partial navigation, and streaming examples.
 ## Installation
 
 Until `package:microsoft_webui` is published to `pub.dev`, depend on the `dart`
-subdirectory via a Pub `git:` dependency pinned to a release tag or commit SHA:
+subdirectory via a Pub `git:` dependency pinned to a release tag that includes
+`dart/` (starting with `v3.6.0`) or a commit SHA on `main`, paired with the
+standalone native SDK matching `webuiSdkVersion`:
 
 ```yaml
 dependencies:
@@ -20,7 +22,7 @@ dependencies:
     git:
       url: https://github.com/microsoft/webui.git
       path: dart
-      ref: v3.5.0
+      ref: v3.6.0
 ```
 
 Compile your HTML and CSS templates ahead of time with the version-matched
@@ -33,13 +35,14 @@ webui build ./src --out ./dist --plugin webui
 ## Offline Native SDK Discovery (`hook/build.dart`)
 
 `package:microsoft_webui` never downloads native binaries over the network.
-Extract the matching standalone `webui-sdk-<version>-<target>.tar.gz` release
-archive into `<workspace_root>/.webui/sdk` (pass `-m` to `tar` so extracted file
-modification times invalidate Dart's hook cache):
+Extract the matching standalone `webui-sdk-<version>-<os>-<arch>.tar.gz` release
+archive (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`,
+or `win32-arm64`) into `<workspace_root>/.webui/sdk` (pass `-m` to `tar` so
+extracted file modification times invalidate Dart's hook cache):
 
 ```sh
 mkdir -p .webui/sdk
-tar -xzmf webui-sdk-3.5.0-x86_64-unknown-linux-gnu.tar.gz -C .webui/sdk
+tar -xzmf webui-sdk-3.6.0-linux-x64.tar.gz -C .webui/sdk
 ```
 
 Because Dart executes `hook/build.dart` in a semi-hermetic subprocess that
@@ -58,17 +61,22 @@ hooks:
 ## Quick Start (`dart:io`)
 
 ```dart
+import 'dart:async';
 import 'dart:io';
 import 'package:microsoft_webui/microsoft_webui.dart';
 
 Future<void> main() async {
   final renderer = WebUIRenderer.fromFileSync('dist/protocol.bin');
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 8080);
+  final inFlight = <Future<void>>{};
+  final serverDone = Completer<void>();
 
-  try {
-    await for (final request in server) {
+  Future<void> handleRequest(HttpRequest request) async {
+    try {
       if (request.uri.path == '/stream') {
-        request.response.headers.contentType = ContentType.html;
+        request.response
+          ..bufferOutput = false
+          ..headers.contentType = ContentType.html;
         await request.response.addStream(
           renderer.streamBytes(
             RenderState.fromMap({'title': 'Streaming', 'heading': 'Live'}),
@@ -78,8 +86,7 @@ Future<void> main() async {
             }),
           ),
         );
-        await request.response.close();
-        continue;
+        return;
       }
 
       final htmlBytes = renderer.renderBytes(
@@ -92,11 +99,43 @@ Future<void> main() async {
       request.response
         ..statusCode = HttpStatus.ok
         ..headers.contentType = ContentType.html
+        ..contentLength = htmlBytes.length
         ..add(htmlBytes);
-      await request.response.close();
+    } on WebUIException catch (error) {
+      stderr.writeln(error);
+      request.response
+        ..statusCode = HttpStatus.internalServerError
+        ..write('Internal Server Error');
+    } catch (error) {
+      stderr.writeln(error);
+    } finally {
+      try {
+        await request.response.close();
+      } on IOException {
+        // Client disconnected before the response finished closing.
+      }
     }
+  }
+
+  server.listen(
+    (request) {
+      late final Future<void> task;
+      task = handleRequest(request).whenComplete(() => inFlight.remove(task));
+      inFlight.add(task);
+    },
+    onDone: serverDone.complete,
+  );
+
+  unawaited(
+    ProcessSignal.sigint.watch().first.then((_) async {
+      await server.close();
+    }),
+  );
+
+  try {
+    await serverDone.future;
+    await Future.wait(inFlight.toList());
   } finally {
-    await server.close(force: true);
     renderer.close();
   }
 }
@@ -120,8 +159,9 @@ dart build cli -t bin/server.dart -o build/cli
   inject raw HTML (`headEnd`, `bodyStart`, `bodyEnd`) or override `assetBase`;
   pass trusted document overrides via `WebUIDocumentInjection`.
   `RenderState.fromJson` and `RenderState.fromUtf8` pass pre-serialized JSON
-  directly to `libwebui_ffi` without key filtering unless non-empty
-  `withInjection` is called.
+  directly to `libwebui_ffi` without key filtering; calling
+  `state.withInjection(injection)` with a non-empty injection decodes the JSON
+  object and rejects an existing top-level `"$webui"` key with `ArgumentError`.
 - **Stream backpressure & timeouts:** HTTP hosts exposing progressive
   `<boundary>` streaming should enforce active-stream concurrency limits and
   per-boundary/socket timeouts so slow clients cannot pin native session
@@ -136,13 +176,19 @@ FFI, and standalone-consumer test suite via `xtask`:
 cargo xtask test-dart
 ```
 
-To run the Go-parity micro-benchmark against a `--release` native library:
+To run the Go-parity micro-benchmark against a `--release` native library in
+both Dart VM JIT (`dart run`) and ahead-of-time native CLI (`dart build cli`)
+modes:
 
 ```sh
 cargo build --release -p microsoft-webui-cli -p microsoft-webui-ffi
 tmp="$(mktemp -d)"
 target/release/webui build dart/testdata/src --plugin webui --out "$tmp"
-# Stage a matching release SDK at dart/.webui/sdk, then from dart/:
+# Stage a matching release SDK at dart/.webui/sdk (or configure hooks.user_defines), then from dart/:
 cd dart
+# Dart VM JIT:
 dart run benchmark/render_bench.dart --protocol "$tmp/protocol.bin"
+# Production AOT executable bundle:
+dart build cli -t benchmark/render_bench.dart -o "$tmp/bench-aot"
+"$tmp/bench-aot/bundle/bin/render_bench" --protocol "$tmp/protocol.bin"
 ```

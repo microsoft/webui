@@ -44,8 +44,9 @@ match `sdk.json`.
 ### Standalone native SDK setup
 
 `dart/hook/build.dart` is **strictly offline** and never downloads binaries over
-the network. Download the matching `webui-sdk-<version>-<target>.tar.gz` and its
-`.sha256` checksum file from
+the network. Download the matching `webui-sdk-<version>-<os>-<arch>.tar.gz`
+archive (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`,
+or `win32-arm64`) and its `.sha256` checksum file from
 [GitHub Releases](https://github.com/microsoft/webui/releases), verify the
 checksum, and extract the archive into `.webui/sdk` at your application's
 workspace root using `-m` (`--touch`) so archive modification timestamps do not
@@ -53,7 +54,7 @@ sit behind generated build outputs:
 
 ```bash
 mkdir -p .webui/sdk
-tar -xzmf webui-sdk-<version>-<target>.tar.gz -C .webui/sdk
+tar -xzmf webui-sdk-3.6.0-linux-x64.tar.gz -C .webui/sdk
 ```
 
 With `.webui/sdk` present, `dart pub get`, `dart run`, `dart test`, and
@@ -95,10 +96,12 @@ webui build ./src --out ./dist --plugin webui
 ```
 
 Load `dist/protocol.bin` once at server startup, reuse `WebUIRenderer` across
-requests on that isolate, and write the returned UTF-8 HTML bytes directly to
+concurrent requests on that isolate, drain in-flight handlers on shutdown before
+closing the renderer, and write the returned UTF-8 HTML bytes directly to
 `HttpResponse`:
 
 ```dart
+import 'dart:async';
 import 'dart:io';
 
 import 'package:microsoft_webui/microsoft_webui.dart';
@@ -106,13 +109,10 @@ import 'package:microsoft_webui/microsoft_webui.dart';
 Future<void> main() async {
   final renderer = WebUIRenderer.fromFileSync('dist/protocol.bin');
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 8080);
+  final inFlight = <Future<void>>{};
+  final serverDone = Completer<void>();
 
-  ProcessSignal.sigint.watch().first.then((_) async {
-    await server.close();
-    renderer.close();
-  });
-
-  await for (final request in server) {
+  Future<void> handleRequest(HttpRequest request) async {
     try {
       final htmlBytes = renderer.renderBytes(
         RenderState.fromMap({
@@ -131,9 +131,37 @@ Future<void> main() async {
       request.response
         ..statusCode = HttpStatus.internalServerError
         ..write('Internal Server Error');
+    } catch (error) {
+      stderr.writeln(error);
     } finally {
-      await request.response.close();
+      try {
+        await request.response.close();
+      } on IOException {
+        // Client disconnected before the response finished closing.
+      }
     }
+  }
+
+  server.listen(
+    (request) {
+      late final Future<void> task;
+      task = handleRequest(request).whenComplete(() => inFlight.remove(task));
+      inFlight.add(task);
+    },
+    onDone: serverDone.complete,
+  );
+
+  unawaited(
+    ProcessSignal.sigint.watch().first.then((_) async {
+      await server.close();
+    }),
+  );
+
+  try {
+    await serverDone.future;
+    await Future.wait(inFlight.toList());
+  } finally {
+    renderer.close();
   }
 }
 ```
@@ -164,10 +192,13 @@ streaming session and never leak onto subsequent un-nonced requests.
 
 Use `WebUIDocumentInjection` (`headEnd`, `bodyStart`, `bodyEnd`, `assetBase`) on
 `RenderState.empty`, `RenderState.fromMap`, or `state.withInjection(injection)`
-to populate the reserved `"$webui"` document channel cleanly. Notice that raw
-`RenderState.fromJson` and `RenderState.fromUtf8` bypass Dart JSON parsing on
-the hot path - any `"$webui"` key already present in raw JSON is honored by Rust
-unless replaced with `withInjection`.
+to populate the reserved `"$webui"` document channel cleanly. Raw
+`RenderState.fromJson` and `RenderState.fromUtf8` pass pre-serialized JSON
+directly to Rust without Dart JSON parsing on the hot path, so any `"$webui"`
+key already present in raw JSON is honored by Rust. Calling
+`state.withInjection(injection)` with a non-empty injection decodes the raw JSON
+object and throws `ArgumentError` if a top-level `"$webui"` key is already
+present rather than replacing it.
 
 <webui-blockquote appearance="warning" title="Trusted HTML, not escaped input" icon="⚠️">
 
@@ -183,7 +214,7 @@ pass trusted build-time markup or markup you have already escaped yourself.
 // Complete JSON payload for client router partial navigation:
 final partialJson = renderer.renderPartialBytes(
   RenderState.fromMap({'title': 'Profile'}),
-  options: const RenderOptions(requestPath: '/users/42'),
+  requestPath: '/users/42',
   inventoryHex: clientInventoryHex,
 );
 
@@ -207,7 +238,9 @@ their initial HTML shell immediately while asynchronous data resolves.
 `renderer.streamBytes` drives a `BoundaryMode.finalMode` session lazily when
 subscribed, propagating `HttpResponse.addStream` pause/resume backpressure and
 closing the native session automatically on completion, error, or client
-disconnect:
+disconnect. Disable `HttpResponse.bufferOutput` before streaming so `dart:io`
+flushes the initial HTML shell immediately rather than holding small chunks in
+its user-space output buffer while boundaries resolve:
 
 ```dart
 final byteStream = renderer.streamBytes(
@@ -223,6 +256,7 @@ final byteStream = renderer.streamBytes(
   },
 );
 
+request.response.bufferOutput = false;
 request.response.headers
   ..contentType = ContentType.html
   ..set('X-Accel-Buffering', 'no');
@@ -237,6 +271,7 @@ in-stream `session.update(instanceId, patchState)` patches before `advance()` - 
 a pull-based `WebUIStreamingSession` directly inside `try` / `finally`:
 
 ```dart
+response.bufferOutput = false;
 final session = renderer.openStream(
   options: const RenderOptions(requestPath: '/stream'),
 );

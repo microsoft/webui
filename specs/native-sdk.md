@@ -47,6 +47,17 @@ target, OS, architecture, libc, exact inventory, and hashes before build/start.
 There is no npm discovery or implicit acquisition. Generated .NET hosts use
 restored NuGet runtime assets independently of this standalone SDK helper.
 
+Dart consumers resolve native libraries offline in `dart/hook/build.dart`
+through root `pubspec.yaml` `hooks.user_defines.microsoft_webui` because Dart's
+`hooks_runner` strips arbitrary ambient environment variables from build hooks.
+Resolution follows a strict three-tier hierarchy without fallback: an explicit
+`lib_path` overrides SDK discovery for local native builds and skips `sdk.json`
+verification; otherwise an explicit `sdk_dir` or the workspace-local
+`.webui/sdk` is validated against schema `1`, `webuiSdkVersion`, target, OS,
+architecture, `glibc` on Linux (`musl` is rejected), regular-file inner paths,
+and streamed SHA-256 inventory hashes before staging the shared library as a
+Native Code Asset. Specifying both `lib_path` and `sdk_dir` fails closed.
+
 The native CLI exposes the same resolution contract through `sdk check` and
 `sdk exec`. Validation uses bounded metadata reads and streamed file hashing;
 it does not load a native library. Execution supplies SDK paths only in the
@@ -101,3 +112,18 @@ The binding resolves headers/libraries through the caller's native toolchain,
 not Go module initialization or implicit network downloads. Go ownership
 and error behavior live with the package source and tests; SDK identity
 and archive contracts live in release staging.
+
+## Dart package consumption
+
+The `package:microsoft_webui` package in `dart/` distributes the Dart 3.14+ FFI
+binding, Native Assets build hook, and source tests, without checked-in native
+libraries or generated protocols. Until `pub.dev` publication is enabled,
+consumers pin the `dart` subdirectory via a Pub `git:` dependency.
+
+Its `webuiSdkVersion` constant matches the exact compiler and native SDK release
+identity, including `-hotfix.N` suffixes. Stable Pub package versions in
+`dart/pubspec.yaml` match that identity. Native hotfix `X.Y.Z-hotfix.N` maps to
+Pub build-metadata version `X.Y.Z+hotfix.N` so Pub semver precedence orders the
+hotfix above `X.Y.Z` and below `X.Y.(Z+1)` rather than treating `-hotfix.N` as a
+pre-release of `X.Y.Z`. Native SDK selection and `sdk.json` verification always
+use `webuiSdkVersion`, never the mapped Pub version.

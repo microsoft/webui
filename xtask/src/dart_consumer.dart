@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -32,49 +33,60 @@ Future<void> main(List<String> args) async {
   final renderer = WebUIRenderer.fromFileSync(protocolPath);
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final client = HttpClient();
+  final inFlight = <Future<void>>{};
+  final serverDone = Completer<void>();
 
-  final serveDone = () async {
-    await for (final request in server) {
-      try {
-        request.response
-          ..statusCode = HttpStatus.ok
-          ..headers.contentType = ContentType.html;
+  Future<void> handleRequest(HttpRequest request) async {
+    try {
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..headers.contentType = ContentType.html;
 
-        if (request.uri.path == '/stream') {
-          await request.response.addStream(
-            renderer.streamBytes(
-              RenderState.fromMap(<String, Object?>{
-                'title': 'External Dart stream',
-                'heading': 'Stream & Rust',
-                'userKey': 'consumer-user',
-                'rankKey': 7,
-              }),
-              options: const RenderOptions(requestPath: '/stream'),
-              onBoundary: (boundary) async => RenderState.fromMap(
-                <String, Object?>{'label': 'Resolved ${boundary.name}'},
-              ),
-            ),
-          );
-        } else {
-          final htmlBytes = renderer.renderBytes(
+      if (request.uri.path == '/stream') {
+        request.response.bufferOutput = false;
+        await request.response.addStream(
+          renderer.streamBytes(
             RenderState.fromMap(<String, Object?>{
-              'title': 'External Dart consumer',
-              'message': 'Dart & Rust',
-              'cardLabel': 'Consumer Card',
+              'title': 'External Dart stream',
+              'heading': 'Stream & Rust',
+              'userKey': 'consumer-user',
+              'rankKey': 7,
             }),
-            options: RenderOptions(requestPath: request.uri.path),
-          );
-          request.response.add(htmlBytes);
-        }
-      } catch (error) {
-        request.response
-          ..statusCode = HttpStatus.internalServerError
-          ..write(error.toString());
-      } finally {
+            options: const RenderOptions(requestPath: '/stream'),
+            onBoundary: (boundary) async => RenderState.fromMap(
+              <String, Object?>{'label': 'Resolved ${boundary.name}'},
+            ),
+          ),
+        );
+      } else {
+        final htmlBytes = renderer.renderBytes(
+          RenderState.fromMap(<String, Object?>{
+            'title': 'External Dart consumer',
+            'message': 'Dart & Rust',
+            'cardLabel': 'Consumer Card',
+          }),
+          options: RenderOptions(requestPath: request.uri.path),
+        );
+        request.response.add(htmlBytes);
+      }
+    } catch (error) {
+      request.response
+        ..statusCode = HttpStatus.internalServerError
+        ..write(error.toString());
+    } finally {
+      try {
         await request.response.close();
+      } on IOException {
+        // Client closed before the response stream finished closing.
       }
     }
-  }();
+  }
+
+  server.listen((request) {
+    late final Future<void> task;
+    task = handleRequest(request).whenComplete(() => inFlight.remove(task));
+    inFlight.add(task);
+  }, onDone: serverDone.complete);
 
   try {
     final baseUri = Uri.parse('http://127.0.0.1:${server.port}');
@@ -109,7 +121,8 @@ Future<void> main(List<String> args) async {
   } finally {
     client.close(force: true);
     await server.close(force: true);
-    await serveDone;
+    await serverDone.future;
+    await Future.wait(inFlight.toList());
     renderer.close();
   }
 
