@@ -3,9 +3,7 @@
 
 import {
   adoptPreparedSheets,
-  COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
-  COMPONENT_LINKS_STRICT,
   COMPONENT_ROOT_FRESH,
   listenLink,
   performanceNow,

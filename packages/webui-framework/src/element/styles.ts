@@ -12,7 +12,6 @@
 
 import {
   adoptPreparedSheets,
-  COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
@@ -38,8 +37,6 @@ import {
   appendLinkResource,
   claimSsrComponentStyles,
   directResourceMarkers,
-  documentLinks,
-  enableLazyComponentStyles,
   hasCompactId,
   installOrderedElements,
   isDocument,
@@ -54,7 +51,6 @@ import {
 } from './style-common.js';
 import {
   appendStyleResource,
-  captureInlineStylesBeforeRemove,
   harvestInlineStyles,
   promoteInlineStyle,
   type InlineStyleResource,
@@ -62,7 +58,6 @@ import {
 import {
   finishModuleLoads,
   loadModule,
-  setCssModuleLoaderForTests,
 } from './module-styles.js';
 
 export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
