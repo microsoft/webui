@@ -100,7 +100,7 @@ async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> T
         development: false,
         minify: true,
         sourcemap: SourceMap::None,
-        defines: BTreeMap::from([("__WEBUI_FEATURES__".into(), "1".into())]),
+        defines: BTreeMap::from([("__WEBUI_FEATURES__".into(), "0".into())]),
         ..Default::default()
     })
     .await?;
@@ -108,8 +108,23 @@ async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> T
     let full_bytes: usize = full.files.values().map(Vec::len).sum();
     let island_bytes: usize = island.files.values().map(Vec::len).sum();
     assert!(
-        island_bytes * 100 < full_bytes * 65,
-        "expected __WEBUI_FEATURES__=1 ({island_bytes} B) to cut >35% from full ({full_bytes} B)"
+        island_bytes * 100 < full_bytes * 80,
+        "expected __WEBUI_FEATURES__=0 ({island_bytes} B) to cut >20% from default bare startRuntime ({full_bytes} B)"
+    );
+
+    let full_js: String = full
+        .files
+        .values()
+        .map(|bytes| String::from_utf8_lossy(bytes))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !full_js.contains("type:\"css\""),
+        "bare startRuntime() must exclude CSS module loader without defines"
+    );
+    assert!(
+        !full_js.contains("FinalizationRegistry"),
+        "bare startRuntime() must exclude render-completion.ts without defines"
     );
 
     let island_js: String = island
@@ -119,12 +134,8 @@ async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> T
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !island_js.contains("type:\"css\""),
-        "CSS module loader must be tree-shaken out of light-link island bundle"
-    );
-    assert!(
-        !island_js.contains("FinalizationRegistry"),
-        "render-completion.ts must be tree-shaken out when FEATURE_RENDER_COMPLETION is cleared"
+        !island_js.contains("moveBefore"),
+        "repeat LIS reconciliation must be tree-shaken out when FEATURE_FOR is cleared"
     );
     Ok(())
 }

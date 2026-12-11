@@ -285,9 +285,8 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
         ..Default::default()
     })?;
 
-    // Styleless inert static scriptless host needs neither FEATURE_STATIC_HOSTS nor Light Link CSS runtime.
-    assert_eq!(built.runtime_features & webui::FEATURE_STATIC_HOSTS, 0);
-    assert_eq!(built.runtime_features & webui::FEATURE_CSS_LIGHT_LINK, 0);
+    // Styleless inert static scriptless host needs zero template-engine feature bits.
+    assert_eq!(built.runtime_features, 0);
 
     // protocol.bin retains full template_json for static-banner.
     assert!(

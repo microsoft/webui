@@ -119,30 +119,29 @@ function walkIndexImportGraph(distDir: string, entry = './index.js'): Set<string
 }
 
 describe('default entry decoupling', () => {
-  test('normal bootstrap shares the style installer without optional coordinators', () => {
+  test('default runtime entry excludes CSS strategies, static hosts, render completion, and optional coordinators', () => {
     const distDir = dirname(fileURLToPath(import.meta.url));
     assert.ok(existsSync(resolve(distDir, 'runtime.js')), 'the renderer installer must be emitted');
     const visited = walkIndexImportGraph(distDir, './runtime.js');
-    for (const required of [
-      './style-installation.js',
+    for (const forbidden of [
       './element/styles.js',
       './element/link-styles.js',
+      './element/light-link-styles.js',
+      './element/inline-styles.js',
+      './element/module-styles.js',
       './element/style-catalog.js',
-    ]) {
-      assert.equal(visited.has(required), true, `${required} must serve normal bootstrap`);
-    }
-    for (const forbidden of [
-      './styles-entry.js',
+      './static-host.js',
+      './render-completion.js',
       './template-cache.js',
       './template-cache-entry.js',
       './streaming-coordinator.js',
       './lazy-hydration-coordinator.js',
       './form.js',
     ]) {
-      assert.equal(visited.has(forbidden), false, `${forbidden} must not reach normal bootstrap`);
+      assert.equal(visited.has(forbidden), false, `${forbidden} must not reach default runtime.js`);
     }
-    assert.ok(visited.has('./template-element.js'));
-    assert.equal(visited.has('./element.js'), false, 'scriptless runtime does not require authored behavior');
+    assert.ok(visited.has('./template-registry.js'));
+    assert.equal(visited.has('./element.js'), false, 'runtime.js does not require authored behavior');
   });
 
   test('the template data entry excludes rendering and transport implementations', () => {
@@ -153,14 +152,43 @@ describe('default entry decoupling', () => {
       './template-element.js',
       './element.js',
       './static-host.js',
+      './render-completion.js',
       './element/styles.js',
       './element/link-styles.js',
+      './element/style-catalog.js',
       './template-cache.js',
       './streaming-coordinator.js',
     ]) {
       assert.equal(visited.has(forbidden), false, `${forbidden} must not reach the template data entry`);
     }
     assert.ok(visited.has('./template-registry.js'));
+  });
+
+  test('each opt-in CSS strategy subpath reaches only its own engine', () => {
+    const distDir = dirname(fileURLToPath(import.meta.url));
+    const lightLink = walkIndexImportGraph(distDir, './styles/light-link.js');
+    assert.equal(lightLink.has('./element/light-link-styles.js'), true);
+    for (const forbidden of ['./element/link-styles.js', './element/inline-styles.js', './element/module-styles.js']) {
+      assert.equal(lightLink.has(forbidden), false, `styles/light-link.js must not reach ${forbidden}`);
+    }
+
+    const shadowLink = walkIndexImportGraph(distDir, './styles/link.js');
+    assert.equal(shadowLink.has('./element/link-styles.js'), true);
+    for (const forbidden of ['./element/inline-styles.js', './element/module-styles.js']) {
+      assert.equal(shadowLink.has(forbidden), false, `styles/link.js must not reach ${forbidden}`);
+    }
+
+    const inlineOnly = walkIndexImportGraph(distDir, './styles/style.js');
+    assert.equal(inlineOnly.has('./element/inline-styles.js'), true);
+    for (const forbidden of ['./element/link-styles.js', './element/module-styles.js']) {
+      assert.equal(inlineOnly.has(forbidden), false, `styles/style.js must not reach ${forbidden}`);
+    }
+
+    const moduleOnly = walkIndexImportGraph(distDir, './styles/module.js');
+    assert.equal(moduleOnly.has('./element/module-styles.js'), true);
+    for (const forbidden of ['./element/link-styles.js', './element/inline-styles.js']) {
+      assert.equal(moduleOnly.has(forbidden), false, `styles/module.js must not reach ${forbidden}`);
+    }
   });
 
   test('dist/index.js has no static or dynamic path to any streaming coordinator module', () => {

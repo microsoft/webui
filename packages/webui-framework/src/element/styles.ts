@@ -4,33 +4,35 @@
 /**
  * Shared component stylesheet closure engine.
  *
- * Strategy-specific handlers (Link, inline Style, CSS Module) are wired via
- * internal tuples in {@link setActiveStyleOps} so builds targeting a single CSS
- * strategy tree-shake unused engines completely while keeping zero unmangled
- * property-key overhead in the default multi-strategy bundle.
+ * Strictly decoupled from individual CSS strategy implementations (`link`,
+ * `light-link`, `style`, `module`) so each strategy installer pulls ONLY its
+ * own engine while multiple strategies still compose additively when needed.
  */
 
 import {
   adoptPreparedSheets,
+  COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
   listenLink,
   performanceNow,
 } from './sheet-adopt.js';
-import {
+import type {
   installComponentLinkStyles,
   isNativeOnlyComponentLink,
   isSettledNativeComponentLink,
   promotedComponentLinkSheet,
+  templateMayContainAuthorStyles,
 } from './link-styles.js';
 import { resolveAsset } from '../asset-base.js';
 import {
   catalogFor,
+  ensureStyleCatalogBridge,
   fail,
   registerComponentStyleCatalog,
-  setInlineStyleHarvester,
   type ComponentStyleResource,
+  type ComponentStyles,
   type DocumentCatalog,
 } from './style-catalog.js';
 import {
@@ -49,13 +51,17 @@ import {
   type StyleTarget,
   type TargetStyleState,
 } from './style-common.js';
-import {
+import type {
   appendStyleResource,
-  harvestInlineStyles,
+  InlineStyleResource,
   promoteInlineStyle,
-  type InlineStyleResource,
 } from './inline-styles.js';
-import { installModuleClosure } from './module-styles.js';
+import type { installModuleClosure } from './module-styles.js';
+import {
+  installComponentStyleRuntime,
+  type ComponentStyleRuntime,
+  type LazyLinkWaiter,
+} from './style-runtime.js';
 
 export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
 export {
@@ -75,8 +81,6 @@ export {
 } from './style-catalog.js';
 export type { ComponentStyleResource, ComponentStyles } from './style-catalog.js';
 export { documentLinks, enableLazyComponentStyles } from './style-common.js';
-export { captureInlineStylesBeforeRemove, harvestInlineStyles } from './inline-styles.js';
-export { setCssModuleLoaderForTests } from './module-styles.js';
 
 /** Internal compact tuple handlers so bundlers mangle all references without string keys. */
 export type ShadowLinkOps = readonly [
@@ -87,13 +91,7 @@ export type ShadowLinkOps = readonly [
 ];
 export type InlineStyleOps = readonly [
   append: typeof appendStyleResource,
-  promote: (
-    catalog: DocumentCatalog,
-    id: string,
-    resource: InlineStyleResource,
-    owner: Document,
-    flags: number,
-  ) => CSSStyleSheet | undefined,
+  promote: typeof promoteInlineStyle,
 ];
 export type ModuleStyleOp = typeof installModuleClosure;
 
@@ -101,34 +99,79 @@ let opLink = false;
 let opShadow: ShadowLinkOps | undefined;
 let opStyle: InlineStyleOps | undefined;
 let opMod: ModuleStyleOp | undefined;
+let checkAuthorStyles: typeof templateMayContainAuthorStyles | undefined;
+let prepareLinkStyles: ((
+  styles: ComponentStyles,
+  resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
+) => Promise<void> | undefined) | undefined;
 
-/** Register the active strategy handlers for configured runtime mounts. */
-export function setActiveStyleOps(
-  link: boolean,
-  shadowLink?: ShadowLinkOps,
-  style?: InlineStyleOps,
-  module?: ModuleStyleOp,
-): void {
-  opLink = link;
-  opShadow = shadowLink;
-  opStyle = style;
-  opMod = module;
+const sharedStyleRuntime: ComponentStyleRuntime = {
+  install: (tag, target, host, freshShadow, meta) => installMountedComponentStyles(
+    tag,
+    target,
+    host,
+    (meta.lp ? COMPONENT_LAZY_OWNER : 0) | (opShadow || opStyle
+      ? (!freshShadow
+        ? COMPONENT_LINKS_EAGER
+        : checkAuthorStyles?.(meta)
+          ? COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER
+          : COMPONENT_ROOT_FRESH)
+      : (freshShadow ? COMPONENT_ROOT_FRESH : 0)),
+  ),
+  installLazy: (rootId, target, host, waitLinks) =>
+    installStyles(rootId, target, host, 0, false, (r, t, c, cl, s, h, els) =>
+      finalizeLazyStyles(r, t, c, cl, s, h, waitLinks, els)),
+};
+
+function registerStyleBridge(
+  value: unknown,
+  resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
+): Promise<void> | undefined {
+  const styles = registerComponentStyleCatalog(value);
+  return prepareLinkStyles?.(styles, resident);
 }
 
-function ensureDefaultOps(): void {
-  if (!opLink && !opShadow && !opStyle && !opMod) {
-    setActiveStyleOps(
-      true,
-      [isNativeOnlyComponentLink, isSettledNativeComponentLink, promotedComponentLinkSheet, installComponentLinkStyles],
-      [appendStyleResource, promoteInlineStyle],
-      installModuleClosure,
-    );
+/** Ensure the shared component style runtime and global registration bridge are active. */
+export function activateSharedStyleRuntime(): ComponentStyleRuntime {
+  ensureStyleCatalogBridge();
+  installComponentStyleRuntime(sharedStyleRuntime);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.__webuiRegisterComponentStyles = registerStyleBridge;
+    if (window.__webui?.componentStyles) {
+      registerComponentStyleCatalog(window.__webui.componentStyles);
+    }
   }
+  return sharedStyleRuntime;
+}
+
+/** Additively enable Light or Shadow+Light Link stylesheet handling. */
+export function enableLinkStyleEngine(
+  prepareLinks: NonNullable<typeof prepareLinkStyles>,
+  shadowOps?: ShadowLinkOps,
+  checkAuthor?: typeof templateMayContainAuthorStyles,
+): ComponentStyleRuntime {
+  opLink = true;
+  if (shadowOps) opShadow = shadowOps;
+  if (checkAuthor) checkAuthorStyles = checkAuthor;
+  // Shadow Link preloader takes precedence if both light and shadow are composed.
+  if (shadowOps || !prepareLinkStyles) prepareLinkStyles = prepareLinks;
+  return activateSharedStyleRuntime();
+}
+
+/** Additively enable inline `<style>` harvesting and shared-sheet promotion. */
+export function enableInlineStyleEngine(ops: InlineStyleOps): ComponentStyleRuntime {
+  opStyle = ops;
+  return activateSharedStyleRuntime();
+}
+
+/** Additively enable CSS Modules (`--css module`) import-map loading and adoption. */
+export function enableModuleStyleEngine(op: ModuleStyleOp): ComponentStyleRuntime {
+  opMod = op;
+  return activateSharedStyleRuntime();
 }
 
 /** Validate and publish definitions and ordered closures for one owning Document. */
 export function registerComponentStyles(value: unknown, document?: Document): void {
-  setInlineStyleHarvester(harvestInlineStyles);
   registerComponentStyleCatalog(value, document);
 }
 
@@ -197,41 +240,27 @@ type LazyStyleFinalizer = (
   linkElements?: HTMLLinkElement[],
 ) => Promise<void> | undefined;
 
-function finishLazyStyles(
+function finalizeLazyStyles(
   rootId: string,
   target: StyleTarget,
   catalog: DocumentCatalog,
   closure: readonly string[],
   state: TargetStyleState,
   host: HTMLElement,
+  waitLinks: LazyLinkWaiter,
   linkElements?: HTMLLinkElement[],
 ): Promise<void> | undefined {
   let markers: Map<string, Element> | undefined;
-  let pending: Promise<void>[] | undefined;
+  let links: HTMLLinkElement[] | undefined;
+  let idByLink: Map<HTMLLinkElement, string> | undefined;
   for (const id of closure) {
     const resource = catalog.resources.get(id);
     if (resource?.kind !== 'link') continue;
     const link = (markers ??= directResourceMarkers(target, state, catalog))
       ?.get(id) as HTMLLinkElement | undefined;
     if (!link || link.disabled || link.sheet) continue;
-    (pending ??= []).push(new Promise<void>((resolve, reject) => {
-      const settled: EventListener = event => {
-        listenLink(link, settled, true);
-        if (event.type === 'load') return resolve();
-        link.remove();
-        const index = state.dl?.byId;
-        if (index) for (const [key, element] of index) if (element === link) index.delete(key);
-        state.m = state.c = undefined;
-        const installed = state.i;
-        if (typeof installed === 'string') state.i = undefined;
-        else if (installed) {
-          installed.delete(id);
-          resource.members?.forEach(m => installed.delete(m));
-        }
-        reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
-      };
-      listenLink(link, settled);
-    }));
+    (links ??= []).push(link);
+    (idByLink ??= new Map()).set(link, id);
   }
   const done = (): void => {
     if (!isDocument(target) && linkElements?.length) {
@@ -239,7 +268,39 @@ function finishLazyStyles(
     }
     markClosureComplete(state, rootId);
   };
-  return pending ? Promise.all(pending).then(done) : (done(), undefined);
+  if (!links) {
+    done();
+    return undefined;
+  }
+  return waitLinks(links, (link) => {
+    link.remove();
+    const index = state.dl?.byId;
+    if (index) for (const [key, element] of index) if (element === link) index.delete(key);
+    state.m = state.c = undefined;
+    const id = idByLink!.get(link)!;
+    const installed = state.i;
+    if (typeof installed === 'string') state.i = undefined;
+    else if (installed) {
+      installed.delete(id);
+      catalog.resources.get(id)?.members?.forEach(m => installed.delete(m));
+    }
+  }, done);
+}
+
+function defaultWaitLazyLinks(
+  links: readonly HTMLLinkElement[],
+  onError: (link: HTMLLinkElement) => void,
+  done: () => void,
+): Promise<void> {
+  return Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
+    const settled: EventListener = event => {
+      listenLink(link, settled, true);
+      if (event.type === 'load') return resolve();
+      onError(link);
+      reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
+    };
+    listenLink(link, settled);
+  }))).then(done);
 }
 
 /** Install one root's ordered style closure into a Document or ShadowRoot. */
@@ -248,7 +309,6 @@ export function installComponentStyles(
   target: StyleTarget,
   host?: HTMLElement,
 ): Promise<void> | undefined {
-  ensureDefaultOps();
   return installStyles(rootId, target, host, 0);
 }
 
@@ -257,17 +317,6 @@ export function installComponentStyles(
  * {@link COMPONENT_LINKS_EAGER} and {@link COMPONENT_ROOT_FRESH}.
  */
 export function installMountedComponentStyles(
-  rootId: string,
-  target: StyleTarget,
-  host: HTMLElement,
-  flags: number,
-): Promise<void> | undefined {
-  ensureDefaultOps();
-  return installStyles(rootId, target, host, flags, true);
-}
-
-/** Configured runtime mount path — uses only the strategies registered via {@link setActiveStyleOps}. */
-export function installConfiguredMountedStyles(
   rootId: string,
   target: StyleTarget,
   host: HTMLElement,
@@ -282,17 +331,8 @@ export function installLazyComponentStyles(
   target: StyleTarget,
   host: HTMLElement,
 ): Promise<void> | undefined {
-  ensureDefaultOps();
-  return installStyles(rootId, target, host, 0, false, finishLazyStyles);
-}
-
-/** Configured lazy mount path — reuses active strategies without pulling in unselected engines. */
-export function installConfiguredLazyStyles(
-  rootId: string,
-  target: StyleTarget,
-  host: HTMLElement,
-): Promise<void> | undefined {
-  return installStyles(rootId, target, host, 0, false, finishLazyStyles);
+  return installStyles(rootId, target, host, 0, false, (r, t, c, cl, s, h, els) =>
+    finalizeLazyStyles(r, t, c, cl, s, h, defaultWaitLazyLinks, els));
 }
 
 /** Install the only resource in a fresh ShadowRoot, avoiding a record when possible. */

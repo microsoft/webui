@@ -7,18 +7,15 @@ import {
   FEATURE_ALL,
   FEATURE_CLIENT_MOUNT,
   FEATURE_CONDITIONS,
-  FEATURE_CSS_ANY,
-  FEATURE_CSS_LIGHT_LINK,
-  FEATURE_CSS_MODULE,
-  FEATURE_CSS_SHADOW_LINK,
-  FEATURE_CSS_STYLE,
   FEATURE_FOR,
   FEATURE_RAW_HTML,
-  FEATURE_RENDER_COMPLETION,
-  FEATURE_STATIC_HOSTS,
   FEATURE_STREAMING,
 } from './features.js';
-import { installRenderCompletionRuntime, whenRendered } from './render-completion-entry.js';
+import {
+  installRenderCompletionRuntime,
+  renderCompletion,
+  whenRendered,
+} from './render-completion-entry.js';
 import { lightLinkStyles } from './styles/light-link.js';
 import { linkStyles } from './styles/link.js';
 import { inlineStyles } from './styles/style.js';
@@ -27,16 +24,10 @@ import { componentStyleRuntime } from './element/style-runtime.js';
 
 test('feature bitmask constants are unique powers of two covering FEATURE_ALL', () => {
   const bits = [
-    FEATURE_CSS_LIGHT_LINK,
-    FEATURE_CSS_SHADOW_LINK,
-    FEATURE_CSS_STYLE,
-    FEATURE_CSS_MODULE,
-    FEATURE_RENDER_COMPLETION,
     FEATURE_FOR,
     FEATURE_RAW_HTML,
     FEATURE_CLIENT_MOUNT,
     FEATURE_STREAMING,
-    FEATURE_STATIC_HOSTS,
     FEATURE_CONDITIONS,
   ];
   let combined = 0;
@@ -46,13 +37,9 @@ test('feature bitmask constants are unique powers of two covering FEATURE_ALL', 
     combined |= bit;
   }
   assert.equal(combined, FEATURE_ALL);
-  assert.equal(
-    FEATURE_CSS_ANY,
-    FEATURE_CSS_LIGHT_LINK | FEATURE_CSS_SHADOW_LINK | FEATURE_CSS_STYLE | FEATURE_CSS_MODULE,
-  );
 });
 
-test('explicit CSS strategy subpaths and startMinimalRuntime install cleanly without full runtime', async () => {
+test('pure-ESM startRuntime installs only opted-in style, static-host, and render-completion runtimes', async () => {
   const savedHtml = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
   const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const savedDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
@@ -70,15 +57,16 @@ test('explicit CSS strategy subpaths and startMinimalRuntime install cleanly wit
   });
 
   try {
-    const { startMinimalRuntime } = await import('./runtime.js');
-    startMinimalRuntime();
-    assert.equal(componentStyleRuntime, undefined, 'styleless minimal runtime installs no CSS engine');
+    const { startRuntime } = await import('./runtime.js');
+    const { staticHosts } = await import('./static-hosts.js');
+    startRuntime();
+    assert.equal(componentStyleRuntime, undefined, 'bare startRuntime() installs no CSS engine');
 
-    for (const installer of [lightLinkStyles, linkStyles, inlineStyles, moduleStyles]) {
+    for (const installer of [lightLinkStyles, linkStyles, inlineStyles, moduleStyles, staticHosts, renderCompletion]) {
       assert.equal(typeof installer, 'function');
     }
-    startMinimalRuntime({ styles: lightLinkStyles });
-    assert.ok(componentStyleRuntime, 'selected strategy installer registers style runtime');
+    startRuntime({ styles: [lightLinkStyles, inlineStyles], renderCompletion });
+    assert.ok(componentStyleRuntime, 'selected strategy installers compose cleanly on one shared style runtime');
     assert.equal(typeof window.__webuiRegisterComponentStyles, 'function');
   } finally {
     for (const [name, desc] of [

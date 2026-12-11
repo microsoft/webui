@@ -50,13 +50,13 @@ import {
   onTemplatesRegistered,
 } from './template-events.js';
 import { fail } from './fail.js';
+import type { ComponentStyles } from './element/style-catalog.js';
 import {
-  prepareComponentStyles,
-  registerComponentStyleCatalog,
-  registerPreparedComponentStyles,
-  validateComponentStylesRegistration,
-  type ComponentStyles,
-} from './element/style-catalog.js';
+  prepareCatalogStyles,
+  registerCatalogStyles,
+  registerPreparedCatalogStyles,
+  validateCatalogStyles,
+} from './element/style-catalog-contract.js';
 
 import {
   TEMPLATE_META_VERSION,
@@ -128,11 +128,11 @@ function acceptTemplateData(
   templates: Record<string, TemplateMeta>,
   componentStyles?: ComponentStyles,
 ): string[] {
-  validateComponentStylesRegistration(componentStyles);
+  validateCatalogStyles(componentStyles);
   const names = prepareTemplateData(templates);
   templateCacheHooks?.accept(templates);
   if (componentStyles) {
-    registerPreparedComponentStyles(componentStyles);
+    registerPreparedCatalogStyles(componentStyles);
   }
   const registry = (window.__webui ??= {}).templates ??= {};
   for (let i = 0; i < names.length; i++) {
@@ -155,10 +155,10 @@ export function installTemplateRegistry(): void {
       registryInstalled) return;
   registryInstalled = true;
   if (window.__webui?.componentStyles) {
-    registerComponentStyleCatalog(window.__webui.componentStyles);
+    registerCatalogStyles(window.__webui.componentStyles);
   }
   onTemplatesRegistered((detail) => {
-    const styles = prepareComponentStyles(detail.componentStyles);
+    const styles = prepareCatalogStyles(detail.componentStyles);
     const templates = detail.templates;
     const names = acceptTemplateData(templates, styles);
     const definitions = detail.waitUntil
@@ -280,7 +280,7 @@ export function registerTemplateData(
   removed?: never,
 ): void {
   if (removed !== undefined) fail('Pass component styles as the second argument.');
-  const componentStyles = prepareComponentStyles(componentStylesValue);
+  const componentStyles = prepareCatalogStyles(componentStylesValue);
   if (acceptTemplateData(templates, componentStyles).length > 0) {
     // Styles were already accepted above; listeners only need the templates.
     dispatchTemplatesRegistered(templates);
@@ -355,7 +355,7 @@ function loadWebUIDataBlock(): void {
   }
   el?.remove();
   webuiDataLoaded = true;
-  if (componentStyles !== undefined) registerComponentStyleCatalog(componentStyles);
+  if (componentStyles !== undefined) registerCatalogStyles(componentStyles);
 }
 
 /**

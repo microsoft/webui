@@ -18,6 +18,7 @@ import {
   type ComponentStyleResource,
   type DocumentCatalog,
 } from './style-catalog.js';
+import { lazyComponentStylesRequested, requestLazyComponentStyles } from './style-runtime.js';
 
 declare const __WEBUI_DEV__: boolean;
 
@@ -77,13 +78,6 @@ export interface WebUIStyleGlobal {
 
 // A string represents one resource installed by a closure with the same ID.
 export const targetStates = new WeakMap<StyleTarget, TargetStyleState | string>();
-
-export let lazySsrHook: ((
-  node: Element,
-  target: StyleTarget,
-  state: TargetStyleState,
-  catalog?: DocumentCatalog,
-) => void) | undefined;
 
 function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCatalog): DocumentLinks {
   const uses = new WeakMap<Node, Set<string>>();
@@ -175,21 +169,28 @@ export function documentLinks(doc: Document, refresh = false): DocumentLinks {
 
 /** Enable lazy SSR style claiming before the lazy entry starts hydration. */
 export function enableLazyComponentStyles(): void {
+  requestLazyComponentStyles();
+}
+
+function claimLazySsrNode(
+  node: Element,
+  target: StyleTarget,
+  state: TargetStyleState,
+  catalog?: DocumentCatalog,
+): void {
   const attr = 'data-webui-lazy-style';
-  lazySsrHook = (node, target, state, catalog) => {
-    if (catalog) {
-      if (node.hasAttribute('data-ws')) {
-        scanSsrMarkerElements(node.querySelectorAll(`[${attr}]`), catalog, state, target);
-      }
-      return;
+  if (catalog) {
+    if (node.hasAttribute('data-ws')) {
+      scanSsrMarkerElements(node.querySelectorAll(`[${attr}]`), catalog, state, target);
     }
-    if (node.getAttribute(attr) === null) return;
-    state.dl?.record(node, [node.getAttribute('data-webui-resource')!]);
-    const scope = markerScope(target);
-    if (node.parentNode !== scope) scope.appendChild(node);
-    node.removeAttribute(attr);
-    state.m = undefined;
-  };
+    return;
+  }
+  if (node.getAttribute(attr) === null) return;
+  state.dl?.record(node, [node.getAttribute('data-webui-resource')!]);
+  const scope = markerScope(target);
+  if (node.parentNode !== scope) scope.appendChild(node);
+  node.removeAttribute(attr);
+  state.m = undefined;
 }
 
 export function isDocument(target: StyleTarget): target is Document {
@@ -289,8 +290,8 @@ export function scanSsrMarkerElements(
     if (resource.kind !== 'module') markResourceInstalled(state, id, resource, candidate);
     if (direct) {
       if (!direct.has(id)) direct.set(id, candidate);
-    } else if (lazySsrHook) {
-      lazySsrHook(candidate, target, state);
+    } else if (lazyComponentStylesRequested) {
+      claimLazySsrNode(candidate, target, state);
       if (candidates[i] !== candidate) i--;
     }
     if (!direct && resource.kind === 'module') {
@@ -333,7 +334,7 @@ export function claimSsrComponentStyles(
   flags: number,
 ): TargetStyleState {
   const lateScan = (flags & COMPONENT_LAZY_OWNER) !== 0 && targetStates.has(target)
-    ? lazySsrHook : undefined;
+    && lazyComponentStylesRequested ? claimLazySsrNode : undefined;
   const state = targetStyleState(target, catalog, (flags & COMPONENT_ROOT_FRESH) !== 0);
   const route = source.parentElement;
   if (route?.localName === 'webui-route') {

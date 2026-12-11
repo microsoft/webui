@@ -1095,35 +1095,49 @@ elements, bindings, or event targets). See [Hydration](/build/hydration).
 ```typescript
 // index.ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import './app-shell/app-shell.js';
 import './user-card/user-card.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles });
 ```
 
-Component modules declare classes with `.define()`. `startRuntime()` registers
-available declarations synchronously; missing metadata waits for delivery.
-Later imports register immediately when their metadata is available. Runtime
-setup belongs in the application entry, not in every component module.
+Component modules declare classes with `.define()`. `startRuntime(options?)`
+registers available declarations synchronously; missing metadata waits for
+delivery. Later imports register immediately when their metadata is available.
+Runtime setup belongs in the application entry, not in every component module.
 
 With a nonce-based CSP, give authored module scripts and host-authored
 module-preload links the same response nonce passed to the renderer.
 See [CSP and delivery](/build/hydration#csp-and-delivery).
 
-The package root and `runtime.js` are pure API entries. Call `startRuntime()`
-after importing selected installers and component modules, including in an
-interaction-loaded component-definitions entry. Unconfigured `startRuntime()`
-installs Link, Style, and Module component styling automatically; a separate
-`styles.js` import is unnecessary. Initial hydration, lazy packs, component
-assets, and router responses share the framework's style engine and
-document-owned catalog. Streaming and visibility coordinators remain explicit
-opt-ins.
+The package root and `runtime.js` are pure API entries with zero monolithic CSS,
+static-host, or render-completion runtime overhead by default (~54 KB raw /
+~19 KB gzip). Call `startRuntime(options?)` after importing selected installers
+and component modules, including in an interaction-loaded component-definitions
+entry, opting into only the capabilities your app uses:
 
-`webui app build` automatically injects a compiler-derived `__WEBUI_FEATURES__`
-bitmask so Rolldown dead-code-eliminates unused CSS engines (Shadow Link,
-Inline Style, CSS Module — and **0 B** client CSS runtime on Light DOM SSR-only
-Link/Style apps), `$whenRendered()` tracking, `<for>` diffing, raw
-HTML patching, `<if>`, streaming hooks, and dormant static hosts with zero
+- **`styles`** — omit on styleless apps or Light DOM SSR-only Link/Style pages
+  (browser `<head>` owns CSS with **0 B** client style runtime), or pass the
+  strategy matching your build: `linkStyles` (`styles/link.js`),
+  `lightLinkStyles` (`styles/light-link.js`), `inlineStyles` (`styles/style.js`),
+  or `moduleStyles` (`styles/module.js`), or an array to compose multiple
+  strategies on one shared adapter. Initial hydration, lazy packs, component
+  assets, and router responses all share that installed style engine and
+  document-owned catalog.
+- **`staticHosts`** (`static-hosts.js`) — opt in when scriptless components need
+  dormant custom-element hosts (e.g., client-side routed or imperatively
+  instantiated scriptless components).
+- **`renderCompletion`** (`render-completion.js`) — opt in when app code calls
+  `$whenRendered()` directly (auto-enabled by `lazy.js` and `virtual/*`).
+
+Streaming and visibility coordinators remain explicit opt-ins.
+
+On top of pure-ESM capability selection, `webui app build` automatically injects
+a compiler-derived 5-bit `__WEBUI_FEATURES__` template-engine bitmask (`FOR`,
+`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`) so Rolldown
+dead-code-eliminates unused `TemplateElement` subsystems (`element/diff.ts`, raw
+HTML patching, `$wire` cloning, streaming hooks, `<if>` conditions) with zero
 application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
 `<route>`, lazy fragments, or `--emit-component-assets`, and owning no
 `<if>`/`<for>` structural blocks) also elide their root `TemplateMeta.h` static
@@ -1137,12 +1151,9 @@ For O(interacted) startup on multi-island pages, `installIslandDelegation()`
 from `@microsoft/webui-framework/island-delegation.js` (~1.7 KB gzip) defers
 loading and hydrating each island until first interaction (with ancestor-first
 nested hydration, click replay, and optional `visible`/`idle` triggers). Custom
-Vite/Rollup/Rolldown/esbuild builds get the same
-pruning via `createRuntimeDefines(prepared)` from `@microsoft/webui/build.js`
-(or `@microsoft/webui/chunks.js`), and standalone consumers without defines can
-use `startMinimalRuntime({ styles })` with explicit strategy subpaths
-(`@microsoft/webui-framework/styles/{light-link,link,style,module}.js`) and
-`@microsoft/webui-framework/render-completion.js`.
+Vite/Rollup/Rolldown/esbuild builds get the same 5-bit template pruning via
+`createRuntimeDefines(prepared)` from `@microsoft/webui/build.js` (or
+`@microsoft/webui/chunks.js`).
 
 Optional template collection requires
 `@microsoft/webui-framework/template-cache.js` before `startRuntime()` or template lookups and a

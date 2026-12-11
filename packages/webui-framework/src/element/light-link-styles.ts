@@ -11,19 +11,14 @@
  */
 
 import { resolveAsset } from '../asset-base.js';
-import { COMPONENT_LAZY_OWNER } from './sheet-adopt.js';
-import {
-  registerComponentStyleCatalog,
-  type ComponentStyles,
-} from './style-catalog.js';
+import type { ComponentStyles } from './style-catalog.js';
 import {
   awaitPreloadLink,
   collectRootLinkHrefs,
   collectStyleLinkHrefs,
   documentLinks,
 } from './style-common.js';
-import { installComponentStyleRuntime, type ComponentStyleRuntime } from './style-runtime.js';
-import { installConfiguredMountedStyles, setActiveStyleOps } from './styles.js';
+import { enableLinkStyleEngine } from './styles.js';
 
 export { documentLinks } from './style-common.js';
 
@@ -69,30 +64,13 @@ export function prepareLightComponentLinks(
   return hrefs ? preloadLightLinkStyles(hrefs) : undefined;
 }
 
-const lightLinkStyleRuntime: ComponentStyleRuntime = {
-  install: (tag, target, host, _freshShadow, meta) => installConfiguredMountedStyles(
-    tag,
-    target,
-    host,
-    meta.lp ? COMPONENT_LAZY_OWNER : 0,
-  ),
-};
-
-function registerLightLinkStyles(
-  value: unknown,
-  resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
-): Promise<void> | undefined {
-  return prepareLightComponentLinks(registerComponentStyleCatalog(value), resident);
-}
-
 /** Install only the Document-level Link stylesheet engine (`--dom light --css link`). */
 export function installLightLinkStylesRuntime(): void {
-  setActiveStyleOps(true);
-  installComponentStyleRuntime(lightLinkStyleRuntime);
+  const runtime = enableLinkStyleEngine(prepareLightComponentLinks);
+  runtime.prepareStyleLinks ??= prepareLightComponentLinks;
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.__webuiPrepareResources = prepareLightLinkRoots;
-    window.__webuiPreloadStyles = preloadLightLinkStyles;
+    window.__webuiPrepareResources ??= prepareLightLinkRoots;
+    window.__webuiPreloadStyles ??= preloadLightLinkStyles;
     window.__webuiDocumentLinks = documentLinks;
-    window.__webuiRegisterComponentStyles = registerLightLinkStyles;
   }
 }

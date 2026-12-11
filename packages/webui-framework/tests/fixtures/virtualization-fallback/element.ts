@@ -3,10 +3,11 @@
 
 // Intentionally omits `@microsoft/webui-framework/virtual/*` to verify safe fallback.
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { WebUIElement, observable } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles, renderCompletion });
 
 export class TestVirtualFallback extends WebUIElement {
   @observable fallbackItems: Array<{ id: string; label: string }> = [];

@@ -60,7 +60,6 @@ function entrySource(mode: LazyBenchMode): string {
     : "import './lazy-hydration-entry.js';\n";
   return `
 ${optionalImport}import { startRuntime } from './runtime.js';
-import './styles-entry.js';
 import { WebUIElement } from './index.js';
 startRuntime();
 

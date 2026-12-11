@@ -7,14 +7,12 @@
   "type": "module",
   "sideEffects": [
     "./tests/**",
-    "./dist/styles-entry.js",
     "./dist/lazy-entry.js",
     "./dist/template-cache-entry.js",
     "./dist/streaming-entry.js",
     "./dist/streaming-coordinator.js",
     "./dist/streaming-deferred.js",
     "./dist/lazy-hydration-entry.js",
-    "./src/styles-entry.ts",
     "./src/lazy-entry.ts",
     "./src/template-cache-entry.ts",
     "./src/streaming-entry.ts",
@@ -51,6 +49,12 @@
         "default": "./dist/runtime.js"
       }
     },
+    "./static-hosts.js": {
+      "import": {
+        "types": "./dist/static-hosts.d.ts",
+        "default": "./dist/static-hosts.js"
+      }
+    },
     "./render-completion.js": {
       "import": {
         "types": "./dist/render-completion-entry.d.ts",
@@ -67,12 +71,6 @@
       "import": {
         "types": "./dist/features.d.ts",
         "default": "./dist/features.js"
-      }
-    },
-    "./styles.js": {
-      "import": {
-        "types": "./dist/styles-entry.d.ts",
-        "default": "./dist/styles-entry.js"
       }
     },
     "./styles/light-link.js": {

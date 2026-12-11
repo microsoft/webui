@@ -2,6 +2,9 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 /**
  * Contact-book-manager entry point — bootstraps WebUI Framework hydration
  * and the client-side router.
@@ -14,7 +17,7 @@ import { router } from './router.js';
 // Shell component — eagerly loaded.
 import './cb-app/cb-app.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles, staticHosts, renderCompletion });
 
 // Listen for the framework's global hydration-complete event.
 window.addEventListener('webui:hydration-complete', onHydrationComplete);

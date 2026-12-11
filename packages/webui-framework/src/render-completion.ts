@@ -10,9 +10,12 @@ import {
   RENDER_PENDING,
   type RenderTarget,
 } from './render-scheduler.js';
+import {
+  installRenderCompletionOps,
+  setRenderCompletionState,
+} from './render-completion-contract.js';
 
 declare const __WEBUI_DEV__: boolean;
-declare const __WEBUI_FEATURES__: number | undefined;
 
 interface WorkElement extends Element {
   [RENDER_PENDING]?: number;
@@ -112,9 +115,16 @@ function getBlocked(): WeakElementRefs<Element, BlockedTarget> {
   return blocked ??= createWeakElementRefs<Element, BlockedTarget>();
 }
 
+function syncContract(): void {
+  setRenderCompletionState(observingRender, renderState);
+}
+
 function retireRenderObserver(): void {
   retiring = false;
-  if (!observingRender && !renderState?.delivering) renderState = undefined;
+  if (!observingRender && !renderState?.delivering) {
+    renderState = undefined;
+    syncContract();
+  }
 }
 
 function scheduleRetire(): void {
@@ -237,13 +247,10 @@ export function cancelRenderTask(task: RenderTask): void {
 }
 
 export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {
-  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
-    if (immediate && !observingRender) return false;
-    if (renderState) renderState.queued(element, kind);
-    else queueUnobservedWork(element, kind);
-    return true;
-  }
-  return false;
+  if (immediate && !observingRender) return false;
+  if (renderState) renderState.queued(element, kind);
+  else queueUnobservedWork(element, kind);
+  return true;
 }
 
 function queueUnobservedWork(element: WorkElement, kind?: number): void {
@@ -268,43 +275,33 @@ export function invokeRenderCallback(
   element: Element, callback: (oldValue: unknown, newValue: unknown) => void,
   oldValue?: unknown, newValue?: unknown,
 ): void {
-  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
-    const observed = observingRender;
-    const previous = observed ? renderState?.enter(element) : undefined;
-    try {
-      callback.call(element, oldValue, newValue);
-    } catch (error) {
-      renderState?.fail(element, error);
-      throw error;
-    } finally {
-      if (observed) renderState?.leave(element, previous);
-    }
-  } else {
+  const observed = observingRender;
+  const previous = observed ? renderState?.enter(element) : undefined;
+  try {
     callback.call(element, oldValue, newValue);
+  } catch (error) {
+    renderState?.fail(element, error);
+    throw error;
+  } finally {
+    if (observed) renderState?.leave(element, previous);
   }
 }
 
 export function blockRenderWork(element: Element, reason: string): void {
-  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
-    const refs = getBlocked();
-    let state = refs[1].get(element);
-    if (state) state.reason = reason;
-    else trackWeakElement(refs, element, state = new BlockedTarget(element, reason));
-    if (observingRender) renderState?.blocked(element, state);
-  }
+  const refs = getBlocked();
+  let state = refs[1].get(element);
+  if (state) state.reason = reason;
+  else trackWeakElement(refs, element, state = new BlockedTarget(element, reason));
+  if (observingRender) renderState?.blocked(element, state);
 }
 
 export function destroyRenderWork(element: WorkElement): void {
-  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
-    unblockRenderWork(element);
-    renderState?.cancelRoot(element);
-    const tasks = pendingTasks?.get(element);
-    if (tasks) for (const task of tasks) cancelRenderTask(task);
-    if (renderState) renderState.destroy(element);
-    else destroyUnobservedWork(element);
-  } else {
-    finishRender(element);
-  }
+  unblockRenderWork(element);
+  renderState?.cancelRoot(element);
+  const tasks = pendingTasks?.get(element);
+  if (tasks) for (const task of tasks) cancelRenderTask(task);
+  if (renderState) renderState.destroy(element);
+  else destroyUnobservedWork(element);
 }
 
 function destroyUnobservedWork(element: WorkElement): void {
@@ -328,29 +325,37 @@ export function whenRendered<T>(
   unavailable?: string,
   callback?: () => T,
 ): Promise<Awaited<T> | undefined | void> {
-  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
-    if (callback !== undefined && typeof callback !== 'function') {
-      return Promise.reject(new TypeError('Expected a function callback.'));
-    }
-    // Each abandoned wait is independent so no shared promise retains callers.
-    if (!element.isConnected) {
-      return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
-    }
-    if (unavailable) return Promise.reject(invalidState(element, unavailable));
-    if (!renderState) {
-      renderState = cachedState?.deref();
-      if (!renderState) {
-        renderState = createRenderObserver();
-        cachedState = new WeakRef(renderState);
-      }
-    }
-    return renderState.complete(element, callback) as Promise<Awaited<T> | undefined | void>;
+  if (callback !== undefined && typeof callback !== 'function') {
+    return Promise.reject(new TypeError('Expected a function callback.'));
   }
-  return Promise.reject(
-    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? new Error('[WebUI] $whenRendered() disabled by __WEBUI_FEATURES__; enable FEATURE_RENDER_COMPLETION (16).')
-      : undefined,
-  );
+  // Each abandoned wait is independent so no shared promise retains callers.
+  if (!element.isConnected) {
+    return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
+  }
+  if (unavailable) return Promise.reject(invalidState(element, unavailable));
+  if (!renderState) {
+    renderState = cachedState?.deref();
+    if (!renderState) {
+      renderState = createRenderObserver();
+      cachedState = new WeakRef(renderState);
+    }
+    syncContract();
+  }
+  return renderState.complete(element, callback) as Promise<Awaited<T> | undefined | void>;
+}
+
+/** Install render-completion tracking and `$whenRendered()` support. */
+export function installRenderCompletionRuntime(): void {
+  installRenderCompletionOps({
+    queue: queueRenderWork,
+    finish: finishRenderWork,
+    invoke: invokeRenderCallback,
+    block: blockRenderWork,
+    unblock: unblockRenderWork,
+    destroy: destroyRenderWork,
+    whenRendered,
+  });
+  syncContract();
 }
 
 function createRenderObserver() {
@@ -380,6 +385,7 @@ function createRenderObserver() {
   function release(completion: Completion, error?: { readonly value: unknown } | null): void {
     if (!completions.delete(completion)) return;
     observingRender = completions.size !== 0;
+    syncContract();
     if (!observingRender) {
       observeRender(undefined);
       expectedRemovals = undefined;
@@ -654,6 +660,7 @@ function createRenderObserver() {
     });
     completions.add(completion);
     observingRender = true;
+    syncContract();
     observeRender(renderObserver);
     opening.add(completion);
     try {

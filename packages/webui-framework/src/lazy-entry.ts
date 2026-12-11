@@ -28,16 +28,22 @@ import {
   warmTemplatePack,
   watch,
 } from './lazy-runtime.js';
-import { installRenderTaskRetry, renderWork } from './render-completion.js';
+import {
+  installRenderCompletionRuntime,
+  installRenderTaskRetry,
+  renderWork,
+} from './render-completion.js';
 import { evalCondition, TemplateElement } from './template-element.js';
 import { lastInstanceNode } from './element/diff.js';
-import { requireComponentStyleRuntime, styleTargetFor } from './element/style-runtime.js';
-import { enableLazyComponentStyles } from './element/style-common.js';
-import { installConfiguredLazyStyles } from './element/styles.js';
+import {
+  requestLazyComponentStyles,
+  requireComponentStyleRuntime,
+  styleTargetFor,
+} from './element/style-runtime.js';
 import type { CondBinding, TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
 
-enableLazyComponentStyles();
+requestLazyComponentStyles();
 
 declare module './template-element.js' {
   interface TemplateElement {
@@ -97,8 +103,7 @@ Object.assign(element, {
     const container = c.anchor?.parentNode ? owner : undefined;
     if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
       requireComponentStyleRuntime(region, meta, this.ownerDocument)
-        ? installConfiguredLazyStyles(region, styleTargetFor(this), this)
-        : undefined
+        ?.installLazy?.(region, styleTargetFor(this), this, waitLazyLinks)
     ))) return;
     toggle.call(this, c, rk, cs);
     if (c.instance) opened(region, c);
@@ -136,6 +141,25 @@ Object.assign(element, {
   },
 });
 
+function waitLazyLinks(
+  links: readonly HTMLLinkElement[],
+  onError: (link: HTMLLinkElement) => void,
+  done: () => void,
+): Promise<void> {
+  return Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
+    const settled: EventListener = event => {
+      link.removeEventListener('load', settled);
+      link.removeEventListener('error', settled);
+      if (event.type === 'load') return resolve();
+      onError(link);
+      reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
+    };
+    link.addEventListener('load', settled, { once: true });
+    link.addEventListener('error', settled, { once: true });
+  }))).then(done);
+}
+
+installRenderCompletionRuntime();
 installRenderTaskRetry(retryFailed);
 window.__webuiPrefetchLazy = warmTemplatePack;
 installLazyResolver(resolve, (meta, instance) => {

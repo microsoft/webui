@@ -2,6 +2,8 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { staticHosts } from '../../../src/static-hosts.js';
 import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
 import { observable, WebUIElement } from '@microsoft/webui-framework';
 
@@ -10,7 +12,7 @@ registerGeneratedLazyScripts({
   'test-light-link-owner::lazy:@1': [],
   'test-shadow-link-owner::lazy:@0': [],
 }, {});
-startRuntime();
+startRuntime({ styles: linkStyles, staticHosts });
 
 export class LightLinkOwner extends WebUIElement {
   @observable open = false;

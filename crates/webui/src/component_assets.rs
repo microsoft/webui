@@ -137,12 +137,7 @@ pub fn render_component_assets(
     let (mut graph, metafile) = render_graph(protocol, entry, roots, emit_metafile)?;
     graph.metafile = metafile
         .map(|metafile| {
-            // Component-asset-only builds lack ComponentTemplateArtifact
-            // script metadata; keep FEATURE_STATIC_HOSTS set conservatively so
-            // scriptless asset roots registered via registerTemplateData still
-            // receive dormant host definitions.
-            let features = crate::runtime_features::derive_runtime_features(protocol, &[], true)
-                | crate::runtime_features::FEATURE_STATIC_HOSTS;
+            let features = crate::runtime_features::derive_runtime_features(protocol, &[], true);
             metafile::render_metafile(Some(&metafile), &[], &[], features)
         })
         .transpose()?;

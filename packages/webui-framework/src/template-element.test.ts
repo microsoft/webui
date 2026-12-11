@@ -8,6 +8,9 @@ import type { TemplateBlockMeta, TemplateMeta } from './template.js';
 import { TEMPLATE_META_VERSION } from './template-types.js';
 import type { TemplateInstance } from './element/types.js';
 import { registerStreamingRootResume, resumeStreamingRoot } from './streaming-mode.js';
+import { installRenderCompletionRuntime } from './render-completion-entry.js';
+
+installRenderCompletionRuntime();
 
 /**
  * `TemplateElement extends HTMLElement` at module scope, so `HTMLElement`

@@ -13,13 +13,11 @@
 import {
   COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_EAGER,
-  COMPONENT_ROOT_FRESH,
   supportsConstructableStylesheets,
 } from './sheet-adopt.js';
 import {
   existingCatalogFor,
   fail,
-  registerComponentStyleCatalog,
   resolveInlineStyle,
   setInlineStyleHarvester,
   type ComponentStyleResource,
@@ -33,8 +31,7 @@ import {
   owningDocument,
   type StyleTarget,
 } from './style-common.js';
-import { installComponentStyleRuntime, type ComponentStyleRuntime } from './style-runtime.js';
-import { installConfiguredMountedStyles, setActiveStyleOps } from './styles.js';
+import { enableInlineStyleEngine } from './styles.js';
 
 export type InlineStyleResource = Extract<ComponentStyleResource, { kind: 'style' }>;
 
@@ -136,28 +133,12 @@ export function appendStyleResource(
   return insertMarker(markerScope(target), style, id, 'style', before);
 }
 
-const inlineStyleRuntime: ComponentStyleRuntime = {
-  install: (tag, target, host, freshShadow, meta) => installConfiguredMountedStyles(
-    tag,
-    target,
-    host,
-    (meta.lp ? COMPONENT_LAZY_OWNER : 0) | (freshShadow ? COMPONENT_ROOT_FRESH : COMPONENT_LINKS_EAGER),
-  ),
-  captureBeforeRemove: captureInlineStylesBeforeRemove,
-};
-
-function registerInlineStyles(value: unknown): undefined {
-  registerComponentStyleCatalog(value);
-  return undefined;
-}
-
 /** Install only the inline `<style>` component stylesheet engine. */
 export function installInlineStylesRuntime(): void {
-  setActiveStyleOps(false, undefined, [appendStyleResource, promoteInlineStyle]);
-  installComponentStyleRuntime(inlineStyleRuntime);
+  const runtime = enableInlineStyleEngine([appendStyleResource, promoteInlineStyle]);
+  runtime.captureBeforeRemove = captureInlineStylesBeforeRemove;
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiCaptureStyles = captureInlineStylesBeforeRemove;
-    window.__webuiRegisterComponentStyles = registerInlineStyles;
   }
   setInlineStyleHarvester(harvestInlineStyles);
 }

@@ -2,9 +2,11 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { observable, WebUIElement } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles, renderCompletion });
 
 export class TestLinkHost extends WebUIElement {
   spawnChild(): void {

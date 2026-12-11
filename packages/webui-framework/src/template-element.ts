@@ -85,11 +85,11 @@ import {
   observingRender,
   queueRenderWork,
   renderWork,
+  requestWhenRendered,
   STYLE_WORK,
   unblockRenderWork,
   UPDATE_WORK,
-  whenRendered,
-} from './render-completion.js';
+} from './render-completion-contract.js';
 import {
   ACTIVATION_ACTIVATED,
   ACTIVATION_ANCESTOR_BARRIER,
@@ -334,7 +334,7 @@ export function evalCondition(
   scope: ScopeFrame | undefined,
   paths: readonly PathSpec[] | undefined,
 ): boolean {
-  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1024)) {
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
     const prevHost = activeHost;
     const prevPaths = activePaths;
     activeHost = host;
@@ -457,7 +457,7 @@ function rangeNodesArray(start: Node, end: Node | null, owner?: TemplateInstance
   const result: Node[] = [];
   for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
     result.push(node);
-    if (skip && node.nodeType === 8 /* COMMENT_NODE */ && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32))) {
+    if (skip && node.nodeType === 8 /* COMMENT_NODE */ && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1))) {
       const rep = findRootRepeat(owner!, node);
       const tail = rep && lastRepeatNode(rep);
       if (tail && tail.parentNode === parent) node = tail;
@@ -486,7 +486,7 @@ function defineTemplateConstructor(
       configurable: true,
     });
   }
-  void requireComponentStyleRuntime(tagName, meta)?.prepareTemplate?.(meta);
+  void requireComponentStyleRuntime(tagName, meta, globalThis.document, !meta.sd)?.prepareTemplate?.(meta);
   customElements.define(tagName, ctor);
 }
 
@@ -627,7 +627,7 @@ export class TemplateElement extends HTMLElement {
     state?: Record<string, unknown>,
     bypassAncestor?: Element,
   ): ActivationOutcome {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       if (!this.$deferredSSR && this.hasAttribute(STREAMED_HOST_ATTR)) {
         this.$ssr = this.$deferredSSR = this.$ready = true;
       }
@@ -639,7 +639,7 @@ export class TemplateElement extends HTMLElement {
       }
       this.$meta = meta;
       if (!this.$shouldActivateOnBoundaryCommit()) {
-        installStyles(this, meta);
+        installStyles(this, meta, false, undefined, !this.shadowRoot);
         this.$pb(state, true);
         return ACTIVATION_STATIC_HOST_OPT_OUT;
       }
@@ -661,7 +661,7 @@ export class TemplateElement extends HTMLElement {
 
   /** Clear element-owned streaming deferral after a fatal stream failure. */
   [STREAMING_BOUNDARY_ABANDON](): void {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       clearAncestorDeferral(this);
       abandonDeferredDescendants(this);
       if (!this.$mountPhase) this.$ssr = false;
@@ -711,7 +711,7 @@ export class TemplateElement extends HTMLElement {
     // window has no `data-ws` and falls through to mount normally below — the
     // marker, not an empty-subtree heuristic, is what distinguishes the two.
     if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256)) &&
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
       !this.$mountPhase &&
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR)
@@ -1145,7 +1145,7 @@ export class TemplateElement extends HTMLElement {
       : !this.$hydrated || !this.$root
         ? 'the component has not mounted'
         : undefined;
-    return whenRendered(this, unavailable, callback);
+    return requestWhenRendered(this, unavailable, callback);
   }
 
   /** Reconcile authored state; false postpones hydration notification. */
@@ -1216,7 +1216,7 @@ export class TemplateElement extends HTMLElement {
   // ═══════════════════════════════════════════════════════════════
 
   private $wire(root: Node, meta: TemplateBlockMeta, scope?: ScopeFrame): TemplateInstance {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) {
       const ownerDocument = this.ownerDocument;
       const instance = createTemplateInstance(root, meta, scope);
       const elements = collectTemplateElements(root);
@@ -1269,7 +1269,7 @@ export class TemplateElement extends HTMLElement {
     pendingSlots: PendingSlot[],
     pendingSlotCount: number,
   ): number {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) {
       const ownerDocument = this.ownerDocument;
       const scope = instance.scope;
       const paths = pathsOf(this, instance);
@@ -1281,7 +1281,7 @@ export class TemplateElement extends HTMLElement {
         return pending;
       };
       let condCount = 0;
-      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1024)) && meta.c) {
+      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && meta.c) {
         for (const [condition, blockIndex, slotMeta] of meta.c) {
           const queued = queueAnchor(slotMeta);
           if (!queued) continue;
@@ -1293,7 +1293,7 @@ export class TemplateElement extends HTMLElement {
       instance.conds.length = condCount;
 
       let repeatCount = 0;
-      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && meta.r) {
+      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && meta.r) {
         for (const [collectionRef, itemVar, blockIndex, slotMeta, keyPathRef] of meta.r) {
           const queued = queueAnchor(slotMeta);
           if (!queued) continue;
@@ -1339,12 +1339,12 @@ export class TemplateElement extends HTMLElement {
     const layout = getTemplateSSRLayout(meta);
 
     if (hasInnerBindings(meta)) {
-      const hasStructural = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1056))
+      const hasStructural = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 17))
         ? !!(meta.c || meta.r)
         : false;
 
       let rawTextCount = 0;
-      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && meta.tx) {
+      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && meta.tx) {
         for (const entry of meta.tx) if (entry[2] === 1) rawTextCount++;
       }
       const hasBlocks = hasStructural || rawTextCount > 0;
@@ -1368,7 +1368,7 @@ export class TemplateElement extends HTMLElement {
           const [slot, parts, raw, textRef] = meta.tx[i];
           const ssrParent = ssrElements[slot[0]];
           if (!ssrParent) continue;
-          if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && raw === 1) {
+          if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && raw === 1) {
             const rawRange = rawRanges?.[rawIndex++];
             if (!rawRange) continue;
             targets[i] = rawRange[0];
@@ -1416,7 +1416,7 @@ export class TemplateElement extends HTMLElement {
         const context: SSRHydrationContext = {
           root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkers,
         };
-        if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1024)) && meta.c) {
+        if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && meta.c) {
           const condMarkers = ssrIndex.conds.length === meta.c.length * 2 ? ssrIndex.conds : null;
           for (let i = 0; i < meta.c.length; i++) {
             const markerIndex = i * 2;
@@ -1470,7 +1470,7 @@ export class TemplateElement extends HTMLElement {
     repeats: NonNullable<TemplateBlockMeta['r']>,
     context: SSRHydrationContext,
   ): void {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
       const { root: ssrRoot, index: ssrIndex, stale: staleMarkers } = context;
       const scope = instance.scope;
       const paths = pathsOf(this, instance);
@@ -1593,7 +1593,7 @@ export class TemplateElement extends HTMLElement {
 
   /** Reconcile one repeat binding (internal hook extended by the opt-in virtual runtime). */
   $ur(binding: RepeatBinding): void {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
       const prev = relaxedPartialHost;
       relaxedPartialHost = null;
       binding.partial = isPartialScope(this, binding.collection, binding.scope);
@@ -1606,7 +1606,7 @@ export class TemplateElement extends HTMLElement {
   }
 
   private $toggleCond(c: CondBinding, requireKnown = false, cascade = true): void {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1024)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
       const scope = c.owner.scope;
       const show = evalCondition(this, c.condition, scope, pathsOf(this, c.owner));
       if (show) {
@@ -1703,7 +1703,7 @@ export class TemplateElement extends HTMLElement {
     parent: TemplateInstance,
     container: ParentNode & Node,
   ): TemplateInstance | null {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) {
       const bm = typeof blockIndex === 'number'
         ? this.$block(blockIndex, parent.fragment)
         : requireLazyFragment(blockIndex, this.localName);
@@ -1767,7 +1767,7 @@ export class TemplateElement extends HTMLElement {
   $changeStructure(): void {}
 
   $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & (32 | 1024))) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 17)) {
       replaceInstanceContainer(instance, instance.container, container);
       const previous = activeBootstrapState;
       activeBootstrapState = this.$ds;
@@ -1995,9 +1995,10 @@ function installStyles(
   meta: TemplateMeta,
   freshShadow = false,
   root?: ShadowRoot | HTMLElement,
+  ssrLight = false,
 ): void {
   const tag = host.localName;
-  const styles = requireComponentStyleRuntime(tag, meta, host.ownerDocument);
+  const styles = requireComponentStyleRuntime(tag, meta, host.ownerDocument, ssrLight);
   if (!styles) return;
   if (observedStyleRuntime !== styles) {
     observedStyleRuntime = styles;
@@ -2113,7 +2114,7 @@ function mountTemplate(
 
   if ((isSSR || forceSSR) && !reconnecting) host['$ssr'] = true;
 
-  installStyles(host, meta, freshShadow, root);
+  installStyles(host, meta, freshShadow, root, (isSSR || forceSSR) && !renderShadow);
 
   if (isSSR && !forceSSR && !reconnecting) {
     const ancestor = nearestHydrationBarrier(host);
@@ -2150,7 +2151,7 @@ function mountTemplate(
 
     if (isSSR) {
       host['$root'] = host['$hydrate'](root, meta);
-    } else if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) && !meta.se) {
+    } else if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) && !meta.se) {
       clientRoot = createStagingRoot(host.ownerDocument, meta);
       host['$root'] = freshShadow && !hasInnerBindings(meta) && !meta.re && !meta.f &&
           host['$usesDefaultFinalizer']()
@@ -2457,7 +2458,7 @@ function patchTextAt(
   const scope = instance.scope;
   if (requireKnown && !pathsAreKnown(host, parts, paths, scope)) return;
   const val = resolveParts(host, parts, paths, scope);
-  if (entry[2] === 1 && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64))) {
+  if (entry[2] === 1 && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2))) {
     const rawState = instance.raws?.[index];
     if (rawState) patchRawText(node as Comment, rawState, val, instance);
   } else if (node.data !== val) {
@@ -2675,7 +2676,7 @@ function releaseAncestorBarrier(host: TemplateElement): void {
   if (!deferral || !host.isConnected) return;
   ancestorDeferrals.delete(host);
   const [, hasBoundaryState, boundaryState] = deferral;
-  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256)) && resumeStreamingRoot?.(host)) return;
+  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && resumeStreamingRoot?.(host)) return;
   const meta = host['$meta'];
   if (meta && host['$shouldDeferSSRHydration'](meta)) {
     if (hasBoundaryState) host['$didDeferStreamedSSRHydration'](boundaryState);

@@ -16,7 +16,7 @@
  */
 
 import { TemplateElement } from './template-element.js';
-import { invokeRenderCallback } from './render-completion.js';
+import { invokeRenderCallback } from './render-completion-contract.js';
 import { FLUSH_UPDATES } from './render-scheduler.js';
 import {
   disconnectLazyHydration,
@@ -242,7 +242,7 @@ export class WebUIElement extends TemplateElement {
   protected override $didDeferSSRHydration(): void {
     // A streamed host cannot hydrate until its boundary-local state arrives.
     if (
-      (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 256)) ||
+      (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 8)) ||
       !isStreamingHydrationMode() ||
       !this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
@@ -274,7 +274,7 @@ export class WebUIElement extends TemplateElement {
     const mode = this.$lazyHydrationMode ??
       this.$resolveLazyHydrationMode(this.$currentTemplateMetadata());
     if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256)) &&
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR) &&
       mode !== undefined

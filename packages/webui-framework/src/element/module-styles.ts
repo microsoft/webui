@@ -11,16 +11,13 @@
 
 import {
   adoptPreparedSheets,
-  COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_STRICT,
-  COMPONENT_ROOT_FRESH,
 } from './sheet-adopt.js';
 import { setImportMapContent } from '../trusted-types-policy.js';
 import {
   catalogFor,
   fail,
-  registerComponentStyleCatalog,
   type DocumentCatalog,
 } from './style-catalog.js';
 import {
@@ -32,8 +29,7 @@ import {
   type StyleTarget,
   type TargetStyleState,
 } from './style-common.js';
-import { installComponentStyleRuntime, type ComponentStyleRuntime } from './style-runtime.js';
-import { installConfiguredMountedStyles, setActiveStyleOps } from './styles.js';
+import { enableModuleStyleEngine } from './styles.js';
 
 export type CssModule = { default: CSSStyleSheet };
 export type CssModuleLoader = (specifier: string) => Promise<CssModule>;
@@ -171,25 +167,7 @@ export function installModuleClosure(
   return finishModuleLoads(target, rootId, ids, loads, state);
 }
 
-const moduleStyleRuntime: ComponentStyleRuntime = {
-  install: (tag, target, host, freshShadow, meta) => installConfiguredMountedStyles(
-    tag,
-    target,
-    host,
-    (meta.lp ? COMPONENT_LAZY_OWNER : 0) | (freshShadow ? COMPONENT_ROOT_FRESH : 0),
-  ),
-};
-
-function registerModuleStyles(value: unknown): undefined {
-  registerComponentStyleCatalog(value);
-  return undefined;
-}
-
 /** Install only the CSS Modules (`--css module`) component stylesheet engine. */
 export function installModuleStylesRuntime(): void {
-  setActiveStyleOps(false, undefined, undefined, installModuleClosure);
-  installComponentStyleRuntime(moduleStyleRuntime);
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.__webuiRegisterComponentStyles = registerModuleStyles;
-  }
+  enableModuleStyleEngine(installModuleClosure);
 }

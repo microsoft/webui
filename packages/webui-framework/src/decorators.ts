@@ -17,7 +17,7 @@
  * one unit.
  */
 
-import { invokeRenderCallback } from './render-completion.js';
+import { invokeRenderCallback } from './render-completion-contract.js';
 import { REQUEST_UPDATE } from './render-scheduler.js';
 import { kebabCase } from './attribute-name.js';
 

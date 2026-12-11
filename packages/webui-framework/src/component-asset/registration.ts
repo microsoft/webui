@@ -12,10 +12,7 @@ import {
   validateComponentStylesRegistration,
   type ComponentStyles,
 } from '../element/style-catalog.js';
-import {
-  prepareComponentStyleLinks,
-  prepareRegisteredLinkStyles,
-} from '../element/link-styles.js';
+import { componentStyleRuntime } from '../element/style-runtime.js';
 import type { ComponentAsset, ComponentAssetPayload } from './asset.js';
 
 /** A prepared graph member, with optional template payload and CSS readiness. */
@@ -66,8 +63,8 @@ export async function registerComponentAssetGraph(
   for (let i = 0; i < graph.length; i++) {
     const prepared = graph[i];
     const payload = prepared.payload;
-    const templateLinks = payload && prepareRegisteredLinkStyles(payload.templates);
-    const componentLinks = prepareComponentStyleLinks(prepared.componentStyles);
+    const templateLinks = payload && componentStyleRuntime?.prepareRegisteredLinks?.(payload.templates);
+    const componentLinks = componentStyleRuntime?.prepareStyleLinks?.(prepared.componentStyles);
     if (templateLinks) pendingStyles.push(templateLinks);
     if (componentLinks) pendingStyles.push(componentLinks);
   }

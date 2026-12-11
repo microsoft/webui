@@ -78,7 +78,8 @@ const OUTPUT = resolve(args.out ?? join(root, 'target', 'lazy-triggers.json'));
 const FRAMEWORK = {
   'index.ts': '@microsoft/webui-framework',
   'runtime.ts': '@microsoft/webui-framework/runtime.js',
-  'styles-entry.ts': '@microsoft/webui-framework/styles.js',
+  'styles-link.ts': '@microsoft/webui-framework/styles/link.js',
+  'render-completion.ts': '@microsoft/webui-framework/render-completion.js',
 };
 const framework = file => JSON.stringify(FRAMEWORK[file]);
 
@@ -255,12 +256,13 @@ export class BenchDialog${n} extends WebUIElement {
 BenchDialog${n}.define('${tag}');\n`);
   }
   write('main.ts', `${legacyFramework ? '' : `import { startRuntime } from ${framework('runtime.ts')};
-import ${framework('styles-entry.ts')};`}
+import { linkStyles } from ${framework('styles-link.ts')};
+import { renderCompletion } from ${framework('render-completion.ts')};`}
 ${variant === 'plain' ? '' : `import './.webui/lazy.webui.js';\n`}import { bench } from './bench_client.js';
 import './bench-badge.js';
 import './bench-app.js';
 ${imports}bench.configure(${JSON.stringify(owners)}, '${ownerTag(scenario.target)}');
-${legacyFramework ? '' : 'startRuntime();'}
+${legacyFramework ? '' : 'startRuntime({ styles: linkStyles, renderCompletion });'}
 `);
   return owners;
 }
@@ -302,7 +304,8 @@ async function generate() {
           format: 'iife', minify: true, target: 'es2022', tsconfig,
           ...(client.entry ? { aliases: {
             '@microsoft/webui-framework/runtime.js': resolve(dirname(client.entry), 'runtime.js'),
-            '@microsoft/webui-framework/styles.js': resolve(dirname(client.entry), 'styles-entry.js'),
+            '@microsoft/webui-framework/styles/link.js': resolve(dirname(client.entry), 'styles/link.js'),
+            '@microsoft/webui-framework/render-completion.js': resolve(dirname(client.entry), 'render-completion-entry.js'),
             '@microsoft/webui-framework/lazy.js': resolve(dirname(client.entry), 'lazy-entry.js'),
             '@microsoft/webui-framework': resolve(client.entry),
           } } : {}),

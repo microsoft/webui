@@ -2,7 +2,10 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import '@microsoft/webui-framework/styles.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { ErrorDisplay } from './error-display/error-display';
 import { LoadingSkeleton } from './loading-skeleton/loading-skeleton';
 import { PageAlpha } from './page-alpha/page-alpha';
@@ -18,7 +21,7 @@ import { PageSlow } from './page-slow/page-slow';
 import { RouteDashboard } from './route-dashboard/route-dashboard';
 import { RouteShell } from './route-shell/route-shell';
 
-startRuntime();
+startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts });
 
 RouteShell.define('route-shell');
 PageAlpha.define('page-alpha');

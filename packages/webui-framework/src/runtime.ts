@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { installTemplateElementRuntime } from './static-host.js';
 import {
   activateTemplateDefinitions,
   installTemplateRegistry,
@@ -10,59 +9,54 @@ import {
 } from './template-registry.js';
 import { installHydrationLifecycle } from './lifecycle.js';
 import { runHydrationBatch } from './hydration-batch.js';
-import { installStylesRuntime } from './style-installation.js';
 
-/** Compile-time feature bitmask (`features.ts`); undefined enables all features. */
-declare const __WEBUI_FEATURES__: number | undefined;
+/** A single CSS strategy installer (e.g. `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`). */
+export type StyleInstaller = () => void;
 
-/** Explicit opt-in installers for {@link startMinimalRuntime}. */
-export interface MinimalRuntimeOptions {
-  /** Strategy-specific style installer (e.g. `lightLinkStyles` from `@microsoft/webui-framework/styles/light-link.js`). */
-  styles?: () => void;
-  /** Optional dormant scriptless host installer (`installTemplateElementRuntime`). */
+/** Composable opt-in capabilities for {@link startRuntime}. */
+export interface RuntimeOptions {
+  /**
+   * Component stylesheet strategy matching your build's `--css` / `--dom` flags:
+   * - `linkStyles` (`@microsoft/webui-framework/styles/link.js`) — Shadow + Light `<link>`
+   * - `lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js`) — Light-only `<link>`
+   * - `inlineStyles` (`@microsoft/webui-framework/styles/style.js`) — `--css style`
+   * - `moduleStyles` (`@microsoft/webui-framework/styles/module.js`) — `--css module`
+   *
+   * Omit for styleless apps or Light DOM SSR-only apps whose CSS is owned by `<head>`.
+   */
+  styles?: StyleInstaller | readonly StyleInstaller[];
+  /**
+   * Dormant scriptless custom-element host runtime (`staticHosts` from
+   * `@microsoft/webui-framework/static-hosts.js`).
+   */
   staticHosts?: () => void;
-  /** Optional `$whenRendered()` observer installer (`installRenderCompletionRuntime`). */
+  /**
+   * `$whenRendered()` render-completion observer (`renderCompletion` from
+   * `@microsoft/webui-framework/render-completion.js`). Automatically enabled
+   * when `@microsoft/webui-framework/lazy.js` or `virtual/*` is imported.
+   */
   renderCompletion?: () => void;
 }
 
 /**
- * Start rendering and component styling after importing component declarations.
+ * Start WebUI hydration and custom-element registration after importing
+ * component declarations.
  *
- * Automatically tree-shakes unused CSS strategy runtimes and unused runtime
- * features when `__WEBUI_FEATURES__` is defined at bundle time (automatic in
- * `webui app build` and via `createRuntimeDefines()`). When undefined, all
- * features are enabled for full backwards compatibility.
+ * Only the capabilities passed in `options` are bundled — unused CSS strategy
+ * engines, dormant static hosts, and `$whenRendered()` observation are
+ * tree-shaken by standard ES module bundlers with zero extra configuration.
  */
-export function startRuntime(): void {
-  installTemplateRegistry();
-  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 15)) {
-    installStylesRuntime();
-  }
-  installHydrationLifecycle();
-  if (templateRuntimeReady) return;
-  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 512)) {
-    setStaticBootstrapHold(true);
-    let ready = false;
-    try {
-      ready = runHydrationBatch(activateTemplateDefinitions);
-    } finally {
-      if (ready) setTimeout(installTemplateElementRuntime, 0);
-      else setStaticBootstrapHold(false);
+export function startRuntime(options?: RuntimeOptions): void {
+  const styles = options?.styles;
+  if (styles) {
+    if (Array.isArray(styles)) {
+      for (let i = 0; i < styles.length; i++) styles[i]();
+    } else {
+      (styles as StyleInstaller)();
     }
-  } else {
-    runHydrationBatch(activateTemplateDefinitions);
   }
-}
-
-/**
- * Start rendering with only explicitly supplied optional installers, allowing
- * standalone consumers to tree-shake unused CSS strategies, dormant static
- * hosts, and render-completion observers without bundler defines.
- */
-export function startMinimalRuntime(options?: MinimalRuntimeOptions): void {
-  installTemplateRegistry();
-  options?.styles?.();
   options?.renderCompletion?.();
+  installTemplateRegistry();
   installHydrationLifecycle();
   if (templateRuntimeReady) return;
   const staticHosts = options?.staticHosts;
@@ -77,3 +71,4 @@ export function startMinimalRuntime(options?: MinimalRuntimeOptions): void {
     }
   }
 }
+
