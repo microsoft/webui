@@ -20,7 +20,6 @@ import {
   awaitPreloadLink,
   collectRootLinkHrefs,
   collectStyleLinkHrefs,
-  createPreloadLink,
   documentLinks,
 } from './style-common.js';
 import { installComponentStyleRuntime, type ComponentStyleRuntime } from './style-runtime.js';
@@ -41,7 +40,11 @@ export function preloadLightLinkStyles(
     const href = resolveAsset(raw, document);
     if (lightPreloads.has(href)) continue;
     lightPreloads.add(href);
-    const link = createPreloadLink(href, priority);
+    const link = document.createElement('link');
+    link.rel = 'preload';
+    link.as = 'style';
+    link.href = href;
+    if (priority) link.fetchPriority = priority;
     (pending ??= []).push(awaitPreloadLink(link, () => {
       lightPreloads.delete(href);
       link.remove();

@@ -104,19 +104,6 @@ function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCat
   };
 }
 
-/** Create a `<link rel="preload" as="style">` element. */
-export function createPreloadLink(
-  href: string,
-  priority?: RequestPriority,
-): HTMLLinkElement {
-  const link = document.createElement('link');
-  link.rel = 'preload';
-  link.as = 'style';
-  link.href = href;
-  if (priority) link.fetchPriority = priority;
-  return link;
-}
-
 /** Append a preload `<link>` to `document.head` and settle on load, error, timeout, or throw. */
 export function awaitPreloadLink<T>(
   link: HTMLLinkElement,

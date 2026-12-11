@@ -36,7 +36,6 @@ import {
   collectRootLinkHrefs,
   collectStyleLinkHrefs,
   createNonced,
-  createPreloadLink,
 } from './style-common.js';
 import { resolveAsset } from '../asset-base.js';
 import { speculativeTemplates, waitForLoad } from '../speculation.js';
@@ -787,8 +786,12 @@ function createStylesheetPreload(
   descriptor?: TemplateStylesheetDescriptor,
   priority?: RequestPriority,
 ): HTMLLinkElement {
+  const preload = document.createElement('link');
+  preload.rel = 'preload';
+  preload.as = 'style';
+  preload.href = href;
   // Speculative preloads must not compete with the page's own requests.
-  const preload = createPreloadLink(href, priority === 'low' ? priority : undefined);
+  if (priority === 'low') preload.fetchPriority = priority;
   if (descriptor?.co !== null && descriptor?.co !== undefined) {
     preload.crossOrigin = descriptor.co;
   }
