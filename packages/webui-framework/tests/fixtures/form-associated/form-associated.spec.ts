@@ -1002,4 +1002,257 @@ test.describe('form-associated fixture', () => {
       await cdp.detach();
     }
   });
+
+  test('reliably surfaces Chromium role="alert" AX node across repeated unfocused, focused, and direct validation cycles', async ({ page }) => {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Accessibility.enable');
+
+    const getAlerts = async () => {
+      const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+      return nodes
+        .filter((node) => !node.ignored && node.role?.value === 'alert')
+        .map((node) => ({
+          name: node.name?.value?.trim() ?? '',
+          live: node.properties?.find((prop) => prop.name === 'live')?.value.value ?? '',
+        }));
+    };
+
+    try {
+      // Pre-warm AXTree so Blink's AXObjectCacheImpl is active before validation runs.
+      expect(await getAlerts()).toEqual([]);
+
+      const cycles = 15;
+      const runRepeated = async (
+        label: string,
+        setup: () => Promise<void>,
+        trigger: () => Promise<void>,
+        expectedMessage: string,
+        verifyFocusEvents = false,
+      ) => {
+        for (let i = 0; i < cycles; i++) {
+          // Reset state and dismiss any previous popup cleanly before each cycle.
+          await page.locator('#reset-btn').focus();
+          await page.evaluate(() => {
+            const username = document.getElementById('username') as FieldHandle;
+            username.value = 'valid';
+            username.setCustomValidity('');
+          });
+          await setup();
+          // Ensure AXTree snapshot is current immediately before triggering.
+          await cdp.send('Accessibility.getFullAXTree');
+
+          if (verifyFocusEvents) {
+            await page.evaluate(() => {
+              const username = document.getElementById('username') as FieldHandle;
+              const events: string[] = [];
+              (window as unknown as { __axFocusEvents: string[] }).__axFocusEvents = events;
+              const rec = (e: Event) => events.push(e.type);
+              for (const t of ['blur', 'focusout', 'focus', 'focusin']) {
+                username.addEventListener(t, rec);
+              }
+              (window as unknown as { __axCleanup: () => void }).__axCleanup = () => {
+                for (const t of ['blur', 'focusout', 'focus', 'focusin']) {
+                  username.removeEventListener(t, rec);
+                }
+              };
+            });
+          }
+
+          await trigger();
+
+          // Because popup reporting runs via queueMicrotask() and dismisses Blink's silent
+          // FACE bubble before control.reportValidity(), the role="alert" AX node must be
+          // present immediately without macrotask polling or retries.
+          const alerts = await getAlerts();
+          expect(alerts, `${label} cycle ${i + 1}/${cycles}`).toEqual([
+            { name: expectedMessage, live: 'assertive' },
+          ]);
+
+          const postState = await page.evaluate((checkFocus) => {
+            const username = document.getElementById('username') as FieldHandle;
+            let focusEvents: string[] = [];
+            if (checkFocus) {
+              (window as unknown as { __axCleanup: () => void }).__axCleanup();
+              focusEvents = (window as unknown as { __axFocusEvents: string[] }).__axFocusEvents;
+            }
+            return {
+              valid: username.validity.valid,
+              message: username.validationMessage,
+              focused: username.shadowRoot?.activeElement === username.inputEl,
+              probeCount: username.shadowRoot?.querySelectorAll('span').length ?? -1,
+              focusEvents,
+            };
+          }, verifyFocusEvents);
+
+          expect(postState, `${label} state cycle ${i + 1}/${cycles}`).toEqual({
+            valid: false,
+            message: expectedMessage,
+            focused: true,
+            probeCount: 0,
+            focusEvents: [],
+          });
+        }
+      };
+
+      // 1. Unfocused form.requestSubmit()
+      await runRepeated(
+        'unfocused form.requestSubmit()',
+        () => page.evaluate(() => {
+          const username = document.getElementById('username') as FieldHandle;
+          username.value = '';
+        }),
+        () => page.evaluate(() => { (document.getElementById('main-form') as HTMLFormElement).requestSubmit(); }),
+        'Please fill out this field.',
+      );
+
+      // 2. Unfocused form.reportValidity()
+      await runRepeated(
+        'unfocused form.reportValidity()',
+        () => page.evaluate(() => {
+          const username = document.getElementById('username') as FieldHandle;
+          username.value = '';
+        }),
+        () => page.evaluate(() => { (document.getElementById('main-form') as HTMLFormElement).reportValidity(); }),
+        'Please fill out this field.',
+      );
+
+      // 3. Unfocused real submit button click (empty JS stack)
+      await runRepeated(
+        'unfocused submit click',
+        () => page.evaluate(() => {
+          const username = document.getElementById('username') as FieldHandle;
+          username.value = '';
+        }),
+        () => page.locator('#submit-btn').click(),
+        'Please fill out this field.',
+      );
+
+      // 4. Already-focused form.requestSubmit() (0 spurious host focus/blur events)
+      await runRepeated(
+        'focused form.requestSubmit()',
+        async () => {
+          await page.evaluate(() => {
+            const username = document.getElementById('username') as FieldHandle;
+            username.value = '';
+          });
+          await page.locator('#username').locator('.control').focus();
+        },
+        () => page.evaluate(() => { (document.getElementById('main-form') as HTMLFormElement).requestSubmit(); }),
+        'Please fill out this field.',
+        true,
+      );
+
+      // 5. Already-focused submit click with mousedown.preventDefault() (macOS behavior)
+      await runRepeated(
+        'focused submit click (mousedown prevented)',
+        async () => {
+          await page.evaluate(() => {
+            const username = document.getElementById('username') as FieldHandle;
+            username.value = '';
+            const submit = document.getElementById('submit-btn')!;
+            submit.addEventListener('mousedown', (e) => e.preventDefault(), { once: true });
+          });
+          await page.locator('#username').locator('.control').focus();
+        },
+        () => page.locator('#submit-btn').click(),
+        'Please fill out this field.',
+        true,
+      );
+
+      // 6. Direct host.reportValidity() with custom validity message (unfocused & focused)
+      await runRepeated(
+        'unfocused host.reportValidity() custom validity',
+        () => page.evaluate(() => {
+          const username = document.getElementById('username') as FieldHandle;
+          username.value = 'ada';
+          username.setCustomValidity('Username is already taken.');
+        }),
+        () => page.evaluate(() => { (document.getElementById('username') as FieldHandle).reportValidity(); }),
+        'Username is already taken.',
+      );
+
+      await runRepeated(
+        'focused host.reportValidity() custom validity',
+        async () => {
+          await page.evaluate(() => {
+            const username = document.getElementById('username') as FieldHandle;
+            username.value = 'ada';
+            username.setCustomValidity('Username is already taken.');
+          });
+          await page.locator('#username').locator('.control').focus();
+        },
+        () => page.evaluate(() => { (document.getElementById('username') as FieldHandle).reportValidity(); }),
+        'Username is already taken.',
+        true,
+      );
+
+      // 7. Native invalid control + host setCustomValidity override, then clearing custom validity
+      // restores native constraint alert cleanly.
+      await runRepeated(
+        'unfocused form.requestSubmit() custom override over native required',
+        () => page.evaluate(() => {
+          const username = document.getElementById('username') as FieldHandle;
+          username.value = '';
+          username.setCustomValidity('Custom required override.');
+        }),
+        () => page.evaluate(() => { (document.getElementById('main-form') as HTMLFormElement).requestSubmit(); }),
+        'Custom required override.',
+      );
+
+      await page.locator('#reset-btn').focus();
+      await page.evaluate(() => {
+        const username = document.getElementById('username') as FieldHandle;
+        username.value = '';
+        username.setCustomValidity('Custom required override.');
+        (document.getElementById('main-form') as HTMLFormElement).requestSubmit();
+      });
+      expect(await getAlerts()).toEqual([
+        { name: 'Custom required override.', live: 'assertive' },
+      ]);
+      await page.locator('#reset-btn').focus();
+      await page.evaluate(() => {
+        const username = document.getElementById('username') as FieldHandle;
+        username.setCustomValidity('');
+        (document.getElementById('main-form') as HTMLFormElement).requestSubmit();
+      });
+      expect(await getAlerts()).toEqual([
+        { name: 'Please fill out this field.', live: 'assertive' },
+      ]);
+
+      // 8. Synchronous inner control `invalid` listeners still observe form.checkValidity() === false
+      // and cannot submit the invalid form while the FACE bubble is toggled.
+      await page.locator('#reset-btn').focus();
+      const innerListenerCheck = await page.evaluate(() => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        username.value = '';
+        username.setCustomValidity('');
+        let formValidInInnerInvalid: boolean | undefined;
+        let submitFired = 0;
+        const onSubmit = (e: Event) => {
+          e.preventDefault();
+          submitFired++;
+        };
+        const onInnerInvalid = () => {
+          formValidInInnerInvalid = form.checkValidity();
+          form.requestSubmit();
+        };
+        form.addEventListener('submit', onSubmit);
+        username.inputEl!.addEventListener('invalid', onInnerInvalid, { once: true });
+        username.reportValidity();
+        form.removeEventListener('submit', onSubmit);
+        return { formValidInInnerInvalid, submitFired, hostValid: username.validity.valid };
+      });
+      expect(innerListenerCheck).toEqual({
+        formValidInInnerInvalid: false,
+        submitFired: 0,
+        hostValid: false,
+      });
+      expect(await getAlerts()).toEqual([
+        { name: 'Please fill out this field.', live: 'assertive' },
+      ]);
+    } finally {
+      await cdp.detach();
+    }
+  });
 });
