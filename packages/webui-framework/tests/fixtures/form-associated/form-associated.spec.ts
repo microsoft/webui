@@ -1218,6 +1218,39 @@ test.describe('form-associated fixture', () => {
       expect(await getAlerts()).toEqual([
         { name: 'Please fill out this field.', live: 'assertive' },
       ]);
+
+      // 8. Synchronous inner control `invalid` listeners still observe form.checkValidity() === false
+      // and cannot submit the invalid form while the FACE bubble is toggled.
+      await page.locator('#reset-btn').focus();
+      const innerListenerCheck = await page.evaluate(() => {
+        const form = document.getElementById('main-form') as HTMLFormElement;
+        const username = document.getElementById('username') as FieldHandle;
+        username.value = '';
+        username.setCustomValidity('');
+        let formValidInInnerInvalid: boolean | undefined;
+        let submitFired = 0;
+        const onSubmit = (e: Event) => {
+          e.preventDefault();
+          submitFired++;
+        };
+        const onInnerInvalid = () => {
+          formValidInInnerInvalid = form.checkValidity();
+          form.requestSubmit();
+        };
+        form.addEventListener('submit', onSubmit);
+        username.inputEl!.addEventListener('invalid', onInnerInvalid, { once: true });
+        username.reportValidity();
+        form.removeEventListener('submit', onSubmit);
+        return { formValidInInnerInvalid, submitFired, hostValid: username.validity.valid };
+      });
+      expect(innerListenerCheck).toEqual({
+        formValidInInnerInvalid: false,
+        submitFired: 0,
+        hostValid: false,
+      });
+      expect(await getAlerts()).toEqual([
+        { name: 'Please fill out this field.', live: 'assertive' },
+      ]);
     } finally {
       await cdp.detach();
     }

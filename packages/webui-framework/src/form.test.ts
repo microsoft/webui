@@ -78,6 +78,7 @@ interface FakeEvent {
   type: string;
   target?: unknown;
   relatedTarget?: unknown;
+  eventPhase?: number;
   defaultPrevented: boolean;
   immediatePropagationStopped?: boolean;
   preventDefault(): void;
@@ -1460,7 +1461,7 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     assert.equal(nestedInput.reportValidityCalls, 1);
   });
 
-  test('#showNativePopup dismisses FACE validity before control.reportValidity() and restores flags, custom message, direct internals, and anchor', () => {
+  test('#showNativePopup toggles FACE validity before control.reportValidity() without leaving the host valid during inner invalid listeners', () => {
     class DismissRestoreControl extends WebUIFormElement {
       inputEl!: HTMLInputElement;
       setup(control: HTMLInputElement): void {
@@ -1472,6 +1473,12 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
       }
       setDirectInvalid(flags: ValidityStateFlags, message: string): void {
         this.internals.setValidity(flags, message, this.inputEl);
+      }
+      clearDirect(): void {
+        this.internals.setValidity({});
+      }
+      reportDirect(control: HTMLInputElement): boolean {
+        return this.$reportNativeValidity(control);
       }
     }
 
@@ -1489,13 +1496,24 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
       internalsValid: boolean;
       internalsMessage: string;
       innerMessage: string;
+      precededByClearAndRestore: boolean;
     }> = [];
     const origReport = inner.reportValidity.bind(inner);
     inner.reportValidity = () => {
+      const prevTwo = internals.validityCalls.slice(-2);
+      const clearedFirst =
+        prevTwo.length === 2 &&
+        Object.keys(prevTwo[0].flags).length === 0 &&
+        prevTwo[0].message === undefined;
+      const restoredSecond =
+        prevTwo.length === 2 &&
+        Object.keys(prevTwo[1].flags).length > 0 &&
+        prevTwo[1].message === internals.validationMessage;
       observedDuringReport.push({
         internalsValid: internals.validity.valid,
         internalsMessage: internals.validationMessage,
         innerMessage: inner.validationMessage,
+        precededByClearAndRestore: clearedFirst && restoredSecond,
       });
       return origReport();
     };
@@ -1506,9 +1524,10 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     el.setConstraint({ valueMissing: true }, 'Please fill out this field.');
     assert.equal(el.reportValidity(), false);
     assert.deepEqual(observedDuringReport.at(-1), {
-      internalsValid: true,
-      internalsMessage: '',
+      internalsValid: false,
+      internalsMessage: 'Please fill out this field.',
       innerMessage: 'Please fill out this field.',
+      precededByClearAndRestore: true,
     });
     assert.equal(el.validity.valueMissing, true);
     assert.equal(el.validity.valid, false);
@@ -1516,16 +1535,17 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
     assert.deepEqual(inner.customValidityHistory, [], 'matching native message must not call setCustomValidity');
 
-    // 2. Host custom validity preserves temporary control.setCustomValidity() across FACE restoration.
+    // 2. Host custom validity preserves temporary control.setCustomValidity() across FACE toggle.
     inner.validity.update({});
     inner.validationMessage = '';
     el.setConstraint({});
     el.setCustomValidity('Username is taken.');
     assert.equal(el.reportValidity(), false);
     assert.deepEqual(observedDuringReport.at(-1), {
-      internalsValid: true,
-      internalsMessage: '',
+      internalsValid: false,
+      internalsMessage: 'Username is taken.',
       innerMessage: 'Username is taken.',
+      precededByClearAndRestore: true,
     });
     assert.equal(el.validity.customError, true);
     assert.equal(el.validationMessage, 'Username is taken.');
@@ -1541,41 +1561,58 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     el.setCustomValidity('Custom required override.');
     assert.equal(el.reportValidity(), false);
     assert.deepEqual(observedDuringReport.at(-1), {
-      internalsValid: true,
-      internalsMessage: '',
+      internalsValid: false,
+      internalsMessage: 'Custom required override.',
       innerMessage: 'Custom required override.',
+      precededByClearAndRestore: true,
     });
     assert.equal(el.validity.valueMissing, true);
     assert.equal(el.validity.customError, true);
     assert.equal(el.validationMessage, 'Custom required override.');
     assert.equal(inner.validationMessage, 'Custom required override.');
-    // Clearing custom validity via setCustomValidity('') clears temporary inner override
-    // and preserves native valueMissing on host.
     el.setCustomValidity('');
     assert.equal(el.validity.valueMissing, true);
     assert.equal(el.validity.customError, false);
     assert.equal(el.validationMessage, 'Please fill out this field.');
     assert.equal(inner.validity.customError, false);
 
-    // 3. Direct internals.setValidity() (bypassing $setValidity) is restored cleanly.
-    el.setConstraint({});
-    el.setCustomValidity('');
+    // 3. Direct internals.setValidity() overriding an earlier $setValidity() preserves live flags and message.
+    el.setConstraint({ valueMissing: true }, 'Stale cached required');
     el.setDirectInvalid({ patternMismatch: true }, 'Digits only');
     assert.equal(el.reportValidity(), false);
     assert.deepEqual(observedDuringReport.at(-1), {
-      internalsValid: true,
-      internalsMessage: '',
+      internalsValid: false,
+      internalsMessage: 'Digits only',
       innerMessage: 'Digits only',
+      precededByClearAndRestore: true,
     });
     assert.equal(el.validity.patternMismatch, true);
+    assert.equal(el.validity.valueMissing, false);
     assert.equal(el.validationMessage, 'Digits only');
     assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
     inner.fire('input');
 
-    // 4. Exception thrown inside control.reportValidity() still restores FACE validity via finally.
+    // 4. Explicit $reportNativeValidity(control) without $delegateNativeValidation preserves control as anchor.
+    const standalone = new DismissRestoreControl();
+    const standaloneHost = standalone as unknown as FakeHTMLElement;
+    const standaloneShadow = new FakeShadowRoot(standaloneHost);
+    const standaloneInner = new FakeNativeControl();
+    standaloneHost.shadowRoot = standaloneShadow;
+    standaloneShadow.append(standaloneInner);
+    standalone.inputEl = standaloneInner as unknown as HTMLInputElement;
+    markHydrated(standalone);
+    standalone.setDirectInvalid({ valueMissing: true }, 'Direct without delegation');
+    assert.equal(standalone.reportDirect(standaloneInner as unknown as HTMLInputElement), false);
+    assert.equal(
+      getFakeInternals(standalone).validityCalls.at(-1)?.anchor,
+      standaloneInner as unknown as HTMLElement,
+      'restoration must fall back to the reported control anchor when no delegation or $setValidity anchor is stored',
+    );
+
+    // 5. Exception thrown inside control.reportValidity() leaves host invalid with flags, message, and anchor intact.
     el.setConstraint({ valueMissing: true }, 'Required field');
     inner.reportValidity = () => {
-      assert.equal(internals.validity.valid, true, 'FACE validity must be dismissed before throwing');
+      assert.equal(internals.validity.valid, false, 'host must remain invalid during control.reportValidity()');
       throw new Error('synthetic invalid listener failure');
     };
     assert.throws(() => el.reportValidity(), /synthetic invalid listener failure/);
@@ -1583,17 +1620,26 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     assert.equal(el.validationMessage, 'Required field');
     assert.equal(internals.validityCalls.at(-1)?.anchor, inner as unknown as HTMLElement);
 
-    // 5. Re-entrant mutation inside control.reportValidity() (clearing validity) is respected.
+    // 6. Re-entrant validity clears inside control.reportValidity() (both $setValidity({}) and direct internals.setValidity({})) stay cleared.
     inner.reportValidity = () => {
       el.setConstraint({});
       return origReport();
     };
     assert.equal(el.reportValidity(), false);
-    assert.equal(el.validity.valid, true, 'clearing validity during reportValidity must not be overwritten');
+    assert.equal(el.validity.valid, true, 'clearing via $setValidity({}) during reportValidity must not be overwritten');
+    assert.equal(el.validationMessage, '');
+
+    el.setDirectInvalid({ patternMismatch: true }, 'Direct error');
+    inner.reportValidity = () => {
+      el.clearDirect();
+      return origReport();
+    };
+    assert.equal(el.reportValidity(), false);
+    assert.equal(el.validity.valid, true, 'clearing via internals.setValidity({}) during reportValidity must not be overwritten');
     assert.equal(el.validationMessage, '');
   });
 
-  test('schedules popup reporting via queueMicrotask before macrotasks and guards against stale/superseded runs', async () => {
+  test('schedules popup reporting via queueMicrotask before macrotasks and guards watcher cleanup, cancellation, remounts, and fallbacks', async () => {
     class MicrotaskControl extends WebUIFormElement {
       inputEl!: HTMLInputElement;
       setup(control: HTMLInputElement): void {
@@ -1680,5 +1726,95 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     el.connectedCallback();
     await flushMicrotasks();
     assert.equal(inner.reportValidityCalls, 3, 'disconnected microtask must no-op even after synchronous reconnect');
+
+    // 6. Unfocused invalid with no subsequent focus releases its capture focus listener on the fallback timer.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    await flushMicrotasks();
+    assert.equal(shadow.captureListeners.get('focus')?.size, 1);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0, 'fallback timer must release unused focus watcher');
+    assert.equal(inner.reportValidityCalls, 3, 'silent unfocused invalid must not report popup');
+
+    // 7. Canceling invalid BEFORE the queued microtask releases the focus watcher immediately and blocks late focus.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    const cancelBefore = createFakeEvent('invalid', host);
+    host.dispatchEvent(cancelBefore);
+    cancelBefore.preventDefault();
+    await flushMicrotasks();
+    assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0, 'prevented invalid must release focus watcher in microtask');
+    inner.focus();
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 3, 'late focus after canceled invalid must not report popup');
+
+    // 8. Canceling invalid AFTER the first microtask (native submit between listeners) suppresses late focus and cleans up.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    const cancelAfter = createFakeEvent('invalid', host);
+    host.dispatchEvent(cancelAfter);
+    await flushMicrotasks();
+    assert.equal(shadow.captureListeners.get('focus')?.size, 1);
+    cancelAfter.preventDefault();
+    inner.focus();
+    await flushMicrotasks();
+    assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0, 'focus watcher must clean up on canceled late focus');
+    assert.equal(inner.reportValidityCalls, 3, 'canceled invalid must suppress focus-triggered popup');
+
+    // 9. Mid-dispatch focus (event.eventPhase === 2) defers until dispatch finishes so a later listener can still cancel.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    const midDispatchCanceled = createFakeEvent('invalid', host);
+    midDispatchCanceled.eventPhase = 2;
+    host.dispatchEvent(midDispatchCanceled);
+    inner.focus();
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 3, 'must not report while invalid event is still mid-dispatch');
+    // Later listener cancels the event and dispatch completes.
+    midDispatchCanceled.preventDefault();
+    midDispatchCanceled.eventPhase = 0;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 3, 'later preventDefault() must cancel deferred mid-dispatch report');
+
+    // 9b. Uncanceled mid-dispatch focus reports cleanly once dispatch completes.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    const midDispatchAllowed = createFakeEvent('invalid', host);
+    midDispatchAllowed.eventPhase = 2;
+    host.dispatchEvent(midDispatchAllowed);
+    inner.focus();
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 3, 'still waits while eventPhase !== 0');
+    midDispatchAllowed.eventPhase = 0;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 4, 'uncanceled mid-dispatch focus reports once dispatch completes');
+
+    // 10. Stopped focus propagation fallback: after initial microtask drains unfocused,
+    // focus moves to inner without delivering a capture focus event to shadowRoot.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    await flushMicrotasks();
+    assert.equal(inner.reportValidityCalls, 4);
+    fakeRoot.activeElement = host;
+    shadow.activeElement = inner;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(inner.reportValidityCalls, 5, 'guarded fallback timeout must report when focus propagation was stopped');
+    assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0);
+
+    // 11. Focus watcher recognizes replacement w-ref control mounted during invalid dispatch.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    await flushMicrotasks();
+    shadow.remove(inner);
+    const replacement = new FakeNativeControl();
+    shadow.append(replacement);
+    el.inputEl = replacement as unknown as HTMLInputElement;
+    replacement.focus();
+    await flushMicrotasks();
+    assert.equal(replacement.reportValidityCalls, 1, 'focus watcher must recognize replacement w-ref control');
+    assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0);
   });
 });
