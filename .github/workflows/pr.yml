@@ -207,7 +207,9 @@ jobs:
 
       - name: Test opt-in macOS native services
         run: |
-          cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-picker,native-dialogs,native-clipboard,application-ipc,startup-failure --lib
+          # Serialize AppKit NSPasteboard/native-service tests on one thread,
+          # matching the Windows native services suite in xtask/src/desktop_tests.rs.
+          cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-picker,native-dialogs,native-clipboard,application-ipc,startup-failure --lib -- --test-threads=1
           cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-capture,native-dialogs --lib capture_only_owner_revoke_discards_png_before_native_close_wake
 
       - name: Fetch native IPC test dependencies
@@ -221,6 +223,38 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-ipc-macos
+          path: |
+            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/result.json
+            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/*.log
+          include-hidden-files: true
+          retention-days: 7
+
+  native-ipc-macos-x64:
+    name: Native IPC (macOS x64)
+    # Preserve Intel x86_64 WKWebView coverage for the source, packaged, and
+    # no-IPC native flows while Build (macOS) runs on Apple Silicon.
+    runs-on: macos-latest-large
+    needs: lint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          skip-build: 'true'
+          save-rust-cache: 'false'
+
+      - name: Build desktop CLI and fetch native IPC test dependencies
+        run: |
+          cargo build --locked -p microsoft-webui-desktop --no-default-features --features cli --bin webui-desktop
+          cargo fetch --locked
+
+      - name: Test release native IPC source/package and no-IPC
+        run: cargo xtask native-ipc --timeout 60
+
+      - name: Upload native IPC results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-ipc-macos-x64
           path: |
             crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/result.json
             crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/*.log
@@ -775,6 +809,7 @@ jobs:
       - test
       - build-linux
       - build-macos
+      - native-ipc-macos-x64
       - build-windows
       - e2e
       - wasm
