@@ -5,12 +5,11 @@ mod index;
 mod scope;
 
 use crate::{
-    route_matcher, route_renderer, HandlerError, LoopBinding, RenderFragmentList,
-    ResolvedRenderFragmentIndex, Result, VisibleLoopScope,
+    route_matcher, route_renderer, BorrowedScopeValue, HandlerError, LoopBinding,
+    RenderFragmentList, ResolvedRenderFragmentIndex, Result, ScopeEntry, VisibleLoopScope,
 };
 use index::{Step, HAS_LAZY};
 use scope::{Scope, Values};
-use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use webui_protocol::{
@@ -50,8 +49,8 @@ enum Frame<'protocol, 'state> {
     IterationEnd(VisibleLoopScope),
     RepeatEnd {
         name: &'protocol str,
-        owned: Option<Value>,
-        borrowed: Option<StateRef<'state>>,
+        owned: Option<ScopeEntry>,
+        borrowed: Option<BorrowedScopeValue<'state>>,
     },
     RouteEnd {
         base: Cow<'protocol, str>,

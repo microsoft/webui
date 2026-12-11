@@ -1,11 +1,15 @@
 name: Build WebUI
-description: Shared build steps for WebUI — installs protoc, GTK/WebKitGTK on Linux, Rust, Node.js, pnpm, and optionally .NET.
+description: Shared build steps for WebUI — installs protoc, GTK/WebKitGTK on Linux, Rust, optional wasm-pack, Node.js, pnpm, and optionally .NET, Go, or Dart.
 
 inputs:
   shared-cache-key:
     description: Rust cache shared key for cross-job cache sharing
     required: false
     default: ''
+  save-rust-cache:
+    description: Save Rust cache at the end of the job (set false on terminal PR jobs to avoid cache thrash)
+    required: false
+    default: 'true'
   cache-on-failure:
     description: Save Rust cache even when subsequent steps fail
     required: false
@@ -34,12 +38,20 @@ inputs:
     description: Protobuf compiler version to install
     required: false
     default: '29.5'
+  install-wasm-pack:
+    description: Install prebuilt wasm-pack binary (automatically enabled when skip-build is false)
+    required: false
+    default: 'false'
   skip-build:
     description: Skip cargo build and build-examples steps
     required: false
     default: 'false'
   install-linux-desktop-dependencies:
     description: Install host GTK4 and WebKitGTK development packages on Linux
+    required: false
+    default: 'true'
+  generate-desktop-assets:
+    description: Build desktop browser assets into target/ for Cargo desktop consumers
     required: false
     default: 'true'
 
@@ -53,35 +65,109 @@ runs:
         Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE"
         Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
 
-    - name: Install Linux build dependencies
-      if: runner.os == 'Linux'
+    - name: Install Linux desktop dependencies
+      if: runner.os == 'Linux' && inputs.install-linux-desktop-dependencies == 'true'
       shell: bash
       # GTK4 and WebKitGTK 6.0 back the Linux desktop backend in
       # microsoft-webui-desktop's native feature, used by the desktop example.
-      # Workspace validation enables that feature and needs their dev
-      # packages. Folded into the protoc step to avoid a second apt update.
+      # Workspace validation enables that feature and needs their dev packages.
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -y -qq protobuf-compiler
-        if [[ "${{ inputs.install-linux-desktop-dependencies }}" == "true" ]]; then
-          sudo apt-get install -y -qq libgtk-4-dev libwebkitgtk-6.0-dev
+        sudo apt-get install -y -qq libgtk-4-dev libwebkitgtk-6.0-dev
+
+    - name: Install protoc (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="${{ inputs.protoc-version }}"
+        case "${version}:${{ runner.arch }}" in
+          29.5:X64)
+            archive="protoc-29.5-linux-x86_64.zip"
+            expected_sha256="a3f094363cd205c6f7af0d1b9305cb4c8517043f265cdb188f098cae93e8b217"
+            ;;
+          29.5:ARM64)
+            archive="protoc-29.5-linux-aarch_64.zip"
+            expected_sha256="25eb0848ff13a90a0b2d2a3b4a9d2babc7fbfe158f596c00d8c26a21028dd6f5"
+            ;;
+          *)
+            echo "::error::Unsupported protoc-version/arch '${version}/${{ runner.arch }}': pin its SHA-256 checksum in .github/actions/build/action.yml" >&2
+            exit 1
+            ;;
+        esac
+        url="https://github.com/protocolbuffers/protobuf/releases/download/v${version}/${archive}"
+        zip="$RUNNER_TEMP/protoc.zip"
+        dest="$RUNNER_TEMP/protoc"
+        curl -fsSL --retry 3 --retry-all-errors "$url" -o "$zip"
+        actual_sha256="$(sha256sum "$zip" | awk '{print $1}')"
+        if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+          rm -f "$zip"
+          echo "::error::protoc archive SHA-256 mismatch: expected $expected_sha256, received $actual_sha256" >&2
+          exit 1
         fi
+        rm -rf "$dest"
+        unzip -q -o "$zip" -d "$dest"
+        rm -f "$zip"
+        chmod +x "$dest/bin/protoc"
+        echo "$dest/bin" >> "$GITHUB_PATH"
+        echo "PROTOC=$dest/bin/protoc" >> "$GITHUB_ENV"
 
     - name: Install protoc (macOS)
       if: runner.os == 'macOS'
       shell: bash
-      run: brew install protobuf
+      # Download the official universal binary (x86_64 + arm64) instead of
+      # running `brew install protobuf`, which compiles cmake/abseil/protobuf
+      # from C++ source on Intel macOS runners.
+      run: |
+        set -euo pipefail
+        version="${{ inputs.protoc-version }}"
+        case "$version" in
+          29.5)
+            expected_sha256="87f10476554cc93428df8cfc84cefb41205147bf2c3778e78fc1d6a600ccc978"
+            ;;
+          *)
+            echo "::error::Unsupported protoc-version '${version}': pin its SHA-256 checksum in .github/actions/build/action.yml" >&2
+            exit 1
+            ;;
+        esac
+        url="https://github.com/protocolbuffers/protobuf/releases/download/v${version}/protoc-${version}-osx-universal_binary.zip"
+        zip="$RUNNER_TEMP/protoc.zip"
+        dest="$RUNNER_TEMP/protoc"
+        curl -fsSL --retry 3 --retry-all-errors "$url" -o "$zip"
+        actual_sha256="$(shasum -a 256 "$zip" | awk '{print $1}')"
+        if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+          rm -f "$zip"
+          echo "::error::protoc archive SHA-256 mismatch: expected $expected_sha256, received $actual_sha256" >&2
+          exit 1
+        fi
+        rm -rf "$dest"
+        unzip -q -o "$zip" -d "$dest"
+        rm -f "$zip"
+        chmod +x "$dest/bin/protoc"
+        echo "$dest/bin" >> "$GITHUB_PATH"
+        echo "PROTOC=$dest/bin/protoc" >> "$GITHUB_ENV"
 
     - name: Install protoc (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
+        $ErrorActionPreference = 'Stop'
         $version = "${{ inputs.protoc-version }}"
+        if ($version -ne '29.5') {
+          throw "Unsupported protoc-version '$version': pin its SHA-256 checksum in .github/actions/build/action.yml"
+        }
+        $expectedSha256 = '633d3e555fc97f0a1f55b4adb03256cd94b8059e51e7abbae98ff39e58a9dfa5'
         $url = "https://github.com/protocolbuffers/protobuf/releases/download/v$version/protoc-$version-win64.zip"
         $zip = "$env:RUNNER_TEMP\protoc.zip"
         $dest = "$env:RUNNER_TEMP\protoc"
         Invoke-WebRequest -Uri $url -OutFile $zip
+        $actualSha256 = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+        if (-not $actualSha256.Equals($expectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+          Remove-Item $zip -Force
+          throw "protoc archive SHA-256 mismatch: expected $expectedSha256, received $actualSha256."
+        }
         Expand-Archive -Path $zip -DestinationPath $dest -Force
+        Remove-Item $zip -Force
         echo "$dest\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
         echo "PROTOC=$dest\bin\protoc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -96,7 +182,94 @@ runs:
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         shared-key: ${{ inputs.shared-cache-key }}
+        save-if: ${{ inputs.save-rust-cache }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
+
+    - name: Install wasm-pack (Unix)
+      if: runner.os != 'Windows' && (inputs.install-wasm-pack == 'true' || inputs.skip-build != 'true')
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="0.15.1"
+        case "${{ runner.os }}:${{ runner.arch }}" in
+          Linux:X64)
+            target="x86_64-unknown-linux-musl"
+            expected_sha256="410101009739b9d01c7d5affaaad6e9c9a24b4cba6791a4805db8e89b9bf7af2"
+            ;;
+          Linux:ARM64)
+            target="aarch64-unknown-linux-musl"
+            expected_sha256="7004853c7925ae1984033b5f25866ec604bbc921ef956d5e6c5595bc5af6d30c"
+            ;;
+          macOS:ARM64)
+            target="aarch64-apple-darwin"
+            expected_sha256="bcaf2a418ae39c874b072ea122fec58e11970862cbd8fd4eca2f00a17f76c536"
+            ;;
+          macOS:X64)
+            target="x86_64-apple-darwin"
+            expected_sha256="9387715ad345a1fe58751d60c80f49d9139957540728bafd0668d005a37cef62"
+            ;;
+          *)
+            echo "::error::Unsupported wasm-pack host '${{ runner.os }}/${{ runner.arch }}'" >&2
+            exit 1
+            ;;
+        esac
+        url="https://github.com/wasm-bindgen/wasm-pack/releases/download/v${version}/wasm-pack-v${version}-${target}.tar.gz"
+        archive="$RUNNER_TEMP/wasm-pack.tar.gz"
+        dest="$RUNNER_TEMP/wasm-pack"
+        curl -fsSL --retry 3 --retry-all-errors "$url" -o "$archive"
+        if [[ "${{ runner.os }}" == "macOS" ]]; then
+          actual_sha256="$(shasum -a 256 "$archive" | awk '{print $1}')"
+        else
+          actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
+        fi
+        if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+          rm -f "$archive"
+          echo "::error::wasm-pack archive SHA-256 mismatch: expected $expected_sha256, received $actual_sha256" >&2
+          exit 1
+        fi
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        tar -xzf "$archive" --strip-components=1 -C "$dest"
+        rm -f "$archive"
+        chmod +x "$dest/wasm-pack"
+        echo "$dest" >> "$GITHUB_PATH"
+
+    - name: Install wasm-pack (Windows)
+      if: runner.os == 'Windows' && (inputs.install-wasm-pack == 'true' || inputs.skip-build != 'true')
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = '0.15.1'
+        switch ("${{ runner.arch }}") {
+          'X64' {
+            $target = 'x86_64-pc-windows-msvc'
+            $expectedSha256 = '80afe1f95aaa3f7442917c4457c8316bd1a383c1f27eb0e40601ff3ee3217583'
+          }
+          'ARM64' {
+            $target = 'aarch64-pc-windows-msvc'
+            $expectedSha256 = 'ea0d7da57b84fe256885ae0ee9d29f510303c9abc0c8253aa2d7dfbad49dbec8'
+          }
+          default {
+            throw "Unsupported wasm-pack Windows arch '${{ runner.arch }}'"
+          }
+        }
+        $url = "https://github.com/wasm-bindgen/wasm-pack/releases/download/v$version/wasm-pack-v$version-$target.tar.gz"
+        $archive = "$env:RUNNER_TEMP\wasm-pack.tar.gz"
+        $dest = "$env:RUNNER_TEMP\wasm-pack"
+        Invoke-WebRequest -Uri $url -OutFile $archive
+        $actualSha256 = (Get-FileHash -Path $archive -Algorithm SHA256).Hash
+        if (-not $actualSha256.Equals($expectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+          Remove-Item $archive -Force
+          throw "wasm-pack archive SHA-256 mismatch: expected $expectedSha256, received $actualSha256."
+        }
+        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        tar -xzf $archive --strip-components=1 -C $dest
+        if ($LASTEXITCODE -ne 0) {
+          throw "Failed to extract wasm-pack archive (exit code $LASTEXITCODE)"
+        }
+        Remove-Item $archive -Force
+        echo $dest | Out-File -FilePath $env:GITHUB_PATH -Append
 
     - name: Setup pnpm and Node.js
       uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
@@ -151,6 +324,7 @@ runs:
         (cd "$RUNNER_TEMP/dart-pub-bootstrap" && dart pub get)
 
     - name: Generate desktop browser assets
+      if: inputs.generate-desktop-assets == 'true'
       shell: bash
       run: cargo xtask desktop-assets
 

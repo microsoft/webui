@@ -36,6 +36,45 @@ A whole-binding attribute is omitted when its value is missing or `null`.
 Empty strings, `0`, and `false` remain attribute values; use `?` when presence
 should depend on truthiness. Mixed attributes keep their static text.
 
+### Missing Component Inputs During SSR
+
+When a parent binds a forwarded whole-value component attribute
+(`href="{{missingUrl}}"`) or property (`:items="{{missingItems}}"`) whose
+source does not resolve during SSR, the binding stays absent inside the
+component and shadows any outer state key with the same name. An explicit empty
+string (`""`) stays present and forwards as `""`. Ordinary host-only attributes
+(`class`, `style`, `role`, and `data-*`) stay on the host element and do not
+enter or shadow component state.
+
+Component (`my-link.html`):
+```html
+<template><a href="{{href}}">{{href}}</a></template>
+```
+
+Host template:
+```html
+<my-link href="{{missingUrl}}"></my-link>
+```
+
+With state `{ "href": "https://global.example" }` (`missingUrl` is missing),
+both the host and the inner `<a>` omit `href`, `{{href}}` renders empty, and
+the outer `href` key does not leak in:
+
+```html
+<my-link><a></a></my-link>
+```
+
+With state `{ "missingUrl": "" }`, the explicit empty string is forwarded to
+both elements:
+
+```html
+<my-link href=""><a href=""></a></my-link>
+```
+
+The same shadowing rule applies to `:prop="{{missingSource}}"` bindings: an
+unresolved source stays absent inside the component instead of falling back to
+a same-named key in outer state.
+
 ## Boolean Attributes (`?` prefix)
 
 Prefix an attribute name with `?` to make it conditional. The attribute is only rendered if the bound expression evaluates to a truthy value:

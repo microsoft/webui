@@ -260,12 +260,37 @@ mod tests {
     }
 
     #[test]
-    fn wasm_setup_installs_with_published_lockfile() {
+    fn wasm_setup_uses_verified_prebuilt_or_locked_install() {
         let action = include_str!("../../.github/actions/setup-wasm/action.yml");
-        let install = action
+        if let Some(install) = action
             .lines()
             .map(str::trim)
-            .find(|line| line.starts_with("cargo install "));
-        assert_eq!(install, Some("cargo install --locked wasm-pack"));
+            .find(|line| line.starts_with("cargo install "))
+        {
+            assert_eq!(install, "cargo install --locked wasm-pack");
+        } else {
+            assert!(action.contains("wasm-bindgen/wasm-pack/releases/download/"));
+            assert!(action.contains("expected_sha256="));
+            assert!(action.contains("sha256sum"));
+        }
+    }
+
+    #[test]
+    fn build_action_uses_verified_prebuilt_protoc_and_wasm_pack() {
+        let action = include_str!("../../.github/actions/build/action.yml");
+        assert!(
+            !action
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with('#'))
+                .any(|line| line.contains("brew install protobuf")),
+            "macOS CI must use prebuilt protoc instead of compiling from source via Homebrew"
+        );
+        assert!(action.contains("osx-universal_binary.zip"));
+        assert!(action.contains("linux-x86_64.zip"));
+        assert!(action.contains("win64.zip"));
+        assert!(action.contains("wasm-bindgen/wasm-pack/releases/download/"));
+        assert!(action.contains("expected_sha256="));
+        assert!(action.contains("expectedSha256"));
     }
 }

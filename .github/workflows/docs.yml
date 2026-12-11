@@ -27,9 +27,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/build
+        with:
+          skip-build: 'true'
+          install-linux-desktop-dependencies: 'false'
+          generate-desktop-assets: 'false'
+
+      - name: Build CLI and Press
+        run: cargo build -p microsoft-webui-cli -p microsoft-webui-press
 
       - name: Build WASM playground
         uses: ./.github/actions/setup-wasm
+        with:
+          save-cache: 'false'
 
       - name: Build docs
         run: pnpm --filter @webui/docs... build

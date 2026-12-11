@@ -15,7 +15,7 @@ use webui_protocol::{
 
 use crate::{
     resolve_borrowed_collection, resolve_value_from_sources, HandlerError, LocalValueSources,
-    LoopBinding, ResponseWriter, Result, WebUIHandler, WebUIProcessContext,
+    LoopBinding, ResponseWriter, Result, ScopeEntry, WebUIHandler, WebUIProcessContext,
 };
 use webui_state::{StateArrayRef, StateKind, StateRef};
 
@@ -636,7 +636,7 @@ impl WebUIHandler {
         if installed_owned_slot {
             context
                 .local_vars
-                .insert(item_name.to_string(), Value::Null);
+                .insert(item_name.to_string(), ScopeEntry::Present(Value::Null));
         }
 
         let sticky_result = if vcfg.count_path.is_empty() && !is_grid && window.global_start > 0 {
@@ -923,7 +923,7 @@ impl WebUIHandler {
             }
             VirtualItemSource::Owned(items) => {
                 if let Some(slot) = context.local_vars.get_mut(item_name) {
-                    *slot = std::mem::take(&mut items[index]);
+                    *slot = ScopeEntry::Present(std::mem::take(&mut items[index]));
                 }
                 self.process_fragment_target(spec.target, &spec.for_loop.fragment_id, context)
             }
@@ -965,11 +965,12 @@ impl WebUIHandler {
             VirtualItemSource::Owned(items) => {
                 for idx in (0..limit).rev() {
                     if let Some(slot) = context.local_vars.get_mut(item_name) {
-                        *slot = std::mem::take(&mut items[idx]);
+                        *slot = ScopeEntry::Present(std::mem::take(&mut items[idx]));
                     }
                     let matched = self.evaluate_condition(cond, context);
-                    if let Some(slot) = context.local_vars.get_mut(item_name) {
-                        items[idx] = std::mem::take(slot);
+                    if let Some(ScopeEntry::Present(value)) = context.local_vars.get_mut(item_name)
+                    {
+                        items[idx] = std::mem::take(value);
                     }
                     if matched? {
                         return Ok(Some(idx));
