@@ -275,7 +275,7 @@ struct RepeatFrame {
     item_name: Box<str>,
     items: std::vec::IntoIter<Value>,
     index: usize,
-    saved_value: Option<Value>,
+    saved_value: Option<crate::ScopeEntry>,
 }
 
 struct OutletFrame {
@@ -926,9 +926,10 @@ impl ContinuationVm {
         }
         let saved_value = context.local_vars.remove(&for_loop.item);
         if !items.is_empty() {
-            context
-                .local_vars
-                .insert(for_loop.item.clone(), Value::Null);
+            context.local_vars.insert(
+                for_loop.item.clone(),
+                crate::ScopeEntry::Present(Value::Null),
+            );
         }
         self.open_repeats = self
             .open_repeats
@@ -966,7 +967,7 @@ impl ContinuationVm {
                 plugin.push_scope();
             }
             if let Some(entry) = context.local_vars.get_mut(frame.item_name.as_ref()) {
-                *entry = item;
+                *entry = crate::ScopeEntry::Present(item);
             }
             let slot = frame.slot;
             self.push(Frame::Repeat(frame))?;

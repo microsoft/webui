@@ -3,8 +3,8 @@
 
 use crate::{
     format_plain_json_scalar, resolve_borrowed_collection, resolve_state_backed_value,
-    resolve_value_from_sources, BorrowedScope, HandlerError, LocalValueSources, LoopBinding,
-    Result, ScalarBuffer, ScopeMap, VisibleLoopScope,
+    resolve_value_from_sources, BorrowedScope, BorrowedScopeValue, HandlerError, LocalValueSources,
+    LoopBinding, Result, ScalarBuffer, ScopeEntry, ScopeMap, VisibleLoopScope,
 };
 use serde_json::Value;
 use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
@@ -108,16 +108,22 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
             self.state,
         ) {
             target.owned.remove(name);
-            target.borrowed.insert(name, value);
+            target
+                .borrowed
+                .insert(name, BorrowedScopeValue::Present(value));
             return Ok(());
+        } else if let Some(value) = self.resolve(&attribute.value) {
+            Some(value.to_value())
         } else {
-            self.resolve(&attribute.value)
-                .map(StateRef::to_value)
-                .or_else(|| (!attribute.complex).then(|| Value::String(String::new())))
+            target.owned.remove(name);
+            target.borrowed.insert(name, BorrowedScopeValue::Absent);
+            return Ok(());
         };
         if let Some(value) = owned {
             target.borrowed.remove(name);
-            target.owned.insert(name.to_owned(), value);
+            target
+                .owned
+                .insert(name.to_owned(), ScopeEntry::Present(value));
         }
         Ok(())
     }

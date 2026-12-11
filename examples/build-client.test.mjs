@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { runWebUIBuild, runWebUIClientBuild } from './build-client.mjs';
 import { minifyClient } from './minify-client.mjs';
-import { parallelImportPlans } from './integration/lazy-ui-bench/ntp/build.mjs';
+import { parallelImportPlans } from './integration/lazy-ui-bench/portal/build.mjs';
 
 const packageRoot = fileURLToPath(new URL('../packages/webui/', import.meta.url));
 const workspaceRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -46,7 +46,7 @@ test('standalone builds and client watchers prepare the projection addon', async
   }
 });
 
-test('NTP accepts a nonempty static closure covered by native parallel request plans', () => {
+test('portal benchmark accepts a nonempty static closure covered by native parallel request plans', () => {
   const outputs = {
     'main.js': {
       imports: [

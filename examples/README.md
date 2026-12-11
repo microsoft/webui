@@ -25,7 +25,7 @@ Current entries:
 | `app/streaming` | Progressive hydration demo with runtime-discovered component boundaries, descriptor-driven backend pacing, and a bounded browser stream |
 | `integration/node` | Node.js integration via native addon |
 | `integration/node-addon-bench` | Node/V8/N-API runtime benchmark for the native addon |
-| `integration/lazy-ui-bench` | Reproducible eager/lazy startup, prefetch-trigger, interaction, payload, retained-heap, and new-tab-page-shaped comparison with component assets |
+| `integration/lazy-ui-bench` | Reproducible eager/lazy startup, prefetch-trigger, interaction, payload, retained-heap, and portal-shaped comparison with component assets |
 | `integration/rust` | Rust integration via `webui-handler` |
 | `integration/tauri` | Rust-only Tauri snapshot viewer for pre-built WebUI apps |
 

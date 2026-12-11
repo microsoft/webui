@@ -76,9 +76,10 @@ remains available:
 ### Scoping Rules
 
 - **Loop items** are accessed via their moniker (e.g. `item.label`, `item.id`); global state remains accessible alongside them
-- **Global state** is always accessible throughout a template
+- **Global state** is accessible throughout a template unless shadowed by an active loop moniker or a forwarded component input
 - **Nested loops**: all active loop items remain accessible by their monikers (e.g. `{{category.name}}` inside a `product` loop). Inner loop monikers can shadow global state keys but do not hide outer loop monikers.
 - **Components inside loops**: do **not** automatically inherit loop-item fields. Pass the data you need via component attributes (e.g. `&lt;contact-card name="{{contact.name}}"&gt;`), and inside the component template use the attribute names (e.g. `{{name}}`).
+- **Forwarded component inputs**: a forwarded whole-value attribute (`href="{{missingUrl}}"`) or property (`:items="{{missingItems}}"`) bound on a component host shadows any outer/global state key of the same name during SSR even when the parent expression does not resolve. The binding stays absent inside the component rather than forwarding `""` or falling back to a colliding global key; ordinary host-only attributes (`class`, `style`, `role`, and `data-*`) stay on the host and do not shadow component state. See [Attribute directives](/learn/directives/attributes#missing-component-inputs-during-ssr).
 
 ```html
 <for each="category in categories">

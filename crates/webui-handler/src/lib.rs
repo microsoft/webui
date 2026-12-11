@@ -675,8 +675,27 @@ impl VisibleLoopScope {
     const EMPTY: Self = Self { start: 0, end: 0 };
 }
 
+/// Entry stored in an owned [`ScopeMap`].
+///
+/// `Absent` represents an explicitly forwarded component binding whose parent
+/// expression did not resolve. It shadows outer/global state of the same name
+/// while preserving missing-binding semantics (omitted whole-binding
+/// attributes, empty text signals, falsy conditions).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ScopeEntry {
+    Present(Value),
+    Absent,
+}
+
+/// Entry stored in a zero-allocation [`BorrowedScope`].
+#[derive(Clone, Copy)]
+pub(crate) enum BorrowedScopeValue<'state> {
+    Present(StateRef<'state>),
+    Absent,
+}
+
 /// Map backing a render scope: component props or loop/local variables.
-pub(crate) type ScopeMap = HashMap<String, Value, BuildHasherDefault<ScopeKeyHasher>>;
+pub(crate) type ScopeMap = HashMap<String, ScopeEntry, BuildHasherDefault<ScopeKeyHasher>>;
 
 /// Multiply-rotate hasher (the FxHash scheme used by rustc) for [`ScopeMap`].
 ///
@@ -732,13 +751,13 @@ pub(crate) type RouteChildren<'protocol> = Cow<'protocol, [webui_protocol::WebUi
 
 #[derive(Default)]
 struct BorrowedScope<'protocol, 'state> {
-    inline: [Option<(&'protocol str, StateRef<'state>)>; INLINE_SCOPE_SLOTS],
+    inline: [Option<(&'protocol str, BorrowedScopeValue<'state>)>; INLINE_SCOPE_SLOTS],
     inline_len: usize,
-    overflow: Vec<(&'protocol str, StateRef<'state>)>,
+    overflow: Vec<(&'protocol str, BorrowedScopeValue<'state>)>,
 }
 
 impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
-    fn get(&self, name: &str) -> Option<StateRef<'state>> {
+    fn get(&self, name: &str) -> Option<BorrowedScopeValue<'state>> {
         if self.inline_len == 0 {
             return None;
         }
@@ -760,8 +779,8 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
     fn insert(
         &mut self,
         name: &'protocol str,
-        value: StateRef<'state>,
-    ) -> Option<StateRef<'state>> {
+        value: BorrowedScopeValue<'state>,
+    ) -> Option<BorrowedScopeValue<'state>> {
         for (entry_name, current) in self.inline[..self.inline_len].iter_mut().flatten() {
             if *entry_name == name {
                 return Some(std::mem::replace(current, value));
@@ -781,7 +800,7 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
         None
     }
 
-    fn remove(&mut self, name: &str) -> Option<StateRef<'state>> {
+    fn remove(&mut self, name: &str) -> Option<BorrowedScopeValue<'state>> {
         if let Some(index) = self.inline[..self.inline_len].iter().position(|entry| {
             entry
                 .as_ref()
@@ -813,10 +832,18 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
 
     fn clone_into_owned(&self, target: &mut ScopeMap) {
         for (name, value) in self.inline[..self.inline_len].iter().flatten() {
-            target.insert((*name).to_owned(), value.to_value());
+            let owned = match value {
+                BorrowedScopeValue::Present(v) => ScopeEntry::Present(v.to_value()),
+                BorrowedScopeValue::Absent => ScopeEntry::Absent,
+            };
+            target.insert((*name).to_owned(), owned);
         }
         for (name, value) in &self.overflow {
-            target.insert((*name).to_owned(), value.to_value());
+            let owned = match value {
+                BorrowedScopeValue::Present(v) => ScopeEntry::Present(v.to_value()),
+                BorrowedScopeValue::Absent => ScopeEntry::Absent,
+            };
+            target.insert((*name).to_owned(), owned);
         }
     }
 }
@@ -1562,6 +1589,28 @@ fn remove_owned_component_attr(attrs: &mut ScopeMap, name: &str) {
     if !attrs.is_empty() {
         attrs.remove(name);
     }
+}
+
+#[inline]
+fn set_borrowed_component_attr<'protocol, 'state>(
+    context: &mut WebUIProcessContext<'protocol, 'state, '_>,
+    name: &'protocol str,
+    value: BorrowedScopeValue<'state>,
+) {
+    remove_owned_component_attr(&mut context.component_attrs, name);
+    context.component_borrowed_attrs.insert(name, value);
+}
+
+#[inline]
+fn set_owned_component_attr<'protocol, 'state>(
+    context: &mut WebUIProcessContext<'protocol, 'state, '_>,
+    name: &'protocol str,
+    value: Value,
+) {
+    context.component_borrowed_attrs.remove(name);
+    context
+        .component_attrs
+        .insert(name.to_owned(), ScopeEntry::Present(value));
 }
 
 /// Take a cleared scope map from the pool, or a fresh empty one when the pool is
@@ -2769,7 +2818,10 @@ where
     }
 
     if let Some(first_part) = path.split('.').next() {
-        if let Some(local_value) = local_values.borrowed.get(first_part) {
+        if let Some(local_entry) = local_values.borrowed.get(first_part) {
+            let BorrowedScopeValue::Present(local_value) = local_entry else {
+                return None;
+            };
             if first_part.len() == path.len() {
                 return Some(local_value);
             }
@@ -2779,7 +2831,10 @@ where
             }
             return find_in_state_ref(path, state);
         }
-        if let Some(local_value) = local_values.owned.get(first_part) {
+        if let Some(local_entry) = local_values.owned.get(first_part) {
+            let ScopeEntry::Present(local_value) = local_entry else {
+                return None;
+            };
             let local_ref = StateRef::from_json_value(local_value);
             if first_part.len() == path.len() {
                 return Some(local_ref);
@@ -2834,7 +2889,10 @@ fn resolve_borrowed_collection<'state>(
             None => borrowed_state_array(path, state),
         };
     }
-    if let Some(local_value) = local_values.borrowed.get(first_part) {
+    if let Some(local_entry) = local_values.borrowed.get(first_part) {
+        let BorrowedScopeValue::Present(local_value) = local_entry else {
+            return None;
+        };
         let local_match = if first_part.len() == path.len() {
             Some(local_value)
         } else {
@@ -2845,7 +2903,10 @@ fn resolve_borrowed_collection<'state>(
             None => borrowed_state_array(path, state),
         };
     }
-    if let Some(local_value) = local_values.owned.get(first_part) {
+    if let Some(local_entry) = local_values.owned.get(first_part) {
+        let ScopeEntry::Present(local_value) = local_entry else {
+            return None;
+        };
         let local_ref = StateRef::from_json_value(local_value);
         let local_match = if first_part.len() == path.len() {
             Some(local_ref)
@@ -2900,7 +2961,10 @@ fn resolve_state_backed_value<'state>(
             None => find_in_state_ref(path, state),
         };
     }
-    if let Some(local_value) = local_values.borrowed.get(first_part) {
+    if let Some(local_entry) = local_values.borrowed.get(first_part) {
+        let BorrowedScopeValue::Present(local_value) = local_entry else {
+            return None;
+        };
         if first_part.len() == path.len() {
             return Some(local_value);
         }
@@ -2909,7 +2973,10 @@ fn resolve_state_backed_value<'state>(
             None => find_in_state_ref(path, state),
         };
     }
-    if let Some(local_value) = local_values.owned.get(first_part) {
+    if let Some(local_entry) = local_values.owned.get(first_part) {
+        let ScopeEntry::Present(local_value) = local_entry else {
+            return None;
+        };
         if first_part.len() == path.len() {
             return None;
         }
@@ -4206,7 +4273,7 @@ impl WebUIHandler {
         if !items.is_empty() {
             context
                 .local_vars
-                .insert(item_name.to_string(), Value::Null);
+                .insert(item_name.to_string(), ScopeEntry::Present(Value::Null));
         }
         for (i, item) in items.into_iter().enumerate() {
             if let Some(p) = &mut context.plugin {
@@ -4216,7 +4283,7 @@ impl WebUIHandler {
 
             // O(1) value swap; no key allocation.
             if let Some(slot) = context.local_vars.get_mut(item_name) {
-                *slot = item;
+                *slot = ScopeEntry::Present(item);
             }
             self.process_fragment_target(target, &for_loop.fragment_id, context)?;
 
@@ -4809,10 +4876,7 @@ impl WebUIHandler {
 
             if context.collecting_component_attrs && !attr.attr_skip {
                 let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                context.component_borrowed_attrs.remove(name);
-                context
-                    .component_attrs
-                    .insert(name.to_owned(), Value::Bool(condition_met));
+                set_owned_component_attr(context, name, Value::Bool(condition_met));
             }
 
             if condition_met {
@@ -4835,10 +4899,7 @@ impl WebUIHandler {
 
             if context.collecting_component_attrs && !attr.attr_skip {
                 let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                context.component_borrowed_attrs.remove(name);
-                context
-                    .component_attrs
-                    .insert(name.to_owned(), Value::String(raw_value));
+                set_owned_component_attr(context, name, Value::String(raw_value));
             }
             return Ok(());
         }
@@ -4852,10 +4913,7 @@ impl WebUIHandler {
                     .write_escaped_attribute(&attr.name, &attr.value)?;
                 if context.collecting_component_attrs && !attr.attr_skip {
                     let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                    context.component_borrowed_attrs.remove(name);
-                    context
-                        .component_attrs
-                        .insert(name.to_owned(), Value::String(attr.value.clone()));
+                    set_owned_component_attr(context, name, Value::String(attr.value.clone()));
                 }
             } else if attr.complex {
                 // Complex attribute — resolve value, don't render to HTML, store as state
@@ -4864,6 +4922,7 @@ impl WebUIHandler {
                     // materializes these values only when the target component
                     // can actually suspend; boundary-free components finish in
                     // this call and retain the ordinary zero-copy path.
+                    let name = component_name.ok_or_else(missing_component_attr_name_error)?;
                     let state_backed_value = resolve_state_backed_value(
                         &attr.value,
                         &context.loop_vars,
@@ -4875,13 +4934,15 @@ impl WebUIHandler {
                         context.state,
                     );
                     if let Some(value) = state_backed_value {
-                        let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                        remove_owned_component_attr(&mut context.component_attrs, name);
-                        context.component_borrowed_attrs.insert(name, value);
+                        set_borrowed_component_attr(
+                            context,
+                            name,
+                            BorrowedScopeValue::Present(value),
+                        );
                     } else if let Some(value) = self.resolve_value_owned(&attr.value, context) {
-                        let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                        context.component_borrowed_attrs.remove(name);
-                        context.component_attrs.insert(name.to_owned(), value);
+                        set_owned_component_attr(context, name, value);
+                    } else {
+                        set_borrowed_component_attr(context, name, BorrowedScopeValue::Absent);
                     }
                 }
             } else {
@@ -4938,19 +4999,17 @@ impl WebUIHandler {
                 }
 
                 if context.collecting_component_attrs && !attr.attr_skip {
+                    let name = component_name.ok_or_else(missing_component_attr_name_error)?;
                     if let Some(borrowed) = state_backed_value {
-                        let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                        remove_owned_component_attr(&mut context.component_attrs, name);
-                        context.component_borrowed_attrs.insert(name, borrowed);
-                    } else {
-                        let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                        context.component_borrowed_attrs.remove(name);
-                        context.component_attrs.insert(
-                            name.to_owned(),
-                            value
-                                .map(StateRef::to_value)
-                                .unwrap_or(Value::String(String::new())),
+                        set_borrowed_component_attr(
+                            context,
+                            name,
+                            BorrowedScopeValue::Present(borrowed),
                         );
+                    } else if let Some(val) = value {
+                        set_owned_component_attr(context, name, val.to_value());
+                    } else {
+                        set_borrowed_component_attr(context, name, BorrowedScopeValue::Absent);
                     }
                 }
             }
@@ -5451,8 +5510,10 @@ mod tests {
     #[test]
     fn owned_local_collection_keeps_precedence() {
         let state = test_json!({"items": [{"name": "global"}]});
-        let local_vars =
-            ScopeMap::from_iter([("items".to_string(), test_json!([{"name": "local"}]))]);
+        let local_vars = ScopeMap::from_iter([(
+            "items".to_string(),
+            ScopeEntry::Present(test_json!([{"name": "local"}])),
+        )]);
         let local_borrowed_vars = BorrowedScope::default();
         assert!(resolve_borrowed_collection(
             "items",
@@ -5472,7 +5533,10 @@ mod tests {
         let state = test_json!({"teams": [{"contacts": [{"name": "Avery"}]}]});
         let contacts = &state["teams"][0]["contacts"];
         let mut local_borrowed_vars = BorrowedScope::default();
-        local_borrowed_vars.insert("contacts", contacts.as_state_ref());
+        local_borrowed_vars.insert(
+            "contacts",
+            BorrowedScopeValue::Present(contacts.as_state_ref()),
+        );
         let local_vars = ScopeMap::default();
         let items = resolve_borrowed_collection(
             "contacts",
@@ -5616,9 +5680,14 @@ mod tests {
             },
         ];
         let mut local_borrowed_vars = BorrowedScope::default();
-        local_borrowed_vars.insert("borrowed", state["borrowed"].as_state_ref());
-        let local_vars =
-            ScopeMap::from_iter([("owned".to_string(), test_json!({"name": "owned"}))]);
+        local_borrowed_vars.insert(
+            "borrowed",
+            BorrowedScopeValue::Present(state["borrowed"].as_state_ref()),
+        );
+        let local_vars = ScopeMap::from_iter([(
+            "owned".to_string(),
+            ScopeEntry::Present(test_json!({"name": "owned"})),
+        )]);
         let sources = LocalValueSources {
             owned: &local_vars,
             borrowed: &local_borrowed_vars,
@@ -5684,27 +5753,33 @@ mod tests {
             Value::String("f".to_string()),
             Value::String("replacement".to_string()),
         ];
+        fn as_str<'a>(entry: Option<BorrowedScopeValue<'a>>) -> Option<&'a str> {
+            match entry {
+                Some(BorrowedScopeValue::Present(v)) => v.as_str(),
+                _ => None,
+            }
+        }
         let mut scope = BorrowedScope::default();
         for (index, name) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
-            assert!(scope.insert(name, values[index].as_state_ref()).is_none());
+            assert!(scope
+                .insert(
+                    name,
+                    BorrowedScopeValue::Present(values[index].as_state_ref())
+                )
+                .is_none());
         }
         assert_eq!(scope.inline_len, INLINE_SCOPE_SLOTS);
         assert_eq!(scope.overflow.len(), 2);
-        assert_eq!(scope.get("a").and_then(StateRef::as_str), Some("a"));
-        assert_eq!(scope.get("f").and_then(StateRef::as_str), Some("f"));
+        assert_eq!(as_str(scope.get("a")), Some("a"));
+        assert_eq!(as_str(scope.get("f")), Some("f"));
         assert_eq!(
-            scope
-                .insert("a", values[6].as_state_ref())
-                .and_then(StateRef::as_str),
+            as_str(scope.insert("a", BorrowedScopeValue::Present(values[6].as_state_ref()))),
             Some("a")
         );
-        assert_eq!(
-            scope.get("a").and_then(StateRef::as_str),
-            Some("replacement")
-        );
-        assert_eq!(scope.remove("b").and_then(StateRef::as_str), Some("b"));
+        assert_eq!(as_str(scope.get("a")), Some("replacement"));
+        assert_eq!(as_str(scope.remove("b")), Some("b"));
         assert!(scope.get("b").is_none());
-        assert_eq!(scope.get("f").and_then(StateRef::as_str), Some("f"));
+        assert_eq!(as_str(scope.get("f")), Some("f"));
         scope.clear();
         assert!(scope.get("a").is_none());
         assert!(scope.overflow.is_empty());
@@ -6894,18 +6969,26 @@ mod tests {
         let protocol = WebUIProtocol::new(fragments);
 
         for (state, expected) in [
-            (test_json!({}), "<my-input><input pattern=\"\"></my-input>"),
+            (test_json!({}), "<my-input><input></my-input>"),
             (
                 test_json!({"constraint": null}),
                 "<my-input><input>null</my-input>",
             ),
             (
                 test_json!({"pattern": "global"}),
-                "<my-input><input pattern=\"\"></my-input>",
+                "<my-input><input></my-input>",
             ),
             (
                 test_json!({"constraint": ""}),
                 "<my-input pattern=\"\"><input pattern=\"\"></my-input>",
+            ),
+            (
+                test_json!({"constraint": 0}),
+                "<my-input pattern=\"0\"><input pattern=\"0\">0</my-input>",
+            ),
+            (
+                test_json!({"constraint": false}),
+                "<my-input pattern=\"false\"><input pattern=\"false\">false</my-input>",
             ),
             (
                 test_json!({"constraint": "[a-z]+"}),
@@ -6921,6 +7004,438 @@ mod tests {
             )?;
             assert_eq!(writer.get_content(), expected, "state: {state}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scope_entries_preserve_niche_layout() {
+        assert_eq!(
+            std::mem::size_of::<ScopeEntry>(),
+            std::mem::size_of::<Value>(),
+            "ScopeEntry should use Value's discriminant niche with zero size growth"
+        );
+        assert_eq!(
+            std::mem::size_of::<BorrowedScopeValue<'_>>(),
+            std::mem::size_of::<StateRef<'_>>(),
+            "BorrowedScopeValue should use StateRef's discriminant niche with zero size growth"
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<BorrowedScopeValue<'_>>>(),
+            std::mem::size_of::<StateRef<'_>>(),
+            "Option<BorrowedScopeValue> should fit inside StateRef's discriminant niche"
+        );
+    }
+
+    #[test]
+    fn test_missing_host_binding_forwards_as_shadowed_absent() -> Result<()> {
+        // Parent passes missing bindings `<mai-link href="{{missingUrl}}" download="{{missingDownload}}">`.
+        // Inside `<mai-link>`, `<a href="{{href}}" download="{{download}}">` must omit both attributes,
+        // `{{href}}` must render empty (never "null"), conditions must see missing (not `""`),
+        // dotted sub-paths and `<for>` collections must not leak outer global state, and explicit
+        // `""` / `0` / `false` / `null` must retain their exact semantics.
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<mai-link"),
+                    WebUIFragment {
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            WebUIFragmentAttribute {
+                                name: "href".into(),
+                                value: "missingUrl".into(),
+                                attr_start: true,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment {
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            WebUIFragmentAttribute {
+                                name: "download".into(),
+                                value: "missingDownload".into(),
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment {
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            WebUIFragmentAttribute {
+                                name: "tags".into(),
+                                value: "missingTags".into(),
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::component("mai-link"),
+                    WebUIFragment::raw("</mai-link>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "mai-link".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<a"),
+                    WebUIFragment::attribute("href", "href"),
+                    WebUIFragment::attribute("download", "download"),
+                    WebUIFragment::attribute_template("data-href", "mixed-href"),
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::signal("href", false),
+                    WebUIFragment::signal("href.nested", false),
+                    WebUIFragment::raw("</a>"),
+                    WebUIFragment::if_cond(ConditionExpr::identifier("href"), "if-truthy"),
+                    WebUIFragment::if_cond(
+                        ConditionExpr::negated(ConditionExpr::identifier("href")),
+                        "if-falsy",
+                    ),
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate("href", ComparisonOperator::Equal, "''"),
+                        "if-eq-empty",
+                    ),
+                    WebUIFragment::for_loop("entry", "tags", "tags-loop"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "mixed-href".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("pre-"),
+                    WebUIFragment::signal("href", false),
+                    WebUIFragment::raw("-post"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "if-truthy".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("[T]")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "if-falsy".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("[F]")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "if-eq-empty".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("[EMPTY]")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "tags-loop".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<i>"),
+                    WebUIFragment::signal("entry", false),
+                    WebUIFragment::raw("</i>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let protocol = Protocol::new(WebUIProtocol::new(fragments));
+        let handler = WebUIHandler::new();
+
+        for (state, expected) in [
+            (
+                test_json!({}),
+                "<mai-link><a data-href=\"pre--post\"></a>[F]</mai-link>",
+            ),
+            (
+                test_json!({
+                    "href": "https://global.example",
+                    "download": "global.txt",
+                    "tags": ["leaked-a", "leaked-b"]
+                }),
+                "<mai-link><a data-href=\"pre--post\"></a>[F]</mai-link>",
+            ),
+            (
+                test_json!({
+                    "href": {"nested": "leaked-nested"}
+                }),
+                "<mai-link><a data-href=\"pre--post\"></a>[F]</mai-link>",
+            ),
+            (
+                test_json!({"missingUrl": "", "missingDownload": ""}),
+                "<mai-link href=\"\" download=\"\"><a href=\"\" download=\"\" data-href=\"pre--post\"></a>[F][EMPTY]</mai-link>",
+            ),
+            (
+                test_json!({"missingUrl": 0, "missingDownload": false}),
+                "<mai-link href=\"0\" download=\"false\"><a href=\"0\" download=\"false\" data-href=\"pre-0-post\">0</a>[F]</mai-link>",
+            ),
+            (
+                test_json!({"missingUrl": null, "missingDownload": null}),
+                "<mai-link><a data-href=\"pre-null-post\">null</a>[F]</mai-link>",
+            ),
+            (
+                test_json!({"missingUrl": "docs", "missingDownload": "guide.pdf"}),
+                "<mai-link href=\"docs\" download=\"guide.pdf\"><a href=\"docs\" download=\"guide.pdf\" data-href=\"pre-docs-post\">docs</a>[T]</mai-link>",
+            ),
+        ] {
+            let mut writer = TestWriter::new();
+            handler.render(
+                &protocol,
+                &state,
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )?;
+            assert_eq!(writer.get_content(), expected, "state: {state}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_missing_host_binding_multi_level_forwarding_and_loop_restore() -> Result<()> {
+        // Multi-level forwarding: `<outer-link href="{{missing}}">` -> `<inner-link href="{{href}}">`
+        // plus an inner `<for each="href in items">` that temporarily shadows and restores `href`,
+        // plus a complex binding `:items="{{missingItems}}"` shadowing global `items`.
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<outer-link"),
+                    WebUIFragment {
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            WebUIFragmentAttribute {
+                                name: "href".into(),
+                                value: "missing".into(),
+                                attr_start: true,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment {
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            WebUIFragmentAttribute {
+                                name: ":items".into(),
+                                value: "missingItems".into(),
+                                complex: true,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::component("outer-link"),
+                    WebUIFragment::raw("</outer-link>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "outer-link".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<inner-link"),
+                    WebUIFragment {
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            WebUIFragmentAttribute {
+                                name: "href".into(),
+                                value: "href".into(),
+                                attr_start: true,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::component("inner-link"),
+                    WebUIFragment::raw("</inner-link>"),
+                    WebUIFragment::for_loop("x", "items", "outer-items"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "outer-items".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<li>"),
+                    WebUIFragment::signal("x", false),
+                    WebUIFragment::raw("</li>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "inner-link".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::for_loop("href", "loopLinks", "inner-loop"),
+                    WebUIFragment::raw("<a"),
+                    WebUIFragment::attribute("href", "href"),
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::signal("href", false),
+                    WebUIFragment::raw("</a>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "inner-loop".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<em>"),
+                    WebUIFragment::signal("href", false),
+                    WebUIFragment::raw("</em>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+
+        let protocol = Protocol::new(WebUIProtocol::new(fragments));
+        let handler = WebUIHandler::new();
+
+        // Global `href` and `items` must stay shadowed across both levels and after the inner loop.
+        let mut writer = TestWriter::new();
+        handler.render(
+            &protocol,
+            &test_json!({
+                "href": "https://global.example",
+                "items": ["global-item"],
+                "loopLinks": ["one", "two"]
+            }),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )?;
+        assert_eq!(
+            writer.get_content(),
+            "<outer-link><inner-link><em>one</em><em>two</em><a></a></inner-link></outer-link>"
+        );
+
+        // Explicit `""` forwards through both levels and remains rendered after the inner loop.
+        let mut writer = TestWriter::new();
+        handler.render(
+            &protocol,
+            &test_json!({
+                "missing": "",
+                "missingItems": ["ok"],
+                "loopLinks": ["one"]
+            }),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )?;
+        assert_eq!(
+            writer.get_content(),
+            "<outer-link href=\"\"><inner-link href=\"\"><em>one</em><a href=\"\"></a></inner-link><li>ok</li></outer-link>"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lazy_selection_respects_shadowed_absent_host_binding() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<lazy-link"),
+                    WebUIFragment {
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            WebUIFragmentAttribute {
+                                name: "href".into(),
+                                value: "missingUrl".into(),
+                                attr_start: true,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::component("lazy-link"),
+                    WebUIFragment::raw("</lazy-link>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "lazy-link".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment {
+                        fragment: Some(Fragment::IfCond(webui_protocol::WebUIFragmentIf {
+                            condition: Some(ConditionExpr::identifier("href")),
+                            fragment_id: "lazy-truthy".into(),
+                            lazy: true,
+                        })),
+                    },
+                    WebUIFragment {
+                        fragment: Some(Fragment::IfCond(webui_protocol::WebUIFragmentIf {
+                            condition: Some(ConditionExpr::negated(ConditionExpr::identifier(
+                                "href",
+                            ))),
+                            fragment_id: "lazy-falsy".into(),
+                            lazy: true,
+                        })),
+                    },
+                    WebUIFragment {
+                        fragment: Some(Fragment::IfCond(webui_protocol::WebUIFragmentIf {
+                            condition: Some(ConditionExpr::predicate(
+                                "href",
+                                ComparisonOperator::Equal,
+                                "''",
+                            )),
+                            fragment_id: "lazy-eq-empty".into(),
+                            lazy: true,
+                        })),
+                    },
+                ],
+                contains_boundary: false,
+            },
+        );
+        for id in ["lazy-truthy", "lazy-falsy", "lazy-eq-empty"] {
+            fragments.insert(
+                id.to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw(id)],
+                    contains_boundary: false,
+                },
+            );
+        }
+
+        let protocol = Protocol::new(WebUIProtocol::new(fragments));
+        let lazy_index = protocol
+            .lazy_index()
+            .unwrap_or_else(|| panic!("protocol with lazy <if> should build LazyIndex"));
+        let render = protocol.render_fragments().resolve(protocol.protocol());
+
+        // Missing binding shadows global `href` and does NOT equal `""`.
+        let state = test_json!({"href": "https://global.example"});
+        let active = lazy::select(lazy::SelectionInput {
+            protocol: protocol.protocol(),
+            render: &render,
+            index: lazy_index,
+            state: state.as_state_ref(),
+            entry: "index.html",
+            request_path: "/",
+            routes: protocol.route_index(),
+        })?;
+        assert!(active.contains("lazy-falsy"));
+        assert!(!active.contains("lazy-truthy"));
+        assert!(!active.contains("lazy-eq-empty"));
+
+        // Explicit `""` still satisfies `href == ''`.
+        let empty_state = test_json!({"missingUrl": ""});
+        let active_empty = lazy::select(lazy::SelectionInput {
+            protocol: protocol.protocol(),
+            render: &render,
+            index: lazy_index,
+            state: empty_state.as_state_ref(),
+            entry: "index.html",
+            request_path: "/",
+            routes: protocol.route_index(),
+        })?;
+        assert!(active_empty.contains("lazy-falsy"));
+        assert!(active_empty.contains("lazy-eq-empty"));
+        assert!(!active_empty.contains("lazy-truthy"));
         Ok(())
     }
 
