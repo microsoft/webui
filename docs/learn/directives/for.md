@@ -157,7 +157,11 @@ input value remains associated with its position.
 ### Explicit keys
 
 Use an explicit key when reordered, prepended, or removed items must retain
-their existing DOM and component-local state:
+their existing DOM and component-local state. Keyed updates skip unchanged
+prefixes and suffixes, move only the minimal out-of-order subset of items, and
+use atomic `moveBefore()` when supported by the browser (falling back to
+focus-preserving `insertBefore()` on browsers such as iOS/Safari) so live state
+such as focus and connected custom elements stays intact across reorders:
 
 ```html
 <for each="item in items">

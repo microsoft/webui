@@ -11,8 +11,11 @@ export class TestLifecycleChild extends WebUIElement {
   @observable value: string | null | undefined = undefined;
   @observable connectedValue = '';
   @observable fallbackApplied = 'no';
+  connectCalls = 0;
+  disconnectCalls = 0;
 
   connectedCallback(): void {
+    this.connectCalls += 1;
     super.connectedCallback();
     this.connectedValue = this.value ?? '<unset>';
     if (this.value === null || this.value === undefined) {
@@ -21,6 +24,11 @@ export class TestLifecycleChild extends WebUIElement {
     } else {
       this.fallbackApplied = 'no';
     }
+  }
+
+  disconnectedCallback(): void {
+    this.disconnectCalls += 1;
+    super.disconnectedCallback();
   }
 }
 

@@ -28,7 +28,7 @@ test('repeat identity cleanup reuses its arrays and map without changing key pol
   const map = state.map;
   keys.push('old');
   next.push('next');
-  map.set('old', null);
+  map.set('old', 0);
   state.warned = true;
   clearRepeatKeyState(state);
   assert.equal(state.keys, keys);
@@ -137,13 +137,12 @@ function repeatHost(
       removed.push(instance);
     },
     $changeStructure: () => {},
-    $insertInstanceAfter: (
-      cursor: Node | null,
+    $insertInstanceBefore: (
+      _ref: Node | null,
       _container: ParentNode & Node,
       instance: TemplateInstance,
     ) => {
       inserted.push(instance);
-      return cursor;
     },
   };
 }
@@ -296,7 +295,7 @@ describe('syncRepeat', () => {
       oldInstances[0],
       oldInstances[1],
     ]);
-    assert.deepEqual(inserted, repeat.instances);
+    assert.deepEqual(inserted, [oldInstances[2]], 'LIS keeps 1 and 2 stationary; only 3 moves');
     assert.deepEqual(updated, repeat.instances);
     assert.deepEqual(created, []);
     assert.deepEqual(removed, []);
@@ -499,6 +498,24 @@ function makeLinkedNode(nodeType: number, label: string): LinkedNode {
   return { nodeType, label, parentNode: null, nextSibling: null };
 }
 
+function insertLinkedInstanceBefore(
+  refNode: Node | null,
+  target: ParentNode & Node,
+  inst: TemplateInstance,
+): void {
+  if (!inst.nodes.length) return;
+  const c = target as unknown as LinkedContainer;
+  const ref = refNode as unknown as LinkedNode | null;
+  const first = inst.nodes[0] as unknown as LinkedNode;
+  const last = lastInstanceNode(inst) as unknown as LinkedNode;
+  if (first === ref || (first.parentNode === c && last.nextSibling === ref)) return;
+  for (let node: LinkedNode | null = first; node;) {
+    const next: LinkedNode | null = node === last ? null : node.nextSibling;
+    c.insertBefore(node, ref);
+    node = next;
+  }
+}
+
 describe('syncRepeat nested root <for> reconciliation', () => {
   test('positional and keyed outer repeats do zero existing-node moves when row 0 ends in a growing nested <for>', () => {
     for (const keyed of [false, true]) {
@@ -580,28 +597,9 @@ describe('syncRepeat nested root <for> reconciliation', () => {
           }
         },
         $changeStructure: () => {},
-        $insertInstanceAfter: (cursor, target, inst) => {
+        $insertInstanceBefore: (refNode, target, inst) => {
           insertCalls += 1;
-          if (!inst.nodes.length) return cursor;
-          const c = target as unknown as LinkedContainer;
-          const cur = cursor as unknown as LinkedNode | null;
-          const first = inst.nodes[0] as unknown as LinkedNode;
-          let last = inst.nodes[inst.nodes.length - 1] as unknown as LinkedNode;
-          if (last.nodeType === 8) {
-            const rep = inst.repeats.find((r) => (r.start as unknown as LinkedNode) === last);
-            const lastChild = rep?.instances[rep.instances.length - 1];
-            if (lastChild?.nodes.length) {
-              last = lastChild.nodes[lastChild.nodes.length - 1] as unknown as LinkedNode;
-            }
-          }
-          const ref = cur ? cur.nextSibling : c.firstChild;
-          if (first === ref) return last as unknown as Node;
-          for (let node: LinkedNode | null = first; node;) {
-            const next: LinkedNode | null = node === last ? null : node.nextSibling;
-            c.insertBefore(node, ref);
-            node = next;
-          }
-          return last as unknown as Node;
+          insertLinkedInstanceBefore(refNode, target, inst);
         },
       };
 
@@ -755,21 +753,7 @@ describe('syncRepeat nested root <for> reconciliation', () => {
         }
       },
       $changeStructure: () => {},
-      $insertInstanceAfter: (cursor, target, inst) => {
-        if (!inst.nodes.length) return cursor;
-        const c = target as unknown as LinkedContainer;
-        const cur = cursor as unknown as LinkedNode | null;
-        const first = inst.nodes[0] as unknown as LinkedNode;
-        const last = lastInstanceNode(inst) as unknown as LinkedNode;
-        const ref = cur ? cur.nextSibling : c.firstChild;
-        if (first === ref) return last as unknown as Node;
-        for (let node: LinkedNode | null = first; node;) {
-          const next: LinkedNode | null = node === last ? null : node.nextSibling;
-          c.insertBefore(node, ref);
-          node = next;
-        }
-        return last as unknown as Node;
-      },
+      $insertInstanceBefore: insertLinkedInstanceBefore,
     };
 
     const outerRep: RepeatBinding = {
@@ -800,19 +784,19 @@ describe('syncRepeat nested root <for> reconciliation', () => {
     syncRepeat(host, outerRep);
     assert.deepEqual(container.labels(), ['R0', 'A2', 'A0', 'A1', 'R1', 'B0']);
 
-    // Swap keyed outer rows to [r1, r0] — only r1's 3 nodes move; r0 stays intact with A2, A0, A1.
+    // Swap keyed outer rows to [r1, r0]: LIS picks r0 (or r1); moving 1 row carries all its nested children cleanly.
     container.existingMoves = 0;
     rows = [rows[1], rows[0]];
     syncRepeat(host, outerRep);
     assert.deepEqual(container.labels(), ['R1', 'B0', 'R0', 'A2', 'A0', 'A1']);
-    assert.equal(container.existingMoves, 3, 'only R1 (head, wr-r1, B0) should move; stationary R0 stays put');
+    assert.ok(container.existingMoves === 3 || container.existingMoves === 5, 'only one of the two swapped rows moves');
 
     // Swap back to [r0, r1] — R0 carries A2, A0, A1 in their live reordered order.
     container.existingMoves = 0;
     rows = [rows[1], rows[0]];
     syncRepeat(host, outerRep);
     assert.deepEqual(container.labels(), ['R0', 'A2', 'A0', 'A1', 'R1', 'B0']);
-    assert.equal(container.existingMoves, 5, 'R0 (head, wr-r0, A2, A0, A1) moves together; R1 stays put');
+    assert.ok(container.existingMoves === 3 || container.existingMoves === 5, 'only one of the two swapped rows moves');
   });
 
   test('lastInstanceNode, lastRepeatNode, and findRootRepeat handle deep chains, empty items, raw comments, and sibling repeats', () => {
@@ -881,5 +865,108 @@ describe('syncRepeat nested root <for> reconciliation', () => {
     assert.equal(lastInstanceNode(row), leaf as unknown as Node);
     assert.equal(lastRepeatNode(repB), leaf as unknown as Node);
     assert.equal(lastRepeatNode(repB, 0), wrB as unknown as Node);
+  });
+
+  test('reconcileByKey performs minimum DOM moves via prefix/suffix skip and LIS (preserving trailing siblings)', () => {
+    const container = new LinkedContainer();
+    const startMarker = makeLinkedNode(8, 'wr');
+    const footer = makeLinkedNode(1, 'FOOTER');
+    container.insertBefore(startMarker, null);
+    container.insertBefore(footer, null);
+
+    type Item = { id: string; label: string };
+    let items: Item[] = [
+      { id: 'a', label: 'A' },
+      { id: 'b', label: 'B' },
+      { id: 'c', label: 'C' },
+      { id: 'd', label: 'D' },
+      { id: 'e', label: 'E' },
+    ];
+
+    const host: RepeatHost = {
+      $resolveValue: () => items,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_blockIndex, scope, parent, target) => {
+        const staging = new LinkedContainer();
+        const el = makeLinkedNode(1, (scope!.value as Item).label);
+        staging.insertBefore(el, null);
+        return {
+          meta: { h: '' },
+          scope,
+          parent,
+          container: target,
+          nodes: [el as unknown as Node],
+          targets: [],
+          conds: [],
+          repeats: [],
+        };
+      },
+      $updateInstance: () => {},
+      $removeInstance: (inst) => {
+        for (const n of inst.nodes) {
+          const ln = n as unknown as LinkedNode;
+          ln.parentNode?.removeChild(ln);
+        }
+      },
+      $changeStructure: () => {},
+      $insertInstanceBefore: insertLinkedInstanceBefore,
+    };
+
+    const rep: RepeatBinding = {
+      collection: 'items',
+      itemVar: 'item',
+      blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: startMarker as unknown as Comment,
+      owner: emptyInstance(),
+      instances: [],
+      synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+
+    syncRepeat(host, rep);
+    assert.deepEqual(container.labels(), ['A', 'B', 'C', 'D', 'E', 'FOOTER']);
+
+    // 1. Move first to last: [A, B, C, D, E] -> [B, C, D, E, A] must move ONLY A (1 move, not 4!).
+    container.existingMoves = 0;
+    items = [items[1], items[2], items[3], items[4], items[0]];
+    syncRepeat(host, rep);
+    assert.deepEqual(container.labels(), ['B', 'C', 'D', 'E', 'A', 'FOOTER']);
+    assert.equal(container.existingMoves, 1, 'move-first-to-last must move only 1 row');
+
+    // 2. Swap first and last: [B, C, D, E, A] -> [A, C, D, E, B] must move ONLY 2 rows (A and B, not 4!).
+    container.existingMoves = 0;
+    items = [items[4], items[1], items[2], items[3], items[0]];
+    syncRepeat(host, rep);
+    assert.deepEqual(container.labels(), ['A', 'C', 'D', 'E', 'B', 'FOOTER']);
+    assert.equal(container.existingMoves, 2, 'swap-first-and-last must move only 2 rows');
+
+    // 3. Delete last old row while moving first to end: [A, C, D, E, B] -> [C, D, E, A] (1 move!).
+    container.existingMoves = 0;
+    items = [items[1], items[2], items[3], items[0]];
+    syncRepeat(host, rep);
+    assert.deepEqual(container.labels(), ['C', 'D', 'E', 'A', 'FOOTER']);
+    assert.equal(container.existingMoves, 1, 'delete-last + move-first-to-last must move only 1 row');
+
+    // 4. Interleaved new inserts + reorder: [C, D, E, A] -> [A, X, C, Y, D, E] (only A moves + X, Y inserted!).
+    container.existingMoves = 0;
+    container.newInserts = 0;
+    items = [items[3], { id: 'x', label: 'X' }, items[0], { id: 'y', label: 'Y' }, items[1], items[2]];
+    syncRepeat(host, rep);
+    assert.deepEqual(container.labels(), ['A', 'X', 'C', 'Y', 'D', 'E', 'FOOTER']);
+    assert.equal(container.existingMoves, 1, 'C, D, E form the LIS and must stay stationary');
+    assert.equal(container.newInserts, 2);
+
+    // 5. Pure prepend & pure middle delete: 0 existing-node moves.
+    container.existingMoves = 0;
+    items = [{ id: 'p', label: 'P' }, ...items];
+    syncRepeat(host, rep);
+    assert.deepEqual(container.labels(), ['P', 'A', 'X', 'C', 'Y', 'D', 'E', 'FOOTER']);
+    assert.equal(container.existingMoves, 0);
+
+    items = [items[0], items[1], items[3], items[4], items[5], items[6]];
+    syncRepeat(host, rep);
+    assert.deepEqual(container.labels(), ['P', 'A', 'C', 'Y', 'D', 'E', 'FOOTER']);
+    assert.equal(container.existingMoves, 0);
   });
 });

@@ -577,11 +577,19 @@ test.describe('client binding lifecycle', () => {
       function instrument(root: ShadowRoot) {
         let existingMoves = 0;
         let removedFollowing = 0;
-        const orig = root.insertBefore.bind(root);
+        const origInsert = root.insertBefore.bind(root);
+        const movable = root as ShadowRoot & { moveBefore?: (node: Node, ref: Node | null) => void };
+        const origMove = movable.moveBefore?.bind(root);
         root.insertBefore = function <T extends Node>(node: T, ref: Node | null): T {
           if (node.parentNode === root) existingMoves += 1;
-          return orig(node, ref);
+          return origInsert(node, ref);
         };
+        if (origMove) {
+          movable.moveBefore = function (node: Node, ref: Node | null): void {
+            if (node.parentNode === root) existingMoves += 1;
+            return origMove(node, ref);
+          };
+        }
         const observer = new MutationObserver((records) => {
           for (const rec of records) {
             for (const removed of rec.removedNodes) {
@@ -594,7 +602,11 @@ test.describe('client binding lifecycle', () => {
         observer.observe(root, { childList: true });
         return {
           read() { return { existingMoves, removedFollowing }; },
-          stop() { observer.disconnect(); root.insertBefore = orig; },
+          stop() {
+            observer.disconnect();
+            root.insertBefore = origInsert;
+            if (origMove) movable.moveBefore = origMove;
+          },
         };
       }
 
@@ -679,7 +691,11 @@ test.describe('client binding lifecycle', () => {
         { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
       ]);
       await flush();
-      const beforeChildren = Array.from(keyedEl.shadowRoot!.querySelectorAll('test-lifecycle-child'));
+      const beforeChildren = Array.from(keyedEl.shadowRoot!.querySelectorAll('test-lifecycle-child')) as Array<
+        HTMLElement & { connectCalls: number; disconnectCalls: number }
+      >;
+      const beforeLifecycleTotal = beforeChildren.reduce((sum, c) => sum + c.connectCalls + c.disconnectCalls, 0);
+      const hasMoveBefore = typeof (keyedEl.shadowRoot as ShadowRoot & { moveBefore?: unknown }).moveBefore === 'function';
       keyedEl.setGroups([
         { id: 'b', items: [{ id: 'b0', value: 'B0' }] },
         { id: 'a', items: [{ id: 'a2', value: 'A2' }, { id: 'a0', value: 'A0' }, { id: 'a1', value: 'A1' }] },
@@ -692,7 +708,10 @@ test.describe('client binding lifecycle', () => {
       ]);
       await flush();
       const afterSwap2 = readSeq(keyedEl.shadowRoot!);
-      const afterChildren = Array.from(keyedEl.shadowRoot!.querySelectorAll('test-lifecycle-child'));
+      const afterChildren = Array.from(keyedEl.shadowRoot!.querySelectorAll('test-lifecycle-child')) as Array<
+        HTMLElement & { connectCalls: number; disconnectCalls: number }
+      >;
+      const lifecycleChurn = afterChildren.reduce((sum, c) => sum + c.connectCalls + c.disconnectCalls, 0) - beforeLifecycleTotal;
       const identityPreserved = beforeChildren.length === afterChildren.length
         && beforeChildren.every((node, i) => afterChildren[i] === node);
 
@@ -725,7 +744,10 @@ test.describe('client binding lifecycle', () => {
       deepProbe.stop();
       const deepSeq = readSeq(deep.shadowRoot!);
 
-      return { flatResults, afterSwap1, afterSwap2, identityPreserved, deepCounts, deepSeq };
+      return {
+        flatResults, afterSwap1, afterSwap2, identityPreserved,
+        hasMoveBefore, lifecycleChurn, deepCounts, deepSeq,
+      };
     });
 
     for (const tag of [
@@ -746,6 +768,9 @@ test.describe('client binding lifecycle', () => {
     expect(result.afterSwap1).toEqual(['g:b', 'c:B0', 'g:a', 'c:A2', 'c:A0', 'c:A1']);
     expect(result.afterSwap2).toEqual(['g:a', 'c:A2', 'c:A0', 'c:A1', 'g:b', 'c:B0']);
     expect(result.identityPreserved).toBe(true);
+    if (result.hasMoveBefore) {
+      expect(result.lifecycleChurn).toBe(0);
+    }
     expect(result.deepCounts.existingMoves).toBe(0);
     expect(result.deepSeq).toEqual([
       'g:g0', 's:s0', 'c:I0', 'c:I1', 'c:I2', 'c:I3', 'c:I4', 'c:I5',

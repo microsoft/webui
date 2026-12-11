@@ -265,11 +265,19 @@ test.describe('outer <for> rows ending in root structural blocks (SSR & CSR)', (
 
       let existingMoves = 0;
       let row1Moves = 0;
-      const orig = root.insertBefore.bind(root);
+      const movable = root as ShadowRoot & { moveBefore?: (node: Node, ref: Node | null) => void };
+      const origInsert = root.insertBefore.bind(root);
+      const origMove = movable.moveBefore?.bind(root);
       root.insertBefore = function <T extends Node>(node: T, ref: Node | null): T {
         if (node.parentNode === root) existingMoves += 1;
-        return orig(node, ref);
+        return origInsert(node, ref);
       };
+      if (origMove) {
+        movable.moveBefore = function (node: Node, ref: Node | null): void {
+          if (node.parentNode === root) existingMoves += 1;
+          return origMove(node, ref);
+        };
+      }
       const obs = new MutationObserver((records) => {
         for (const rec of records) {
           for (const rem of rec.removedNodes) {
@@ -313,10 +321,11 @@ test.describe('outer <for> rows ending in root structural blocks (SSR & CSR)', (
       const movesDuringStable = existingMoves;
       const row1MovedDuringStable = row1Moves;
       obs.disconnect();
-      root.insertBefore = orig;
+      root.insertBefore = origInsert;
+      if (origMove) movable.moveBefore = origMove;
 
       // Keyed outer reorder after SSR hydration + nested growth: move r2 to front
-      const r2HeadBefore = root.querySelector('[data-row="r2"]');
+      const r2HeadBefore = root.querySelector('[data-row="r2"]') as HTMLElement;
       const b21Before = root.querySelector('[data-blk="b2-1"]');
       el.trailingRows = [
         el.trailingRows[2],
@@ -329,7 +338,76 @@ test.describe('outer <for> rows ending in root structural blocks (SSR & CSR)', (
       const preserved = root.querySelector('[data-row="r2"]') === r2HeadBefore
         && root.querySelector('[data-blk="b2-1"]') === b21Before;
 
-      return { initial, seqs, movesDuringStable, row1MovedDuringStable, afterReorder, preserved };
+      // LIS minimum-move + atomic moveBefore() focus preservation:
+      // focus r2's head, then rotate [r2, r0, r1, r3] -> [r0, r1, r3, r2].
+      // Only r2's elements move (via moveBefore when supported), and r2 stays focused!
+      r2HeadBefore.focus();
+      const focusedBefore = root.activeElement === r2HeadBefore;
+      const movedEls: string[] = [];
+      let usedMoveBefore = false;
+      const orig2Insert = root.insertBefore.bind(root);
+      const orig2Move = movable.moveBefore?.bind(root);
+      root.insertBefore = function <T extends Node>(node: T, ref: Node | null): T {
+        if (node.parentNode === root && node.nodeType === 1) {
+          const elNode = node as unknown as Element;
+          movedEls.push(`${elNode.className}:${elNode.textContent}`);
+        }
+        return orig2Insert(node, ref);
+      };
+      if (orig2Move) {
+        movable.moveBefore = function (node: Node, ref: Node | null): void {
+          usedMoveBefore = true;
+          if (node.parentNode === root && node.nodeType === 1) {
+            const elNode = node as unknown as Element;
+            movedEls.push(`${elNode.className}:${elNode.textContent}`);
+          }
+          return orig2Move(node, ref);
+        };
+      }
+      el.trailingRows = [
+        el.trailingRows[1],
+        el.trailingRows[2],
+        el.trailingRows[3],
+        el.trailingRows[0],
+      ];
+      await flush();
+      const afterRotate = read();
+      const rotateMoved = movedEls.splice(0);
+      const focusPreservedAfterRotate = root.activeElement === r2HeadBefore;
+
+      // Swap-first-and-last [r0, r1, r3, r2] -> [r2, r1, r3, r0] moves ONLY r2 and r0; r1 and r3 stay stationary.
+      el.trailingRows = [
+        el.trailingRows[3],
+        el.trailingRows[1],
+        el.trailingRows[2],
+        el.trailingRows[0],
+      ];
+      await flush();
+      const afterSwapEnds = read();
+      const swapEndsMoved = movedEls.splice(0);
+      const focusPreservedAfterSwap = root.activeElement === r2HeadBefore;
+      root.insertBefore = orig2Insert;
+      if (orig2Move) movable.moveBefore = orig2Move;
+
+      // Simulate Safari/iOS (no moveBefore): focus restoration on insertBefore() fallback!
+      Object.defineProperty(root, 'moveBefore', { value: undefined, configurable: true });
+      r2HeadBefore.focus();
+      el.trailingRows = [
+        el.trailingRows[1],
+        el.trailingRows[2],
+        el.trailingRows[3],
+        el.trailingRows[0],
+      ];
+      await flush();
+      const focusPreservedFallback = root.activeElement === r2HeadBefore;
+      delete (root as unknown as Record<string, unknown>).moveBefore;
+
+      return {
+        initial, seqs, movesDuringStable, row1MovedDuringStable,
+        afterReorder, preserved, afterRotate, rotateMoved, afterSwapEnds, swapEndsMoved,
+        focusedBefore, usedMoveBefore, focusPreservedAfterRotate, focusPreservedAfterSwap,
+        focusPreservedFallback,
+      };
     });
 
     expect(result.initial).toEqual([
@@ -367,6 +445,31 @@ test.describe('outer <for> rows ending in root structural blocks (SSR & CSR)', (
       'row-head:Row 3', 'blk:B3-0',
     ]);
     expect(result.preserved).toBe(true);
+    expect(result.afterRotate).toEqual([
+      'row-head:Row 0', 'blk:B0-9', 'cite:[9]',
+      'row-head:Row 1', 'blk:B1-0', 'cite:[1]',
+      'row-head:Row 3', 'blk:B3-0',
+      'row-head:Row 2', 'blk:B2-0', 'blk:B2-1', 'cite:[2]',
+    ]);
+    expect(result.rotateMoved).toEqual([
+      'row-head:Row 2', 'blk:B2-0', 'blk:B2-1', 'cite:[2]',
+    ]);
+    expect(result.afterSwapEnds).toEqual([
+      'row-head:Row 2', 'blk:B2-0', 'blk:B2-1', 'cite:[2]',
+      'row-head:Row 1', 'blk:B1-0', 'cite:[1]',
+      'row-head:Row 3', 'blk:B3-0',
+      'row-head:Row 0', 'blk:B0-9', 'cite:[9]',
+    ]);
+    expect(result.swapEndsMoved).toEqual([
+      'row-head:Row 0', 'blk:B0-9', 'cite:[9]',
+      'row-head:Row 2', 'blk:B2-0', 'blk:B2-1', 'cite:[2]',
+    ]);
+    expect(result.focusedBefore).toBe(true);
+    if (result.usedMoveBefore) {
+      expect(result.focusPreservedAfterRotate).toBe(true);
+      expect(result.focusPreservedAfterSwap).toBe(true);
+    }
+    expect(result.focusPreservedFallback).toBe(true);
   });
 
   test('handles <if><for>, trailing <if>, raw {{{...}}}, sibling root <for>s, and root recursive <for> in both SSR and CSR', async ({ page }) => {
@@ -407,16 +510,26 @@ test.describe('outer <for> rows ending in root structural blocks (SSR & CSR)', (
         const root = el.shadowRoot!;
         const readBox = (sel: string) => Array.from(root.querySelector(sel)!.children).map((c) => c.textContent);
         const trackMoves = (sel: string) => {
-          const box = root.querySelector(sel)!;
+          const box = root.querySelector(sel)! as Element & { moveBefore?: (node: Node, ref: Node | null) => void };
           let moves = 0;
-          const orig = box.insertBefore.bind(box);
+          const origInsert = box.insertBefore.bind(box);
+          const origMove = box.moveBefore?.bind(box);
           box.insertBefore = function <T extends Node>(node: T, ref: Node | null): T {
             if (node.parentNode === box) moves += 1;
-            return orig(node, ref);
+            return origInsert(node, ref);
           };
+          if (origMove) {
+            box.moveBefore = function (node: Node, ref: Node | null): void {
+              if (node.parentNode === box) moves += 1;
+              return origMove(node, ref);
+            };
+          }
           return {
             read: () => moves,
-            restore: () => { box.insertBefore = orig; },
+            restore: () => {
+              box.insertBefore = origInsert;
+              if (origMove) box.moveBefore = origMove;
+            },
           };
         };
 

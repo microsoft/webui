@@ -122,6 +122,70 @@ export function lastRepeatNode(rep: RepeatBinding, count = rep.instances.length)
   return inst ? lastInstanceNode(inst) : rep.start;
 }
 
+/** Cross-realm ShadowRoot-safe deep activeElement lookup. */
+export function deepActiveElement(doc: Document | null): Element | null {
+  let active: Element | null = doc?.activeElement ?? null;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  return active;
+}
+
+export function parentAcrossShadow(node: Node): Node | null {
+  return node.parentNode ?? (node.nodeType === 11 ? (node as ShadowRoot).host : null);
+}
+
+/** Cross-realm ShadowRoot-safe ancestry check (`nodeType === 11` + `.host`). */
+export function containsAcrossShadow(ancestor: Node, descendant: Node | null): boolean {
+  let cur: Node | null = descendant;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = parentAcrossShadow(cur);
+  }
+  return false;
+}
+
+/** Progressive `ParentNode.prototype.moveBefore()` with focus-preserving `insertBefore` fallback. */
+export function moveNodeBefore(container: ParentNode & Node, node: Node, ref: Node | null): void {
+  if (node.parentNode === container && node.nextSibling === ref) return;
+  const parent = container as ParentNode & { moveBefore?: (n: Node, r: Node | null) => void };
+  if (typeof parent.moveBefore === 'function' && node.isConnected && container.isConnected) {
+    try {
+      parent.moveBefore(node, ref);
+      return;
+    } catch {
+      // Fall through to insertBefore.
+    }
+  }
+  const active = node.isConnected && node.nodeType === 1
+    ? deepActiveElement(node.ownerDocument)
+    : null;
+  const restore = active && containsAcrossShadow(node, active)
+    ? active as HTMLElement
+    : null;
+  container.insertBefore(node, ref);
+  if (restore?.isConnected && deepActiveElement(restore.ownerDocument) !== restore) {
+    restore.focus?.({ preventScroll: true });
+  }
+}
+
+/** Move all live top-level nodes of `instance` immediately before `ref`, returning its last node (or `null` if empty). */
+export function moveInstanceBefore(
+  ref: Node | null,
+  container: ParentNode & Node,
+  instance: TemplateInstance,
+): Node | null {
+  const nodes = instance.nodes;
+  if (nodes.length === 0) return null;
+  const first = nodes[0];
+  const last = lastInstanceNode(instance)!;
+  if (first === ref || (first.parentNode === container && last.nextSibling === ref)) return last;
+  for (let node: Node | null = first; node;) {
+    const next: Node | null = node === last ? null : node.nextSibling;
+    moveNodeBefore(container, node, ref);
+    node = next;
+  }
+  return last;
+}
+
 function syncPositional(
   host: RepeatHost,
   rep: RepeatBinding,
@@ -156,9 +220,10 @@ function syncPositional(
   instances.length = nextCount;
 
   if (nextCount > reuseCount) {
-    let cursor = lastRepeatNode(rep, reuseCount);
+    const tail = lastRepeatNode(rep, reuseCount);
+    const ref = tail ? tail.nextSibling : container.firstChild ?? null;
     for (let i = reuseCount; i < nextCount; i += 1) {
-      cursor = host.$insertInstanceAfter(cursor, container, instances[i]);
+      host.$insertInstanceBefore(ref, container, instances[i]);
     }
   }
   for (let i = 0; i < reuseCount; i += 1) {
@@ -189,7 +254,7 @@ function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 
   }
   // An unchanged prefix inherits its uniqueness proof, but not its values.
   if (!sharedOrder || items.length > state.keys.length) {
-    for (const key of keys) seen.set(key, null);
+    for (const key of keys) seen.set(key, 0);
     const unique = seen.size === keys.length;
     seen.clear();
     if (!unique) return 0;
@@ -223,6 +288,32 @@ function warnKeyFallback(rep: RepeatBinding, state: RepeatKeyState): void {
   );
 }
 
+/** Return ascending indices in `0..len - 1` of the longest increasing subsequence of positive entries. */
+function computeLis(sources: Int32Array, len: number): number[] {
+  const tails: number[] = [];
+  const prev = new Int32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const val = sources[i];
+    if (val === 0) continue;
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sources[tails[mid]] < val) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[i] = tails[lo - 1];
+    tails[lo] = i;
+  }
+  let k = tails.length;
+  let idx = k > 0 ? tails[k - 1] : -1;
+  while (k > 0) {
+    tails[--k] = idx;
+    idx = prev[idx];
+  }
+  return tails;
+}
+
 function reconcileByKey(
   host: RepeatHost,
   rep: RepeatBinding,
@@ -231,52 +322,131 @@ function reconcileByKey(
   state: RepeatKeyState,
 ): void {
   const instances = rep.instances;
-  const map = state.map;
-  let nextCount = 0;
+  const oldKeys = state.keys;
+  const nextKeys = state.nextKeys;
+  const oldLen = instances.length;
+  const newLen = items.length;
+  const partial = rep.partial || undefined;
+
+  // 1. Skip common prefix (identical keys already in order at the start).
+  let start = 0;
+  while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) {
+    setItemScope(instances[start], items[start], rep.partial);
+    start += 1;
+  }
+
+  // 2. Skip common suffix (identical keys already in order at the end).
+  let oldEnd = oldLen;
+  let newEnd = newLen;
+  while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
+    oldEnd -= 1;
+    newEnd -= 1;
+    setItemScope(instances[oldEnd], items[newEnd], rep.partial);
+  }
+
+  const suffixLen = oldLen - oldEnd;
+  const midNewLen = newEnd - start;
   let created = false;
   let removed = false;
+  let midCount = 0;
+  let midInstances: TemplateInstance[] | undefined;
+  let sources: Int32Array | undefined;
+  let moved = false;
+  let ref: Node | null = null;
 
-  for (let i = 0; i < items.length; i += 1) {
-    const key = state.nextKeys[i];
-    let instance = map.get(key);
-    if (instance) {
-      map.set(key, null);
-      setItemScope(instance, items[i], rep.partial);
-    } else {
-      instance = host.$createBlockInstance(
-        rep.blockIndex,
-        itemScope(rep, items[i]),
-        rep.owner,
-        container,
-      ) ?? undefined;
-      if (instance) created = true;
-    }
-    if (instance) {
-      instances[nextCount] = instance;
-      state.nextKeys[nextCount] = key;
-      nextCount += 1;
-    }
-  }
-  state.nextKeys.length = nextCount;
-
-  for (const instance of map.values()) {
-    if (instance) {
-      host.$removeInstance(instance);
+  if (midNewLen === 0) {
+    // Pure middle/head deletion: zero Map ops, zero DOM moves.
+    for (let i = start; i < oldEnd; i += 1) {
+      host.$removeInstance(instances[i]);
       removed = true;
     }
+  } else {
+    // Capture the anchor immediately after the middle range before any removals or moves.
+    for (let i = oldEnd; i < oldLen; i += 1) {
+      if (instances[i].nodes.length > 0) {
+        ref = instances[i].nodes[0];
+        break;
+      }
+    }
+    if (!ref) {
+      const tail = lastRepeatNode(rep);
+      ref = tail ? tail.nextSibling : container.firstChild ?? null;
+    }
+
+    const map = state.map;
+    for (let i = start; i < oldEnd; i += 1) map.set(oldKeys[i], i);
+    midInstances = new Array<TemplateInstance>(midNewLen);
+    sources = new Int32Array(midNewLen);
+    let maxOld = -1;
+    for (let i = start; i < newEnd; i += 1) {
+      const key = nextKeys[i];
+      const oldIdx = map.get(key);
+      let instance: TemplateInstance | null;
+      if (oldIdx !== undefined) {
+        map.delete(key);
+        instance = instances[oldIdx];
+        setItemScope(instance, items[i], rep.partial);
+        if (oldIdx < maxOld) moved = true;
+        else maxOld = oldIdx;
+        sources[midCount] = oldIdx + 1;
+      } else {
+        instance = host.$createBlockInstance(
+          rep.blockIndex,
+          itemScope(rep, items[i]),
+          rep.owner,
+          container,
+        );
+        if (instance) created = true;
+      }
+      if (instance) {
+        midInstances[midCount] = instance;
+        nextKeys[start + midCount] = key;
+        midCount += 1;
+      }
+    }
+    for (const oldIdx of map.values()) {
+      host.$removeInstance(instances[oldIdx]);
+      removed = true;
+    }
+    map.clear();
   }
-  let cursor: Node | null = rep.start;
-  for (let i = 0; i < nextCount; i += 1) {
-    cursor = host.$insertInstanceAfter(cursor, container, instances[i]);
+
+  const nextCount = start + midCount + suffixLen;
+  if (suffixLen > 0 && start + midCount !== oldEnd) {
+    if (nextCount > oldLen) instances.length = nextCount;
+    instances.copyWithin(start + midCount, oldEnd, oldLen);
   }
-  for (let i = 0; i < nextCount; i += 1) {
-    if (map.get(state.nextKeys[i]) === null) {
-      host.$updateInstance(instances[i], rep.partial || undefined);
+  if (midCount > 0) {
+    for (let i = 0; i < midCount; i += 1) instances[start + i] = midInstances![i];
+  }
+  instances.length = nextCount;
+  if (start + midCount !== newEnd) {
+    nextKeys.copyWithin(start + midCount, newEnd, newLen);
+  }
+  nextKeys.length = nextCount;
+
+  // Place newly created and non-LIS moved middle instances backward before `ref`.
+  if (midCount > 0) {
+    const lis = moved ? computeLis(sources!, midCount) : undefined;
+    let lisIdx = lis ? lis.length - 1 : -1;
+    for (let i = midCount - 1; i >= 0; i -= 1) {
+      const instance = instances[start + i];
+      if (lisIdx >= 0 && i === lis![lisIdx]) {
+        lisIdx -= 1;
+      } else if (moved || sources![i] === 0) {
+        host.$insertInstanceBefore(ref, container, instance);
+      }
+      if (instance.nodes.length > 0) ref = instance.nodes[0];
     }
   }
-  map.clear();
 
-  instances.length = nextCount;
+  // Update reused instances in forward document order.
+  for (let i = 0; i < nextCount; i += 1) {
+    if (i < start || i >= start + midCount || sources![i - start] > 0) {
+      host.$updateInstance(instances[i], partial);
+    }
+  }
+
   commitKeyIdentity(state);
   if (created || removed) host.$changeStructure();
 }
@@ -303,9 +473,6 @@ function syncKeyed(
     return;
   }
 
-  for (let i = 0; i < state.keys.length; i += 1) {
-    state.map.set(state.keys[i], rep.instances[i]);
-  }
   reconcileByKey(host, rep, items, container, state);
 }
 

@@ -2619,7 +2619,7 @@ describe('TemplateElement — nested root structural block placement and movemen
     };
   }
 
-  test('$insertInstanceAfter moves all live nested root <for> children and returns the true tail node', () => {
+  test('$insertInstanceBefore moves all live nested root <for> children and skips stationary rows', () => {
     const host = new TemplateElement();
     const container = new FakeContainer();
     const outerStart = fakeNode(8, 'wr-outer', 'wr');
@@ -2663,48 +2663,38 @@ describe('TemplateElement — nested root structural block placement and movemen
       owner: row1, instances: [mk(d0)], synced: true,
     });
 
-    // Stationary row0 right after outerStart: 0 moves and cursor must advance to C1 (not wr-r0).
+    // Stationary row0 already sits immediately before row1Head (via C1.nextSibling === row1Head): 0 moves!
     container.existingMoves = 0;
-    const cursor0 = host.$insertInstanceAfter(
-      outerStart as unknown as Node,
+    host.$insertInstanceBefore(
+      row1Head as unknown as Node,
       container as unknown as ParentNode & Node,
       row0,
     );
-    assert.equal(cursor0, c1 as unknown as Node, 'cursor must land on true last nested child C1');
-    const cursor1 = host.$insertInstanceAfter(
-      cursor0,
+    host.$insertInstanceBefore(
+      null,
       container as unknown as ParentNode & Node,
       row1,
     );
-    assert.equal(cursor1, d0 as unknown as Node, 'cursor must land on true last nested child D0');
     assert.equal(container.existingMoves, 0, 'stationary rows must cause 0 insertBefore moves');
 
-    // Swap order to [row1, row0]: moving row1 before row0 carries D0; row0 stays untouched.
-    const movedCursor1 = host.$insertInstanceAfter(
-      outerStart as unknown as Node,
+    // Move row1 before row0Head: carries D0, leaving row0 + C0 + C1 intact.
+    host.$insertInstanceBefore(
+      row0Head as unknown as Node,
       container as unknown as ParentNode & Node,
       row1,
     );
-    assert.equal(movedCursor1, d0 as unknown as Node);
-    const movedCursor0 = host.$insertInstanceAfter(
-      movedCursor1,
-      container as unknown as ParentNode & Node,
-      row0,
-    );
-    assert.equal(movedCursor0, c1 as unknown as Node);
     assert.deepEqual(container.labels(), ['R1', 'D0', 'R0', 'C0', 'C1']);
 
-    // Move row0 back to front: must carry both C0 and C1 even though row0.nodes only holds [R0, wr-r0].
-    const backCursor0 = host.$insertInstanceAfter(
-      outerStart as unknown as Node,
+    // Move row0 before row1Head: carries both C0 and C1 even though row0.nodes only holds [R0, wr-r0].
+    host.$insertInstanceBefore(
+      row1Head as unknown as Node,
       container as unknown as ParentNode & Node,
       row0,
     );
-    assert.equal(backCursor0, c1 as unknown as Node);
     assert.deepEqual(container.labels(), ['R0', 'C0', 'C1', 'R1', 'D0']);
   });
 
-  test('$insertInstanceAfter walks through nested <if> -> <for> and sibling root <for>s', () => {
+  test('$insertInstanceBefore walks through nested <if> -> <for> and sibling root <for>s', () => {
     const host = new TemplateElement();
     const container = new FakeContainer();
     const outerStart = fakeNode(8, 'wr-outer', 'wr');
@@ -2753,20 +2743,18 @@ describe('TemplateElement — nested root structural block placement and movemen
     });
     const row1 = mk(r1Head);
 
-    const c1 = host.$insertInstanceAfter(
-      outerStart as unknown as Node,
+    host.$insertInstanceBefore(
+      r0Head as unknown as Node,
       container as unknown as ParentNode & Node,
       row1,
     );
-    assert.equal(c1, r1Head as unknown as Node);
     assert.deepEqual(container.labels(), ['R1', 'R0', 'A0', 'A1', 'B0', 'B1']);
 
-    const c0 = host.$insertInstanceAfter(
-      outerStart as unknown as Node,
+    host.$insertInstanceBefore(
+      r1Head as unknown as Node,
       container as unknown as ParentNode & Node,
       row0,
     );
-    assert.equal(c0, b1 as unknown as Node);
     assert.deepEqual(container.labels(), ['R0', 'A0', 'A1', 'B0', 'B1', 'R1']);
   });
 
@@ -2845,5 +2833,80 @@ describe('TemplateElement — nested root structural block placement and movemen
       container.childNodes.map((n) => n.label),
       ['outer-wi', 'outer-/wr'],
     );
+  });
+
+  test('$insertInstanceBefore uses atomic moveBefore() for connected moves and falls back to insertBefore()', () => {
+    const host = new TemplateElement();
+    const container = new FakeContainer() as FakeContainer & {
+      isConnected: boolean;
+      moveBefore?: (node: FakeNode, ref: FakeNode | null) => void;
+    };
+    container.isConnected = true;
+
+    const a = Object.assign(fakeNode(1, 'A'), { isConnected: true });
+    const b = Object.assign(fakeNode(1, 'B'), { isConnected: true });
+    const c = Object.assign(fakeNode(1, 'C'), { isConnected: false });
+    container.insertBefore(a, null);
+    container.insertBefore(b, null);
+
+    let atomicCalls = 0;
+    let shouldThrow = false;
+    container.moveBefore = (node: FakeNode, ref: FakeNode | null) => {
+      if (shouldThrow) throw new Error('HierarchyRequestError');
+      atomicCalls += 1;
+      const idx = container.childNodes.indexOf(node);
+      if (idx >= 0) container.childNodes.splice(idx, 1);
+      const refIdx = ref ? container.childNodes.indexOf(ref) : -1;
+      if (refIdx >= 0) container.childNodes.splice(refIdx, 0, node);
+      else container.childNodes.push(node);
+      for (let i = 0; i < container.childNodes.length; i++) {
+        container.childNodes[i].parentNode = container;
+        container.childNodes[i].nextSibling = container.childNodes[i + 1] ?? null;
+      }
+    };
+
+    const emptyMeta: TemplateBlockMeta = { h: '' };
+    const mk = (node: FakeNode): TemplateInstance => ({
+      meta: emptyMeta, container: container as unknown as ParentNode & Node,
+      nodes: [node as unknown as Node], targets: [], conds: [], repeats: [],
+    });
+
+    // 1. Connected same-tree move uses moveBefore() without calling insertBefore().
+    container.existingMoves = 0;
+    host.$insertInstanceBefore(a as unknown as Node, container as unknown as ParentNode & Node, mk(b));
+    assert.equal(atomicCalls, 1);
+    assert.equal(container.existingMoves, 0);
+    assert.deepEqual(container.labels(), ['B', 'A']);
+
+    // 2. Detached (newly staged) node skips moveBefore() and uses insertBefore().
+    container.newInserts = 0;
+    host.$insertInstanceBefore(a as unknown as Node, container as unknown as ParentNode & Node, mk(c));
+    assert.equal(atomicCalls, 1);
+    assert.equal(container.newInserts, 1);
+    assert.deepEqual(container.labels(), ['B', 'C', 'A']);
+
+    // 3. When moveBefore() throws, falls back cleanly to insertBefore() and restores focus if lost.
+    shouldThrow = true;
+    container.existingMoves = 0;
+    let focusedOptions: unknown;
+    const fakeDoc = { activeElement: a as unknown as Element | null };
+    Object.assign(a, {
+      ownerDocument: fakeDoc,
+      focus(opts: unknown) {
+        focusedOptions = opts;
+        fakeDoc.activeElement = a as unknown as Element;
+      },
+    });
+    const origInsertBefore = container.insertBefore.bind(container);
+    container.insertBefore = (node: FakeNode, ref: FakeNode | null) => {
+      if (node === a) fakeDoc.activeElement = null; // Simulate Safari/iOS losing focus on insertBefore
+      return origInsertBefore(node, ref);
+    };
+    host.$insertInstanceBefore(b as unknown as Node, container as unknown as ParentNode & Node, mk(a));
+    assert.equal(atomicCalls, 1);
+    assert.equal(container.existingMoves, 1);
+    assert.deepEqual(container.labels(), ['A', 'B', 'C']);
+    assert.deepEqual(focusedOptions, { preventScroll: true }, 'insertBefore fallback must restore focus without scrolling');
+    assert.equal(fakeDoc.activeElement, a as unknown as Element);
   });
 });

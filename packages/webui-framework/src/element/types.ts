@@ -114,7 +114,7 @@ export interface RepeatKeyState {
   warned: boolean;
   keys: RepeatKey[];
   nextKeys: RepeatKey[];
-  map: Map<RepeatKey, TemplateInstance | null>;
+  map: Map<RepeatKey, number>;
 }
 
 /** Repeat block tracking. */
@@ -154,5 +154,5 @@ export interface RepeatHost {
   $updateInstance(instance: TemplateInstance, requireKnownState?: boolean): void;
   $removeInstance(instance: TemplateInstance): void;
   $changeStructure(): void;
-  $insertInstanceAfter(cursor: Node | null, container: ParentNode & Node, instance: TemplateInstance): Node | null;
+  $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void;
 }

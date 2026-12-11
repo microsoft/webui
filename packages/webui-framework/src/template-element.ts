@@ -108,6 +108,7 @@ import {
   findRootRepeat,
   lastInstanceNode,
   lastRepeatNode,
+  moveInstanceBefore,
   seedHydratedRepeatKeys,
   syncRepeat,
   dotWalk,
@@ -771,6 +772,9 @@ export class TemplateElement extends HTMLElement {
       });
     }
   }
+
+  /** Preserve live template, listener, and form state across atomic `moveBefore()` reorders. */
+  connectedMoveCallback(): void {}
 
   /**
    * Permanently destroy this component's own bindings and DOM references.
@@ -1619,7 +1623,7 @@ export class TemplateElement extends HTMLElement {
       if (!instance) return;
       c.instance = instance;
       const nodes = instance.nodes;
-      this.$insertInstanceAfter(anchor, container, instance);
+      this.$insertInstanceBefore(anchor.nextSibling, container, instance);
       if (nodes.length > 0) {
         swapOwnedRange(c.owner, anchor, nodes);
         anchor.remove();
@@ -1633,7 +1637,7 @@ export class TemplateElement extends HTMLElement {
       if (first && container) {
         const anchor = this.ownerDocument.createComment('');
         container.insertBefore(anchor, first);
-        swapOwnedRange(c.owner, instance.nodes, anchor);
+        swapOwnedRange(c.owner, instance.nodes, anchor, lastInstanceNode(instance));
         c.anchor = anchor;
       }
       this.$removeInstance(instance);
@@ -1751,26 +1755,15 @@ export class TemplateElement extends HTMLElement {
 
   $changeStructure(): void {}
 
-  $insertInstanceAfter(cursor: Node | null, container: ParentNode & Node, instance: TemplateInstance): Node | null {
+  $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void {
     replaceInstanceContainer(instance, instance.container, container);
-    const nodes = instance.nodes;
-    if (nodes.length === 0) return cursor;
-    const first = nodes[0];
-    const last = lastInstanceNode(instance)!;
-    const ref = cursor ? cursor.nextSibling : container.firstChild;
-    if (first === ref) return last;
     const previous = activeBootstrapState;
     activeBootstrapState = this.$ds;
     try {
-      for (let node: Node | null = first; node;) {
-        const next: Node | null = node === last ? null : node.nextSibling;
-        container.insertBefore(node, ref);
-        node = next;
-      }
+      moveInstanceBefore(ref, container, instance);
     } finally {
       activeBootstrapState = previous;
     }
-    return last;
   }
 }
 
@@ -2862,6 +2855,7 @@ function swapOwnedRange(
   owner: TemplateInstance,
   current: Node | readonly Node[],
   replacement: Node | readonly Node[],
+  rangeLast?: Node | null,
 ): void {
   const currentIsRange = Array.isArray(current);
   const first = currentIsRange ? current[0] : current as Node;
@@ -2873,11 +2867,15 @@ function swapOwnedRange(
   while (container && instance && instance.container === container) {
     const nodes = instance.nodes;
     const index = nodes.indexOf(first);
-    if (index >= 0 && nodes[index + count - 1] === last) {
-      if (Array.isArray(replacement)) {
-        nodes.splice(index, count, ...replacement);
-      } else {
-        nodes.splice(index, count, replacement as Node);
+    if (index >= 0) {
+      const end = rangeLast && rangeLast !== last ? nodes.indexOf(rangeLast, index) : -1;
+      const span = end >= index ? end - index + 1 : nodes[index + count - 1] === last ? count : 0;
+      if (span > 0) {
+        if (Array.isArray(replacement)) {
+          nodes.splice(index, span, ...replacement);
+        } else {
+          nodes.splice(index, span, replacement as Node);
+        }
       }
     }
     instance = instance.parent;
