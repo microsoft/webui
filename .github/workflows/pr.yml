@@ -75,6 +75,9 @@ jobs:
       - name: Test
         run: cargo xtask test
 
+      - name: Test Linux multi-arch APT pinning
+        run: python3 scripts/pin-linux-multiarch.test.py -v
+
       - name: Check packaged desktop dependencies
         run: |
           python3 - <<'PY'
