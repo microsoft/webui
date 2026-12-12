@@ -292,6 +292,12 @@ impl StreamingSession {
         self.core.done
     }
 
+    /// Number of deferred boundary occurrences still waiting for `resume()` / `resume_current()`.
+    #[must_use]
+    pub fn deferred_count(&self) -> usize {
+        self.core.vm.deferred_count()
+    }
+
     fn step(
         &mut self,
         reserve_hint: usize,

@@ -43,6 +43,7 @@ class BoundaryDescriptor:
     owner: str
     name: str
     key: str | int | float | None
+    deferrable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,9 +235,29 @@ class StreamingSession:
             )
         )
 
+    def resume_current(
+        self,
+        instance_id: int,
+        *,
+        mode: BoundaryMode | str = BoundaryMode.FINAL,
+    ) -> StreamStep:
+        """Commit the pending or deferred occurrence against the retained state snapshot."""
+        parsed_mode = BoundaryMode(mode)
+        return _stream_step(
+            self._inner.resume_current(
+                instance_id,
+                parsed_mode is BoundaryMode.UPDATABLE,
+            )
+        )
+
     def advance(self) -> StreamStep:
-        """Render parent bytes until the next occurrence or completion."""
+        """Advance past a committed boundary, defer a pending boundary, or emit terminal."""
         return _stream_step(self._inner.advance())
+
+    @property
+    def deferred_count(self) -> int:
+        """Number of deferred occurrences still awaiting resume."""
+        return self._inner.deferred_count()
 
     def update(self, instance_id: int, patch: StateInput) -> bytes:
         """Push a projected state patch to an updatable occurrence."""
@@ -254,6 +275,7 @@ def _stream_step(value: _native._StreamStep) -> StreamStep:
             owner=boundary["owner"],
             name=boundary["name"],
             key=boundary["key"],
+            deferrable=boundary["deferrable"],
         )
     )
     return StreamStep(

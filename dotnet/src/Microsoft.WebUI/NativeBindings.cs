@@ -220,6 +220,16 @@ internal static class NativeBindings
         [MarshalAs(UnmanagedType.LPUTF8Str)] string stateJson,
         uint mode);
 
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_resume_current")]
+    private static extern IntPtr webui_streaming_session_resume_current_raw(
+        WebUIStreamingSessionSafeHandle sessionPtr,
+        uint instanceId,
+        uint mode);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern nuint webui_streaming_session_deferred_count(
+        WebUIStreamingSessionSafeHandle sessionPtr);
+
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_advance")]
     private static extern IntPtr webui_streaming_session_advance_raw(
         WebUIStreamingSessionSafeHandle sessionPtr);
@@ -260,6 +270,12 @@ internal static class NativeBindings
     internal static extern bool webui_streaming_step_boundary_declaration_id(
         WebUIStreamingStepSafeHandle stepPtr,
         out uint declarationId);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static extern bool webui_streaming_step_boundary_deferrable(
+        WebUIStreamingStepSafeHandle stepPtr,
+        [MarshalAs(UnmanagedType.U1)] out bool deferrable);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr webui_streaming_step_boundary_owner(
@@ -320,6 +336,18 @@ internal static class NativeBindings
             session,
             instanceId,
             stateJson,
+            mode);
+        return new WebUIStreamingStepSafeHandle(handle);
+    }
+
+    internal static WebUIStreamingStepSafeHandle ResumeCurrentStreamingSession(
+        WebUIStreamingSessionSafeHandle session,
+        uint instanceId,
+        uint mode)
+    {
+        IntPtr handle = webui_streaming_session_resume_current_raw(
+            session,
+            instanceId,
             mode);
         return new WebUIStreamingStepSafeHandle(handle);
     }

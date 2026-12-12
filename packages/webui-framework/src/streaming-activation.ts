@@ -26,11 +26,7 @@ export function activateRootsBetween(
   bypass?: SpanBypass,
 ): void {
   const root = startMarker.parentNode;
-  if (!root) {
-    throw new Error(
-      'boundary start marker was detached before activation',
-    );
-  }
+  if (!root) throw new Error('detached boundary start marker');
 
   const failure = activateDeferredTree(
     startMarker.nextSibling,

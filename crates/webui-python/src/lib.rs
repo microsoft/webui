@@ -387,6 +387,27 @@ impl NativeStreamingSession {
         stream_step_dict(py, step)
     }
 
+    fn resume_current<'py>(
+        &self,
+        py: Python<'py>,
+        instance_id: u32,
+        updatable: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let step = py
+            .detach(|| {
+                let mode = if updatable {
+                    BoundaryMode::Updatable
+                } else {
+                    BoundaryMode::Final
+                };
+                self.session_binding()?
+                    .resume_current(BoundaryInstanceId::from_raw(instance_id), mode)
+                    .map_err(streaming_binding_error)
+            })
+            .map_err(BindingError::into_py_error)?;
+        stream_step_dict(py, step)
+    }
+
     fn advance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let step = py
             .detach(|| {
@@ -396,6 +417,14 @@ impl NativeStreamingSession {
             })
             .map_err(BindingError::into_py_error)?;
         stream_step_dict(py, step)
+    }
+
+    fn deferred_count(&self) -> PyResult<usize> {
+        let count = self
+            .session_binding()
+            .map_err(BindingError::into_py_error)?
+            .deferred_count();
+        Ok(count)
     }
 
     fn update<'py>(
@@ -447,6 +476,7 @@ fn boundary_descriptor_dict(
     result.set_item("declaration_id", descriptor.declaration_id)?;
     result.set_item("owner", &*descriptor.owner)?;
     result.set_item("name", &*descriptor.name)?;
+    result.set_item("deferrable", descriptor.deferrable)?;
     match descriptor.key {
         Some(BoundaryKey::String(key)) => result.set_item("key", key)?,
         Some(BoundaryKey::Number(key)) if key.is_i64() => {

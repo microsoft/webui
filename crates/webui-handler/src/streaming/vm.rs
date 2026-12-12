@@ -16,9 +16,11 @@ use webui_protocol::{
 
 use super::checkpoint::RangeRecord;
 use super::error::{
-    boundary_in_repeat_error, boundary_limit_error, boundary_order_error, continuation_limit_error,
-    duplicate_boundary_key_error, invalid_boundary_key_error, keyed_instance_limit_error,
-    malformed_span_signal_error, span_id_overflow_error, span_nesting_error, updatable_limit_error,
+    boundary_in_repeat_error, boundary_limit_error, boundary_not_deferrable_error,
+    boundary_order_error, continuation_limit_error, deferred_boundary_requires_body_end_error,
+    duplicate_boundary_commit_error, duplicate_boundary_key_error, invalid_boundary_key_error,
+    keyed_instance_limit_error, malformed_span_signal_error, span_id_overflow_error,
+    span_nesting_error, updatable_limit_error,
 };
 use super::root::ComponentHostOrigin;
 use super::session::{
@@ -95,13 +97,16 @@ pub(crate) struct ContinuationVm {
     frames: Vec<Frame>,
     pending: Option<PendingBoundary>,
     active: Option<ActiveBoundary>,
+    deferred: Vec<Option<DeferredBoundary>>,
+    deferred_count: usize,
+    at_body_end: bool,
     open_spans: Vec<OpenSpan>,
     capture_pool: Vec<RecordCapture>,
     next_boundary_id: u32,
     next_span_id: u32,
     keyed_instances: HashMap<u32, HashSet<BoundaryKey>>,
     keyed_instance_count: usize,
-    committed_modes: Vec<BoundaryMode>,
+    committed_modes: Vec<Option<BoundaryMode>>,
     /// Occurrences already committed as [`BoundaryMode::Updatable`].
     ///
     /// The browser retains every updatable occurrence for the life of the
@@ -200,7 +205,36 @@ impl ContinuationStatePlanError {
     }
 }
 
-/// The suspended occurrence awaiting `resume`.
+/// How a validated `resume` call will emit its boundary occurrence.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ResumeKind {
+    /// Stream directly inline at the live cursor with zero `<template for>` overhead.
+    Inline,
+    /// Emit as an out-of-order `<template for="wb{id}">` patch at `<body>` tail.
+    Deferred,
+}
+
+/// Lightweight frame target extracted from a [`DeferredBoundary`] before
+/// transferring its lexical scopes into the active render context.
+pub(crate) struct DeferredBodyTarget {
+    pub(crate) instance_id: BoundaryInstanceId,
+    pub(crate) declaration_id: u32,
+    pub(crate) slot: u32,
+    pub(crate) render_slot: usize,
+    pub(crate) body_start_index: usize,
+    pub(crate) best_route: Option<(String, RouteMatch)>,
+}
+
+/// Compact parked continuation for one deferred boundary occurrence.
+pub(crate) struct DeferredBoundary {
+    pub(crate) target: DeferredBodyTarget,
+    pub(crate) local_vars: crate::ScopeMap,
+    pub(crate) route_base: Option<Box<str>>,
+    pub(crate) route_children: Vec<WebUiFragmentRoute>,
+    pub(crate) style_source_scope: bool,
+}
+
+/// The suspended occurrence awaiting `resume` or `advance` (defer).
 ///
 /// Only the identity is retained: the descriptor handed to the host owns its
 /// authored strings, so keeping a second copy here would allocate once more per
@@ -209,12 +243,14 @@ impl ContinuationStatePlanError {
 struct PendingBoundary {
     instance_id: BoundaryInstanceId,
     declaration_id: u32,
+    deferrable: bool,
 }
 
 struct ActiveBoundary {
     instance_id: BoundaryInstanceId,
     declaration_id: u32,
     mode: BoundaryMode,
+    deferred: bool,
 }
 
 struct OpenSpan {
@@ -301,6 +337,9 @@ struct StepRuntime<'call, 'data> {
     protocol: &'data crate::Protocol,
 }
 
+/// Opaque handle holding parked shell frames while a deferred boundary renders.
+pub(super) struct SavedFrames(Vec<Frame>);
+
 impl ContinuationVm {
     pub(crate) fn new(entry_id: &str, protocol: &crate::Protocol) -> Result<Self> {
         protocol_fragment(protocol.protocol(), entry_id)?;
@@ -313,6 +352,9 @@ impl ContinuationVm {
             frames,
             pending: None,
             active: None,
+            deferred: Vec::new(),
+            deferred_count: 0,
+            at_body_end: false,
             open_spans: Vec::new(),
             capture_pool: Vec::new(),
             next_boundary_id: 0,
@@ -327,20 +369,57 @@ impl ContinuationVm {
         })
     }
 
-    pub(crate) fn validate_resume(&self, instance_id: BoundaryInstanceId) -> Result<()> {
-        let Some(pending) = self.pending.as_ref() else {
+    #[inline]
+    pub(crate) fn deferred_count(&self) -> usize {
+        self.deferred_count
+    }
+
+    #[inline]
+    pub(crate) fn is_at_body_end(&self) -> bool {
+        self.at_body_end
+    }
+
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn validate_defer(&self) -> Result<()> {
+        let Some(pending) = self.pending else {
+            return Err(boundary_order_error(
+                "advance",
+                "there is no pending boundary occurrence to defer",
+            ));
+        };
+        if !pending.deferrable {
+            return Err(boundary_not_deferrable_error(pending.declaration_id));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_resume(&self, instance_id: BoundaryInstanceId) -> Result<ResumeKind> {
+        if let Some(pending) = self.pending {
+            if pending.instance_id == instance_id {
+                return Ok(ResumeKind::Inline);
+            }
+        }
+        let index = instance_id.index()?;
+        if self.deferred.get(index).is_some_and(Option::is_some) {
+            if self.at_body_end {
+                return Ok(ResumeKind::Deferred);
+            }
+            return Err(deferred_boundary_requires_body_end_error(instance_id.raw()));
+        }
+        if self.pending.is_none() {
             return Err(boundary_order_error(
                 "resume",
                 "there is no pending boundary occurrence",
             ));
-        };
-        if pending.instance_id != instance_id {
-            return Err(boundary_order_error(
-                "resume",
-                "the supplied instance ID is stale or does not match the pending occurrence",
-            ));
         }
-        Ok(())
+        Err(boundary_order_error(
+            "resume",
+            "the supplied instance ID is stale or does not match the pending occurrence",
+        ))
     }
 
     /// Reject an `Updatable` commit the browser could not retain.
@@ -358,7 +437,7 @@ impl ContinuationVm {
 
     pub(crate) fn validate_update(&self, instance_id: BoundaryInstanceId) -> Result<usize> {
         let index = instance_id.index()?;
-        let Some(mode) = self.committed_modes.get(index) else {
+        let Some(Some(mode)) = self.committed_modes.get(index) else {
             return Err(boundary_order_error(
                 "update",
                 "the target boundary occurrence has not committed",
@@ -376,7 +455,12 @@ impl ContinuationVm {
         mode: BoundaryMode,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
-        self.validate_resume(instance_id)?;
+        if self.validate_resume(instance_id)? != ResumeKind::Inline {
+            return Err(boundary_order_error(
+                "resume",
+                "the supplied instance ID is not the pending cursor boundary",
+            ));
+        }
         let Some(pending) = self.pending.take() else {
             return Err(boundary_order_error(
                 "resume",
@@ -394,8 +478,184 @@ impl ContinuationVm {
             instance_id: pending.instance_id,
             declaration_id: pending.declaration_id,
             mode,
+            deferred: false,
         });
         Ok(())
+    }
+
+    pub(crate) fn take_deferred(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+    ) -> Result<DeferredBoundary> {
+        let index = instance_id.index()?;
+        let Some(deferred) = self.deferred.get_mut(index).and_then(Option::take) else {
+            return Err(boundary_order_error(
+                "resume",
+                "the supplied deferred boundary occurrence is missing or already committed",
+            ));
+        };
+        self.deferred_count = self.deferred_count.saturating_sub(1);
+        Ok(deferred)
+    }
+
+    pub(super) fn take_frames(&mut self) -> SavedFrames {
+        SavedFrames(std::mem::take(&mut self.frames))
+    }
+
+    pub(super) fn restore_frames(&mut self, saved: SavedFrames) {
+        self.frames = saved.0;
+    }
+
+    pub(crate) fn begin_deferred_body(
+        &mut self,
+        target: DeferredBodyTarget,
+        mode: BoundaryMode,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Result<()> {
+        let streaming = streaming_state(context)?;
+        streaming.active_boundary = Some(target.instance_id.raw());
+        streaming.checkpoint_tags.clear();
+        streaming.checkpoint_walk_roots.clear();
+        streaming.checkpoint_seen.fill(0);
+        streaming.checkpoint_needs_expansion = false;
+        self.active = Some(ActiveBoundary {
+            instance_id: target.instance_id,
+            declaration_id: target.declaration_id,
+            mode,
+            deferred: true,
+        });
+        self.frames.clear();
+        self.frames.push(Frame::Fragment(FragmentFrame {
+            slot: target.slot,
+            render_slot: target.render_slot,
+            index: target.body_start_index,
+            best_route: target.best_route,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn record_committed_boundary(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        mode: BoundaryMode,
+    ) -> Result<()> {
+        let index = instance_id.index()?;
+        if self.committed_modes.len() <= index {
+            self.committed_modes.resize(index + 1, None);
+        }
+        if self.committed_modes[index].is_some() {
+            return Err(duplicate_boundary_commit_error(instance_id.raw()));
+        }
+        // Counted only when a checkpoint reaches the client so refused commits
+        // never consume the browser's updatable retention budget.
+        if mode == BoundaryMode::Updatable {
+            self.updatable_count = self.updatable_count.saturating_add(1);
+        }
+        self.committed_modes[index] = Some(mode);
+        Ok(())
+    }
+
+    /// Defer the pending cursor boundary: emit its DPU placeholder (`<?marker>`
+    /// or `<?start>...fallback...<?end>`), park its compact continuation, and
+    /// advance the frame past its inline body.
+    pub(crate) fn defer_pending<'data>(
+        &mut self,
+        handler: &WebUIHandler,
+        protocol: &'data crate::Protocol,
+        context: &mut WebUIProcessContext<'data, '_, '_>,
+    ) -> Result<()> {
+        self.validate_defer()?;
+        if !context.shadow_style_roots.is_empty() {
+            let declaration_id = self.pending.map_or(0, |p| p.declaration_id);
+            return Err(boundary_not_deferrable_error(declaration_id));
+        }
+        let Some(pending) = self.pending.take() else {
+            return Err(boundary_order_error(
+                "advance",
+                "there is no pending boundary occurrence to defer",
+            ));
+        };
+        let Some(Frame::Fragment(mut frame)) = self.frames.pop() else {
+            return Err(HandlerError::Invariant(
+                "pending boundary lost its enclosing fragment frame".to_string(),
+            ));
+        };
+        let list = slot_fragment(protocol, frame.slot)?;
+        let start_index = frame.index.checked_sub(1).ok_or_else(|| {
+            HandlerError::Invariant("pending boundary has invalid start index".to_string())
+        })?;
+        let Some(Fragment::Boundary(start_boundary)) = list
+            .fragments
+            .get(start_index)
+            .and_then(|f| f.fragment.as_ref())
+        else {
+            return Err(HandlerError::Invariant(
+                "pending boundary start marker is missing".to_string(),
+            ));
+        };
+        let end_index = list.fragments[frame.index..]
+            .iter()
+            .position(|f| {
+                matches!(
+                    f.fragment.as_ref(),
+                    Some(Fragment::Boundary(b))
+                        if b.phase() == BoundaryPhase::End
+                            && b.declaration_id == pending.declaration_id
+                )
+            })
+            .map(|offset| frame.index + offset)
+            .ok_or_else(|| {
+                HandlerError::Invariant(
+                    "pending boundary is missing its matching end marker".to_string(),
+                )
+            })?;
+
+        let raw_id = pending.instance_id.raw();
+        if start_boundary.fallback_fragment_id.is_empty() {
+            super::write_id_wrapped(context.writer, "<?marker name=\"wb", raw_id, "\">")?;
+        } else {
+            super::write_id_wrapped(context.writer, "<?start name=\"wb", raw_id, "\">")?;
+            let saved_plugin = context.plugin.take();
+            let render_result = self.render_boundary_free(context, |ctx| {
+                handler.process_fragment_target(None, &start_boundary.fallback_fragment_id, ctx)
+            });
+            context.plugin = saved_plugin;
+            render_result?;
+            context.writer.write("<?end>")?;
+        }
+
+        let index = pending.instance_id.index()?;
+        if self.deferred.len() <= index {
+            self.deferred.resize_with(index + 1, || None);
+        }
+        let route_base = if context.route_base == "/" {
+            None
+        } else {
+            Some(context.route_base.as_ref().into())
+        };
+        let route_children = if context.route_children.is_empty() {
+            Vec::new()
+        } else {
+            context.route_children.as_ref().to_vec()
+        };
+        let style_source_scope = streaming_state(context)?.style_source_scope();
+        self.deferred[index] = Some(DeferredBoundary {
+            target: DeferredBodyTarget {
+                instance_id: pending.instance_id,
+                declaration_id: pending.declaration_id,
+                slot: frame.slot,
+                render_slot: frame.render_slot,
+                body_start_index: frame.index,
+                best_route: frame.best_route.clone(),
+            },
+            local_vars: context.local_vars.clone(),
+            route_base,
+            route_children,
+            style_source_scope,
+        });
+        self.deferred_count = self.deferred_count.saturating_add(1);
+        frame.index = end_index + 1;
+        self.push(Frame::Fragment(frame))
     }
 
     /// Walk the continuation until `goal` is met.
@@ -466,7 +726,7 @@ impl ContinuationVm {
             }
         }
 
-        if self.pending.is_some() || self.active.is_some() {
+        if self.pending.is_some() || self.active.is_some() || self.deferred_count != 0 {
             return Err(HandlerError::Invariant(
                 "pending boundary lost its continuation".to_string(),
             ));
@@ -549,6 +809,18 @@ impl ContinuationVm {
             match fragment.fragment.as_ref() {
                 Some(Fragment::Raw(raw)) => context.writer.write(&raw.value)?,
                 Some(Fragment::Signal(signal)) => {
+                    if self.deferred_count > 0
+                        && structural_signal_value(signal) == Some("body_end")
+                    {
+                        self.pause_at_body_end(context)?;
+                        frame.index = index;
+                        self.push(Frame::Fragment(frame))?;
+                        self.at_body_end = true;
+                        return Ok(Some(StreamStatus {
+                            boundary: None,
+                            done: false,
+                        }));
+                    }
                     self.process_signal(signal, handler, context)?;
                 }
                 Some(Fragment::Attribute(attribute)) => {
@@ -1059,18 +1331,55 @@ impl ContinuationVm {
                 Arc::from(boundary.name.as_str()),
             ),
         };
+        let deferrable = boundary.deferrable && context.shadow_style_roots.is_empty();
         let descriptor = BoundaryDescriptor {
             instance_id,
             declaration_id: boundary.declaration_id,
             owner,
             name,
             key,
+            deferrable,
         };
         self.pending = Some(PendingBoundary {
             instance_id,
             declaration_id: boundary.declaration_id,
+            deferrable,
         });
         Ok(descriptor)
+    }
+
+    fn pause_at_body_end(&self, context: &mut WebUIProcessContext<'_, '_, '_>) -> Result<()> {
+        super::state::require_streaming_head_start(context, "body_end")?;
+        if context
+            .streaming
+            .as_ref()
+            .is_some_and(|streaming| streaming.active_boundary.is_some())
+        {
+            return Err(super::streaming_boundary_error(
+                "body_end",
+                "body ended while a boundary body was still rendering",
+            ));
+        }
+        if !self.open_spans.is_empty() {
+            return Err(malformed_span_signal_error(
+                "component span",
+                "body ended before every component span closed",
+            ));
+        }
+        if !context
+            .streaming
+            .as_ref()
+            .is_some_and(|streaming| streaming.body_inject_emitted)
+        {
+            if let Some(html) = context.body_inject {
+                context.writer.write(html)?;
+            }
+            if let Some(html) = context.state_inject.body_end {
+                context.writer.write(html)?;
+            }
+            streaming_state(context)?.body_inject_emitted = true;
+        }
+        Ok(())
     }
 
     fn evaluate_boundary_key(
@@ -1121,6 +1430,12 @@ impl ContinuationVm {
                 "the active boundary occurrence changed before its body completed",
             ));
         }
+        if active.deferred {
+            // The outer deferred-commit step hoists preloads, decides whether
+            // the boundary is scriptless, wraps `<template for="wb{id}">`, and
+            // emits any checkpoint record onto the real transport writer.
+            return Ok(());
+        }
         let light_virtual_css = context.virtual_ssr.take_light_style_rules();
         crate::virtual_ssr::write_virtual_ssr_style_tag(
             context.writer,
@@ -1136,24 +1451,13 @@ impl ContinuationVm {
                 declaration_id: active.declaration_id,
                 enclosing_span_instance_id,
                 updatable: active.mode == BoundaryMode::Updatable,
+                deferred: false,
             },
             context,
         )?;
         increment_streaming_record_sequence("boundary", streaming_state(context)?)?;
         streaming_state(context)?.active_boundary = None;
-        let expected = self.committed_modes.len();
-        if active.instance_id.index()? != expected {
-            return Err(HandlerError::Invariant(
-                "committed boundary IDs are not gapless".to_string(),
-            ));
-        }
-        // Counted here, not at resume: only an occurrence whose checkpoint
-        // actually reached the client consumes the browser's retention budget.
-        if active.mode == BoundaryMode::Updatable {
-            self.updatable_count = self.updatable_count.saturating_add(1);
-        }
-        self.committed_modes.push(active.mode);
-        Ok(())
+        self.record_committed_boundary(active.instance_id, active.mode)
     }
 
     fn start_span(
@@ -1570,6 +1874,9 @@ impl ContinuationVm {
                 if let Some(key) = boundary.key.as_deref() {
                     insert_top_level_key(keys, boundary_key_path(key));
                 }
+                if !boundary.fallback_fragment_id.is_empty() {
+                    pending.push(&boundary.fallback_fragment_id);
+                }
             }
             Some(Fragment::Route(route)) => {
                 return collect_route_keys(route, protocol, keys, pending, requires_full_state);
@@ -1870,14 +2177,16 @@ mod tests {
                 "for-1".to_string(),
                 FragmentList {
                     fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::Boundary(WebUIFragmentBoundary {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUIFragmentBoundary {
                             declaration_id: 0,
                             owner_fragment_id: "index.html".to_string(),
                             name: "row".to_string(),
                             key: None,
                             may_repeat: false,
                             phase: BoundaryPhase::Start as i32,
-                        })),
+                            fallback_fragment_id: String::new(),
+                            deferrable: false,
+                        }))),
                     }],
                     contains_boundary: true,
                 },

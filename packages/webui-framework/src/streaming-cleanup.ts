@@ -41,23 +41,20 @@ type BoundaryAbandonable = Element & {
 
 /** Clear both coordinator and element-owned streaming state from one root. */
 export function abandonDeferredElement(el: Element): void {
-  const marked = hasStreamingAttribute(el);
+  let marked = false;
   try {
-    if (!marked) return;
+    marked = hasStreamingAttribute(el);
   } catch {
     removeStreamingAttributes(el);
     return;
   }
+  if (!marked) return;
   try {
-    const hook = (el as BoundaryAbandonable)[
-      STREAMING_BOUNDARY_ABANDON
-    ];
+    const hook = (el as BoundaryAbandonable)[STREAMING_BOUNDARY_ABANDON];
     if (typeof hook === 'function') hook.call(el);
   } catch (error) {
     console.error(
-      `[WebUI] streaming: abandon failed for <${
-        el.tagName?.toLowerCase?.() ?? '?'
-      }>: ${streamingErrorMessage(error)}`,
+      `[WebUI] streaming: abandon failed for <${el.tagName?.toLowerCase?.() ?? '?'}>: ${streamingErrorMessage(error)}`,
     );
   } finally {
     removeStreamingAttributes(el);
@@ -65,10 +62,7 @@ export function abandonDeferredElement(el: Element): void {
 }
 
 function hasStreamingAttribute(el: Element): boolean {
-  for (let i = 0; i < STREAMING_ROOT_ATTRS.length; i++) {
-    if (el.hasAttribute(STREAMING_ROOT_ATTRS[i])) return true;
-  }
-  return false;
+  return STREAMING_ROOT_ATTRS.some((attr) => el.hasAttribute(attr));
 }
 
 /** Strip every compiler-owned streaming marker from one finished root. */

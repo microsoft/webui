@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Hybrid DPU out-of-order streaming</title>
+</head>
+<body>
+  <h1>Hybrid DPU Shell</h1>
+  <section data-testid="slot-0">
+    <boundary name="slow-parent">
+      <fallback><div data-testid="fb-0">Loading parent: {{shellLabel}}</div></fallback>
+      <test-stream-parent></test-stream-parent>
+    </boundary>
+  </section>
+  <section data-testid="slot-1">
+    <boundary name="scriptless-note">
+      <fallback><span data-testid="fb-1">Loading note...</span></fallback>
+      <article data-testid="note-body"><p>{{noteText}}</p></article>
+    </boundary>
+  </section>
+  <section data-testid="slot-2">
+    <boundary name="fast-counter">
+      <test-stream-counter label="{{counterLabel}}"></test-stream-counter>
+    </boundary>
+  </section>
+  <footer data-testid="shell-footer">Shell painted immediately</footer>
+</body>
+</html>

@@ -108,17 +108,13 @@ function resolveMarkerRange(
   if (end) {
     const start = findStartMarkerBefore(end, instanceId, startPrefix);
     if (!start) {
-      return {
-        ok: false,
-        reason: `missing start marker for ${kind} ${instanceId}`,
-        truncated: false,
-      };
+      return { ok: false, reason: `missing ${kind} ${instanceId} start`, truncated: false };
     }
     return { ok: true, range: { start, end } };
   }
   return {
     ok: false,
-    reason: `missing end marker for ${kind} ${instanceId}`,
+    reason: `missing ${kind} ${instanceId} end`,
     truncated: true,
     start: findStartMarkerBefore(scriptEl, instanceId, startPrefix),
   };
@@ -129,9 +125,7 @@ export function markerlessRecordViolation(
   scriptEl: Element,
   kind: string,
 ): string | null {
-  return previousRangeEndMarker(scriptEl)
-    ? `${kind} record must be markerless`
-    : null;
+  return previousRangeEndMarker(scriptEl) ? `${kind} must be markerless` : null;
 }
 
 export function findBoundaryScript(sentinel: Element): Element | null {

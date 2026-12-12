@@ -962,15 +962,17 @@ components become interactive.
 | Member | Description |
 |--------|-------------|
 | `start(state)` | Return `{ bytes, done, boundary? }` through the first occurrence or terminal; accepts an object, JSON string, UTF-8 bytes, or `PreparedState` |
-| `resume(instanceId, state, mode?)` | Return only the pending occurrence's bytes through its checkpoint; accepts an object, JSON string, UTF-8 bytes, or `PreparedState` |
-| `resumeCurrent(instanceId, mode?)` | Commit the pending occurrence against the session's retained state without supplying a new state payload |
-| `advance()` | Return following parent bytes through the next occurrence or terminal |
+| `resume(instanceId, state, mode?)` | Return only the targeted occurrence's bytes (inline in-order or out-of-order `<template for>` patch); accepts an object, JSON string, UTF-8 bytes, or `PreparedState` |
+| `resumeCurrent(instanceId, mode?)` | Commit the pending or deferred occurrence against the session's retained state without supplying a new state payload |
+| `advance()` | Return following parent bytes after a committed occurrence, defer a pending `deferrable` occurrence with its placeholder and flush onward, or emit terminal once all deferred occurrences have resumed |
+| `deferredCount()` | Return the number of deferred occurrences still awaiting `resume()` or `resumeCurrent()` |
 | `update(instanceId, patch)` | Return projected state bytes for a committed updatable occurrence |
 
-A descriptor contains `instanceId`, `declarationId`, `owner`, `name`, and an
+A descriptor contains `instanceId`, `declarationId`, `owner`, `name`, `deferrable`, and an
 optional string or numeric `key`. Use those fields to load state, then pass
-`instanceId` back to `resume`. A descriptor means call `resume`; no descriptor
-with `done: false` means call `advance`; `done: true` means complete.
+`instanceId` back to `resume` / `resumeCurrent` (inline in order), or call
+`advance()` while `boundary.deferrable` is `true` to defer the occurrence and
+resolve it out of order once the shell reaches `body_end`.
 
 Write and flush the boundary-only `resume` result before waiting for more data.
 `advance` carries the following parent content; the final step includes the

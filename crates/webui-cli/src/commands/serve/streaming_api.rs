@@ -1233,6 +1233,7 @@ mod tests {
             owner: Arc::from("feed-list"),
             name: Arc::from("row"),
             key: Some(BoundaryKey::Number(7.into())),
+            deferrable: false,
         };
         let mut matching = target("feed-list", "row");
         matching.key = Some(ApiBoundaryKey::Number(7.into()));
@@ -1446,6 +1447,7 @@ mod tests {
             owner: Arc::from("row-list"),
             name: Arc::from("row"),
             key: None,
+            deferrable: false,
         };
         let committed = vec![
             CommittedBoundary {

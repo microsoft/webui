@@ -12,13 +12,15 @@ use webui_state::StateRef;
 #[cfg(feature = "streaming-tape")]
 use webui_state::{JsonTape, OwnedJsonTape};
 
-use super::error::{boundary_order_error, state_update_type_error};
+use super::error::{
+    boundary_order_error, state_update_type_error, unresolved_deferred_boundaries_error,
+};
 use super::snapshot::SessionState;
 use super::state::{
     increment_state_revision, increment_streaming_record_sequence, StreamingProgress,
     StreamingRenderState,
 };
-use super::vm::{ContinuationStatePlan, ContinuationVm, StepGoal};
+use super::vm::{ContinuationStatePlan, ContinuationVm, ResumeKind, StepGoal};
 use super::StreamingSink;
 use crate::plugin::HandlerPlugin;
 use crate::route_handler::Protocol;
@@ -187,6 +189,10 @@ pub struct BoundaryDescriptor {
     pub name: Arc<str>,
     /// Evaluated repeat key, when authored.
     pub key: Option<BoundaryKey>,
+    /// True when this occurrence sits in a Document TreeScope HTML parent and
+    /// may be deferred out of order via `advance()` and later resolved with
+    /// `resume()` / `resume_current()`.
+    pub deferrable: bool,
 }
 
 /// Whether a committed occurrence may receive later state updates.
@@ -374,6 +380,12 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         self.core.done
     }
 
+    /// Number of deferred boundary occurrences still waiting for `resume()` / `resume_current()`.
+    #[must_use]
+    pub fn deferred_count(&self) -> usize {
+        self.core.vm.deferred_count()
+    }
+
     /// Split the response into its continuation and one call's borrowed
     /// runtime, so every entry point shares the same wiring.
     fn parts(&mut self) -> (&mut SessionCore, SessionCall<'_, '_>) {
@@ -425,8 +437,16 @@ pub(crate) struct SessionCore {
     reachable_components: Option<Vec<String>>,
     streaming: Option<StreamingProgress>,
     json_scratch: Vec<u8>,
+    deferred_scratch: Option<Box<DeferredScratch>>,
     scope_pool: Vec<crate::ScopeMap>,
     virtual_ssr: crate::virtual_ssr::VirtualSsrState,
+}
+
+#[derive(Default)]
+struct DeferredScratch {
+    body: String,
+    hoisted_links: String,
+    hoisted_omitted: Vec<std::ops::Range<usize>>,
 }
 
 pub(crate) struct SessionCall<'call, 'data> {
@@ -473,6 +493,7 @@ impl SessionCore {
                 protocol.check_streaming_root_openings(),
             )),
             json_scratch: Vec::new(),
+            deferred_scratch: None,
             scope_pool: Vec::new(),
             virtual_ssr: crate::virtual_ssr::VirtualSsrState::default(),
         })
@@ -526,13 +547,18 @@ impl SessionCore {
         mode: BoundaryMode,
     ) -> Result<StreamStatus> {
         self.require_resumable()?;
-        self.vm.validate_resume(instance_id)?;
+        let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
         let changed = self
             .frozen_state
             .overlay(state, &self.state_plan, self.route_callback)?;
         self.record_state_change(changed)?;
-        self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
+        match kind {
+            ResumeKind::Inline => {
+                self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
+            }
+            ResumeKind::Deferred => self.run_deferred_resume(call, instance_id, mode),
+        }
     }
 
     #[cfg(feature = "streaming-tape")]
@@ -547,14 +573,43 @@ impl SessionCore {
         mode: BoundaryMode,
     ) -> Result<StreamStatus> {
         self.require_resumable()?;
-        self.vm.validate_resume(instance_id)?;
+        let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
-        self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
+        match kind {
+            ResumeKind::Inline => {
+                self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
+            }
+            ResumeKind::Deferred => self.run_deferred_resume(call, instance_id, mode),
+        }
     }
 
     pub(crate) fn advance(&mut self, call: SessionCall<'_, '_>) -> Result<StreamStatus> {
-        self.require_advanceable()?;
-        self.run_step(call, StepGoal::NextBoundary, None)
+        self.require_usable("advance")?;
+        self.require_started("advance")?;
+        if self.done {
+            return Err(boundary_order_error(
+                "advance",
+                "the streaming response has already completed",
+            ));
+        }
+        if self.awaiting_advance {
+            return self.run_step(call, StepGoal::NextBoundary, None);
+        }
+        if self.vm.has_pending() {
+            self.vm.validate_defer()?;
+            return self.run_defer_step(call);
+        }
+        if self.vm.is_at_body_end() {
+            let remaining = self.vm.deferred_count();
+            if remaining > 0 {
+                return Err(unresolved_deferred_boundaries_error(remaining));
+            }
+            return self.run_step(call, StepGoal::NextBoundary, None);
+        }
+        Err(boundary_order_error(
+            "advance",
+            "there is no committed or pending boundary to advance past",
+        ))
     }
 
     /// Render a one-shot streaming response in one prepared process context.
@@ -698,6 +753,182 @@ impl SessionCore {
                 Err(error)
             }
         }
+    }
+
+    #[inline(never)]
+    fn run_defer_step(&mut self, call: SessionCall<'_, '_>) -> Result<StreamStatus> {
+        let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
+        let handler = call.handler;
+        let protocol = call.protocol;
+        let result = {
+            let view = state.view();
+            self.with_context(
+                call,
+                view.as_state_ref(),
+                view.as_json_value(),
+                |vm, context| {
+                    vm.defer_pending(handler, protocol, context)?;
+                    let status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+                    if !status.done {
+                        context.writer.stream_flush()?;
+                    }
+                    Ok(status)
+                },
+            )
+        };
+        match result {
+            Ok(status) => {
+                if status.done && !self.shadow_style_roots.is_empty() {
+                    self.failed = true;
+                    return Err(HandlerError::Invariant(
+                        "a Shadow CSS tree escaped its component instance".to_string(),
+                    ));
+                }
+                if !status.done {
+                    self.frozen_state = state;
+                }
+                self.done = status.done;
+                self.awaiting_advance = false;
+                Ok(status)
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_deferred_resume(
+        &mut self,
+        call: SessionCall<'_, '_>,
+        instance_id: BoundaryInstanceId,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
+        let deferred = self.vm.take_deferred(instance_id)?;
+        let declaration_id = deferred.target.declaration_id;
+        let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
+        let mut scratch = self.deferred_scratch.take().unwrap_or_default();
+        scratch.body.clear();
+        scratch.hoisted_links.clear();
+        scratch.hoisted_omitted.clear();
+
+        let SessionCall {
+            handler,
+            protocol,
+            options,
+            writer: real_writer,
+        } = call;
+
+        let commit_result = {
+            let view = state.view();
+            let state_ref = view.as_state_ref();
+            let root_json = view.as_json_value();
+            let render_result = {
+                let mut body_writer = DeferredBodyWriter {
+                    out: &mut scratch.body,
+                };
+                let body_call = SessionCall {
+                    handler,
+                    protocol,
+                    options,
+                    writer: &mut body_writer,
+                };
+                self.render_deferred_body_into(body_call, deferred, mode, (state_ref, root_json))
+            };
+            render_result.and_then(|()| {
+                let emit_call = SessionCall {
+                    handler,
+                    protocol,
+                    options,
+                    writer: real_writer,
+                };
+                self.with_context(emit_call, state_ref, root_json, |vm, context| {
+                    emit_deferred_patch(
+                        vm,
+                        context,
+                        DeferredPatchArgs {
+                            handler,
+                            instance_id,
+                            declaration_id,
+                            mode,
+                            body: &scratch.body,
+                        },
+                        (&mut scratch.hoisted_links, &mut scratch.hoisted_omitted),
+                    )
+                })
+            })
+        };
+
+        scratch.body.clear();
+        scratch.hoisted_links.clear();
+        scratch.hoisted_omitted.clear();
+        self.deferred_scratch = Some(scratch);
+
+        match commit_result {
+            Ok(()) => {
+                self.frozen_state = state;
+                self.awaiting_advance = false;
+                Ok(StreamStatus {
+                    boundary: None,
+                    done: false,
+                })
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn render_deferred_body_into<'data, 'state>(
+        &mut self,
+        body_call: SessionCall<'_, 'data>,
+        deferred: super::vm::DeferredBoundary,
+        mode: BoundaryMode,
+        state: (StateRef<'state>, Option<&'state Value>),
+    ) -> Result<()> {
+        let (state_ref, root_json) = state;
+        let handler = body_call.handler;
+        let protocol = body_call.protocol;
+        let saved_frames = self.vm.take_frames();
+        let saved_local_vars = std::mem::replace(&mut self.local_vars, deferred.local_vars);
+        let saved_route_base = std::mem::replace(
+            &mut self.route_base,
+            deferred.route_base.as_deref().map(str::to_owned),
+        );
+        let saved_route_children = std::mem::replace(
+            &mut self.route_children,
+            Cow::Owned(deferred.route_children),
+        );
+        let mut saved_style_scope = true;
+        let style_source_scope = deferred.style_source_scope;
+        let target = deferred.target;
+
+        let result = self.with_context(body_call, state_ref, root_json, |vm, context| {
+            let streaming = super::streaming_state(context)?;
+            saved_style_scope = streaming.style_source_scope();
+            streaming.restore_style_source_scope(style_source_scope);
+            vm.begin_deferred_body(target, mode, context)?;
+            let step = vm.advance(StepGoal::CommitBoundary, handler, protocol, context)?;
+            if step.done || step.boundary.is_some() {
+                return Err(HandlerError::Invariant(
+                    "deferred boundary body did not stop at its end marker".to_string(),
+                ));
+            }
+            Ok(())
+        });
+
+        self.vm.restore_frames(saved_frames);
+        let used_locals = std::mem::replace(&mut self.local_vars, saved_local_vars);
+        crate::recycle_scope_map(&mut self.scope_pool, used_locals);
+        self.route_base = saved_route_base;
+        self.route_children = saved_route_children;
+        if let Some(progress) = self.streaming.as_mut() {
+            progress.restore_style_source_scope(saved_style_scope);
+        }
+        result
     }
 
     fn record_state_change(&mut self, changed: bool) -> Result<()> {
@@ -856,26 +1087,102 @@ impl SessionCore {
         }
         Ok(())
     }
+}
 
-    /// Reject an `advance` that is out of order without writing a byte.
-    fn require_advanceable(&self) -> Result<()> {
-        self.require_usable("advance")?;
-        self.require_started("advance")?;
-        if self.done {
-            return Err(boundary_order_error(
-                "advance",
-                "the streaming response has already completed",
-            ));
-        }
-        if !self.awaiting_advance {
-            return Err(boundary_order_error(
-                "advance",
-                "there is no committed boundary to advance past; resume the pending occurrence \
-                 first",
-            ));
-        }
+struct DeferredBodyWriter<'a> {
+    out: &'a mut String,
+}
+
+impl ResponseWriter for DeferredBodyWriter<'_> {
+    fn write(&mut self, content: &str) -> Result<()> {
+        self.out.push_str(content);
         Ok(())
     }
+
+    crate::string_response_writer_methods!(out);
+
+    fn end(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct DeferredPatchArgs<'a> {
+    handler: &'a WebUIHandler,
+    instance_id: BoundaryInstanceId,
+    declaration_id: u32,
+    mode: BoundaryMode,
+    body: &'a str,
+}
+
+#[inline(never)]
+fn emit_deferred_patch(
+    vm: &mut ContinuationVm,
+    context: &mut WebUIProcessContext<'_, '_, '_>,
+    args: DeferredPatchArgs<'_>,
+    scratch: (&mut String, &mut Vec<std::ops::Range<usize>>),
+) -> Result<()> {
+    let (hoisted_links, omitted_ranges) = scratch;
+    super::preload_hoist::extract_hoisted_links(
+        args.body,
+        context.nonce,
+        hoisted_links,
+        omitted_ranges,
+    );
+    let light_virtual_css = context.virtual_ssr.take_light_style_rules();
+    let has_virtual_seeds = context.virtual_ssr.has_seeds();
+    let scriptless = args.mode == BoundaryMode::Final
+        && super::streaming_state(context)?.checkpoint_tags.is_empty()
+        && !has_virtual_seeds
+        && light_virtual_css.is_empty();
+
+    if !hoisted_links.is_empty() {
+        context.writer.write(hoisted_links)?;
+    }
+    super::write_id_wrapped(
+        context.writer,
+        "<template for=\"wb",
+        args.instance_id.raw(),
+        "\">",
+    )?;
+    if scriptless {
+        super::preload_hoist::write_body_excluding_ranges(
+            context.writer,
+            args.body,
+            omitted_ranges,
+        )?;
+        context.writer.write("</template>")?;
+        let streaming = super::streaming_state(context)?;
+        streaming.inline_style_sources.clear();
+        streaming.active_boundary = None;
+        super::flush_streaming_transport(context)?;
+    } else {
+        super::write_range_marker(context.writer, "<!--wb:", args.instance_id.raw())?;
+        super::preload_hoist::write_body_excluding_ranges(
+            context.writer,
+            args.body,
+            omitted_ranges,
+        )?;
+        crate::virtual_ssr::write_virtual_ssr_style_tag(
+            context.writer,
+            context.nonce,
+            false,
+            &light_virtual_css,
+        )?;
+        super::write_range_marker(context.writer, "<!--/wb:", args.instance_id.raw())?;
+        args.handler.emit_streaming_range_record(
+            super::checkpoint::RangeRecord::Boundary {
+                instance_id: args.instance_id.raw(),
+                declaration_id: args.declaration_id,
+                enclosing_span_instance_id: None,
+                updatable: args.mode == BoundaryMode::Updatable,
+                deferred: true,
+            },
+            context,
+        )?;
+        increment_streaming_record_sequence("boundary", super::streaming_state(context)?)?;
+        super::streaming_state(context)?.active_boundary = None;
+    }
+    vm.record_committed_boundary(args.instance_id, args.mode)
 }
 
 #[cold]

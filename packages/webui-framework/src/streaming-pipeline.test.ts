@@ -919,18 +919,88 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__isHaltedForTests(), false);
   });
 
-  test('rejects a gap in runtime BoundaryInstanceId occurrence order', async () => {
+  test('commits boundaries out of order with stateRef deltas and rejects duplicates or out-of-range IDs', async () => {
+    const buildTargetBoundary = (
+      sequence: number,
+      target: number,
+      roots: FakeElement[],
+      bootstrap: object,
+    ): BuiltBoundary => {
+      markStreamedRoots(roots);
+      const start = comment(`wb:${target}`);
+      const end = comment(`/wb:${target}`);
+      const scriptEl = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([
+          sequence,
+          0,
+          target,
+          currentCheckpointPayload({ declarationId: target, ...bootstrap }),
+        ]),
+      });
+      const sentinel = element('webui-hydrate');
+      const root = body();
+      link(root, [start, ...roots, end, scriptEl, sentinel]);
+      return { root, sentinel, scriptEl, startMarker: start, endMarker: end, roots };
+    };
+
+    const activated: Array<{ id: string; state: Record<string, unknown> | undefined }> = [];
+    const root1 = element('ooo-boundary-root', {
+      hook(state) {
+        activated.push({ id: 'b1', state });
+      },
+    });
+    const root0 = element('ooo-boundary-root', {
+      hook(state) {
+        activated.push({ id: 'b0', state });
+      },
+    });
+    predefine('ooo-boundary-root');
+
+    // Boundary 1 arrives FIRST (sequence 0), then boundary 0 arrives SECOND (sequence 1) with stateRef: 0.
+    const b1 = buildUpdatableBoundary(0, 1, [root1], {
+      declarationId: 1,
+      state: { shared: 'yes', one: 1 },
+    });
+    const b0 = buildTargetBoundary(1, 0, [root0], {
+      declarationId: 0,
+      stateRef: 0,
+      stateDelta: { zero: 0 },
+    });
+    enqueue(b1.sentinel);
+    enqueue(b0.sentinel);
+    await flush();
+
+    assert.equal(__isHaltedForTests(), false);
+    assert.deepEqual(activated, [
+      { id: 'b1', state: { shared: 'yes', one: 1 } },
+      { id: 'b0', state: { shared: 'yes', one: 1, zero: 0 } },
+    ]);
+
+    // Duplicate boundary ID (target 1 again at sequence 2) must fail closed.
     const previousError = console.error;
     console.error = () => {};
     try {
-      const root = element('gap-boundary-root', { hook() {} });
-      predefine('gap-boundary-root');
-      const boundary = buildUpdatableBoundary(
-        0,
-        1,
-        [root],
-        { declarationId: 4 },
-      );
+      const dupRoot = element('ooo-boundary-root', { hook() {} });
+      const dup = buildTargetBoundary(2, 1, [dupRoot], { declarationId: 1 });
+      enqueue(dup.sentinel);
+      await flush();
+
+      assert.equal(__isHaltedForTests(), true);
+      assertScaffoldCleaned(dup);
+      assert.equal(hasStreamingAttrs(dupRoot), false);
+    } finally {
+      console.error = previousError;
+    }
+  });
+
+  test('rejects out-of-range runtime BoundaryInstanceId', async () => {
+    const previousError = console.error;
+    console.error = () => {};
+    try {
+      const root = element('oor-boundary-root', { hook() {} });
+      predefine('oor-boundary-root');
+      const boundary = buildUpdatableBoundary(0, 512, [root], { declarationId: 4 });
 
       enqueue(boundary.sentinel);
       await flush();

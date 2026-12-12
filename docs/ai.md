@@ -1240,13 +1240,20 @@ Follow these `ElementInternals` rules in WebUI components:
 ### Progressive streaming hydration
 
 Streaming is an opt-in host integration, not required for ordinary SSR.
-`<boundary>` declares a named checkpoint; boundaries cannot nest or occur
-inside repeats. Never author generated `<webui-hydrate>` elements or construct
-browser streaming records yourself.
+`<boundary>` declares a named checkpoint; boundaries cannot nest, occur inside
+repeats, or sit inside `<svg>` / `<math>`. Add an optional direct `<fallback>`
+child (or boolean `defer`) on Document Light DOM boundaries to defer slow
+regions via `advance()` and resolve them in any completion order via
+`resume()` / `resume_current()` (`resumeCurrent()`), while still allowing fast
+boundaries to stream inline in order in the same response. Out-of-order
+deferral uses native HTML `<template for>` on Chrome/Edge 150+ and an automatic
+lazy fallback in `@microsoft/webui-framework/streaming.js` on Firefox/Safari.
+Never author generated `<webui-hydrate>` elements or construct browser
+streaming records yourself.
 
 Before adding streaming, read the
-[`<boundary>` reference](/learn/directives/boundary) for placement and keys,
-and [progressive streaming hydration](/build/hydration#progressive-streaming-hydration)
+[`<boundary>` reference](/learn/directives/boundary) for placement, `<fallback>`,
+and keys, and [progressive streaming hydration](/build/hydration#progressive-streaming-hydration)
 for the browser coordinator and host lifecycle. The host must honor ordering,
 backpressure, and cancellation; bytes already streamed cannot be rewound.
 

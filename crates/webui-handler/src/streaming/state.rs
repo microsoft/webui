@@ -68,6 +68,7 @@ pub(crate) struct StreamingRenderState<'data> {
     /// Reusable `current - prior` projection scratch.
     pub(super) state_delta_key_ids: Vec<u32>,
     pub(super) bootstrap_sent: bool,
+    pub(super) body_inject_emitted: bool,
     pub(super) body_ended: bool,
     pub(super) inventory: Vec<u8>,
     pub(super) inventory_delta: Vec<u8>,
@@ -137,6 +138,7 @@ pub(crate) struct StreamingProgress {
     pub(super) last_state_key_ids: Vec<u32>,
     pub(super) state_delta_key_ids: Vec<u32>,
     pub(super) bootstrap_sent: bool,
+    pub(super) body_inject_emitted: bool,
     pub(super) body_ended: bool,
     pub(super) inventory: Vec<u8>,
     pub(super) inventory_delta: Vec<u8>,
@@ -180,6 +182,7 @@ impl StreamingProgress {
             last_state_key_ids: Vec::new(),
             state_delta_key_ids: Vec::new(),
             bootstrap_sent: false,
+            body_inject_emitted: false,
             body_ended: false,
             inventory: vec![0; inventory_bytes],
             inventory_delta: vec![0; inventory_bytes],
@@ -197,6 +200,11 @@ impl StreamingProgress {
             reachability_stack: Vec::new(),
             update_plans: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(super) fn restore_style_source_scope(&mut self, previous: bool) {
+        self.style_source_scope = previous;
     }
 }
 
@@ -229,6 +237,7 @@ impl<'data> StreamingRenderState<'data> {
             last_state_key_ids: progress.last_state_key_ids,
             state_delta_key_ids: progress.state_delta_key_ids,
             bootstrap_sent: progress.bootstrap_sent,
+            body_inject_emitted: progress.body_inject_emitted,
             body_ended: progress.body_ended,
             inventory: progress.inventory,
             inventory_delta: progress.inventory_delta,
@@ -265,6 +274,7 @@ impl<'data> StreamingRenderState<'data> {
             last_state_key_ids: self.last_state_key_ids,
             state_delta_key_ids: self.state_delta_key_ids,
             bootstrap_sent: self.bootstrap_sent,
+            body_inject_emitted: self.body_inject_emitted,
             body_ended: self.body_ended,
             inventory: self.inventory,
             inventory_delta: self.inventory_delta,
@@ -321,6 +331,12 @@ impl<'data> StreamingRenderState<'data> {
     #[inline]
     pub(crate) fn restore_style_source_scope(&mut self, previous: bool) {
         self.style_source_scope = previous;
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn style_source_scope(&self) -> bool {
+        self.style_source_scope
     }
 
     #[inline]

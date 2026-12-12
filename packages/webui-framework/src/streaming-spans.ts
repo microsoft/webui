@@ -46,22 +46,19 @@ let nextExpectedSpanInstanceId = 0;
  * integer, so both discovery walks share one attribute read and one parse.
  */
 function spanIdOf(element: Element): number {
-  if (typeof element.hasAttribute !== 'function') return NOT_A_SPAN_HOST;
-  if (!element.hasAttribute(STREAMING_SPAN_HOST_ATTR)) return NOT_A_SPAN_HOST;
-  const raw = element.getAttribute(STREAMING_SPAN_HOST_ATTR);
-  if (raw === null || raw.length === 0) return INVALID_SPAN_ID;
-  let value = 0;
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i) - 48;
-    if (code < 0 || code > 9) return INVALID_SPAN_ID;
-    value = value * 10 + code;
-    if (!Number.isSafeInteger(value)) return INVALID_SPAN_ID;
-  }
-  return String(value) === raw ? value : INVALID_SPAN_ID;
+  const raw = typeof element.getAttribute === 'function'
+    ? element.getAttribute(STREAMING_SPAN_HOST_ATTR)
+    : null;
+  if (raw === null) return NOT_A_SPAN_HOST;
+  if (raw.length === 0) return INVALID_SPAN_ID;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 && String(value) === raw
+    ? value
+    : INVALID_SPAN_ID;
 }
 
 function invalidSpanAttrReason(): string {
-  return `invalid ${STREAMING_SPAN_HOST_ATTR} value`;
+  return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
 }
 
 /**
@@ -101,7 +98,7 @@ export function registerEnclosingSpans(
     if (id !== NOT_A_SPAN_HOST) {
       if (hostScratch.length >= MAX_SPAN_NESTING) {
         clearScratch();
-        return `runtime component span nesting exceeds ${MAX_SPAN_NESTING}`;
+        return `span nesting exceeds ${MAX_SPAN_NESTING}`;
       }
       if (id === INVALID_SPAN_ID) {
         clearScratch();
@@ -109,7 +106,7 @@ export function registerEnclosingSpans(
       }
       if (firstSpan && id !== enclosingSpanInstanceId) {
         clearScratch();
-        return `boundary declares enclosing span ${enclosingSpanInstanceId}, but its nearest spanning ancestor is ${id}`;
+        return `enclosing span ${enclosingSpanInstanceId} mismatch (${id})`;
       }
       firstSpan = false;
       hostScratch.push(element as Element);
@@ -120,11 +117,11 @@ export function registerEnclosingSpans(
 
   if (firstSpan) {
     clearScratch();
-    return `boundary declares enclosing span ${enclosingSpanInstanceId}, but no spanning ancestor was found`;
+    return `missing enclosing span ${enclosingSpanInstanceId}`;
   }
   if (current) {
     clearScratch();
-    return `spanning ancestor walk exceeds ${MAX_MARKER_SCAN_NODES} nodes`;
+    return `span ancestor walk exceeds ${MAX_MARKER_SCAN_NODES}`;
   }
 
   for (let i = hostScratch.length - 1; i >= 0; i--) {
@@ -151,22 +148,20 @@ function registerSpan(
   if (existing) {
     return existing.host === host && existing.parentId === parentId
       ? null
-      : `span instance ${id} is already open for another ancestry`;
+      : `span ${id} ancestry mismatch`;
   }
   if (id !== nextExpectedSpanInstanceId) {
-    return `expected span instance ${nextExpectedSpanInstanceId}, received ${id}`;
+    return `expected span ${nextExpectedSpanInstanceId}, got ${id}`;
   }
   const marker = host.previousSibling;
   if (
     marker?.nodeType !== 8 /* COMMENT_NODE */ ||
     (marker as Comment).data !== `${SPAN_START_PREFIX}${id}`
   ) {
-    return `missing root-local start marker for span ${id}`;
+    return `missing start marker for span ${id}`;
   }
   const parent = parentId === undefined ? undefined : openSpans.get(parentId);
-  if (parentId !== undefined && !parent) {
-    return `parent span ${parentId} is not open`;
-  }
+  if (parentId !== undefined && !parent) return `parent span ${parentId} not open`;
 
   openSpans.set(id, {
     host,
@@ -200,39 +195,33 @@ export function prepareSpanCompletion(
   let hops = 0;
   while (node && node !== end) {
     if (hops >= MAX_MARKER_SCAN_NODES) {
-      return `span ${id} host lookup exceeds ${MAX_MARKER_SCAN_NODES} nodes`;
+      return `span ${id} scan exceeds ${MAX_MARKER_SCAN_NODES}`;
     }
     hops++;
     if (node.nodeType === 1 /* ELEMENT_NODE */) {
       const hostId = spanIdOf(node as Element);
       if (hostId === INVALID_SPAN_ID) return invalidSpanAttrReason();
       if (hostId !== NOT_A_SPAN_HOST) {
-        if (hostId !== id) {
-          return `span completion targets span ${id}, but its host declares span ${hostId}`;
-        }
+        if (hostId !== id) return `span ${id} host mismatch (${hostId})`;
         host = node as Element;
         break;
       }
     }
     node = node.nextSibling;
   }
-  if (!host) {
-    return `span completion targets span ${id}, but no spanning host was found inside its markers`;
-  }
+  if (!host) return `missing host for span ${id}`;
 
   if (!openSpans.has(id)) {
     const error = registerEnclosingSpans(host, id);
     if (error) return error;
   }
   const span = openSpans.get(id);
-  if (!span) return `span completion targets span ${id}, which is not open`;
-  if (span.openChildren !== 0) {
-    return `span ${id} completed before its nested component spans`;
-  }
+  if (!span) return `span ${id} is not open`;
+  if (span.openChildren !== 0) return `span ${id} has open children`;
   return span.host === host && span.start === start &&
       host.parentNode === start.parentNode
     ? null
-    : `span completion markers do not match the open span ${id}`;
+    : `mismatched markers for span ${id}`;
 }
 
 /** Release one successfully completed span and its ancestry accounting. */

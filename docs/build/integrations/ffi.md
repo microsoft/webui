@@ -385,12 +385,14 @@ webui_streaming_session_destroy(session);
 | `webui_streaming_session_create(handler, protocol, entry_id, request_path)` | Session handle, or `NULL`. Inherits the handler's nonce (set with `webui_handler_set_nonce`); head/body injection travels through the reserved `$webui` state key on `state_json`, not through this call. |
 | `webui_streaming_session_destroy(session)` | Releases the session. `NULL` is a safe no-op. |
 | `webui_streaming_session_start(session, state_json)` | Owned step through the first runtime occurrence or terminal, or `NULL` |
-| `webui_streaming_session_resume(session, instance_id, state_json, mode)` | Owned step containing only the pending occurrence through its checkpoint |
-| `webui_streaming_session_advance(session)` | Owned step containing following parent bytes through the next occurrence or terminal |
+| `webui_streaming_session_resume(session, instance_id, state_json, mode)` | Owned step containing only the targeted occurrence (inline in-order or out-of-order `<template for>` patch) |
+| `webui_streaming_session_resume_current(session, instance_id, mode)` | Commit a pending or deferred occurrence against retained state |
+| `webui_streaming_session_advance(session)` | Following parent bytes after a commit, defer a pending `deferrable` occurrence with its placeholder, or emit terminal once all deferred occurrences have resumed |
+| `webui_streaming_session_deferred_count(session)` | Number of deferred occurrences still awaiting resume |
 | `webui_streaming_session_update(session, instance_id, patch_json, out_len)` | Projected state bytes for a committed updatable occurrence |
 | `webui_streaming_step_bytes(step, out_len)` | Borrow binary-safe step bytes until destroy |
 | `webui_streaming_step_done(step)` / `webui_streaming_step_has_boundary(step)` | Read completion and descriptor presence |
-| `webui_streaming_step_boundary_*` | Read IDs, owner/name slices, key type, and typed key |
+| `webui_streaming_step_boundary_*` | Read IDs, `deferrable`, owner/name slices, key type, and typed key |
 | `webui_streaming_step_destroy(step)` | Release the opaque step and all borrowed pointers |
 
 `webui_streaming_step_t` is opaque. Step bytes, owner, name, and string keys are

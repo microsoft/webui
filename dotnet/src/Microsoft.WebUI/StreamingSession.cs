@@ -77,18 +77,21 @@ public sealed class BoundaryDescriptor
         uint declarationId,
         string owner,
         string name,
-        BoundaryKey key)
+        BoundaryKey key,
+        bool deferrable)
     {
         InstanceId = instanceId;
         DeclarationId = declarationId;
         Owner = owner;
         Name = name;
         Key = key;
+        Deferrable = deferrable;
     }
 
     /// <summary>
     /// Gets the gapless response-local occurrence ID passed to
-    /// <see cref="StreamingSession.Resume"/> and <see cref="StreamingSession.Update"/>.
+    /// <see cref="StreamingSession.Resume"/>, <see cref="StreamingSession.ResumeCurrent"/>,
+    /// and <see cref="StreamingSession.Update"/>.
     /// </summary>
     public uint InstanceId { get; }
 
@@ -111,6 +114,12 @@ public sealed class BoundaryDescriptor
     /// Gets the evaluated typed key, or <see cref="BoundaryKeyType.None"/>.
     /// </summary>
     public BoundaryKey Key { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether this occurrence sits in Document Light DOM and
+    /// may be deferred out of order via <see cref="StreamingSession.Advance"/>.
+    /// </summary>
+    public bool Deferrable { get; }
 }
 
 /// <summary>
@@ -246,7 +255,41 @@ public sealed class StreamingSession : IDisposable
     }
 
     /// <summary>
-    /// Advances through parent bytes to the next occurrence or terminal completion.
+    /// Commits the pending or deferred occurrence against the retained state snapshot.
+    /// </summary>
+    public StreamingStep ResumeCurrent(
+        uint instanceId,
+        BoundaryMode mode = BoundaryMode.Final)
+    {
+        ThrowIfDisposed();
+        if (mode is not BoundaryMode.Final and not BoundaryMode.Updatable)
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
+
+        return TakeStep(
+            NativeBindings.ResumeCurrentStreamingSession(
+                _handle,
+                instanceId,
+                (uint)mode),
+            nameof(ResumeCurrent));
+    }
+
+    /// <summary>
+    /// Gets the number of deferred boundary occurrences still awaiting resume.
+    /// </summary>
+    public int DeferredCount
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return checked((int)NativeBindings.webui_streaming_session_deferred_count(_handle));
+        }
+    }
+
+    /// <summary>
+    /// Advances past a committed boundary, defers a pending boundary out of order,
+    /// or emits the terminal record once all deferred boundaries have resumed.
     /// </summary>
     /// <returns>Produced bytes, completion state, and the next boundary descriptor.</returns>
     /// <exception cref="ObjectDisposedException">Thrown after disposal.</exception>
@@ -351,7 +394,12 @@ public sealed class StreamingSession : IDisposable
                 out uint keyType),
             "Read boundary key type");
         BoundaryKey key = ReadBoundaryKey(nativeStep, keyType);
-        return new BoundaryDescriptor(instanceId, declarationId, owner, name, key);
+        RequireNative(
+            NativeBindings.webui_streaming_step_boundary_deferrable(
+                nativeStep,
+                out bool deferrable),
+            "Read boundary deferrable flag");
+        return new BoundaryDescriptor(instanceId, declarationId, owner, name, key, deferrable);
     }
 
     private static BoundaryKey ReadBoundaryKey(

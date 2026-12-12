@@ -25,6 +25,7 @@ class _BoundaryDescriptor(TypedDict):
     owner: str
     name: str
     key: str | int | float | None
+    deferrable: bool
 
 class _StreamStep(TypedDict):
     bytes: bytes
@@ -68,7 +69,13 @@ class _StreamingSession:
         instance_id: int,
         updatable: bool,
     ) -> _StreamStep: ...
+    def resume_current(
+        self,
+        instance_id: int,
+        updatable: bool,
+    ) -> _StreamStep: ...
     def advance(self) -> _StreamStep: ...
+    def deferred_count(self) -> int: ...
     def update(self, state_json: _JsonInput, instance_id: int) -> bytes: ...
 
 __version__: str

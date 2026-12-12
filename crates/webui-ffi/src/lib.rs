@@ -1057,12 +1057,87 @@ pub unsafe extern "C" fn webui_streaming_session_resume(
     }
 }
 
-/// Advance through parent bytes to the next occurrence or terminal completion.
+/// Commit the pending or deferred occurrence against the session's retained state.
 ///
-/// This call is valid only after [`webui_streaming_session_resume`] commits the
-/// pending occurrence. The returned owned step follows the same ownership rules
-/// as start and resume and must be released with [`webui_streaming_step_destroy`].
-/// A `NULL` return indicates an error available through [`webui_last_error`].
+/// `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
+/// [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. The returned owned step must be released
+/// with [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
+/// available through [`webui_last_error`].
+///
+/// # Safety
+///
+/// `session_ptr` must be a live session handle with no concurrent operation.
+#[no_mangle]
+pub unsafe extern "C" fn webui_streaming_session_resume_current(
+    session_ptr: *mut webui_streaming_session_t,
+    instance_id: u32,
+    mode: webui_boundary_mode_t,
+) -> *mut webui_streaming_step_t {
+    clear_last_error();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if session_ptr.is_null() {
+            set_last_error("session_ptr must not be null");
+            return std::ptr::null_mut();
+        }
+        let Some(mode) = streaming_boundary_mode(mode) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: The caller guarantees exclusive access to a live session.
+        let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
+        match context
+            .session
+            .resume_current(BoundaryInstanceId::from_raw(instance_id), mode)
+        {
+            Ok(step) => owned_streaming_step(step),
+            Err(error) => {
+                set_last_error(error.to_string());
+                std::ptr::null_mut()
+            }
+        }
+    })) {
+        Ok(step) => step,
+        Err(_) => {
+            set_last_error("panic in webui_streaming_session_resume_current");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Return the number of deferred boundary occurrences still awaiting resume.
+///
+/// Returns `0` and sets [`webui_last_error`] when `session_ptr` is `NULL`.
+///
+/// # Safety
+///
+/// `session_ptr` must be a live session handle with no concurrent mutation.
+#[no_mangle]
+pub unsafe extern "C" fn webui_streaming_session_deferred_count(
+    session_ptr: *const webui_streaming_session_t,
+) -> usize {
+    clear_last_error();
+    match std::panic::catch_unwind(|| {
+        if session_ptr.is_null() {
+            set_last_error("session_ptr must not be null");
+            return 0;
+        }
+        // SAFETY: The caller guarantees a live session handle.
+        let context = unsafe { &*(session_ptr as *const StreamingSessionContext) };
+        context.session.deferred_count()
+    }) {
+        Ok(count) => count,
+        Err(_) => {
+            set_last_error("panic in webui_streaming_session_deferred_count");
+            0
+        }
+    }
+}
+
+/// Advance past a committed boundary, defer a pending boundary out of order,
+/// or emit the terminal record once all deferred boundaries have resumed.
+///
+/// The returned owned step follows the same ownership rules as start and resume
+/// and must be released with [`webui_streaming_step_destroy`]. A `NULL` return
+/// indicates an error available through [`webui_last_error`].
 ///
 /// # Safety
 ///
@@ -1353,6 +1428,43 @@ pub unsafe extern "C" fn webui_streaming_step_boundary_declaration_id(
         Ok(ok) => ok,
         Err(_) => {
             set_last_error("panic in webui_streaming_step_boundary_declaration_id");
+            false
+        }
+    }
+}
+
+/// Read whether the pending boundary may be deferred out of order via `advance`.
+///
+/// Returns `false` and leaves `out_deferrable` untouched when the step has no
+/// boundary or an argument is invalid.
+///
+/// # Safety
+///
+/// * `step_ptr` must be a live step handle with no concurrent destroy.
+/// * `out_deferrable` must be non-null and writable.
+#[no_mangle]
+pub unsafe extern "C" fn webui_streaming_step_boundary_deferrable(
+    step_ptr: *const webui_streaming_step_t,
+    out_deferrable: *mut bool,
+) -> bool {
+    clear_last_error();
+    match std::panic::catch_unwind(|| {
+        if step_ptr.is_null() || out_deferrable.is_null() {
+            set_last_error("step_ptr and out_deferrable must not be null");
+            return false;
+        }
+        // SAFETY: The caller guarantees a live step handle.
+        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
+        let Some(boundary) = streaming_step_boundary(context) else {
+            return false;
+        };
+        // SAFETY: The caller guarantees `out_deferrable` is writable.
+        unsafe { *out_deferrable = boundary.deferrable };
+        true
+    }) {
+        Ok(ok) => ok,
+        Err(_) => {
+            set_last_error("panic in webui_streaming_step_boundary_deferrable");
             false
         }
     }

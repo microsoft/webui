@@ -84,18 +84,35 @@ const SPAN_MARK_PREFIX = 'webui:span:';
 const perf = (globalThis as { performance?: Performance }).performance;
 
 const queue: Element[] = [];
+/** 64-byte bitset tracking committed BoundaryInstanceIds (0..511) for O(1) out-of-order checks. */
+const committedBoundaries = new Uint32Array(MAX_QUEUED_BOUNDARIES >>> 5);
 let queueHead = 0;
 let pumpScheduled = false;
 /** True only while a time-sliced drain is yielding between boundaries. */
 let slicedDrainActive = false;
 let halted = false;
 let nextExpectedRecordSequence = 0;
-let nextExpectedBoundaryInstanceId = 0;
 let terminalCommitted = false;
 let pendingTerminalSequence: number | null = null;
 let terminalValidationScheduled = false;
 let coordinatorGeneration = 0;
 let retainedUpdateRoots = 0;
+let dpuFallback: readonly [() => void, () => void] | null = null;
+
+function clearDpuFallback(): void {
+  dpuFallback?.[0]();
+  dpuFallback = null;
+}
+
+/** Register teardown and synchronous flush for the lazily loaded non-DPU fallback. */
+export function setDpuFallback(hooks: readonly [() => void, () => void] | null): void {
+  dpuFallback = hooks;
+}
+
+/** Halt streaming from an asynchronous fallback load failure. */
+export function failStreamingCoordinator(error: unknown): void {
+  if (!halted) fail(streamingErrorMessage(error));
+}
 
 type UpdatableBoundary = PendingBoundaryUpdates;
 
@@ -110,11 +127,12 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
     abandonDeferredDocumentRoots();
     return;
   }
+  // Flush any parsed `<template for>` patches ahead of a following top-level
+  // sentinel (`update()` or `terminal`) that arrived in the same chunk.
+  dpuFallback?.[1]();
+  if (halted) return;
   if (queue.length - queueHead >= MAX_QUEUED_BOUNDARIES) {
-    failBoundary(
-      sentinel,
-      `queued boundary count exceeds ${MAX_QUEUED_BOUNDARIES}`,
-    );
+    failBoundary(sentinel, `queued boundaries exceed ${MAX_QUEUED_BOUNDARIES}`);
     return;
   }
   queue.push(sentinel);
@@ -146,12 +164,10 @@ function drainQueue(): void {
   }
   pumpScheduled = false;
   while (queueHead < queue.length) {
-    const sentinel = queue[queueHead];
-    queueHead++;
+    const sentinel = queue[queueHead++];
     if (!halted) processSentinel(sentinel);
   }
-  queue.length = 0;
-  queueHead = 0;
+  queue.length = queueHead = 0;
   scheduleTerminalValidation();
 }
 
@@ -166,29 +182,16 @@ function nowMs(): number {
   return perf ? perf.now() : Date.now();
 }
 
-/**
- * Hand the frame back after each `budget` of commit work.
- *
- * A microtask per boundary would not help — the whole microtask checkpoint
- * drains before the renderer regains control — so this yields with
- * `scheduler.yield()` (or a task) to actually release the main thread.
- *
- * `pumpScheduled` stays true for the whole pass so a sentinel enqueued during
- * a yield joins this drain instead of starting a second, interleaved one. It
- * also keeps `validatePendingTerminal` deferring until the queue is truly
- * drained, so a sliced drain cannot settle the terminal early.
- */
 async function drainSliced(budget: number): Promise<void> {
   const generation = coordinatorGeneration;
   slicedDrainActive = true;
   let deadline = nowMs() + budget;
   while (queueHead < queue.length) {
-    const sentinel = queue[queueHead];
-    queueHead++;
+    const sentinel = queue[queueHead++];
     if (!halted) processSentinel(sentinel);
     if (nowMs() >= deadline) {
-      await yieldToRenderer();
-      // A reset or a fresh document during the yield abandons this pass.
+      const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+      await (sched?.yield ? sched.yield() : new Promise<void>((r) => setTimeout(r, 0)));
       if (generation !== coordinatorGeneration) {
         slicedDrainActive = false;
         return;
@@ -196,25 +199,26 @@ async function drainSliced(budget: number): Promise<void> {
       deadline = nowMs() + budget;
     }
   }
-  slicedDrainActive = false;
-  pumpScheduled = false;
-  queue.length = 0;
-  queueHead = 0;
+  slicedDrainActive = pumpScheduled = false;
+  queue.length = queueHead = 0;
   scheduleTerminalValidation();
 }
 
-function yieldToRenderer(): Promise<void> {
-  const scheduler = (globalThis as {
-    scheduler?: { yield?: () => Promise<void> };
-  }).scheduler;
-  if (scheduler?.yield) return scheduler.yield();
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, 0);
-  });
+/** Order synchronously upgraded sentinels by wire sequence when `streaming.js` loads late. */
+export function sortInitialUpgradedQueue(): void {
+  if (queue.length - queueHead < 2) return;
+  const seq = (el: Element): number => {
+    const t = findBoundaryScript(el)?.textContent;
+    const n = t ? parseInt(t.slice(t.indexOf('[') + 1), 10) : -1;
+    return n >= 0 ? n : 1e9;
+  };
+  queue.sort((a, b) => seq(a) - seq(b));
 }
 
 function fail(reason: string): void {
   halted = true;
+  clearDpuFallback();
+  committedBoundaries.fill(0);
   console.error(`[WebUI] streaming hydration halted: ${reason}.`);
   // Abort before balancing waiters so malformed streams never dispatch the
   // successful completion event while their failure cleanup drains.
@@ -230,8 +234,7 @@ function fail(reason: string): void {
   for (let i = queueHead; i < queue.length; i++) {
     discardRejectedBoundary(queue[i]);
   }
-  queue.length = 0;
-  queueHead = 0;
+  queue.length = queueHead = 0;
   abandonDeferredDocumentRoots();
 }
 
@@ -242,38 +245,21 @@ function failBoundary(sentinel: Element, reason: string): void {
 
 function discardRejectedBoundary(sentinel: Element): void {
   const scriptEl = findBoundaryScript(sentinel);
-  let endMarker: Comment | null = null;
-  let startMarker: Comment | null = null;
-  if (scriptEl) {
-    endMarker = findRangeEndMarkerByPrefix(scriptEl);
-    if (endMarker) startMarker = findRangeStartMarkerByPrefix(endMarker);
-  }
-  if (startMarker && endMarker) {
-    abandonDeferredRange(startMarker, endMarker);
-  }
-  removeBoundaryScaffolding(
-    sentinel,
-    scriptEl,
-    startMarker,
-    endMarker,
-  );
+  const endMarker = scriptEl ? findRangeEndMarkerByPrefix(scriptEl) : null;
+  const startMarker = endMarker ? findRangeStartMarkerByPrefix(endMarker) : null;
+  if (startMarker && endMarker) abandonDeferredRange(startMarker, endMarker);
+  removeBoundaryScaffolding(sentinel, scriptEl, startMarker, endMarker);
 }
 
 function processSentinel(sentinel: Element): void {
   if (terminalCommitted) {
-    failBoundary(
-      sentinel,
-      'boundary arrived after the terminal streaming record',
-    );
+    failBoundary(sentinel, 'record after terminal');
     return;
   }
 
   const scriptEl = findBoundaryScript(sentinel);
   if (!scriptEl) {
-    failBoundary(
-      sentinel,
-      'missing boundary payload script before <webui-hydrate>',
-    );
+    failBoundary(sentinel, 'missing boundary script');
     return;
   }
 
@@ -287,7 +273,7 @@ function processSentinel(sentinel: Element): void {
   if (sequence !== nextExpectedRecordSequence) {
     failBoundary(
       sentinel,
-      `expected streaming record sequence ${nextExpectedRecordSequence}, received ${sequence}`,
+      `expected sequence ${nextExpectedRecordSequence}, got ${sequence}`,
     );
     return;
   }
@@ -304,10 +290,7 @@ function processSentinel(sentinel: Element): void {
     }
     if (terminal) {
       if (hasOpenSpans()) {
-        failBoundary(
-          sentinel,
-          'terminal record arrived before every component span completed',
-        );
+        failBoundary(sentinel, 'terminal with open spans');
         return;
       }
       nextExpectedRecordSequence++;
@@ -316,10 +299,7 @@ function processSentinel(sentinel: Element): void {
     }
     const boundary = updatableBoundaries.get(target);
     if (!boundary) {
-      failBoundary(
-        sentinel,
-        `state update targets boundary ${target}, which is not committed as updatable`,
-      );
+      failBoundary(sentinel, `boundary ${target} is not updatable`);
       return;
     }
     nextExpectedRecordSequence++;
@@ -362,11 +342,14 @@ function processSentinel(sentinel: Element): void {
     return;
   }
 
-  if (target !== nextExpectedBoundaryInstanceId) {
-    failBoundary(
-      sentinel,
-      `expected boundary instance ${nextExpectedBoundaryInstanceId}, received ${target}`,
-    );
+  if ((target | 0) !== target || target < 0 || target >= MAX_QUEUED_BOUNDARIES) {
+    failBoundary(sentinel, `invalid boundary instance ${target}`);
+    return;
+  }
+  const word = target >>> 5;
+  const mask = 1 << (target & 31);
+  if (committedBoundaries[word] & mask) {
+    failBoundary(sentinel, `duplicate boundary instance ${target}`);
     return;
   }
   const resolved = resolveBoundaryRange(scriptEl, target);
@@ -376,7 +359,7 @@ function processSentinel(sentinel: Element): void {
   }
 
   nextExpectedRecordSequence++;
-  nextExpectedBoundaryInstanceId++;
+  committedBoundaries[word] |= mask;
   commitRecord(
     false,
     payload as BoundaryBootstrap,
@@ -426,11 +409,10 @@ function commitRecord(
     }
     committed = true;
   } catch (error) {
-    const detail = streamingErrorMessage(error);
     fail(
-      span
-        ? `error completing span ${target}: ${detail}`
-        : `error committing boundary ${sequence}: ${detail}`,
+      `${span ? 'span' : 'boundary'} ${span ? target : sequence}: ${
+        streamingErrorMessage(error)
+      }`,
     );
   } finally {
     removeBoundaryScaffolding(
@@ -531,17 +513,10 @@ function retainUpdatableBoundary(
   boundary: UpdatableBoundary,
 ): void {
   if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
-    throw new Error(
-      `updatable boundary count exceeds ${MAX_UPDATABLE_BOUNDARIES}`,
-    );
+    throw new Error(`updatable boundaries exceed ${MAX_UPDATABLE_BOUNDARIES}`);
   }
-  if (
-    retainedUpdateRoots + boundary.retained >
-    MAX_RETAINED_UPDATE_ROOTS
-  ) {
-    throw new Error(
-      `retained update root count exceeds ${MAX_RETAINED_UPDATE_ROOTS}`,
-    );
+  if (retainedUpdateRoots + boundary.retained > MAX_RETAINED_UPDATE_ROOTS) {
+    throw new Error(`retained roots exceed ${MAX_RETAINED_UPDATE_ROOTS}`);
   }
   retainedUpdateRoots += boundary.retained;
   updatableBoundaries.set(target, boundary);
@@ -569,11 +544,7 @@ function commitStateUpdate(
     for (let i = 0; i < boundary.roots.length; i++) {
       const root = boundary.roots[i];
       if (!applyStateUpdate(root, patch)) {
-        throw new Error(
-          `<${
-            root.tagName.toLowerCase()
-          }> activated without a setState() method`,
-        );
+        throw new Error(`<${root.tagName.toLowerCase()}> lacks setState()`);
       }
     }
     notifyCommit(
@@ -582,11 +553,7 @@ function commitStateUpdate(
       'update',
     );
   } catch (error) {
-    fail(
-      `error applying state update to boundary ${target}: ${
-        streamingErrorMessage(error)
-      }`,
-    );
+    fail(`update ${target}: ${streamingErrorMessage(error)}`);
   } finally {
     removeBoundaryScaffolding(sentinel, scriptEl, null, null);
   }
@@ -598,6 +565,7 @@ function commitTerminal(
   scriptEl: Element,
 ): void {
   markBoundaryPending();
+  clearDpuFallback();
   removeBoundaryScaffolding(sentinel, scriptEl, null, null);
   terminalCommitted = true;
   pendingTerminalSequence = sequence;
@@ -651,28 +619,22 @@ function scheduleTerminalValidation(): void {
   if (
     pendingTerminalSequence === null ||
     terminalValidationScheduled ||
-    // A sliced drain yields on macrotasks, but this validation reschedules
-    // itself on a microtask while the queue is non-empty. Arming it mid-drain
-    // would spin the microtask checkpoint forever and starve the yield. The
-    // drain arms it once, after the queue is drained.
     slicedDrainActive
   ) {
     return;
   }
   terminalValidationScheduled = true;
   const generation = coordinatorGeneration;
-  queueMicrotask(() => validatePendingTerminal(generation));
-}
-
-function validatePendingTerminal(generation: number): void {
-  if (generation !== coordinatorGeneration) return;
-  terminalValidationScheduled = false;
-  if (pendingTerminalSequence === null) return;
-  if (pumpScheduled || queueHead < queue.length) {
-    scheduleTerminalValidation();
-    return;
-  }
-  settlePendingTerminal(!halted);
+  queueMicrotask(() => {
+    if (generation !== coordinatorGeneration) return;
+    terminalValidationScheduled = false;
+    if (pendingTerminalSequence === null) return;
+    if (pumpScheduled || queueHead < queue.length) {
+      scheduleTerminalValidation();
+      return;
+    }
+    settlePendingTerminal(!halted);
+  });
 }
 
 function settlePendingTerminal(success: boolean): void {
@@ -705,9 +667,7 @@ function onDomContentLoaded(generation: number): void {
     return;
   }
   if (terminalCommitted) return;
-  fail(
-    'response ended at DOMContentLoaded before the terminal streaming boundary committed (truncated stream)',
-  );
+  fail('truncated stream before terminal');
 }
 
 /** Reset coordinator singletons and invalidate queued promise reactions. */
@@ -718,13 +678,14 @@ export function resetStreamingCoordinatorStateForTests(): void {
   clearUpdatableBoundaries();
   clearRangeState();
   coordinatorGeneration++;
+  clearDpuFallback();
+  committedBoundaries.fill(0);
   queue.length = 0;
   queueHead = 0;
   pumpScheduled = false;
   slicedDrainActive = false;
   halted = false;
   nextExpectedRecordSequence = 0;
-  nextExpectedBoundaryInstanceId = 0;
   terminalCommitted = false;
   pendingTerminalSequence = null;
   terminalValidationScheduled = false;

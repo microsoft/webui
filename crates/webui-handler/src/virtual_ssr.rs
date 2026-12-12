@@ -244,6 +244,11 @@ impl VirtualSsrState {
     pub(crate) fn take_seeds(&mut self) -> Vec<VirtualSeedV1> {
         std::mem::take(&mut self.seeds)
     }
+
+    #[inline]
+    pub(crate) fn has_seeds(&self) -> bool {
+        !self.seeds.is_empty()
+    }
 }
 
 /// Computed 1D or 2D SSR slice window.
@@ -1508,14 +1513,16 @@ mod tests {
                     WebUIFragment::signal("}}}webui:body_start", true),
                     WebUIFragment {
                         fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
-                            WebUiFragmentBoundary {
+                            Box::new(WebUiFragmentBoundary {
                                 declaration_id: 0,
                                 owner_fragment_id: "index.html".to_string(),
                                 name: "feed".to_string(),
                                 key: None,
                                 may_repeat: false,
                                 phase: BoundaryPhase::Start as i32,
-                            },
+                                fallback_fragment_id: String::new(),
+                                deferrable: true,
+                            }),
                         )),
                     },
                     WebUIFragment::raw("<div class=\"list\">"),
@@ -1523,14 +1530,16 @@ mod tests {
                     WebUIFragment::raw("</div>"),
                     WebUIFragment {
                         fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
-                            WebUiFragmentBoundary {
+                            Box::new(WebUiFragmentBoundary {
                                 declaration_id: 0,
                                 owner_fragment_id: "index.html".to_string(),
                                 name: "feed".to_string(),
                                 key: None,
                                 may_repeat: false,
                                 phase: BoundaryPhase::End as i32,
-                            },
+                                fallback_fragment_id: String::new(),
+                                deferrable: false,
+                            }),
                         )),
                     },
                     WebUIFragment::signal("}}}webui:body_end", true),

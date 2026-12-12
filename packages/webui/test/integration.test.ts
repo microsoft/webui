@@ -734,24 +734,48 @@ describe('streamResponse', () => {
     assert.equal(done.done, true);
   });
 
-  test('rejects advance before a boundary has been resumed', () => {
+  test('advance defers pending boundaries and resume/resumeCurrent resolve out of order', () => {
     const session = streamingProtocol().streamResponse(streamOptions);
     assert.throws(
       () => session.advance(),
       /start must be called before this operation/,
     );
 
-    const start = session.start({});
+    const start = session.start({ firstLabel: 'alpha', secondLabel: 'beta' });
+    const first = boundaryOf(start);
+    assert.equal(first.deferrable, true);
+
+    const afterFirst = session.advance();
+    assert.equal(session.deferredCount(), 1);
+    assert.match(afterFirst.bytes.toString('utf8'), /<\?marker name="wb0">/);
+    const second = boundaryOf(afterFirst);
+    assert.equal(second.name, 'second');
+
+    const atBodyEnd = session.advance();
+    assert.equal(atBodyEnd.done, false);
+    assert.equal(atBodyEnd.boundary, undefined);
+    assert.equal(session.deferredCount(), 2);
+    assert.match(atBodyEnd.bytes.toString('utf8'), /<\?marker name="wb1">/);
+
     assert.throws(
       () => session.advance(),
-      /there is no committed boundary to advance past/,
+      /deferred boundary/,
     );
 
-    const first = boundaryOf(start);
-    const resumed = session.resume(first.instanceId, { firstLabel: 'alpha' });
-    assert.equal(resumed.done, false);
-    assert.equal(resumed.boundary, undefined);
-    assert.equal(boundaryOf(session.advance()).name, 'second');
+    // Resolve second BEFORE first using resumeCurrent(), then first via resume().
+    const patch1 = session.resumeCurrent(second.instanceId);
+    assert.equal(patch1.done, false);
+    assert.match(patch1.bytes.toString('utf8'), /<template for="wb1">.*beta.*<\/template>/s);
+    assert.equal(session.deferredCount(), 1);
+
+    const patch0 = session.resume(first.instanceId, { firstLabel: 'ALPHA' });
+    assert.equal(patch0.done, false);
+    assert.match(patch0.bytes.toString('utf8'), /<template for="wb0">.*ALPHA.*<\/template>/s);
+    assert.equal(session.deferredCount(), 0);
+
+    const done = session.advance();
+    assert.equal(done.done, true);
+    assert.match(done.bytes.toString('utf8'), /<\/body><\/html>/);
   });
 
   test('start completes a boundary-free document', () => {

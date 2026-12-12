@@ -23,8 +23,10 @@ use webui_ffi::{
     webui_last_error, webui_protocol_create, webui_protocol_destroy, webui_protocol_render_partial,
     webui_protocol_tokens, webui_render_bytes, webui_render_free, webui_render_options_t,
     webui_streaming_session_advance, webui_streaming_session_create,
-    webui_streaming_session_destroy, webui_streaming_session_resume, webui_streaming_session_start,
-    webui_streaming_session_update, webui_streaming_step_boundary_declaration_id,
+    webui_streaming_session_deferred_count, webui_streaming_session_destroy,
+    webui_streaming_session_resume, webui_streaming_session_resume_current,
+    webui_streaming_session_start, webui_streaming_session_update,
+    webui_streaming_step_boundary_declaration_id, webui_streaming_step_boundary_deferrable,
     webui_streaming_step_boundary_instance_id, webui_streaming_step_boundary_key_number,
     webui_streaming_step_boundary_key_string, webui_streaming_step_boundary_key_type,
     webui_streaming_step_boundary_name, webui_streaming_step_boundary_owner,
@@ -1698,12 +1700,13 @@ fn streaming_session_rejects_out_of_order_calls_without_poisoning() {
             first,
             &mut instance_id
         ));
+        let mut deferrable = true;
+        assert!(webui_streaming_step_boundary_deferrable(
+            first,
+            &mut deferrable
+        ));
+        assert!(!deferrable);
         webui_streaming_step_destroy(first);
-
-        assert!(webui_streaming_session_advance(session).is_null());
-        assert!(last_error_string()
-            .unwrap_or_default()
-            .contains("no committed boundary"));
 
         assert!(webui_streaming_session_resume(
             session,
@@ -1934,6 +1937,132 @@ fn streaming_session_applies_the_handler_nonce() {
         webui_streaming_step_destroy(final_step);
 
         assert!(document.contains("abc123"), "document: {document}");
+
+        webui_streaming_session_destroy(session);
+        webui_protocol_destroy(protocol);
+        webui_handler_destroy(handler);
+    }
+}
+
+#[test]
+fn streaming_session_defers_and_resumes_out_of_order_across_ffi() {
+    use webui_protocol::{web_ui_fragment::Fragment, BoundaryPhase, WebUiFragmentBoundary};
+
+    let fragments = HashMap::from([
+        (
+            "boundary_fallback_0".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("wait0")],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!doctype html><html><head>"),
+                    structural_fragment("head_start"),
+                    structural_fragment("head_end"),
+                    WebUIFragment::raw("</head><body>"),
+                    structural_fragment("body_start"),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                            declaration_id: 0,
+                            owner_fragment_id: "index.html".to_string(),
+                            name: "first".to_string(),
+                            key: None,
+                            may_repeat: false,
+                            phase: BoundaryPhase::Start as i32,
+                            fallback_fragment_id: "boundary_fallback_0".to_string(),
+                            deferrable: true,
+                        }))),
+                    },
+                    WebUIFragment::raw("<p>"),
+                    WebUIFragment::signal("a", false),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::boundary_end(0),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                            declaration_id: 1,
+                            owner_fragment_id: "index.html".to_string(),
+                            name: "second".to_string(),
+                            key: None,
+                            may_repeat: false,
+                            phase: BoundaryPhase::Start as i32,
+                            fallback_fragment_id: String::new(),
+                            deferrable: true,
+                        }))),
+                    },
+                    WebUIFragment::raw("<p>"),
+                    WebUIFragment::signal("b", false),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::boundary_end(1),
+                    structural_fragment("body_end"),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: true,
+            },
+        ),
+    ]);
+    let proto_bytes = WebUIProtocol::new(fragments)
+        .to_protobuf()
+        .expect("dpu protocol must serialize");
+    unsafe {
+        let handler = webui_handler_create();
+        let protocol = prepare_protocol(&proto_bytes);
+        let session = open_streaming_session(handler, protocol);
+        let initial = CString::new(r#"{"a":"alpha","b":"beta"}"#).unwrap();
+
+        let s0 = webui_streaming_session_start(session, initial.as_ptr());
+        assert!(!s0.is_null());
+        let mut id0 = u32::MAX;
+        let mut def0 = false;
+        assert!(webui_streaming_step_boundary_instance_id(s0, &mut id0));
+        assert!(webui_streaming_step_boundary_deferrable(s0, &mut def0));
+        assert!(def0);
+        webui_streaming_step_destroy(s0);
+
+        // Defer boundary 0 via advance() -> discovers boundary 1.
+        let s1 = webui_streaming_session_advance(session);
+        assert!(!s1.is_null());
+        assert!(step_bytes(s1).contains(r#"<?start name="wb0">wait0<?end>"#));
+        assert_eq!(webui_streaming_session_deferred_count(session), 1);
+        let mut id1 = u32::MAX;
+        assert!(webui_streaming_step_boundary_instance_id(s1, &mut id1));
+        webui_streaming_step_destroy(s1);
+
+        // Defer boundary 1 -> flushes to body_end.
+        let s2 = webui_streaming_session_advance(session);
+        assert!(!s2.is_null());
+        assert!(!webui_streaming_step_done(s2));
+        assert!(!webui_streaming_step_has_boundary(s2));
+        assert!(step_bytes(s2).contains(r#"<?marker name="wb1">"#));
+        assert_eq!(webui_streaming_session_deferred_count(session), 2);
+        webui_streaming_step_destroy(s2);
+
+        // Resume boundary 1 first via resume_current(), then boundary 0 via resume().
+        let p1 = webui_streaming_session_resume_current(session, id1, WEBUI_BOUNDARY_MODE_FINAL);
+        assert!(!p1.is_null());
+        assert!(step_bytes(p1).contains(r#"<template for="wb1"><p>beta</p></template>"#));
+        assert_eq!(webui_streaming_session_deferred_count(session), 1);
+        webui_streaming_step_destroy(p1);
+
+        let override_a = CString::new(r#"{"a":"ALPHA"}"#).unwrap();
+        let p0 = webui_streaming_session_resume(
+            session,
+            id0,
+            override_a.as_ptr(),
+            WEBUI_BOUNDARY_MODE_FINAL,
+        );
+        assert!(!p0.is_null());
+        assert!(step_bytes(p0).contains(r#"<template for="wb0"><p>ALPHA</p></template>"#));
+        assert_eq!(webui_streaming_session_deferred_count(session), 0);
+        webui_streaming_step_destroy(p0);
+
+        let done = webui_streaming_session_advance(session);
+        assert!(!done.is_null());
+        assert!(webui_streaming_step_done(done));
+        webui_streaming_step_destroy(done);
 
         webui_streaming_session_destroy(session);
         webui_protocol_destroy(protocol);

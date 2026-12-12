@@ -24,19 +24,49 @@ component declaration can have multiple live occurrences, the author supplies
 keys unique within that declaration.
 
 `start(initialState)` writes the shell up to the first occurrence or through
-terminal when none exists. `resume(pendingInstanceId, state, mode)` writes and
-flushes **only** the pending occurrence and its checkpoint.
-`resume_current(pendingInstanceId, mode)` (exposed as `resumeCurrent` in Node)
-commits the pending occurrence against the session's retained state without
-merging a new state payload. `advance()` writes the following parent bytes
-until another occurrence or terminal.
-`update(committedUpdatableId, state)` writes a markerless state record for
-that occurrence; it never rerenders its HTML. `Final` releases roots after
-hydration, while `Updatable` retains them until terminal. A session has one
-driver. Wrong step or wrong occurrence fails before writing that step;
-updates require object-valued state. Once a transport write fails,
-previously committed bytes cannot be rolled back or repackaged as a
-successful response.
+terminal when none exists. `resume(instanceId, state, mode)` writes and
+flushes **only** the targeted occurrence and its checkpoint.
+`resume_current(instanceId, mode)` (exposed as `resumeCurrent` in Node/WASM)
+commits the occurrence against the session's retained state without merging a
+new state payload.
+
+The same session supports both zero-overhead in-order streaming and
+out-of-order Declarative Partial Updates (DPU) within one response:
+
+- Calling `resume(pendingId, state, mode)` / `resume_current(pendingId, mode)`
+  while `pendingId` is at the live shell cursor streams the boundary **in-order
+  inline** with zero `<template for>` or placeholder overhead.
+- Calling `advance()` after a committed in-order boundary writes following
+  parent bytes until the next occurrence or `body_end`.
+- Calling `advance()` while a `deferrable` boundary is pending **defers** it:
+  the handler emits `<?marker name="wb{id}">` (no fallback) or
+  `<?start name="wb{id}">...fallback...<?end>` (when `<fallback>` was
+  authored), parks only that occurrence's compact frame coordinates and lexical
+  scope (no full-state clone and no DOM buffering), skips its body, and
+  continues flushing the shell until the next boundary or `body_end`.
+- Out-of-order deferral requires a Document `TreeScope` HTML parent (entry
+  `<body>`, `--dom light` components, or Document-scoped route content).
+  Boundaries inside `<svg>` / `<math>` are rejected at compile time; boundaries
+  authored with `<fallback>` or `defer` directly or transitively inside a
+  ShadowRoot are rejected at compile time (`boundary-not-deferrable`). Shadow
+  DOM boundaries without `<fallback>` / `defer` remain valid for in-order
+  `resume()`, and attempting to defer them via `advance()` fails before writing
+  a byte without poisoning the session.
+- If deferred occurrences remain when the shell reaches structural `body_end`,
+  the handler flushes any `body_inject` / `$webui.bodyEnd` HTML and pauses
+  before terminal (`boundary: None, done: false`). Deferred occurrences are
+  then resolved in **any completion order** via `resume(id, state, mode)` or
+  `resume_current(id, mode)`, releasing each parked occurrence immediately on
+  commit. Once `deferred_count == 0`, a final `advance()` emits the terminal
+  record and closes `</body></html>` (`done: true`).
+
+`update(committedUpdatableId, state)` writes a markerless state record for any
+previously committed updatable occurrence (in-order or out-of-order); it never
+rerenders its HTML. `Final` releases roots after hydration, while `Updatable`
+retains them until terminal. A session has one driver. Wrong step or wrong
+occurrence fails before writing that step; updates require object-valued state.
+Once a transport write fails, previously committed bytes cannot be rolled back
+or repackaged as a successful response.
 
 The continuation retains only the reachable parent-state projection and
 lexical scope, not the entire original state on each resume. Roots required
@@ -67,19 +97,59 @@ the unversioned four-element array
 
 | `kind` | Meaning | `target` |
 | --- | --- | --- |
-| `0` | Final checkpoint | Next boundary instance ID |
-| `1` | Updatable checkpoint | Next boundary instance ID |
+| `0` | Final checkpoint | Boundary instance ID (`0..511`, unique per response) |
+| `1` | Updatable checkpoint | Boundary instance ID (`0..511`, unique per response) |
 | `2` | State update | Previously committed updatable boundary ID |
 | `3` | Completed generated component span | Span instance ID, a separate namespace |
 | `4` | Terminal | `0` |
 
-The sequence starts at zero and increases by one for **every** record,
-including updates and span completions. Boundary IDs are also gapless, but
-span IDs occupy their own namespace. Checkpoints attach to compiler-owned
-range markers in the parsed DOM, not selectors or document-wide searches.
-State updates and terminal have no range markers. A completed span can
-activate eligible children before its enclosing component has finished,
-without relaxing the usual parent hydration barrier for unrelated roots.
+The sequence starts at zero and increases by one for **every** emitted record
+in wire arrival order, including updates, span completions, and out-of-order
+patches. Boundary IDs are gapless at discovery time (`0..MAX_BOUNDARY_OCCURRENCES-1`,
+max 512) and may commit in any order; the browser coordinator enforces O(1)
+range and duplicate checks using a 64-byte `Uint32Array(16)` bitset. Span IDs
+occupy their own namespace.
+
+For deferred out-of-order patches emitted at the tail of `<body>`, the handler
+writes:
+
+1. **Hoisted preload links** immediately *before* `<template for="wb{id}">` so
+   Blink's `HTMLPreloadScanner` (which skips inside `<template for>`) discovers
+   them immediately: document-scope `<link rel="preload">`,
+   `<link rel="modulepreload">`, and `<link rel="stylesheet">` tags move ahead
+   of `<template for="wb{id}">` (preserving/applying CSP nonces), while Shadow
+   DOM `<link rel="stylesheet">` tags stay inside `<template shadowrootmode>`
+   and emit a deduplicated `<link rel="preload" as="style">` sibling ahead of
+   `<template for="wb{id}">`.
+2. **Interactive patch**:
+   `<template for="wb{id}"><!--wb:{id}-->...HTML...<!--/wb:{id}--><script type="application/json" data-webui-boundary>[seq, kind, id, payload]</script><webui-hydrate></webui-hydrate></template>`
+   (omitting `enclosingSpanInstanceId` because all shell spans closed before
+   `body_end`).
+3. **Scriptless pure-HTML patch** (`BoundaryMode::Final` with zero WebUI
+   component hosts and no virtual SSR seeds):
+   `<template for="wb{id}">...HTML...</template>`, omitting `<!--wb:{id}-->`,
+   `<!--/wb:{id}-->`, `<script data-webui-boundary>`, and `<webui-hydrate>`
+   entirely (and not consuming a `recordSequence`).
+
+In Chrome/Edge 150+ (`'htmlFor' in HTMLTemplateElement.prototype`), the browser
+patches `<template for="wb{id}">` natively in the HTML parser with zero JS
+fallback bytes loaded, zero allocations, and zero `MutationObserver`s. In
+browsers without native `<template for>` (Firefox, Safari), the coordinator
+lazily imports `streaming-dpu-fallback.js` before defining `<webui-hydrate>`,
+indexes `<!--?marker name="wb...">` / `<!--?start name="wb...">` / `<!--?end-->`
+bogus comments lazily in a single `TreeWalker` pass, waits for each interactive
+template's trailing `<webui-hydrate>` sentinel before adopting, attaches
+Declarative Shadow DOM and revives executable scripts inside the adopted
+fragment, flushes pending `<template for>` elements ahead of subsequent
+top-level records, and disconnects cleanly on terminal or halt. When
+`streaming.js` finishes loading after out-of-order patches have already landed
+in the DOM, the initial synchronous upgrade batch is sorted by wire
+`recordSequence` before draining so `stateRef` deltas resolve strictly in wire
+order. Checkpoints attach to compiler-owned range markers in the parsed DOM,
+not selectors or document-wide searches. State updates and terminal have no
+range markers. A completed span can activate eligible children before its
+enclosing component has finished, without relaxing the usual parent hydration
+barrier for unrelated roots.
 
 Each checkpoint carries the boundary-local state and the additive template,
 inventory, style, and route information required after earlier records.

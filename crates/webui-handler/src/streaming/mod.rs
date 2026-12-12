@@ -7,6 +7,7 @@ mod checkpoint;
 mod error;
 mod inventory;
 mod owned;
+mod preload_hoist;
 mod root;
 mod session;
 mod snapshot;
@@ -112,10 +113,20 @@ pub(super) fn write_range_marker<W: ResponseWriter + ?Sized>(
     prefix: &str,
     id: u32,
 ) -> Result<()> {
+    write_id_wrapped(writer, prefix, id, "-->")
+}
+
+/// Write `<prefix><id><suffix>` with a single stack-buffered writer call.
+pub(super) fn write_id_wrapped<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    prefix: &str,
+    id: u32,
+    suffix: &str,
+) -> Result<()> {
     let mut buffer = MarkerBuffer::new();
     buffer.push_str(prefix)?;
     buffer.push_usize(usize::try_from(id).map_err(|_| marker_overflow_error())?)?;
-    buffer.push_str("-->")?;
+    buffer.push_str(suffix)?;
     buffer.flush_to(writer)
 }
 
@@ -417,11 +428,18 @@ impl WebUIHandler {
                     "body ended while a boundary body was still rendering",
                 ));
             }
-            if let Some(html) = context.body_inject {
-                context.writer.write(html)?;
-            }
-            if let Some(html) = context.state_inject.body_end {
-                context.writer.write(html)?;
+            if !context
+                .streaming
+                .as_ref()
+                .is_some_and(|streaming| streaming.body_inject_emitted)
+            {
+                if let Some(html) = context.body_inject {
+                    context.writer.write(html)?;
+                }
+                if let Some(html) = context.state_inject.body_end {
+                    context.writer.write(html)?;
+                }
+                streaming_state(context)?.body_inject_emitted = true;
             }
             let sequence = streaming_state(context)?.next_record_sequence;
             self.emit_streaming_terminal(sequence, context)?;

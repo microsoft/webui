@@ -319,7 +319,7 @@ pub mod web_ui_fragment {
         #[prost(message, tag = "9")]
         Outlet(super::WebUiFragmentOutlet),
         #[prost(message, tag = "10")]
-        Boundary(super::WebUiFragmentBoundary),
+        Boundary(::prost::alloc::boxed::Box<super::WebUiFragmentBoundary>),
     }
 }
 /// Compile-time streaming boundary declaration, written as an inline tape.
@@ -356,6 +356,17 @@ pub struct WebUiFragmentBoundary {
     /// Whether this fragment opens or closes the declaration's body.
     #[prost(enumeration = "BoundaryPhase", tag = "7")]
     pub phase: i32,
+    /// Optional compiled fragment record for authored `<fallback>...</fallback>`
+    /// markup, emitted inside `<?start name="wb{id}">...<?end>` only when this
+    /// boundary is deferred out of order. Empty when no fallback was authored
+    /// (deferring then emits `<?marker name="wb{id}">`).
+    #[prost(string, tag = "8")]
+    pub fallback_fragment_id: ::prost::alloc::string::String,
+    /// True when compile-time placement analysis proved this declaration sits in
+    /// a Document TreeScope HTML parent and may be deferred out of order via
+    /// `<template for="wb{id}">`. False inside ShadowRoots.
+    #[prost(bool, tag = "9")]
+    pub deferrable: bool,
 }
 /// Declarative route definition linking a URL path template to a component.
 /// Nested routes are expressed via repeated children.

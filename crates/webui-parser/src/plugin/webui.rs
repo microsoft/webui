@@ -306,6 +306,7 @@ impl WebUIParserPlugin {
         let mut output: Option<String> = None;
         let mut copied_until = 0usize;
         let mut index = 0usize;
+        let mut in_boundary = false;
         while index < template.len() {
             let Some(relative) = template[index..].find('<') else {
                 break;
@@ -337,10 +338,31 @@ impl WebUIParserPlugin {
                 remaining.starts_with("<boundary")
             };
             if is_boundary && tag.name == "boundary" {
+                if !tag.self_closing {
+                    in_boundary = !tag.closing;
+                }
                 let output = output.get_or_insert_with(|| String::with_capacity(template.len()));
                 output.push_str(&template[copied_until..index]);
                 copied_until = tag_end;
                 index = tag_end;
+                continue;
+            }
+
+            if in_boundary
+                && !tag.closing
+                && remaining.starts_with("<fallback")
+                && tag.name == "fallback"
+            {
+                let skip_end = if tag.self_closing {
+                    tag_end
+                } else {
+                    find_matching_end(template, "fallback", tag_end)
+                        .map_or(template.len(), |(_, close_end)| close_end)
+                };
+                let output = output.get_or_insert_with(|| String::with_capacity(template.len()));
+                output.push_str(&template[copied_until..index]);
+                copied_until = skip_end;
+                index = skip_end;
                 continue;
             }
 
@@ -362,9 +384,11 @@ impl WebUIParserPlugin {
 #[inline]
 fn is_raw_text_or_rcdata_element(tag_name: &str) -> bool {
     // Reuse the parser's canonical raw/RCDATA scope set. Style has a separate
-    // parser path, while template content remains traversable markup here.
+    // parser path, while template/svg/math content remains traversable markup here.
     tag_name.eq_ignore_ascii_case("style")
         || (!tag_name.eq_ignore_ascii_case("template")
+            && !tag_name.eq_ignore_ascii_case("svg")
+            && !tag_name.eq_ignore_ascii_case("math")
             && crate::boundary_parent_scope(tag_name).is_some())
 }
 

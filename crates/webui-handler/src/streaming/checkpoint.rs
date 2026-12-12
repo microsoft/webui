@@ -31,6 +31,7 @@ pub(super) enum RangeRecord {
         declaration_id: u32,
         enclosing_span_instance_id: Option<u32>,
         updatable: bool,
+        deferred: bool,
     },
     Span {
         instance_id: u32,
@@ -451,6 +452,9 @@ impl WebUIHandler {
             plugin.emit_bootstrap_extension_payloads(payloads, context.nonce, context.writer)?;
         }
         context.writer.write("<webui-hydrate></webui-hydrate>")?;
+        if matches!(record, RangeRecord::Boundary { deferred: true, .. }) {
+            context.writer.write("</template>")?;
+        }
         flush_streaming_transport(context)?;
         let target = usize::try_from(record.target())
             .map_err(|_| invalid_record_target_error(record.target()))?;

@@ -183,6 +183,14 @@ pub mod codes {
     pub const BOUNDARY_IN_REPEAT: &str = "boundary-in-repeat";
     /// A `<boundary key>` is empty or has malformed binding delimiters.
     pub const INVALID_BOUNDARY_KEY: &str = "invalid-boundary-key";
+    /// A `<boundary>` carries an unsupported attribute or invalid attribute value.
+    pub const INVALID_BOUNDARY_ATTRIBUTE: &str = "invalid-boundary-attribute";
+    /// A `<fallback>` directive is misplaced, duplicated, carries attributes, or
+    /// contains disallowed directives or component hosts.
+    pub const INVALID_BOUNDARY_FALLBACK: &str = "invalid-boundary-fallback";
+    /// A `<boundary>` configured for out-of-order deferral (`<fallback>` or `defer`)
+    /// sits inside a ShadowRoot where `<template for>` in `<body>` cannot target it.
+    pub const BOUNDARY_NOT_DEFERRABLE: &str = "boundary-not-deferrable";
     /// The protocol-wide boundary declaration identity space was exhausted.
     pub const TOO_MANY_BOUNDARIES: &str = "too-many-boundaries";
     /// Compiled hydration read graph exceeded its bounded size.

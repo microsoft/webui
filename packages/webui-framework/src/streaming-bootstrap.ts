@@ -11,6 +11,16 @@ import type {
   SpanCompletionPayload,
 } from './streaming-protocol.js';
 
+const SKIP_BOOTSTRAP_KEYS = new Set([
+  'templates',
+  'state',
+  'stateRef',
+  'stateDelta',
+  'componentStyles',
+  'declarationId',
+  'enclosingSpanInstanceId',
+]);
+
 /** Register template data and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
   bootstrap: BoundaryBootstrap | SpanCompletionPayload,
@@ -19,7 +29,7 @@ export function applyBoundaryBootstrap(
   const buildId = bootstrap.buildId;
   const expected = window.__webui?.buildId;
   if (buildId !== undefined && (
-    typeof buildId !== 'string' || buildId.length === 0 ||
+    typeof buildId !== 'string' || !buildId ||
     (expected !== undefined && expected !== buildId)
   )) {
     throw new Error('[WebUI] Resources use a different document build. Reload the document.');
@@ -32,57 +42,37 @@ export function applyBoundaryBootstrap(
   if (bootstrap.templates) registerTemplateData(bootstrap.templates);
 
   const runtime = window.__webui ??= {};
-  for (const key of Object.keys(bootstrap)) {
-    // Templates are merged by registerTemplateData; boundary state remains
-    // ephemeral and is handed directly to roots by the activation walk.
-    if (
-      key === 'templates' ||
-      key === 'state' ||
-      key === 'stateRef' ||
-      key === 'stateDelta' ||
-      key === 'componentStyles' ||
-      key === 'declarationId' ||
-      key === 'enclosingSpanInstanceId'
-    ) continue;
+  const keys = Object.keys(bootstrap);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
     if (key === 'inventory' || key === 'styleInventory') {
       const current = runtime[key];
       runtime[key] = mergeInventoryBits(typeof current === 'string' ? current : '', bootstrap[key] ?? '');
-      continue;
-    }
-    if (key === 'css' || key === 'styles') {
-      appendUniqueStrings(runtime, key, bootstrap[key]);
-      continue;
-    }
-    if (key === 'virtualSeeds') {
+    } else if (key === 'css' || key === 'styles') {
+      const delta = bootstrap[key];
+      if (delta) {
+        const list = Array.isArray(runtime[key]) ? (runtime[key] as string[]) : (runtime[key] = []);
+        for (let j = 0; j < delta.length; j++) {
+          if (!list.includes(delta[j])) list.push(delta[j]);
+        }
+      }
+    } else if (key === 'virtualSeeds') {
       const incoming = (bootstrap as Record<string, unknown>)[key];
       if (Array.isArray(incoming) && incoming.length > 0) {
         const cur = (runtime as Record<string, unknown>)[key];
         if (Array.isArray(cur)) {
-          for (let i = 0; i < incoming.length; i++) {
-            const seed = incoming[i] as { id?: unknown } | undefined;
+          for (let j = 0; j < incoming.length; j++) {
+            const seed = incoming[j] as { id?: unknown } | undefined;
             const idx = cur.findIndex((s: { id?: unknown } | undefined) => s?.id === seed?.id);
             if (idx >= 0) cur[idx] = seed;
             else cur.push(seed);
           }
         } else (runtime as Record<string, unknown>)[key] = incoming.slice();
       }
-      continue;
+    } else {
+      runtime[key] = bootstrap[key];
     }
-    runtime[key] = bootstrap[key];
-  }
-}
-
-/** Append the entries of one checkpoint's CSS or style delta not seen yet. */
-function appendUniqueStrings(
-  target: NonNullable<Window['__webui']>,
-  key: 'css' | 'styles',
-  delta: string[] | undefined,
-): void {
-  if (!delta) return;
-  const existing = target[key];
-  const cumulative = Array.isArray(existing) ? (existing as string[]) : (target[key] = []);
-  for (let i = 0; i < delta.length; i++) {
-    if (!cumulative.includes(delta[i])) cumulative.push(delta[i]);
   }
 }
 
@@ -98,9 +88,9 @@ function resolveInlineStyles(
   range?: HydrationRange,
 ): void {
   let pending = 0;
-  for (const id in resources) {
-    if (!Object.hasOwn(resources, id)) continue;
-    const resource = resources[id];
+  const resourceKeys = Object.keys(resources);
+  for (let i = 0; i < resourceKeys.length; i++) {
+    const resource = resources[resourceKeys[i]];
     if (resource?.kind === 'style' && resource.css === null) pending++;
   }
   if (pending === 0) return;

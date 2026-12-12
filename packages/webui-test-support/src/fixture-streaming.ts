@@ -107,7 +107,7 @@ export async function prepareStreamingFixture({
   const earlyApplicationScript =
     `<script type="module" async src="${attribute(application)}"></script>`;
   const protocols = new Map<string, Protocol>();
-  for (const entry of ['page.html', 'static.html', 'bundled.html']) {
+  for (const entry of ['page.html', 'static.html', 'bundled.html', 'dpu.html']) {
     const compiled = buildProtocol({
       appDir: resolve(fixturePath, 'src'),
       entry,
@@ -121,8 +121,16 @@ export async function prepareStreamingFixture({
     }
     protocols.set(entry, new Protocol(compiled.protocol, { plugin: 'webui' }));
   }
-  const state = { count: 0, label: 'Ready', showBadge: false };
+  const state = {
+    count: 0,
+    label: 'Ready',
+    showBadge: false,
+    shellLabel: 'initial',
+    noteText: 'Streamed pure HTML',
+    counterLabel: 'Fast',
+  };
   const pending = new Map<string, () => void>();
+  const dpuControllers = new Map<string, (action: string) => void>();
   const staticProtocol = protocols.get('static.html');
   if (!staticProtocol) throw new Error('Streaming fixture has no static component protocol.');
   const staticTemplates = staticProtocol.renderComponentTemplates(['test-stream-static'], '');
@@ -139,6 +147,114 @@ export async function prepareStreamingFixture({
     if (url.pathname === '/streaming-bootstrap/release' && req.method === 'POST') {
       pending.get(url.searchParams.get('id') ?? '')?.();
       send(204, '');
+      return true;
+    }
+    if (url.pathname === '/streaming-bootstrap/dpu-step' && req.method === 'POST') {
+      const id = url.searchParams.get('id') ?? '';
+      const action = url.searchParams.get('action') ?? 'finish';
+      dpuControllers.get(id)?.(action);
+      send(204, '');
+      return true;
+    }
+    if (url.pathname === '/streaming-bootstrap/dpu.html') {
+      const protocol = protocols.get('dpu.html');
+      if (!protocol) throw new Error('Streaming fixture has no DPU protocol.');
+      const id = url.searchParams.get('id') ?? '';
+      if (!id || id.length > 128 || dpuControllers.has(id) || dpuControllers.size >= 32) {
+        send(400, 'A unique streaming fixture id is required.');
+        return true;
+      }
+      const simulateNonDpu = url.searchParams.has('simulateNonDpu');
+      const writeChunk = (buf: Buffer): void => {
+        if (!simulateNonDpu) {
+          res.write(buf);
+          return;
+        }
+        const rewritten = buf
+          .toString('utf8')
+          .replaceAll('<?start ', '<!--?start ')
+          .replaceAll('<?marker ', '<!--?marker ')
+          .replaceAll('<?end>', '<!--?end-->')
+          .replaceAll(/<!--\?(start|marker) name="(wb\d+)">/g, '<!--?$1 name="$2"-->');
+        res.write(rewritten);
+      };
+      res.setHeader(
+        'Content-Security-Policy',
+        "script-src 'self' 'nonce-streaming-fixture'; style-src 'self' 'unsafe-inline'; object-src 'none'" +
+          (url.searchParams.has('trusted') ? "; require-trusted-types-for 'script'; trusted-types webui" : ''),
+      );
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      const session = protocol.streamResponse({
+        entry: 'dpu.html',
+        nonce: 'streaming-fixture',
+        headInject: head + earlyApplicationScript,
+        bodyInject: '',
+      });
+      const boundaries = new Map<string, number>();
+      let step: StreamStep = session.start(state);
+      writeChunk(step.bytes);
+      // Defer all 3 boundaries via advance() so the full shell + fallbacks flush immediately.
+      while (!step.done && step.boundary) {
+        boundaries.set(step.boundary.name, step.boundary.instanceId);
+        step = session.advance();
+        writeChunk(step.bytes);
+      }
+      const cleanup = (): void => {
+        clearTimeout(timeout);
+        dpuControllers.delete(id);
+        res.off('close', cleanup);
+      };
+      const handleAction = (action: string): void => {
+        if (action === 'fast-counter') {
+          const bid = boundaries.get('fast-counter');
+          if (bid !== undefined) {
+            boundaries.delete('fast-counter');
+            writeChunk(session.resume(bid, { ...state, count: 10, counterLabel: 'Fast' }, 'final').bytes);
+          }
+          return;
+        }
+        if (action === 'scriptless-note') {
+          const bid = boundaries.get('scriptless-note');
+          if (bid !== undefined) {
+            boundaries.delete('scriptless-note');
+            writeChunk(session.resume(bid, { ...state, noteText: 'Patched out of order' }, 'final').bytes);
+          }
+          return;
+        }
+        if (action === 'slow-parent') {
+          const bid = boundaries.get('slow-parent');
+          if (bid !== undefined) {
+            boundaries.delete('slow-parent');
+            writeChunk(session.resume(bid, { ...state, count: 0 }, 'updatable').bytes);
+            writeChunk(session.update(bid, { count: 5 }));
+          }
+          return;
+        }
+        if (action === 'finish') {
+          // Resolve any remaining deferred boundaries before closing.
+          for (const [name, bid] of [...boundaries]) {
+            boundaries.delete(name);
+            writeChunk(session.resumeCurrent(bid, 'final').bytes);
+          }
+          const done = session.advance();
+          writeChunk(done.bytes);
+          cleanup();
+          res.end();
+        }
+      };
+      const timeout = setTimeout(() => {
+        cleanup();
+        res.destroy();
+      }, 30_000);
+      timeout.unref();
+      dpuControllers.set(id, handleAction);
+      res.once('close', cleanup);
+      if (url.searchParams.has('immediate')) {
+        handleAction('fast-counter');
+        handleAction('scriptless-note');
+        handleAction('slow-parent');
+        handleAction('finish');
+      }
       return true;
     }
     if (url.pathname !== '/streaming-bootstrap/fixture.html') return false;

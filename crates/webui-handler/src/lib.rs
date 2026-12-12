@@ -2905,7 +2905,7 @@ impl WebUIHandler {
     ///
     /// The `context` parameter contains scope-local variables that are accessible during rendering,
     /// such as loop iteration variables. This is separate from the global `state`.
-    fn process_fragment_target<'data>(
+    pub(crate) fn process_fragment_target<'data>(
         &self,
         target: Option<usize>,
         fragment_id: &str,

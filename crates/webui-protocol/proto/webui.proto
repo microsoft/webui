@@ -293,6 +293,15 @@ message WebUIFragmentBoundary {
   bool may_repeat = 6;
   // Whether this fragment opens or closes the declaration's body.
   BoundaryPhase phase = 7;
+  // Optional compiled fragment record for authored `<fallback>...</fallback>`
+  // markup, emitted inside `<?start name="wb{id}">...<?end>` only when this
+  // boundary is deferred out of order. Empty when no fallback was authored
+  // (deferring then emits `<?marker name="wb{id}">`).
+  string fallback_fragment_id = 8;
+  // True when compile-time placement analysis proved this declaration sits in
+  // a Document TreeScope HTML parent and may be deferred out of order via
+  // `<template for="wb{id}">`. False inside ShadowRoots.
+  bool deferrable = 9;
 }
 
 // Declarative route definition linking a URL path template to a component.

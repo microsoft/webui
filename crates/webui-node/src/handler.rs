@@ -519,6 +519,9 @@ pub struct JsBoundaryDescriptor {
     pub name: String,
     /// Evaluated boundary key, preserving string-versus-number identity.
     pub key: Option<Either<String, f64>>,
+    /// True when this occurrence sits in Document Light DOM and can be deferred
+    /// out of order via `advance()` and resolved later via `resume()` / `resumeCurrent()`.
+    pub deferrable: bool,
 }
 
 /// Bytes and continuation state returned by one streaming session step.
@@ -591,7 +594,7 @@ impl StreamingSession {
         }
     }
 
-    /// Commit the pending occurrence against the session's retained state.
+    /// Commit the pending or deferred occurrence against the session's retained state.
     ///
     /// Preserves the checkpoint flush while skipping state re-parsing and
     /// overlay diffing when no data changed since the preceding step.
@@ -608,16 +611,20 @@ impl StreamingSession {
             .map_err(streaming_error)
     }
 
-    /// Write the parent bytes after the committed occurrence.
-    ///
-    /// Valid only after `resume()`. Returns the next boundary occurrence or
-    /// completes the document tail.
+    /// Advance past a committed boundary, defer a pending boundary out of order,
+    /// or emit the terminal record once all deferred boundaries have resumed.
     #[napi]
     pub fn advance(&mut self) -> napi::Result<JsStreamStep> {
         self.inner
             .advance()
             .and_then(stream_step)
             .map_err(streaming_error)
+    }
+
+    /// Number of deferred boundary occurrences still awaiting `resume()` / `resumeCurrent()`.
+    #[napi]
+    pub fn deferred_count(&self) -> u32 {
+        u32::try_from(self.inner.deferred_count()).unwrap_or(u32::MAX)
     }
 
     /// Push a projected state patch to a committed updatable boundary.
@@ -659,6 +666,7 @@ fn boundary_descriptor(
         owner: boundary.owner.to_string(),
         name: boundary.name.to_string(),
         key: boundary.key.map(boundary_key).transpose()?,
+        deferrable: boundary.deferrable,
     })
 }
 
@@ -1210,10 +1218,11 @@ mod tests {
     }
 
     #[test]
-    fn streaming_advance_rejects_out_of_order_calls() {
+    fn streaming_advance_defers_and_rejects_invalid_order_without_poisoning() {
         let proto = build_protocol(concat!(
             "<html><head></head><body>",
-            r#"<boundary name="first"><p>first</p></boundary>"#,
+            r#"<boundary name="first"><fallback>wait</fallback><p>{{firstVal}}</p></boundary>"#,
+            r#"<boundary name="second"><p>{{secondVal}}</p></boundary>"#,
             "</body></html>",
         ));
         let protocol = Protocol::new(Buffer::from(proto), None).expect("protocol should load");
@@ -1230,24 +1239,57 @@ mod tests {
             .contains("start must be called before this operation"));
 
         let start = session
-            .start(Either::B(StateJsonInput::Owned("{}".to_string())))
+            .start(Either::B(StateJsonInput::Owned(
+                r#"{"firstVal":"one","secondVal":"two"}"#.to_string(),
+            )))
             .expect("start should succeed");
-        let before_resume = session
+        let first = start.boundary.expect("first boundary should be returned");
+        assert!(first.deferrable);
+
+        // Defer first via advance() -> emits fallback placeholder and discovers second.
+        let deferred = session.advance().expect("advance should defer first");
+        assert_eq!(session.deferred_count(), 1);
+        assert!(std::str::from_utf8(&deferred.bytes)
+            .unwrap()
+            .contains(r#"<?start name="wb0">wait<?end>"#));
+        let second = deferred.boundary.expect("second boundary");
+
+        // Defer second via advance() -> reaches body_end.
+        let at_end = session.advance().expect("advance should defer second");
+        assert!(!at_end.done);
+        assert!(at_end.boundary.is_none());
+        assert_eq!(session.deferred_count(), 2);
+
+        // Advancing before resuming deferred boundaries fails cleanly without poisoning.
+        assert!(session
             .advance()
             .err()
-            .expect("advance before resume should fail");
-        assert!(before_resume
+            .expect("advance with deferred remaining should fail")
             .to_string()
-            .contains("there is no committed boundary to advance past"));
+            .contains("deferred boundary"));
 
-        let boundary = start.boundary.expect("first boundary should be returned");
-        session
+        // Resume out of order using resume_current() and resume()!
+        let p1 = session
+            .resume_current(second.instance_id, None)
+            .expect("resume_current should commit second");
+        assert!(std::str::from_utf8(&p1.bytes)
+            .unwrap()
+            .contains(r#"<template for="wb1"><p>two</p></template>"#));
+
+        let p0 = session
             .resume(
-                boundary.instance_id,
-                Either::B(StateJsonInput::Owned("{}".to_string())),
+                first.instance_id,
+                Either::B(StateJsonInput::Owned(
+                    r#"{"firstVal":"updated"}"#.to_string(),
+                )),
                 None,
             )
-            .expect("resume should still succeed after rejected advance");
+            .expect("resume should commit first");
+        assert!(std::str::from_utf8(&p0.bytes)
+            .unwrap()
+            .contains(r#"<template for="wb0"><p>updated</p></template>"#));
+        assert_eq!(session.deferred_count(), 0);
+
         assert!(session.advance().expect("advance should complete").done);
     }
 

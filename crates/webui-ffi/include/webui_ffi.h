@@ -386,12 +386,39 @@ webui_streaming_step_t *webui_streaming_session_resume(webui_streaming_session_t
                                                        webui_boundary_mode_t mode);
 
 /**
- * Advance through parent bytes to the next occurrence or terminal completion.
+ * Commit the pending or deferred occurrence against the session's retained state.
  *
- * This call is valid only after [`webui_streaming_session_resume`] commits the
- * pending occurrence. The returned owned step follows the same ownership rules
- * as start and resume and must be released with [`webui_streaming_step_destroy`].
- * A `NULL` return indicates an error available through [`webui_last_error`].
+ * `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
+ * [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. The returned owned step must be released
+ * with [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
+ * available through [`webui_last_error`].
+ *
+ * # Safety
+ *
+ * `session_ptr` must be a live session handle with no concurrent operation.
+ */
+webui_streaming_step_t *webui_streaming_session_resume_current(webui_streaming_session_t *session_ptr,
+                                                               uint32_t instance_id,
+                                                               webui_boundary_mode_t mode);
+
+/**
+ * Return the number of deferred boundary occurrences still awaiting resume.
+ *
+ * Returns `0` and sets [`webui_last_error`] when `session_ptr` is `NULL`.
+ *
+ * # Safety
+ *
+ * `session_ptr` must be a live session handle with no concurrent mutation.
+ */
+uintptr_t webui_streaming_session_deferred_count(const webui_streaming_session_t *session_ptr);
+
+/**
+ * Advance past a committed boundary, defer a pending boundary out of order,
+ * or emit the terminal record once all deferred boundaries have resumed.
+ *
+ * The returned owned step follows the same ownership rules as start and resume
+ * and must be released with [`webui_streaming_step_destroy`]. A `NULL` return
+ * indicates an error available through [`webui_last_error`].
  *
  * # Safety
  *
@@ -500,6 +527,20 @@ bool webui_streaming_step_boundary_instance_id(const webui_streaming_step_t *ste
  */
 bool webui_streaming_step_boundary_declaration_id(const webui_streaming_step_t *step_ptr,
                                                   uint32_t *out_declaration_id);
+
+/**
+ * Read whether the pending boundary may be deferred out of order via `advance`.
+ *
+ * Returns `false` and leaves `out_deferrable` untouched when the step has no
+ * boundary or an argument is invalid.
+ *
+ * # Safety
+ *
+ * * `step_ptr` must be a live step handle with no concurrent destroy.
+ * * `out_deferrable` must be non-null and writable.
+ */
+bool webui_streaming_step_boundary_deferrable(const webui_streaming_step_t *step_ptr,
+                                              bool *out_deferrable);
 
 /**
  * Borrow the pending boundary owner's UTF-8 bytes.

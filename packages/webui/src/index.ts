@@ -45,9 +45,9 @@ export interface ComponentStyles {
   closures: Record<string, string[]>;
 }
 
-/** A runtime-discovered boundary occurrence waiting to be resumed. */
+/** A runtime-discovered boundary occurrence waiting to be resumed or deferred. */
 export interface BoundaryDescriptor {
-  /** Gapless response-local occurrence ID passed to `resume()` and `update()`. */
+  /** Gapless response-local occurrence ID passed to `resume()`, `resumeCurrent()`, and `update()`. */
   instanceId: number;
   /** Stable build-local ID for the authored boundary declaration. */
   declarationId: number;
@@ -57,6 +57,8 @@ export interface BoundaryDescriptor {
   name: string;
   /** Evaluated boundary key, preserving its authored JSON type. */
   key?: string | number;
+  /** True when this occurrence sits in Document Light DOM and can be deferred out of order via `advance()`. */
+  deferrable: boolean;
 }
 
 /** Bytes and continuation state produced by a streaming session step. */
@@ -182,6 +184,7 @@ interface NativeStreamingSession {
   ): NativeStreamStep;
   resumeCurrent(instanceId: number, mode?: BoundaryMode): NativeStreamStep;
   advance(): NativeStreamStep;
+  deferredCount(): number;
   update(instanceId: number, patchJson: NativeStateJson): Buffer;
 }
 
@@ -191,6 +194,7 @@ interface NativeBoundaryDescriptor {
   owner: string;
   name: string;
   key?: string | number | null;
+  deferrable: boolean;
 }
 
 interface NativeStreamStep {
@@ -404,7 +408,7 @@ export class StreamingSession {
     return toStreamStep(this.#native.start(encodeStreamingStateInput(state)));
   }
 
-  /** Commit the pending occurrence through its checkpoint, then stop. */
+  /** Commit the pending or deferred occurrence through its checkpoint, then stop. */
   resume(
     instanceId: number,
     state: PreparedState | object | string | Uint8Array,
@@ -416,16 +420,24 @@ export class StreamingSession {
   }
 
   /**
-   * Commit the pending occurrence against the session's retained state without
-   * supplying a new state payload.
+   * Commit the pending or deferred occurrence against the session's retained
+   * state without supplying a new state payload.
    */
   resumeCurrent(instanceId: number, mode: BoundaryMode = "final"): StreamStep {
     return toStreamStep(this.#native.resumeCurrent(instanceId, mode));
   }
 
-  /** Write following parent bytes and discover the next boundary or terminal. */
+  /**
+   * Advance past a committed boundary, defer a pending boundary out of order,
+   * or emit the terminal record once all deferred boundaries have resumed.
+   */
   advance(): StreamStep {
     return toStreamStep(this.#native.advance());
+  }
+
+  /** Number of deferred boundary occurrences still awaiting `resume()` or `resumeCurrent()`. */
+  deferredCount(): number {
+    return this.#native.deferredCount();
   }
 
   /** Push a projected state patch to a committed `updatable` occurrence. */
@@ -454,6 +466,7 @@ function toBoundaryDescriptor(
     declarationId: boundary.declarationId,
     owner: boundary.owner,
     name: boundary.name,
+    deferrable: boundary.deferrable,
   };
   if (boundary.key !== undefined && boundary.key !== null) {
     descriptor.key = boundary.key;

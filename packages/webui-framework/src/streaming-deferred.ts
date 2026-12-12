@@ -165,9 +165,7 @@ export function configureStreamingFailureHandler(
 }
 
 function fail(reason: string): void {
-  if (!failureHandler) {
-    throw new Error('streaming failure handler is not installed');
-  }
+  if (!failureHandler) throw new Error('no failure handler');
   failureHandler(reason);
 }
 
@@ -176,43 +174,25 @@ function tagOf(el: Element): string {
 }
 
 function missingTemplateReason(tag: string): string {
-  return `template metadata missing while activating <${tag}>`;
+  return `missing template for <${tag}>`;
 }
 
-/**
- * Report a hook that answered outside the shared activation contract.
- *
- * Kept distinct from `missingTemplateReason` on purpose: folding an
- * unrecognized code into "missing template" sends every reader looking for
- * absent metadata when the real defect is a hook returning a code this
- * coordinator cannot decode.
- */
 function invalidOutcomeReason(tag: string): string {
-  return `<${tag}> returned an unrecognized streaming activation outcome ${
+  return `<${tag}> returned unrecognized streaming activation outcome ${
     String(invalidActivationOutcome)
   }`;
 }
 
 function barrierLimitReason(): string {
-  return `pending ancestor-barrier root count exceeds ${MAX_PENDING_BARRIER_ROOTS}`;
+  return `barrier roots exceed ${MAX_PENDING_BARRIER_ROOTS}`;
 }
 
-/**
- * Deliver a replayed patch, halting when the target cannot accept one.
- *
- * Only successfully activated roots reach this, and `setState` is defined on
- * `TemplateElement` itself, so a missing one means something registered a
- * boundary activation hook without the reactive surface behind it. The
- * coordinator has already promised this boundary an update it can no longer
- * deliver, and a page that silently drops every future update is worse than a
- * loud stop.
- */
 function requireStateUpdate(
   el: Element,
   patch: Record<string, unknown>,
 ): void {
   if (applyStateUpdate(el, patch)) return;
-  fail(`<${tagOf(el)}> activated without a setState() method`);
+  fail(`<${tagOf(el)}> lacks setState()`);
 }
 
 /** Join one activated root to its boundary and replay any collapsed patch. */
@@ -385,21 +365,12 @@ function onTagDefined(tag: string, generation: number): void {
       try {
         customElements.upgrade(el);
       } catch (error) {
-        fail(
-          `failed to upgrade detached <${tag}>: ${
-            streamingErrorMessage(error)
-          }`,
-        );
+        fail(`detached <${tag}> upgrade: ${streamingErrorMessage(error)}`);
         return;
       }
       const hook = (el as BoundaryActivatable)[STREAMING_BOUNDARY_ACTIVATE];
-      if (
-        el.hasAttribute(STREAMED_HOST_ATTR) &&
-        typeof hook !== 'function'
-      ) {
-        fail(
-          `upgrading detached <${tag}> did not install its streaming activation hook`,
-        );
+      if (el.hasAttribute(STREAMED_HOST_ATTR) && typeof hook !== 'function') {
+        fail(`detached <${tag}> missing activation hook`);
         return;
       }
     }
@@ -501,7 +472,7 @@ export function activateDeferredTree(
   let elements = 0;
   while (node && node !== end) {
     if (visited >= MAX_MARKER_SCAN_NODES) {
-      return `streaming boundary walk exceeds ${MAX_MARKER_SCAN_NODES} nodes`;
+      return `walk exceeds ${MAX_MARKER_SCAN_NODES}`;
     }
     visited++;
     const isElement = node.nodeType === 1 /* ELEMENT_NODE */;
@@ -511,7 +482,7 @@ export function activateDeferredTree(
       (node as Element).hasAttribute(STREAMED_HOST_ATTR);
     if (countRetention && marked) {
       if (updates.retained >= MAX_ELEMENTS_PER_BOUNDARY) {
-        return `updatable streaming boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
+        return `boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
       }
       updates.retained++;
     }
@@ -525,7 +496,7 @@ export function activateDeferredTree(
     skippingDeferredDescendants = false;
     if (isElement) {
       if (elements >= MAX_ELEMENTS_PER_BOUNDARY) {
-        return `streaming boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} elements`;
+        return `boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} elements`;
       }
       elements++;
       // An unmarked element is never a streaming root, so it never needs the
@@ -541,7 +512,7 @@ export function activateDeferredTree(
             return invalidOutcomeReason(tagOf(el));
           }
           if (outcome === ELEMENT_LIMIT_FAILURE) {
-            return `pending undefined root count exceeds ${MAX_PENDING_UNDEFINED_ROOTS}`;
+            return `pending roots exceed ${MAX_PENDING_UNDEFINED_ROOTS}`;
           }
           if (outcome === ELEMENT_BARRIER_LIMIT_FAILURE) {
             return barrierLimitReason();
@@ -563,7 +534,7 @@ export function activateDeferredTree(
     node = nextWithinRoot(node, root);
   }
   return end && node !== end
-    ? 'streaming boundary end marker became unreachable during activation'
+    ? 'boundary end marker unreachable'
     : null;
 }
 

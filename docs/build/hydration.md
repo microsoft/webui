@@ -243,9 +243,33 @@ startRuntime();
 ```
 
 The host receives a descriptor when rendering reaches `search-ready`.
-`resume` writes only that boundary, allowing `<search-box>` to hydrate once its
-code and metadata are ready. `advance` continues through the parent section and
-the next boundary or response end.
+`resume` / `resume_current` (`resumeCurrent`) writes only that boundary,
+allowing `<search-box>` to hydrate once its code and metadata are ready.
+`advance` continues through the parent section and the next boundary or
+response end - or, when called on a pending `deferrable` Document-HTML
+boundary, emits its placeholder (`<fallback>` if authored) and parks it so the
+rest of the shell flushes immediately and deferred boundaries resolve out of
+order at the tail of `<body>`.
+
+### Out-of-order streaming and browser support
+
+Deferred boundaries stream as HTML Declarative Partial Updates
+(`<template for="wb{id}">` targeting `<?marker>` / `<?start>...<?end>`):
+
+- **Chrome and Edge 150+**: patched natively in the HTML parser with zero
+  fallback JS downloaded, zero allocations, and zero `MutationObserver`s.
+- **Firefox, Safari, and older browsers**: `@microsoft/webui-framework/streaming.js`
+  detects the absence of `HTMLTemplateElement.prototype.htmlFor`, lazily loads
+  a compact fallback chunk, swaps `<template for="wb...">` patches into their
+  placeholder ranges (including attaching Declarative Shadow DOM), and
+  hydrates through the exact same coordinator.
+- **Preload scanner hoisting**: WebUI automatically hoists `<link rel="preload">`,
+  `<link rel="modulepreload">`, and CSS `<link>` hints immediately ahead of
+  each `<template for="wb{id}">` (preserving CSP nonces) so browsers begin
+  fetching boundary assets immediately instead of waiting for patch adoption.
+- **Scriptless deferred boundaries**: `Final` deferred boundaries containing
+  pure HTML (no WebUI component hosts) omit `<script>` and `<webui-hydrate>`
+  scaffolding completely.
 
 Boundaries can also occur in true conditions and selected route content. A
 boundary-bearing subtree reached from a `<for>` body fails the build with

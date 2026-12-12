@@ -62,6 +62,7 @@ def test_discovers_resumes_updates_and_completes(streaming_renderer: Renderer) -
         owner="index.html",
         name="greeting",
         key=10,
+        deferrable=True,
     )
 
     greeting_commit = session.resume(
@@ -188,16 +189,38 @@ def test_updates_require_committed_updatable_occurrence(
     finish_stream(session, session.advance())
 
 
-def test_advance_requires_a_committed_boundary(streaming_renderer: Renderer) -> None:
+def test_advance_defers_and_resumes_out_of_order(streaming_renderer: Renderer) -> None:
     session = streaming_renderer.stream_response()
     greeting = require_boundary(session.start(STREAMING_STATE))
+    assert greeting.deferrable
 
-    with pytest.raises(StreamingError, match="pending"):
+    # Defer greeting, status, and summary via advance()
+    status_step = session.advance()
+    assert b'<?marker name="wb0">' in status_step.bytes
+    status = require_boundary(status_step)
+    summary_step = session.advance()
+    summary = require_boundary(summary_step)
+    at_end = session.advance()
+    assert not at_end.done
+    assert at_end.boundary is None
+    assert session.deferred_count == 3
+
+    # Advancing before resuming deferred boundaries fails cleanly
+    with pytest.raises(StreamingError, match="deferred boundary"):
         session.advance()
 
-    committed = session.resume(greeting.instance_id, STREAMING_STATE)
-    assert committed.boundary is None
-    assert require_boundary(session.advance()).name == "status"
+    # Resume out of order using resume() and resume_current()
+    p2 = session.resume_current(summary.instance_id)
+    assert b'<template for="wb2">' in p2.bytes
+    p0 = session.resume(greeting.instance_id, STREAMING_STATE)
+    assert b'<template for="wb0">' in p0.bytes
+    p1 = session.resume_current(status.instance_id)
+    assert b'<template for="wb1">' in p1.bytes
+    assert session.deferred_count == 0
+
+    done = session.advance()
+    assert done.done
+    assert b"</html>" in done.bytes
 
 
 def test_resume_rejects_wrong_instance_without_advancing(
