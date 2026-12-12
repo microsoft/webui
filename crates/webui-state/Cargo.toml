@@ -18,6 +18,8 @@ name = "webui_state"
 [features]
 default = ["derive"]
 derive = ["dep:microsoft-webui-state-derive"]
+# Direct StateRef borrowing from OwnedJsonTape (used by streaming-tape hosts).
+owned-tape-ref = []
 
 [dependencies]
 microsoft-webui-state-derive = { path = "../webui-state-derive", version = "3.5.1", optional = true }

@@ -6,10 +6,12 @@
 use std::sync::Arc;
 
 use serde_json::Value;
+#[cfg(feature = "streaming-tape")]
+use webui_state::{JsonTape, OwnedJsonTape};
 
 use super::session::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryMode, SessionCall, SessionCore, StreamStatus,
-    StreamingState,
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryMode, SessionCall, SessionCore,
+    SessionStateInput, StreamStatus, StreamingState,
 };
 use super::StreamingSink;
 use crate::route_handler::Protocol;
@@ -24,30 +26,27 @@ use crate::{FlushWriter, RenderOptions, ResponseWriter, Result, WebUIHandler};
 pub struct BufferSink {
     bytes: Vec<u8>,
     last_flush: usize,
+    reserve_hint: usize,
 }
 
 impl BufferSink {
-    fn reset(&mut self) {
+    fn reset(&mut self, reserve_hint: usize) {
         self.bytes.clear();
         self.last_flush = 0;
+        self.reserve_hint = reserve_hint;
     }
 }
 
 impl ResponseWriter for BufferSink {
     fn write(&mut self, content: &str) -> Result<()> {
+        if self.bytes.is_empty() && self.reserve_hint > content.len() {
+            self.bytes.reserve(self.reserve_hint);
+        }
         self.bytes.extend_from_slice(content.as_bytes());
         Ok(())
     }
 
-    fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
-        crate::append_attribute_to_bytes(&mut self.bytes, name, value);
-        Ok(())
-    }
-
-    fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
-        crate::append_boolean_attribute_to_bytes(&mut self.bytes, name);
-        Ok(())
-    }
+    crate::bytes_response_writer_methods!(bytes);
 
     fn end(&mut self) -> Result<()> {
         Ok(())
@@ -118,9 +117,13 @@ pub struct StreamingSession {
     options: SessionOptions,
     core: SessionCore,
     sink: BufferSink,
+    opening_buf: String,
+    resume_capacity_hint: usize,
 }
 
 impl StreamingSession {
+    const MAX_RESUME_CAPACITY_HINT: usize = 16 * 1024;
+
     /// Create an unstarted owned session.
     pub fn new(
         handler: Arc<WebUIHandler>,
@@ -134,6 +137,8 @@ impl StreamingSession {
             options,
             core,
             sink: BufferSink::default(),
+            opening_buf: String::new(),
+            resume_capacity_hint: 0,
         })
     }
 
@@ -145,12 +150,17 @@ impl StreamingSession {
         &mut self,
         state: impl Into<StreamingState<'state>>,
     ) -> Result<StreamStep> {
-        match state.into() {
-            StreamingState::Borrowed(state) => self.step(|core, call| core.start(call, state)),
-            StreamingState::Owned(state) => {
-                self.step(move |core, call| core.start_owned(call, state))
-            }
-        }
+        let state: SessionStateInput<'state> = state.into().into();
+        self.step(0, false, move |core, call| core.start(call, state))
+    }
+
+    /// Render until the first runtime boundary occurrence or terminal using an
+    /// immutable parsed JSON tape without allocating a `serde_json::Value` tree.
+    #[cfg(feature = "streaming-tape")]
+    pub fn start_tape(&mut self, state: Arc<OwnedJsonTape>) -> Result<StreamStep> {
+        self.step(0, false, move |core, call| {
+            core.start(call, SessionStateInput::Tape(state))
+        })
     }
 
     /// Commit the pending occurrence through its checkpoint, then stop.
@@ -171,14 +181,54 @@ impl StreamingSession {
         state: impl Into<StreamingState<'state>>,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
-        match state.into() {
-            StreamingState::Borrowed(state) => {
-                self.step(|core, call| core.resume(call, instance_id, state, mode))
-            }
-            StreamingState::Owned(state) => {
-                self.step(move |core, call| core.resume_owned(call, instance_id, state, mode))
-            }
-        }
+        let state: SessionStateInput<'state> = state.into().into();
+        let hint = self.resume_capacity_hint;
+        self.step(hint, true, move |core, call| {
+            core.resume(call, instance_id, state, mode)
+        })
+    }
+
+    /// Commit the pending occurrence using an immutable parsed JSON tape.
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: Arc<OwnedJsonTape>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStep> {
+        let hint = self.resume_capacity_hint;
+        self.step(hint, true, move |core, call| {
+            core.resume(call, instance_id, SessionStateInput::Tape(state), mode)
+        })
+    }
+
+    /// Commit the pending occurrence using a borrowed JSON tape.
+    ///
+    /// Allows callers backed by a reusable scratch tape buffer to diff and
+    /// overlay state changes without allocating a per-call [`OwnedJsonTape`].
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_borrowed_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: JsonTape<'_>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStep> {
+        let hint = self.resume_capacity_hint;
+        self.step(hint, true, move |core, call| {
+            core.resume(
+                call,
+                instance_id,
+                SessionStateInput::BorrowedTape(state),
+                mode,
+            )
+        })
+    }
+
+    /// Borrow the session's currently retained base tape, if any.
+    #[cfg(feature = "streaming-tape")]
+    #[must_use]
+    pub fn retained_base_tape(&self) -> Option<&Arc<OwnedJsonTape>> {
+        self.core.retained_base_tape()
     }
 
     /// Commit the pending occurrence against the session's retained state.
@@ -191,14 +241,17 @@ impl StreamingSession {
         instance_id: BoundaryInstanceId,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
-        self.step(|core, call| core.resume_current(call, instance_id, mode))
+        let hint = self.resume_capacity_hint;
+        self.step(hint, true, |core, call| {
+            core.resume_current(call, instance_id, mode)
+        })
     }
 
     /// Write the ordinary parent bytes that follow a committed occurrence.
     ///
     /// Valid only after [`Self::resume`].
     pub fn advance(&mut self) -> Result<StreamStep> {
-        self.step(SessionCore::advance)
+        self.step(0, false, SessionCore::advance)
     }
 
     /// Emit an update for one committed updatable runtime occurrence.
@@ -206,14 +259,10 @@ impl StreamingSession {
     /// Valid between [`Self::resume`] and [`Self::advance`], so a host can
     /// revise the occurrence it just committed while the response stays open.
     pub fn update(&mut self, instance_id: BoundaryInstanceId, patch: &Value) -> Result<Vec<u8>> {
-        self.sink.reset();
+        self.sink.reset(0);
         let options = render_options(&self.options);
-        let mut sink = StreamingSink {
-            transport: &mut self.sink,
-            component_opening: None,
-            written: 0,
-            flushed: 0,
-        };
+        let mut sink =
+            StreamingSink::with_opening_buf(&mut self.sink, std::mem::take(&mut self.opening_buf));
         let result = self.core.update(
             SessionCall {
                 handler: &self.handler,
@@ -224,13 +273,14 @@ impl StreamingSession {
             instance_id,
             patch,
         );
+        self.opening_buf = sink.into_opening_buf();
         match result {
             Ok(()) => {
                 verify_flush_boundary(&self.sink)?;
                 Ok(std::mem::take(&mut self.sink.bytes))
             }
             Err(error) => {
-                self.sink.reset();
+                self.sink.reset(0);
                 Err(error)
             }
         }
@@ -244,16 +294,14 @@ impl StreamingSession {
 
     fn step(
         &mut self,
+        reserve_hint: usize,
+        update_resume_hint: bool,
         operation: impl FnOnce(&mut SessionCore, SessionCall<'_, '_>) -> Result<StreamStatus>,
     ) -> Result<StreamStep> {
-        self.sink.reset();
+        self.sink.reset(reserve_hint);
         let options = render_options(&self.options);
-        let mut sink = StreamingSink {
-            transport: &mut self.sink,
-            component_opening: None,
-            written: 0,
-            flushed: 0,
-        };
+        let mut sink =
+            StreamingSink::with_opening_buf(&mut self.sink, std::mem::take(&mut self.opening_buf));
         let status = operation(
             &mut self.core,
             SessionCall {
@@ -263,17 +311,22 @@ impl StreamingSession {
                 writer: &mut sink,
             },
         );
+        self.opening_buf = sink.into_opening_buf();
         match status {
             Ok(status) => {
                 verify_flush_boundary(&self.sink)?;
+                let bytes = std::mem::take(&mut self.sink.bytes);
+                if update_resume_hint && !bytes.is_empty() {
+                    self.resume_capacity_hint = bytes.len().min(Self::MAX_RESUME_CAPACITY_HINT);
+                }
                 Ok(StreamStep {
-                    bytes: std::mem::take(&mut self.sink.bytes),
+                    bytes,
                     boundary: status.boundary,
                     done: status.done,
                 })
             }
             Err(error) => {
-                self.sink.reset();
+                self.sink.reset(0);
                 Err(error)
             }
         }
@@ -342,8 +395,77 @@ mod tests {
         assert!(super::verify_flush_boundary(&sink).is_ok());
         sink.write("tail").expect("write");
         assert!(super::verify_flush_boundary(&sink).is_err());
-        sink.reset();
+        sink.reset(0);
         assert!(super::verify_flush_boundary(&sink).is_ok());
+    }
+
+    #[test]
+    fn streaming_sink_escapes_directly_tracks_flushes_and_bounds_opening_buffer() {
+        let mut transport = BufferSink::default();
+
+        // Empty escaped write must not mark transport dirty.
+        let mut opening_buf = {
+            let mut sink = super::StreamingSink::new(&mut transport);
+            sink.write_escaped("").expect("empty escaped write");
+            sink.stream_flush().expect("no-op flush");
+            sink.into_opening_buf()
+        };
+        assert_eq!(transport.last_flush, 0);
+
+        // Escaped text, attribute, and style-link writes mark dirty and escape directly.
+        opening_buf = {
+            let mut sink = super::StreamingSink::with_opening_buf(&mut transport, opening_buf);
+            sink.write_escaped("a&<b>").expect("escaped text");
+            sink.write_escaped_attribute("title", "x\"y'z/w")
+                .expect("escaped attr");
+            sink.write_component_style_link(Some("/cdn/"), "a&b.css", "r<1>")
+                .expect("style link");
+            sink.stream_flush().expect("flush");
+            sink.into_opening_buf()
+        };
+        assert_eq!(transport.last_flush, transport.bytes.len());
+        let first = String::from_utf8(std::mem::take(&mut transport.bytes)).expect("utf8");
+        assert_eq!(
+            first,
+            "a&amp;&lt;b&gt; title=\"x&quot;y&#x27;z&#x2F;w\"<link rel=\"stylesheet\" href=\"&#x2F;cdn&#x2F;a&amp;b.css\" data-webui-resource=\"r&lt;1&gt;\" data-webui-strategy=\"link\">"
+        );
+
+        // Buffered component opening escapes attributes, injects deferred attrs, and reuses capacity.
+        opening_buf = {
+            let mut sink = super::StreamingSink::with_opening_buf(&mut transport, opening_buf);
+            sink.stream_begin_component().expect("begin");
+            sink.write("<x-card").expect("open");
+            sink.write_escaped_attribute("label", "a&b")
+                .expect("buffered escaped attr");
+            sink.stream_mark_component_root().expect("mark root");
+            sink.write(">").expect("close open");
+            sink.stream_commit_component(Some(3), Some(1), true)
+                .expect("commit");
+            sink.stream_flush().expect("flush component");
+            sink.into_opening_buf()
+        };
+        let second = String::from_utf8(std::mem::take(&mut transport.bytes)).expect("utf8");
+        assert_eq!(
+            second,
+            "<!--ws:3--><x-card label=\"a&amp;b\" data-ws data-ws-span=\"3\" data-ws-enclosing=\"1\">"
+        );
+
+        // Outlier opening buffer shrinks back to bounded capacity on step completion.
+        let retained = {
+            let mut sink = super::StreamingSink::with_opening_buf(&mut transport, opening_buf);
+            sink.stream_begin_component().expect("begin huge");
+            sink.write(&"a".repeat(8192)).expect("huge open");
+            sink.stream_mark_component_root().expect("mark huge root");
+            sink.write(">").expect("close huge");
+            sink.stream_commit_component(None, None, false)
+                .expect("commit huge");
+            sink.into_opening_buf()
+        };
+        assert!(retained.is_empty());
+        assert!(
+            retained.capacity()
+                <= super::StreamingSink::<BufferSink>::MAX_RETAINED_OPENING_CAPACITY
+        );
     }
 
     #[test]

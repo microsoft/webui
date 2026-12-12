@@ -826,6 +826,167 @@ describe('streamResponse', () => {
     assert.equal(byteDone.done, true);
     assert.equal(byteDone.bytes.toString('utf8'), expectedDone.bytes.toString('utf8'));
   });
+
+  test('accepts PreparedState in start/resume and supports resumeCurrent with byte-identical output', () => {
+    const protocol = streamingProtocol();
+    const initialState = { firstLabel: 'alpha', secondLabel: 'beta' };
+    const updatedSecond = { secondLabel: 'beta-updated' };
+
+    const expected = protocol.streamResponse(streamOptions);
+    const eStart = expected.start(initialState);
+    const eFirst = boundaryOf(eStart);
+    const eResume1 = expected.resume(eFirst.instanceId, initialState, 'final');
+    const eAdv1 = expected.advance();
+    const eSecond = boundaryOf(eAdv1);
+    const eResume2 = expected.resume(eSecond.instanceId, updatedSecond, 'final');
+    const eDone = expected.advance();
+
+    const preparedInitial = protocol.prepareState(initialState);
+    const preparedSecond = protocol.prepareState(updatedSecond);
+    const session = protocol.streamResponse(streamOptions);
+
+    const pStart = session.start(preparedInitial);
+    const pFirst = boundaryOf(pStart);
+    assert.equal(pStart.bytes.toString('utf8'), eStart.bytes.toString('utf8'));
+
+    const pResume1 = session.resumeCurrent(pFirst.instanceId, 'final');
+    assert.equal(pResume1.bytes.toString('utf8'), eResume1.bytes.toString('utf8'));
+
+    const pAdv1 = session.advance();
+    const pSecond = boundaryOf(pAdv1);
+    assert.equal(pAdv1.bytes.toString('utf8'), eAdv1.bytes.toString('utf8'));
+
+    const pResume2 = session.resume(pSecond.instanceId, preparedSecond, 'final');
+    assert.equal(pResume2.bytes.toString('utf8'), eResume2.bytes.toString('utf8'));
+
+    const pDone = session.advance();
+    assert.equal(pDone.done, true);
+    assert.equal(pDone.bytes.toString('utf8'), eDone.bytes.toString('utf8'));
+  });
+
+  test('enforces nominal PreparedState identity on renderPrepared and streaming APIs', () => {
+    const protocol = streamingProtocol();
+    const prepared = protocol.prepareState({ firstLabel: 'ok' });
+    const session = protocol.streamResponse(streamOptions);
+
+    // PreparedState is a nominal native class that JS cannot directly construct.
+    const PreparedCtor = (prepared as unknown as { constructor: new () => unknown }).constructor;
+    assert.equal(PreparedCtor.name, 'PreparedState');
+    assert.throws(() => new PreparedCtor());
+
+    // Passing plain values or other native wrapper objects to renderPrepared must fail.
+    assert.throws(() => protocol.renderPrepared({} as unknown as typeof prepared));
+    assert.throws(() => protocol.renderPrepared('{"firstLabel":"ok"}' as unknown as typeof prepared));
+    assert.throws(() => protocol.renderPrepared(protocol as unknown as typeof prepared));
+    assert.throws(() => protocol.renderPrepared(session as unknown as typeof prepared));
+  });
+
+  test('renders top-level numeric 1 -> 1.0 and 1.0 -> 1 updates during streaming resume', () => {
+    const protocol = streamingProtocol();
+    const session = protocol.streamResponse(streamOptions);
+
+    const start = session.start('{"firstLabel":1,"secondLabel":1.0}');
+    const first = boundaryOf(start);
+    const resumedFirst = session.resume(first.instanceId, '{"firstLabel":1.0}');
+    const firstHtml = resumedFirst.bytes.toString('utf8');
+    assert.ok(firstHtml.includes('<p class="item">1.0</p>'), firstHtml);
+    assert.ok(firstHtml.includes('"firstLabel":1.0'), firstHtml);
+
+    const next = session.advance();
+    const second = boundaryOf(next);
+    const resumedSecond = session.resume(second.instanceId, '{"secondLabel":1}');
+    const secondHtml = resumedSecond.bytes.toString('utf8');
+    assert.ok(secondHtml.includes('<p class="item">1</p>'), secondHtml);
+    assert.ok(secondHtml.includes('"secondLabel":1'), secondHtml);
+    assert.ok(!secondHtml.includes('"secondLabel":1.0'), secondHtml);
+
+    assert.equal(session.advance().done, true);
+  });
+
+  test('validates boundary mode before parsing resume JSON state', () => {
+    const protocol = streamingProtocol();
+    const session = protocol.streamResponse(streamOptions);
+    const first = boundaryOf(session.start({ firstLabel: 'alpha' }));
+
+    assert.throws(
+      () => session.resume(first.instanceId, '{not-valid-json', 'invalid-mode' as 'final'),
+      /final.*updatable|boundary mode|invalid-mode/i,
+    );
+  });
+
+  test('preserves stateRef=0 on unchanged nested scalar intermediate event paths and detects .length changes', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'webui-stream-event-scalar-'));
+    try {
+      writeFileSync(
+        join(directory, 'index.html'),
+        '<html><head></head><body>' +
+          '<boundary name="b0"><scalar-island></scalar-island></boundary>' +
+          '<boundary name="b1"><scalar-island></scalar-island></boundary>' +
+          '</body></html>',
+      );
+      writeFileSync(
+        join(directory, 'scalar-island.html'),
+        '<button @click="{open(selection.a.b)}">Go</button>',
+      );
+      writeFileSync(
+        join(directory, 'scalar-island.ts'),
+        'import { WebUIElement } from "@microsoft/webui-framework";\n' +
+          'export class ScalarIsland extends WebUIElement { open(_v: unknown) {} }\n' +
+          'ScalarIsland.define("scalar-island");\n',
+      );
+
+      const compiled = build({ appDir: directory, plugin: 'webui' });
+      const protocol = new Protocol(compiled.protocol, { plugin: 'webui' });
+      const session = protocol.streamResponse({ entry: 'index.html', requestPath: '/' });
+
+      const start = session.start({ selection: { a: 42 }, other: 1 });
+      const b0 = boundaryOf(start);
+      const r0 = session.resume(b0.instanceId, { selection: { a: 42 }, other: 2 });
+      const adv0 = session.advance();
+      const b1 = boundaryOf(adv0);
+      const r1 = session.resume(b1.instanceId, { selection: { a: false }, other: 3 });
+      const done = session.advance();
+      assert.equal(done.done, true);
+
+      const html = Buffer.concat([
+        start.bytes,
+        r0.bytes,
+        adv0.bytes,
+        r1.bytes,
+        done.bytes,
+      ]).toString('utf8');
+      assert.ok(html.includes('"stateRef":0'), html);
+
+      // Terminal `.length` on a String scalar must detect length changes instead of reusing stateRef=0.
+      writeFileSync(
+        join(directory, 'scalar-island.html'),
+        '<button @click="{open(selection.a.length)}">Go</button>',
+      );
+      const lenCompiled = build({ appDir: directory, plugin: 'webui' });
+      const lenProtocol = new Protocol(lenCompiled.protocol, { plugin: 'webui' });
+      const lenSession = lenProtocol.streamResponse({ entry: 'index.html', requestPath: '/' });
+
+      const lStart = lenSession.start({ selection: { a: 'abc' } });
+      const lb0 = boundaryOf(lStart);
+      const lr0 = lenSession.resume(lb0.instanceId, { selection: { a: 'abc' } });
+      const lAdv0 = lenSession.advance();
+      const lb1 = boundaryOf(lAdv0);
+      const lr1 = lenSession.resume(lb1.instanceId, { selection: { a: 'abcd' } });
+      const lDone = lenSession.advance();
+      assert.equal(lDone.done, true);
+
+      const lenHtml = Buffer.concat([
+        lStart.bytes,
+        lr0.bytes,
+        lAdv0.bytes,
+        lr1.bytes,
+        lDone.bytes,
+      ]).toString('utf8');
+      assert.ok(!lenHtml.includes('"stateRef":0'), lenHtml);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('streamResponse over node:http', () => {

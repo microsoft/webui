@@ -31,7 +31,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{
-    Buffer, Either, External, FromNapiValue, Function, TypeName, ValidateNapiValue,
+    Buffer, Either, FromNapiValue, Function, ObjectFinalize, TypeName, ValidateNapiValue,
 };
 use napi::Error as NapiError;
 use napi_derive::napi;
@@ -60,6 +60,13 @@ pub enum StateJsonInput<'env> {
 }
 
 impl StateJsonInput<'_> {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(text) => text.as_bytes(),
+            Self::Borrowed(bytes) => bytes,
+        }
+    }
+
     fn as_utf8_str(&self) -> napi::Result<&str> {
         match self {
             Self::Owned(text) => Ok(text.as_str()),
@@ -259,6 +266,35 @@ pub fn inspect(protocol_data: Buffer) -> napi::Result<String> {
         .map_err(|e| NapiError::from_reason(format!("Inspect error: Serialization error: {e}")))
 }
 
+/// An immutable, process-local parsed JSON tape snapshot.
+///
+/// Created via `Protocol.prepareState()` and passed to `renderPrepared()`,
+/// `StreamingSession.start()`, or `StreamingSession.resume()`. Exposed as a
+/// nominal N-API class so N-API enforces type-tagged identity checks before
+/// any Rust code accesses the underlying tape.
+#[napi(custom_finalize)]
+pub struct PreparedState {
+    tape: Arc<OwnedJsonTape>,
+    size_hint: i64,
+}
+
+impl PreparedState {
+    fn from_json_input(state_json: StateJsonInput<'_>) -> napi::Result<Self> {
+        let tape = parse_state_tape(state_json)?;
+        let size_hint = i64::try_from(tape.heap_bytes()).unwrap_or(i64::MAX);
+        Ok(Self { tape, size_hint })
+    }
+}
+
+impl ObjectFinalize for PreparedState {
+    fn finalize(self, env: napi::Env) -> napi::Result<()> {
+        if self.size_hint > 0 {
+            let _ = env.adjust_external_memory(-self.size_hint);
+        }
+        Ok(())
+    }
+}
+
 /// A decoded protocol and its reusable deterministic indices.
 ///
 /// Create this once when a Node server loads `protocol.bin`, then reuse it for
@@ -300,38 +336,31 @@ impl Protocol {
 
     /// Parse and retain an immutable, process-local flat JSON tape snapshot.
     ///
-    /// The returned N-API external owns the compact tape until its JavaScript
-    /// handle is garbage-collected.
+    /// The returned handle owns the compact tape until garbage-collected and
+    /// reports its external memory footprint to V8.
     #[napi]
     pub fn prepare_state(
         &self,
+        env: napi::Env,
         state_json: StateJsonInput<'_>,
-    ) -> napi::Result<External<OwnedJsonTape>> {
-        let tape = match state_json {
-            StateJsonInput::Owned(text) => OwnedJsonTape::from_string(text),
-            StateJsonInput::Borrowed(bytes) => {
-                let text = std::str::from_utf8(bytes).map_err(|error| {
-                    NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
-                })?;
-                OwnedJsonTape::parse_str(text)
-            }
+    ) -> napi::Result<PreparedState> {
+        let prepared = PreparedState::from_json_input(state_json)?;
+        if prepared.size_hint > 0 {
+            let _ = env.adjust_external_memory(prepared.size_hint);
         }
-        .map_err(|error| NapiError::from_reason(format!("State JSON error: {error}")))?;
-        let size_hint = tape.heap_bytes();
-        Ok(External::new_with_size_hint(tape, size_hint))
+        Ok(prepared)
     }
 
     /// Render an immutable state snapshot prepared by this process.
     #[napi]
     pub fn render_prepared(
         &self,
-        state: &External<OwnedJsonTape>,
+        state: &PreparedState,
         entry: String,
         request_path: String,
     ) -> napi::Result<Buffer> {
         let options = RenderOptions::new(&entry, &request_path);
-        let tape = state.as_tape();
-        self.render_buffer(&tape, &options)
+        self.render_buffer(state.tape.as_ref(), &options)
     }
 
     /// Stream an existing JSON string or UTF-8 Buffer/Uint8Array in bounded chunks.
@@ -507,10 +536,16 @@ pub struct JsStreamStep {
 impl StreamingSession {
     /// Render until the first runtime boundary occurrence or terminal.
     #[napi]
-    pub fn start(&mut self, state_json: StateJsonInput<'_>) -> napi::Result<JsStreamStep> {
-        let state = parse_state_json(state_json.as_utf8_str()?)?;
+    pub fn start(
+        &mut self,
+        state: Either<&PreparedState, StateJsonInput<'_>>,
+    ) -> napi::Result<JsStreamStep> {
+        let tape = match state {
+            Either::A(prepared) => Arc::clone(&prepared.tape),
+            Either::B(json_input) => parse_state_tape(json_input)?,
+        };
         self.inner
-            .start(state)
+            .start_tape(tape)
             .and_then(stream_step)
             .map_err(streaming_error)
     }
@@ -523,13 +558,52 @@ impl StreamingSession {
     pub fn resume(
         &mut self,
         instance_id: u32,
-        state_json: StateJsonInput<'_>,
+        state: Either<&PreparedState, StateJsonInput<'_>>,
         mode: Option<String>,
     ) -> napi::Result<JsStreamStep> {
-        let state = parse_state_json(state_json.as_utf8_str()?)?;
+        let mode = parse_boundary_mode(mode.as_deref())?;
+        let id = BoundaryInstanceId::from_raw(instance_id);
+        match state {
+            Either::A(prepared) => self
+                .inner
+                .resume_tape(id, Arc::clone(&prepared.tape), mode)
+                .and_then(stream_step)
+                .map_err(streaming_error),
+            Either::B(json_input) => {
+                if let Some(base) = self.inner.retained_base_tape() {
+                    if base.raw_json().as_bytes() == json_input.as_bytes() {
+                        let base = Arc::clone(base);
+                        return self
+                            .inner
+                            .resume_tape(id, base, mode)
+                            .and_then(stream_step)
+                            .map_err(streaming_error);
+                    }
+                }
+                let text = json_input.as_utf8_str()?;
+                with_thread_local_tape(text, |tape| {
+                    self.inner.resume_borrowed_tape(id, *tape, mode)
+                })
+                .map_err(state_tape_error)?
+                .and_then(stream_step)
+                .map_err(streaming_error)
+            }
+        }
+    }
+
+    /// Commit the pending occurrence against the session's retained state.
+    ///
+    /// Preserves the checkpoint flush while skipping state re-parsing and
+    /// overlay diffing when no data changed since the preceding step.
+    #[napi]
+    pub fn resume_current(
+        &mut self,
+        instance_id: u32,
+        mode: Option<String>,
+    ) -> napi::Result<JsStreamStep> {
         let mode = parse_boundary_mode(mode.as_deref())?;
         self.inner
-            .resume(BoundaryInstanceId::from_raw(instance_id), state, mode)
+            .resume_current(BoundaryInstanceId::from_raw(instance_id), mode)
             .and_then(stream_step)
             .map_err(streaming_error)
     }
@@ -556,14 +630,21 @@ impl StreamingSession {
         let patch = parse_state_json(patch_json.as_utf8_str()?)?;
         self.inner
             .update(BoundaryInstanceId::from_raw(instance_id), &patch)
-            .map(Buffer::from)
+            .map(into_bounded_buffer)
             .map_err(streaming_error)
     }
 }
 
+fn into_bounded_buffer(mut bytes: Vec<u8>) -> Buffer {
+    if bytes.capacity() > bytes.len().saturating_mul(2) && bytes.capacity() > 256 {
+        bytes.shrink_to_fit();
+    }
+    Buffer::from(bytes)
+}
+
 fn stream_step(step: HandlerStreamStep) -> webui_handler::Result<JsStreamStep> {
     Ok(JsStreamStep {
-        bytes: Buffer::from(step.bytes),
+        bytes: into_bounded_buffer(step.bytes),
         done: step.done,
         boundary: step.boundary.map(boundary_descriptor).transpose()?,
     })
@@ -614,6 +695,30 @@ fn decode_protocol(protocol_data: &[u8]) -> napi::Result<HandlerProtocol> {
 fn parse_state_json(state_json: &str) -> napi::Result<Value> {
     serde_json::from_str(state_json)
         .map_err(|e| NapiError::from_reason(format!("State JSON error: {e}")))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_utf8_error(error: std::str::Utf8Error) -> NapiError {
+    NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
+}
+
+#[cold]
+#[inline(never)]
+fn state_tape_error(error: impl std::fmt::Display) -> NapiError {
+    NapiError::from_reason(format!("State JSON error: {error}"))
+}
+
+fn parse_state_tape(state_json: StateJsonInput<'_>) -> napi::Result<Arc<OwnedJsonTape>> {
+    let tape = match state_json {
+        StateJsonInput::Owned(text) => OwnedJsonTape::from_string(text),
+        StateJsonInput::Borrowed(bytes) => {
+            let text = std::str::from_utf8(bytes).map_err(invalid_utf8_error)?;
+            OwnedJsonTape::parse_str(text)
+        }
+    }
+    .map_err(state_tape_error)?;
+    Ok(Arc::new(tape))
 }
 
 fn create_handler(plugin: Option<String>) -> napi::Result<WebUIHandler> {
@@ -794,6 +899,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn streaming_session_reuses_retained_tape_and_handles_borrowed_patch() -> napi::Result<()> {
+        let bytes = build_protocol(concat!(
+            "<html><head></head><body>",
+            r#"<boundary name="a"><p>{{title}}</p></boundary>"#,
+            r#"<boundary name="b"><p>{{weather.temp}}</p></boundary>"#,
+            "</body></html>",
+        ));
+        let protocol = Protocol::new(Buffer::from(bytes), None)?;
+        let mut session =
+            protocol.stream_response("index.html".to_string(), "/".to_string(), None)?;
+        let base_json = r#"{"title":"Hello","weather":{"temp":60}}"#;
+        let step0 = session.start(Either::B(StateJsonInput::Borrowed(base_json.as_bytes())))?;
+        let retained_ptr = session
+            .inner
+            .retained_base_tape()
+            .map(Arc::as_ptr)
+            .expect("start should retain base tape");
+        let b0 = step0.boundary.expect("first boundary");
+        let _ = session.resume(
+            b0.instance_id,
+            Either::B(StateJsonInput::Borrowed(base_json.as_bytes())),
+            None,
+        )?;
+        assert_eq!(
+            session.inner.retained_base_tape().map(Arc::as_ptr),
+            Some(retained_ptr),
+            "identical JSON resume should reuse the retained base tape"
+        );
+        let b1 = session.advance()?.boundary.expect("second boundary");
+        let step1 = session.resume(
+            b1.instance_id,
+            Either::B(StateJsonInput::Borrowed(br#"{"weather":{"temp":72}}"#)),
+            None,
+        )?;
+        assert!(
+            std::str::from_utf8(step1.bytes.as_ref())
+                .expect("utf8")
+                .contains("<p>72</p>"),
+            "borrowed tape patch should render updated weather"
+        );
+        assert!(session.advance()?.done);
+        Ok(())
+    }
+
     /// Helper: parse HTML into protobuf bytes for testing.
     fn build_protocol(html: &str) -> Vec<u8> {
         let mut parser = HtmlParser::new();
@@ -936,7 +1086,7 @@ mod tests {
         let state = r#"{"firstId":"alpha","firstLabel":"a","secondId":20,"secondLabel":"b"}"#;
 
         let first = session
-            .start(StateJsonInput::Borrowed(state.as_bytes()))
+            .start(Either::B(StateJsonInput::Borrowed(state.as_bytes())))
             .expect("start should discover first boundary");
         assert!(!first.done);
         assert!(!first.bytes.is_empty());
@@ -953,7 +1103,7 @@ mod tests {
         let resumed = session
             .resume(
                 first_boundary.instance_id,
-                StateJsonInput::Owned(state.to_string()),
+                Either::B(StateJsonInput::Owned(state.to_string())),
                 Some("final".to_string()),
             )
             .expect("resume should commit first boundary");
@@ -983,7 +1133,7 @@ mod tests {
         let resumed = session
             .resume(
                 second_boundary.instance_id,
-                StateJsonInput::Owned(state.to_string()),
+                Either::B(StateJsonInput::Owned(state.to_string())),
                 None,
             )
             .expect("resume should commit second boundary");
@@ -1015,14 +1165,16 @@ mod tests {
             .stream_response("index.html".to_string(), "/".to_string(), None)
             .expect("session should open");
         let first = session
-            .start(StateJsonInput::Owned(r#"{"count":1}"#.to_string()))
+            .start(Either::B(StateJsonInput::Owned(
+                r#"{"count":1}"#.to_string(),
+            )))
             .expect("start should discover first boundary")
             .boundary
             .expect("first boundary should be returned");
         let resumed = session
             .resume(
                 first.instance_id,
-                StateJsonInput::Owned(r#"{"count":1}"#.to_string()),
+                Either::B(StateJsonInput::Owned(r#"{"count":1}"#.to_string())),
                 Some("updatable".to_string()),
             )
             .expect("resume should commit updatable boundary");
@@ -1047,7 +1199,7 @@ mod tests {
         let resumed = session
             .resume(
                 second.instance_id,
-                StateJsonInput::Owned("{}".to_string()),
+                Either::B(StateJsonInput::Owned("{}".to_string())),
                 None,
             )
             .expect("second resume should commit boundary");
@@ -1078,7 +1230,7 @@ mod tests {
             .contains("start must be called before this operation"));
 
         let start = session
-            .start(StateJsonInput::Owned("{}".to_string()))
+            .start(Either::B(StateJsonInput::Owned("{}".to_string())))
             .expect("start should succeed");
         let before_resume = session
             .advance()
@@ -1092,7 +1244,7 @@ mod tests {
         session
             .resume(
                 boundary.instance_id,
-                StateJsonInput::Owned("{}".to_string()),
+                Either::B(StateJsonInput::Owned("{}".to_string())),
                 None,
             )
             .expect("resume should still succeed after rejected advance");
@@ -1108,13 +1260,91 @@ mod tests {
             .expect("session should open");
 
         let step = session
-            .start(StateJsonInput::Owned("{}".to_string()))
+            .start(Either::B(StateJsonInput::Owned("{}".to_string())))
             .expect("boundary-free start should complete");
         assert!(step.done);
         assert!(step.boundary.is_none());
         assert!(std::str::from_utf8(&step.bytes)
             .expect("output should be UTF-8")
             .contains("<p>done</p>"));
+    }
+
+    #[test]
+    fn streaming_prepared_state_and_resume_current_match_json_resume() {
+        let proto = build_protocol(concat!(
+            "<html><head></head><body>",
+            r#"<boundary name="first"><p>{{firstLabel}}</p></boundary>"#,
+            r#"<boundary name="second"><p>{{secondLabel}}</p></boundary>"#,
+            "</body></html>",
+        ));
+        let protocol = Protocol::new(Buffer::from(proto), None).expect("protocol should load");
+        let state = r#"{"firstLabel":"alpha","secondLabel":"beta"}"#;
+
+        let mut baseline_out = Vec::new();
+        {
+            let mut s = protocol
+                .stream_response("index.html".to_string(), "/".to_string(), None)
+                .expect("baseline session should open");
+            let step0 = s
+                .start(Either::B(StateJsonInput::Borrowed(state.as_bytes())))
+                .expect("start");
+            baseline_out.extend_from_slice(&step0.bytes);
+            let b0 = step0.boundary.expect("first boundary");
+            baseline_out.extend_from_slice(
+                &s.resume(
+                    b0.instance_id,
+                    Either::B(StateJsonInput::Borrowed(state.as_bytes())),
+                    Some("final".to_string()),
+                )
+                .expect("resume 0")
+                .bytes,
+            );
+            let adv = s.advance().expect("advance 1");
+            baseline_out.extend_from_slice(&adv.bytes);
+            let b1 = adv.boundary.expect("second boundary");
+            baseline_out.extend_from_slice(
+                &s.resume(
+                    b1.instance_id,
+                    Either::B(StateJsonInput::Borrowed(state.as_bytes())),
+                    Some("final".to_string()),
+                )
+                .expect("resume 1")
+                .bytes,
+            );
+            baseline_out.extend_from_slice(&s.advance().expect("done").bytes);
+        }
+
+        let prepared = PreparedState::from_json_input(StateJsonInput::Borrowed(state.as_bytes()))
+            .expect("prepare_state should succeed");
+        let mut prepared_out = Vec::new();
+        {
+            let mut s = protocol
+                .stream_response("index.html".to_string(), "/".to_string(), None)
+                .expect("prepared session should open");
+            let step0 = s.start(Either::A(&prepared)).expect("start prepared");
+            prepared_out.extend_from_slice(&step0.bytes);
+            let b0 = step0.boundary.expect("first boundary");
+            prepared_out.extend_from_slice(
+                &s.resume_current(b0.instance_id, Some("final".to_string()))
+                    .expect("resume_current 0")
+                    .bytes,
+            );
+            let adv = s.advance().expect("advance 1");
+            prepared_out.extend_from_slice(&adv.bytes);
+            let b1 = adv.boundary.expect("second boundary");
+            prepared_out.extend_from_slice(
+                &s.resume(
+                    b1.instance_id,
+                    Either::A(&prepared),
+                    Some("final".to_string()),
+                )
+                .expect("resume prepared 1")
+                .bytes,
+            );
+            prepared_out.extend_from_slice(&s.advance().expect("done").bytes);
+        }
+
+        assert_eq!(prepared_out, baseline_out);
     }
 
     #[test]

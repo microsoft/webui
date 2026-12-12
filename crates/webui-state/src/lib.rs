@@ -817,6 +817,36 @@ mod tests {
             find_state_by_dotted_path("title", &tape).and_then(StateRef::as_str),
             Some("Cached")
         );
+        // Direct OwnedJsonTape StateSource / root() must match as_tape().root().
+        #[cfg(feature = "owned-tape-ref")]
+        {
+            assert!(owned.root().value_equals(tape.root()));
+            assert_eq!(owned.root_compact_raw_json(), tape.root_compact_raw_json());
+            assert_eq!(
+                find_state_by_dotted_path("title", &owned).and_then(StateRef::as_str),
+                Some("Cached")
+            );
+            let obj = owned.root().as_object().expect("owned root object");
+            let borrowed_obj = tape.root().as_object().expect("borrowed root object");
+            assert!(obj.supports_raw_json());
+            let mut owned_entries = Vec::new();
+            obj.for_each_entry_with_raw(&mut |k, raw, _| {
+                owned_entries.push((k.to_string(), raw.map(str::to_string)));
+            });
+            let mut borrowed_entries = Vec::new();
+            borrowed_obj.for_each_entry_with_raw(&mut |k, raw, _| {
+                borrowed_entries.push((k.to_string(), raw.map(str::to_string)));
+            });
+            assert_eq!(owned_entries, borrowed_entries);
+            owned_entries.sort();
+            assert_eq!(
+                owned_entries,
+                vec![
+                    ("count".to_string(), Some("7".to_string())),
+                    ("title".to_string(), Some("\"Cached\"".to_string())),
+                ]
+            );
+        }
         assert!(owned.heap_bytes() >= json.len());
 
         let mut buf = JsonTapeBuf::new();
@@ -947,5 +977,45 @@ mod tests {
             );
             assert!(obj.entry_at(40).is_none());
         }
+    }
+
+    #[test]
+    fn state_ref_value_equals_matches_serde_json_and_handles_deep_nesting() {
+        assert!(!StateRef::int(1).value_equals(StateRef::float(1.0)));
+        assert!(!StateRef::uint(0).value_equals(StateRef::float(0.0)));
+        assert!(StateRef::int(1).value_equals(StateRef::uint(1)));
+        assert!(StateRef::float(1.0).value_equals(StateRef::float(1.0)));
+
+        let mut left = String::new();
+        let mut right = String::new();
+        let depth = 64usize;
+        for _ in 0..depth {
+            left.push_str(r#"{"n":"#);
+            right.push_str(r#"{"n":"#);
+        }
+        left.push('1');
+        right.push_str("1.0");
+        for _ in 0..depth {
+            left.push('}');
+            right.push('}');
+        }
+
+        let mut buf_a = JsonTapeBuf::new();
+        let mut buf_b = JsonTapeBuf::new();
+        let tape_a = buf_a.parse(&left).expect("parse left");
+        let tape_b = buf_b.parse(&right).expect("parse right");
+
+        // Top-level `json_equals` coerces 1 == 1.0, whereas `value_equals`
+        // matches `serde_json::Value::eq` everywhere and nested containers are
+        // strict under both.
+        assert!(StateRef::int(1).json_equals(StateRef::float(1.0)));
+        assert!(!tape_a.as_state_ref().json_equals(tape_b.as_state_ref()));
+        assert!(!tape_a.as_state_ref().value_equals(tape_b.as_state_ref()));
+        assert!(tape_a.as_state_ref().value_equals(tape_a.as_state_ref()));
+
+        let val_a: Value = serde_json::from_str(&left).expect("json left");
+        let val_b: Value = serde_json::from_str(&right).expect("json right");
+        assert!(tape_a.as_state_ref().value_equals(val_a.as_state_ref()));
+        assert!(!tape_a.as_state_ref().value_equals(val_b.as_state_ref()));
     }
 }

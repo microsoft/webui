@@ -8,15 +8,18 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Number, Value};
+use webui_state::StateRef;
+#[cfg(feature = "streaming-tape")]
+use webui_state::{JsonTape, OwnedJsonTape};
 
 use super::error::{boundary_order_error, state_update_type_error};
+use super::snapshot::SessionState;
 use super::state::{
-    increment_state_revision, increment_streaming_record_sequence, overlay_full_state,
-    overlay_full_state_owned, overlay_selected_state, StreamingProgress, StreamingRenderState,
+    increment_state_revision, increment_streaming_record_sequence, StreamingProgress,
+    StreamingRenderState,
 };
 use super::vm::{ContinuationStatePlan, ContinuationVm, StepGoal};
 use super::StreamingSink;
-use crate::hydration_reads::SnapshotInput;
 use crate::plugin::HandlerPlugin;
 use crate::route_handler::Protocol;
 use crate::{
@@ -114,9 +117,8 @@ impl BoundaryKey {
 
 /// Borrowed or owned JSON state supplied to a streaming step.
 ///
-/// `Value`, `&Value`, and references to smart pointers such as `&Arc<Value>`
-/// convert implicitly, so callers use one method name without losing ownership
-/// control.
+/// `Value`, `&Value`, and `&Arc<Value>` convert implicitly, so callers use one
+/// method name without losing ownership control.
 pub enum StreamingState<'a> {
     /// State retained by the caller; the session clones only its projection.
     Borrowed(&'a Value),
@@ -145,6 +147,25 @@ where
 impl From<Value> for StreamingState<'_> {
     fn from(state: Value) -> Self {
         Self::Owned(state)
+    }
+}
+
+/// Internal state input covering both public `StreamingState` and tape-backed inputs.
+pub(crate) enum SessionStateInput<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+    #[cfg(feature = "streaming-tape")]
+    Tape(Arc<OwnedJsonTape>),
+    #[cfg(feature = "streaming-tape")]
+    BorrowedTape(JsonTape<'a>),
+}
+
+impl<'a> From<StreamingState<'a>> for SessionStateInput<'a> {
+    fn from(state: StreamingState<'a>) -> Self {
+        match state {
+            StreamingState::Borrowed(value) => Self::Borrowed(value),
+            StreamingState::Owned(value) => Self::Owned(value),
+        }
     }
 }
 
@@ -229,12 +250,7 @@ impl WebUIHandler {
                 head_inject: options.head_inject,
                 body_inject: options.body_inject,
             },
-            sink: StreamingSink {
-                transport: writer,
-                component_opening: None,
-                written: 0,
-                flushed: 0,
-            },
+            sink: StreamingSink::new(writer),
             core,
         })
     }
@@ -250,7 +266,15 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         state: impl Into<StreamingState<'state>>,
     ) -> Result<StreamStatus> {
         let (core, call) = self.parts();
-        core.start(call, state)
+        core.start(call, state.into().into())
+    }
+
+    /// Render until the first runtime boundary occurrence or terminal using an
+    /// immutable parsed JSON tape without allocating a `serde_json::Value` tree.
+    #[cfg(feature = "streaming-tape")]
+    pub fn start_tape(&mut self, state: Arc<OwnedJsonTape>) -> Result<StreamStatus> {
+        let (core, call) = self.parts();
+        core.start(call, SessionStateInput::Tape(state))
     }
 
     /// Commit the pending occurrence through its checkpoint, then stop.
@@ -272,7 +296,39 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         mode: BoundaryMode,
     ) -> Result<StreamStatus> {
         let (core, call) = self.parts();
-        core.resume(call, instance_id, state, mode)
+        core.resume(call, instance_id, state.into().into(), mode)
+    }
+
+    /// Commit the pending occurrence using an immutable parsed JSON tape.
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: Arc<OwnedJsonTape>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
+        let (core, call) = self.parts();
+        core.resume(call, instance_id, SessionStateInput::Tape(state), mode)
+    }
+
+    /// Commit the pending occurrence using a borrowed JSON tape.
+    ///
+    /// Allows callers backed by a reusable scratch tape buffer to diff and
+    /// overlay state changes without allocating a per-call [`OwnedJsonTape`].
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_borrowed_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: JsonTape<'_>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
+        let (core, call) = self.parts();
+        core.resume(
+            call,
+            instance_id,
+            SessionStateInput::BorrowedTape(state),
+            mode,
+        )
     }
 
     /// Commit the pending occurrence against the retained state snapshot.
@@ -344,7 +400,7 @@ pub(crate) struct SessionCore {
     pub(crate) vm: ContinuationVm,
     state_plan: Arc<ContinuationStatePlan>,
     route_callback: bool,
-    frozen_state: Value,
+    frozen_state: SessionState,
     started: bool,
     pub(crate) done: bool,
     failed: bool,
@@ -390,7 +446,7 @@ impl SessionCore {
             vm: ContinuationVm::new(entry_id, protocol)?,
             state_plan: Arc::clone(state_plan),
             route_callback: false,
-            frozen_state: Value::Object(serde_json::Map::new()),
+            frozen_state: SessionState::empty(),
             started: false,
             done: false,
             failed: false,
@@ -422,10 +478,10 @@ impl SessionCore {
         })
     }
 
-    pub(crate) fn start<'s>(
+    pub(crate) fn start(
         &mut self,
         call: SessionCall<'_, '_>,
-        state: impl Into<StreamingState<'s>>,
+        state: SessionStateInput<'_>,
     ) -> Result<StreamStatus> {
         self.require_usable("start")?;
         if self.started {
@@ -453,80 +509,35 @@ impl SessionCore {
             self.route_chain = Some(routes.entries);
             self.route_document_style_targets = routes.document_style_targets;
         }
-        // The value is moved into each render context and back, so protocols
-        // requiring full projection pay for exactly one response-local clone.
-        let state = state.into();
-        if self.state_plan.requires_full_state {
-            self.frozen_state = match state {
-                StreamingState::Borrowed(value) => value.clone(),
-                StreamingState::Owned(value) => value,
-            };
-        } else {
-            self.overlay_selected(state)?;
-        }
+        // The snapshot is moved into each render context and back, so protocols
+        // requiring full projection pay for at most one response-local clone on
+        // JSON inputs and zero clones on immutable tapes.
+        self.frozen_state
+            .init(state, &self.state_plan, self.route_callback)?;
         self.started = true;
         self.run_step(call, StepGoal::NextBoundary, None)
     }
 
-    pub(crate) fn start_owned(
-        &mut self,
-        call: SessionCall<'_, '_>,
-        state: Value,
-    ) -> Result<StreamStatus> {
-        self.start(call, state)
-    }
-
-    pub(crate) fn resume<'s>(
+    pub(crate) fn resume(
         &mut self,
         call: SessionCall<'_, '_>,
         instance_id: BoundaryInstanceId,
-        state: impl Into<StreamingState<'s>>,
+        state: SessionStateInput<'_>,
         mode: BoundaryMode,
     ) -> Result<StreamStatus> {
         self.require_resumable()?;
         self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
-        let state = state.into();
-        let changed = if self.state_plan.requires_full_state {
-            match state {
-                StreamingState::Borrowed(value) => {
-                    overlay_full_state(&mut self.frozen_state, value)
-                }
-                StreamingState::Owned(value) => {
-                    overlay_full_state_owned(&mut self.frozen_state, value)
-                }
-            }
-        } else {
-            self.overlay_selected(state)?
-        };
+        let changed = self
+            .frozen_state
+            .overlay(state, &self.state_plan, self.route_callback)?;
         self.record_state_change(changed)?;
         self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
     }
 
-    pub(crate) fn resume_owned(
-        &mut self,
-        call: SessionCall<'_, '_>,
-        instance_id: BoundaryInstanceId,
-        state: Value,
-        mode: BoundaryMode,
-    ) -> Result<StreamStatus> {
-        self.resume(call, instance_id, state, mode)
-    }
-
-    fn overlay_selected(&mut self, mut state: StreamingState<'_>) -> Result<bool> {
-        let target = self.frozen_state.as_object_mut().ok_or_else(|| {
-            HandlerError::Invariant("selected continuation snapshot is not an object".to_owned())
-        })?;
-        let source = match &mut state {
-            StreamingState::Borrowed(value) => SnapshotInput::Borrowed(value),
-            StreamingState::Owned(value) => SnapshotInput::Owned(value),
-        };
-        Ok(overlay_selected_state(
-            target,
-            source,
-            &self.state_plan,
-            self.route_callback,
-        ))
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn retained_base_tape(&self) -> Option<&Arc<OwnedJsonTape>> {
+        self.frozen_state.retained_base_tape()
     }
 
     pub(crate) fn resume_current(
@@ -562,35 +573,43 @@ impl SessionCore {
         self.started = true;
         let handler = call.handler;
         let protocol = call.protocol;
-        let result = self.with_context(call, state, |vm, context| {
-            let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-            while !status.done {
-                context.writer.stream_flush()?;
-                let Some(boundary) = status.boundary.as_ref() else {
-                    return Err(HandlerError::Invariant(
-                        "unfinished streaming step has no pending boundary".to_string(),
-                    ));
-                };
-                vm.validate_resume(boundary.instance_id)?;
-                vm.validate_resume_mode(BoundaryMode::Final)?;
-                vm.begin_resume(boundary.instance_id, BoundaryMode::Final, context)?;
-                status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-            }
-            Ok(())
-        });
+        let result = self.with_context(
+            call,
+            StateRef::from_json_value(state),
+            Some(state),
+            |vm, context| {
+                let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+                while !status.done {
+                    context.writer.stream_flush()?;
+                    let Some(boundary) = status.boundary.as_ref() else {
+                        return Err(HandlerError::Invariant(
+                            "unfinished streaming step has no pending boundary".to_string(),
+                        ));
+                    };
+                    vm.validate_resume(boundary.instance_id)?;
+                    vm.validate_resume_mode(BoundaryMode::Final)?;
+                    vm.begin_resume(boundary.instance_id, BoundaryMode::Final, context)?;
+                    status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+                }
+                Ok(())
+            },
+        );
         match result {
             Ok(()) if !self.shadow_style_roots.is_empty() => {
                 self.failed = true;
+                self.frozen_state = SessionState::empty();
                 Err(HandlerError::Invariant(
                     "a Shadow CSS tree escaped its component instance".to_string(),
                 ))
             }
             Ok(()) => {
                 self.done = true;
+                self.frozen_state = SessionState::empty();
                 Ok(())
             }
             Err(error) => {
                 self.failed = true;
+                self.frozen_state = SessionState::empty();
                 Err(error)
             }
         }
@@ -615,13 +634,19 @@ impl SessionCore {
         }
         let target = self.vm.validate_update(instance_id)?;
         let handler = call.handler;
-        let result = self.with_context(call, patch, |_, context| {
-            let sequence = super::streaming_state(context)?.next_record_sequence;
-            handler.emit_streaming_state_update(sequence, target, context)?;
-            increment_streaming_record_sequence("update", super::streaming_state(context)?)
-        });
+        let result = self.with_context(
+            call,
+            StateRef::from_json_value(patch),
+            Some(patch),
+            |_, context| {
+                let sequence = super::streaming_state(context)?.next_record_sequence;
+                handler.emit_streaming_state_update(sequence, target, context)?;
+                increment_streaming_record_sequence("update", super::streaming_state(context)?)
+            },
+        );
         if result.is_err() {
             self.failed = true;
+            self.frozen_state = SessionState::empty();
         }
         result
     }
@@ -632,23 +657,27 @@ impl SessionCore {
         goal: StepGoal,
         resume: Option<(BoundaryInstanceId, BoundaryMode)>,
     ) -> Result<StreamStatus> {
-        let state = std::mem::replace(
-            &mut self.frozen_state,
-            Value::Object(serde_json::Map::new()),
-        );
+        let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
         let handler = call.handler;
         let protocol = call.protocol;
-        let result = self.with_context(call, &state, |vm, context| {
-            if let Some((instance_id, mode)) = resume {
-                vm.begin_resume(instance_id, mode, context)?;
-            }
-            let status = vm.advance(goal, handler, protocol, context)?;
-            if !status.done {
-                context.writer.stream_flush()?;
-            }
-            Ok(status)
-        });
-        self.frozen_state = state;
+        let result = {
+            let view = state.view();
+            self.with_context(
+                call,
+                view.as_state_ref(),
+                view.as_json_value(),
+                |vm, context| {
+                    if let Some((instance_id, mode)) = resume {
+                        vm.begin_resume(instance_id, mode, context)?;
+                    }
+                    let status = vm.advance(goal, handler, protocol, context)?;
+                    if !status.done {
+                        context.writer.stream_flush()?;
+                    }
+                    Ok(status)
+                },
+            )
+        };
         match result {
             Ok(status) => {
                 if status.done && !self.shadow_style_roots.is_empty() {
@@ -656,6 +685,9 @@ impl SessionCore {
                     return Err(HandlerError::Invariant(
                         "a Shadow CSS tree escaped its component instance".to_string(),
                     ));
+                }
+                if !status.done {
+                    self.frozen_state = state;
                 }
                 self.done = status.done;
                 self.awaiting_advance = goal == StepGoal::CommitBoundary && !status.done;
@@ -678,7 +710,8 @@ impl SessionCore {
     fn with_context<'data, 'state, T>(
         &mut self,
         call: SessionCall<'_, 'data>,
-        state: &'state Value,
+        state_ref: StateRef<'state>,
+        root_json_value: Option<&'state Value>,
         operation: impl for<'output> FnOnce(
             &mut ContinuationVm,
             &mut WebUIProcessContext<'data, 'state, 'output>,
@@ -691,7 +724,6 @@ impl SessionCore {
             ..
         } = call;
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
-        let state_ref = webui_state::StateSource::as_state_ref(state);
         let state_inject = crate::StateInject::resolve(state_ref)?;
         let progress = self.streaming.take().ok_or_else(missing_progress_error)?;
         let mut streaming =
@@ -704,7 +736,7 @@ impl SessionCore {
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
             state: state_ref,
-            root_json_value: Some(state),
+            root_json_value,
             materialized_route_state: std::cell::OnceCell::new(),
             writer,
             local_vars: std::mem::take(&mut self.local_vars),
@@ -1066,7 +1098,7 @@ mod tests {
             let retained = streams
                 .iter()
                 .map(|stream| {
-                    let target = &stream.core.frozen_state["selection"]["target"];
+                    let target = &stream.core.frozen_state.as_json()["selection"]["target"];
                     assert_eq!(target["id"], "selected");
                     target
                         .as_object()
@@ -1134,9 +1166,9 @@ mod tests {
         let mut owned_sink = SharedSink::default();
         let mut owned = handler.stream_response(&protocol, &options, &mut owned_sink)?;
         assert!(owned.start(input)?.boundary.is_some());
-        let frozen = &owned.core.frozen_state;
+        let frozen = owned.core.frozen_state.as_json();
         assert!(
-            frozen == &borrowed.core.frozen_state,
+            frozen == borrowed.core.frozen_state.as_json(),
             "owned and borrowed projections differ"
         );
         assert_eq!(frozen["rows"][0], test_json!({"id":1,"empty":null}));
@@ -1204,7 +1236,7 @@ mod tests {
                 stream.start(&input)?
             };
             let a = start.boundary.unwrap();
-            let frozen = &stream.core.frozen_state;
+            let frozen = stream.core.frozen_state.as_json();
             assert!(
                 frozen == &present,
                 "owned present roots and frozen snapshot must agree"
@@ -1236,10 +1268,10 @@ mod tests {
                 BoundaryMode::Final,
             )?;
             assert_eq!(
-                stream.core.frozen_state["payload"],
+                stream.core.frozen_state.as_json()["payload"],
                 test_json!({"body":{"length":text.len()+1}})
             );
-            assert_eq!(stream.core.frozen_state["server"], text);
+            assert_eq!(stream.core.frozen_state.as_json()["server"], text);
             assert!(stream.advance()?.done);
         }
         Ok(())
@@ -1286,7 +1318,7 @@ mod tests {
             .unwrap()
             .as_ptr();
         let a = response.start(input)?.boundary.unwrap().instance_id;
-        let frozen = &response.core.frozen_state;
+        let frozen = response.core.frozen_state.as_json();
         assert_eq!(
             frozen["selection"]["args"]["description"]
                 .as_str()
@@ -1318,7 +1350,7 @@ mod tests {
         response.resume(c, &same, BoundaryMode::Final)?;
         assert!(bytes.0.borrow().contains(r#""stateRef":2"#));
         assert_eq!(
-            response.core.frozen_state["selection"]["args"]["description"]
+            response.core.frozen_state.as_json()["selection"]["args"]["description"]
                 .as_str()
                 .unwrap()
                 .as_ptr(),
@@ -1332,11 +1364,11 @@ mod tests {
             BoundaryMode::Final,
         )?;
         assert_eq!(
-            response.core.frozen_state["selection"],
+            response.core.frozen_state.as_json()["selection"],
             test_json!({"args":null})
         );
         assert_eq!(
-            response.core.frozen_state["preview"],
+            response.core.frozen_state.as_json()["preview"],
             test_json!({"id":"original"})
         );
         assert!(bytes.0.borrow().contains(r#""selection":{"args":null}"#));
@@ -1381,6 +1413,7 @@ mod tests {
         assert!(!stream
             .core
             .frozen_state
+            .as_json()
             .as_object()
             .unwrap()
             .contains_key("'editor'"));
@@ -1418,7 +1451,7 @@ mod tests {
             .start(test_json!({"selection":{"id":1, "unused":"x".repeat(256 * 1024)}}))?
             .boundary
             .unwrap();
-        let held = stream.core.frozen_state["selection"]["unused"]
+        let held = stream.core.frozen_state.as_json()["selection"]["unused"]
             .as_str()
             .map_or(0, str::len);
         stream.resume_current(a.instance_id, BoundaryMode::Final)?;
@@ -1428,6 +1461,7 @@ mod tests {
             test_json!({"selection":{"id":1, "unused":"changed"}}),
             BoundaryMode::Final,
         )?;
+        let retained_selection = stream.core.frozen_state.as_json()["selection"].clone();
         assert!(stream.advance()?.done);
         let wire = bytes.0.borrow();
         assert_eq!(wire.matches(r#""state":{"selection":{"id":1}}"#).count(), 1);
@@ -1436,7 +1470,12 @@ mod tests {
             held, 0,
             "unmatched routes must not retain an unread sibling"
         );
-        assert_eq!(stream.core.frozen_state["selection"], test_json!({"id":1}));
+        assert_eq!(retained_selection, test_json!({"id":1}));
+        assert_eq!(
+            *stream.core.frozen_state.as_json(),
+            test_json!({}),
+            "completed streaming session must release its frozen state"
+        );
         Ok(())
     }
 
@@ -1496,7 +1535,7 @@ mod tests {
                 should_call
             );
             assert_eq!(
-                stream.core.frozen_state["selection"].is_string(),
+                stream.core.frozen_state.as_json()["selection"].is_string(),
                 should_call
             );
         }
@@ -1525,7 +1564,7 @@ mod tests {
             .boundary
             .unwrap();
         assert_eq!(
-            stream.core.frozen_state["selection"],
+            stream.core.frozen_state.as_json()["selection"],
             test_json!({"id":"routed"})
         );
         stream.resume_current(boundary.instance_id, BoundaryMode::Final)?;
@@ -1607,7 +1646,7 @@ mod tests {
         let mut response = handler.stream_response(&protocol, &render_options, &mut sink)?;
 
         let mut status = response.start(&state)?;
-        let snapshot = rows_address(&response.core.frozen_state);
+        let snapshot = rows_address(response.core.frozen_state.as_json());
         assert!(
             snapshot.is_some(),
             "a full-state protocol must retain the caller's payload"
@@ -1630,7 +1669,7 @@ mod tests {
                         "a commit step stops at its checkpoint and waits for advance"
                     );
                     assert_eq!(
-                        rows_address(&response.core.frozen_state),
+                        rows_address(response.core.frozen_state.as_json()),
                         snapshot,
                         "committing occurrence {committed} must not re-copy the retained snapshot"
                     );
@@ -1726,7 +1765,7 @@ mod tests {
         let mut response = handler.stream_response(&protocol, &render_options, &mut sink)?;
 
         let status = response.start(&state)?;
-        let snapshot = rows_address(&response.core.frozen_state);
+        let snapshot = rows_address(response.core.frozen_state.as_json());
         let Some(boundary) = status.boundary.as_ref() else {
             panic!("the first occurrence must suspend");
         };
@@ -1739,17 +1778,17 @@ mod tests {
         let status = response.resume(boundary.instance_id, &next, BoundaryMode::Final)?;
 
         assert_eq!(
-            response.core.frozen_state.get("title"),
+            response.core.frozen_state.as_json().get("title"),
             Some(&Value::String("second".to_string())),
             "a changed key must land in the snapshot"
         );
         assert_eq!(
-            response.core.frozen_state.get("count"),
+            response.core.frozen_state.as_json().get("count"),
             Some(&test_json!(42)),
             "an omitted key keeps the value the snapshot already holds"
         );
         assert_eq!(
-            rows_address(&response.core.frozen_state),
+            rows_address(response.core.frozen_state.as_json()),
             snapshot,
             "an unchanged subtree must not be copied again"
         );
@@ -1926,7 +1965,7 @@ mod tests {
             "a refused commit must not write a byte"
         );
         assert_eq!(
-            response.core.frozen_state.get("title"),
+            response.core.frozen_state.as_json().get("title"),
             Some(&Value::String("retained".to_string())),
             "a refused commit must not merge its state into the snapshot"
         );

@@ -24,7 +24,7 @@ build = ["dep:microsoft-webui"]
 [dependencies]
 napi = { workspace = true }
 napi-derive = { workspace = true }
-microsoft-webui-handler = { path = "../webui-handler", version = "3.5.1", optional = true }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.5.1", features = ["streaming-tape"], optional = true }
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.1", optional = true }
 microsoft-webui = { path = "../webui", version = "3.5.1", optional = true }
 serde_json = { workspace = true }

@@ -801,9 +801,10 @@ const server = createServer((_req, res) => {
 ```
 
 Preparation performs serialization and native JSON parsing once.
-`renderPrepared()` reuses the immutable native tree and produces the same bytes
-as `render()` for matching options. Later mutations to the source object are not
-visible; create a new prepared state when request data changes.
+`renderPrepared()` and `StreamingSession.start()` / `resume()` reuse the
+immutable native state and produce the same bytes as passing plain state for
+matching options. Later mutations to the source object are not visible; create
+a new prepared state when request data changes.
 
 The opaque handle is process-local and cannot be serialized. It retains the
 native state tree until JavaScript garbage collection releases the handle, so
@@ -960,8 +961,9 @@ components become interactive.
 
 | Member | Description |
 |--------|-------------|
-| `start(state)` | Return `{ bytes, done, boundary? }` through the first occurrence or terminal |
-| `resume(instanceId, state, mode?)` | Return only the pending occurrence's bytes through its checkpoint |
+| `start(state)` | Return `{ bytes, done, boundary? }` through the first occurrence or terminal; accepts an object, JSON string, UTF-8 bytes, or `PreparedState` |
+| `resume(instanceId, state, mode?)` | Return only the pending occurrence's bytes through its checkpoint; accepts an object, JSON string, UTF-8 bytes, or `PreparedState` |
+| `resumeCurrent(instanceId, mode?)` | Commit the pending occurrence against the session's retained state without supplying a new state payload |
 | `advance()` | Return following parent bytes through the next occurrence or terminal |
 | `update(instanceId, patch)` | Return projected state bytes for a committed updatable occurrence |
 

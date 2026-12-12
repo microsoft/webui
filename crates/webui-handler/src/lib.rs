@@ -2023,7 +2023,7 @@ fn write_tape_full_object(
     writer.write("{")?;
     let mut first = true;
     let mut result = Ok(());
-    obj.for_each_tape_entry(&mut |key, raw_opt, val| {
+    obj.for_each_entry_with_raw(&mut |key, raw_opt, val| {
         if result.is_err() || key == STATE_INJECT_KEY {
             return;
         }
@@ -2084,7 +2084,7 @@ fn write_full_state(
     state: StateRef<'_>,
 ) -> Result<()> {
     if let Some(obj) = state.as_object() {
-        if obj.is_tape() {
+        if obj.supports_raw_json() {
             return write_tape_full_object(writer, scratch, obj);
         }
         if let Some(map) = obj.as_json_map() {
@@ -2146,7 +2146,7 @@ pub(crate) fn write_selected_state(
         "hydration keys must be sorted for binary-search projection"
     );
     if let Some(obj) = state.as_object() {
-        if obj.is_tape() {
+        if obj.supports_raw_json() {
             return write_tape_projected_object(writer, scratch, obj, keys);
         }
         if let Some(map) = obj.as_json_map() {

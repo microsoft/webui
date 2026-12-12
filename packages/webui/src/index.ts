@@ -124,6 +124,7 @@ export interface PartialResponse {
 
 interface NativeAddon {
   Protocol?: new (protocol: Buffer, plugin?: string) => NativeProtocol;
+  PreparedState?: abstract new (...args: never[]) => PreparedState;
   inspect(protocolData: Buffer): string;
 }
 
@@ -170,13 +171,16 @@ export interface PreparedState {
   readonly [preparedStateBrand]: never;
 }
 
+type NativeStreamingState = PreparedState | NativeStateJson;
+
 interface NativeStreamingSession {
-  start(stateJson: NativeStateJson): NativeStreamStep;
+  start(stateJson: NativeStreamingState): NativeStreamStep;
   resume(
     instanceId: number,
-    stateJson: NativeStateJson,
+    stateJson: NativeStreamingState,
     mode?: BoundaryMode,
   ): NativeStreamStep;
+  resumeCurrent(instanceId: number, mode?: BoundaryMode): NativeStreamStep;
   advance(): NativeStreamStep;
   update(instanceId: number, patchJson: NativeStateJson): Buffer;
 }
@@ -216,6 +220,36 @@ function encodeStateInput(state: object | string | Uint8Array): NativeStateJson 
   return JSON.stringify(state);
 }
 
+const preparedStates = new WeakSet<object>();
+
+function isPreparedState(state: unknown): state is PreparedState {
+  if (typeof state !== "object" || state === null) {
+    return false;
+  }
+  if (preparedStates.has(state)) {
+    return true;
+  }
+  const NativePreparedState = loadAddon().PreparedState;
+  return (
+    typeof NativePreparedState === "function" &&
+    state instanceof NativePreparedState
+  );
+}
+
+function encodeStreamingStateInput(
+  state: PreparedState | object | string | Uint8Array,
+): NativeStreamingState {
+  if (isPreparedState(state)) {
+    return state;
+  }
+  if (types.isExternal(state)) {
+    throw new TypeError(
+      "Expected a PreparedState, JSON string, Uint8Array, or plain object; received a foreign external value",
+    );
+  }
+  return encodeStateInput(state);
+}
+
 /**
  * A decoded protocol with reusable indices for all runtime operations.
  *
@@ -251,7 +285,9 @@ export class Protocol {
    * the source object. Prepare a new snapshot when request state changes.
    */
   prepareState(state: object | string | Uint8Array): PreparedState {
-    return this.#native.prepareState(encodeStateInput(state));
+    const prepared = this.#native.prepareState(encodeStateInput(state));
+    preparedStates.add(prepared);
+    return prepared;
   }
 
   /** Render a prepared state snapshot without serializing or parsing it again. */
@@ -364,19 +400,27 @@ export class StreamingSession {
   }
 
   /** Render until the first runtime boundary occurrence or terminal. */
-  start(state: object | string | Uint8Array): StreamStep {
-    return toStreamStep(this.#native.start(encodeStateInput(state)));
+  start(state: PreparedState | object | string | Uint8Array): StreamStep {
+    return toStreamStep(this.#native.start(encodeStreamingStateInput(state)));
   }
 
   /** Commit the pending occurrence through its checkpoint, then stop. */
   resume(
     instanceId: number,
-    state: object | string | Uint8Array,
+    state: PreparedState | object | string | Uint8Array,
     mode: BoundaryMode = "final",
   ): StreamStep {
     return toStreamStep(
-      this.#native.resume(instanceId, encodeStateInput(state), mode),
+      this.#native.resume(instanceId, encodeStreamingStateInput(state), mode),
     );
+  }
+
+  /**
+   * Commit the pending occurrence against the session's retained state without
+   * supplying a new state payload.
+   */
+  resumeCurrent(instanceId: number, mode: BoundaryMode = "final"): StreamStep {
+    return toStreamStep(this.#native.resumeCurrent(instanceId, mode));
   }
 
   /** Write following parent bytes and discover the next boundary or terminal. */
