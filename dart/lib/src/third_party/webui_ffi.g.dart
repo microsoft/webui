@@ -278,12 +278,12 @@ external ffi.Pointer<ffi.Uint8> webui_render_bytes(
 @ffi.Native<ffi.Void Function(ffi.Pointer<webui_render_t>)>(isLeaf: true)
 external void webui_render_free(ffi.Pointer<webui_render_t> result_ptr);
 
-/// Advance through parent bytes to the next occurrence or terminal completion.
+/// Advance past a committed boundary, defer a pending boundary out of order,
+/// or emit the terminal record once all deferred boundaries have resumed.
 ///
-/// This call is valid only after [`webui_streaming_session_resume`] commits the
-/// pending occurrence. The returned owned step follows the same ownership rules
-/// as start and resume and must be released with [`webui_streaming_step_destroy`].
-/// A `NULL` return indicates an error available through [`webui_last_error`].
+/// The returned owned step follows the same ownership rules as start and resume
+/// and must be released with [`webui_streaming_step_destroy`]. A `NULL` return
+/// indicates an error available through [`webui_last_error`].
 ///
 /// # Safety
 ///
@@ -335,6 +335,20 @@ external ffi.Pointer<webui_streaming_session_t> webui_streaming_session_create(
   ffi.Pointer<ffi.Char> request_path,
 );
 
+/// Return the number of deferred boundary occurrences still awaiting resume.
+///
+/// Returns `0` and sets [`webui_last_error`] when `session_ptr` is `NULL`.
+///
+/// # Safety
+///
+/// `session_ptr` must be a live session handle with no concurrent mutation.
+@ffi.Native<ffi.UintPtr Function(ffi.Pointer<webui_streaming_session_t>)>(
+  isLeaf: true,
+)
+external int webui_streaming_session_deferred_count(
+  ffi.Pointer<webui_streaming_session_t> session_ptr,
+);
+
 /// Release a streaming session handle.
 ///
 /// Safe to call on an unfinished session; any buffered bytes are dropped.
@@ -373,6 +387,30 @@ external ffi.Pointer<webui_streaming_step_t> webui_streaming_session_resume(
   ffi.Pointer<webui_streaming_session_t> session_ptr,
   int instance_id,
   ffi.Pointer<ffi.Char> state_json,
+  int mode,
+);
+
+/// Commit the pending or deferred occurrence against the session's retained state.
+///
+/// `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
+/// [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. The returned owned step must be released
+/// with [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
+/// available through [`webui_last_error`].
+///
+/// # Safety
+///
+/// `session_ptr` must be a live session handle with no concurrent operation.
+@ffi.Native<
+  ffi.Pointer<webui_streaming_step_t> Function(
+    ffi.Pointer<webui_streaming_session_t>,
+    ffi.Uint32,
+    webui_boundary_mode_t,
+  )
+>()
+external ffi.Pointer<webui_streaming_step_t>
+webui_streaming_session_resume_current(
+  ffi.Pointer<webui_streaming_session_t> session_ptr,
+  int instance_id,
   int mode,
 );
 
@@ -444,6 +482,23 @@ external ffi.Pointer<ffi.Char> webui_streaming_session_update(
 external bool webui_streaming_step_boundary_declaration_id(
   ffi.Pointer<webui_streaming_step_t> step_ptr,
   ffi.Pointer<ffi.Uint32> out_declaration_id,
+);
+
+/// Read whether the pending boundary may be deferred out of order via `advance`.
+///
+/// Returns `false` and leaves `out_deferrable` untouched when the step has no
+/// boundary or an argument is invalid.
+///
+/// # Safety
+///
+/// * `step_ptr` must be a live step handle with no concurrent destroy.
+/// * `out_deferrable` must be non-null and writable.
+@ffi.Native<
+  ffi.Bool Function(ffi.Pointer<webui_streaming_step_t>, ffi.Pointer<ffi.Bool>)
+>(isLeaf: true)
+external bool webui_streaming_step_boundary_deferrable(
+  ffi.Pointer<webui_streaming_step_t> step_ptr,
+  ffi.Pointer<ffi.Bool> out_deferrable,
 );
 
 /// Read the pending boundary's response-local instance ID.

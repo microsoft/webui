@@ -129,6 +129,7 @@ final class BoundaryDescriptor {
     required this.owner,
     required this.name,
     required this.key,
+    this.deferrable = false,
   });
 
   /// Runtime occurrence ID (`uint32`) within the active streaming session.
@@ -146,6 +147,11 @@ final class BoundaryDescriptor {
   /// Optional evaluated key on `<boundary key="...">`.
   final BoundaryKey key;
 
+  /// Whether this occurrence may be deferred out of order via
+  /// [WebUIStreamingSession.advance] and later resolved via
+  /// [WebUIStreamingSession.resume] or [WebUIStreamingSession.resumeCurrent].
+  final bool deferrable;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -154,15 +160,18 @@ final class BoundaryDescriptor {
           other.declarationId == declarationId &&
           other.owner == owner &&
           other.name == name &&
-          other.key == key);
+          other.key == key &&
+          other.deferrable == deferrable);
 
   @override
-  int get hashCode => Object.hash(instanceId, declarationId, owner, name, key);
+  int get hashCode =>
+      Object.hash(instanceId, declarationId, owner, name, key, deferrable);
 
   @override
   String toString() =>
       'BoundaryDescriptor(instanceId: $instanceId, '
-      'declarationId: $declarationId, owner: $owner, name: $name, key: $key)';
+      'declarationId: $declarationId, owner: $owner, name: $name, key: $key, '
+      'deferrable: $deferrable)';
 }
 
 /// Async callback resolving state for a suspended `<boundary>` in
@@ -303,8 +312,51 @@ final class WebUIStreamingSession implements Finalizable {
     }
   }
 
-  /// Advances rendering after [resume] to the next `<boundary>` occurrence or
-  /// terminal completion.
+  /// Commits pending or deferred `uint32` [instanceId] (`0..0xFFFFFFFF`)
+  /// against the session's retained state in [mode].
+  ///
+  /// Throws a [RangeError] if [instanceId] is outside `0..0xFFFFFFFF`.
+  WebUIStreamingStep resumeCurrent(
+    int instanceId, {
+    BoundaryMode mode = BoundaryMode.finalMode,
+  }) {
+    _ensureOpen();
+    RangeError.checkValueInInterval(instanceId, 0, _maxUint32, 'instanceId');
+
+    final nativeMode = switch (mode) {
+      BoundaryMode.finalMode => WEBUI_BOUNDARY_MODE_FINAL,
+      BoundaryMode.updatable => WEBUI_BOUNDARY_MODE_UPDATABLE,
+    };
+    final base = _scratch.acquire(_stepOutSlotBytes);
+    try {
+      final stepPtr = webui_streaming_session_resume_current(
+        _session,
+        instanceId,
+        nativeMode,
+      );
+      if (stepPtr == nullptr) {
+        throwLastWebUIError(
+          'webui_streaming_session_resume_current',
+          entryId: _entryId,
+          requestPath: _requestPath,
+        );
+      }
+      return _consumeAndDestroyStep(stepPtr, base);
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
+  }
+
+  /// Number of deferred `<boundary>` occurrences still awaiting [resume] or
+  /// [resumeCurrent].
+  int get deferredCount {
+    _ensureOpen();
+    return webui_streaming_session_deferred_count(_session);
+  }
+
+  /// Advances past a committed boundary, defers a pending deferrable boundary
+  /// out of order, or emits the terminal record once all deferred boundaries
+  /// have resumed.
   WebUIStreamingStep advance() {
     _ensureOpen();
     final base = _scratch.acquire(_stepOutSlotBytes);
@@ -390,6 +442,7 @@ final class WebUIStreamingSession implements Finalizable {
     final outNumberPtr = outSlotBase.cast<Double>();
     final outLenPtr = outSlotBase.cast<UintPtr>();
     final outU32Ptr = outSlotBase.cast<Uint32>();
+    final outBoolPtr = outSlotBase.cast<Bool>();
 
     String? errorOperation;
     String? errorMessage;
@@ -482,17 +535,25 @@ final class WebUIStreamingSession implements Finalizable {
                       );
                   }
                   if (parsedKey != null) {
-                    return WebUIStreamingStep(
-                      bytes: chunkBytes,
-                      done: isDone,
-                      boundary: BoundaryDescriptor(
-                        instanceId: instanceId,
-                        declarationId: declarationId,
-                        owner: owner,
-                        name: name,
-                        key: parsedKey,
-                      ),
-                    );
+                    if (!webui_streaming_step_boundary_deferrable(
+                      stepPtr,
+                      outBoolPtr,
+                    )) {
+                      recordFailure('webui_streaming_step_boundary_deferrable');
+                    } else {
+                      return WebUIStreamingStep(
+                        bytes: chunkBytes,
+                        done: isDone,
+                        boundary: BoundaryDescriptor(
+                          instanceId: instanceId,
+                          declarationId: declarationId,
+                          owner: owner,
+                          name: name,
+                          key: parsedKey,
+                          deferrable: outBoolPtr.value,
+                        ),
+                      );
+                    }
                   }
                 }
               }

@@ -142,19 +142,26 @@ In Chrome/Edge 150+ (`'htmlFor' in HTMLTemplateElement.prototype`), the browser
 patches `<template for="wb{id}">` natively in the HTML parser with zero JS
 fallback bytes loaded, zero allocations, and zero `MutationObserver`s. In
 browsers without native `<template for>` (Firefox, Safari), the coordinator
-lazily imports `streaming-dpu-fallback.js` before defining `<webui-hydrate>`,
-indexes `<!--?marker name="wb...">` / `<!--?start name="wb...">` / `<!--?end-->`
+defines `<webui-hydrate>` immediately so in-order streams hydrate with zero
+extra network fetches or fallback dependency. A lightweight body watcher
+lazily imports `streaming-dpu-fallback.js` only when a deferred
+`<template for="wb...">` patch arrives, temporarily pausing queue draining
+(and deferring `DOMContentLoaded` truncation checks) until the fallback loads,
+adopts pending templates, and reorders any unconsumed sentinels by wire
+`recordSequence`. Once loaded, the fallback indexes
+`<!--?marker name="wb...">` / `<!--?start name="wb...">` / `<!--?end-->`
 bogus comments lazily in a single `TreeWalker` pass, waits for each interactive
-template's trailing `<webui-hydrate>` sentinel before adopting, attaches
-Declarative Shadow DOM and revives executable scripts inside the adopted
-fragment, flushes pending `<template for>` elements ahead of subsequent
-top-level records, and disconnects cleanly on terminal or halt. When
-`streaming.js` finishes loading after out-of-order patches have already landed
-in the DOM, the initial synchronous upgrade batch is sorted by wire
-`recordSequence` before draining so `stateRef` deltas resolve strictly in wire
-order. Checkpoints attach to compiler-owned range markers in the parsed DOM,
-not selectors or document-wide searches. State updates and terminal have no
-range markers. A completed span can activate eligible children before its
+template's trailing `<webui-hydrate>` sentinel (and for closing `</template>`
+on scriptless patches containing `<script>` or `<template>`) before adopting,
+attaches Declarative Shadow DOM (forwarding `shadowrootreferencetarget`) and
+revives scripts inside the adopted fragment, drains pending observer records
+ahead of subsequent top-level sentinels, and disconnects cleanly on terminal or
+halt. When `streaming.js` finishes loading after out-of-order patches have
+already landed in the DOM, the initial synchronous upgrade batch is sorted by
+wire `recordSequence` before draining so `stateRef` deltas resolve strictly in
+wire order. Checkpoints attach to compiler-owned range markers in the parsed
+DOM, not selectors or document-wide searches. State updates and terminal have
+no range markers. A completed span can activate eligible children before its
 enclosing component has finished, without relaxing the usual parent hydration
 barrier for unrelated roots.
 

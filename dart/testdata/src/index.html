@@ -9,5 +9,17 @@
   <route path="/" component="home-page" exact />
   <route path="/about" component="about-page" exact />
   <route path="/stream" component="stream-page" exact />
+  <if condition="showDpu">
+    <main class="dpu-view">
+      <boundary name="slow-slot">
+        <fallback><span class="fb">Loading {{shellLabel}}</span></fallback>
+        <greeting-card label="{{slowLabel}}"></greeting-card>
+      </boundary>
+      <boundary name="fast-slot">
+        <greeting-card label="{{fastLabel}}"></greeting-card>
+      </boundary>
+      <footer>dpu-tail</footer>
+    </main>
+  </if>
 </body>
 </html>

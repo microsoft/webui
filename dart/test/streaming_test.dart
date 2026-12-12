@@ -294,6 +294,8 @@ void main() {
         () => session.resume(0x100000000, const RenderState.empty()),
         throwsRangeError,
       );
+      expect(() => session.resumeCurrent(-1), throwsRangeError);
+      expect(() => session.resumeCurrent(0x100000000), throwsRangeError);
       expect(
         () => session.update(-1, const RenderState.empty()),
         throwsRangeError,
@@ -329,6 +331,8 @@ void main() {
         () => session.resume(0, const RenderState.empty()),
         throwsStateError,
       );
+      expect(() => session.resumeCurrent(0), throwsStateError);
+      expect(() => session.deferredCount, throwsStateError);
       expect(session.advance, throwsStateError);
       expect(
         () => session.update(0, const RenderState.empty()),
@@ -348,6 +352,74 @@ void main() {
         ),
         throwsStateError,
       );
+    });
+
+    test('defers deferrable entry boundaries via advance and resolves out of order via resume and resumeCurrent', () {
+      final session = renderer.openStream(
+        options: const RenderOptions(requestPath: '/dpu'),
+      );
+      addTearDown(session.close);
+
+      final start = session.start(
+        RenderState.fromMap(<String, Object?>{
+          'title': 'Hybrid DPU',
+          'message': 'Shell',
+          'showDpu': true,
+          'shellLabel': 'slow',
+          'slowLabel': 'Slow Resolved',
+          'fastLabel': 'Fast Initial',
+        }),
+      );
+      final slow = start.boundary!;
+      expect(slow.name, 'slow-slot');
+      expect(slow.deferrable, isTrue);
+      expect(session.deferredCount, 0);
+
+      final deferSlow = session.advance();
+      expect(utf8.decode(deferSlow.bytes), contains('<?start name="wb0">'));
+      expect(utf8.decode(deferSlow.bytes), contains('Loading slow'));
+      final fast = deferSlow.boundary!;
+      expect(fast.name, 'fast-slot');
+      expect(fast.deferrable, isTrue);
+      expect(session.deferredCount, 1);
+
+      final deferFast = session.advance();
+      expect(deferFast.done, isFalse);
+      expect(deferFast.boundary, isNull);
+      expect(utf8.decode(deferFast.bytes), contains('<?marker name="wb1">'));
+      expect(utf8.decode(deferFast.bytes), contains('dpu-tail'));
+      expect(session.deferredCount, 2);
+
+      // Resolve fast-slot first with resume() (updatable) and emit update().
+      final fastPatch = session.resume(
+        fast.instanceId,
+        RenderState.fromMap(<String, Object?>{'fastLabel': 'Fast Patched'}),
+        mode: BoundaryMode.updatable,
+      );
+      expect(fastPatch.done, isFalse);
+      expect(fastPatch.boundary, isNull);
+      expect(utf8.decode(fastPatch.bytes), contains('<template for="wb1">'));
+      expect(utf8.decode(fastPatch.bytes), contains('Fast Patched'));
+      expect(session.deferredCount, 1);
+
+      final liveUpdate = session.update(
+        fast.instanceId,
+        RenderState.fromMap(<String, Object?>{'label': 'Fast Updated'}),
+      );
+      expect(utf8.decode(liveUpdate), contains('Fast Updated'));
+
+      // Resolve slow-slot last using retained state via resumeCurrent().
+      final slowPatch = session.resumeCurrent(slow.instanceId);
+      expect(slowPatch.done, isFalse);
+      expect(slowPatch.boundary, isNull);
+      expect(utf8.decode(slowPatch.bytes), contains('<template for="wb0">'));
+      expect(utf8.decode(slowPatch.bytes), contains('Slow Resolved'));
+      expect(session.deferredCount, 0);
+
+      final done = session.advance();
+      expect(done.done, isTrue);
+      expect(done.boundary, isNull);
+      expect(utf8.decode(done.bytes), contains('</html>'));
     });
   });
 
