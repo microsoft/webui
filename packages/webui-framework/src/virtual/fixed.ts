@@ -9,6 +9,7 @@
  */
 
 import { createRepeatKeyState } from '../element/diff.js';
+import { installRenderCompletionRuntime } from '../render-completion.js';
 import type {
   RepeatBinding,
   RepeatKey,
@@ -1396,4 +1397,5 @@ function installVirtualRuntime(): void {
   proto.$scrollToKey = function (this: VirtualHostElement, key, opts) { return jump(this, key, true, opts); };
 }
 
+installRenderCompletionRuntime();
 installVirtualRuntime();

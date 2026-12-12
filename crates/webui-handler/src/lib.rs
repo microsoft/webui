@@ -13,6 +13,7 @@ mod lazy;
 mod lazy_pack;
 #[cfg(feature = "packs")]
 pub mod lazy_packs;
+pub mod mpa;
 pub mod plugin;
 mod render_capacity;
 mod response_writer;
@@ -35,6 +36,10 @@ pub use response_writer::{
 #[cfg(test)]
 extern crate self as webui_handler;
 
+pub use mpa::{
+    collect_get_route_patterns, render_mpa_head_tags, write_mpa_head_tags, MpaNavigationConfig,
+    SpeculationAction, SpeculationEagerness,
+};
 pub use route_handler::Protocol;
 #[doc(hidden)]
 pub use webui_state::__derive::WebUIStateFacade;
@@ -391,6 +396,10 @@ pub struct RenderOptions<'a> {
     /// snippets, OpenTelemetry trace IDs, etc.
     /// Same structural-boundary guarantee as [`head_inject`](Self::head_inject).
     pub body_inject: Option<&'a str>,
+    /// Optional opt-in zero-JS MPA navigation preset (CSP-nonced Speculation
+    /// Rules scoped to declared GET `<route>` patterns + optional
+    /// `@view-transition { navigation: auto; }`) for pages without `WebUIRouter`.
+    pub mpa_navigation: Option<&'a MpaNavigationConfig>,
 }
 
 /// Reserved top-level state key carrying host-supplied render metadata.
@@ -552,6 +561,7 @@ impl<'a> RenderOptions<'a> {
             nonce: None,
             head_inject: None,
             body_inject: None,
+            mpa_navigation: None,
         }
     }
 
@@ -596,6 +606,14 @@ impl<'a> RenderOptions<'a> {
     #[must_use]
     pub fn with_body_inject(mut self, html: &'a str) -> Self {
         self.body_inject = if html.is_empty() { None } else { Some(html) };
+        self
+    }
+
+    /// Enable the opt-in zero-JS MPA navigation preset (Speculation Rules +
+    /// optional `@view-transition { navigation: auto; }`) at `head_end`.
+    #[must_use]
+    pub fn with_mpa_navigation(mut self, config: &'a MpaNavigationConfig) -> Self {
+        self.mpa_navigation = Some(config);
         self
     }
 }
@@ -1342,6 +1360,10 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     borrowed_scope_pool: Vec<BorrowedScope<'protocol, 'state>>,
     /// Per-render virtualized `<for>` seeds and nonce-scoped spacer CSS.
     pub(crate) virtual_ssr: virtual_ssr::VirtualSsrState,
+    /// Optional opt-in zero-JS MPA navigation preset emitted at `head_end`.
+    /// Placed at the tail of the context so hot-path field offsets stay intact.
+    pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
+    pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
 }
 
 impl WebUIProcessContext<'_, '_, '_> {
@@ -2598,6 +2620,31 @@ fn write_component_asset_style_manifest(
     writer.write("</script>")
 }
 
+#[cold]
+#[inline(never)]
+fn emit_mpa_head_tags(
+    context: &mut WebUIProcessContext<'_, '_, '_>,
+    mpa: &MpaNavigationConfig,
+) -> Result<()> {
+    if let Some(cached) = context.mpa_route_patterns {
+        return mpa::write_mpa_head_tags_with_excludes(
+            context.writer,
+            &cached.allow,
+            &cached.exclude,
+            mpa,
+            context.nonce,
+        );
+    }
+    let collected = mpa::collect_mpa_route_patterns(context.protocol, context.entry_id);
+    mpa::write_mpa_head_tags_with_excludes(
+        context.writer,
+        &collected.allow,
+        &collected.exclude,
+        mpa,
+        context.nonce,
+    )
+}
+
 fn write_component_asset_styles(context: &mut WebUIProcessContext<'_, '_, '_>) -> Result<()> {
     if context.component_asset_styles_emitted {
         return Ok(());
@@ -2638,9 +2685,107 @@ fn write_webui_template_json_map(
         wrote = true;
         write_script_safe_json(writer, scratch, template.tag_name)?;
         writer.write(":")?;
-        write_script_safe_json_str(writer, template.template_json)?;
+        if template.elide_root_html {
+            write_elided_template_json(writer, template.template_json)?;
+        } else {
+            write_script_safe_json_str(writer, template.template_json)?;
+        }
     }
     writer.write("}")
+}
+
+/// Zero-allocation writer that replaces only the top-level `"h":"..."` string
+/// value with `""` and appends `,"se":1` before the closing `}`.
+///
+/// Nested `b[i].h` blocks are never touched. If `"h"` is absent or already
+/// empty, the JSON is written verbatim without `"se":1`.
+#[inline(never)]
+fn write_elided_template_json(writer: &mut dyn ResponseWriter, json: &str) -> Result<()> {
+    let trimmed = json.trim_end();
+    if let (Some((val_start, val_end)), true) =
+        (find_top_level_h_value_span(trimmed), trimmed.ends_with('}'))
+    {
+        if val_start < val_end {
+            write_script_safe_json_str(writer, &trimmed[..val_start])?;
+            write_script_safe_json_str(writer, &trimmed[val_end..trimmed.len() - 1])?;
+            writer.write(",\"se\":1}")?;
+            return Ok(());
+        }
+    }
+    write_script_safe_json_str(writer, json)
+}
+
+/// Locate the byte range inside the quotes of the top-level `"h"` string value.
+fn find_top_level_h_value_span(json: &str) -> Option<(usize, usize)> {
+    let bytes = json.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1_usize;
+    let mut expecting_key = true;
+
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                let key_start = i + 1;
+                i = scan_json_str_end(bytes, i)?;
+                let key_end = i - 1;
+                if depth == 1 && expecting_key {
+                    let is_h = key_end == key_start + 1 && bytes[key_start] == b'h';
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < len && bytes[i] == b':' {
+                        i += 1;
+                        while i < len && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if is_h && i < len && bytes[i] == b'"' {
+                            let val_start = i + 1;
+                            let after_quote = scan_json_str_end(bytes, i)?;
+                            return Some((val_start, after_quote - 1));
+                        }
+                    }
+                    expecting_key = false;
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b',' if depth == 1 => {
+                expecting_key = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_str_end(bytes: &[u8], open_quote: usize) -> Option<usize> {
+    let mut i = open_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn resolve_value_from_sources<'ctx, 'state>(
@@ -4307,6 +4452,10 @@ impl WebUIHandler {
 
             write_component_asset_styles(context)?;
 
+            if let Some(mpa) = context.mpa_navigation {
+                emit_mpa_head_tags(context, mpa)?;
+            }
+
             // Per-render `head_inject` HTML — image preloads, A/B test
             // markers, etc. supplied by the host via RenderOptions.
             // Emitted at the structural head_end boundary, after the
@@ -5029,6 +5178,12 @@ impl WebUIHandler {
             nonce: options.nonce.filter(|s| !s.is_empty()),
             head_inject: options.head_inject.filter(|s| !s.is_empty()),
             body_inject: options.body_inject.filter(|s| !s.is_empty()),
+            mpa_navigation: options.mpa_navigation,
+            mpa_route_patterns: if options.mpa_navigation.is_some() {
+                protocol.mpa_route_patterns(options.entry_id)
+            } else {
+                None
+            },
             state_inject,
             head_end_emitted: false,
             body_start_emitted: false,
@@ -18060,5 +18215,161 @@ mod tests {
         assert_eq!(keys, ["b", "shared"]);
         assert_eq!(scratch.as_ptr(), pointer);
         assert_eq!(scratch.capacity(), capacity);
+    }
+
+    #[test]
+    fn write_elided_template_json_strips_only_root_h_and_preserves_nested_blocks() {
+        let input = r#"{"v":8,"h":"<section class=\"hero\">Hello \"world\"</section>","l":[2],"b":[{"h":"<p>Nested block</p>","l":[2]}]}"#;
+        let mut writer = TestWriter::new();
+        write_elided_template_json(&mut writer, input).unwrap();
+        let parsed: Value = serde_json::from_str(&writer.content.borrow()).unwrap();
+        assert_eq!(parsed["h"], "");
+        assert_eq!(parsed["se"], 1);
+        assert_eq!(parsed["b"][0]["h"], "<p>Nested block</p>");
+        assert_eq!(parsed["l"], test_json!([2]));
+
+        // Already-empty h must not gain an unnecessary "se":1 flag.
+        let empty = r#"{"v":8,"h":"","l":[0]}"#;
+        let mut writer2 = TestWriter::new();
+        write_elided_template_json(&mut writer2, empty).unwrap();
+        assert_eq!(*writer2.content.borrow(), empty);
+
+        // Minimal {"h":"..."} with no trailing fields still produces valid JSON.
+        let minimal = r#"{"h":"<div>only</div>"}"#;
+        let mut writer3 = TestWriter::new();
+        write_elided_template_json(&mut writer3, minimal).unwrap();
+        let parsed3: Value = serde_json::from_str(&writer3.content.borrow()).unwrap();
+        assert_eq!(parsed3["h"], "");
+        assert_eq!(parsed3["se"], 1);
+    }
+
+    #[test]
+    fn render_options_with_mpa_navigation_emits_csp_nonced_speculation_rules_and_view_transition() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    structural_fragment("head_end"),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                            webui_protocol::WebUIFragmentRoute {
+                                path: "/".into(),
+                                fragment_id: "shell".into(),
+                                exact: false,
+                                children: vec![
+                                    webui_protocol::WebUIFragmentRoute {
+                                        path: "docs/:slug".into(),
+                                        fragment_id: "doc-page".into(),
+                                        exact: true,
+                                        ..Default::default()
+                                    },
+                                    webui_protocol::WebUIFragmentRoute {
+                                        path: "settings/save".into(),
+                                        fragment_id: "save-page".into(),
+                                        exact: true,
+                                        invalidates: vec!["settings".into()],
+                                        ..Default::default()
+                                    },
+                                ],
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw("</body></html>"),
+                ],
+            },
+        );
+        fragments.insert("shell".to_string(), FragmentList::default());
+        fragments.insert("doc-page".to_string(), FragmentList::default());
+        fragments.insert("save-page".to_string(), FragmentList::default());
+        let protocol = WebUIProtocol::new(fragments);
+        let mpa = MpaNavigationConfig::default();
+        let nonce = std::process::id().to_string();
+        let options = RenderOptions::new("index.html", "/docs/intro")
+            .with_nonce(&nonce)
+            .with_mpa_navigation(&mpa);
+        let mut writer = TestWriter::new();
+        handle(&protocol, &test_json!({}), &options, &mut writer).unwrap();
+        let html = writer.get_content();
+        let head_close = html.find("</head>").unwrap();
+        let head = &html[..head_close];
+        assert!(
+            head.contains(&format!(
+                r#"<script type="speculationrules" nonce="{nonce}">"#
+            )),
+            "head missing nonced speculationrules: {head}"
+        );
+        assert!(
+            head.contains(r#""href_matches":["/docs/*"]"#),
+            "head: {head}"
+        );
+        assert!(
+            head.contains(r#""not":{"href_matches":["/settings/save"]}"#),
+            "mutating route must be emitted as explicit negative href_matches: {head}"
+        );
+        assert!(
+            head.contains(&format!(
+                r#"<style nonce="{nonce}">@view-transition{{navigation:auto}}</style>"#
+            )),
+            "head missing nonced view-transition: {head}"
+        );
+
+        // Cached Protocol::render path emits the exact same nonced tags without re-walking.
+        let indexed = Protocol::new(protocol);
+        let handler = WebUIHandler::new();
+        let mut cached_writer = TestWriter::new();
+        handler
+            .render(&indexed, &test_json!({}), &options, &mut cached_writer)
+            .unwrap();
+        assert_eq!(cached_writer.get_content(), html);
+
+        // A protocol declaring only mutating routes must NOT fall back to allow-all "/*".
+        let mut mutating_only = HashMap::new();
+        mutating_only.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    structural_fragment("head_end"),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                            webui_protocol::WebUIFragmentRoute {
+                                path: "/logout".into(),
+                                fragment_id: "logout-page".into(),
+                                exact: true,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw("</body></html>"),
+                ],
+            },
+        );
+        mutating_only.insert("logout-page".to_string(), FragmentList::default());
+        let mutating_proto = Protocol::new(WebUIProtocol::new(mutating_only));
+        let mut mutating_writer = TestWriter::new();
+        handler
+            .render(
+                &mutating_proto,
+                &test_json!({}),
+                &options,
+                &mut mutating_writer,
+            )
+            .unwrap();
+        let mutating_html = mutating_writer.get_content();
+        assert!(
+            !mutating_html.contains("speculationrules"),
+            "empty safe-route set must not emit allow-all speculationrules: {mutating_html}"
+        );
+        assert!(
+            mutating_html.contains("@view-transition{navigation:auto}"),
+            "view-transition style still emits when enabled: {mutating_html}"
+        );
     }
 }

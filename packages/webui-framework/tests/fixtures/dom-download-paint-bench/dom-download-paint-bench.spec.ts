@@ -45,6 +45,8 @@ test.describe('DOM Download + Paint time bench fixture', () => {
         test(`measures ${renderMode.label} DOM Download + Paint time across repeated custom elements`, async ({
           page,
         }) => {
+          const cdp = await page.context().newCDPSession(page).catch(() => null);
+          await cdp?.send('Performance.enable').catch(() => {});
           const response = await page.goto(fixtureUrl);
           expect(response).not.toBeNull();
           const rawHtml = await response!.text();
@@ -80,6 +82,19 @@ test.describe('DOM Download + Paint time bench fixture', () => {
                 .__domDownloadPaintSummary as DomDownloadPaintSummary,
           );
 
+          const cdpMetrics = cdp
+            ? await cdp.send('Performance.getMetrics').then(
+                ({ metrics }) => Object.fromEntries(metrics.map(m => [m.name, m.value])),
+                () => null,
+              )
+            : null;
+          const recalcMs = cdpMetrics?.RecalcStyleDuration !== undefined
+            ? (cdpMetrics.RecalcStyleDuration * 1000).toFixed(2)
+            : 'n/a';
+          const heapMb = cdpMetrics?.JSHeapUsedSize !== undefined
+            ? (cdpMetrics.JSHeapUsedSize / (1024 * 1024)).toFixed(2)
+            : 'n/a';
+
           console.log(`\n=== WebUI DOM Download + Paint Time (${renderMode.label}: ${variant.label}) ===`);
           console.log(`Repeated components:        ${summary.markedCount}/${summary.expectedCount}`);
           console.log(`HTML payload:               ${rawHtmlBytes} B (#webui-data: ${webuiDataBytes} B)`);
@@ -89,6 +104,7 @@ test.describe('DOM Download + Paint time bench fixture', () => {
           console.log(`Last component mark:        ${summary.lastComponentMarkMs.toFixed(2)}ms`);
           console.log(`DOM Download + Paint time:  ${summary.domDownloadPaintMs.toFixed(2)}ms`);
           console.log(`Paint after download:       ${summary.paintAfterDownloadMs.toFixed(2)}ms`);
+          console.log(`RecalcStyleDuration:        ${recalcMs}ms | JSHeapUsedSize: ${heapMb} MiB`);
           console.log('================================================================\n');
 
           // Hardware-independent shape and ordering invariants.

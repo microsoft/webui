@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
 /**
  * Fixtures for issue #379: hydration must surface (not silently swallow) an
  * observable whose value, set at or before `super.connectedCallback()`,

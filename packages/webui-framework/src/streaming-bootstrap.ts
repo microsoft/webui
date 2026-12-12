@@ -2,7 +2,8 @@
 // Licensed under the MIT license.
 
 import { registerTemplateData } from './template-registry.js';
-import { fail, registerComponentStyleCatalog } from './element/style-catalog.js';
+import { fail } from './fail.js';
+import { isPendingInline, registerComponentStyleCatalog } from './element/style-catalog.js';
 import { MAX_MARKER_SCAN_NODES } from './streaming-dom.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
@@ -32,7 +33,7 @@ export function applyBoundaryBootstrap(
     typeof buildId !== 'string' || !buildId ||
     (expected !== undefined && expected !== buildId)
   )) {
-    throw new Error('[WebUI] Resources use a different document build. Reload the document.');
+    fail('Resources use a different document build. Reload the document.');
   }
   const styles = bootstrap.componentStyles;
   if (styles?.strategy === 'style' && styles.resources) {
@@ -81,12 +82,10 @@ function resolveInlineStyles(
   resources: Record<string, { kind: string; css?: string | null }>,
   range?: HydrationRange,
 ): void {
-  const isPending = (r: { kind: string; css?: string | null } | undefined): boolean =>
-    r?.kind === 'style' && r.css === null;
   const keys = Object.keys(resources);
   let pending = 0;
-  for (const id of keys) if (isPending(resources[id])) pending++;
-  if (pending === 0) return;
+  for (const id of keys) if (isPendingInline(resources[id])) pending++;
+  if (!pending) return;
 
   let cursor: Node | null = range?.start?.nextSibling ?? null;
   const end = range?.end ?? null;
@@ -111,8 +110,8 @@ function resolveInlineStyles(
     if (el.tagName === 'STYLE') {
       if (el.hasAttribute('data-ws-style')) {
         const r = resources[el.getAttribute('data-webui-resource') ?? ''];
-        if (isPending(r)) {
-          r.css = el.textContent ?? '';
+        if (isPendingInline(r)) {
+          (r as { css: string | null }).css = el.textContent ?? '';
           el.removeAttribute('data-ws-style');
           pending--;
         }
@@ -126,7 +125,7 @@ function resolveInlineStyles(
   if (pending > 0) {
     fail(
       `Missing inline component stylesheet in streaming checkpoint: ${
-        keys.filter((id) => isPending(resources[id])).join(', ')
+        keys.filter((id) => isPendingInline(resources[id])).join(', ')
       }`,
     );
   }

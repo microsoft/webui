@@ -126,9 +126,10 @@ Create a browser entry that imports the component:
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import './my-counter/my-counter.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles });
 ```
 
 The `.js` import is intentional: esbuild and WebUI's automatic source

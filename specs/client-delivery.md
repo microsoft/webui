@@ -6,14 +6,17 @@ guides; `DESIGN.md` owns the high-level browser boundaries.
 
 ## Import boundaries
 
-- The framework API entry has no installation side effects. Its explicit
-  runtime installer owns the registry bridge, parser-readiness tracking, and
-  scriptless hosts. Component classes still own mounting and authored behavior.
-  Normal `startRuntime()` also installs the combined stylesheet adapter before
-  activating declarations. The adapter has an isolated composition module;
-  the legacy `styles.js` entry calls that same installer and retains its helper
-  exports. Repeated startup or compatibility imports reuse stable runtime and
-  registration functions instead of allocating another adapter.
+- The framework API entry has no installation side effects. `startRuntime(options?)`
+  is pure-ESM opt-in: calling `startRuntime()` with no options installs only the
+  template registry bridge and parser-readiness tracking (0 B of CSS strategy
+  runtime, `static-host.ts`, or `render-completion.ts`, which is sufficient for
+  styleless apps and Light DOM SSR-only Link/Style pages). Callers compose only
+  the capabilities they need: `{ styles }` (`lightLinkStyles`, `linkStyles`,
+  `inlineStyles`, `moduleStyles`, or an array composing additively on one shared
+  adapter), `{ staticHosts }` for scriptless dormant custom elements, and
+  `{ renderCompletion }` for `$whenRendered()` (also installed automatically by
+  `lazy.js` and `virtual/*`). Repeated startup calls reuse the same installed
+  runtime and registration bridge.
 - The template-data entry installs no rendering engine. Registration can notify
   an already selected renderer, but does not import one.
 - One router owns URL/history and authoritative-chain reconciliation.

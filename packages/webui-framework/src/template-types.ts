@@ -289,6 +289,8 @@ export interface TemplateMeta extends TemplateBlockMeta {
   sd?: 1 | CompiledShadowRootInit;
   /** Internal compiler-owned dormant TemplateElement host flag. */
   th?: boolean | 1;
+  /** True (`1`) when root `h` was elided from SSR `#webui-data` for a proven SSR-only component. */
+  se?: 1;
   /**
    * Compiler-owned work policy: `1` defers SSR hydration by viewport;
    * `2` couples hydration to browser-managed lazy rendering relevance;

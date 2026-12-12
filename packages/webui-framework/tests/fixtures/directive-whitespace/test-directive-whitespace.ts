@@ -4,8 +4,9 @@
 import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import { observable, WebUIElement } from '../../../src/index.js';
 import { startRuntime } from '../../../src/runtime.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 
-startRuntime();
+startRuntime({ renderCompletion });
 
 export interface WhitespaceItem {
   id: string;

@@ -103,6 +103,10 @@ required-features = ["browser-tools"]
 name = "chunk_grouping_rolldown"
 required-features = ["browser-tools"]
 
+[[test]]
+name = "treeshake_defines"
+required-features = ["browser-tools"]
+
 [[bench]]
 name = "watch_hash_bench"
 harness = false

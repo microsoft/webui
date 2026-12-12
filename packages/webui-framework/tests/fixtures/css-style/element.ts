@@ -2,9 +2,10 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
+import { inlineStyles } from '../../../src/styles/style.js';
 import { WebUIElement } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: inlineStyles });
 
 export class TestStyleHost extends WebUIElement {
   spawnChild(): void {

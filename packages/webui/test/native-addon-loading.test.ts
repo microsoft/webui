@@ -164,18 +164,33 @@ test("runtime and compiler imports load only their own native binaries", t => {
     assert.equal('compileProjection' in runtime, false);
     assert.equal('Protocol' in compiler, false);
     assert.deepEqual(Object.keys(compiler).sort(), [
+      'RUNTIME_FEATURE_ALL',
+      'RUNTIME_FEATURE_CLIENT_MOUNT',
+      'RUNTIME_FEATURE_CONDITIONS',
+      'RUNTIME_FEATURE_FOR',
+      'RUNTIME_FEATURE_RAW_HTML',
+      'RUNTIME_FEATURE_STREAMING',
       'build',
       'compileProjection',
       'createAdvancedChunks',
       'createManualChunks',
+      'createRuntimeDefines',
       'prepareBuild',
     ]);
     assert.deepEqual(Object.keys(chunks).sort(), [
+      'RUNTIME_FEATURE_ALL',
+      'RUNTIME_FEATURE_CLIENT_MOUNT',
+      'RUNTIME_FEATURE_CONDITIONS',
+      'RUNTIME_FEATURE_FOR',
+      'RUNTIME_FEATURE_RAW_HTML',
+      'RUNTIME_FEATURE_STREAMING',
       'createAdvancedChunks',
       'createManualChunks',
+      'createRuntimeDefines',
     ]);
     assert.equal(typeof chunks.createManualChunks([]), 'function');
     assert.deepEqual(chunks.createAdvancedChunks([]), { groups: [] });
+    assert.equal(chunks.createRuntimeDefines().__WEBUI_DEV__, 'false');
     assert.deepEqual(loaded, []);
   `;
   const scenarios = [

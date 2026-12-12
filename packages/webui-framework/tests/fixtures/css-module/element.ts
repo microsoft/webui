@@ -2,9 +2,10 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
+import { moduleStyles } from '../../../src/styles/module.js';
 import { WebUIElement } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: moduleStyles });
 
 export class TestModuleHost extends WebUIElement {
   spawnChild(): void {

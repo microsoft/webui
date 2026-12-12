@@ -11,7 +11,11 @@ import {
   sortInitialUpgradedQueue,
 } from './streaming-coordinator.js';
 import { isStreamingHydrationMode } from './streaming-mode.js';
-import { installTemplateDefinitionPreparation } from './template-registry.js';
+import {
+  installTemplateDefinitionPreparation,
+  installTemplateRegistry,
+} from './template-registry.js';
+import { ensureStyleCatalogBridge } from './element/style-catalog.js';
 import { prepareTemplateDefinitions } from './streaming-template-hosts.js';
 import { setImportMapJson } from './trusted-types-policy.js';
 
@@ -74,6 +78,8 @@ function watchNonDpuPatches(): void {
 export function installStreamingCoordinator(): void {
   if (installed || !isStreamingHydrationMode()) return;
   installed = true;
+  ensureStyleCatalogBridge();
+  installTemplateRegistry();
   installTemplateDefinitionPreparation(prepareTemplateDefinitions);
   beginStreamingGate();
 

@@ -10,6 +10,7 @@ import {
 import { startFixtureServer } from '@microsoft/webui-test-support/fixture-server';
 import { prepareStreamingFixture } from '@microsoft/webui-test-support/fixture-streaming';
 import { dirname, resolve } from 'node:path';
+import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { lazyFixtureHandler } from './lazy-server.ts';
 import { prepareLazyPages } from '@microsoft/webui-test-support/fixture-lazy-pages';
@@ -102,6 +103,90 @@ startFixtureServer({
           send(200, cssContent, 'text/css; charset=utf-8');
           return true;
         }
+      }
+    }
+    if (url.pathname.startsWith('/framework-dist/')) {
+      const distRoot = resolve(here, '..', 'dist');
+      const rel = url.pathname.slice('/framework-dist/'.length);
+      const target = resolve(distRoot, rel);
+      if (target.startsWith(distRoot) && target.endsWith('.js') && existsSync(target)) {
+        send(200, readFileSync(target, 'utf8'), 'application/javascript; charset=utf-8');
+        return true;
+      }
+    }
+    if (url.pathname === '/island-delegation/fixture.html') {
+      const data = JSON.stringify({
+        state: { alpha: 10, beta: 20 },
+        templates: {
+          'island-alpha': {
+            v: 8, h: '', l: [3, 1], p: ['alpha'], tx: [[[1, 0], [0]]],
+            dp: { alpha: [0] }, eg: [['click', [['inc', [], 1]]]], tr: ['alpha'],
+          },
+          'island-beta': {
+            v: 8, h: '', l: [3, 1], p: ['beta'], tx: [[[1, 0], [0]]],
+            dp: { beta: [0] }, eg: [['click', [['inc', [], 1]]]], tr: ['beta'],
+          },
+        },
+      });
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Island Delegation</title></head><body>
+        <island-alpha><button id="btn-alpha">10</button></island-alpha>
+        <island-beta><button id="btn-beta">20</button></island-beta>
+        <script type="application/json" id="webui-data">${data}</script>
+        <script type="module">
+          import { installIslandDelegation } from '/framework-dist/island-delegation.js';
+          installIslandDelegation({
+            'island-alpha': () => import('/island-delegation/alpha.js'),
+            'island-beta': () => import('/island-delegation/beta.js'),
+          });
+        </script>
+      </body></html>`;
+      send(200, html, 'text/html; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/alpha.js' || url.pathname === '/island-delegation/beta.js') {
+      const isAlpha = url.pathname.endsWith('alpha.js');
+      const prop = isAlpha ? 'alpha' : 'beta';
+      const tag = isAlpha ? 'island-alpha' : 'island-beta';
+      const js = `
+        import { WebUIElement, observable } from '/framework-dist/index.js';
+        import { startRuntime } from '/framework-dist/runtime.js';
+        class Island extends WebUIElement {
+          inc() { this.${prop} = Number(this.${prop}) + 1; }
+        }
+        observable(Island.prototype, '${prop}');
+        Island.define('${tag}');
+        startRuntime();
+      `;
+      send(200, js, 'application/javascript; charset=utf-8');
+      return true;
+    }
+    if (url.pathname.startsWith('/mpa-navigation/')) {
+      const mpaMatch = url.pathname.match(/^\/mpa-navigation\/(plain|speculation)\/(page-a|page-b)$/);
+      if (mpaMatch) {
+        const [, mode, pageName] = mpaMatch;
+        const basics = rendered.get('basics');
+        const nextPath = `/mpa-navigation/${mode}/${pageName === 'page-a' ? 'page-b' : 'page-a'}`;
+        const speculationHead = mode === 'speculation'
+          ? `<script type="speculationrules">{"prerender":[{"where":{"and":[{"href_matches":["/mpa-navigation/speculation/*"]},{"not":{"selector_matches":"[data-no-speculate], [rel~=nofollow], [download]"}}]},"eagerness":"moderate"}]}</script><style>@view-transition{navigation:auto}</style>`
+          : '';
+        const baseHtml = basics?.html ?? '<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>';
+        const html = baseHtml
+          .replace('</head>', `${speculationHead}</head>`)
+          .replace(
+            '</body>',
+            `<nav><a id="mpa-next" href="${nextPath}">Go to ${pageName === 'page-a' ? 'Page B' : 'Page A'}</a><span id="mpa-page-id">${pageName}</span></nav></body>`,
+          );
+        const delayMs = pageName === 'page-b' ? Number(url.searchParams.get('delay') ?? '100') : 0;
+        const respond = () => {
+          context.res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'public, max-age=60',
+          });
+          context.res.end(html);
+        };
+        if (delayMs > 0) setTimeout(respond, delayMs);
+        else respond();
+        return true;
       }
     }
     if (url.pathname === '/') {

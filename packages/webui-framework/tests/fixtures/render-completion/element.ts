@@ -4,6 +4,9 @@
 import '../../../src/lazy-hydration-entry.js';
 import { WebUIElement, attr, observable } from '../../../src/index.js';
 import { startRuntime } from '../../../src/runtime.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { staticHosts } from '../../../src/static-hosts.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 
 class CompletionRoot extends WebUIElement {
   @observable value = '0';
@@ -151,7 +154,7 @@ CompletionLazy.define('test-completion-lazy');
 CompletionNotice.define('test-completion-notice');
 CompletionEarlyChild.define('test-completion-early-child');
 CompletionEarlyLazy.define('test-completion-early-lazy');
-startRuntime();
+startRuntime({ styles: linkStyles, staticHosts, renderCompletion });
 window.__afterStartRuntime?.();
 window.__beforeEarlyParentDefine?.();
 CompletionEarlyParent.define('test-completion-early-parent');

@@ -2,10 +2,11 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { inlineStyles } from '../../../src/styles/style.js';
 import { WebUIElement, attr, observable } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: [linkStyles, inlineStyles] });
 
 interface SidebarGroup {
   className: string;

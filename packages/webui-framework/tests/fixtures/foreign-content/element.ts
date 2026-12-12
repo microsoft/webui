@@ -2,10 +2,10 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { WebUIElement, attr, observable } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ renderCompletion });
 
 export class TestForeignContent extends WebUIElement {
   @attr encoding = 'text/html';

@@ -16,7 +16,7 @@
  */
 
 import { TemplateElement } from './template-element.js';
-import { invokeRenderCallback } from './render-completion.js';
+import { invokeRenderCallback } from './render-completion-contract.js';
 import { FLUSH_UPDATES } from './render-scheduler.js';
 import {
   disconnectLazyHydration,
@@ -54,10 +54,10 @@ import type {
 type EventHandler = (...args: unknown[]) => unknown;
 
 interface BoundTemplateEvent extends TemplateEventListener {
-  readonly owner: WebUIElement;
-  readonly method: EventHandler;
-  readonly args: CompiledEventArgs;
-  readonly scope: ScopeFrame | undefined;
+  readonly o: WebUIElement;
+  readonly m: EventHandler;
+  readonly a: CompiledEventArgs;
+  readonly s: ScopeFrame | undefined;
 }
 
 function resolveEventArg(owner: TemplateElement, arg: CompiledEventArg, event: Event, scope?: ScopeFrame): unknown {
@@ -85,6 +85,7 @@ const AUTHORED_FLUSHING = 2;
 // ── Development build flag ──────────────────────────────────────
 // Guard the warning at its call site so production bundlers can remove it.
 declare const __WEBUI_DEV__: boolean;
+declare const __WEBUI_FEATURES__: number | undefined;
 
 let warnedMissingLazyHydrationEntry = false;
 
@@ -241,6 +242,7 @@ export class WebUIElement extends TemplateElement {
   protected override $didDeferSSRHydration(): void {
     // A streamed host cannot hydrate until its boundary-local state arrives.
     if (
+      (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 8)) ||
       !isStreamingHydrationMode() ||
       !this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
@@ -272,6 +274,7 @@ export class WebUIElement extends TemplateElement {
     const mode = this.$lazyHydrationMode ??
       this.$resolveLazyHydrationMode(this.$currentTemplateMetadata());
     if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR) &&
       mode !== undefined
@@ -422,7 +425,7 @@ export class WebUIElement extends TemplateElement {
     const method = (this as Record<string, unknown>)[handlerName];
     if (typeof method !== 'function') return;
     const listener: BoundTemplateEvent = {
-      owner: this, target, eventName, method: method as EventHandler, args, scope,
+      o: this, target, eventName, m: method as EventHandler, a: args, s: scope,
       handleEvent: handleTemplateEvent,
     };
     target.addEventListener(eventName, listener);
@@ -455,7 +458,7 @@ function wireRefs(
 }
 
 function handleTemplateEvent(this: BoundTemplateEvent, event: Event): void {
-  const { owner, method, args, scope } = this;
+  const { o: owner, m: method, a: args, s: scope } = this;
   switch (args.length) {
     case 0:
       method.call(owner);

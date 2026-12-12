@@ -4,8 +4,7 @@
 import type { ComponentAsset } from './component-asset/asset.js';
 import { registerComponentAssetGraph } from './component-asset/registration.js';
 import { takeGeneratedComponentAssetStyles } from './component-asset/generated-manifest.js';
-import { preloadComponentAssetStyles as preloadComponentAssetStylesInternal } from './element/link-styles.js';
-import { fail } from './element/style-catalog.js';
+import { fail } from './fail.js';
 
 /** Runtime facade for an imported compiler-generated component asset root. */
 export interface GeneratedComponentAsset {
@@ -20,7 +19,7 @@ const facades = new WeakMap<ComponentAsset, GeneratedComponentAsset>();
 /** Start compiler-known Link stylesheet preloads before importing a generated root. */
 export function preloadComponentAssetStyles(root: string): void {
   const styles = takeGeneratedComponentAssetStyles(root);
-  if (styles) preloadComponentAssetStylesInternal(styles);
+  if (styles) window.__webuiPreloadStyles?.(styles);
 }
 
 /** Return one shared runtime facade for an imported generated root payload. */

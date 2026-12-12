@@ -453,6 +453,7 @@ fn manifest_check_catches_bundler_aliased_eager_inclusion() {
                     outputs: vec!["dist/index.js".to_string()],
                     hydration_keys: vec!["active".to_string()],
                     navigation_keys: vec!["active".to_string()],
+                    ..Default::default()
                 },
             ),
             (
@@ -462,6 +463,7 @@ fn manifest_check_catches_bundler_aliased_eager_inclusion() {
                     outputs: vec!["dist/shared-eager.js".to_string()],
                     hydration_keys: vec!["active".to_string()],
                     navigation_keys: vec!["active".to_string()],
+                    ..Default::default()
                 },
             ),
         ]),
@@ -573,6 +575,7 @@ fn multi_entry_manifest_and_sources_only_check_entries_reachable_from_current_pa
                         outputs: vec!["dist/home.js".to_string()],
                         hydration_keys: vec!["active".to_string()],
                         navigation_keys: vec!["active".to_string()],
+                        ..Default::default()
                     },
                 ),
                 (
@@ -582,6 +585,7 @@ fn multi_entry_manifest_and_sources_only_check_entries_reachable_from_current_pa
                         outputs: chart_outputs,
                         hydration_keys: vec!["active".to_string()],
                         navigation_keys: vec!["active".to_string()],
+                        ..Default::default()
                     },
                 ),
             ]),
@@ -907,6 +911,7 @@ fn merged_manifests_with_identical_relative_output_keys_under_different_roots_do
                 outputs: vec!["dist/index.js".to_string()],
                 hydration_keys: vec!["active".to_string()],
                 navigation_keys: vec!["active".to_string()],
+                ..Default::default()
             },
         )]),
         entry_closures: BTreeMap::from([(
@@ -947,6 +952,7 @@ fn merged_manifests_with_identical_relative_output_keys_under_different_roots_do
                 outputs: vec!["dist/shared.js".to_string()],
                 hydration_keys: vec!["active".to_string()],
                 navigation_keys: vec!["active".to_string()],
+                ..Default::default()
             },
         )]),
         entry_closures: BTreeMap::new(),
@@ -1212,6 +1218,7 @@ fn low_priority_module_scripts_are_checked_for_defeats_without_entering_module_p
                     outputs: vec!["dist/critical.js".to_string()],
                     hydration_keys: vec!["active".to_string()],
                     navigation_keys: vec!["active".to_string()],
+                    ..Default::default()
                 },
             ),
             (
@@ -1221,6 +1228,7 @@ fn low_priority_module_scripts_are_checked_for_defeats_without_entering_module_p
                     outputs: vec!["dist/low-entry.js".to_string()],
                     hydration_keys: vec!["active".to_string()],
                     navigation_keys: vec!["active".to_string()],
+                    ..Default::default()
                 },
             ),
             (
@@ -1230,6 +1238,7 @@ fn low_priority_module_scripts_are_checked_for_defeats_without_entering_module_p
                     outputs: vec!["dist/low-chunk.js".to_string()],
                     hydration_keys: vec!["active".to_string()],
                     navigation_keys: vec!["active".to_string()],
+                    ..Default::default()
                 },
             ),
         ]),

@@ -2,6 +2,8 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
 import { observable, WebUIElement } from '@microsoft/webui-framework';
 
@@ -13,7 +15,7 @@ registerGeneratedLazyScripts({
   'test-link-script': () => import(new URL('chip.js', document.baseURI).href),
 });
 
-startRuntime();
+startRuntime({ styles: linkStyles, staticHosts });
 
 /** Owns a lazy region whose body introduces a scriptless, link-styled component. */
 export class LinkOwner extends WebUIElement {

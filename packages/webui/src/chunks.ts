@@ -5,6 +5,18 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
+export {
+  createRuntimeDefines,
+  RUNTIME_FEATURE_ALL,
+  RUNTIME_FEATURE_CLIENT_MOUNT,
+  RUNTIME_FEATURE_CONDITIONS,
+  RUNTIME_FEATURE_FOR,
+  RUNTIME_FEATURE_RAW_HTML,
+  RUNTIME_FEATURE_STREAMING,
+  type RuntimeDefinesOptions,
+  type RuntimeFeaturesInput,
+} from "./runtime-defines.js";
+
 /** Delivery boundary category for a derived component chunk group. */
 export type ChunkGroupKind = "entry" | "route" | "shared" | "lazy" | "lazy-shared";
 

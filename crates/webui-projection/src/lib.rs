@@ -55,6 +55,9 @@ pub struct ComponentSurface {
     pub hydration_keys: BTreeSet<String>,
     /// Property names required for client navigation.
     pub navigation_keys: BTreeSet<String>,
+    /// Proven non-boolean `@attr` properties mapped to their lowercase HTML
+    /// attribute name (for call-site host-attribute deduplication).
+    pub attr_properties: BTreeMap<String, String>,
 }
 
 /// Prove component declarations using only the supplied bundler graph.

@@ -20,6 +20,10 @@ pub struct WebUiTemplatePayload<'a> {
     pub tag_name: &'a str,
     /// JSON-safe template metadata object.
     pub template_json: &'a str,
+    /// True when the compiler proved this component is SSR-only and its root
+    /// `h` HTML string may be elided from initial `#webui-data` and streaming
+    /// checkpoints.
+    pub elide_root_html: bool,
 }
 
 /// Context passed to plugin-specific SSR bootstrap extension hooks.

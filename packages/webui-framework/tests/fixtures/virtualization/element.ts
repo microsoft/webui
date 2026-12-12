@@ -8,7 +8,7 @@ import '../../../src/virtual/rail.js';
 import '../../../src/lazy-hydration-entry.js';
 import { registerGridStrategy, registerRailEngine } from '../../../src/virtual/fixed.js';
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { linkStyles } from '../../../src/styles/link.js';
 import { WebUIElement, observable } from '../../../src/index.js';
 import type { VirtualFocusRecoveredDetail, VirtualRangeDetail } from '../../../src/template-types.js';
 
@@ -21,7 +21,7 @@ import type { VirtualFocusRecoveredDetail, VirtualRangeDetail } from '../../../s
   __clearRailEngine?: () => void;
 }).__clearRailEngine = () => registerRailEngine(undefined);
 
-startRuntime();
+startRuntime({ styles: linkStyles });
 
 export class TestVirtualFixed extends WebUIElement {
   @observable fixedItems: Array<{ id: string; idx: number; label: string }> = [];

@@ -12,9 +12,15 @@ import { validateAsset, type ComponentAsset } from './component-asset/asset.js';
 import {
   installComponentStyles,
   registerComponentStyles,
-  setCssModuleLoaderForTests,
   type ComponentStyles,
 } from './element/styles.js';
+import { installLinkStylesRuntime } from './element/link-only-styles.js';
+import { installInlineStylesRuntime } from './element/inline-styles.js';
+import { installModuleStylesRuntime, setCssModuleLoaderForTests } from './element/module-styles.js';
+
+installLinkStylesRuntime();
+installInlineStylesRuntime();
+installModuleStylesRuntime();
 
 type GlobalName = 'window' | 'document';
 

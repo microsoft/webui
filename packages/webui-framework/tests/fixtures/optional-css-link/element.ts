@@ -2,10 +2,10 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { linkStyles } from '../../../src/styles/link.js';
 import { WebUIElement } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles });
 
 export class TestNoCssHost extends WebUIElement {
   spawnChild(): void {

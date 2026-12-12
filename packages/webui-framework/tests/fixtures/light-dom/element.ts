@@ -2,10 +2,11 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { lightLinkStyles } from '../../../src/styles/light-link.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { WebUIElement, observable } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: lightLinkStyles, renderCompletion });
 
 export class TestLightDom extends WebUIElement {
   @observable greeting = 'Hello';

@@ -51,6 +51,7 @@ pub(crate) struct ComponentEntry {
     pub outputs: Vec<EntryClosureMember>,
     pub hydration_keys: Vec<String>,
     pub navigation_keys: Vec<String>,
+    pub attr_properties: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -226,6 +227,7 @@ fn load_fragment_bytes(path: &Path, bytes: &[u8]) -> Result<ProjectionSnapshot, 
                     outputs: qualified_outputs,
                     hydration_keys: entry.hydration_keys,
                     navigation_keys: entry.navigation_keys,
+                    attr_properties: entry.attr_properties,
                 },
             )
         })
@@ -748,6 +750,7 @@ pub(crate) mod test_support {
                         .iter()
                         .map(|value| (*value).to_string())
                         .collect(),
+                    ..Default::default()
                 },
             );
         }
@@ -864,6 +867,7 @@ mod tests {
                 outputs: vec!["dist/index.js".to_string()],
                 hydration_keys: vec!["name".to_string()],
                 navigation_keys: vec!["name".to_string()],
+                ..Default::default()
             },
         )]);
         let mut projection = ProjectionManifest {
@@ -1111,6 +1115,7 @@ mod tests {
                 }],
                 hydration_keys: vec!["client".to_string()],
                 navigation_keys: vec!["client".to_string()],
+                attr_properties: BTreeMap::new(),
             },
         )]);
         assert!(validate_coverage(&merged, &["demo-card"]).is_ok());

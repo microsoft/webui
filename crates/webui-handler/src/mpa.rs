@@ -1,0 +1,469 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Zero-JS Multi-Page Application (MPA) navigation preset.
+//!
+//! Emits a CSP-nonced `<script type="speculationrules">` scoped to declared
+//! safe GET `<route>` patterns (automatically excluding mutating/action routes)
+//! plus optional cross-document `@view-transition { navigation: auto; }`.
+//!
+//! Strictly opt-in for MPA apps that do not load `WebUIRouter`. Iterative,
+//! zero recursion, zero regular expressions.
+
+use std::collections::{BTreeSet, HashSet};
+
+use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtocol};
+
+use crate::html_encode::encode_safe;
+use crate::route_matcher::resolve_route_path_cow;
+use crate::{ResponseWriter, Result};
+
+/// Browser speculation action for MPA document navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeculationAction {
+    /// Fetch the target HTML response into the browser's prefetch cache.
+    Prefetch,
+    /// Prerender the target document in an invisible background browsing context.
+    #[default]
+    Prerender,
+}
+
+impl SpeculationAction {
+    /// Speculation Rules JSON top-level key (`"prefetch"` or `"prerender"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefetch => "prefetch",
+            Self::Prerender => "prerender",
+        }
+    }
+}
+
+/// Browser speculation trigger aggressiveness (`eagerness`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeculationEagerness {
+    /// Trigger on pointer-down / touch-start.
+    Conservative,
+    /// Trigger after a short hover (~200ms) or pointer-down.
+    #[default]
+    Moderate,
+    /// Trigger immediately for matching links in the document.
+    Eager,
+}
+
+impl SpeculationEagerness {
+    /// Speculation Rules JSON `eagerness` string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Conservative => "conservative",
+            Self::Moderate => "moderate",
+            Self::Eager => "eager",
+        }
+    }
+}
+
+/// Opt-in zero-JS MPA navigation configuration for `webui-handler` and `webui-press`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MpaNavigationConfig {
+    /// Speculation action (`Prerender` by default, or `Prefetch`).
+    pub action: SpeculationAction,
+    /// Speculation eagerness (`Moderate` by default).
+    pub eagerness: SpeculationEagerness,
+    /// Emit `<style>@view-transition{navigation:auto}</style>` for native
+    /// cross-document view transitions (default `true`).
+    pub view_transitions: bool,
+    /// Additional URL patterns to exclude from speculation (e.g. `"/logout"`).
+    pub exclude_patterns: Vec<String>,
+}
+
+impl Default for MpaNavigationConfig {
+    fn default() -> Self {
+        Self {
+            action: SpeculationAction::Prerender,
+            eagerness: SpeculationEagerness::Moderate,
+            view_transitions: true,
+            exclude_patterns: Vec::new(),
+        }
+    }
+}
+
+/// Safe GET route patterns and auto-excluded mutating/action route patterns
+/// collected from a compiled protocol's `<route>` tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MpaRoutePatterns {
+    /// Allowed non-mutating GET URLPattern `href_matches` globs.
+    pub allow: Vec<String>,
+    /// Auto-excluded mutating/action URLPattern `href_matches` globs emitted as
+    /// explicit negative conditions so broader parameterized/splat allow
+    /// patterns (e.g. `/contacts/*`) never speculate mutating routes
+    /// (e.g. `/contacts/add`, `/contacts/*/edit`).
+    pub exclude: Vec<String>,
+}
+
+/// Collect sorted, deduplicated safe GET route patterns AND auto-excluded
+/// mutating/action route patterns reachable from `entry_id`.
+#[must_use]
+pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> MpaRoutePatterns {
+    let mut allow: BTreeSet<String> = BTreeSet::new();
+    let mut exclude: BTreeSet<String> = BTreeSet::new();
+    let mut visited_records: HashSet<&str> = HashSet::new();
+    let mut record_stack: Vec<&str> = vec![entry_id];
+
+    while let Some(record_id) = record_stack.pop() {
+        if !visited_records.insert(record_id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(record_id) else {
+            continue;
+        };
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Route(route)) => {
+                    collect_route_patterns_iterative(route, &mut allow, &mut exclude);
+                }
+                Some(Fragment::Component(comp)) => record_stack.push(&comp.fragment_id),
+                Some(Fragment::IfCond(ic)) => record_stack.push(&ic.fragment_id),
+                Some(Fragment::ForLoop(fl)) => record_stack.push(&fl.fragment_id),
+                _ => {}
+            }
+        }
+    }
+
+    MpaRoutePatterns {
+        allow: allow.into_iter().collect(),
+        exclude: exclude.into_iter().collect(),
+    }
+}
+
+/// Collect sorted, deduplicated URLPattern `href_matches` globs for all
+/// declared non-mutating GET `<route>` definitions reachable from `entry_id`.
+///
+/// Routes with non-empty `invalidates` (mutation routes) or action-like path
+/// segments (`action`, `logout`, `signout`, `delete`, `edit`, `add`, `new`)
+/// are excluded automatically so speculation never triggers side-effecting URLs.
+#[must_use]
+pub fn collect_get_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> Vec<String> {
+    collect_mpa_route_patterns(protocol, entry_id).allow
+}
+
+fn collect_route_patterns_iterative(
+    root: &WebUIFragmentRoute,
+    allow: &mut BTreeSet<String>,
+    exclude: &mut BTreeSet<String>,
+) {
+    let mut stack: Vec<(String, bool, &WebUIFragmentRoute)> = vec![("/".to_string(), false, root)];
+    while let Some((prefix, parent_mutating, route)) = stack.pop() {
+        let joined = resolve_route_path_cow(&route.path, &prefix).into_owned();
+        let is_mutating =
+            parent_mutating || !route.invalidates.is_empty() || path_looks_mutating(&joined);
+        if let Some(pattern) = route_path_to_url_pattern(&joined) {
+            if is_mutating {
+                exclude.insert(pattern);
+            } else if route.exact || route.children.is_empty() {
+                // Only add leaf routes or exact routes so a catch-all "/" shell
+                // does not silently match excluded child mutation routes.
+                allow.insert(pattern);
+            }
+        }
+        for child in &route.children {
+            stack.push((joined.clone(), is_mutating, child));
+        }
+    }
+}
+
+fn path_looks_mutating(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "action"
+                | "actions"
+                | "logout"
+                | "signout"
+                | "delete"
+                | "remove"
+                | "edit"
+                | "add"
+                | "new"
+        )
+    })
+}
+
+fn route_path_to_url_pattern(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(path.len() + 2);
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        if seg.starts_with(':') || seg == "*" {
+            out.push('*');
+        } else {
+            out.push_str(seg);
+        }
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// Write CSP-nonced `<script type="speculationrules">` and optional
+/// `<style>@view-transition{navigation:auto}</style>` directly to `writer`.
+pub fn write_mpa_head_tags(
+    writer: &mut dyn ResponseWriter,
+    patterns: &[String],
+    config: &MpaNavigationConfig,
+    nonce: Option<&str>,
+) -> Result<()> {
+    write_mpa_head_tags_with_excludes(writer, patterns, &[], config, nonce)
+}
+
+/// Write CSP-nonced `<script type="speculationrules">` (combining explicit
+/// auto-excluded mutating route patterns and `config.exclude_patterns`) plus
+/// optional `<style>@view-transition{navigation:auto}</style>` directly to `writer`.
+pub fn write_mpa_head_tags_with_excludes(
+    writer: &mut dyn ResponseWriter,
+    patterns: &[String],
+    auto_excludes: &[String],
+    config: &MpaNavigationConfig,
+    nonce: Option<&str>,
+) -> Result<()> {
+    if !patterns.is_empty() {
+        writer.write("<script type=\"speculationrules\"")?;
+        write_nonce_attr(writer, nonce)?;
+        writer.write(">{\"")?;
+        writer.write(config.action.as_str())?;
+        writer.write("\":[{\"where\":{\"and\":[{\"href_matches\":")?;
+        write_json_string_array(writer, patterns)?;
+        writer.write(
+            "},{\"not\":{\"selector_matches\":\"[data-no-speculate], [rel~=nofollow], [download]\"}}",
+        )?;
+        if !auto_excludes.is_empty() || !config.exclude_patterns.is_empty() {
+            let mut merged: BTreeSet<&str> = BTreeSet::new();
+            for pat in auto_excludes {
+                merged.insert(pat.as_str());
+            }
+            for pat in &config.exclude_patterns {
+                merged.insert(pat.as_str());
+            }
+            writer.write(",{\"not\":{\"href_matches\":[")?;
+            for (idx, item) in merged.into_iter().enumerate() {
+                if idx > 0 {
+                    writer.write(",")?;
+                }
+                write_script_safe_json_string(writer, item)?;
+            }
+            writer.write("]}}")?;
+        }
+        writer.write("]},\"eagerness\":\"")?;
+        writer.write(config.eagerness.as_str())?;
+        writer.write("\"}]}</script>")?;
+    }
+
+    if config.view_transitions {
+        writer.write("<style")?;
+        write_nonce_attr(writer, nonce)?;
+        writer.write(">@view-transition{navigation:auto}</style>")?;
+    }
+    Ok(())
+}
+
+/// Render MPA head tags into an owned `String` (used by static generators such
+/// as `webui-press` and host adapters).
+#[must_use]
+pub fn render_mpa_head_tags(
+    patterns: &[String],
+    config: &MpaNavigationConfig,
+    nonce: Option<&str>,
+) -> String {
+    struct Buf(String);
+    impl ResponseWriter for Buf {
+        fn write(&mut self, content: &str) -> Result<()> {
+            self.0.push_str(content);
+            Ok(())
+        }
+        fn end(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut buf = Buf(String::with_capacity(256));
+    let _ = write_mpa_head_tags(&mut buf, patterns, config, nonce);
+    buf.0
+}
+
+fn write_nonce_attr(writer: &mut dyn ResponseWriter, nonce: Option<&str>) -> Result<()> {
+    if let Some(nonce) = nonce {
+        writer.write(" nonce=\"")?;
+        writer.write(&encode_safe(nonce))?;
+        writer.write("\"")?;
+    }
+    Ok(())
+}
+
+fn write_json_string_array(writer: &mut dyn ResponseWriter, items: &[String]) -> Result<()> {
+    writer.write("[")?;
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            writer.write(",")?;
+        }
+        write_script_safe_json_string(writer, item)?;
+    }
+    writer.write("]")
+}
+
+fn write_script_safe_json_string(writer: &mut dyn ResponseWriter, value: &str) -> Result<()> {
+    writer.write("\"")?;
+    let mut start = 0;
+    for (idx, ch) in value.char_indices() {
+        let escaped = match ch {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '<' => Some("\\u003c"),
+            '>' => Some("\\u003e"),
+            '&' => Some("\\u0026"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            _ => None,
+        };
+        if let Some(rep) = escaped {
+            if start < idx {
+                writer.write(&value[start..idx])?;
+            }
+            writer.write(rep)?;
+            start = idx + ch.len_utf8();
+        }
+    }
+    if start < value.len() {
+        writer.write(&value[start..])?;
+    }
+    writer.write("\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use webui_protocol::{FragmentList, WebUIFragment};
+
+    fn route(
+        path: &str,
+        exact: bool,
+        invalidates: Vec<&str>,
+        children: Vec<WebUIFragmentRoute>,
+    ) -> WebUIFragmentRoute {
+        WebUIFragmentRoute {
+            path: path.into(),
+            fragment_id: "comp".into(),
+            exact,
+            children,
+            invalidates: invalidates.into_iter().map(String::from).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn collects_only_safe_get_routes_and_excludes_mutating_or_action_routes() {
+        let root_route = route(
+            "/",
+            false,
+            vec![],
+            vec![
+                route("", true, vec![], vec![]),
+                route("contacts", true, vec![], vec![]),
+                route("contacts/:id", true, vec![], vec![]),
+                route("contacts/add", true, vec![], vec![]),
+                route("contacts/:id/edit", true, vec!["contacts"], vec![]),
+                route("logout", true, vec![], vec![]),
+                route("save", true, vec!["items"], vec![]),
+                route(
+                    "account",
+                    false,
+                    vec![],
+                    vec![
+                        route("./profile", true, vec![], vec![]),
+                        route("/help", true, vec![], vec![]),
+                    ],
+                ),
+            ],
+        );
+        let protocol = WebUIProtocol {
+            fragments: HashMap::from([(
+                "index.html".into(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::Route(root_route)),
+                    }],
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let collected = collect_mpa_route_patterns(&protocol, "index.html");
+        assert_eq!(
+            collected.allow,
+            vec!["/", "/account/profile", "/contacts", "/contacts/*", "/help"]
+        );
+        assert_eq!(
+            collected.exclude,
+            vec!["/contacts/*/edit", "/contacts/add", "/logout", "/save"]
+        );
+
+        let mut buf = String::new();
+        struct StrWriter<'a>(&'a mut String);
+        impl ResponseWriter for StrWriter<'_> {
+            fn write(&mut self, content: &str) -> Result<()> {
+                self.0.push_str(content);
+                Ok(())
+            }
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        write_mpa_head_tags_with_excludes(
+            &mut StrWriter(&mut buf),
+            &collected.allow,
+            &collected.exclude,
+            &MpaNavigationConfig::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            buf.contains(
+                r#""not":{"href_matches":["/contacts/*/edit","/contacts/add","/logout","/save"]}"#
+            ),
+            "overlapping mutating routes must be emitted as negative href_matches: {buf}"
+        );
+    }
+
+    #[test]
+    fn renders_csp_nonced_speculation_rules_and_optional_view_transition() {
+        let config = MpaNavigationConfig {
+            action: SpeculationAction::Prerender,
+            eagerness: SpeculationEagerness::Moderate,
+            view_transitions: true,
+            exclude_patterns: vec!["/api/*".into()],
+        };
+        let html =
+            render_mpa_head_tags(&["/".into(), "/docs/*".into()], &config, Some("nonce-123"));
+        assert!(html.contains(r#"<script type="speculationrules" nonce="nonce-123">"#));
+        assert!(html.contains(r#""prerender""#));
+        assert!(html.contains(r#""href_matches":["/","/docs/*"]"#));
+        assert!(html.contains(r#""not":{"href_matches":["/api/*"]}"#));
+        assert!(html.contains(r#""eagerness":"moderate""#));
+        assert!(
+            html.contains(r#"<style nonce="nonce-123">@view-transition{navigation:auto}</style>"#)
+        );
+
+        // Ensure JSON payload inside <script type="speculationrules"> parses cleanly.
+        let (_, tail) = html.split_once(">").unwrap_or(("", ""));
+        let (json_str, _) = tail.split_once("</script>").unwrap_or(("", ""));
+        let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap_or_default();
+        assert_eq!(parsed["prerender"][0]["eagerness"], "moderate");
+    }
+}

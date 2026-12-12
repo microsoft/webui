@@ -99,6 +99,7 @@ impl OwnedRenderOptions {
             nonce: self.nonce.as_deref(),
             head_inject: self.head_inject.as_deref(),
             body_inject: self.body_inject.as_deref(),
+            mpa_navigation: None,
         }
     }
 

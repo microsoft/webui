@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
 /**
  * Benchmark fixture — a component with many bindings to measure setter batching.
  *

@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
 import { WebUIElement, observable } from '../../../src/index.js';
 import type { ScopeFrame } from '../../../src/element/types.js';
 import type { PathSpec } from '../../../src/template-types.js';

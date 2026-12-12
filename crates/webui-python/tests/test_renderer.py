@@ -174,7 +174,9 @@ def test_current_fixture_preserves_exact_template_metadata(renderer: Renderer) -
     assert resources["templates"] == {"greeting-card": expected}
     html = renderer.render_text(STATE)
     bootstrap = json.loads(html.split('id="webui-data">', 1)[1].split("</script>", 1)[0])
-    assert bootstrap["templates"] == {"greeting-card": expected}
+    # Initial SSR elides root `h` for proven SSR-only components (`se: 1`) while
+    # `render_component_templates` above retains the full HTML from protocol.bin.
+    assert bootstrap["templates"] == {"greeting-card": {**expected, "h": "", "se": 1}}
     assert bootstrap["buildId"] == resources["buildId"]
 
 

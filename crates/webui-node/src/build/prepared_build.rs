@@ -87,6 +87,13 @@ impl JsPreparedBuild {
             .collect())
     }
 
+    /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
+    /// dead-code elimination in client bundlers.
+    #[napi(getter)]
+    pub fn runtime_features(&self) -> napi::Result<u32> {
+        Ok(self.active()?.runtime_features())
+    }
+
     /// Publish generated bundler inputs using the compiler's transactional writer.
     #[napi]
     pub fn write_modules(&self) -> napi::Result<()> {
