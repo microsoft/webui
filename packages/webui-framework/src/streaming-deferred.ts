@@ -173,14 +173,12 @@ function tagOf(el: Element): string {
   return el.tagName.toLowerCase();
 }
 
-function missingTemplateReason(tag: string): string {
-  return `missing template for <${tag}>`;
-}
-
-function invalidOutcomeReason(tag: string): string {
-  return `<${tag}> returned unrecognized streaming activation outcome ${
-    String(invalidActivationOutcome)
-  }`;
+function outcomeFailure(tag: string, outcome: number): string | null {
+  if (outcome === ACTIVATION_MISSING_TEMPLATE) return `missing template for <${tag}>`;
+  if (outcome === ELEMENT_INVALID_OUTCOME) {
+    return `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`;
+  }
+  return null;
 }
 
 function barrierLimitReason(): string {
@@ -224,28 +222,21 @@ function activateMarkedElement(
   bypass?: SpanBypass,
 ): number {
   const tag = tagOf(el);
-  if (tag.indexOf('-') === -1) return ELEMENT_IGNORED;
+  if (!tag.includes('-')) return ELEMENT_IGNORED;
 
   if (customElements.get(tag)) {
-    if (pendingBarrierRoots.has(el)) {
-      return activatePendingBarrierRoot(el);
-    }
-    // A definition waiter still owns this root until its shared reaction runs.
-    // Consuming its state here would leave the waiter count and lifecycle stuck.
-    if (hasPendingRecord(el)) return ELEMENT_DEFERRED;
+    if (pendingBarrierRoots.has(el)) return activatePendingBarrierRoot(el);
+    if (pendingRootRecords?.has(el)) return ELEMENT_DEFERRED;
     const outcome = invokeActivationHook(el, state, bypass);
     if (outcome !== ACTIVATION_ANCESTOR_BARRIER) return outcome;
-    if (pendingBarrierRoots.size >= MAX_PENDING_BARRIER_ROOTS) {
-      return ELEMENT_BARRIER_LIMIT_FAILURE;
-    }
-    deferBehindBarrier(el, state, updates, bypass);
+    if (pendingBarrierRoots.size >= MAX_PENDING_BARRIER_ROOTS) return ELEMENT_BARRIER_LIMIT_FAILURE;
+    stashPendingRecord(el, state, updates, bypass);
+    pendingBarrierRoots.add(el);
     return ELEMENT_DEFERRED;
   }
 
-  if (!hasPendingRecord(el)) {
-    if (pendingUndefinedRoots >= MAX_PENDING_UNDEFINED_ROOTS) {
-      return ELEMENT_LIMIT_FAILURE;
-    }
+  if (!pendingRootRecords?.has(el)) {
+    if (pendingUndefinedRoots >= MAX_PENDING_UNDEFINED_ROOTS) return ELEMENT_LIMIT_FAILURE;
     stashPendingRecord(el, state, updates, bypass);
   }
   let waiter = pendingTagWaiters.get(tag);
@@ -254,9 +245,7 @@ function activateMarkedElement(
     pendingTagWaiters.set(tag, waiter);
     markLateActivationPending();
     const generation = activationGeneration;
-    customElements
-      .whenDefined(tag)
-      .then(() => onTagDefined(tag, generation));
+    customElements.whenDefined(tag).then(() => onTagDefined(tag, generation));
     requestTemplateHostRuntime(tag, generation);
   }
   if (!waiter.roots.has(el)) {
@@ -267,7 +256,7 @@ function activateMarkedElement(
 }
 
 function resumeRetainedElement(el: Element): boolean {
-  if (!hasPendingRecord(el)) return false;
+  if (!pendingRootRecords?.has(el)) return false;
   if (pendingBarrierRoots.has(el)) resumeBarrierRoot.call(el);
   else resumePendingRoot.call(el);
   return true;
@@ -276,27 +265,13 @@ function resumeRetainedElement(el: Element): boolean {
 function requestTemplateHostRuntime(tag: string, generation: number): void {
   if (templateHostRuntimeRequested) return;
   const meta = window.__webui?.templates?.[tag];
-  if (!meta || !templateNeedsStaticHost(meta)) return;
-  if (window.__webui?.templateHostExclusions?.has(tag)) return;
+  if (!meta || !templateNeedsStaticHost(meta) || window.__webui?.templateHostExclusions?.has(tag)) return;
   templateHostRuntimeRequested = true;
-  // One module request per document, only for an actual compiler-owned root.
-  // Authored components keep using the existing per-tag definition waiters.
   void loadTemplateHostRuntime()?.catch((error: unknown) => {
     if (generation === activationGeneration) {
       fail(`failed to load template-host runtime: ${streamingErrorMessage(error)}`);
     }
   });
-}
-
-/** Retain one root whose hook reported an unfinished ancestor barrier. */
-function deferBehindBarrier(
-  el: Element,
-  state: Record<string, unknown> | undefined,
-  updates: PendingBoundaryUpdates | undefined,
-  bypass: SpanBypass | undefined,
-): void {
-  stashPendingRecord(el, state, updates, bypass);
-  pendingBarrierRoots.add(el);
 }
 
 function activatePendingBarrierRoot(el: Element): number {
@@ -306,8 +281,7 @@ function activatePendingBarrierRoot(el: Element): number {
   try {
     const outcome = resumeRetainedRoot(el, record, updates);
     if (outcome === ACTIVATION_ANCESTOR_BARRIER) return ELEMENT_DEFERRED;
-    return outcome === ACTIVATION_MISSING_TEMPLATE ||
-        outcome === ELEMENT_INVALID_OUTCOME
+    return outcome === ACTIVATION_MISSING_TEMPLATE || outcome === ELEMENT_INVALID_OUTCOME
       ? outcome
       : ELEMENT_ACTIVATED_FROM_PENDING;
   } finally {
@@ -315,15 +289,6 @@ function activatePendingBarrierRoot(el: Element): number {
   }
 }
 
-/**
- * Re-run one retained root's activation and hand back the raw outcome.
- *
- * Shared by both retention reasons — an undefined tag and an unfinished
- * ancestor barrier — because they differ only in the bookkeeping around the
- * call. A root still behind a barrier is re-retained here so neither caller
- * can forget to, and an activated root joins its boundary parent-first,
- * before any descendant walk.
- */
 function resumeRetainedRoot(
   el: Element,
   record: PendingRootRecord | undefined,
@@ -331,7 +296,8 @@ function resumeRetainedRoot(
 ): number {
   const outcome = invokeActivationHook(el, record?.state, record?.bypass);
   if (outcome === ACTIVATION_ANCESTOR_BARRIER) {
-    deferBehindBarrier(el, record?.state, updates, record?.bypass);
+    stashPendingRecord(el, record?.state, updates, record?.bypass);
+    pendingBarrierRoots.add(el);
   } else if (updates && retainsBoundaryUpdates(el, outcome)) {
     joinBoundaryUpdates(el, updates);
   }
@@ -341,13 +307,10 @@ function resumeRetainedRoot(
 /** Resume coordinator-owned activation when a component barrier releases. */
 function resumeBarrierRoot(this: Element): void {
   try {
-    const outcome = activatePendingBarrierRoot(this);
-    if (outcome === ACTIVATION_MISSING_TEMPLATE) {
+    const err = outcomeFailure(tagOf(this), activatePendingBarrierRoot(this));
+    if (err) {
       abandonDeferredTree(this);
-      fail(missingTemplateReason(tagOf(this)));
-    } else if (outcome === ELEMENT_INVALID_OUTCOME) {
-      abandonDeferredTree(this);
-      fail(invalidOutcomeReason(tagOf(this)));
+      fail(err);
     }
   } catch (error) {
     abandonDeferredDescendants(this);
@@ -405,14 +368,10 @@ function activatePendingRoot(
   const bypass = record?.bypass;
   try {
     const outcome = resumeRetainedRoot(el, record, updates);
-    if (outcome === ACTIVATION_MISSING_TEMPLATE) {
+    const err = outcomeFailure(tag, outcome);
+    if (err) {
       abandonDeferredTree(el);
-      fail(missingTemplateReason(tag));
-      return;
-    }
-    if (outcome === ELEMENT_INVALID_OUTCOME) {
-      abandonDeferredTree(el);
-      fail(invalidOutcomeReason(tag));
+      fail(err);
       return;
     }
     if (outcome === ACTIVATION_ANCESTOR_BARRIER) {
@@ -459,71 +418,47 @@ export function activateDeferredTree(
   state: Record<string, unknown> | undefined,
   options?: DeferredActivationOptions,
 ): string | null {
-  // Hoisted out of the walk: these are read once per node otherwise, and this
-  // loop runs over every node of every boundary.
   const updates = options?.updates;
   const bypass = options?.bypass;
-  const countRetention =
-    options?.countRetention === true && updates !== undefined;
+  const countRetention = options?.countRetention === true && updates !== undefined;
   let node = first;
   let resumeAfterDeferred: Node | null = null;
-  let skippingDeferredDescendants = false;
+  let skipping = false;
   let visited = 0;
   let elements = 0;
   while (node && node !== end) {
-    if (visited >= MAX_MARKER_SCAN_NODES) {
-      return `walk exceeds ${MAX_MARKER_SCAN_NODES}`;
-    }
-    visited++;
-    const isElement = node.nodeType === 1 /* ELEMENT_NODE */;
-    // One attribute read per element, shared by the retention count below and
-    // the activation call further down.
-    const marked = isElement &&
-      (node as Element).hasAttribute(STREAMED_HOST_ATTR);
+    if (visited++ >= MAX_MARKER_SCAN_NODES) return `walk exceeds ${MAX_MARKER_SCAN_NODES}`;
+    const isElement = node.nodeType === 1;
+    const marked = isElement && (node as Element).hasAttribute(STREAMED_HOST_ATTR);
     if (countRetention && marked) {
       if (updates.retained >= MAX_ELEMENTS_PER_BOUNDARY) {
         return `boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
       }
       updates.retained++;
     }
-    if (
-      skippingDeferredDescendants &&
-      node !== resumeAfterDeferred
-    ) {
+    if (skipping && node !== resumeAfterDeferred) {
       node = nextWithinRoot(node, root);
       continue;
     }
-    skippingDeferredDescendants = false;
+    skipping = false;
     if (isElement) {
-      if (elements >= MAX_ELEMENTS_PER_BOUNDARY) {
+      if (elements++ >= MAX_ELEMENTS_PER_BOUNDARY) {
         return `boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} elements`;
       }
-      elements++;
-      // An unmarked element is never a streaming root, so it never needs the
-      // call at all -- and in a typical boundary most elements are unmarked.
       if (marked) {
         const el = node as Element;
         try {
           const outcome = activateMarkedElement(el, state, updates, bypass);
-          if (outcome === ACTIVATION_MISSING_TEMPLATE) {
-            return missingTemplateReason(tagOf(el));
-          }
-          if (outcome === ELEMENT_INVALID_OUTCOME) {
-            return invalidOutcomeReason(tagOf(el));
-          }
+          const err = outcomeFailure(tagOf(el), outcome);
+          if (err) return err;
           if (outcome === ELEMENT_LIMIT_FAILURE) {
             return `pending roots exceed ${MAX_PENDING_UNDEFINED_ROOTS}`;
           }
-          if (outcome === ELEMENT_BARRIER_LIMIT_FAILURE) {
-            return barrierLimitReason();
-          }
+          if (outcome === ELEMENT_BARRIER_LIMIT_FAILURE) return barrierLimitReason();
           if (outcome === ELEMENT_DEFERRED) {
             resumeAfterDeferred = nextAfterSubtreeWithin(node, root);
-            skippingDeferredDescendants = true;
-          } else if (
-            updates &&
-            retainsBoundaryUpdates(el, outcome)
-          ) {
+            skipping = true;
+          } else if (updates && retainsBoundaryUpdates(el, outcome)) {
             joinBoundaryUpdates(el, updates);
           }
         } catch (error) {
@@ -533,9 +468,7 @@ export function activateDeferredTree(
     }
     node = nextWithinRoot(node, root);
   }
-  return end && node !== end
-    ? 'boundary end marker unreachable'
-    : null;
+  return end && node !== end ? 'boundary end marker unreachable' : null;
 }
 
 function reportActivationFailure(tag: string, error: unknown): void {
@@ -556,17 +489,13 @@ function abandonDeferredTree(el: Element): void {
 export function abandonPendingWaiters(): void {
   activationGeneration++;
   invalidateTemplateHostRuntime();
-  if (pendingBarrierRoots.size !== 0) {
-    for (const el of pendingBarrierRoots) clearPendingRoot(el);
-    pendingBarrierRoots.clear();
+  for (const el of pendingBarrierRoots) clearPendingRoot(el);
+  pendingBarrierRoots.clear();
+  for (const waiter of pendingTagWaiters.values()) {
+    for (const el of waiter.roots) clearPendingRoot(el);
+    settleLateActivation();
   }
-  if (pendingTagWaiters.size !== 0) {
-    for (const waiter of pendingTagWaiters.values()) {
-      for (const el of waiter.roots) clearPendingRoot(el);
-      settleLateActivation();
-    }
-    pendingTagWaiters.clear();
-  }
+  pendingTagWaiters.clear();
   pendingUndefinedRoots = 0;
   pendingRootRecords = undefined;
 }
@@ -582,16 +511,8 @@ function stashPendingRecord(
   updates: PendingBoundaryUpdates | undefined,
   bypass: SpanBypass | undefined,
 ): void {
-  (pendingRootRecords ??= new WeakMap()).set(el, {
-    state,
-    updates,
-    bypass,
-  });
+  (pendingRootRecords ??= new WeakMap()).set(el, { state, updates, bypass });
   if (updates) updates.pendingRoots++;
-}
-
-function hasPendingRecord(el: Element): boolean {
-  return pendingRootRecords?.has(el) ?? false;
 }
 
 function takePendingRecord(el: Element): PendingRootRecord | undefined {
@@ -603,13 +524,6 @@ function takePendingRecord(el: Element): PendingRootRecord | undefined {
   return record;
 }
 
-/**
- * Balance one taken record against its boundary's pending-root accounting.
- *
- * Returns the boundary only while it can still receive this root: a terminal
- * that already dropped both the live set and the collapsed patch leaves
- * nothing to join or replay.
- */
 function releaseUpdates(
   record: PendingRootRecord | undefined,
 ): PendingBoundaryUpdates | undefined {
@@ -626,11 +540,7 @@ function invokeActivationHook(
 ): number {
   const hook = (el as BoundaryActivatable)[STREAMING_BOUNDARY_ACTIVATE];
   if (typeof hook !== 'function') return ACTIVATION_MISSING_TEMPLATE;
-  // The compiler entitles a specific set of early roots to skip the enclosing
-  // span host, so the attribute is matched here and the resolved element is
-  // handed over. One read, and only for a boundary that declares a span.
-  const bypassAncestor = bypass !== undefined &&
-      el.getAttribute(STREAMING_ENCLOSING_SPAN_ATTR) === bypass.id
+  const bypassAncestor = bypass && el.getAttribute(STREAMING_ENCLOSING_SPAN_ATTR) === bypass.id
     ? bypass.host
     : undefined;
   let outcome: number;
@@ -640,19 +550,11 @@ function invokeActivationHook(
     removeStreamingAttributes(el);
     throw error;
   }
-  // Only a genuinely finished root gives up its markers. A barrier still owns
-  // its root, and a root that could not hydrate keeps them for fatal cleanup.
-  if (
-    outcome === ACTIVATION_ACTIVATED ||
-    outcome === ACTIVATION_STATIC_HOST_OPT_OUT
-  ) {
+  if (outcome === ACTIVATION_ACTIVATED || outcome === ACTIVATION_STATIC_HOST_OPT_OUT) {
     removeStreamingAttributes(el);
     return outcome;
   }
-  if (
-    outcome === ACTIVATION_ANCESTOR_BARRIER ||
-    outcome === ACTIVATION_MISSING_TEMPLATE
-  ) {
+  if (outcome === ACTIVATION_ANCESTOR_BARRIER || outcome === ACTIVATION_MISSING_TEMPLATE) {
     return outcome;
   }
   invalidActivationOutcome = outcome;
@@ -679,5 +581,5 @@ export function pendingBarrierRootCountForTests(): number {
 }
 
 export function elementHasPendingStateForTests(el: Element): boolean {
-  return hasPendingRecord(el);
+  return pendingRootRecords?.has(el) ?? false;
 }

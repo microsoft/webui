@@ -3,7 +3,12 @@
 
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { registerTrustedTemplateBlock, setImportMapContent, setTemplateContent } from './trusted-types-policy.js';
+import {
+  registerTrustedTemplateBlock,
+  setImportMapContent,
+  setImportMapJson,
+  setTemplateContent,
+} from './trusted-types-policy.js';
 import { cloneTemplateContent, createTemplateContainer, getTemplateFragment } from './template-content.js';
 import { getTemplateSSRLayout } from './template-layout.js';
 import type { TemplateBlockMeta } from './template-types.js';
@@ -320,6 +325,13 @@ test('CSS import maps retain nonce and contain only serialized CSS data, not exe
   const executable = document.createElement('script');
   assert.throws(() => setImportMapContent(executable, 'component-css', css, window), /type="importmap"/);
   assert.equal(executable.textContent, '');
+
+  const rawMap = document.createElement('script');
+  rawMap.type = 'importmap';
+  setImportMapJson(rawMap, '{"imports":{"a":"data:text/css,body{}"}}', window);
+  assert.equal((rawMap.textContent as unknown as Trusted).kind, 'script');
+  assert.throws(() => setImportMapJson(rawMap, '{not-json', window), SyntaxError);
+  assert.throws(() => setImportMapJson(executable, '{}', window), /type="importmap"/);
 });
 
 test('template HTML and CSS import maps retain the string path without browser support', () => {

@@ -20,25 +20,23 @@ export function resolveRangeState(
   payload: RangePayload,
   sequence: number,
 ): StreamedState {
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
   const reference = payload.stateRef;
   if (reference === undefined) {
     if (payload.stateDelta !== undefined) {
       throw new Error('streaming state delta is missing its stateRef');
     }
     const state = payload.state;
-    if (state !== undefined && !isStateObject(state)) {
+    if (state !== undefined && !isObj(state)) {
       throw new Error('streaming range state must be an object');
     }
     lastRangeSequence = sequence;
-    lastRangeState = cloneState(state);
+    lastRangeState = state === undefined ? undefined : structuredClone(state);
     return state;
   }
 
-  if (
-    !Number.isSafeInteger(reference) ||
-    reference < 0 ||
-    reference >= sequence
-  ) {
+  if (!Number.isSafeInteger(reference) || reference < 0 || reference >= sequence) {
     throw new Error(`invalid streaming state reference ${String(reference)}`);
   }
   if (payload.state !== undefined) {
@@ -46,42 +44,24 @@ export function resolveRangeState(
   }
   if (lastRangeSequence === undefined || reference !== lastRangeSequence) {
     throw new Error(
-      `streaming state reference ${reference} does not match prior range record ${
-        lastRangeSequence === undefined ? 'none' : lastRangeSequence
-      }`,
+      `streaming state reference ${reference} does not match prior range record ${lastRangeSequence ?? 'none'}`,
     );
   }
 
   const delta = payload.stateDelta;
-  if (delta !== undefined && !isStateObject(delta)) {
+  if (delta !== undefined && !isObj(delta)) {
     throw new Error('streaming state delta must be an object');
   }
-  const state = mergeStateDelta(lastRangeState, delta);
+  let state = lastRangeState;
+  if (delta !== undefined && Object.keys(delta).length > 0) {
+    if (state === undefined) throw new Error('streaming state delta references missing base state');
+    state = { ...state, ...delta };
+  }
   lastRangeSequence = sequence;
   lastRangeState = state;
-  return cloneState(state);
+  return state === undefined ? undefined : structuredClone(state);
 }
 
 export function clearRangeState(): void {
-  lastRangeSequence = undefined;
-  lastRangeState = undefined;
-}
-
-function isStateObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function mergeStateDelta(
-  base: StreamedState,
-  delta: Record<string, unknown> | undefined,
-): StreamedState {
-  if (delta === undefined || Object.keys(delta).length === 0) return base;
-  if (base === undefined) {
-    throw new Error('streaming state delta references missing base state');
-  }
-  return { ...base, ...delta };
-}
-
-function cloneState(state: StreamedState): StreamedState {
-  return state === undefined ? undefined : structuredClone(state);
+  lastRangeSequence = lastRangeState = undefined;
 }

@@ -43,7 +43,7 @@ type BoundaryAbandonable = Element & {
 export function abandonDeferredElement(el: Element): void {
   let marked = false;
   try {
-    marked = hasStreamingAttribute(el);
+    marked = STREAMING_ROOT_ATTRS.some((attr) => el.hasAttribute(attr));
   } catch {
     removeStreamingAttributes(el);
     return;
@@ -61,20 +61,14 @@ export function abandonDeferredElement(el: Element): void {
   }
 }
 
-function hasStreamingAttribute(el: Element): boolean {
-  return STREAMING_ROOT_ATTRS.some((attr) => el.hasAttribute(attr));
-}
-
 /** Strip every compiler-owned streaming marker from one finished root. */
 export function removeStreamingAttributes(el: Element): void {
-  for (let i = 0; i < STREAMING_ROOT_ATTRS.length; i++) {
-    safeRemoveAttribute(el, STREAMING_ROOT_ATTRS[i]);
-  }
+  for (const attr of STREAMING_ROOT_ATTRS) safeRemoveAttribute(el, attr);
 }
 
 /** Release a retained subtree after its undefined outer fails activation. */
 export function abandonDeferredDescendants(root: Element): void {
-  abandonDeferredNodes(firstNodeWithin(root), root, null);
+  abandonWalk(firstNodeWithin(root), root, null, false);
 }
 
 /** Strip streamed state from one marker-delimited range. */
@@ -82,93 +76,56 @@ export function abandonDeferredRange(
   startMarker: Comment,
   endMarker: Node,
 ): void {
-  const root = startMarker.parentNode;
-  if (root) {
-    abandonDeferredNodes(startMarker.nextSibling, root, endMarker);
+  if (startMarker.parentNode) {
+    abandonWalk(startMarker.nextSibling, startMarker.parentNode, endMarker, false);
   }
 }
 
-function abandonDeferredNodes(
-  first: Node | null,
-  root: Node,
-  end: Node | null,
-): void {
-  let node = first;
-  let visited = 0;
-  while (node && node !== end && visited < MAX_MARKER_SCAN_NODES) {
-    visited++;
-    if (node.nodeType === 1 /* ELEMENT_NODE */) {
-      abandonDeferredElement(node as Element);
-    }
-    node = nextWithinRoot(node, root);
-  }
-}
-
-/**
- * Bounded failure-only sweep for roots preceding a missing sentinel.
- *
- * One walk, not two: the shared `abandonStreamingNodes` scan handles the
- * document element in a real browser and each shadow root reached by the
- * `getElementsByTagName('*')` fallback that a documentElement-less document
- * (only reachable outside a parsed HTML document) falls back to.
- */
+/** Bounded failure-only sweep for roots preceding a missing sentinel. */
 export function abandonDeferredDocumentRoots(): void {
-  if (
-    typeof document === 'undefined' ||
-    typeof document.getElementsByTagName !== 'function'
-  ) {
+  if (typeof document === 'undefined' || typeof document.getElementsByTagName !== 'function') {
     return;
   }
-
-  const documentRoot = document.documentElement;
-  if (documentRoot) {
-    abandonStreamingNodes(documentRoot.firstChild, documentRoot);
-    abandonDeferredElement(documentRoot);
+  const docRoot = document.documentElement;
+  if (docRoot) {
+    abandonWalk(docRoot.firstChild, docRoot, null, true);
+    abandonDeferredElement(docRoot);
     return;
   }
-
   const elements = document.getElementsByTagName('*');
-  const limit = elements.length < MAX_MARKER_SCAN_NODES
-    ? elements.length
-    : MAX_MARKER_SCAN_NODES;
+  const limit = Math.min(elements.length, MAX_MARKER_SCAN_NODES);
   for (let i = 0; i < limit; i++) {
     const el = elements[i];
     abandonDeferredElement(el);
-    const shadowRoot = el.shadowRoot;
-    if (shadowRoot) abandonStreamingNodes(shadowRoot.firstChild, shadowRoot);
+    if (el.shadowRoot) abandonWalk(el.shadowRoot.firstChild, el.shadowRoot, null, true);
   }
 }
 
-/** Strip streamed roots, generated scaffolding, and markers from one tree. */
-function abandonStreamingNodes(first: Node | null, root: Node): void {
+/** Strip streamed roots (and optionally generated scaffolding/markers) from one tree. */
+function abandonWalk(
+  first: Node | null,
+  root: Node,
+  end: Node | null,
+  stripScaffold: boolean,
+): void {
   let node = first;
-  let visited = 0;
-  while (node && visited < MAX_MARKER_SCAN_NODES) {
-    visited++;
-    if (node.nodeType === 8 /* COMMENT_NODE */) {
+  for (let visited = 0; node && node !== end && visited < MAX_MARKER_SCAN_NODES; visited++) {
+    if (stripScaffold && node.nodeType === 8) {
       const next = nextWithinRoot(node, root);
-      if (isStreamingMarker((node as Comment).data)) safeRemove(node);
+      const data = (node as Comment).data;
+      if (data.startsWith(BOUNDARY_START_PREFIX) || data.startsWith(SPAN_START_PREFIX) || isRangeEndMarker(data)) {
+        safeRemove(node);
+      }
       node = next;
-      continue;
-    }
-    if (node.nodeType === 1 /* ELEMENT_NODE */) {
+    } else if (node.nodeType === 1) {
       const el = node as Element;
-      const scaffold = el.tagName === 'WEBUI-HYDRATE' ||
-        el.hasAttribute(BOUNDARY_SCRIPT_ATTR);
-      const next = scaffold
-        ? nextAfterSubtreeWithin(node, root)
-        : nextWithinRoot(node, root);
+      const scaffold = stripScaffold && (el.tagName === 'WEBUI-HYDRATE' || el.hasAttribute(BOUNDARY_SCRIPT_ATTR));
+      const next = scaffold ? nextAfterSubtreeWithin(node, root) : nextWithinRoot(node, root);
       abandonDeferredElement(el);
       if (scaffold) safeRemove(el);
       node = next;
-      continue;
+    } else {
+      node = nextWithinRoot(node, root);
     }
-    node = nextWithinRoot(node, root);
   }
-}
-
-function isStreamingMarker(data: string): boolean {
-  return data.startsWith(BOUNDARY_START_PREFIX) ||
-    data.startsWith(SPAN_START_PREFIX) ||
-    isRangeEndMarker(data);
 }

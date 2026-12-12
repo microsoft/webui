@@ -9,14 +9,18 @@
 //!
 //! This module performs a single iterative, regex-free forward pass over a
 //! deferred boundary's rendered HTML:
-//! - Document-scope `<link>` tags with `rel` containing `preload`,
-//!   `modulepreload`, or `stylesheet` are hoisted verbatim as siblings
-//!   immediately before `<template for="wb{id}">` (preserving or attaching the
-//!   request CSP nonce).
-//! - Shadow-DOM `<link rel="stylesheet" href="...">` tags remain inside their
-//!   `<template shadowrootmode="...">` so Shadow DOM styling still applies, and
-//!   a deduplicated `<link rel="preload" as="style" href="...">` sibling is
-//!   hoisted immediately before `<template for="wb{id}">`.
+//! - Document-scope `<link rel="preload">` and `<link rel="modulepreload">`
+//!   hints (which do not apply CSS cascade) are hoisted verbatim immediately
+//!   before `<template for="wb{id}">` without altering their `nonce` attribute.
+//! - Document-scope and Shadow-DOM `<link rel="stylesheet" href="...">` tags
+//!   **stay in place** inside `<template for="wb{id}">` so document CSS
+//!   cascade order and Shadow DOM scoping are preserved byte-for-byte, while a
+//!   deduplicated `<link rel="preload" as="style" href="...">` hint (copying
+//!   fetch attributes such as `crossorigin`, `integrity`, `referrerpolicy`,
+//!   `fetchpriority`, and `media`) is hoisted immediately before
+//!   `<template for="wb{id}">`. The response CSP `nonce` is attached only to
+//!   trusted compiler-generated style resources (`data-webui-resource`), never
+//!   to authored links.
 //! - `<link>` tags inside comments, raw-text/RCDATA elements (including
 //!   `<noscript>`), or inert `<template>` elements are untouched.
 
@@ -48,8 +52,15 @@ fn may_contain_link_tag(html: &str) -> bool {
     false
 }
 
-/// Extract hoisted `<link>` tags from a deferred boundary body into
-/// `hoisted_links`, recording any byte ranges omitted from the body in
+#[derive(PartialEq, Eq)]
+struct StylePreloadKey<'a> {
+    href: &'a str,
+    media: Option<&'a str>,
+    crossorigin: Option<Option<&'a str>>,
+}
+
+/// Extract hoisted `<link>` hints from a deferred boundary body into
+/// `hoisted_links`, recording any moved non-applying hint byte ranges in
 /// `omitted_ranges`.
 pub(super) fn extract_hoisted_links(
     html: &str,
@@ -68,7 +79,7 @@ pub(super) fn extract_hoisted_links(
     let mut template_stack: Vec<bool> = Vec::new(); // true = shadowrootmode, false = inert
     let mut shadow_depth = 0usize;
     let mut inert_depth = 0usize;
-    let mut preloaded_shadow_hrefs: Vec<&str> = Vec::new();
+    let mut preloaded_styles: Vec<StylePreloadKey<'_>> = Vec::new();
 
     while index < bytes.len() {
         let Some(rel) = memchr::memchr(b'<', &bytes[index..]) else {
@@ -129,18 +140,21 @@ pub(super) fn extract_hoisted_links(
 
         if inert_depth == 0 && tag.name.eq_ignore_ascii_case("link") {
             let info = inspect_link_attrs(tag.attrs);
-            if shadow_depth == 0 {
-                if info.is_hoistable {
-                    write_hoisted_tag(hoisted_links, &html[index..tag.end], nonce, info.has_nonce);
-                    omitted_ranges.push(index..tag.end);
-                }
-            } else if info.is_stylesheet {
-                if let Some(href) = info.href {
-                    if !href.is_empty() && !preloaded_shadow_hrefs.contains(&href) {
-                        preloaded_shadow_hrefs.push(href);
-                        write_shadow_preload_link(hoisted_links, href, nonce);
+            if info.is_stylesheet && !info.is_alternate && !info.disabled {
+                if let Some(href) = info.href.filter(|h| !h.is_empty()) {
+                    let dedup_key = StylePreloadKey {
+                        href,
+                        media: info.media,
+                        crossorigin: info.crossorigin,
+                    };
+                    if !preloaded_styles.contains(&dedup_key) {
+                        preloaded_styles.push(dedup_key);
+                        write_style_preload_link(hoisted_links, &info, href, nonce);
                     }
                 }
+            } else if shadow_depth == 0 && info.is_preload_hint {
+                hoisted_links.push_str(&html[index..tag.end]);
+                omitted_ranges.push(index..tag.end);
             }
         }
 
@@ -223,18 +237,34 @@ fn parse_open_or_close_tag(html: &str, start: usize) -> Option<ParsedTag<'_>> {
 }
 
 struct LinkAttrInfo<'a> {
-    is_hoistable: bool,
+    is_preload_hint: bool,
     is_stylesheet: bool,
-    has_nonce: bool,
+    is_alternate: bool,
+    disabled: bool,
+    is_webui_resource: bool,
     href: Option<&'a str>,
+    nonce: Option<&'a str>,
+    crossorigin: Option<Option<&'a str>>,
+    integrity: Option<&'a str>,
+    referrerpolicy: Option<&'a str>,
+    fetchpriority: Option<&'a str>,
+    media: Option<&'a str>,
 }
 
 fn inspect_link_attrs(attrs: &str) -> LinkAttrInfo<'_> {
     let mut info = LinkAttrInfo {
-        is_hoistable: false,
+        is_preload_hint: false,
         is_stylesheet: false,
-        has_nonce: false,
+        is_alternate: false,
+        disabled: false,
+        is_webui_resource: false,
         href: None,
+        nonce: None,
+        crossorigin: None,
+        integrity: None,
+        referrerpolicy: None,
+        fetchpriority: None,
+        media: None,
     };
     for_each_attr(attrs, |name, value| {
         if name.eq_ignore_ascii_case("rel") {
@@ -242,18 +272,33 @@ fn inspect_link_attrs(attrs: &str) -> LinkAttrInfo<'_> {
                 for token in rel.split_ascii_whitespace() {
                     if token.eq_ignore_ascii_case("stylesheet") {
                         info.is_stylesheet = true;
-                        info.is_hoistable = true;
+                    } else if token.eq_ignore_ascii_case("alternate") {
+                        info.is_alternate = true;
                     } else if token.eq_ignore_ascii_case("preload")
                         || token.eq_ignore_ascii_case("modulepreload")
                     {
-                        info.is_hoistable = true;
+                        info.is_preload_hint = true;
                     }
                 }
             }
         } else if name.eq_ignore_ascii_case("href") {
             info.href = value;
         } else if name.eq_ignore_ascii_case("nonce") {
-            info.has_nonce = true;
+            info.nonce = value;
+        } else if name.eq_ignore_ascii_case("crossorigin") {
+            info.crossorigin = Some(value);
+        } else if name.eq_ignore_ascii_case("integrity") {
+            info.integrity = value;
+        } else if name.eq_ignore_ascii_case("referrerpolicy") {
+            info.referrerpolicy = value;
+        } else if name.eq_ignore_ascii_case("fetchpriority") {
+            info.fetchpriority = value;
+        } else if name.eq_ignore_ascii_case("media") {
+            info.media = value;
+        } else if name.eq_ignore_ascii_case("disabled") {
+            info.disabled = true;
+        } else if name.eq_ignore_ascii_case("data-webui-resource") {
+            info.is_webui_resource = true;
         }
     });
     info
@@ -273,7 +318,7 @@ fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, Option<&'a s
     let bytes = attrs.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
         if i >= bytes.len() {
@@ -286,6 +331,11 @@ fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, Option<&'a s
             && bytes[i] != b'/'
         {
             i += 1;
+        }
+        if i == name_start {
+            // Skip stray `=` so every loop iteration strictly advances.
+            i += 1;
+            continue;
         }
         let name = &attrs[name_start..i];
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -318,36 +368,64 @@ fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, Option<&'a s
         } else {
             None
         };
-        if !name.is_empty() {
-            visit(name, value);
-        }
+        visit(name, value);
     }
 }
 
-fn write_hoisted_tag(out: &mut String, tag: &str, nonce: Option<&str>, has_nonce: bool) {
-    let Some(nonce) = nonce.filter(|_| !has_nonce) else {
-        out.push_str(tag);
-        return;
-    };
-    let close_len = if tag.ends_with("/>") { 2 } else { 1 };
-    let prefix_end = tag.len().saturating_sub(close_len);
-    out.push_str(&tag[..prefix_end]);
-    out.push_str(" nonce=\"");
-    out.push_str(&encode_safe(nonce));
+/// Write ` name="value"` escaping literal `"` to `&quot;` while preserving
+/// existing HTML character references from the original serialized attribute.
+fn write_double_quoted_attr(out: &mut String, name: &str, value: &str) {
+    out.push(' ');
+    out.push_str(name);
+    out.push_str("=\"");
+    let bytes = value.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = memchr::memchr(b'"', &bytes[cursor..]) {
+        let idx = cursor + rel;
+        out.push_str(&value[cursor..idx]);
+        out.push_str("&quot;");
+        cursor = idx + 1;
+    }
+    out.push_str(&value[cursor..]);
     out.push('"');
-    out.push_str(&tag[prefix_end..]);
 }
 
-fn write_shadow_preload_link(out: &mut String, href: &str, nonce: Option<&str>) {
-    out.push_str("<link rel=\"preload\" as=\"style\" href=\"");
-    // `href` was extracted directly from a serialized HTML attribute value, so
-    // it is already attribute-encoded.
-    out.push_str(href);
-    out.push('"');
-    if let Some(nonce) = nonce {
-        out.push_str(" nonce=\"");
-        out.push_str(&encode_safe(nonce));
-        out.push('"');
+fn write_style_preload_link(
+    out: &mut String,
+    info: &LinkAttrInfo<'_>,
+    href: &str,
+    response_nonce: Option<&str>,
+) {
+    out.push_str("<link rel=\"preload\" as=\"style\"");
+    write_double_quoted_attr(out, "href", href);
+    if let Some(crossorigin) = info.crossorigin {
+        match crossorigin {
+            Some(val) => write_double_quoted_attr(out, "crossorigin", val),
+            None => out.push_str(" crossorigin"),
+        }
+    }
+    if let Some(integrity) = info.integrity {
+        write_double_quoted_attr(out, "integrity", integrity);
+    }
+    if let Some(referrerpolicy) = info.referrerpolicy {
+        write_double_quoted_attr(out, "referrerpolicy", referrerpolicy);
+    }
+    if let Some(fetchpriority) = info.fetchpriority {
+        write_double_quoted_attr(out, "fetchpriority", fetchpriority);
+    }
+    if let Some(media) = info.media {
+        write_double_quoted_attr(out, "media", media);
+    }
+    // Preserve an authored nonce verbatim; attach the response CSP nonce only
+    // for trusted compiler-generated style resources (`data-webui-resource`).
+    if let Some(authored_nonce) = info.nonce {
+        write_double_quoted_attr(out, "nonce", authored_nonce);
+    } else if info.is_webui_resource {
+        if let Some(nonce) = response_nonce {
+            out.push_str(" nonce=\"");
+            out.push_str(&encode_safe(nonce));
+            out.push('"');
+        }
     }
     out.push('>');
 }
@@ -411,11 +489,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hoists_document_preload_modulepreload_and_stylesheet_links_with_nonce() {
+    fn hoists_preloads_preserves_stylesheet_cascade_and_scopes_nonce_to_generated_resources() {
         let html = concat!(
             r#"<link rel="preload" as="image" href="/hero.webp">"#,
-            r#"<link rel="modulepreload" href="/chart.js">"#,
-            r#"<link rel="stylesheet" href="/hero.css" nonce="existing">"#,
+            r#"<link rel="modulepreload" href="/chart.js" nonce="authored">"#,
+            r#"<link rel="stylesheet" href="/hero.css" crossorigin="anonymous" integrity="sha384-abc" media="screen">"#,
+            r#"<link rel="stylesheet" href="/gen.css" data-webui-resource="my-card">"#,
+            r#"<link rel="alternate stylesheet" href="/alt.css">"#,
             r#"<link rel="icon" href="/favicon.ico">"#,
             r#"<section>body</section>"#,
         );
@@ -426,9 +506,10 @@ mod tests {
         assert_eq!(
             hoisted,
             concat!(
-                r#"<link rel="preload" as="image" href="/hero.webp" nonce="req-nonce">"#,
-                r#"<link rel="modulepreload" href="/chart.js" nonce="req-nonce">"#,
-                r#"<link rel="stylesheet" href="/hero.css" nonce="existing">"#,
+                r#"<link rel="preload" as="image" href="/hero.webp">"#,
+                r#"<link rel="modulepreload" href="/chart.js" nonce="authored">"#,
+                r#"<link rel="preload" as="style" href="/hero.css" crossorigin="anonymous" integrity="sha384-abc" media="screen">"#,
+                r#"<link rel="preload" as="style" href="/gen.css" nonce="req-nonce">"#,
             )
         );
         struct TestWriter<'a>(&'a mut String);
@@ -444,9 +525,16 @@ mod tests {
         let mut kept = String::new();
         let mut sink = TestWriter(&mut kept);
         write_body_excluding_ranges(&mut sink, html, &omitted).expect("write body");
+        // Stylesheets remain in place to preserve cascade order; only preload hints move.
         assert_eq!(
             kept,
-            r#"<link rel="icon" href="/favicon.ico"><section>body</section>"#
+            concat!(
+                r#"<link rel="stylesheet" href="/hero.css" crossorigin="anonymous" integrity="sha384-abc" media="screen">"#,
+                r#"<link rel="stylesheet" href="/gen.css" data-webui-resource="my-card">"#,
+                r#"<link rel="alternate stylesheet" href="/alt.css">"#,
+                r#"<link rel="icon" href="/favicon.ico">"#,
+                r#"<section>body</section>"#,
+            )
         );
     }
 
@@ -472,6 +560,26 @@ mod tests {
     }
 
     #[test]
+    fn handles_stray_attribute_separators_and_single_quoted_double_quotes() {
+        let html = concat!(
+            r#"<link rel="preload" / = href="/x.js" as="script">"#,
+            r#"<link rel="stylesheet" href='/assets/a"b.css' media='screen and (min-width: 600px)'>"#,
+        );
+        let mut hoisted = String::new();
+        let mut omitted = Vec::new();
+        extract_hoisted_links(html, Some("req-nonce"), &mut hoisted, &mut omitted);
+
+        assert_eq!(
+            hoisted,
+            concat!(
+                r#"<link rel="preload" / = href="/x.js" as="script">"#,
+                r#"<link rel="preload" as="style" href="/assets/a&quot;b.css" media="screen and (min-width: 600px)">"#,
+            )
+        );
+        assert_eq!(omitted.len(), 1);
+    }
+
+    #[test]
     fn ignores_links_inside_comments_scripts_noscript_and_inert_templates() {
         let html = concat!(
             r#"<!-- <link rel="preload" href="/comment.js"> -->"#,
@@ -491,26 +599,10 @@ mod tests {
         assert_eq!(
             hoisted,
             concat!(
-                r#"<link rel="stylesheet" href="/live.css">"#,
+                r#"<link rel="preload" as="style" href="/live.css">"#,
                 r#"<link rel="preload" as="style" href="/shadow-live.css">"#,
             )
         );
-        struct TestWriter<'a>(&'a mut String);
-        impl ResponseWriter for TestWriter<'_> {
-            fn write(&mut self, content: &str) -> Result<()> {
-                self.0.push_str(content);
-                Ok(())
-            }
-            fn end(&mut self) -> Result<()> {
-                Ok(())
-            }
-        }
-        let mut kept = String::new();
-        let mut sink = TestWriter(&mut kept);
-        write_body_excluding_ranges(&mut sink, html, &omitted).expect("write body");
-        assert!(kept.contains(r#"<noscript><link rel="stylesheet" href="/nojs.css"></noscript>"#));
-        assert!(kept
-            .contains(r#"<noscript><link rel="stylesheet" href="/shadow-nojs.css"></noscript>"#));
-        assert!(!kept.contains(r#"href="/live.css""#));
+        assert!(omitted.is_empty());
     }
 }

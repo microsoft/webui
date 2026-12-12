@@ -124,9 +124,7 @@ export function parseBoundaryEnvelope(text: string): ParseBoundaryEnvelopeResult
   }
 
   if (!Array.isArray(parsed) || parsed.length !== 4) {
-    return invalid(
-      'boundary envelope must be a 4-element [recordSequence, kind, target, payload] array',
-    );
+    return invalid('boundary envelope must be a 4-element array');
   }
 
   return {

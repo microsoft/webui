@@ -860,10 +860,24 @@ impl SessionCore {
             })
         };
 
-        scratch.body.clear();
-        scratch.hoisted_links.clear();
-        scratch.hoisted_omitted.clear();
-        self.deferred_scratch = Some(scratch);
+        if self.vm.deferred_count() > 0 {
+            const MAX_RETAINED_DEFERRED_BODY_CAPACITY: usize = 8 * 1024;
+            const MAX_RETAINED_HOISTED_LINKS_CAPACITY: usize = 2 * 1024;
+            const MAX_RETAINED_OMITTED_RANGES_CAPACITY: usize = 32;
+            scratch.body.clear();
+            if scratch.body.capacity() > MAX_RETAINED_DEFERRED_BODY_CAPACITY {
+                scratch.body = String::new();
+            }
+            scratch.hoisted_links.clear();
+            if scratch.hoisted_links.capacity() > MAX_RETAINED_HOISTED_LINKS_CAPACITY {
+                scratch.hoisted_links = String::new();
+            }
+            scratch.hoisted_omitted.clear();
+            if scratch.hoisted_omitted.capacity() > MAX_RETAINED_OMITTED_RANGES_CAPACITY {
+                scratch.hoisted_omitted = Vec::new();
+            }
+            self.deferred_scratch = Some(scratch);
+        }
 
         match commit_result {
             Ok(()) => {

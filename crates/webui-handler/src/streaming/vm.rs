@@ -97,7 +97,7 @@ pub(crate) struct ContinuationVm {
     frames: Vec<Frame>,
     pending: Option<PendingBoundary>,
     active: Option<ActiveBoundary>,
-    deferred: Vec<Option<DeferredBoundary>>,
+    deferred: Vec<Option<Box<DeferredBoundary>>>,
     deferred_count: usize,
     at_body_end: bool,
     open_spans: Vec<OpenSpan>,
@@ -495,7 +495,10 @@ impl ContinuationVm {
             ));
         };
         self.deferred_count = self.deferred_count.saturating_sub(1);
-        Ok(deferred)
+        if self.deferred_count == 0 {
+            self.deferred.clear();
+        }
+        Ok(*deferred)
     }
 
     pub(super) fn take_frames(&mut self) -> SavedFrames {
@@ -639,7 +642,7 @@ impl ContinuationVm {
             context.route_children.as_ref().to_vec()
         };
         let style_source_scope = streaming_state(context)?.style_source_scope();
-        self.deferred[index] = Some(DeferredBoundary {
+        self.deferred[index] = Some(Box::new(DeferredBoundary {
             target: DeferredBodyTarget {
                 instance_id: pending.instance_id,
                 declaration_id: pending.declaration_id,
@@ -652,7 +655,7 @@ impl ContinuationVm {
             route_base,
             route_children,
             style_source_scope,
-        });
+        }));
         self.deferred_count = self.deferred_count.saturating_add(1);
         frame.index = end_index + 1;
         self.push(Frame::Fragment(frame))

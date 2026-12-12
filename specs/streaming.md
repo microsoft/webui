@@ -119,12 +119,15 @@ writes:
 
 1. **Hoisted preload links** immediately *before* `<template for="wb{id}">` so
    Blink's `HTMLPreloadScanner` (which skips inside `<template for>`) discovers
-   them immediately: document-scope `<link rel="preload">`,
-   `<link rel="modulepreload">`, and `<link rel="stylesheet">` tags move ahead
-   of `<template for="wb{id}">` (preserving/applying CSP nonces), while Shadow
-   DOM `<link rel="stylesheet">` tags stay inside `<template shadowrootmode>`
-   and emit a deduplicated `<link rel="preload" as="style">` sibling ahead of
-   `<template for="wb{id}">`.
+   them immediately: document-scope `<link rel="preload">` and
+   `<link rel="modulepreload">` hints move verbatim ahead of
+   `<template for="wb{id}">` (preserving any authored `nonce` without injecting
+   new ones), while document and Shadow DOM `<link rel="stylesheet">` tags stay
+   in place inside `<template for="wb{id}">` to preserve CSS cascade order and
+   emit a deduplicated `<link rel="preload" as="style">` sibling (copying fetch
+   attributes and attaching the response CSP nonce only for compiler-generated
+   `data-webui-resource` stylesheets). `<noscript>` and other HTML raw-text
+   scopes are treated as opaque.
 2. **Interactive patch**:
    `<template for="wb{id}"><!--wb:{id}-->...HTML...<!--/wb:{id}--><script type="application/json" data-webui-boundary>[seq, kind, id, payload]</script><webui-hydrate></webui-hydrate></template>`
    (omitting `enclosingSpanInstanceId` because all shell spans closed before

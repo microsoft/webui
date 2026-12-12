@@ -14,14 +14,15 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-for (const mode of ['native', 'fallback', 'trusted'] as const) {
+for (const mode of ['native', 'fallback', 'trusted', 'fallback-trusted'] as const) {
   test(`streams Hybrid DPU out-of-order patches, fallbacks, DSD, scriptless HTML, and updates (${mode})`, async ({
     page,
     request,
     browserName,
   }) => {
-    const isSimulatedFallback = mode === 'fallback' && browserName === 'chromium';
-    const trustedTypes = mode === 'trusted';
+    const isSimulatedFallback =
+      (mode === 'fallback' || mode === 'fallback-trusted') && browserName === 'chromium';
+    const trustedTypes = mode === 'trusted' || mode === 'fallback-trusted';
     if (trustedTypes && browserName !== 'chromium') test.skip();
     // Windows Playwright WebKit's curl backend buffers open chunked HTTP
     // responses until EOF; WebKit's full out-of-order fallback path is verified
@@ -106,7 +107,7 @@ for (const mode of ['native', 'fallback', 'trusted'] as const) {
 
       // Verify zero fallback chunk requests on native Chromium DPU, and lazy load when non-DPU.
       const loadedFallback = scripts.some((s) => s.includes('streaming-dpu-fallback'));
-      if (mode !== 'fallback' && browserName === 'chromium') {
+      if (!isSimulatedFallback && browserName === 'chromium') {
         expect(loadedFallback).toBe(false);
       } else {
         expect(loadedFallback).toBe(true);
@@ -116,6 +117,182 @@ for (const mode of ['native', 'fallback', 'trusted'] as const) {
     }
   });
 }
+
+test('adopts two coalesced interactive patches in wire order after coordinator installation on non-DPU fallback', async ({
+  page,
+  request,
+  browserName,
+}) => {
+  if (browserName === 'webkit') test.skip();
+  const isSimulatedFallback = browserName === 'chromium';
+  if (isSimulatedFallback) {
+    await page.addInitScript(() => {
+      delete (HTMLTemplateElement.prototype as unknown as Record<string, unknown>).htmlFor;
+    });
+  }
+
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
+  const id = randomUUID();
+  const query = new URLSearchParams({ id });
+  if (isSimulatedFallback) query.set('simulateNonDpu', '1');
+
+  try {
+    await page.goto(`/streaming-bootstrap/dpu.html?${query.toString()}`, { waitUntil: 'commit' });
+    await expect(page.getByTestId('shell-footer')).toHaveText('Shell painted immediately');
+    // Wait until the coordinator has defined `<webui-hydrate>` BEFORE sending coalesced patches.
+    await page.waitForFunction(() => !!customElements.get('webui-hydrate'));
+
+    // Deliver fast-counter + slow-parent + update(0) in ONE coalesced chunk!
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=coalesced`);
+    await page.waitForFunction(
+      () =>
+        performance.getEntriesByName('webui:boundary:2').length === 1 &&
+        performance.getEntriesByName('webui:boundary:0:update').length === 1,
+    );
+    await expect(page.locator('[data-testid="slot-2"] test-stream-counter button')).toHaveText('Fast: 10');
+    await expect(page.locator('[data-testid="slot-0"] test-stream-parent button')).toHaveText('Nested: 5');
+
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=finish`);
+    await page.waitForFunction(() => window.__streamingCompletions === 1);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  } finally {
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=finish`);
+  }
+});
+
+test('in-order streaming on non-DPU browsers never fetches the optional DPU fallback chunk', async ({
+  page,
+  request,
+  browserName,
+}) => {
+  if (browserName === 'webkit') test.skip();
+  if (browserName === 'chromium') {
+    await page.addInitScript(() => {
+      delete (HTMLTemplateElement.prototype as unknown as Record<string, unknown>).htmlFor;
+    });
+  }
+
+  let fallbackRequested = false;
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  await page.route('**/streaming-dpu-fallback*.js', (route) => {
+    fallbackRequested = true;
+    return route.abort();
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
+  const id = randomUUID();
+  try {
+    await page.goto(`/streaming-bootstrap/fixture.html?id=${id}`, { waitUntil: 'commit' });
+    await page.waitForFunction(() => performance.getEntriesByName('webui:boundary:0').length === 1);
+    await request.post(`/streaming-bootstrap/release?id=${id}`);
+    await page.waitForFunction(() => window.__streamingCompletions === 1);
+    expect(fallbackRequested).toBe(false);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  } finally {
+    await request.post(`/streaming-bootstrap/release?id=${id}`);
+  }
+});
+
+test('fallback attaches nested declarative shadow roots and forwards shadowrootreferencetarget', async ({
+  page,
+  request,
+  browserName,
+}) => {
+  if (browserName === 'webkit') test.skip();
+  const isSimulatedFallback = browserName === 'chromium';
+  if (isSimulatedFallback) {
+    await page.addInitScript(() => {
+      delete (HTMLTemplateElement.prototype as unknown as Record<string, unknown>).htmlFor;
+    });
+  }
+  await page.addInitScript(() => {
+    const calls: Array<{ id: string; options: ShadowRootInit & { referenceTarget?: string } }> = [];
+    const orig = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init: ShadowRootInit) {
+      calls.push({ id: this.id, options: { ...init } as ShadowRootInit & { referenceTarget?: string } });
+      return orig.call(this, init);
+    };
+    (window as unknown as Record<string, unknown>).__attachShadowCalls = calls;
+  });
+
+  const id = randomUUID();
+  const query = new URLSearchParams({ id });
+  if (isSimulatedFallback) query.set('simulateNonDpu', '1');
+
+  try {
+    await page.goto(`/streaming-bootstrap/dpu.html?${query.toString()}`, { waitUntil: 'commit' });
+    await expect(page.getByTestId('shell-footer')).toHaveText('Shell painted immediately');
+    // Trigger lazy fallback load via one real patch first so the observer is active.
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=fast-counter`);
+    await page.waitForFunction(() => performance.getEntriesByName('webui:boundary:2').length === 1);
+
+    // Inject a marker + nested unscripted DSD patch carrying `shadowrootreferencetarget`
+    // directly into the live document while the fallback observer is active.
+    const result = await page.evaluate(async () => {
+      const hostWrap = document.createElement('div');
+      hostWrap.appendChild(document.createComment('?marker name="wb99"'));
+      document.body.appendChild(hostWrap);
+
+      const tpl = document.createElement('template');
+      tpl.setAttribute('for', 'wb99');
+      const outer = document.createElement('div');
+      outer.id = 'outer-dsd';
+      const outerTpl = document.createElement('template');
+      outerTpl.setAttribute('shadowrootmode', 'open');
+      const inner = document.createElement('div');
+      inner.id = 'inner-dsd';
+      const innerTpl = document.createElement('template');
+      innerTpl.setAttribute('shadowrootmode', 'open');
+      innerTpl.setAttribute('shadowrootreferencetarget', 'target-input');
+      const input = document.createElement('input');
+      input.id = 'target-input';
+      innerTpl.content.appendChild(input);
+      inner.appendChild(innerTpl);
+      outerTpl.content.appendChild(inner);
+      outer.appendChild(outerTpl);
+      tpl.content.appendChild(outer);
+
+      // Append template followed by a sibling so the fallback knows `</template>` is complete.
+      const sentinel = document.createElement('span');
+      document.body.append(tpl, sentinel);
+      await new Promise((r) => setTimeout(r, 20));
+
+      const adoptedOuter = hostWrap.querySelector('#outer-dsd');
+      const adoptedInner = adoptedOuter?.shadowRoot?.querySelector('#inner-dsd');
+      const adoptedInput = adoptedInner?.shadowRoot?.querySelector('#target-input');
+      const calls = (window as unknown as {
+        __attachShadowCalls: Array<{ id: string; options: ShadowRootInit & { referenceTarget?: string } }>;
+      }).__attachShadowCalls;
+      return {
+        hasOuter: !!adoptedOuter?.shadowRoot,
+        hasInner: !!adoptedInner?.shadowRoot,
+        hasInput: !!adoptedInput,
+        innerRefTarget: calls.find((c) => c.id === 'inner-dsd')?.options.referenceTarget ?? null,
+      };
+    });
+
+    expect(result).toEqual({
+      hasOuter: true,
+      hasInner: true,
+      hasInput: true,
+      innerRefTarget: 'target-input',
+    });
+  } finally {
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=finish`);
+  }
+});
 
 test('hydrates out-of-order patches when streaming.js loads late after response completion', async ({
   page,

@@ -333,16 +333,21 @@ fn preload_scanner_hoisting_moves_links_before_template_for_with_nonce() {
     let inside = &html[tpl_pos..];
 
     assert!(
-        before.contains(r#"<link rel="preload" as="image" href="&#x2F;hero.webp" nonce="csp-99">"#),
-        "image preload must be hoisted before <template for>: {before}"
+        before.contains(r#"<link rel="preload" as="image" href="&#x2F;hero.webp">"#),
+        "authored image preload must be hoisted without adding the response nonce: {before}"
     );
     assert!(
-        before.contains(r#"<link rel="modulepreload" href="/charts.js" nonce="csp-99">"#),
-        "modulepreload must be hoisted before <template for>: {before}"
+        before.contains(r#"<link rel="modulepreload" href="/charts.js">"#),
+        "authored modulepreload must be hoisted without adding the response nonce: {before}"
     );
     assert!(
-        before.contains(r#"<link rel="stylesheet" href="/extra.css" nonce="csp-99">"#),
-        "document stylesheet must be hoisted before <template for>: {before}"
+        before.contains(r#"<link rel="preload" as="style" href="/extra.css">"#),
+        "authored document stylesheet must hoist a preload hint without adding the response nonce: {before}"
+    );
+    assert!(
+        !before.contains(r#"href="/extra.css" nonce="csp-99""#)
+            && !before.contains(r#"href="&#x2F;hero.webp" nonce="csp-99""#),
+        "authored links must never receive the response CSP nonce: {before}"
     );
     assert!(
         !before.contains("/nojs.css"),
@@ -352,7 +357,11 @@ fn preload_scanner_hoisting_moves_links_before_template_for_with_nonce() {
         before.contains(
             r#"<link rel="preload" as="style" href="&#x2F;media-card.css" nonce="csp-99">"#
         ),
-        "shadow stylesheet preload must be hoisted before <template for>: {before}"
+        "generated shadow stylesheet preload must be hoisted with the response nonce: {before}"
+    );
+    assert!(
+        inside.contains(r#"<link rel="stylesheet" href="/extra.css">"#),
+        "document stylesheet must stay inside <template for> to preserve CSS cascade order: {inside}"
     );
     assert!(
         inside.contains(r#"<noscript><link rel="stylesheet" href="/nojs.css"></noscript>"#),
@@ -363,10 +372,8 @@ fn preload_scanner_hoisting_moves_links_before_template_for_with_nonce() {
         "shadow stylesheet itself must stay inside <template shadowrootmode>: {inside}"
     );
     assert!(
-        !inside.contains("hero.webp")
-            && !inside.contains("/charts.js")
-            && !inside.contains("/extra.css"),
-        "hoisted document links must not be duplicated inside <template for>: {inside}"
+        !inside.contains("hero.webp") && !inside.contains("/charts.js"),
+        "hoisted preload hints must not be duplicated inside <template for>: {inside}"
     );
     assert!(session.advance().unwrap().done);
 }

@@ -230,6 +230,22 @@ export async function prepareStreamingFixture({
           }
           return;
         }
+        if (action === 'coalesced') {
+          const chunks: Buffer[] = [];
+          const fastId = boundaries.get('fast-counter');
+          if (fastId !== undefined) {
+            boundaries.delete('fast-counter');
+            chunks.push(session.resume(fastId, { ...state, count: 10, counterLabel: 'Fast' }, 'final').bytes);
+          }
+          const slowId = boundaries.get('slow-parent');
+          if (slowId !== undefined) {
+            boundaries.delete('slow-parent');
+            chunks.push(session.resume(slowId, { ...state, count: 0 }, 'updatable').bytes);
+            chunks.push(session.update(slowId, { count: 5 }));
+          }
+          if (chunks.length > 0) writeChunk(Buffer.concat(chunks));
+          return;
+        }
         if (action === 'finish') {
           // Resolve any remaining deferred boundaries before closing.
           for (const [name, bid] of [...boundaries]) {

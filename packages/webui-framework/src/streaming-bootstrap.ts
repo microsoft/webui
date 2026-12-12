@@ -42,36 +42,30 @@ export function applyBoundaryBootstrap(
   if (bootstrap.templates) registerTemplateData(bootstrap.templates);
 
   const runtime = window.__webui ??= {};
-  const keys = Object.keys(bootstrap);
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
+  for (const key of Object.keys(bootstrap)) {
     if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
+    const val = (bootstrap as Record<string, unknown>)[key];
     if (key === 'inventory' || key === 'styleInventory') {
-      const current = runtime[key];
-      runtime[key] = mergeInventoryBits(typeof current === 'string' ? current : '', bootstrap[key] ?? '');
+      const cur = runtime[key];
+      runtime[key] = mergeInventoryBits(typeof cur === 'string' ? cur : '', (val as string) ?? '');
     } else if (key === 'css' || key === 'styles') {
-      const delta = bootstrap[key];
-      if (delta) {
+      if (Array.isArray(val)) {
         const list = Array.isArray(runtime[key]) ? (runtime[key] as string[]) : (runtime[key] = []);
-        for (let j = 0; j < delta.length; j++) {
-          if (!list.includes(delta[j])) list.push(delta[j]);
-        }
+        for (const item of val) if (!list.includes(item)) list.push(item);
       }
     } else if (key === 'virtualSeeds') {
-      const incoming = (bootstrap as Record<string, unknown>)[key];
-      if (Array.isArray(incoming) && incoming.length > 0) {
+      if (Array.isArray(val) && val.length > 0) {
         const cur = (runtime as Record<string, unknown>)[key];
         if (Array.isArray(cur)) {
-          for (let j = 0; j < incoming.length; j++) {
-            const seed = incoming[j] as { id?: unknown } | undefined;
+          for (const seed of val as Array<{ id?: unknown } | undefined>) {
             const idx = cur.findIndex((s: { id?: unknown } | undefined) => s?.id === seed?.id);
             if (idx >= 0) cur[idx] = seed;
             else cur.push(seed);
           }
-        } else (runtime as Record<string, unknown>)[key] = incoming.slice();
+        } else (runtime as Record<string, unknown>)[key] = val.slice();
       }
     } else {
-      runtime[key] = bootstrap[key];
+      runtime[key] = val;
     }
   }
 }
@@ -87,16 +81,13 @@ function resolveInlineStyles(
   resources: Record<string, { kind: string; css?: string | null }>,
   range?: HydrationRange,
 ): void {
+  const isPending = (r: { kind: string; css?: string | null } | undefined): boolean =>
+    r?.kind === 'style' && r.css === null;
+  const keys = Object.keys(resources);
   let pending = 0;
-  const resourceKeys = Object.keys(resources);
-  for (let i = 0; i < resourceKeys.length; i++) {
-    const resource = resources[resourceKeys[i]];
-    if (resource?.kind === 'style' && resource.css === null) pending++;
-  }
+  for (const id of keys) if (isPending(resources[id])) pending++;
   if (pending === 0) return;
 
-  // Incremental forward DFS with O(depth) stack: avoids seeding all range
-  // siblings up front and stops as soon as every pending resource is resolved.
   let cursor: Node | null = range?.start?.nextSibling ?? null;
   const end = range?.end ?? null;
   const stack: Element[] = [];
@@ -118,25 +109,25 @@ function resolveInlineStyles(
     }
 
     if (el.tagName === 'STYLE') {
-      if (el.getAttribute('data-ws-style') !== null) {
-        const id = el.getAttribute('data-webui-resource');
-        const resource = id !== null ? resources[id] : undefined;
-        if (resource?.kind === 'style' && resource.css === null) {
-          resource.css = el.textContent ?? '';
+      if (el.hasAttribute('data-ws-style')) {
+        const r = resources[el.getAttribute('data-webui-resource') ?? ''];
+        if (isPending(r)) {
+          r.css = el.textContent ?? '';
           el.removeAttribute('data-ws-style');
           pending--;
         }
       }
     } else {
       if (el.firstElementChild) stack.push(el.firstElementChild);
-      const shadowChild = el.shadowRoot?.firstElementChild;
-      if (shadowChild) stack.push(shadowChild);
+      if (el.shadowRoot?.firstElementChild) stack.push(el.shadowRoot.firstElementChild);
     }
   }
 
   if (pending > 0) {
-    const missing = Object.keys(resources)
-      .filter((id) => resources[id]?.kind === 'style' && resources[id]?.css === null);
-    fail(`Missing inline component stylesheet in streaming checkpoint: ${missing.join(', ')}`);
+    fail(
+      `Missing inline component stylesheet in streaming checkpoint: ${
+        keys.filter((id) => isPending(resources[id])).join(', ')
+      }`,
+    );
   }
 }

@@ -4,18 +4,24 @@
 /**
  * Automatic Declarative Partial Updates fallback for browsers without native
  * `<template for>` (`HTMLTemplateElement.prototype.htmlFor`, e.g. Firefox and
- * Safari). Chrome/Edge 150+ short-circuit immediately with zero allocations.
+ * Safari). Chrome/Edge 150+ never load this module; in-order responses on
+ * non-DPU browsers also skip loading it.
  */
 
 const WB_NAME = /^wb\d+$/;
 const BOUNDARY_ATTR = 'data-webui-boundary';
 
+type ImportMapSetter = (script: HTMLScriptElement, json: string, view: Window | null) => void;
+
 let observer: MutationObserver | null = null;
 let markers: Map<string, readonly [Comment, Comment | null]> | null = null;
 let pending: Map<HTMLTemplateElement, MutationObserver> | null = null;
+let waitingTemplates: Set<HTMLTemplateElement> | null = null;
 let activeScriptless: Array<[HTMLTemplateElement, Comment]> | null = null;
+let importMapSetter: ImportMapSetter | null = null;
 let indexed = false;
 let flushing = false;
+let applying = false;
 
 function indexMarkers(root: Node): void {
   const map = markers ?? (markers = new Map());
@@ -55,15 +61,17 @@ function prepareFragment(fragment: DocumentFragment): void {
           const host = el.parentElement;
           if (host && !host.shadowRoot) {
             const has = (k: string): boolean => el!.hasAttribute('shadowroot' + k);
-            const sr = host.attachShadow({
+            const opts: ShadowRootInit & { referenceTarget?: string } = {
               mode,
               delegatesFocus: has('delegatesfocus'),
               clonable: has('clonable'),
               serializable: has('serializable'),
-            });
-            const inner = document.adoptNode((el as HTMLTemplateElement).content);
-            stack.push(inner);
-            sr.appendChild(inner);
+            };
+            const refTarget = el.getAttribute('shadowrootreferencetarget');
+            if (refTarget) opts.referenceTarget = refTarget;
+            const sr = host.attachShadow(opts);
+            sr.appendChild(document.adoptNode((el as HTMLTemplateElement).content));
+            stack.push(sr);
           }
           el.remove();
         }
@@ -76,7 +84,11 @@ function prepareFragment(fragment: DocumentFragment): void {
         for (let i = 0, a = el.attributes; i < a.length; i++) {
           s.setAttribute(a[i].name, a[i].value);
         }
-        if (el.textContent) s.textContent = el.textContent;
+        const text = el.textContent;
+        if (text) {
+          if (s.type === 'importmap' && importMapSetter) importMapSetter(s, text, window);
+          else s.textContent = text;
+        }
         el.replaceWith(s);
       } else if (el.firstElementChild) {
         stack.push(el);
@@ -90,15 +102,28 @@ function isInteractiveTemplate(content: DocumentFragment): boolean {
   return first?.nodeType === 8 && (first as Comment).data.startsWith('wb:');
 }
 
-function finalizeScriptless(): void {
+function finalizeWaiting(force = false): void {
+  if (waitingTemplates) {
+    for (const tpl of [...waitingTemplates]) {
+      if (force || tpl.nextSibling || document.readyState !== 'loading') {
+        waitingTemplates.delete(tpl);
+        applyTemplate(tpl, force);
+      }
+    }
+  }
   if (!activeScriptless) return;
   for (let i = activeScriptless.length - 1; i >= 0; i--) {
     const [tpl, anchor] = activeScriptless[i];
-    if (tpl.nextSibling || document.readyState !== 'loading') {
+    if (force || tpl.nextSibling || document.readyState !== 'loading') {
       if (tpl.content.childNodes.length > 0 && anchor.parentNode) {
         const frag = document.adoptNode(tpl.content);
         prepareFragment(frag);
-        anchor.parentNode.insertBefore(frag, anchor);
+        applying = true;
+        try {
+          anchor.parentNode.insertBefore(frag, anchor);
+        } finally {
+          applying = false;
+        }
       }
       pending?.get(tpl)?.disconnect();
       pending?.delete(tpl);
@@ -112,27 +137,43 @@ function finalizeScriptless(): void {
 function watchTemplateContent(tpl: HTMLTemplateElement): void {
   const map = pending ?? (pending = new Map());
   if (map.has(tpl)) return;
-  const obs = new MutationObserver(() => applyTemplate(tpl));
+  const obs = new MutationObserver(() => {
+    if (flushing) return;
+    flushing = true;
+    try {
+      applyTemplate(tpl);
+    } finally {
+      flushing = false;
+    }
+  });
   map.set(tpl, obs);
   obs.observe(tpl.content, { childList: true });
 }
 
-function applyTemplate(el: Element): void {
-  if (el.tagName !== 'TEMPLATE') return;
+function applyTemplate(el: Element, forceComplete = false): void {
+  if (el.tagName !== 'TEMPLATE' || !el.isConnected) return;
   const tpl = el as HTMLTemplateElement;
   const name = tpl.getAttribute('for');
   if (!name || !WB_NAME.test(name)) return;
   const content = tpl.content;
-  if (content.childNodes.length === 0) {
-    if (!tpl.nextSibling && document.readyState === 'loading') {
+  const closed = forceComplete || tpl.nextSibling !== null || document.readyState !== 'loading';
+  if (content.childNodes.length === 0 && !closed) {
+    watchTemplateContent(tpl);
+    return;
+  }
+  const interactive = isInteractiveTemplate(content);
+  if (interactive) {
+    if (content.lastElementChild?.tagName !== 'WEBUI-HYDRATE') {
+      // Wait for the parser to finish appending `<webui-hydrate>` after `</script>`
+      // (WebKit and chunked HTTP streams fire a microtask checkpoint at `</script>`).
       watchTemplateContent(tpl);
       return;
     }
-  }
-  const interactive = isInteractiveTemplate(content);
-  if (interactive && content.lastElementChild?.tagName !== 'WEBUI-HYDRATE') {
-    // Wait for the parser to finish appending `<webui-hydrate>` after `</script>`
-    // (WebKit and chunked HTTP streams fire a microtask checkpoint at `</script>`).
+  } else if (!closed && content.querySelector('script,template') !== null) {
+    // Wait for `</template>` before running `prepareFragment` on a scriptless
+    // patch containing `<script>` or declarative `<template>`, so a network
+    // chunk split mid-element never detaches a still-open parser node.
+    (waitingTemplates ??= new Set()).add(tpl);
     watchTemplateContent(tpl);
     return;
   }
@@ -157,13 +198,17 @@ function applyTemplate(el: Element): void {
   }
   const frag = document.adoptNode(content);
   prepareFragment(frag);
-  parent.insertBefore(frag, start);
+  applying = true;
+  try {
+    parent.insertBefore(frag, start);
+  } finally {
+    applying = false;
+  }
   markers?.delete(name);
 
-  if (!interactive && !tpl.nextSibling && document.readyState === 'loading') {
-    // Scriptless patch arrived at the current parse tail; keep `start` anchored
-    // until the next sibling or terminal closes `<template>` so multi-packet
-    // scriptless bodies append cleanly in place.
+  if (!interactive && !closed) {
+    // Pure-HTML scriptless patch arrived at the current parse tail; keep `start`
+    // anchored until the next sibling or terminal closes `<template>`.
     (activeScriptless ??= []).push([tpl, start]);
     const map = pending ?? (pending = new Map());
     map.get(tpl)?.disconnect();
@@ -171,7 +216,12 @@ function applyTemplate(el: Element): void {
       if (tpl.content.childNodes.length > 0 && start.parentNode) {
         const extra = document.adoptNode(tpl.content);
         prepareFragment(extra);
-        start.parentNode.insertBefore(extra, start);
+        applying = true;
+        try {
+          start.parentNode.insertBefore(extra, start);
+        } finally {
+          applying = false;
+        }
       }
     });
     map.set(tpl, obs);
@@ -179,22 +229,29 @@ function applyTemplate(el: Element): void {
     return;
   }
 
+  waitingTemplates?.delete(tpl);
   pending?.get(tpl)?.disconnect();
   pending?.delete(tpl);
   start.remove();
   tpl.remove();
 }
 
-function flushBody(): void {
-  if (flushing || !document.body) return;
+function drainRecords(records: MutationRecord[]): void {
+  finalizeWaiting();
+  for (let i = 0; i < records.length; i++) {
+    for (let j = 0, a = records[i].addedNodes; j < a.length; j++) {
+      if (a[j].nodeType === 1) applyTemplate(a[j] as Element);
+    }
+  }
+  finalizeWaiting();
+}
+
+function flushPending(): void {
+  if (flushing || applying) return;
   flushing = true;
   try {
-    finalizeScriptless();
-    for (let el = document.body.firstElementChild, n: Element | null; el; el = n) {
-      n = el.nextElementSibling;
-      applyTemplate(el);
-    }
-    finalizeScriptless();
+    if (observer) drainRecords(observer.takeRecords());
+    else finalizeWaiting();
   } finally {
     flushing = false;
   }
@@ -203,19 +260,33 @@ function flushBody(): void {
 function observeBody(body: HTMLElement): void {
   observer?.disconnect();
   observer = new MutationObserver((records) => {
-    finalizeScriptless();
-    for (let i = 0; i < records.length; i++) {
-      for (let j = 0, a = records[i].addedNodes; j < a.length; j++) {
-        if (a[j].nodeType === 1) applyTemplate(a[j] as Element);
-      }
+    if (flushing || applying) return;
+    flushing = true;
+    try {
+      drainRecords(records);
+    } finally {
+      flushing = false;
     }
   });
   observer.observe(body, { childList: true });
-  flushBody();
+  flushing = true;
+  try {
+    finalizeWaiting();
+    for (let el = body.firstElementChild, n: Element | null; el; el = n) {
+      n = el.nextElementSibling;
+      applyTemplate(el);
+    }
+    finalizeWaiting();
+  } finally {
+    flushing = false;
+  }
 }
 
 /** Install the automatic `<template for>` fallback and return `[disconnect, flush]`. */
-export function installDpuFallback(): readonly [() => void, () => void] {
+export function installDpuFallback(
+  setImportMap?: ImportMapSetter,
+): readonly [() => void, () => void] {
+  importMapSetter = setImportMap ?? null;
   if (
     typeof HTMLTemplateElement !== 'undefined' &&
     !('htmlFor' in HTMLTemplateElement.prototype) &&
@@ -232,26 +303,17 @@ export function installDpuFallback(): readonly [() => void, () => void] {
       observer.observe(document.documentElement, { childList: true });
     }
   }
-  return [disconnectDpuFallback, flushBody];
+  return [disconnectDpuFallback, flushPending];
 }
 
 /** Disconnect the fallback observer and release indexed comment markers. */
 export function disconnectDpuFallback(): void {
   observer?.disconnect();
   observer = null;
-  if (activeScriptless) {
-    for (let i = 0; i < activeScriptless.length; i++) {
-      const [tpl, anchor] = activeScriptless[i];
-      if (tpl.content.childNodes.length > 0 && anchor.parentNode) {
-        const frag = document.adoptNode(tpl.content);
-        prepareFragment(frag);
-        anchor.parentNode.insertBefore(frag, anchor);
-      }
-      anchor.remove();
-      tpl.remove();
-    }
-    activeScriptless = null;
-  }
+  finalizeWaiting(true);
+  waitingTemplates?.clear();
+  waitingTemplates = null;
+  activeScriptless = null;
   if (pending) {
     for (const obs of pending.values()) obs.disconnect();
     pending.clear();

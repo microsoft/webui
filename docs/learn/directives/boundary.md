@@ -194,7 +194,10 @@ order backend work finishes once the shell reaches `body_end`:
 
 ```typescript
 const session = protocol.streamResponse({ requestPath: req.url });
-const inFlight = new Map<number, Promise<{ id: number; state: unknown }>>();
+const inFlight = new Map<
+  number,
+  Promise<{ id: number; state: Record<string, unknown> }>
+>();
 
 let step = session.start(shellState);
 res.write(step.bytes);

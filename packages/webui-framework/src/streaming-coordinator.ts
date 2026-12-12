@@ -36,10 +36,8 @@ import {
   findBoundaryScript,
   findRangeEndMarkerByPrefix,
   findRangeStartMarkerByPrefix,
-  markerlessRecordViolation,
   removeBoundaryScaffolding,
-  resolveBoundaryRange,
-  resolveSpanRange,
+  resolveMarkerRange,
   streamingErrorMessage,
 } from './streaming-dom.js';
 import type { HydrationRange } from './streaming-dom.js';
@@ -98,15 +96,37 @@ let terminalValidationScheduled = false;
 let coordinatorGeneration = 0;
 let retainedUpdateRoots = 0;
 let dpuFallback: readonly [() => void, () => void] | null = null;
+let dpuPaused = false;
+let deferredDomContentLoaded = false;
 
 function clearDpuFallback(): void {
   dpuFallback?.[0]();
   dpuFallback = null;
+  dpuPaused = false;
+  deferredDomContentLoaded = false;
 }
 
 /** Register teardown and synchronous flush for the lazily loaded non-DPU fallback. */
 export function setDpuFallback(hooks: readonly [() => void, () => void] | null): void {
   dpuFallback = hooks;
+}
+
+/** Pause or resume draining while the optional non-DPU fallback chunk loads. */
+export function setDpuPaused(paused: boolean): void {
+  dpuPaused = paused;
+  if (paused || halted) return;
+  if (queueHead < queue.length) {
+    sortInitialUpgradedQueue();
+    if (!pumpScheduled) {
+      pumpScheduled = true;
+      queueMicrotask(drainQueue);
+    }
+  }
+  if (deferredDomContentLoaded) {
+    deferredDomContentLoaded = false;
+    const generation = coordinatorGeneration;
+    queueMicrotask(() => onDomContentLoaded(generation));
+  }
 }
 
 /** Halt streaming from an asynchronous fallback load failure. */
@@ -136,7 +156,7 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
     return;
   }
   queue.push(sentinel);
-  if (!pumpScheduled) {
+  if (!pumpScheduled && !dpuPaused) {
     pumpScheduled = true;
     queueMicrotask(drainQueue);
   }
@@ -157,9 +177,35 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
  * opt-in rather than the default.
  */
 function drainQueue(): void {
-  const budget = sliceBudgetMs();
-  if (budget > 0) {
-    void drainSliced(budget);
+  if (dpuPaused) {
+    pumpScheduled = false;
+    return;
+  }
+  const raw = (window as unknown as { __WEBUI_STREAMING_SLICE_MS__?: unknown })
+    .__WEBUI_STREAMING_SLICE_MS__;
+  if (typeof raw === 'number' && raw > 0) {
+    const generation = coordinatorGeneration;
+    const now = (): number => (perf ? perf.now() : Date.now());
+    slicedDrainActive = true;
+    void (async () => {
+      let deadline = now() + raw;
+      while (queueHead < queue.length) {
+        const sentinel = queue[queueHead++];
+        if (!halted) processSentinel(sentinel);
+        if (now() >= deadline) {
+          const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+          await (sched?.yield ? sched.yield() : new Promise<void>((r) => setTimeout(r, 0)));
+          if (generation !== coordinatorGeneration) {
+            slicedDrainActive = false;
+            return;
+          }
+          deadline = now() + raw;
+        }
+      }
+      slicedDrainActive = pumpScheduled = false;
+      queue.length = queueHead = 0;
+      scheduleTerminalValidation();
+    })();
     return;
   }
   pumpScheduled = false;
@@ -167,39 +213,6 @@ function drainQueue(): void {
     const sentinel = queue[queueHead++];
     if (!halted) processSentinel(sentinel);
   }
-  queue.length = queueHead = 0;
-  scheduleTerminalValidation();
-}
-
-/** Opt-in millisecond slice budget; `0` keeps the batched drain. */
-function sliceBudgetMs(): number {
-  const raw = (window as unknown as { __WEBUI_STREAMING_SLICE_MS__?: unknown })
-    .__WEBUI_STREAMING_SLICE_MS__;
-  return typeof raw === 'number' && raw > 0 ? raw : 0;
-}
-
-function nowMs(): number {
-  return perf ? perf.now() : Date.now();
-}
-
-async function drainSliced(budget: number): Promise<void> {
-  const generation = coordinatorGeneration;
-  slicedDrainActive = true;
-  let deadline = nowMs() + budget;
-  while (queueHead < queue.length) {
-    const sentinel = queue[queueHead++];
-    if (!halted) processSentinel(sentinel);
-    if (nowMs() >= deadline) {
-      const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
-      await (sched?.yield ? sched.yield() : new Promise<void>((r) => setTimeout(r, 0)));
-      if (generation !== coordinatorGeneration) {
-        slicedDrainActive = false;
-        return;
-      }
-      deadline = nowMs() + budget;
-    }
-  }
-  slicedDrainActive = pumpScheduled = false;
   queue.length = queueHead = 0;
   scheduleTerminalValidation();
 }
@@ -280,89 +293,70 @@ function processSentinel(sentinel: Element): void {
 
   if (kind === RECORD_KIND_STATE_UPDATE || kind === RECORD_KIND_TERMINAL) {
     const terminal = kind === RECORD_KIND_TERMINAL;
-    const violation = markerlessRecordViolation(
-      scriptEl,
-      terminal ? 'terminal' : 'state update',
-    );
-    if (violation) {
-      failBoundary(sentinel, violation);
-      return;
+    if (findRangeEndMarkerByPrefix(scriptEl)) {
+      return failBoundary(sentinel, `${terminal ? 'terminal' : 'state update'} must be markerless`);
     }
     if (terminal) {
-      if (hasOpenSpans()) {
-        failBoundary(sentinel, 'terminal with open spans');
-        return;
-      }
+      if (hasOpenSpans()) return failBoundary(sentinel, 'terminal with open spans');
       nextExpectedRecordSequence++;
-      commitTerminal(sequence, sentinel, scriptEl);
-      return;
+      markBoundaryPending();
+      clearDpuFallback();
+      removeBoundaryScaffolding(sentinel, scriptEl, null, null);
+      terminalCommitted = true;
+      pendingTerminalSequence = sequence;
+      clearRangeState();
+      clearUpdatableBoundaries(true);
+      return scheduleTerminalValidation();
     }
     const boundary = updatableBoundaries.get(target);
-    if (!boundary) {
-      failBoundary(sentinel, `boundary ${target} is not updatable`);
-      return;
-    }
+    if (!boundary) return failBoundary(sentinel, `boundary ${target} is not updatable`);
     nextExpectedRecordSequence++;
-    commitStateUpdate(
-      boundary,
-      payload as Record<string, unknown>,
-      target,
-      sequence,
-      sentinel,
-      scriptEl,
-    );
-    return;
-  }
-
-  if (kind === RECORD_KIND_SPAN_COMPLETION) {
-    const resolved = resolveSpanRange(scriptEl, target);
-    if (!resolved.ok) {
-      failRangeResolution(sentinel, scriptEl, resolved);
-      return;
+    try {
+      if (boundary.pendingRoots > 0) {
+        Object.assign(
+          boundary.patch ??= Object.create(null) as Record<string, unknown>,
+          payload as Record<string, unknown>,
+        );
+      }
+      for (const root of boundary.roots) {
+        if (!applyStateUpdate(root, payload as Record<string, unknown>)) {
+          throw new Error(`<${root.tagName.toLowerCase()}> lacks setState()`);
+        }
+      }
+      notifyCommit(`${BOUNDARY_MARK_PREFIX}${target}${UPDATE_MARK_SUFFIX}`, sequence, 'update');
+    } catch (error) {
+      fail(`update ${target}: ${streamingErrorMessage(error)}`);
+    } finally {
+      removeBoundaryScaffolding(sentinel, scriptEl, null, null);
     }
-    nextExpectedRecordSequence++;
-    commitRecord(
-      true,
-      payload as SpanCompletionPayload,
-      resolved.range,
-      sequence,
-      target,
-      false,
-      sentinel,
-      scriptEl,
-    );
     return;
   }
 
-  if (
-    kind !== RECORD_KIND_FINAL_CHECKPOINT &&
-    kind !== RECORD_KIND_UPDATABLE_CHECKPOINT
-  ) {
-    failBoundary(sentinel, `unsupported streaming record kind ${kind}`);
-    return;
+  const isSpan = kind === RECORD_KIND_SPAN_COMPLETION;
+  if (!isSpan && kind !== RECORD_KIND_FINAL_CHECKPOINT && kind !== RECORD_KIND_UPDATABLE_CHECKPOINT) {
+    return failBoundary(sentinel, `unsupported streaming record kind ${kind}`);
   }
-
-  if ((target | 0) !== target || target < 0 || target >= MAX_QUEUED_BOUNDARIES) {
-    failBoundary(sentinel, `invalid boundary instance ${target}`);
-    return;
+  if (!isSpan) {
+    if ((target | 0) !== target || target < 0 || target >= MAX_QUEUED_BOUNDARIES) {
+      return failBoundary(sentinel, `invalid boundary instance ${target}`);
+    }
+    if (committedBoundaries[target >>> 5] & (1 << (target & 31))) {
+      return failBoundary(sentinel, `duplicate boundary instance ${target}`);
+    }
   }
-  const word = target >>> 5;
-  const mask = 1 << (target & 31);
-  if (committedBoundaries[word] & mask) {
-    failBoundary(sentinel, `duplicate boundary instance ${target}`);
-    return;
-  }
-  const resolved = resolveBoundaryRange(scriptEl, target);
+  const resolved = resolveMarkerRange(scriptEl, target, isSpan);
   if (!resolved.ok) {
-    failRangeResolution(sentinel, scriptEl, resolved);
-    return;
+    if (!resolved.truncated) return failBoundary(sentinel, resolved.reason);
+    if (resolved.start) abandonDeferredRange(resolved.start, scriptEl);
+    removeBoundaryScaffolding(sentinel, scriptEl, resolved.start, null);
+    return fail(resolved.reason);
   }
 
   nextExpectedRecordSequence++;
-  committedBoundaries[word] |= mask;
+  if (!isSpan) committedBoundaries[target >>> 5] |= 1 << (target & 31);
   commitRecord(
-    false,
-    payload as BoundaryBootstrap,
+    isSpan,
+    payload as BoundaryBootstrap | SpanCompletionPayload,
     resolved.range,
     sequence,
     target,
@@ -397,30 +391,46 @@ function commitRecord(
   try {
     const state = resolveRangeState(payload, sequence);
     if (span) {
-      hydrateSpanCompletion(payload as SpanCompletionPayload, state, range, target);
+      const invalid = prepareSpanCompletion(target, range);
+      if (invalid) throw new Error(invalid);
+      applyBoundaryBootstrap(payload, range);
+      activateRootsBetween(range.start!, range.end!, state);
+      completeSpan(target);
     } else {
-      hydrateCheckpoint(
-        payload as BoundaryBootstrap,
-        state,
-        range,
-        target,
-        updatable,
-      );
+      const bootstrap = payload as BoundaryBootstrap;
+      let bypass: SpanBypass | undefined;
+      const enclosing = bootstrap.enclosingSpanInstanceId;
+      if (enclosing !== undefined && range.start?.parentNode) {
+        const invalid = registerEnclosingSpans(range.start.parentNode, enclosing);
+        if (invalid) throw new Error(invalid);
+        const host = spanHostFor(enclosing);
+        if (host) bypass = { id: String(enclosing), host };
+      }
+      applyBoundaryBootstrap(bootstrap, range);
+      const boundary: UpdatableBoundary | undefined = updatable
+        ? { roots: [], active: true, retained: 0, pendingRoots: 0 }
+        : undefined;
+      if (range.start && range.end) {
+        activateRootsBetween(range.start, range.end, state, boundary, bypass);
+      }
+      if (boundary) {
+        if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
+          throw new Error(`updatable boundaries exceed ${MAX_UPDATABLE_BOUNDARIES}`);
+        }
+        if (retainedUpdateRoots + boundary.retained > MAX_RETAINED_UPDATE_ROOTS) {
+          throw new Error(`retained roots exceed ${MAX_RETAINED_UPDATE_ROOTS}`);
+        }
+        retainedUpdateRoots += boundary.retained;
+        updatableBoundaries.set(target, boundary);
+      }
     }
     committed = true;
   } catch (error) {
     fail(
-      `${span ? 'span' : 'boundary'} ${span ? target : sequence}: ${
-        streamingErrorMessage(error)
-      }`,
+      `${span ? 'span' : 'boundary'} ${span ? target : sequence}: ${streamingErrorMessage(error)}`,
     );
   } finally {
-    removeBoundaryScaffolding(
-      sentinel,
-      scriptEl,
-      range.start,
-      range.end,
-    );
+    removeBoundaryScaffolding(sentinel, scriptEl, range.start, range.end);
     if (committed) {
       notifyCommit(
         `${span ? SPAN_MARK_PREFIX : BOUNDARY_MARK_PREFIX}${target}`,
@@ -430,148 +440,6 @@ function commitRecord(
     }
     markBoundaryCommitted(false);
   }
-}
-
-function hydrateCheckpoint(
-  bootstrap: BoundaryBootstrap,
-  state: Record<string, unknown> | undefined,
-  range: HydrationRange,
-  target: number,
-  updatable: boolean,
-): void {
-  let bypass: SpanBypass | undefined;
-  const enclosing = bootstrap.enclosingSpanInstanceId;
-  if (enclosing !== undefined && range.start?.parentNode) {
-    const invalid = registerEnclosingSpans(range.start.parentNode, enclosing);
-    if (invalid) throw new Error(invalid);
-    // Resolved once per boundary, never per root: the activation walk compares
-    // this element by identity, so `TemplateElement` never sees a span
-    // attribute name and the always-shipped bundle never carries one.
-    const host = spanHostFor(enclosing);
-    if (host) bypass = { id: String(enclosing), host };
-  }
-  applyBoundaryBootstrap(bootstrap, range);
-  if (range.start && range.end) {
-    const boundary: UpdatableBoundary | undefined = updatable
-      ? newUpdatableBoundary()
-      : undefined;
-    activateRootsBetween(
-      range.start,
-      range.end,
-      state,
-      boundary,
-      bypass,
-    );
-    if (boundary) retainUpdatableBoundary(target, boundary);
-  } else if (updatable) {
-    retainUpdatableBoundary(target, newUpdatableBoundary());
-  }
-}
-
-function newUpdatableBoundary(): UpdatableBoundary {
-  return { roots: [], active: true, retained: 0, pendingRoots: 0 };
-}
-
-function hydrateSpanCompletion(
-  payload: SpanCompletionPayload,
-  state: Record<string, unknown> | undefined,
-  range: HydrationRange,
-  target: number,
-): void {
-  const invalid = prepareSpanCompletion(target, range);
-  if (invalid) throw new Error(invalid);
-  applyBoundaryBootstrap(payload, range);
-  // `prepareSpanCompletion` already rejected a markerless range.
-  activateRootsBetween(range.start!, range.end!, state);
-  completeSpan(target);
-}
-
-function failRangeResolution(
-  sentinel: Element,
-  scriptEl: Element,
-  resolved: Exclude<
-    ReturnType<typeof resolveBoundaryRange>,
-    { readonly ok: true }
-  >,
-): void {
-  if (!resolved.truncated) {
-    failBoundary(sentinel, resolved.reason);
-    return;
-  }
-  if (resolved.start) abandonDeferredRange(resolved.start, scriptEl);
-  removeBoundaryScaffolding(
-    sentinel,
-    scriptEl,
-    resolved.start,
-    null,
-  );
-  fail(resolved.reason);
-}
-
-function retainUpdatableBoundary(
-  target: number,
-  boundary: UpdatableBoundary,
-): void {
-  if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
-    throw new Error(`updatable boundaries exceed ${MAX_UPDATABLE_BOUNDARIES}`);
-  }
-  if (retainedUpdateRoots + boundary.retained > MAX_RETAINED_UPDATE_ROOTS) {
-    throw new Error(`retained roots exceed ${MAX_RETAINED_UPDATE_ROOTS}`);
-  }
-  retainedUpdateRoots += boundary.retained;
-  updatableBoundaries.set(target, boundary);
-}
-
-function commitStateUpdate(
-  boundary: UpdatableBoundary,
-  patch: Record<string, unknown>,
-  target: number,
-  sequence: number,
-  sentinel: Element,
-  scriptEl: Element,
-): void {
-  try {
-    if (boundary.pendingRoots > 0) {
-      if (boundary.patch) {
-        Object.assign(boundary.patch, patch);
-      } else {
-        boundary.patch = Object.assign(
-          Object.create(null) as Record<string, unknown>,
-          patch,
-        );
-      }
-    }
-    for (let i = 0; i < boundary.roots.length; i++) {
-      const root = boundary.roots[i];
-      if (!applyStateUpdate(root, patch)) {
-        throw new Error(`<${root.tagName.toLowerCase()}> lacks setState()`);
-      }
-    }
-    notifyCommit(
-      `${BOUNDARY_MARK_PREFIX}${target}${UPDATE_MARK_SUFFIX}`,
-      sequence,
-      'update',
-    );
-  } catch (error) {
-    fail(`update ${target}: ${streamingErrorMessage(error)}`);
-  } finally {
-    removeBoundaryScaffolding(sentinel, scriptEl, null, null);
-  }
-}
-
-function commitTerminal(
-  sequence: number,
-  sentinel: Element,
-  scriptEl: Element,
-): void {
-  markBoundaryPending();
-  clearDpuFallback();
-  removeBoundaryScaffolding(sentinel, scriptEl, null, null);
-  terminalCommitted = true;
-  pendingTerminalSequence = sequence;
-  clearRangeState();
-  clearUpdatableBoundaries(true);
-  scheduleTerminalValidation();
 }
 
 function clearUpdatableBoundaries(preservePendingPatches = false): void {
@@ -662,6 +530,10 @@ export function installStreamingTruncationGuard(): void {
 
 function onDomContentLoaded(generation: number): void {
   if (generation !== coordinatorGeneration) return;
+  if (dpuPaused) {
+    deferredDomContentLoaded = true;
+    return;
+  }
   if (halted) {
     abandonDeferredDocumentRoots();
     return;

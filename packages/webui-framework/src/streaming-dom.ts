@@ -66,113 +66,44 @@ export type RangeResolution =
       readonly start: Comment | null;
     };
 
-const MARKER_KIND_BOUNDARY = 'boundary';
-const MARKER_KIND_SPAN = 'span';
-
-/** Resolve the root-local marker range for one boundary occurrence. */
-export function resolveBoundaryRange(
+/** Resolve the root-local marker range for one boundary or span occurrence. */
+export function resolveMarkerRange(
   scriptEl: Element,
   instanceId: number,
+  isSpan: boolean,
 ): RangeResolution {
-  return resolveMarkerRange(
-    scriptEl,
-    instanceId,
-    BOUNDARY_START_PREFIX,
-    BOUNDARY_END_PREFIX,
-    MARKER_KIND_BOUNDARY,
-  );
-}
-
-/** Resolve the root-local marker range for one completed component span. */
-export function resolveSpanRange(
-  scriptEl: Element,
-  instanceId: number,
-): RangeResolution {
-  return resolveMarkerRange(
-    scriptEl,
-    instanceId,
-    SPAN_START_PREFIX,
-    SPAN_END_PREFIX,
-    MARKER_KIND_SPAN,
-  );
-}
-
-function resolveMarkerRange(
-  scriptEl: Element,
-  instanceId: number,
-  startPrefix: string,
-  endPrefix: string,
-  kind: string,
-): RangeResolution {
-  const end = findEndMarker(scriptEl, instanceId, endPrefix);
+  const startPrefix = isSpan ? SPAN_START_PREFIX : BOUNDARY_START_PREFIX;
+  const endPrefix = isSpan ? SPAN_END_PREFIX : BOUNDARY_END_PREFIX;
+  const kind = isSpan ? 'span' : 'boundary';
+  const prev = previousComment(scriptEl);
+  const end = prev?.data === `${endPrefix}${instanceId}` ? prev : null;
   if (end) {
-    const start = findStartMarkerBefore(end, instanceId, startPrefix);
-    if (!start) {
-      return { ok: false, reason: `missing ${kind} ${instanceId} start`, truncated: false };
-    }
-    return { ok: true, range: { start, end } };
+    const start = findCommentBefore(end, `${startPrefix}${instanceId}`);
+    return start
+      ? { ok: true, range: { start, end } }
+      : { ok: false, reason: `missing ${kind} ${instanceId} start`, truncated: false };
   }
   return {
     ok: false,
     reason: `missing ${kind} ${instanceId} end`,
     truncated: true,
-    start: findStartMarkerBefore(scriptEl, instanceId, startPrefix),
+    start: findCommentBefore(scriptEl, `${startPrefix}${instanceId}`),
   };
 }
 
-/** Require an update or terminal record to carry no range markers. */
-export function markerlessRecordViolation(
-  scriptEl: Element,
-  kind: string,
-): string | null {
-  return previousRangeEndMarker(scriptEl) ? `${kind} must be markerless` : null;
-}
-
 export function findBoundaryScript(sentinel: Element): Element | null {
-  let node: Element | null = sentinel.previousElementSibling;
-  for (
-    let hops = 0;
-    node && hops < MAX_BOUNDARY_SCRIPT_SCAN;
-    hops++
-  ) {
-    if (
-      node.tagName === 'SCRIPT' &&
-      node.hasAttribute(BOUNDARY_SCRIPT_ATTR)
-    ) {
-      return node;
-    }
+  let node = sentinel.previousElementSibling;
+  for (let hops = 0; node && hops < MAX_BOUNDARY_SCRIPT_SCAN; hops++) {
+    if (node.tagName === 'SCRIPT' && node.hasAttribute(BOUNDARY_SCRIPT_ATTR)) return node;
     node = node.previousElementSibling;
   }
   return null;
 }
 
-function findEndMarker(
-  scriptEl: Element,
-  instanceId: number,
-  prefix: string,
-): Comment | null {
-  const marker = previousComment(scriptEl);
-  return marker?.data === `${prefix}${instanceId}`
-    ? marker
-    : null;
-}
-
-function findStartMarkerBefore(
-  nodeBefore: Node,
-  instanceId: number,
-  prefix: string,
-): Comment | null {
-  return findCommentBefore(
-    nodeBefore,
-    `${prefix}${instanceId}`,
-  );
-}
-
 /** Find a rejected record's end marker without a valid parsed target. */
-export function findRangeEndMarkerByPrefix(
-  scriptEl: Element,
-): Comment | null {
-  return previousRangeEndMarker(scriptEl);
+export function findRangeEndMarkerByPrefix(scriptEl: Element): Comment | null {
+  const marker = previousComment(scriptEl);
+  return marker && isRangeEndMarker(marker.data) ? marker : null;
 }
 
 /**
@@ -181,16 +112,8 @@ export function findRangeEndMarkerByPrefix(
  * `/wb:7` pairs with `wb:7` and `/ws:7` with `ws:7`, so dropping the leading
  * `/` is the pairing for both range kinds.
  */
-export function findRangeStartMarkerByPrefix(
-  endMarker: Comment,
-): Comment | null {
+export function findRangeStartMarkerByPrefix(endMarker: Comment): Comment | null {
   return findCommentBefore(endMarker, endMarker.data.slice(1));
-}
-
-/** The preceding comment when it closes a boundary or span range. */
-function previousRangeEndMarker(node: Node): Comment | null {
-  const marker = previousComment(node);
-  return marker && isRangeEndMarker(marker.data) ? marker : null;
 }
 
 function previousComment(node: Node): Comment | null {
@@ -239,24 +162,13 @@ export function removeBoundaryScaffolding(
   startMarker: Comment | null,
   endMarker: Comment | null,
 ): void {
-  if (!scriptEl) {
-    safeRemove(sentinel);
-    safeRemove(endMarker);
-    safeRemove(startMarker);
-    return;
-  }
-
-  let node: Element | null = sentinel.previousElementSibling;
+  let node: Element | null = scriptEl ? sentinel.previousElementSibling : null;
   safeRemove(sentinel);
-  for (
-    let hops = 0;
-    node && hops <= MAX_BOUNDARY_SCRIPT_SCAN;
-    hops++
-  ) {
-    const previous: Element | null = node.previousElementSibling;
-    const wasBoundaryScript = node === scriptEl;
+  for (let hops = 0; node && hops <= MAX_BOUNDARY_SCRIPT_SCAN; hops++) {
+    const previous = node.previousElementSibling;
+    const done = node === scriptEl;
     safeRemove(node);
-    if (wasBoundaryScript) break;
+    if (done) break;
     node = previous;
   }
   safeRemove(endMarker);

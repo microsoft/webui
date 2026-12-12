@@ -90,12 +90,26 @@ export function setImportMapContent(
   css: string,
   view: Window | null,
 ): void {
+  setImportMapJson(
+    script,
+    JSON.stringify({ imports: { [specifier]: `data:text/css,${encodeURIComponent(css)}` } }),
+    view,
+    true,
+  );
+}
+
+/** @internal Copy validated JSON into an inert import map script under Trusted Types. */
+export function setImportMapJson(
+  script: HTMLScriptElement,
+  json: string,
+  view: Window | null,
+  trusted = false,
+): void {
   if (script.type !== 'importmap') {
     throw new TypeError('[WebUI] CSS data requires a script with type="importmap".');
   }
-  setScriptContent(script, JSON.stringify({
-    imports: { [specifier]: `data:text/css,${encodeURIComponent(css)}` },
-  }), view);
+  if (!trusted) JSON.parse(json);
+  setScriptContent(script, json, view);
 }
 
 function setScriptContent(script: HTMLScriptElement, source: string, view: Window | null): void {

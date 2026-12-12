@@ -50,15 +50,10 @@ function spanIdOf(element: Element): number {
     ? element.getAttribute(STREAMING_SPAN_HOST_ATTR)
     : null;
   if (raw === null) return NOT_A_SPAN_HOST;
-  if (raw.length === 0) return INVALID_SPAN_ID;
   const value = Number(raw);
-  return Number.isSafeInteger(value) && value >= 0 && String(value) === raw
+  return raw.length > 0 && Number.isSafeInteger(value) && value >= 0 && String(value) === raw
     ? value
     : INVALID_SPAN_ID;
-}
-
-function invalidSpanAttrReason(): string {
-  return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
 }
 
 /**
@@ -83,95 +78,61 @@ export function registerEnclosingSpans(
   renderRoot: Node,
   enclosingSpanInstanceId: number,
 ): string | null {
-  hostScratch.length = 0;
-  idScratch.length = 0;
-  let current: Node | null = renderRoot;
-  let hops = 0;
-  let firstSpan = true;
+  hostScratch.length = idScratch.length = 0;
+  try {
+    let current: Node | null = renderRoot;
+    let hops = 0;
+    let firstSpan = true;
 
-  while (current && hops < MAX_MARKER_SCAN_NODES) {
-    hops++;
-    const element = current.nodeType === 1 /* ELEMENT_NODE */
-      ? current as Element
-      : null;
-    const id = element ? spanIdOf(element) : NOT_A_SPAN_HOST;
-    if (id !== NOT_A_SPAN_HOST) {
-      if (hostScratch.length >= MAX_SPAN_NESTING) {
-        clearScratch();
-        return `span nesting exceeds ${MAX_SPAN_NESTING}`;
+    while (current && hops < MAX_MARKER_SCAN_NODES) {
+      hops++;
+      const id = current.nodeType === 1 ? spanIdOf(current as Element) : NOT_A_SPAN_HOST;
+      if (id !== NOT_A_SPAN_HOST) {
+        if (hostScratch.length >= MAX_SPAN_NESTING) return `span nesting exceeds ${MAX_SPAN_NESTING}`;
+        if (id === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
+        if (firstSpan && id !== enclosingSpanInstanceId) {
+          return `enclosing span ${enclosingSpanInstanceId} mismatch (${id})`;
+        }
+        firstSpan = false;
+        hostScratch.push(current as Element);
+        idScratch.push(id);
       }
-      if (id === INVALID_SPAN_ID) {
-        clearScratch();
-        return invalidSpanAttrReason();
-      }
-      if (firstSpan && id !== enclosingSpanInstanceId) {
-        clearScratch();
-        return `enclosing span ${enclosingSpanInstanceId} mismatch (${id})`;
-      }
-      firstSpan = false;
-      hostScratch.push(element as Element);
-      idScratch.push(id);
+      current = current.nodeType === 11
+        ? (current as ShadowRoot).host ?? null
+        : (current.nodeType === 1 && (current as Element).assignedSlot) || current.parentNode;
     }
-    current = ascendRenderRoots(current);
-  }
 
-  if (firstSpan) {
-    clearScratch();
-    return `missing enclosing span ${enclosingSpanInstanceId}`;
-  }
-  if (current) {
-    clearScratch();
-    return `span ancestor walk exceeds ${MAX_MARKER_SCAN_NODES}`;
-  }
+    if (firstSpan) return `missing enclosing span ${enclosingSpanInstanceId}`;
+    if (current) return `span ancestor walk exceeds ${MAX_MARKER_SCAN_NODES}`;
 
-  for (let i = hostScratch.length - 1; i >= 0; i--) {
-    const error = registerSpan(
-      idScratch[i],
-      hostScratch[i],
-      i + 1 < idScratch.length ? idScratch[i + 1] : undefined,
-    );
-    if (error) {
-      clearScratch();
-      return error;
+    for (let i = hostScratch.length - 1; i >= 0; i--) {
+      const id = idScratch[i];
+      const host = hostScratch[i];
+      const parentId = i + 1 < idScratch.length ? idScratch[i + 1] : undefined;
+      const existing = openSpans.get(id);
+      if (existing) {
+        if (existing.host !== host || existing.parentId !== parentId) {
+          return `span ${id} ancestry mismatch`;
+        }
+        continue;
+      }
+      if (id !== nextExpectedSpanInstanceId) {
+        return `expected span ${nextExpectedSpanInstanceId}, got ${id}`;
+      }
+      const marker = host.previousSibling;
+      if (marker?.nodeType !== 8 || (marker as Comment).data !== `${SPAN_START_PREFIX}${id}`) {
+        return `missing start marker for span ${id}`;
+      }
+      const parent = parentId === undefined ? undefined : openSpans.get(parentId);
+      if (parentId !== undefined && !parent) return `parent span ${parentId} not open`;
+      openSpans.set(id, { host, start: marker as Comment, parentId, openChildren: 0 });
+      if (parent) parent.openChildren++;
+      nextExpectedSpanInstanceId++;
     }
+    return null;
+  } finally {
+    hostScratch.length = idScratch.length = 0;
   }
-  clearScratch();
-  return null;
-}
-
-function registerSpan(
-  id: number,
-  host: Element,
-  parentId: number | undefined,
-): string | null {
-  const existing = openSpans.get(id);
-  if (existing) {
-    return existing.host === host && existing.parentId === parentId
-      ? null
-      : `span ${id} ancestry mismatch`;
-  }
-  if (id !== nextExpectedSpanInstanceId) {
-    return `expected span ${nextExpectedSpanInstanceId}, got ${id}`;
-  }
-  const marker = host.previousSibling;
-  if (
-    marker?.nodeType !== 8 /* COMMENT_NODE */ ||
-    (marker as Comment).data !== `${SPAN_START_PREFIX}${id}`
-  ) {
-    return `missing start marker for span ${id}`;
-  }
-  const parent = parentId === undefined ? undefined : openSpans.get(parentId);
-  if (parentId !== undefined && !parent) return `parent span ${parentId} not open`;
-
-  openSpans.set(id, {
-    host,
-    start: marker as Comment,
-    parentId,
-    openChildren: 0,
-  });
-  if (parent) parent.openChildren++;
-  nextExpectedSpanInstanceId++;
-  return null;
 }
 
 /**
@@ -186,21 +147,16 @@ export function prepareSpanCompletion(
   id: number,
   range: HydrationRange,
 ): string | null {
-  const start = range.start;
-  const end = range.end;
+  const { start, end } = range;
   if (!start || !end) return `span ${id} completion is markerless`;
 
   let host: Element | undefined;
-  let node: Node | null = start.nextSibling;
-  let hops = 0;
-  while (node && node !== end) {
-    if (hops >= MAX_MARKER_SCAN_NODES) {
-      return `span ${id} scan exceeds ${MAX_MARKER_SCAN_NODES}`;
-    }
-    hops++;
-    if (node.nodeType === 1 /* ELEMENT_NODE */) {
+  let node = start.nextSibling;
+  for (let hops = 0; node && node !== end; hops++) {
+    if (hops >= MAX_MARKER_SCAN_NODES) return `span ${id} scan exceeds ${MAX_MARKER_SCAN_NODES}`;
+    if (node.nodeType === 1) {
       const hostId = spanIdOf(node as Element);
-      if (hostId === INVALID_SPAN_ID) return invalidSpanAttrReason();
+      if (hostId === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
       if (hostId !== NOT_A_SPAN_HOST) {
         if (hostId !== id) return `span ${id} host mismatch (${hostId})`;
         host = node as Element;
@@ -211,15 +167,15 @@ export function prepareSpanCompletion(
   }
   if (!host) return `missing host for span ${id}`;
 
-  if (!openSpans.has(id)) {
+  let span = openSpans.get(id);
+  if (!span) {
     const error = registerEnclosingSpans(host, id);
     if (error) return error;
+    span = openSpans.get(id);
   }
-  const span = openSpans.get(id);
   if (!span) return `span ${id} is not open`;
   if (span.openChildren !== 0) return `span ${id} has open children`;
-  return span.host === host && span.start === start &&
-      host.parentNode === start.parentNode
+  return span.host === host && span.start === start && host.parentNode === start.parentNode
     ? null
     : `mismatched markers for span ${id}`;
 }
@@ -242,31 +198,8 @@ export function abandonOpenSpans(): void {
     safeRemove(span.start);
   }
   openSpans.clear();
-  clearScratch();
+  hostScratch.length = idScratch.length = 0;
   nextExpectedSpanInstanceId = 0;
-}
-
-/**
- * Step one level out of the current render root.
- *
- * A shadow root resolves to its host, a slotted element to its assigned slot,
- * and anything else to its parent node — so one function crosses every render
- * root boundary an ancestry walk can hit.
- */
-function ascendRenderRoots(node: Node): Node | null {
-  if (node.nodeType === 11 /* DOCUMENT_FRAGMENT_NODE */) {
-    return (node as ShadowRoot).host ?? null;
-  }
-  if (node.nodeType === 1 /* ELEMENT_NODE */) {
-    const slot = (node as Element).assignedSlot;
-    if (slot) return slot;
-  }
-  return node.parentNode;
-}
-
-function clearScratch(): void {
-  hostScratch.length = 0;
-  idScratch.length = 0;
 }
 
 export function openSpanCountForTests(): number {
