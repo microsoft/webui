@@ -4,7 +4,10 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { hydrationStart, hydrationEnd } from './lifecycle.js';
-import { componentStyleRuntime } from './element/style-runtime.js';
+import {
+  componentStyleRuntime,
+  requireComponentStyleRuntime,
+} from './element/style-runtime.js';
 import { catalogFor, type ComponentStyles } from './element/style-catalog.js';
 
 test('startup installs styles before early declarations and waits for missing metadata', async t => {
@@ -77,9 +80,28 @@ test('startup installs styles before early declarations and waits for missing me
     MissingWidget.define('missing-widget');
     assert.equal(constructors.size, 0, 'declarations wait for explicit runtime startup');
     assert.throws(() => EarlyWidget.define('early-widget'), /already pending definition/);
-    registerTemplateData({ 'arriving-widget': { v: 8, h: '', tr: ['count'], ta: ['count'] } });
+    const preStartStyles: ComponentStyles = {
+      version: 1,
+      strategy: 'style',
+      resources: { 'arriving-style': { kind: 'style', css: 'span { color: blue; }' } },
+      closures: { 'arriving-widget': ['arriving-style'] },
+    };
+    registerTemplateData(
+      { 'arriving-widget': { v: 8, h: '', tr: ['count'], ta: ['count'] } },
+      preStartStyles,
+    );
     assert.equal(constructors.size, 0, 'metadata delivery must not start queued declarations');
     assert.equal(bootstrapReads, 0, 'declarations do not consume metadata before installers');
+    assert.throws(
+      () => requireComponentStyleRuntime('arriving-widget', { v: 8, h: '<span></span>' }, document),
+      /Pass \{ styles \} to startRuntime\(\) before mounting styled <arriving-widget>/,
+      'pre-startup queued componentStyles still fail fast if no style runtime is installed',
+    );
+    assert.equal(
+      requireComponentStyleRuntime('arriving-widget', { v: 8, h: '<span></span>' }, document, true),
+      undefined,
+      'Light DOM SSR-only Style/Link mounts do not require a client style runtime',
+    );
 
     await import('./template-cache-entry.js');
     assert.equal(componentStyleRuntime, undefined, 'pure imports do not install styles');
@@ -138,7 +160,17 @@ test('startup installs styles before early declarations and waits for missing me
     assert.equal(customElements.get('immediate-widget'), ImmediateWidget, 'later definitions are synchronous');
 
     const catalog = catalogFor(document);
-    assert.equal(catalog.resources.size, 1, 'SSR styles enter the shared document catalog');
+    assert.equal(
+      catalog.resources.size,
+      2,
+      'both pre-startup registerTemplateData() styles and SSR styles enter the shared document catalog',
+    );
+    assert.deepEqual(
+      catalog.resources.get('arriving-style'),
+      preStartStyles.resources['arriving-style'],
+      'pre-startup componentStyles registered before startRuntime({ styles }) must be flushed into the catalog',
+    );
+    assert.deepEqual(catalog.closures.get('arriving-widget'), ['arriving-style']);
     assert.ok(registerStyles);
     await registerStyles({
       ...styles, closures: { 'route-widget': ['shared'] },
@@ -156,7 +188,7 @@ test('startup installs styles before early declarations and waits for missing me
       componentStyles: assetStyles,
     }).preload();
     assert.equal(catalogFor(document), catalog, 'asset and router registration share the SSR catalog');
-    assert.equal(catalog.resources.size, 1, 'shared resource IDs are not duplicated by delivery paths');
+    assert.equal(catalog.resources.size, 2, 'shared resource IDs are not duplicated by delivery paths');
     for (const tag of ['early-widget', 'route-widget', 'asset-widget']) {
       assert.deepEqual(catalog.closures.get(tag), ['shared']);
     }

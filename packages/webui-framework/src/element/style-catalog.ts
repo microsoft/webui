@@ -2,7 +2,10 @@
 // Licensed under the MIT license.
 
 import { fail } from '../fail.js';
-import { installStyleCatalogBridge } from './style-catalog-contract.js';
+import {
+  installStyleCatalogBridge,
+  type StyleCatalogBridge,
+} from './style-catalog-contract.js';
 export { fail };
 
 /** One addressable component stylesheet definition. */
@@ -134,15 +137,17 @@ function failStyle(prefix: string, kind: string, id: string): never {
   fail(`${prefix} component style ${kind} "${id}".`);
 }
 
+const styleCatalogBridge: StyleCatalogBridge = [
+  prepareComponentStyles,
+  validateComponentStylesRegistration,
+  registerPreparedComponentStyles,
+  registerComponentStyleCatalog,
+  hasComponentStyleWork,
+];
+
 /** Connect the full catalog implementation into the dependency-free contract. */
 export function ensureStyleCatalogBridge(): void {
-  installStyleCatalogBridge([
-    prepareComponentStyles,
-    validateComponentStylesRegistration,
-    registerPreparedComponentStyles,
-    registerComponentStyleCatalog,
-    hasComponentStyleWork,
-  ]);
+  installStyleCatalogBridge(styleCatalogBridge);
 }
 
 /** Validate and detach a componentStyles payload before any registry mutation. */
@@ -289,6 +294,14 @@ export function hasRegisteredComponentStyleResource(
 export function hasComponentStyleWork(
   rootId: string,
   document: Document = globalThis.document,
+  onlyModule = false,
 ): boolean {
-  return (existingCatalogFor(document)?.closures.get(rootId)?.length ?? 0) > 0;
+  const catalog = existingCatalogFor(document);
+  const closure = catalog?.closures.get(rootId);
+  if (!closure || closure.length === 0) return false;
+  if (!onlyModule) return true;
+  for (let i = 0; i < closure.length; i++) {
+    if (catalog!.resources.get(closure[i])?.kind === 'module') return true;
+  }
+  return false;
 }

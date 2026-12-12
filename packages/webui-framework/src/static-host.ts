@@ -15,7 +15,7 @@ import {
   consumePendingParentState,
   TemplateElement,
 } from './template-element.js';
-import { hasCatalogStyleWork } from './element/style-catalog-contract.js';
+import { hasCatalogStyleWork } from './element/style-runtime.js';
 import {
   activateTemplateDefinitions,
   getTemplateRegistry,
