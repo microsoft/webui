@@ -56,6 +56,7 @@ export interface FixtureConfigOverrides {
   dom?: 'shadow' | 'light';
   cssBundle?: boolean;
   retainProtocol?: boolean;
+  keepClientTemplates?: boolean;
 }
 
 /** Build and render a single fixture from its src/ directory. */
@@ -103,6 +104,13 @@ function renderOne(
   }
   if (typeof fixtureConfig.cssBundle === 'boolean') {
     buildOptions.cssBundle = fixtureConfig.cssBundle;
+  }
+  if (typeof fixtureConfig.keepClientTemplates === 'boolean') {
+    buildOptions.keepClientTemplates = fixtureConfig.keepClientTemplates;
+  } else if (fixtureUsesImperativeCreateElement(fixturePath, authoredEntrySource)) {
+    // Synthetic Playwright CSR-parity fixtures imperatively call document.createElement()
+    // on static SSR components; preserve their client HTML unless explicitly disabled.
+    buildOptions.keepClientTemplates = true;
   }
   if (projectionManifest) {
     buildOptions.projectionManifests = [projectionManifest];
@@ -252,6 +260,25 @@ function writeAuthoredComponentMarkers(
       }
     }
   }
+}
+
+function fixtureUsesImperativeCreateElement(
+  fixturePath: string,
+  authoredEntrySource: string,
+): boolean {
+  if (authoredEntrySource.includes('createElement(')) {
+    return true;
+  }
+  const entries = readdirSync(fixturePath, { withFileTypes: true });
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry.isFile() || !entry.name.endsWith('.spec.ts')) continue;
+    const text = readFileSync(resolve(fixturePath, entry.name), 'utf-8');
+    if (text.includes('createElement(')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

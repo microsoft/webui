@@ -3,31 +3,52 @@
 
 import { templateHasMarkup, templateHtmlMayContainLink } from '../template-content.js';
 import type { TemplateMeta } from '../template-types.js';
-import { fail, hasComponentStyleWork } from './style-catalog.js';
+import { fail } from '../fail.js';
+import { hasCatalogStyleWork } from './style-catalog-contract.js';
+
+export type LazyLinkWaiter = (
+  links: readonly HTMLLinkElement[],
+  onError: (link: HTMLLinkElement) => void,
+  done: () => void,
+) => Promise<void> | undefined;
 
 export interface ComponentStyleRuntime {
   /**
    * Claim SSR styles and install a mounting component's closure into `target`.
    * `freshShadow` is true when the host attached that shadow root in this mount.
    */
-  readonly install: (
+  install: (
     tag: string,
     target: Document | ShadowRoot,
     host: HTMLElement,
     freshShadow: boolean,
     meta: TemplateMeta,
   ) => Promise<void> | undefined;
-  readonly prepareTemplate: typeof import('./link-styles.js').prepareTemplateLinkStyles;
-  readonly hasTemplateLinks: typeof import('./link-styles.js').templateMayContainLinkStyles;
-  readonly installTemplateLinks: typeof import('./link-styles.js').installTemplateLinkStyles;
-  readonly cancelTemplateMount: typeof import('./link-styles.js').cancelTemplateLinkStyleMount;
-  readonly observeLinkGuard?: typeof import('./link-styles.js').setLinkGuardHook;
-  readonly captureBeforeRemove?: (nodes: ArrayLike<Node>) => void;
+  installLazy?: (
+    rootId: string,
+    target: Document | ShadowRoot,
+    host: HTMLElement,
+    waitLinks: LazyLinkWaiter,
+  ) => Promise<void> | undefined;
+  prepareTemplate?: typeof import('./link-styles.js').prepareTemplateLinkStyles;
+  prepareRegisteredLinks?: typeof import('./link-styles.js').prepareRegisteredLinkStyles;
+  prepareStyleLinks?: typeof import('./link-styles.js').prepareComponentStyleLinks;
+  hasTemplateLinks?: typeof import('./link-styles.js').templateMayContainLinkStyles;
+  installTemplateLinks?: typeof import('./link-styles.js').installTemplateLinkStyles;
+  cancelTemplateMount?: typeof import('./link-styles.js').cancelTemplateLinkStyleMount;
+  observeLinkGuard?: typeof import('./link-styles.js').setLinkGuardHook;
+  captureBeforeRemove?: (nodes: ArrayLike<Node>) => void;
 }
 
 export let componentStyleRuntime: ComponentStyleRuntime | undefined;
+export let lazyComponentStylesRequested = false;
 
 const templatesWithoutLinks = new WeakSet<TemplateMeta>();
+
+/** Enable lazy SSR style claiming without statically importing the stylesheet engine. */
+export function requestLazyComponentStyles(): void {
+  lazyComponentStylesRequested = true;
+}
 
 export function installComponentStyleRuntime(runtime: ComponentStyleRuntime): void {
   if (componentStyleRuntime && componentStyleRuntime !== runtime) {
@@ -40,10 +61,19 @@ export function requireComponentStyleRuntime(
   tag: string,
   meta: TemplateMeta,
   ownerDocument: Document = globalThis.document,
+  ssrLight = false,
 ): ComponentStyleRuntime | undefined {
   if (componentStyleRuntime) return componentStyleRuntime;
-  if (hasComponentStyleWork(tag, ownerDocument) || containsTemplateLinks(meta)) {
-    fail(`Call startRuntime() before mounting styled <${tag}>.`);
+  if (containsTemplateLinks(meta)) {
+    fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>.`);
+  }
+  if (hasCatalogStyleWork(tag, ownerDocument)) {
+    // Light DOM SSR-only Link/Style pages already have their CSS in <head>,
+    // so they do not require a client stylesheet runtime unless using modules.
+    const strategy = (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles?.strategy;
+    if (!ssrLight || strategy === 'module') {
+      fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>.`);
+    }
   }
   return undefined;
 }

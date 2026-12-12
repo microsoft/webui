@@ -2,13 +2,16 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { inlineStyles } from '../../../src/styles/style.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import {
   registerComponentStyles,
   type ComponentStyles,
-} from '../../../src/styles-entry.js';
+} from '../../../src/element/styles.js';
 import { observable, registerTemplateData, WebUIElement } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: [linkStyles, inlineStyles], renderCompletion });
 
 const STYLESHEETS: Record<string, string> = {
   'test-shared-link-card': '/component-link-sharing/shared.css',

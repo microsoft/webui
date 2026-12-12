@@ -1,37 +1,74 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+/**
+ * Shared component stylesheet closure engine.
+ *
+ * Strictly decoupled from individual CSS strategy implementations (`link`,
+ * `light-link`, `style`, `module`) so each strategy installer pulls ONLY its
+ * own engine while multiple strategies still compose additively when needed.
+ */
+
 import {
   adoptPreparedSheets,
+  COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
-  COMPONENT_LINKS_STRICT,
   COMPONENT_ROOT_FRESH,
+  listenLink,
+  performanceNow,
+} from './sheet-adopt.js';
+import type {
   installComponentLinkStyles,
   isNativeOnlyComponentLink,
   isSettledNativeComponentLink,
-  performanceNow,
-  listenLink,
   promotedComponentLinkSheet,
-  supportsConstructableStylesheets,
+  templateMayContainAuthorStyles,
 } from './link-styles.js';
-import { setImportMapContent } from '../trusted-types-policy.js';
 import { resolveAsset } from '../asset-base.js';
 import {
   catalogFor,
-  existingCatalogFor,
+  ensureStyleCatalogBridge,
   fail,
   registerComponentStyleCatalog,
-  resolveInlineStyle,
-  setInlineStyleHarvester,
+  type ComponentStyleResource,
+  type ComponentStyles,
+  type DocumentCatalog,
 } from './style-catalog.js';
-import type { ComponentStyleResource, DocumentCatalog } from './style-catalog.js';
-export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
+import {
+  appendLinkResource,
+  claimSsrComponentStyles,
+  directResourceMarkers,
+  hasCompactId,
+  installOrderedElements,
+  isDocument,
+  markClosureComplete,
+  markerScope,
+  markResourceInstalled,
+  owningDocument,
+  targetStates,
+  targetStyleState,
+  type StyleTarget,
+  type TargetStyleState,
+} from './style-common.js';
+import type {
+  appendStyleResource,
+  InlineStyleResource,
+  promoteInlineStyle,
+} from './inline-styles.js';
+import type { installModuleClosure } from './module-styles.js';
+import {
+  installComponentStyleRuntime,
+  type ComponentStyleRuntime,
+  type LazyLinkWaiter,
+} from './style-runtime.js';
 
+export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
 export {
+  COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
-} from './link-styles.js';
+} from './sheet-adopt.js';
 export {
   hasComponentStyleWork,
   hasRegisteredComponentStyleResource,
@@ -43,640 +80,121 @@ export {
   validateComponentStylesRegistration,
 } from './style-catalog.js';
 export type { ComponentStyleResource, ComponentStyles } from './style-catalog.js';
+export { documentLinks, enableLazyComponentStyles } from './style-common.js';
 
-// Guard the warning at its call site so production bundlers can remove it.
-declare const __WEBUI_DEV__: boolean;
+/** Internal compact tuple handlers so bundlers mangle all references without string keys. */
+export type ShadowLinkOps = readonly [
+  isNativeOnly: typeof isNativeOnlyComponentLink,
+  isSettled: typeof isSettledNativeComponentLink,
+  promotedSheet: typeof promotedComponentLinkSheet,
+  install: typeof installComponentLinkStyles,
+];
+export type InlineStyleOps = readonly [
+  append: typeof appendStyleResource,
+  promote: typeof promoteInlineStyle,
+];
+export type ModuleStyleOp = typeof installModuleClosure;
 
-type LazyStyleFinalizer = (
-  rootId: string,
-  target: StyleTarget,
-  catalog: DocumentCatalog,
-  closure: readonly string[],
-  state: TargetStyleState,
-  host: HTMLElement,
-  linkElements?: HTMLLinkElement[],
-) => Promise<void> | undefined;
+let opLink = false;
+let opShadow: ShadowLinkOps | undefined;
+let opStyle: InlineStyleOps | undefined;
+let opMod: ModuleStyleOp | undefined;
+let checkAuthorStyles: typeof templateMayContainAuthorStyles | undefined;
+let prepareLinkStyles: ((
+  styles: ComponentStyles,
+  resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
+) => Promise<void> | undefined) | undefined;
 
-let lazySsrHook: ((
-  node: Element,
-  target: StyleTarget,
-  state: TargetStyleState,
-  catalog?: DocumentCatalog,
-) => void) | undefined;
+const sharedStyleRuntime: ComponentStyleRuntime = {
+  install: (tag, target, host, freshShadow, meta) => installMountedComponentStyles(
+    tag,
+    target,
+    host,
+    (meta.lp ? COMPONENT_LAZY_OWNER : 0) | (opShadow || opStyle
+      ? (!freshShadow
+        ? COMPONENT_LINKS_EAGER
+        : checkAuthorStyles?.(meta)
+          ? COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER
+          : COMPONENT_ROOT_FRESH)
+      : (freshShadow ? COMPONENT_ROOT_FRESH : 0)),
+  ),
+  installLazy: (rootId, target, host, waitLinks) =>
+    installStyles(rootId, target, host, 0, false, (r, t, c, cl, s, h, els) =>
+      finalizeLazyStyles(r, t, c, cl, s, h, waitLinks, els)),
+};
 
-/** Enable lazy SSR style claiming before the lazy entry starts hydration. */
-export function enableLazyComponentStyles(): void {
-  const attr = 'data-webui-lazy-style';
-  lazySsrHook = (node, target, state, catalog) => {
-    if (catalog) {
-      if (node.hasAttribute('data-ws')) {
-        scanSsrMarkerElements(node.querySelectorAll(`[${attr}]`), catalog, state, target);
-      }
-      return;
-    }
-    if (node.getAttribute(attr) === null) return;
-    state.documentLinks?.record(node, [node.getAttribute('data-webui-resource')!]);
-    // Conditional/repeat ranges are disposable; their CSS belongs to the
-    // containing tree and must precede styles installed by later activations.
-    const scope = markerScope(target);
-    if (node.parentNode !== scope) scope.appendChild(node);
-    node.removeAttribute(attr);
-    state.markers = undefined;
-  };
+function registerStyleBridge(
+  value: unknown,
+  resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
+): Promise<void> | undefined {
+  const styles = registerComponentStyleCatalog(value);
+  return prepareLinkStyles?.(styles, resident);
 }
 
-/** One ID, or a Set once a second distinct ID is added. */
-type CompactIds = string | Set<string> | undefined;
-
-/**
- * Style bookkeeping for one Document or ShadowRoot.
- *
- * The expanded record is used for targets that do more than install a single
- * resource under its own ID. Its ID collections remain strings until a second
- * distinct ID is added.
- */
-interface TargetStyleState {
-  /** Closure root IDs fully installed in this tree. */
-  completed?: CompactIds;
-  /** Resource IDs installed in this tree, including bundle members. */
-  installed?: CompactIds;
-  /** Cached direct resource markers; see {@link directResourceMarkers}. */
-  markers?: ResourceMarkerCache;
-  /** SSR Module markers by resource ID, in document order. */
-  moduleElements?: Map<string, Element>;
-  moduleOrder?: ModuleAdoptionState;
-  documentLinks?: DocumentLinks;
-}
-
-/** Renderer-owned native links. Only routed Link documents allocate this index. */
-interface DocumentLinks {
-  catalog: DocumentCatalog;
-  byId: Map<string, HTMLLinkElement>;
-  uses: WeakMap<Node, Set<string>>;
-  install(ids: readonly string[]): void;
-  record(host: Element | undefined, ids: readonly string[], owner?: Node): void;
-}
-
-/**
- * Stylesheet management for WebUI components.
- *
- * Three CSS strategies are supported:
- *
- * - **Link**: A fresh client Shadow root keeps the native links of a
- *   stylesheet's first mount in the Document and records whether that load is
- *   authorized. The next root to need the stylesheet promotes the authorized
- *   CSSOM once; later roots adopt that shared constructable sheet
- *   synchronously. Roots whose cascade includes other author styles promote
- *   every instance. Guarded native links remain the cold-load and failure path.
- *
- * - **Style**: Inline `<style>` tags inside each shadow template.
- *
- * - **Module**: Uses CSS Modules registered via Import Maps. During SSR, the
- *   handler emits a `<script type="importmap">{"imports":{"<tag>":"data:text/css,..."}}</script>`
- *   in each rendered component's light DOM. The browser registers the
- *   stylesheet globally under `<tag>` and automatically adopts it via
- *   `shadowrootadoptedstylesheets` on declarative shadow roots.
- *
- *   During SPA navigation, the router appends new importmap script tags to
- *   `<head>` via `templateStyles[]`. The framework uses
- *   `import(specifier, { with: { type: "css" } })` to retrieve the browser's
- *   registered CSSStyleSheet and adopts it onto the shadow root. This is a
- *   direct hash-map lookup in the browser's module registry - no DOM queries,
- *   no manual CSSStyleSheet construction.
- *
- * For light DOM components (no shadow root), Module mode injects a `<style>`
- * element in `<head>`, deduplicated by `headInjected`.
- */
-
-/**
- * Cached anchor elements for one CSS tree's direct resource markers.
- *
- * `count` is the `childElementCount` observed when `markers` was last known to
- * be accurate. Every install we perform updates both fields, so the common case
- * — repeated closure installs into a head we are the only writer of — never
- * rescans. A count that no longer matches means somebody else mutated the tree,
- * and the scan is redone.
- */
-interface ResourceMarkerCache {
-  count: number;
-  markers: Map<string, Element>;
-}
-
-/**
- * Module adoption bookkeeping for one CSS tree.
- *
- * Insertion order is the closure request order. An undefined value reserves
- * the slot before its sheet loads, even across overlapping closures.
- */
-type ModuleAdoptionState = Map<string, CSSStyleSheet | undefined>;
-
-type StyleTarget = Document | ShadowRoot;
-type CssModule = { default: CSSStyleSheet };
-type CssModuleLoader = (specifier: string) => Promise<CssModule>;
-
-interface WebUIStyleGlobal {
-  nonce?: string;
-  styles?: string[];
-  [key: string]: unknown;
-}
-
-// A string represents one resource installed by a closure with the same ID.
-const targetStates = new WeakMap<StyleTarget, TargetStyleState | string>();
-// Only streamed owners with lazy declarations can add late lazy SSR markers.
-export const COMPONENT_LAZY_OWNER = 4;
-// An undefined slot is a registered import-map specifier with no current load.
-const moduleLoadsByDocument = new WeakMap<Document, Map<string, Promise<CSSStyleSheet> | undefined>>();
-// The specifier names an import map entry that `loadModule()` installs, never
-// a module an application bundler can resolve.
-const defaultCssModuleLoader: CssModuleLoader = (specifier) =>
-  import(/* webpackIgnore: true */ /* @vite-ignore */ specifier, { with: { type: 'css' } });
-let loadCssModule = defaultCssModuleLoader;
-
-/** Override CSS module loading in unit tests. */
-export function setCssModuleLoaderForTests(loader?: CssModuleLoader): void {
-  loadCssModule = loader ?? defaultCssModuleLoader;
-}
-
-function isDocument(target: StyleTarget): target is Document {
-  return target.nodeType === 9;
-}
-
-function owningDocument(target: StyleTarget): Document {
-  return isDocument(target) ? target : target.ownerDocument;
-}
-
-function styleGlobal(owner: Document): WebUIStyleGlobal | undefined {
-  return owner.defaultView?.__webui ??
-    (owner === globalThis.document ? globalThis.window?.__webui : undefined);
-}
-
-/** Read the owning document's configured CSP nonce for dynamic resources. */
-function readNonce(owner: Document): string {
-  return styleGlobal(owner)?.nonce ||
-    owner.querySelector<HTMLMetaElement>('meta[name="webui-nonce"]')?.content ||
-    '';
-}
-
-function hasCompactId(ids: CompactIds, id: string): boolean {
-  return typeof ids === 'string' ? ids === id : ids?.has(id) === true;
-}
-
-function addCompactId(ids: CompactIds, id: string): string | Set<string> {
-  if (ids === undefined || ids === id) return id;
-  if (typeof ids === 'string') return new Set([ids, id]);
-  ids.add(id);
-  return ids;
-}
-
-/** Return a target's bookkeeping, claiming its SSR markers on first use. */
-function targetStyleState(
-  target: StyleTarget,
-  catalog: DocumentCatalog,
-  freshShadow = false,
-): TargetStyleState {
-  const existing = targetStates.get(target);
-  if (existing !== undefined && typeof existing !== 'string') return existing;
-  const state: TargetStyleState = {
-    completed: existing,
-    installed: existing,
-  };
-  targetStates.set(target, state);
-  if (isDocument(target) && styleGlobal(target)?.documentLinkRoot) {
-    state.documentLinks = linkSource(target, state, catalog);
-  }
-  if (existing !== undefined) return state;
-  // A freshly attached, empty root cannot have parser-emitted style markers.
-  if (freshShadow && !isDocument(target) && target.firstChild === null) return state;
-  scanSsrMarkerElements(
-    target.querySelectorAll('link[data-webui-resource],style[data-webui-resource]'),
-    catalog, state, target,
-  );
-  return state;
-}
-
-function markResourceInstalled(
-  state: TargetStyleState,
-  id: string,
-  resource: ComponentStyleResource | undefined,
-  element?: Element,
-): void {
-  state.installed = addCompactId(state.installed, id);
-  const index = element && resource?.kind === 'link' ? state.documentLinks?.byId : undefined;
-  if (index) index.set(id, element as HTMLLinkElement);
-  const members = resource?.members;
-  if (!members) return;
-  for (let i = 0; i < members.length; i++) {
-    state.installed = addCompactId(state.installed, members[i]);
-    if (index) index.set(members[i], element as HTMLLinkElement);
-  }
-}
-
-function isMatchingResourceMarker(
-  candidate: Element,
-  resource: ComponentStyleResource,
-): boolean {
-  const strategy = candidate.getAttribute('data-webui-strategy');
-  if (strategy !== null && strategy !== resource.kind) return false;
-  return resource.kind === 'link'
-    ? candidate.localName === 'link'
-    : candidate.localName === 'style';
-}
-
-function scanSsrMarkerElements(
-  candidates: ArrayLike<Element>,
-  catalog: DocumentCatalog,
-  state: TargetStyleState,
-  target: StyleTarget,
-  direct?: Map<string, Element>,
-): void {
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i];
-    const id = candidate.getAttribute('data-webui-resource');
-    if (id === null) continue;
-    const resource = catalog.resources.get(id);
-    if (!resource || !isMatchingResourceMarker(candidate, resource)) continue;
-    if (resource.kind === 'style') {
-      if (resource.css === null) resolveInlineStyle(catalog, id, candidate.textContent ?? '');
-      candidate.removeAttribute('data-ws-style');
-    }
-    if (resource.kind !== 'module') markResourceInstalled(state, id, resource, candidate);
-    if (direct) {
-      if (!direct.has(id)) direct.set(id, candidate);
-    } else if (lazySsrHook) {
-      lazySsrHook(candidate, target, state);
-      // Moving a direct child out of a live HTMLCollection shifts remaining indices.
-      if (candidates[i] !== candidate) i--;
-    }
-    if (!direct && resource.kind === 'module') {
-      const modules = state.moduleElements ??= new Map();
-      if (!modules.has(id)) modules.set(id, candidate);
+/** Ensure the shared component style runtime and global registration bridge are active. */
+export function activateSharedStyleRuntime(): ComponentStyleRuntime {
+  ensureStyleCatalogBridge();
+  installComponentStyleRuntime(sharedStyleRuntime);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.__webuiRegisterComponentStyles = registerStyleBridge;
+    if (window.__webui?.componentStyles) {
+      registerComponentStyleCatalog(window.__webui.componentStyles);
     }
   }
+  return sharedStyleRuntime;
 }
 
-/**
- * Claim compiler-emitted SSR styles before installing a component closure.
- *
- * The first call scans the complete CSS tree so definition order cannot make a
- * descendant install ahead of an active route root. Streaming route markers
- * arrive later, so their generated `<webui-route>` parent is rescanned when
- * that route host activates.
- */
-function claimSsrComponentStyles(
-  source: Element,
-  target: StyleTarget,
-  catalog: DocumentCatalog,
-  flags: number,
-): TargetStyleState {
-  const lateScan = (flags & COMPONENT_LAZY_OWNER) !== 0 && targetStates.has(target)
-    ? lazySsrHook : undefined;
-  const state = targetStyleState(target, catalog, (flags & COMPONENT_ROOT_FRESH) !== 0);
-  const route = source.parentElement;
-  if (route?.localName === 'webui-route') {
-    scanSsrMarkerElements(route.children, catalog, state, target);
-  }
-  lateScan?.(source, target, state, catalog);
-  return state;
+/** Additively enable Light or Shadow+Light Link stylesheet handling. */
+export function enableLinkStyleEngine(
+  prepareLinks: NonNullable<typeof prepareLinkStyles>,
+  shadowOps?: ShadowLinkOps,
+  checkAuthor?: typeof templateMayContainAuthorStyles,
+): ComponentStyleRuntime {
+  opLink = true;
+  if (shadowOps) opShadow = shadowOps;
+  if (checkAuthor) checkAuthorStyles = checkAuthor;
+  // Shadow Link preloader takes precedence if both light and shadow are composed.
+  if (shadowOps || !prepareLinkStyles) prepareLinkStyles = prepareLinks;
+  return activateSharedStyleRuntime();
 }
 
-function markerScope(target: StyleTarget): Element | ShadowRoot {
-  return isDocument(target) ? target.head : target;
+/** Additively enable inline `<style>` harvesting and shared-sheet promotion. */
+export function enableInlineStyleEngine(ops: InlineStyleOps): ComponentStyleRuntime {
+  opStyle = ops;
+  return activateSharedStyleRuntime();
 }
 
-/**
- * Anchor elements for the resources already present in a CSS tree.
- *
- * `installElements` uses these to insert new resources in closure order without
- * re-searching the tree per resource. The result is cached and kept current by
- * {@link installElements}, because otherwise every closure install re-reads
- * `data-webui-resource` from every element in a head that we ourselves keep
- * growing — quadratic in the number of installed resources.
- */
-function directResourceMarkers(
-  target: StyleTarget,
-  state: TargetStyleState,
-  catalog: DocumentCatalog,
-): Map<string, Element> | undefined {
-  const scope = markerScope(target);
-  const cached = state.markers;
-  if (cached && cached.count === scope.childElementCount) {
-    return cached.markers.size > 0 ? cached.markers : undefined;
-  }
-  if (!isDocument(target) && scope.childElementCount === 0) {
-    // A fresh client root has nothing to anchor, and its template content
-    // invalidates any count cached now, so keep no per-root cache.
-    state.markers = undefined;
-    return undefined;
-  }
-  const candidates = scope.children;
-  const markers = new Map<string, Element>();
-  scanSsrMarkerElements(candidates, catalog, state, target, markers);
-  state.markers = { count: candidates.length, markers };
-  return markers.size > 0 ? markers : undefined;
-}
-
-function insertMarker<T extends Element>(parent: ParentNode, node: T, id: string, kind: string, before: Element | null): T {
-  node.setAttribute('data-webui-resource', id);
-  node.setAttribute('data-webui-strategy', kind);
-  parent.insertBefore(node, before);
-  return node;
-}
-
-function appendLinkResource(
-  owner: Document,
-  parent: ParentNode,
-  id: string,
-  href: string,
-  before: Element | null,
-  staged = false,
-): HTMLLinkElement {
-  const link = owner.createElement('link');
-  link.rel = 'stylesheet';
-  link.href = href;
-  if (staged) link.media = 'not all';
-  return insertMarker(parent, link, id, 'link', before);
-}
-
-/**
- * Scan element subtrees for SSR `<style data-webui-resource>` elements and
- * populate pending `css: null` catalog entries. Roots are popped in LIFO
- * order, so `[body, head]` scans `<head>` first and stops early when `target`
- * resolves without traversing `<body>`.
- */
-export function harvestInlineStyles(
-  roots: Document | ArrayLike<Node | null>,
-  catalog: DocumentCatalog,
-  target?: { css: string | null },
-): void {
-  if (!catalog.pendingInline) return;
-  const list = isDocument(roots as StyleTarget)
-    ? [(roots as Document).body, (roots as Document).head]
-    : roots as ArrayLike<Node | null>;
-  const stack: ParentNode[] = [];
-  for (let i = 0; i < list.length; i++) {
-    const r = list[i];
-    if (r?.nodeType === 1) stack.push(r as Element);
-  }
-  for (
-    let node: ParentNode | undefined;
-    catalog.pendingInline && (!target || target.css === null) && (node = stack.pop());
-  ) {
-    const el = node as Element;
-    if (el.localName === 'style') {
-      const id = el.getAttribute('data-webui-resource');
-      if (id !== null && el.getAttribute('data-webui-strategy') === 'style') {
-        resolveInlineStyle(catalog, id, el.textContent ?? '');
-      }
-    } else {
-      for (let c = node.firstElementChild; c; c = c.nextElementSibling) stack.push(c);
-      if (el.shadowRoot) stack.push(el.shadowRoot);
-    }
-  }
-}
-
-/**
- * Capture any unresolved inline SSR `<style>` sources inside a subtree before
- * conditional/repeat, route, or reconnect teardown removes it from the document.
- */
-export function captureInlineStylesBeforeRemove(nodes: ArrayLike<Node>): void {
-  const first = nodes[0];
-  if (!first || first.isConnected === false) return;
-  const catalog = existingCatalogFor(owningDocument(first as StyleTarget));
-  if (catalog) harvestInlineStyles(nodes, catalog);
+/** Additively enable CSS Modules (`--css module`) import-map loading and adoption. */
+export function enableModuleStyleEngine(op: ModuleStyleOp): ComponentStyleRuntime {
+  opMod = op;
+  return activateSharedStyleRuntime();
 }
 
 /** Validate and publish definitions and ordered closures for one owning Document. */
 export function registerComponentStyles(value: unknown, document?: Document): void {
-  setInlineStyleHarvester(harvestInlineStyles);
   registerComponentStyleCatalog(value, document);
-}
-
-function resolveStyleCss(
-  catalog: DocumentCatalog,
-  id: string,
-  resource: Extract<ComponentStyleResource, { kind: 'style' }>,
-  owner: Document,
-): string {
-  if (resource.css === null) {
-    harvestInlineStyles(owner, catalog, resource);
-    if (resource.pending !== undefined) resolveInlineStyle(catalog, id, resource.pending);
-  }
-  return resource.css ?? fail(`Missing component style resource "${id}".`);
-}
-
-function createNonced<K extends 'style' | 'script'>(
-  owner: Document,
-  tag: K,
-): HTMLElementTagNameMap[K] {
-  const el = owner.createElement(tag);
-  const nonce = readNonce(owner);
-  if (nonce) el.nonce = nonce;
-  return el;
-}
-
-/** Promote an inline style resource once into a per-Document shared CSSStyleSheet. */
-function promoteInlineStyle(
-  catalog: DocumentCatalog,
-  id: string,
-  resource: Extract<ComponentStyleResource, { kind: 'style' }>,
-  owner: Document,
-  flags: number,
-): CSSStyleSheet | undefined {
-  if (flags & (COMPONENT_LINKS_EAGER | COMPONENT_LAZY_OWNER)) return;
-  if (resource.sheet !== undefined) return resource.sheet || undefined;
-  if (!supportsConstructableStylesheets()) return;
-  const css = resolveStyleCss(catalog, id, resource, owner);
-  if (!/@(?:import\b|[a-z]*\\)/i.test(css)) {
-    try {
-      const sheet = new ((owner.defaultView as typeof globalThis | null)?.CSSStyleSheet ?? CSSStyleSheet)();
-      sheet.replaceSync(css);
-      return (resource.sheet = sheet);
-    } catch {
-      // Fall through to mark unpromotable and keep the <style> fallback.
-    }
-  }
-  resource.sheet = false;
 }
 
 function appendResource(
   target: StyleTarget,
   catalog: DocumentCatalog,
   id: string,
-  resource: Exclude<ComponentStyleResource, { kind: 'module' }>,
+  resource: ComponentStyleResource,
   before: Element | null = null,
   staged = false,
-): Element {
-  const document = owningDocument(target);
-  const parent = markerScope(target);
-  if (resource.kind === 'link') {
-    return appendLinkResource(document, parent, id, resolveAsset(resource.href, document, resource), before, staged);
+): Element | undefined {
+  if (opLink && resource.kind === 'link') {
+    const document = owningDocument(target);
+    return appendLinkResource(document, markerScope(target), id, resolveAsset(resource.href, document, resource), before, staged);
   }
-  const style = createNonced(document, 'style');
-  style.textContent = resolveStyleCss(catalog, id, resource, document);
-  return insertMarker(parent, style, id, 'style', before);
-}
-
-/** Install the import map for a specifier not already seeded by SSR. */
-function installModuleImportMap(
-  owner: Document,
-  specifier: string,
-  css: string,
-): void {
-  const script = createNonced(owner, 'script');
-  script.type = 'importmap';
-  setImportMapContent(script, specifier, css, owner.defaultView);
-  owner.head.appendChild(script);
-}
-
-function loadModule(
-  target: StyleTarget,
-  resource: { specifier: string; css: string },
-): Promise<CSSStyleSheet> {
-  const owner = owningDocument(target);
-  const { specifier, css } = resource;
-  let loads = moduleLoadsByDocument.get(owner);
-  if (!loads) {
-    loads = new Map();
-    for (const name of styleGlobal(owner)?.styles ?? []) loads.set(name, undefined);
-    moduleLoadsByDocument.set(owner, loads);
-  }
-  const existing = loads.get(specifier);
-  if (existing) return existing;
-
-  if (!loads.has(specifier)) {
-    installModuleImportMap(owner, specifier, css);
-    loads.set(specifier, undefined);
-  }
-
-  const promise = loadCssModule(specifier)
-    .then((module: CssModule) => module.default);
-  loads.set(specifier, promise);
-  void promise.catch(() => {
-    if (loads.get(specifier) === promise) loads.set(specifier, undefined);
-  });
-  return promise;
-}
-
-function markClosureComplete(state: TargetStyleState, rootId: string): void {
-  state.completed = addCompactId(state.completed, rootId);
-}
-
-/**
- * Warn when a closure asks for an order the tree has already contradicted.
- *
- * Resources are installed once and shared, so the first closure to run fixes
- * their relative order. A later closure that wants the opposite order gets
- * silently ignored — its rules cascade the wrong way with no signal. Detect it
- * by checking that every anchor we found still appears in closure order.
- */
-function warnOnContradictoryOrder(
-  rootId: string,
-  closure: readonly string[],
-  markers: Map<string, Element>,
-): void {
-  let previousId: string | undefined;
-  let previous: Element | undefined;
-  for (let i = 0; i < closure.length; i++) {
-    const marker = markers.get(closure[i]);
-    if (!marker) continue;
-    if (
-      previous &&
-      typeof previous.compareDocumentPosition === 'function' &&
-      // Bit 4 is DOCUMENT_POSITION_FOLLOWING: `marker` comes after `previous`,
-      // which is what closure order requires.
-      (previous.compareDocumentPosition(marker) & 4) === 0
-    ) {
-      console.warn(
-        `[WebUI] Closure "${rootId}" wants "${previousId}" before "${closure[i]}", but they are already installed in the opposite order. The first closure to install decides, so these rules cascade against this closure's intent.`,
-      );
-      return;
-    }
-    previousId = closure[i];
-    previous = marker;
-  }
-}
-
-function installElements(
-  target: StyleTarget,
-  catalog: DocumentCatalog,
-  closure: readonly string[],
-  state: TargetStyleState,
-  markers: Map<string, Element> | undefined,
-  rootId?: string,
-  // Mounts collect inserted links; route preparation stages only native links, non-applying.
-  linkElements?: HTMLLinkElement[],
-): void {
-  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && markers) {
-    warnOnContradictoryOrder(rootId ?? 'route', closure, markers);
-  }
-  // Insert each missing run before its next direct anchor, in source order.
-  const scope = markerScope(target);
-  const count = closure.length;
-  const cached = state.markers;
-  let start = 0;
-  for (let end = markers ? 0 : count; end <= count; end++) {
-    let anchor: Element | undefined;
-    if (markers && end < count) {
-      const id = closure[end];
-      anchor = markers.get(id) ?? state.documentLinks?.byId.get(id);
-      if (anchor?.parentNode !== scope) continue;
-    }
-    for (; start < end; start++) {
-      const id = closure[start];
-      if (hasCompactId(state.installed, id)) continue;
-      const resource = catalog.resources.get(id);
-      if (!resource || resource.kind === 'module' || (!linkElements && resource.kind !== 'link')) continue;
-      const element = appendResource(target, catalog, id, resource, anchor, !linkElements);
-      if (cached) {
-        cached.count++;
-        cached.markers.set(id, element);
-      }
-      if (resource.kind === 'link') linkElements?.push(element as HTMLLinkElement);
-      markResourceInstalled(state, id, resource, element);
-    }
-    start = end + 1;
-  }
-}
-
-/** Open the normal document installer for a routed Link build. */
-export function documentLinks(doc: Document, refresh = false): DocumentLinks {
-  const catalog = catalogFor(doc);
-  const state = targetStyleState(doc, catalog);
-  if (!state.documentLinks || refresh) {
-    // A native marker may predate its catalog definition, even at the same head child count.
-    const scope = state.documentLinks ? doc.head : doc;
-    state.documentLinks ??= linkSource(doc, state, catalog);
-    scanSsrMarkerElements(scope.querySelectorAll('link[data-webui-resource]'), catalog, state, doc);
-  }
-  return state.documentLinks;
-}
-
-function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCatalog): DocumentLinks {
-  const uses = new WeakMap<Node, Set<string>>();
-  return {
-    catalog, byId: new Map(), uses,
-    record(host, ids, owner) {
-      if (!host || !ids.length) return;
-      owner ??= host.closest('webui-route') ?? doc;
-      const current = uses.get(owner);
-      if (current) for (const id of ids) current.add(id);
-      else uses.set(owner, new Set(ids));
-    },
-    install(ids) {
-      installElements(doc, catalog, ids, state, directResourceMarkers(doc, state, catalog));
-    },
-  };
+  return opStyle && resource.kind === 'style' && !staged
+    ? opStyle[0](target, catalog, id, resource, before)
+    : undefined;
 }
 
 /**
  * Adopt shared sheets for every Link or inline Style resource a ShadowRoot
  * closure still needs.
- *
- * For Link resources, applies only when earlier roots mounted all of them and
- * each shared sheet exists or can be promoted from a loaded link. For Style
- * resources, promotes each resource once per Document via `CSSStyleSheet` and
- * adopts the shared sheets in closure order. Any unpromotable resource falls
- * back cleanly to the native element install path.
  */
 function adoptPromotedClosure(
   target: ShadowRoot,
@@ -691,17 +209,15 @@ function adoptPromotedClosure(
   let covered: Set<string> | undefined;
   for (let i = 0; i < closure.length; i++) {
     const id = closure[i];
-    if (hasCompactId(state.installed, id) || covered?.has(id)) continue;
+    if (hasCompactId(state.i, id) || covered?.has(id)) continue;
     const resource = catalog.resources.get(id);
     if (!resource || resource.kind === 'module') continue;
     const sheet = resource.kind === 'link'
-      ? promotedComponentLinkSheet(owner, resolveAsset(resource.href, owner, resource))
-      : promoteInlineStyle(catalog, id, resource, owner, flags);
+      ? opShadow?.[2](owner, resolveAsset(resource.href, owner, resource))
+      : opStyle?.[1](catalog, id, resource, owner, flags);
     if (!sheet) return false;
     (sheets ??= []).push(sheet);
     (ids ??= []).push(id);
-    // Mirror element installation: a bundle's members count as installed for
-    // the rest of this closure.
     const members = resource.members;
     if (!members) continue;
     covered ??= new Set();
@@ -714,84 +230,80 @@ function adoptPromotedClosure(
   return true;
 }
 
-function commitModules(
+type LazyStyleFinalizer = (
+  rootId: string,
   target: StyleTarget,
-  ids: readonly string[],
-  sheets: readonly CSSStyleSheet[],
-  styleState: TargetStyleState,
-): void {
-  const state = styleState.moduleOrder!;
-  const ordered: CSSStyleSheet[] = [];
-  for (const [id, current] of state) {
-    const idx = ids.indexOf(id);
-    const sheet = idx >= 0 && idx < sheets.length ? sheets[idx] : current;
-    if (sheet && !ordered.includes(sheet)) ordered.push(sheet);
+  catalog: DocumentCatalog,
+  closure: readonly string[],
+  state: TargetStyleState,
+  host: HTMLElement,
+  linkElements?: HTMLLinkElement[],
+) => Promise<void> | undefined;
+
+function finalizeLazyStyles(
+  rootId: string,
+  target: StyleTarget,
+  catalog: DocumentCatalog,
+  closure: readonly string[],
+  state: TargetStyleState,
+  host: HTMLElement,
+  waitLinks: LazyLinkWaiter,
+  linkElements?: HTMLLinkElement[],
+): Promise<void> | undefined {
+  let markers: Map<string, Element> | undefined;
+  let links: HTMLLinkElement[] | undefined;
+  let idByLink: Map<HTMLLinkElement, string> | undefined;
+  for (const id of closure) {
+    const resource = catalog.resources.get(id);
+    if (resource?.kind !== 'link') continue;
+    const link = (markers ??= directResourceMarkers(target, state, catalog))
+      ?.get(id) as HTMLLinkElement | undefined;
+    if (!link || link.disabled || link.sheet) continue;
+    (links ??= []).push(link);
+    (idByLink ??= new Map()).set(link, id);
   }
-  if (
-    ordered.length &&
-    !adoptPreparedSheets(target, ordered, COMPONENT_LINKS_APPEND | COMPONENT_LINKS_STRICT)
-  ) {
-    fail('Failed to adopt component module stylesheets.');
-  }
-  const catalog = catalogFor(owningDocument(target));
-  const markers = styleState.moduleElements;
-  for (let i = 0; i < sheets.length; i++) {
-    const id = ids[i];
-    state.set(id, sheets[i]);
-    markResourceInstalled(styleState, id, catalog.resources.get(id));
-    // Drop the element reference with the node so an adopted fallback does not
-    // stay reachable for the lifetime of the CSS tree.
-    const marker = markers?.get(id);
-    if (marker) {
-      marker.remove();
-      markers?.delete(id);
+  const done = (): void => {
+    if (!isDocument(target) && linkElements?.length) {
+      opShadow?.[3](host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
     }
+    markClosureComplete(state, rootId);
+  };
+  if (!links) {
+    done();
+    return undefined;
   }
-  if (markers?.size === 0) styleState.moduleElements = undefined;
+  return waitLinks(links, (link) => {
+    link.remove();
+    const index = state.dl?.byId;
+    if (index) for (const [key, element] of index) if (element === link) index.delete(key);
+    state.m = state.c = undefined;
+    const id = idByLink!.get(link)!;
+    const installed = state.i;
+    if (typeof installed === 'string') state.i = undefined;
+    else if (installed) {
+      installed.delete(id);
+      catalog.resources.get(id)?.members?.forEach(m => installed.delete(m));
+    }
+  }, done);
 }
 
-async function finishModuleLoads(
-  target: StyleTarget,
-  rootId: string | undefined,
-  ids: readonly string[],
-  loads: readonly Promise<CSSStyleSheet>[],
-  styleState: TargetStyleState,
+function defaultWaitLazyLinks(
+  links: readonly HTMLLinkElement[],
+  onError: (link: HTMLLinkElement) => void,
+  done: () => void,
 ): Promise<void> {
-  const sheets: CSSStyleSheet[] = [];
-  try {
-    // Loads are already in flight; awaiting them in closure order preserves
-    // the successful prefix when a later resource rejects.
-    for (let i = 0; i < loads.length; i++) {
-      sheets.push(await loads[i]);
-    }
-  } finally {
-    if (sheets.length > 0) {
-      commitModules(target, ids, sheets, styleState);
-    }
-  }
-  if (rootId !== undefined) markClosureComplete(styleState, rootId);
+  return Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
+    const settled: EventListener = event => {
+      listenLink(link, settled, true);
+      if (event.type === 'load') return resolve();
+      onError(link);
+      reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
+    };
+    listenLink(link, settled);
+  }))).then(done);
 }
 
-/**
- * Install one root's ordered style closure into a Document or ShadowRoot.
- *
- * Link and Style resources complete synchronously and return undefined. Module
- * resources return a promise that rejects on import failure; failed pending
- * entries are removed for retry.
- *
- * For a ShadowRoot with a `host`, Link resources an earlier root already
- * mounted are shared as constructable sheets instead of per-root links.
- *
- * Failure policy — the two outcomes are deliberately different:
- *
- * - **An unknown `rootId` returns quietly.** A component with no CSS has no
- *   closure at all, and every mounting host calls this unconditionally, so a
- *   missing closure is the normal "nothing to install" answer, not an error.
- * - **A known closure naming an unknown resource throws.** The compiler emits
- *   closures and resources together, so a closure that references an ID the
- *   catalog does not define means the payload was truncated or mismatched.
- *   Rendering on would leave the component visibly unstyled with no signal.
- */
+/** Install one root's ordered style closure into a Document or ShadowRoot. */
 export function installComponentStyles(
   rootId: string,
   target: StyleTarget,
@@ -819,55 +331,8 @@ export function installLazyComponentStyles(
   target: StyleTarget,
   host: HTMLElement,
 ): Promise<void> | undefined {
-  return installStyles(rootId, target, host, 0, false, finishLazyStyles);
-}
-
-function finishLazyStyles(
-  rootId: string,
-  target: StyleTarget,
-  catalog: DocumentCatalog,
-  closure: readonly string[],
-  state: TargetStyleState,
-  host: HTMLElement,
-  linkElements?: HTMLLinkElement[],
-): Promise<void> | undefined {
-  let markers: Map<string, Element> | undefined;
-  let pending: Promise<void>[] | undefined;
-  for (const id of closure) {
-    const resource = catalog.resources.get(id);
-    if (resource?.kind !== 'link') continue;
-    const link = (markers ??= directResourceMarkers(target, state, catalog))
-      ?.get(id) as HTMLLinkElement | undefined;
-    if (!link || link.disabled || link.sheet) continue;
-    (pending ??= []).push(new Promise<void>((resolve, reject) => {
-      const settled: EventListener = event => {
-        listenLink(link, settled, true);
-        if (event.type === 'load') return resolve();
-        link.remove();
-        const index = state.documentLinks?.byId;
-        if (index) {
-          for (const [key, element] of index) if (element === link) index.delete(key);
-        }
-        state.markers = state.completed = undefined;
-        const installed = state.installed;
-        if (typeof installed === 'string') {
-          state.installed = undefined;
-        } else if (installed) {
-          installed.delete(id);
-          resource.members?.forEach(m => installed.delete(m));
-        }
-        reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
-      };
-      listenLink(link, settled);
-    }));
-  }
-  const finish = (): void => {
-    if (!isDocument(target) && linkElements?.length) {
-      installComponentLinkStyles(host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
-    }
-    markClosureComplete(state, rootId);
-  };
-  return pending ? Promise.all(pending).then(finish) : (finish(), undefined);
+  return installStyles(rootId, target, host, 0, false, (r, t, c, cl, s, h, els) =>
+    finalizeLazyStyles(r, t, c, cl, s, h, defaultWaitLazyLinks, els));
 }
 
 /** Install the only resource in a fresh ShadowRoot, avoiding a record when possible. */
@@ -881,17 +346,17 @@ function tryInstallFreshStyle(
   catalog: DocumentCatalog,
 ): boolean {
   let unsettledLink: HTMLLinkElement | undefined;
-  if (resource.kind === 'style') {
-    const sheet = promoteInlineStyle(catalog, id, resource, target.ownerDocument, flags);
+  if (opStyle && resource.kind === 'style') {
+    const sheet = opStyle[1](catalog, id, resource, target.ownerDocument, flags);
     if (!sheet || !adoptPreparedSheets(target, [sheet], flags)) {
       appendResource(target, catalog, id, resource);
     }
-  } else if (resource.kind === 'link' && !resource.members) {
+  } else if (opShadow && resource.kind === 'link' && !resource.members) {
     const owner = target.ownerDocument;
     const href = resolveAsset(resource.href, owner, resource);
-    if (!isNativeOnlyComponentLink(owner, href)) return false;
+    if (!opShadow[0](owner, href)) return false;
     const link = appendLinkResource(owner, target, id, href, null);
-    if (!isSettledNativeComponentLink(link, href)) unsettledLink = link;
+    if (!opShadow[1](link, href)) unsettledLink = link;
   } else {
     return false;
   }
@@ -900,9 +365,8 @@ function tryInstallFreshStyle(
   } else {
     const state: TargetStyleState = {};
     markResourceInstalled(state, id, resource);
-    // The guard can call author code. Publish the installed resource first.
     targetStates.set(target, state);
-    if (unsettledLink) installComponentLinkStyles(host, target, [unsettledLink], flags);
+    if (unsettledLink) opShadow?.[3](host, target, [unsettledLink], flags);
     markClosureComplete(state, rootId);
   }
   return true;
@@ -934,28 +398,25 @@ function installStyles(
   // An empty own closure can still need SSR Module resources from its CSS tree.
   if (!closure || (mounting && closure.length === 0 && catalog.resources.size === 0)) return undefined;
   const state = claimed ?? targetStyleState(target, catalog);
-  if (hasCompactId(state.completed, rootId)) {
-    state.documentLinks?.record(host, closure);
+  if (hasCompactId(state.c, rootId)) {
+    state.dl?.record(host, closure);
     return undefined;
   }
 
   let hasElementWork = false;
   let modules: Set<string> | undefined;
-  if (state.moduleElements) {
-    for (const id of state.moduleElements.keys()) {
-      if (!hasCompactId(state.installed, id)) (modules ??= new Set()).add(id);
+  if (state.me) {
+    for (const id of state.me.keys()) {
+      if (!hasCompactId(state.i, id)) (modules ??= new Set()).add(id);
     }
   }
   for (let i = 0; i < closure.length; i++) {
     const id = closure[i];
-    if (hasCompactId(state.installed, id)) continue;
+    if (hasCompactId(state.i, id)) continue;
     const resource = catalog.resources.get(id);
     if (!resource) fail(`Missing component style resource "${id}" for closure "${rootId}".`);
-    if (resource.kind === 'module') {
-      (modules ??= new Set()).add(id);
-    } else {
-      hasElementWork = true;
-    }
+    if (resource.kind === 'module') (modules ??= new Set()).add(id);
+    else hasElementWork = true;
   }
 
   let linkElements: HTMLLinkElement[] | undefined;
@@ -964,47 +425,32 @@ function installStyles(
       ? undefined
       : directResourceMarkers(target, state, catalog);
     const isShadowMount = !onLazy && host !== undefined && !isDocument(target);
-    // Existing markers anchor native insertion order, so only an unmarked
-    // root may replace its links with shared sheets.
     const adopted =
       isShadowMount &&
       markers === undefined &&
       adoptPromotedClosure(target, catalog, closure, state, flags);
     if (!adopted) {
       linkElements = [];
-      const linkStartedAt = performanceNow();
-      installElements(
+      const linkStartedAt = opShadow ? performanceNow() : 0;
+      installOrderedElements(
         target,
         catalog,
         closure,
         state,
         markers,
+        appendResource,
         rootId,
         linkElements,
       );
-      if (isShadowMount) {
-        installComponentLinkStyles(host, target, linkElements, flags, linkStartedAt);
-      }
+      if (isShadowMount) opShadow?.[3](host, target, linkElements, flags, linkStartedAt);
     }
   }
 
-  state.documentLinks?.record(host, closure);
+  state.dl?.record(host, closure);
 
-  let ready: Promise<void> | undefined;
-  if (modules) {
-    const order = state.moduleOrder ??= new Map();
-    const ids: string[] = [];
-    const loads: Promise<CSSStyleSheet>[] = [];
-    for (const id of modules) {
-      const resource = catalog.resources.get(id);
-      if (resource?.kind === 'module') {
-        if (!order.has(id)) order.set(id, undefined);
-        ids.push(id);
-        loads.push(loadModule(target, resource));
-      }
-    }
-    ready = finishModuleLoads(target, onLazy ? undefined : rootId, ids, loads, state);
-  }
+  const ready = modules && opMod
+    ? opMod(target, catalog, modules, onLazy ? undefined : rootId, state)
+    : undefined;
   if (onLazy) {
     const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!, linkElements);
     return ready ? ready.then(finish) : finish();

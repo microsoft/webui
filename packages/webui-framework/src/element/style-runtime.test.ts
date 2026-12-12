@@ -37,7 +37,7 @@ test('registered CSS fails explicitly when only the core entry was loaded', () =
 
   assert.throws(
     () => requireComponentStyleRuntime('styled-card', { v: 8, h: '<p></p>' }, owner),
-    /Call startRuntime\(\) before mounting styled <styled-card>/,
+    /Pass \{ styles \} to startRuntime\(\) before mounting styled <styled-card>/,
   );
 });
 
@@ -48,7 +48,7 @@ test('template-owned links also require the stylesheet runtime', () => {
   ] satisfies TemplateMeta[]) {
     assert.throws(
       () => requireComponentStyleRuntime('linked-card', meta, ownerDocument()),
-      /Call startRuntime\(\) before mounting styled <linked-card>/,
+      /Pass \{ styles \} to startRuntime\(\) before mounting styled <linked-card>/,
     );
   }
 });

@@ -25,10 +25,11 @@ function entry(mode, interactive = false) {
   return `
 import { collectTemplates } from ${source('template-cache-entry.ts')};
 import { startRuntime } from ${source('runtime.ts')};
+import { renderCompletion } from ${source('render-completion-entry.ts')};
 import { WebUIElement, observable } from ${source('index.ts')};
-${interactive ? `import ${source('styles-entry.ts')};` : ''}
+${interactive ? `import { linkStyles } from ${source('styles/link.ts')};` : ''}
 ${mode === 'lazy' ? `import ${source('lazy-entry.ts')};` : ''}
-startRuntime();
+startRuntime({ ${interactive ? 'styles: linkStyles, ' : ''}renderCompletion });
 async function fetchState() {
   const response = await fetch(new URL('state', document.baseURI));
   if (!response.ok) throw new Error('State request failed');

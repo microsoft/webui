@@ -80,6 +80,7 @@ fn supplied_v1_proof_takes_precedence_over_source_projection() -> Result<()> {
                 outputs: vec!["dist/index.js".into()],
                 hydration_keys: vec!["online".into()],
                 navigation_keys: vec!["online".into()],
+                ..Default::default()
             },
         )]),
         entry_closures: BTreeMap::new(),

@@ -60,6 +60,9 @@ test('startup installs styles before early declarations and waits for missing me
   try {
     const { WebUIElement } = await import('./index.js');
     const { startRuntime } = await import('./runtime.js');
+    const { linkStyles } = await import('./styles/link.js');
+    const { inlineStyles } = await import('./styles/style.js');
+    const { staticHosts } = await import('./static-hosts.js');
     const {
       registerTemplateData,
       releaseSSRBootstrapState,
@@ -82,15 +85,12 @@ test('startup installs styles before early declarations and waits for missing me
     assert.equal(componentStyleRuntime, undefined, 'pure imports do not install styles');
     assert.equal(Object.hasOwn(window, '__webuiRegisterComponentStyles'), false);
     window.addEventListener('webui:hydration-complete', () => completedAt.push(constructors.size));
-    startRuntime();
+    startRuntime({ styles: [linkStyles, inlineStyles], staticHosts });
     const installedStyles = componentStyleRuntime;
     const registerStyles = window.__webuiRegisterComponentStyles;
     assert.equal(typeof registerStyles, 'function');
     assert.equal(typeof window.__webuiPrepareResources, 'function');
     assert.equal(typeof window.__webuiPreloadStyles, 'function');
-    await import('./styles-entry.js');
-    assert.equal(componentStyleRuntime, installedStyles, 'the compatibility import shares the default installer');
-    assert.equal(window.__webuiRegisterComponentStyles, registerStyles);
     assert.deepEqual(observedBootstrap, ['server', 'server'], 'queued roots retain the same initial SSR state');
     assert.deepEqual(completedAt, [2], 'startup completes only after the available declarations register');
     assert.equal(customElements.get('early-widget'), EarlyWidget);
@@ -106,7 +106,7 @@ test('startup installs styles before early declarations and waits for missing me
       'scheduled static-host installer retains bootstrap state until the deferred tick',
     );
     // Repeated startRuntime() before the deferred timer fires must not clear the pending hold.
-    startRuntime();
+    startRuntime({ styles: [linkStyles, inlineStyles], staticHosts });
     assert.deepEqual(
       staticBootstrapState(),
       { bootstrap: 'server' },
@@ -115,7 +115,7 @@ test('startup installs styles before early declarations and waits for missing me
     t.mock.timers.tick(0);
     assert.equal(staticBootstrapState(), undefined, 'static-host installer releases held bootstrap state');
     assert.equal(customElements.get('early-widget'), EarlyWidget, 'authored definitions win over static hosts');
-    startRuntime();
+    startRuntime({ styles: [linkStyles, inlineStyles], staticHosts });
     assert.equal(componentStyleRuntime, installedStyles, 'repeated startup shares one style runtime');
     assert.equal(window.__webuiRegisterComponentStyles, registerStyles, 'repeated startup does not allocate another bridge');
     window.__webui!.state = { leaked: true };

@@ -1,14 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::{
     build_protocol_inner, chunk_groups, component_assets, invalid_asset_base_option, lazy_defeats,
-    lazy_report, lazy_scripts, module_preload, projection, source_projection, validate_asset_base,
-    BuildOptions, BuildResult, BuildStats, ChunkGroup, ComponentAssetFile, GeneratedModule,
-    LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput, WebUIError,
+    lazy_report, lazy_scripts, module_preload, projection, runtime_features, source_projection,
+    validate_asset_base, BuildOptions, BuildResult, BuildStats, ChunkGroup, ComponentAssetFile,
+    GeneratedModule, LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput, WebUIError,
 };
 
 /// A compiled application retained while its generated modules are bundled.
@@ -22,6 +23,7 @@ pub struct PreparedBuild {
     lazy_pack_files: Vec<LazyPackFile>,
     lazy_scripts_module: Option<GeneratedModule>,
     chunk_groups: Vec<ChunkGroup>,
+    runtime_features: u32,
     duration: Duration,
 }
 
@@ -75,17 +77,45 @@ pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError>
         component_scripts: &raw.component_scripts,
         component_modules: &options.component_modules,
     });
+    let runtime_features = raw.runtime_features;
     Ok(PreparedBuild {
         options,
         raw,
         lazy_pack_files,
         lazy_scripts_module,
         chunk_groups,
+        runtime_features,
         duration: started.elapsed(),
     })
 }
 
 impl PreparedBuild {
+    /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
+    /// dead-code elimination in client bundlers.
+    #[must_use]
+    pub fn runtime_features(&self) -> u32 {
+        self.runtime_features
+    }
+
+    /// Compile-time bundler defines (`__WEBUI_FEATURES__`) derived from the
+    /// compiled protocol.
+    #[must_use]
+    pub fn runtime_defines(&self) -> BTreeMap<String, String> {
+        runtime_features::runtime_defines(self.runtime_features)
+    }
+
+    /// Compile-time bundler defines narrowed by bounded static inspection of
+    /// authored browser scripts under `source_dir`.
+    #[must_use]
+    pub fn runtime_defines_for_source(&self, source_dir: &Path) -> BTreeMap<String, String> {
+        let features = runtime_features::refine_runtime_features_for_source(
+            &self.raw.protocol,
+            self.runtime_features,
+            source_dir,
+        );
+        runtime_features::runtime_defines(features)
+    }
+
     /// Generated lazy behavior imports to write before bundling the client.
     #[must_use]
     pub fn lazy_scripts_module(&self) -> Option<&GeneratedModule> {
@@ -141,8 +171,18 @@ impl PreparedBuild {
         self.options
             .projection_manifests
             .extend(projection_manifests);
-        apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
+        let attr_properties =
+            apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
         finalize_hydration_reads(&mut self.raw);
+        // Prune always-serialized `@attr` keys AFTER `finalize_hydration_reads`
+        // so reactive read seeds retain the full authored `@attr` surface (e.g.
+        // an `@attr` toggling an `<if>` branch keeps that branch's template-only
+        // reads in initial state).
+        crate::attr_dedup::prune_always_reflected_attr_keys(
+            &mut self.raw.protocol,
+            &attr_properties,
+            &self.options.component_asset_roots,
+        );
         inherit_fragment_state(&mut self.raw);
         self.raw.protocol.asset_base = self.options.asset_base.unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
@@ -157,6 +197,7 @@ impl PreparedBuild {
                 self.raw.asset_metafile.as_ref(),
                 &self.lazy_pack_files,
                 &self.chunk_groups,
+                self.runtime_features,
             )?)
         } else {
             None
@@ -178,6 +219,7 @@ impl PreparedBuild {
             lazy_pack_files: self.lazy_pack_files,
             lazy_scripts_module: self.lazy_scripts_module,
             chunk_groups: self.chunk_groups,
+            runtime_features: self.runtime_features,
             component_templates: self.raw.component_templates,
             warnings: self.raw.warnings,
             stats,
@@ -189,18 +231,18 @@ fn apply_projection(
     raw: &mut RawBuildOutput,
     options: &BuildOptions,
     lazy_pack_files: &[LazyPackFile],
-) -> Result<(), WebUIError> {
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, WebUIError> {
     if options.plugin != Some(Plugin::WebUI) {
         return if options.projection_manifests.is_empty() {
-            Ok(())
+            Ok(BTreeMap::new())
         } else {
             Err(projection::incompatible_plugin_error())
         };
     }
     raw.protocol.initial_state_strategy = webui_protocol::InitialStateStrategy::Components as i32;
     let Some(merged) = projection::load_and_merge(&options.projection_manifests)? else {
-        source_projection::apply(raw, options);
-        return Ok(());
+        let attr_properties = source_projection::apply(raw, options);
+        return Ok(attr_properties);
     };
     let scripted_tags: Vec<&str> = raw
         .component_templates
@@ -211,6 +253,7 @@ fn apply_projection(
         .map(|artifact| artifact.tag_name.as_str())
         .collect();
     projection::validate_coverage(&merged.components, &scripted_tags)?;
+    let mut attr_properties = BTreeMap::new();
     for artifact in &raw.component_templates {
         if !artifact.is_scripted {
             continue;
@@ -226,6 +269,9 @@ fn apply_projection(
         component.navigation_mode = Some(webui_protocol::StateProjectionMode::Keys as i32);
         component.navigation_keys =
             projection::union_keys(&entry.navigation_keys, &artifact.template_roots);
+        if !entry.attr_properties.is_empty() {
+            attr_properties.insert(artifact.tag_name.clone(), entry.attr_properties.clone());
+        }
     }
     let mut preloads = module_preload::resolve(&merged.entry_closures, &raw.module_entry_srcs);
     raw.protocol.module_preloads = preloads.hrefs;
@@ -240,7 +286,7 @@ fn apply_projection(
         },
         &mut raw.warnings,
     );
-    Ok(())
+    Ok(attr_properties)
 }
 
 fn finalize_hydration_reads(raw: &mut RawBuildOutput) {

@@ -9,22 +9,29 @@ import {
   setInlineStyleHarvester,
 } from './style-catalog.js';
 import {
-  captureInlineStylesBeforeRemove,
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
   COMPONENT_LAZY_OWNER,
   documentLinks,
   enableLazyComponentStyles,
-  harvestInlineStyles,
   installComponentStyles,
   installMountedComponentStyles,
   installLazyComponentStyles,
   registerComponentStyles,
-  setCssModuleLoaderForTests,
   type ComponentStyles,
 } from './styles.js';
+import { installLinkStylesRuntime } from './link-only-styles.js';
+import {
+  captureInlineStylesBeforeRemove,
+  harvestInlineStyles,
+  installInlineStylesRuntime,
+} from './inline-styles.js';
+import { installModuleStylesRuntime, setCssModuleLoaderForTests } from './module-styles.js';
 import { setLinkGuardHook } from './link-styles.js';
 
+installLinkStylesRuntime();
+installInlineStylesRuntime();
+installModuleStylesRuntime();
 enableLazyComponentStyles();
 
 test('resource equality shares member comparison without conflating absent and empty members', () => {

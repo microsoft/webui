@@ -2,10 +2,13 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { inlineStyles } from '../../../src/styles/style.js';
+import { moduleStyles } from '../../../src/styles/module.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { registerComponentStyles } from '../../../src/element/style-catalog.js';
 import type { TemplateInstance } from '../../../src/element/types.js';
 import { TEMPLATE_META_VERSION, type TemplateBlockMeta } from '../../../src/template-types.js';
-import '../../../src/styles-entry.js';
 import {
   WebUIElement,
   attr,
@@ -14,7 +17,7 @@ import {
   type TemplateMeta,
 } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], renderCompletion });
 
 const templates: Record<string, TemplateMeta> = {
   'test-runtime-life': {

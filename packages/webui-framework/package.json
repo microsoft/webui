@@ -7,14 +7,12 @@
   "type": "module",
   "sideEffects": [
     "./tests/**",
-    "./dist/styles-entry.js",
     "./dist/lazy-entry.js",
     "./dist/template-cache-entry.js",
     "./dist/streaming-entry.js",
     "./dist/streaming-coordinator.js",
     "./dist/streaming-deferred.js",
     "./dist/lazy-hydration-entry.js",
-    "./src/styles-entry.ts",
     "./src/lazy-entry.ts",
     "./src/template-cache-entry.ts",
     "./src/streaming-entry.ts",
@@ -51,16 +49,52 @@
         "default": "./dist/runtime.js"
       }
     },
+    "./static-hosts.js": {
+      "import": {
+        "types": "./dist/static-hosts.d.ts",
+        "default": "./dist/static-hosts.js"
+      }
+    },
+    "./render-completion.js": {
+      "import": {
+        "types": "./dist/render-completion-entry.d.ts",
+        "default": "./dist/render-completion-entry.js"
+      }
+    },
     "./templates.js": {
       "import": {
         "types": "./dist/templates-entry.d.ts",
         "default": "./dist/templates-entry.js"
       }
     },
-    "./styles.js": {
+    "./features.js": {
       "import": {
-        "types": "./dist/styles-entry.d.ts",
-        "default": "./dist/styles-entry.js"
+        "types": "./dist/features.d.ts",
+        "default": "./dist/features.js"
+      }
+    },
+    "./styles/light-link.js": {
+      "import": {
+        "types": "./dist/styles/light-link.d.ts",
+        "default": "./dist/styles/light-link.js"
+      }
+    },
+    "./styles/link.js": {
+      "import": {
+        "types": "./dist/styles/link.d.ts",
+        "default": "./dist/styles/link.js"
+      }
+    },
+    "./styles/style.js": {
+      "import": {
+        "types": "./dist/styles/style.d.ts",
+        "default": "./dist/styles/style.js"
+      }
+    },
+    "./styles/module.js": {
+      "import": {
+        "types": "./dist/styles/module.d.ts",
+        "default": "./dist/styles/module.js"
       }
     },
     ".": {
@@ -97,6 +131,12 @@
       "import": {
         "types": "./dist/interaction-hydration.d.ts",
         "default": "./dist/interaction-hydration.js"
+      }
+    },
+    "./island-delegation.js": {
+      "import": {
+        "types": "./dist/island-delegation.d.ts",
+        "default": "./dist/island-delegation.js"
       }
     },
     "./virtual/fixed.js": {

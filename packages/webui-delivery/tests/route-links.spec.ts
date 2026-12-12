@@ -10,9 +10,13 @@ test.beforeAll(async () => {
   const bundle = await build({
     stdin: { contents: `
       import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+      import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+      import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+      import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
+      import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
       import { registerTemplateData } from '@microsoft/webui-framework/templates.js';
       import { WebUIRouter, routeBoundaries, routePreload, navigationCache } from '@microsoft/webui-delivery/router.js';
-      startRuntime();
+      startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts });
       const router = new WebUIRouter();
       router.start({ cache: navigationCache({ staleTime: 60000 }), preload: routePreload(), boundaries: routeBoundaries });
       window.router = router;

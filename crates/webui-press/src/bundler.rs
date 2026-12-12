@@ -1113,8 +1113,8 @@ fn default_framework_alias(node_modules: &Path) -> Option<PathBuf> {
 fn append_framework_runtime(entry: &mut String, has_components: bool, node_modules: Option<&Path>) {
     if has_components && node_modules.and_then(default_framework_alias).is_some() {
         entry.push_str("import { startRuntime } from '@microsoft/webui-framework/runtime.js';\n");
-        entry.push_str("import '@microsoft/webui-framework/styles.js';\n");
-        entry.push_str("startRuntime();\n");
+        entry.push_str("import { linkStyles } from '@microsoft/webui-framework/styles/link.js';\n");
+        entry.push_str("startRuntime({ styles: linkStyles });\n");
     }
 }
 
@@ -1140,10 +1140,19 @@ fn build_aliases(opts: &BundleOptions<'_>) -> Result<BTreeMap<String, String>> {
                 .extension()
                 .and_then(|value| value.to_str())
                 .unwrap_or("js");
-            for (entry, file) in [("runtime", "runtime"), ("styles", "styles-entry")] {
+            let base_dir = path.parent().unwrap_or(path.as_path());
+            for (entry, file) in [
+                ("runtime", "runtime"),
+                ("styles/link", "styles/link"),
+                ("styles/light-link", "styles/light-link"),
+                ("styles/style", "styles/style"),
+                ("styles/module", "styles/module"),
+                ("static-hosts", "static-hosts"),
+                ("render-completion", "render-completion-entry"),
+            ] {
                 aliases.insert(
                     format!("@microsoft/webui-framework/{entry}.js$"),
-                    path_for_js(&path.with_file_name(format!("{file}.{extension}"))),
+                    path_for_js(&base_dir.join(format!("{file}.{extension}"))),
                 );
             }
             aliases.insert(
@@ -2079,7 +2088,7 @@ mod tests {
         append_framework_runtime(&mut entry, true, Some(temporary.path()));
         assert_eq!(
             entry,
-            "import { startRuntime } from '@microsoft/webui-framework/runtime.js';\nimport '@microsoft/webui-framework/styles.js';\nstartRuntime();\n"
+            "import { startRuntime } from '@microsoft/webui-framework/runtime.js';\nimport { linkStyles } from '@microsoft/webui-framework/styles/link.js';\nstartRuntime({ styles: linkStyles });\n"
         );
         Ok(())
     }

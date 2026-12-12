@@ -1,0 +1,33 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+/**
+ * Compile-time template feature bitmask constants for `__WEBUI_FEATURES__`.
+ *
+ * CSS strategy runtimes (`styles/*`), `$whenRendered()` (`render-completion.js`),
+ * and dormant scriptless hosts (`static-hosts.js`) are tree-shaken by pure ES
+ * module imports via `startRuntime(options?)` with zero bundler defines.
+ *
+ * `__WEBUI_FEATURES__` additionally dead-code-eliminates unused template-engine
+ * subsystems inside `template-element.ts` when supplied by `webui app build` or
+ * `createRuntimeDefines()`. When undefined, all 5 template features are enabled.
+ */
+
+/** `<for>` repeat hydration, updates, and keyed/positional reconciliation (`element/diff.ts`). */
+export const FEATURE_FOR = 1 << 0;
+/** `{{{...}}}` raw HTML `Range` hydration and patching. */
+export const FEATURE_RAW_HTML = 1 << 1;
+/** Client-side template cloning and wiring (`$wire`, `createStagingRoot`, `template-content.ts`). */
+export const FEATURE_CLIENT_MOUNT = 1 << 2;
+/** Progressive streaming deferral and boundary activation hooks (`streaming-mode.ts`). */
+export const FEATURE_STREAMING = 1 << 3;
+/** `<if>` conditional blocks and compiled condition evaluation (`template-conditions.ts`). */
+export const FEATURE_CONDITIONS = 1 << 4;
+
+/** Bitmask with every built-in template feature enabled (matches undefined `__WEBUI_FEATURES__`). */
+export const FEATURE_ALL =
+  FEATURE_FOR |
+  FEATURE_RAW_HTML |
+  FEATURE_CLIENT_MOUNT |
+  FEATURE_STREAMING |
+  FEATURE_CONDITIONS;

@@ -567,13 +567,15 @@ export function writeApp(dir, variant, triggers) {
 /** Write the entry module once the harness configuration is known. */
 export function writeMain(dir, variant, config) {
   let text = `import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 import '@microsoft/webui-framework/template-cache.js';
 `;
   if (variant === 'lazy') text += `import './.webui/lazy.webui.js';\n`;
   text += `import { bench } from './bench-client.js';\n`;
   for (const tag of OWNER_TAGS) text += `import './${tag}.js';\n`;
   if (variant === 'eager') for (const tag of DEFERRED) text += `import './${tag}.js';\n`;
-  text += `\nbench.configure(${JSON.stringify(config)});\nstartRuntime();\n`;
+  text += `\nbench.configure(${JSON.stringify(config)});\nstartRuntime({ styles: linkStyles, renderCompletion });\n`;
   writeFileSync(join(dir, 'main.ts'), text);
 }
 

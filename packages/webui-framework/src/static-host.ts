@@ -15,11 +15,12 @@ import {
   consumePendingParentState,
   TemplateElement,
 } from './template-element.js';
-import { hasComponentStyleWork } from './element/style-catalog.js';
+import { hasCatalogStyleWork } from './element/style-catalog-contract.js';
 import {
   activateTemplateDefinitions,
   getTemplateRegistry,
   installTemplateDefinitionPreparation,
+  installTemplateRegistry,
   setStaticBootstrapHold,
   staticBootstrapState,
 } from './template-registry.js';
@@ -43,10 +44,10 @@ function applyPendingNoopHostState(host: HTMLElement): void {
   const pending = consumePendingParentState(host);
   if (!pending) return;
   const target = host as unknown as Record<string, unknown>;
-  const keys = Object.keys(pending.values);
+  const keys = Object.keys(pending.v);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    if (!Object.hasOwn(target, key)) target[key] = pending.values[key];
+    if (!Object.hasOwn(target, key)) target[key] = pending.v[key];
   }
 }
 
@@ -59,7 +60,7 @@ function defineTemplateHost(tag: string, meta: TemplateMeta): void {
     w.__webui.templates[tag] = meta;
   }
 
-  if (templateIsNoopHost(meta) && !hasComponentStyleWork(tag)) {
+  if (templateIsNoopHost(meta) && !hasCatalogStyleWork(tag)) {
     // Prototype-only behavior avoids TemplateElement's per-instance state.
     customElements.define(tag, class extends HTMLElement {
       connectedCallback(): void {
@@ -179,6 +180,7 @@ export function installTemplateElementRuntime(): void {
       return;
     }
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    installTemplateRegistry();
     runHydrationBatch(activateTemplateDefinitions);
     runtimeInstalled = true;
     installTemplateDefinitionPreparation(null);

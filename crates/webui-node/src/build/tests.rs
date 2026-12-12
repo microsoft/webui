@@ -38,6 +38,7 @@ fn projection_manifest_json() -> String {
                 outputs: vec!["bundle.js".to_string()],
                 hydration_keys: vec!["name".to_string()],
                 navigation_keys: vec!["label".to_string(), "name".to_string()],
+                ..Default::default()
             },
         )]),
         entry_closures: BTreeMap::new(),
@@ -67,6 +68,7 @@ fn projection_build_options(app_dir: &std::path::Path) -> JsBuildOptions {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     }
 }
 
@@ -201,6 +203,7 @@ fn test_build_simple_app() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options).unwrap();
@@ -235,6 +238,7 @@ fn test_build_with_custom_entry() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options).unwrap();
@@ -263,6 +267,7 @@ fn test_build_missing_app_dir() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options);
@@ -294,6 +299,7 @@ fn test_build_invalid_css() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options);
@@ -325,6 +331,7 @@ fn test_build_invalid_dom_strategy() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     assert!(build(options).is_err());
@@ -357,6 +364,7 @@ fn test_build_with_components_css() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options).unwrap();
@@ -400,6 +408,7 @@ fn test_build_with_theme_missing_token_errors() {
         theme: Some(theme_path.to_string_lossy().to_string()),
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let Err(err) = build(options) else {
@@ -443,6 +452,7 @@ fn test_build_reports_lazy_packs_and_the_generated_scripts_module() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options(true, None)).unwrap();
@@ -542,6 +552,7 @@ fn test_build_returns_component_asset_files() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options).unwrap();
@@ -597,6 +608,7 @@ fn test_build_legal_comments_none_strips_legal_css() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options).unwrap();
@@ -627,6 +639,7 @@ fn test_build_invalid_legal_comments() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options);
@@ -659,6 +672,7 @@ fn test_build_with_unwrapped_component_defaults_to_shadow() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options).unwrap();
@@ -692,6 +706,7 @@ fn test_build_with_light_dom_omits_generated_shadow_root() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options).unwrap();
@@ -729,6 +744,7 @@ fn test_build_with_authored_shadow_dom_preserves_shadow_root_template() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options).unwrap();
@@ -768,6 +784,7 @@ fn test_build_rejects_invalid_shadow_wrapper() {
         theme: None,
         projection_manifests: None,
         projection_manifest_objects: None,
+        keep_client_templates: None,
     };
 
     let result = build(options);

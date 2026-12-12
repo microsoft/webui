@@ -384,10 +384,11 @@ across Shadow DOM boundaries.
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import './todo-app/todo-app.js';
 import './todo-item/todo-item.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles });
 ```
 
 `startRuntime()` registers the imported components, adopts the rendered DOM, and

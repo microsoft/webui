@@ -3,6 +3,7 @@
 
 import { observable, WebUIElement } from '../../../src/index.js';
 import { startRuntime } from '../../../src/runtime.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 
 export class ExtDemoBox extends HTMLElement {
   payload: unknown;
@@ -68,4 +69,4 @@ export class TestNativePropertyBindings extends WebUIElement {
 }
 
 TestNativePropertyBindings.define('test-native-property-bindings');
-startRuntime();
+startRuntime({ renderCompletion });

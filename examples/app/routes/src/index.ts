@@ -2,6 +2,8 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 /**
  * Routes example — nested routing with WebUI Framework.
  *
@@ -39,7 +41,7 @@ function onHydrationComplete(): void {
 // Side-effect imports — register custom elements and trigger hydration
 import './routes-app/routes-app.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles, staticHosts });
 
 // Fallback: if hydration already completed before the listener, log now
 if (performance.getEntriesByName('webui:hydrate:total', 'measure').length > 0) {

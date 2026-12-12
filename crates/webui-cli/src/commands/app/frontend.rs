@@ -69,6 +69,8 @@ pub(super) async fn build_frontend(
     }
     remove_stage(project)?;
     native::ensure_directory(&project.root, Path::new(".webui/build/public"))?;
+    let keep_client_templates = project.config.browser.is_some()
+        && webui::source_may_create_client_elements(&project.source());
     let options = webui::BuildOptions {
         app_dir: project.source(),
         entry: project.config.entry.clone(),
@@ -77,6 +79,7 @@ pub(super) async fn build_frontend(
         asset_base: Some("/assets/".into()),
         modules_out: Some(project.root.join(".webui/modules")),
         minify: !development,
+        keep_client_templates,
         ..Default::default()
     };
     let mut outputs = BTreeMap::new();
@@ -86,6 +89,7 @@ pub(super) async fn build_frontend(
         let prepared = webui::prepare_build(options)?;
         native::ensure_directory(&project.root, Path::new(".webui/modules"))?;
         prepared.write_modules()?;
+        let defines = prepared.runtime_defines_for_source(&project.source());
         let client = tokio::select! {
             reason = stop.requested() => {
                 reason?;
@@ -99,6 +103,7 @@ pub(super) async fn build_frontend(
                 development,
                 minify: !development,
                 sourcemap: if development { SourceMap::File } else { SourceMap::None },
+                defines,
                 ..Default::default()
             }) => result.map_err(NativeError::Build)?,
         };

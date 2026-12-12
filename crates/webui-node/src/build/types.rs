@@ -41,6 +41,9 @@ pub struct JsBuildResult {
     pub lazy_scripts_module: Option<JsGeneratedModule>,
     /// Bundler-agnostic route and lazy-pack component chunk groups.
     pub chunk_groups: Vec<JsChunkGroup>,
+    /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
+    /// dead-code elimination in client bundlers.
+    pub runtime_features: u32,
     /// Build metafile JSON when requested and the build emits component assets
     /// or lazy packs.
     pub metafile: Option<String>,
@@ -183,4 +186,7 @@ pub struct JsBuildOptions {
     pub projection_manifests: Option<Vec<String>>,
     /// Inline manifest objects with their logical paths.
     pub projection_manifest_objects: Option<Vec<JsProjectionManifest>>,
+    /// Preserve root `TemplateMeta.h` static HTML in initial `#webui-data`
+    /// even for components proven SSR-only.
+    pub keep_client_templates: Option<bool>,
 }

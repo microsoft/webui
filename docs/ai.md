@@ -57,7 +57,7 @@ Do not substitute the latest website for a missing guide.
   (`--dom light`, bare `<template>`, or explicit `<template shadowrootmode="open">`
   islands); `--css link`, `style`, or `module`; `--css-bundle` chunk grouping;
   `--minify` CSS minification for `.css` files and `<style>` tags;
-  native `@layer`; and build-time CSS tokens (`--theme`).
+  native `@layer` and author-written `@scope`; and build-time CSS tokens (`--theme`).
 - **Layered hydration, lazy packs, and component assets:** Scriptless islands
   (no browser JavaScript required), visibility deferral (`w-hydrate="lazy"`),
   offscreen rendering + hydration deferral (`w-render="lazy"`), interaction
@@ -73,7 +73,10 @@ Do not substitute the latest website for a missing guide.
 - **Nested server-authoritative routing:** Multi-level `<route>` and
   `<outlet />` (one outlet per level), `keep-alive`, `static loader()`,
   `static action()`, tagged cache and invalidation, `routePreload`, pending and
-  error boundaries, and tree-shakeable JSON or NDJSON partial navigation.
+  error boundaries, and tree-shakeable JSON or NDJSON partial navigation, plus
+  an opt-in zero-JS MPA preset (`MpaNavigationConfig` / `webui-press`
+  `mpaNavigation`) emitting CSP-nonced Speculation Rules and cross-document
+  `@view-transition`.
   Light DOM routes using `--css link` handle stylesheet readiness on navigation;
   no host-side preload or filename convention is needed.
 - **CI-enforced client bundle budgets:** Scriptless pages require no browser
@@ -691,6 +694,22 @@ my-component[variant="primary"] {
 - Light DOM preserves normal inheritance and global cascade. Parent rules can
   reach Light descendants and matching selectors can affect other Light
   components in the same CSS tree.
+- **Recommended for Light DOM scoping: author native CSS `@scope` directly in
+  your component `.css`.** `@scope` is a standard web platform feature — WebUI
+  does not rewrite or generate scoping wrappers, and preserves `@scope` cleanly
+  through `--minify` and `--css-bundle` with zero runtime JS or synthetic HTML
+  attributes. Use `@scope (my-card) { ... }` to confine rules to a component, or
+  add a lower boundary such as `@scope (my-card) to (my-child) { ... }` (donut
+  scoping) when you want parent rules to stop before nested components.
+  Keep `@keyframes`, `@property`, `@font-face`, and `@import` outside `@scope`.
+
+  ```css
+  /* my-card.css (Light DOM with native @scope) */
+  @scope (my-card) to (my-badge) {
+    :scope { display: block; padding: 1rem; }
+    .title { font-weight: 600; }
+  }
+  ```
 - Paired CSS exclusive to an inactive `<if lazy>` body stays deferred, even
   with CSS bundling. Active SSR bodies are styled without JavaScript; browser
   activation installs styles before showing the body. Shared eager styles stay
@@ -1082,28 +1101,65 @@ elements, bindings, or event targets). See [Hydration](/build/hydration).
 ```typescript
 // index.ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import './app-shell/app-shell.js';
 import './user-card/user-card.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles });
 ```
 
-Component modules declare classes with `.define()`. `startRuntime()` registers
-available declarations synchronously; missing metadata waits for delivery.
-Later imports register immediately when their metadata is available. Runtime
-setup belongs in the application entry, not in every component module.
+Component modules declare classes with `.define()`. `startRuntime(options?)`
+registers available declarations synchronously; missing metadata waits for
+delivery. Later imports register immediately when their metadata is available.
+Runtime setup belongs in the application entry, not in every component module.
 
 With a nonce-based CSP, give authored module scripts and host-authored
 module-preload links the same response nonce passed to the renderer.
 See [CSP and delivery](/build/hydration#csp-and-delivery).
 
-The package root and `runtime.js` are pure API entries. Call `startRuntime()`
-after importing selected installers and component modules, including in an
-interaction-loaded component-definitions entry. `startRuntime()` automatically
-installs Link, Style, and Module component styling; a separate `styles.js`
-import is unnecessary. Initial hydration, lazy packs, component assets, and
-router responses share the framework's style engine and document-owned catalog.
+The package root and `runtime.js` are pure API entries with zero monolithic CSS,
+static-host, or render-completion runtime overhead by default (~54 KB raw /
+~19 KB gzip). Call `startRuntime(options?)` after importing selected installers
+and component modules, including in an interaction-loaded component-definitions
+entry, opting into only the capabilities your app uses:
+
+- **`styles`** — omit on styleless apps or Light DOM SSR-only Link/Style pages
+  (browser `<head>` owns CSS with **0 B** client style runtime), or pass the
+  strategy matching your build: `linkStyles` (`styles/link.js`),
+  `lightLinkStyles` (`styles/light-link.js`), `inlineStyles` (`styles/style.js`),
+  or `moduleStyles` (`styles/module.js`), or an array to compose multiple
+  strategies on one shared adapter. Initial hydration, lazy packs, component
+  assets, and router responses all share that installed style engine and
+  document-owned catalog.
+- **`staticHosts`** (`static-hosts.js`) — opt in when scriptless components need
+  dormant custom-element hosts (e.g., client-side routed or imperatively
+  instantiated scriptless components).
+- **`renderCompletion`** (`render-completion.js`) — opt in when app code calls
+  `$whenRendered()` directly (auto-enabled by `lazy.js` and `virtual/*`).
+
 Streaming and visibility coordinators remain explicit opt-ins.
+
+On top of pure-ESM capability selection, `webui app build` automatically injects
+a compiler-derived 5-bit `__WEBUI_FEATURES__` template-engine bitmask (`FOR`,
+`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`) so Rolldown
+dead-code-eliminates unused `TemplateElement` subsystems (`element/diff.ts`, raw
+HTML patching, `$wire` cloning, streaming hooks, `<if>` conditions) with zero
+application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
+`<route>`, lazy fragments, or `--emit-component-assets`, and owning no
+`<if>`/`<for>` structural blocks) also elide their root `TemplateMeta.h` static
+HTML from initial `#webui-data` and streaming checkpoints (and completely inert
+styleless Light DOM SSR-only scriptless components omit their
+`#webui-data.templates` entry altogether) while preserving full templates in
+`protocol.bin` for partial navigation (opt out with `--keep-client-templates`
+on `webui build`/`webui serve`; `webui app build` preserves them automatically
+when source calls `createElement`).
+For O(interacted) startup on multi-island pages, `installIslandDelegation()`
+from `@microsoft/webui-framework/island-delegation.js` (~1.7 KB gzip) defers
+loading and hydrating each island until first interaction (with ancestor-first
+nested hydration, click replay, and optional `visible`/`idle` triggers). Custom
+Vite/Rollup/Rolldown/esbuild builds get the same 5-bit template pruning via
+`createRuntimeDefines(prepared)` from `@microsoft/webui/build.js` (or
+`@microsoft/webui/chunks.js`).
 
 Optional template collection requires
 `@microsoft/webui-framework/template-cache.js` before `startRuntime()` or template lookups and a

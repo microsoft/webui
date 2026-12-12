@@ -1,7 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { fail } from '../fail.js';
+import { installStyleCatalogBridge } from './style-catalog-contract.js';
+export { fail };
+
 /** One addressable component stylesheet definition. */
+
 export type ComponentStyleResource = (
   | { kind: 'link'; href: string }
   | { kind: 'style'; css: string | null; sheet?: CSSStyleSheet | false; pending?: string }
@@ -64,14 +69,20 @@ export function setInlineStyleHarvester(harvester?: InlineStyleHarvester): void 
   }
 }
 
+export function isPendingInline(
+  r: { kind: string; css?: string | null } | undefined,
+): r is { kind: 'style'; css: null; pending?: string } {
+  return r?.kind === 'style' && r.css === null;
+}
+
 /** Populate a deferred inline style resource once harvested from an SSR `<style>` element. */
 export function resolveInlineStyle(catalog: DocumentCatalog, id: string, css: string): void {
   const resource = catalog.resources.get(id);
-  if (resource?.kind === 'style' && resource.css === null) {
+  if (isPendingInline(resource)) {
     if (resource.pending !== undefined && resource.pending !== css) {
       failStyle('Conflicting', 'resource', id);
     }
-    resource.css = css;
+    (resource as { css: string | null }).css = css;
     resource.pending = undefined;
     catalog.pendingInline--;
   }
@@ -119,12 +130,19 @@ export function sameComponentStyleClosure(
     (current.length === next.length && current.every((id, index) => id === next[index]));
 }
 
-export function fail(message: string): never {
-  throw new Error(`[WebUI] ${message}`);
-}
-
 function failStyle(prefix: string, kind: string, id: string): never {
   fail(`${prefix} component style ${kind} "${id}".`);
+}
+
+/** Connect the full catalog implementation into the dependency-free contract. */
+export function ensureStyleCatalogBridge(): void {
+  installStyleCatalogBridge([
+    prepareComponentStyles,
+    validateComponentStylesRegistration,
+    registerPreparedComponentStyles,
+    registerComponentStyleCatalog,
+    hasComponentStyleWork,
+  ]);
 }
 
 /** Validate and detach a componentStyles payload before any registry mutation. */
@@ -200,7 +218,7 @@ export function validateComponentStylesRegistration(
     const current = catalog.resources.get(id);
     if (!current) continue;
     const next = styles.resources[id];
-    if (current.kind === 'style' && current.css === null && next.kind === 'style' && next.css !== null) {
+    if (isPendingInline(current) && next.kind === 'style' && next.css !== null) {
       inlineStyleHarvester?.(document, catalog, current);
     }
     if (!sameComponentStyleResource(current, next)) failStyle('Conflicting', 'resource', id);
@@ -222,16 +240,17 @@ export function registerPreparedComponentStyles(
   styles: ComponentStyles,
   document: Document = globalThis.document,
 ): void {
+  ensureStyleCatalogBridge();
   const catalog = catalogFor(document);
   for (const id in styles.resources) {
     const incoming = styles.resources[id];
     const current = catalog.resources.get(id);
     if (!current) {
       catalog.resources.set(id, incoming);
-      if (incoming.kind === 'style' && incoming.css === null) catalog.pendingInline++;
+      if (isPendingInline(incoming)) catalog.pendingInline++;
     } else if (incoming.kind === 'style' && incoming.css !== null) {
       if (inlineStyleHarvester) resolveInlineStyle(catalog, id, incoming.css);
-      else if (current.kind === 'style' && current.css === null) {
+      else if (isPendingInline(current)) {
         current.pending = incoming.css;
         deferred = document;
       }

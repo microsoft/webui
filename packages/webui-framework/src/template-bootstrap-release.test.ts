@@ -43,6 +43,8 @@ test('hydration completion releases the non-routed bootstrap handoff once', asyn
     });
     Object.defineProperty(globalThis, 'document', { value: ownerDocument, configurable: true });
 
+    const { ensureStyleCatalogBridge, catalogFor } = await import('./element/style-catalog.js');
+    ensureStyleCatalogBridge();
     const { installTemplateRegistry, releaseSSRBootstrapState } = await import('./template.js');
     assert.equal(listeners.size, 0, 'pure API imports do not install the registry');
     installTemplateRegistry();
@@ -57,7 +59,6 @@ test('hydration completion releases the non-routed bootstrap handoff once', asyn
     assert.equal(fakeWindow.__webui.state, undefined);
     assert.equal(fakeWindow.__webui.templates.greeting, template);
     assert.equal(fakeWindow.__webui.componentStyles, undefined);
-    const { catalogFor } = await import('./element/style-catalog.js');
     const catalog = catalogFor(ownerDocument);
     assert.deepEqual(catalog.resources.get('greeting'), styles.resources.greeting);
     assert.notEqual(catalog.resources.get('greeting'), styles.resources.greeting);

@@ -49,14 +49,14 @@ import {
   dispatchTemplatesRegistered,
   onTemplatesRegistered,
 } from './template-events.js';
+import { fail } from './fail.js';
+import type { ComponentStyles } from './element/style-catalog.js';
 import {
-  fail,
-  prepareComponentStyles,
-  registerComponentStyleCatalog,
-  registerPreparedComponentStyles,
-  validateComponentStylesRegistration,
-  type ComponentStyles,
-} from './element/style-catalog.js';
+  prepareCatalogStyles,
+  registerCatalogStyles,
+  registerPreparedCatalogStyles,
+  validateCatalogStyles,
+} from './element/style-catalog-contract.js';
 
 import {
   TEMPLATE_META_VERSION,
@@ -74,10 +74,10 @@ let webuiDataLoaded = false;
 let holdStaticBootstrap = false;
 let heldStaticBootstrap: Record<string, unknown> | undefined;
 
-interface PendingTemplateDefinition {
-  readonly ctor: Function;
-  readonly define: (ctor: Function, tagName: string, meta: TemplateMeta) => void;
-}
+type PendingTemplateDefinition = readonly [
+  ctor: Function,
+  define: (ctor: Function, tagName: string, meta: TemplateMeta) => void,
+];
 
 /** Authored definitions waiting for runtime startup or compiled metadata. */
 const pendingTemplateDefinitions = new Map<string, PendingTemplateDefinition>();
@@ -99,7 +99,7 @@ function completeTemplateDefinition(tag: string): void {
   const meta = getTemplate(tag);
   if (!meta) return;
   pendingTemplateDefinitions.delete(tag);
-  pending.define(pending.ctor, tag, meta);
+  pending[1](pending[0], tag, meta);
 }
 let prepareResources: (
   (templates: Record<string, TemplateMeta>) => Promise<void> | undefined
@@ -128,11 +128,11 @@ function acceptTemplateData(
   templates: Record<string, TemplateMeta>,
   componentStyles?: ComponentStyles,
 ): string[] {
-  validateComponentStylesRegistration(componentStyles);
+  validateCatalogStyles(componentStyles);
   const names = prepareTemplateData(templates);
   templateCacheHooks?.accept(templates);
   if (componentStyles) {
-    registerPreparedComponentStyles(componentStyles);
+    registerPreparedCatalogStyles(componentStyles);
   }
   const registry = (window.__webui ??= {}).templates ??= {};
   for (let i = 0; i < names.length; i++) {
@@ -155,10 +155,10 @@ export function installTemplateRegistry(): void {
       registryInstalled) return;
   registryInstalled = true;
   if (window.__webui?.componentStyles) {
-    registerComponentStyleCatalog(window.__webui.componentStyles);
+    registerCatalogStyles(window.__webui.componentStyles);
   }
   onTemplatesRegistered((detail) => {
-    const styles = prepareComponentStyles(detail.componentStyles);
+    const styles = prepareCatalogStyles(detail.componentStyles);
     const templates = detail.templates;
     const names = acceptTemplateData(templates, styles);
     const definitions = detail.waitUntil
@@ -280,7 +280,7 @@ export function registerTemplateData(
   removed?: never,
 ): void {
   if (removed !== undefined) fail('Pass component styles as the second argument.');
-  const componentStyles = prepareComponentStyles(componentStylesValue);
+  const componentStyles = prepareCatalogStyles(componentStylesValue);
   if (acceptTemplateData(templates, componentStyles).length > 0) {
     // Styles were already accepted above; listeners only need the templates.
     dispatchTemplatesRegistered(templates);
@@ -320,11 +320,11 @@ export function deferTemplateDefinition(
 ): void {
   const pending = pendingTemplateDefinitions.get(tagName);
   if (pending) {
-    fail(`<${tagName}> ${pending.ctor === ctor
+    fail(`<${tagName}> ${pending[0] === ctor
       ? 'is already pending definition.'
       : 'already has a pending authored definition.'}`);
   }
-  pendingTemplateDefinitions.set(tagName, { ctor, define });
+  pendingTemplateDefinitions.set(tagName, [ctor, define]);
 }
 
 /**
@@ -341,22 +341,21 @@ function loadWebUIDataBlock(): void {
   const text = el?.textContent;
   let componentStyles: ComponentStyles | undefined;
   if (text) {
-    const componentAssetStyles = window.__webui?.componentAssetStyles;
+    const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
-    if (window.__webui?.buildId && parsed.buildId && window.__webui.buildId !== parsed.buildId) {
+    if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
       fail('Resources use different builds. Reload the document.');
     }
-    if (componentAssetStyles) parsed.componentAssetStyles = componentAssetStyles;
     // Publish before registering styles. A malformed present `componentStyles` throws,
     // and doing it the other way round loses the templates and state that
     // parsed fine — then re-parses the whole block on the next lookup, because
     // nothing recorded that the work was already done.
-    window.__webui = parsed;
+    window.__webui = prev ? Object.assign(prev, parsed) : parsed;
     componentStyles = parsed.componentStyles;
   }
   el?.remove();
   webuiDataLoaded = true;
-  if (componentStyles !== undefined) registerComponentStyleCatalog(componentStyles);
+  if (componentStyles !== undefined) registerCatalogStyles(componentStyles);
 }
 
 /**
@@ -392,12 +391,9 @@ export function releaseSSRBootstrapState(): void {
 /** Release only on non-routed pages; the router owns routed startup state. */
 export function releaseNonRoutedSSRBootstrapState(): void {
   const runtime = window.__webui;
-  if (
-    runtime?.chain === undefined &&
-    runtime?.templateHostExclusions === undefined
-  ) {
-    releaseSSRBootstrapState();
-  }
+  if (!runtime || runtime.chain !== undefined) return;
+  if (runtime.templateHostExclusions) runtime._rb = releaseNonRoutedSSRBootstrapState;
+  else { delete runtime._rb; releaseSSRBootstrapState(); }
 }
 
 function invalidTemplate(message: string): never {

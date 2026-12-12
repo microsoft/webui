@@ -15,7 +15,7 @@ import {
   installTemplateRegistry,
 } from './template-registry.js';
 import { TEMPLATES_REGISTERED_EVENT } from './template-events.js';
-import { fail } from './element/style-catalog.js';
+import { fail } from './fail.js';
 import { resolveAsset } from './asset-base.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import { loadScripts, warnUnscriptedComponents } from './lazy-scripts.js';
@@ -101,8 +101,8 @@ type ActivationKey = CondBinding | string;
 
 interface Activation extends RenderTask {
   readonly element: LazyHost;
-  loading?: Promise<void>;
-  instances?: Set<TemplateInstance>;
+  l?: Promise<void>;
+  i?: Set<TemplateInstance>;
 }
 
 /** In-flight or retryable work, keyed by the particular active region. */
@@ -129,7 +129,12 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
-    fail(`Template fragment "${id}" does not belong to <${owner}>. Reload matching resources.`);
+    fail(
+      `Template fragment "${id}" does not belong to <${owner}>.` +
+        (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+          ? ' Reload matching resources.'
+          : ''),
+    );
   }
   if (!owners.has(template)) {
     forEachBlock(template, block => owners.set(block, template));
@@ -210,23 +215,17 @@ async function install(region: string, url: string, priority: Priority): Promise
   const templates = pack.templates ?? {};
   const stale = unready.get(url);
   let fresh: Record<string, TemplateMeta> | undefined;
+  let freshIds: string[] | undefined;
   for (const id of Object.keys(templates)) {
-    // Packs are coarse; the page may already own shared templates. Ones only
-    // the template cache still holds weakly are registered again, so the
-    // merged inventory never names a template the page can lose. A failed
-    // install's templates are registered again so their readiness reruns.
     if (
       !stale?.has(id)
       && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
     ) continue;
     (fresh ??= {})[id] = templates[id];
-    // Registering prepares a template's own stylesheets on paths that pass
-    // the style runtime only the template, so the template carries the speculation.
+    (freshIds ??= []).push(id);
     if (priority === 'low') speculativeTemplates.add(templates[id]);
   }
-  // Published templates are present but not ready until every step below
-  // succeeds. Only their IDs are kept, so template collection can still free them.
-  unready.set(url, new Set(fresh && Object.keys(fresh)));
+  unready.set(url, new Set(freshIds));
   const waits: PromiseLike<unknown>[] = [];
   if (fresh) {
     installTemplateRegistry();
@@ -260,7 +259,10 @@ async function install(region: string, url: string, priority: Priority): Promise
 
 function mismatch(url: string, region: string): never {
   fail(
-    `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`,
+    `${url} is not the template pack for lazy region "${region}".` +
+      (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? ' Serve packs from the same build as the page.'
+        : ''),
   );
 }
 
@@ -286,7 +288,7 @@ export function activate(
 export function hydrated(host: LazyHost, region: string, instance?: TemplateInstance): void {
   const active = track(host, region, () => loadScripts(region));
   if (!active) return;
-  if (instance) (active.instances ??= new Set()).add(instance);
+  if (instance) (active.i ??= new Set()).add(instance);
   hydrating.add(active);
 }
 
@@ -301,14 +303,14 @@ function track(
   start: () => Promise<unknown> | undefined,
 ): Activation | undefined {
   const existing = pending.get(host)?.get(key);
-  if (existing?.loading) {
+  if (existing?.l) {
     queueRenderTask(existing);
     return existing;
   }
   const work = start();
   if (!work) return;
   const entries = mapEntry(pending, host, () => new Map<ActivationKey, Activation>());
-  const entry: Activation = { element: host, instances: existing?.instances };
+  const entry: Activation = { element: host, i: existing?.i };
   entries.set(key, entry);
   queueRenderTask(entry);
   const settle = (body: () => void, failure?: { readonly value: unknown }): void => {
@@ -324,7 +326,7 @@ function track(
       forgetFailureIfRetried(host, entries);
     }
   };
-  entry.loading = work.then(() => {
+  entry.l = work.then(() => {
     settle(() => {
       if (entries.get(key) === entry) {
         entries.delete(key);
@@ -337,7 +339,7 @@ function track(
       finishRenderTask(entry);
       throw error;
     }
-    entry.loading = undefined;
+    entry.l = undefined;
     hydrating.delete(entry);
     if (!failed[1].has(host)) trackWeakElement(failed, host, new WeakRef(host));
     settle(() => {
@@ -349,7 +351,7 @@ function track(
     }, { value: error });
     throw error;
   });
-  entry.loading.catch(noop);
+  entry.l.catch(noop);
   forgetFailureIfRetried(host, entries);
   return entry;
 }
@@ -357,7 +359,7 @@ function track(
 function forgetFailureIfRetried(host: LazyHost, entries: Map<ActivationKey, Activation>): void {
   if (pending.get(host) !== entries) return;
   if (failed[1].has(host)) {
-    for (const entry of entries.values()) if (!entry.loading) return;
+    for (const entry of entries.values()) if (!entry.l) return;
     untrackWeakElement(failed, host);
   }
   if (!entries.size) pending.delete(host);
@@ -370,10 +372,10 @@ export function retryFailed(root: Element): void {
     const entries = pending.get(host);
     if (!entries) return;
     for (const [key, entry] of entries) {
-      if (entry.loading) continue;
+      if (entry.l) continue;
       if (typeof key === 'string') hydrated(host, key);
       else if (attached(key)) host.$toggleCond(key);
-      if (!entries.get(key)?.loading) entries.delete(key);
+      if (!entries.get(key)?.l) entries.delete(key);
     }
     forgetFailureIfRetried(host, entries);
   });
@@ -400,7 +402,7 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
   if (!entries) return;
   for (const [key, entry] of entries) {
     if (typeof key === 'string') {
-      const instances = entry.instances;
+      const instances = entry.i;
       if (!instances) continue;
       for (const instance of instances) {
         if (within(instance, root)) instances.delete(instance);
@@ -425,7 +427,7 @@ export function joinHydratedMount(
   let associated = false;
   for (const entry of hydrating) {
     if (entry.element === host) continue;
-    for (const instance of entry.instances ?? []) {
+    for (const instance of entry.i ?? []) {
       let node: Node | null = instance.nodes[0] ?? null;
       const end = lastNode(instance);
       while (node && !inScope(host, node)) node = node === end ? null : node.nextSibling;

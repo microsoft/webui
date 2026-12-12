@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { staticHosts } from '../../../src/static-hosts.js';
 import '../../../src/lazy-hydration-entry.js';
 import { attr, observable, WebUIElement } from '../../../src/index.js';
 import {
@@ -20,7 +20,7 @@ import {
   resetStreamingModeForTests,
 } from '../../../src/streaming-mode.js';
 
-startRuntime();
+startRuntime({ staticHosts });
 
 declare global {
   interface Window {
