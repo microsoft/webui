@@ -124,8 +124,8 @@ export function setDpuPaused(paused: boolean): void {
   }
   if (deferredDomContentLoaded) {
     deferredDomContentLoaded = false;
-    const generation = coordinatorGeneration;
-    queueMicrotask(() => onDomContentLoaded(generation));
+    const g = coordinatorGeneration;
+    queueMicrotask(() => onDomContentLoaded(g));
   }
 }
 
@@ -189,7 +189,7 @@ function drainQueue(): void {
     slicedDrainActive = true;
     void (async () => {
       let deadline = now() + raw;
-      while (queueHead < queue.length) {
+      while (queueHead < queue.length && !dpuPaused) {
         const sentinel = queue[queueHead++];
         if (!halted) processSentinel(sentinel);
         if (now() >= deadline) {
@@ -203,26 +203,31 @@ function drainQueue(): void {
         }
       }
       slicedDrainActive = pumpScheduled = false;
-      queue.length = queueHead = 0;
-      scheduleTerminalValidation();
+      if (!dpuPaused) {
+        queue.length = queueHead = 0;
+        scheduleTerminalValidation();
+      }
     })();
     return;
   }
   pumpScheduled = false;
-  while (queueHead < queue.length) {
+  while (queueHead < queue.length && !dpuPaused) {
     const sentinel = queue[queueHead++];
     if (!halted) processSentinel(sentinel);
   }
-  queue.length = queueHead = 0;
-  scheduleTerminalValidation();
+  if (!dpuPaused) {
+    queue.length = queueHead = 0;
+    scheduleTerminalValidation();
+  }
 }
 
-/** Order synchronously upgraded sentinels by wire sequence when `streaming.js` loads late. */
+/** Order unconsumed sentinels by wire sequence when `streaming.js` loads late or resumes after DPU fallback load. */
 export function sortInitialUpgradedQueue(): void {
-  if (queue.length - queueHead < 2) return;
+  if (queueHead > 0) queue.splice(0, queueHead), queueHead = 0;
+  if (queue.length < 2) return;
   const seq = (el: Element): number => {
     const t = findBoundaryScript(el)?.textContent;
-    const n = t ? parseInt(t.slice(t.indexOf('[') + 1), 10) : -1;
+    const n = t ? parseInt(t.slice(t.indexOf('[') + 1), 10) : 1e9;
     return n >= 0 ? n : 1e9;
   };
   queue.sort((a, b) => seq(a) - seq(b));
@@ -240,13 +245,11 @@ function fail(reason: string): void {
   abandonOpenSpans();
   clearUpdatableBoundaries();
   clearRangeState();
-  if (typeof window !== 'undefined' && window.__webui) {
-    delete (window.__webui as Record<string, unknown>).virtualSeeds;
+  if (typeof window !== 'undefined') {
+    delete (window as { __webui?: { virtualSeeds?: unknown } }).__webui?.virtualSeeds;
   }
   settlePendingTerminal(false);
-  for (let i = queueHead; i < queue.length; i++) {
-    discardRejectedBoundary(queue[i]);
-  }
+  while (queueHead < queue.length) discardRejectedBoundary(queue[queueHead++]);
   queue.length = queueHead = 0;
   abandonDeferredDocumentRoots();
 }

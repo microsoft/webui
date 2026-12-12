@@ -378,6 +378,7 @@ const {
 const {
   openSpanCountForTests: __openSpanCountForTests,
   pendingBarrierRootCountForTests: __pendingBarrierRootCountForTests,
+  setDpuPaused,
 } = await import('./streaming-coordinator.js');
 
 /**
@@ -1784,6 +1785,86 @@ describe('streaming coordinator pipeline', () => {
       'the abandoned drain does not complete the superseded document',
     );
   });
+
+  for (const resumeBeforeYield of [false, true]) {
+    test(`time-sliced drain honors DPU fallback pause across yields (resumeBeforeYield=${resumeBeforeYield})`, async () => {
+      (globalThis as unknown as { window: { __WEBUI_STREAMING_DEBUG__: boolean } })
+        .window.__WEBUI_STREAMING_DEBUG__ = true;
+      (globalThis as unknown as { window: { __WEBUI_STREAMING_SLICE_MS__: number } })
+        .window.__WEBUI_STREAMING_SLICE_MS__ = 0.0001;
+
+      const g = globalThis as unknown as { scheduler?: { yield?: () => Promise<void> } };
+      const origScheduler = g.scheduler;
+      let releaseFirstYield: (() => void) | undefined;
+      let yieldCount = 0;
+      g.scheduler = {
+        yield: () => {
+          yieldCount++;
+          if (yieldCount === 1) {
+            return new Promise<void>((resolve) => {
+              releaseFirstYield = resolve;
+            });
+          }
+          return Promise.resolve();
+        },
+      };
+
+      try {
+        const inlineRoot = element('slice-inline', { hook() {} });
+        const deferredRoot = element('slice-deferred', { hook() {} });
+        predefine('slice-inline', 'slice-deferred');
+
+        // Inline boundary 0 starts draining and yields before terminal (seq 2).
+        enqueue(buildBoundary(0, 0, [inlineRoot], { state: {} }).sentinel);
+        enqueue(buildMarkerless(2, 1, {}).sentinel);
+
+        await flush();
+        assert.equal(yieldCount, 1, 'drain yielded after consuming seq 0');
+        assert.deepEqual(
+          boundaryEvents().map((e) => (e.detail as { sequence: number }).sequence),
+          [0],
+        );
+
+        // Fallback load pauses while the slice is yielded; deferred boundary (seq 1)
+        // is not yet in the queue when pause begins.
+        setDpuPaused(true);
+
+        if (resumeBeforeYield) {
+          // Fallback finishes BEFORE the yielded slice resumes: sorting must drop
+          // already-consumed seq 0 (whose script was removed) and order [seq 1, seq 2].
+          enqueue(buildBoundary(1, 0, [deferredRoot], { state: {}, instanceId: 1 }).sentinel);
+          setDpuPaused(false);
+          releaseFirstYield!();
+          await settle();
+        } else {
+          // Yielded slice resumes WHILE still paused: must NOT consume seq 2 yet!
+          releaseFirstYield!();
+          await flush();
+          assert.equal(__isHaltedForTests(), false, 'must stay paused instead of halting on seq 2');
+          assert.deepEqual(
+            boundaryEvents().map((e) => (e.detail as { sequence: number }).sequence),
+            [0],
+          );
+          enqueue(buildBoundary(1, 0, [deferredRoot], { state: {}, instanceId: 1 }).sentinel);
+          setDpuPaused(false);
+          await settle();
+        }
+
+        assert.equal(__isHaltedForTests(), false);
+        assert.deepEqual(
+          boundaryEvents().map((e) => (e.detail as { sequence: number }).sequence),
+          [0, 1, 2],
+          'preserves exact wire order',
+        );
+        assert.equal(
+          dispatchedEvents.filter((e) => e.type === 'webui:hydration-complete').length,
+          1,
+        );
+      } finally {
+        g.scheduler = origScheduler;
+      }
+    });
+  }
   test('a state update commit is observable, not just checkpoints', async () => {
     (globalThis as unknown as { window: { __WEBUI_STREAMING_DEBUG__: boolean } })
       .window.__WEBUI_STREAMING_DEBUG__ = true;
