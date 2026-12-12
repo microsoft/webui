@@ -98,6 +98,16 @@ impl ReleaseVersion {
         }
     }
 
+    pub(crate) fn dart_version(self) -> String {
+        match self.hotfix {
+            Some(number) => format!(
+                "{}.{}.{}+hotfix.{number}",
+                self.major, self.minor, self.patch
+            ),
+            None => self.to_string(),
+        }
+    }
+
     pub(crate) fn npm_dist_tag(self) -> String {
         match self.hotfix {
             Some(_) => format!("hotfix-{}.{}.{}", self.major, self.minor, self.patch),
@@ -206,6 +216,22 @@ mod tests {
                 expected.map(str::to_owned)
             );
         }
+    }
+
+    #[test]
+    fn maps_dart_hotfixes_above_the_base_release() {
+        assert_eq!(
+            ReleaseVersion::parse("3.6.0").map(ReleaseVersion::dart_version),
+            Some("3.6.0".to_string())
+        );
+        assert_eq!(
+            ReleaseVersion::parse("3.6.0-hotfix.1").map(ReleaseVersion::dart_version),
+            Some("3.6.0+hotfix.1".to_string())
+        );
+        assert_eq!(
+            ReleaseVersion::parse("3.6.0-hotfix.12").map(ReleaseVersion::dart_version),
+            Some("3.6.0+hotfix.12".to_string())
+        );
     }
 
     #[test]

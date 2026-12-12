@@ -1,0 +1,4 @@
+:host {
+  color: var(--color-primary);
+  padding: var(--spacing-md);
+}

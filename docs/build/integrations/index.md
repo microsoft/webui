@@ -19,6 +19,7 @@ Choose an integration with a compatible runtime and native target:
 | [Go](./go) | `github.com/microsoft/webui/go/v3` with cgo and a matching native SDK |
 | [.NET](./dotnet) | `Microsoft.WebUI` NuGet package with matching native runtime packages |
 | [Python](./python) | Native `microsoft-webui` wheels and source distribution on GitHub Releases; not yet on PyPI |
+| [Dart](./dart) | `package:microsoft_webui` via Pub `git:` (`path: dart`) with `dart:ffi` Native Assets and a matching standalone native SDK; not yet on pub.dev |
 | [C / FFI](./ffi) | Use the shared library's C ABI directly; includes Python `ctypes` examples |
 | [WebAssembly](./wasm) | Generated handler-only, parser-only, or combined bundles for browser-hosted use |
 | [Electron](./electron) | Repository example: render a prebuilt app once and serve it through a custom protocol |
