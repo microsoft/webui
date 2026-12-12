@@ -514,7 +514,8 @@ execute inside a repeat. A repeat *inside* one boundary is allowed. Multiple
 simultaneous occurrences of one declaration require stable keys. The compiler
 rejects placements the HTML parser would move, foreign namespaces (`<svg>`,
 `<math>`), boundaries crossing an incomplete hydration scope, and out-of-order
-deferral declarations (`<fallback>` or `defer`) placed inside a ShadowRoot.
+deferral declarations (`<fallback>` or `defer`) placed inside a ShadowRoot or
+enclosing component template.
 
 The host drives one response session with hybrid in-order and out-of-order
 control using the same verbs: `start` writes up to the next occurrence;

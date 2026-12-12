@@ -17,8 +17,8 @@
 //!   `<template shadowrootmode="...">` so Shadow DOM styling still applies, and
 //!   a deduplicated `<link rel="preload" as="style" href="...">` sibling is
 //!   hoisted immediately before `<template for="wb{id}">`.
-//! - `<link>` tags inside comments, raw-text/RCDATA elements, or inert
-//!   `<template>` elements are untouched.
+//! - `<link>` tags inside comments, raw-text/RCDATA elements (including
+//!   `<noscript>`), or inert `<template>` elements are untouched.
 
 use std::ops::Range;
 
@@ -105,9 +105,14 @@ pub(super) fn extract_hoisted_links(
             continue;
         }
 
-        if is_raw_text_tag(tag.name) && !tag.self_closing {
-            index = find_raw_text_close(bytes, tag.end, tag.name);
-            continue;
+        if is_raw_text_tag(tag.name) {
+            if tag.name.eq_ignore_ascii_case("plaintext") {
+                break;
+            }
+            if !tag.self_closing || tag.name.eq_ignore_ascii_case("noscript") {
+                index = find_raw_text_close(bytes, tag.end, tag.name);
+                continue;
+            }
         }
 
         if tag.name.eq_ignore_ascii_case("template") && !tag.self_closing {
@@ -353,6 +358,11 @@ fn is_raw_text_tag(name: &str) -> bool {
         || name.eq_ignore_ascii_case("textarea")
         || name.eq_ignore_ascii_case("title")
         || name.eq_ignore_ascii_case("xmp")
+        || name.eq_ignore_ascii_case("iframe")
+        || name.eq_ignore_ascii_case("noembed")
+        || name.eq_ignore_ascii_case("noframes")
+        || name.eq_ignore_ascii_case("noscript")
+        || name.eq_ignore_ascii_case("plaintext")
 }
 
 fn find_comment_end(bytes: &[u8], mut pos: usize) -> usize {
@@ -462,17 +472,45 @@ mod tests {
     }
 
     #[test]
-    fn ignores_links_inside_comments_scripts_and_inert_templates() {
+    fn ignores_links_inside_comments_scripts_noscript_and_inert_templates() {
         let html = concat!(
             r#"<!-- <link rel="preload" href="/comment.js"> -->"#,
             r#"<script>const x = '<link rel="stylesheet" href="/script.css">';</script>"#,
+            r#"<noscript><link rel="stylesheet" href="/nojs.css"></noscript>"#,
+            r#"<link rel="stylesheet" href="/live.css">"#,
+            r#"<my-card><template shadowrootmode="open">"#,
+            r#"<noscript><link rel="stylesheet" href="/shadow-nojs.css"></noscript>"#,
+            r#"<link rel="stylesheet" href="/shadow-live.css">"#,
+            r#"</template></my-card>"#,
             r#"<template id="inert"><link rel="stylesheet" href="/inert.css"></template>"#,
             r#"<p>ok</p>"#,
         );
         let mut hoisted = String::new();
         let mut omitted = Vec::new();
         extract_hoisted_links(html, None, &mut hoisted, &mut omitted);
-        assert!(hoisted.is_empty());
-        assert!(omitted.is_empty());
+        assert_eq!(
+            hoisted,
+            concat!(
+                r#"<link rel="stylesheet" href="/live.css">"#,
+                r#"<link rel="preload" as="style" href="/shadow-live.css">"#,
+            )
+        );
+        struct TestWriter<'a>(&'a mut String);
+        impl ResponseWriter for TestWriter<'_> {
+            fn write(&mut self, content: &str) -> Result<()> {
+                self.0.push_str(content);
+                Ok(())
+            }
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut kept = String::new();
+        let mut sink = TestWriter(&mut kept);
+        write_body_excluding_ranges(&mut sink, html, &omitted).expect("write body");
+        assert!(kept.contains(r#"<noscript><link rel="stylesheet" href="/nojs.css"></noscript>"#));
+        assert!(kept
+            .contains(r#"<noscript><link rel="stylesheet" href="/shadow-nojs.css"></noscript>"#));
+        assert!(!kept.contains(r#"href="/live.css""#));
     }
 }

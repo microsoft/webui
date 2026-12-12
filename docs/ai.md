@@ -1242,10 +1242,12 @@ Follow these `ElementInternals` rules in WebUI components:
 Streaming is an opt-in host integration, not required for ordinary SSR.
 `<boundary>` declares a named checkpoint; boundaries cannot nest, occur inside
 repeats, or sit inside `<svg>` / `<math>`. Add an optional direct `<fallback>`
-child (or boolean `defer`) on Document Light DOM boundaries to defer slow
-regions via `advance()` and resolve them in any completion order via
-`resume()` / `resume_current()` (`resumeCurrent()`), while still allowing fast
-boundaries to stream inline in order in the same response. Out-of-order
+child (or boolean `defer`) on entry-document HTML boundaries (outside
+ShadowRoots and enclosing component spans) to defer slow regions via
+`advance()` and resolve them in any completion order via `resume()` /
+`resume_current()` (`resumeCurrent()`), while still allowing fast boundaries
+(and component-owned boundaries) to stream inline in order in the same
+response. Out-of-order
 deferral uses native HTML `<template for>` on Chrome/Edge 150+ and an automatic
 lazy fallback in `@microsoft/webui-framework/streaming.js` on Firefox/Safari.
 Never author generated `<webui-hydrate>` elements or construct browser

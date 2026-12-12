@@ -1331,7 +1331,9 @@ impl ContinuationVm {
                 Arc::from(boundary.name.as_str()),
             ),
         };
-        let deferrable = boundary.deferrable && context.shadow_style_roots.is_empty();
+        let deferrable = boundary.deferrable
+            && context.shadow_style_roots.is_empty()
+            && self.open_spans.is_empty();
         let descriptor = BoundaryDescriptor {
             instance_id,
             declaration_id: boundary.declaration_id,

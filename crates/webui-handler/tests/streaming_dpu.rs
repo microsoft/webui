@@ -296,6 +296,7 @@ fn preload_scanner_hoisting_moves_links_before_template_for_with_nonce() {
             r#"<link rel="preload" as="image" href="{{heroImg}}">"#,
             r#"<link rel="modulepreload" href="/charts.js">"#,
             r#"<link rel="stylesheet" href="/extra.css">"#,
+            r#"<noscript><link rel="stylesheet" href="/nojs.css"></noscript>"#,
             r#"<media-card></media-card>"#,
             "</boundary>",
         )),
@@ -344,10 +345,18 @@ fn preload_scanner_hoisting_moves_links_before_template_for_with_nonce() {
         "document stylesheet must be hoisted before <template for>: {before}"
     );
     assert!(
+        !before.contains("/nojs.css"),
+        "stylesheet inside <noscript> must stay inert and not be hoisted: {before}"
+    );
+    assert!(
         before.contains(
             r#"<link rel="preload" as="style" href="&#x2F;media-card.css" nonce="csp-99">"#
         ),
         "shadow stylesheet preload must be hoisted before <template for>: {before}"
+    );
+    assert!(
+        inside.contains(r#"<noscript><link rel="stylesheet" href="/nojs.css"></noscript>"#),
+        "noscript stylesheet link must remain intact inside <template for>: {inside}"
     );
     assert!(
         inside.contains(r#"<link rel="stylesheet" href="&#x2F;media-card.css" data-webui-resource="media-card" data-webui-strategy="link">"#),
@@ -394,13 +403,13 @@ fn shadow_dom_boundary_rejects_defer_at_runtime_without_poisoning() {
 }
 
 #[test]
-fn light_dom_component_boundary_preserves_lexical_attrs_and_omits_enclosing_span() {
+fn light_dom_component_boundary_stays_inline_so_owner_hydrates_after_body() {
     let protocol = build_protocol(
         &document(r#"<light-shell greeting="Hello"></light-shell>"#),
         &[
             (
                 "light-shell",
-                r#"<div class="shell"><boundary name="slot"><fallback>...</fallback><leaf-card></leaf-card><span>{{greeting}}</span></boundary></div>"#,
+                r#"<div class="shell"><boundary name="slot"><leaf-card></leaf-card><span>{{greeting}}</span></boundary></div>"#,
                 None,
                 true,
             ),
@@ -415,16 +424,65 @@ fn light_dom_component_boundary_preserves_lexical_attrs_and_omits_enclosing_span
     let mut session = new_session(protocol, None);
     let s0 = session.start(&test_json!({})).unwrap();
     let b0 = s0.boundary.unwrap();
+    assert!(
+        !b0.deferrable,
+        "boundary inside a Light DOM component span must stay on the inline-resume path"
+    );
+
+    // Attempting to defer rejects cleanly without poisoning the session.
+    let err = session
+        .advance()
+        .expect_err("deferring a boundary inside an open Light DOM component span must fail");
+    assert!(err.to_string().contains("component span"), "{err}");
+
+    // Resuming inline commits the boundary body BEFORE the enclosing owner span closes.
+    let r0 = session
+        .resume(
+            b0.instance_id,
+            &test_json!({ "title": "Leaf" }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let r0_html = utf8(&r0.bytes);
+    assert!(
+        r0_html.contains(r#"<leaf-card data-ws data-ws-enclosing="0"><em>Leaf</em></leaf-card><span>Hello</span>"#),
+        "{r0_html}"
+    );
+    assert!(
+        r0_html.contains(r#""enclosingSpanInstanceId":0"#),
+        "{r0_html}"
+    );
+    assert!(!r0_html.contains("<!--/ws:0-->"), "{r0_html}");
+
+    // Advancing now closes the owner span after its boundary DOM is in place.
+    let done = session.advance().unwrap();
+    assert!(done.done);
+    let done_html = utf8(&done.bytes);
+    assert!(done_html.contains("<!--/ws:0-->"), "{done_html}");
+    assert!(done_html.contains("[1,3,0,"), "{done_html}");
+}
+
+#[test]
+fn light_dom_component_inside_entry_boundary_defers_and_patches_out_of_order() {
+    let protocol = build_protocol(
+        &document(
+            r#"<boundary name="slot"><fallback>...</fallback><light-card greeting="{{greeting}}"></light-card></boundary>"#,
+        ),
+        &[("light-card", "<em>{{greeting}}: {{title}}</em>", None, true)],
+        ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        },
+    );
+
+    let mut session = new_session(protocol, None);
+    let s0 = session.start(&test_json!({ "greeting": "Hello" })).unwrap();
+    let b0 = s0.boundary.unwrap();
     assert!(b0.deferrable);
     let s1 = session.advance().unwrap();
-    let s1_html = utf8(&s1.bytes);
-    // Enclosing Light DOM component span closes before body_end!
-    assert!(
-        s1_html.contains(r#"<?start name="wb0">...<?end>"#),
-        "{s1_html}"
-    );
-    assert!(s1_html.contains("<!--/ws:0-->"), "{s1_html}");
-    assert!(s1_html.contains("[0,3,0,"), "{s1_html}");
+    assert!(!s1.done);
+    assert!(s1.boundary.is_none());
+    assert!(utf8(&s1.bytes).contains(r#"<?start name="wb0">...<?end>"#));
 
     let p0 = session
         .resume(
@@ -435,11 +493,9 @@ fn light_dom_component_boundary_preserves_lexical_attrs_and_omits_enclosing_span
         .unwrap();
     let p0_html = utf8(&p0.bytes);
     assert!(
-        p0_html.contains("<leaf-card data-ws><em>Leaf</em></leaf-card><span>Hello</span>"),
+        p0_html.contains(r#"<template for="wb0"><!--wb:0--><light-card greeting="Hello" data-ws><em>Hello: Leaf</em></light-card><!--/wb:0-->"#),
         "{p0_html}"
     );
     assert!(!p0_html.contains("enclosingSpanInstanceId"), "{p0_html}");
-    assert!(!p0_html.contains("data-ws-enclosing"), "{p0_html}");
-    assert!(p0_html.contains("[1,0,0,"), "{p0_html}");
     assert!(session.advance().unwrap().done);
 }

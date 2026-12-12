@@ -711,6 +711,12 @@ enum ExplicitDeferReason {
     Fallback,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonDeferrableScope {
+    ShadowRoot,
+    ComponentSpan,
+}
+
 struct BoundaryGraphEdge {
     target: String,
 }
@@ -2220,43 +2226,58 @@ impl HtmlParser {
         Ok(())
     }
 
-    fn finalize_boundary_deferrability(
-        &mut self,
+    fn propagate_record_scope(
+        seeds: HashSet<String>,
         outgoing: &HashMap<String, Vec<BoundaryGraphEdge>>,
-    ) -> Result<()> {
-        let mut shadow_records: HashSet<String> = self
-            .component_dom_analyses
-            .iter()
-            .filter(|(_, analysis)| analysis.uses_shadow_dom)
-            .map(|(id, _)| id.clone())
-            .collect();
-        shadow_records.extend(self.shadow_entered_records.iter().cloned());
-        let mounts: HashMap<String, Vec<String>> = self
-            .route_mount_targets()
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.into_iter().map(str::to_string).collect()))
-            .collect();
-        let mut pending: Vec<String> = shadow_records.iter().cloned().collect();
+        mounts: &HashMap<String, Vec<String>>,
+    ) -> HashSet<String> {
+        let mut enclosed = seeds;
+        let mut pending: Vec<String> = enclosed.iter().cloned().collect();
         while let Some(id) = pending.pop() {
             if let Some(edges) = outgoing.get(&id) {
                 for edge in edges {
-                    if shadow_records.insert(edge.target.clone()) {
+                    if enclosed.insert(edge.target.clone()) {
                         pending.push(edge.target.clone());
                     }
                 }
             }
             if let Some(mounted) = mounts.get(&id) {
                 for target in mounted {
-                    if shadow_records.insert(target.clone()) {
+                    if enclosed.insert(target.clone()) {
                         pending.push(target.clone());
                     }
                 }
             }
         }
+        enclosed
+    }
 
-        let mut violation: Option<(u32, String, String, ExplicitDeferReason)> = None;
+    fn finalize_boundary_deferrability(
+        &mut self,
+        outgoing: &HashMap<String, Vec<BoundaryGraphEdge>>,
+    ) -> Result<()> {
+        let mut shadow_seeds: HashSet<String> = self
+            .component_dom_analyses
+            .iter()
+            .filter(|(_, analysis)| analysis.uses_shadow_dom)
+            .map(|(id, _)| id.clone())
+            .collect();
+        shadow_seeds.extend(self.shadow_entered_records.iter().cloned());
+        let component_seeds: HashSet<String> =
+            self.component_dom_analyses.keys().cloned().collect();
+        let mounts: HashMap<String, Vec<String>> = self
+            .route_mount_targets()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_iter().map(str::to_string).collect()))
+            .collect();
+        let shadow_records = Self::propagate_record_scope(shadow_seeds, outgoing, &mounts);
+        let component_records = Self::propagate_record_scope(component_seeds, outgoing, &mounts);
+
+        let mut violation: Option<(u32, String, String, ExplicitDeferReason, NonDeferrableScope)> =
+            None;
         for (fragment_id, list) in &mut self.fragment_records {
             let record_in_shadow = shadow_records.contains(fragment_id);
+            let record_in_component = component_records.contains(fragment_id);
             for fragment in &mut list.fragments {
                 let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_mut() else {
                     continue;
@@ -2264,33 +2285,41 @@ impl HtmlParser {
                 if boundary.phase() != BoundaryPhase::Start {
                     continue;
                 }
-                let in_shadow = record_in_shadow
+                let scope = if record_in_shadow
                     || self
                         .shadow_authored_boundaries
-                        .contains(&boundary.declaration_id);
-                boundary.deferrable = !in_shadow;
-                if in_shadow {
+                        .contains(&boundary.declaration_id)
+                {
+                    Some(NonDeferrableScope::ShadowRoot)
+                } else if record_in_component {
+                    Some(NonDeferrableScope::ComponentSpan)
+                } else {
+                    None
+                };
+                boundary.deferrable = scope.is_none();
+                if let Some(scope) = scope {
                     if let Some(&reason) =
                         self.explicit_defer_boundaries.get(&boundary.declaration_id)
                     {
                         if violation
                             .as_ref()
-                            .is_none_or(|(id, _, _, _)| boundary.declaration_id < *id)
+                            .is_none_or(|(id, _, _, _, _)| boundary.declaration_id < *id)
                         {
                             violation = Some((
                                 boundary.declaration_id,
                                 boundary.owner_fragment_id.clone(),
                                 boundary.name.clone(),
                                 reason,
+                                scope,
                             ));
                         }
                     }
                 }
             }
         }
-        if let Some((_, owner, name, reason)) = violation {
+        if let Some((_, owner, name, reason, scope)) = violation {
             return Err(Self::finalize_boundary_not_deferrable_error(
-                &owner, &name, reason,
+                &owner, &name, reason, scope,
             ));
         }
         Ok(())
@@ -4465,17 +4494,16 @@ impl HtmlParser {
 
         let name = self.validate_boundary_name(element)?;
         let defer_explicit = self.validate_boundary_attributes(element)?;
-        let in_shadow_now = self.shadow_template_depth > 0
-            || self
-                .component_dom_analyses
-                .get(&owner_fragment_id)
-                .is_some_and(|analysis| analysis.uses_shadow_dom);
-        if defer_explicit && in_shadow_now {
-            return Err(self.boundary_not_deferrable_error(
-                element,
-                &name,
-                ExplicitDeferReason::DeferAttr,
-            ));
+        let non_deferrable_scope = self.non_deferrable_scope_for_owner(&owner_fragment_id);
+        if defer_explicit {
+            if let Some(scope) = non_deferrable_scope {
+                return Err(self.boundary_not_deferrable_error(
+                    element,
+                    &name,
+                    ExplicitDeferReason::DeferAttr,
+                    scope,
+                ));
+            }
         }
         let inserted = self
             .boundary_names_by_owner
@@ -4487,7 +4515,7 @@ impl HtmlParser {
         }
         let key = self.validate_boundary_key(element)?;
         let declaration_id = self.allocate_boundary_declaration_id(element)?;
-        if in_shadow_now {
+        if non_deferrable_scope == Some(NonDeferrableScope::ShadowRoot) {
             self.shadow_authored_boundaries.insert(declaration_id);
         }
         if defer_explicit {
@@ -4505,7 +4533,7 @@ impl HtmlParser {
                     may_repeat: false,
                     phase: BoundaryPhase::Start as i32,
                     fallback_fragment_id: String::new(),
-                    deferrable: !in_shadow_now,
+                    deferrable: non_deferrable_scope.is_none(),
                 }))),
             },
             fragments,
@@ -4566,21 +4594,27 @@ impl HtmlParser {
                 "remove the inner <fallback>; a <boundary> accepts a single direct <fallback> child",
             ));
         }
-        let Some(active) = self.active_boundary.as_mut() else {
+        let Some(active) = self.active_boundary.as_ref() else {
             return Err(self.invalid_boundary_fallback_error(
                 element,
                 "<fallback> is only valid as a direct child of <boundary>",
                 "place <fallback> directly inside <boundary name=\"...\">...</boundary>",
             ));
         };
-        if depth != active.body_depth {
+        let (declaration_id, start_fragment_index, body_depth, has_fallback) = (
+            active.declaration_id,
+            active.start_fragment_index,
+            active.body_depth,
+            active.has_fallback,
+        );
+        if depth != body_depth {
             return Err(self.invalid_boundary_fallback_error(
                 element,
                 "<fallback> must be a direct child of <boundary>",
                 "move <fallback> directly under the enclosing <boundary> element",
             ));
         }
-        if active.has_fallback {
+        if has_fallback {
             return Err(self.invalid_boundary_fallback_error(
                 element,
                 "duplicate <fallback> inside <boundary>",
@@ -4594,27 +4628,24 @@ impl HtmlParser {
                 "remove attributes from <fallback> and place them on an HTML element inside it",
             ));
         }
-        let declaration_id = active.declaration_id;
-        let in_shadow_now = self.shadow_template_depth > 0
-            || self
-                .component_dom_analyses
-                .get(&self.current_fragment_id)
-                .is_some_and(|analysis| analysis.uses_shadow_dom);
-        if in_shadow_now {
-            let boundary_name = fragments
-                .get(active.start_fragment_index)
-                .and_then(|f| match f.fragment.as_ref() {
-                    Some(Fragment::Boundary(b)) => Some(b.name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+        let (boundary_owner, boundary_name) = fragments
+            .get(start_fragment_index)
+            .and_then(|f| match f.fragment.as_ref() {
+                Some(Fragment::Boundary(b)) => Some((b.owner_fragment_id.clone(), b.name.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| (self.current_fragment_id.clone(), String::new()));
+        if let Some(scope) = self.non_deferrable_scope_for_owner(&boundary_owner) {
             return Err(self.boundary_not_deferrable_error(
                 element,
                 &boundary_name,
                 ExplicitDeferReason::Fallback,
+                scope,
             ));
         }
-        active.has_fallback = true;
+        if let Some(active) = self.active_boundary.as_mut() {
+            active.has_fallback = true;
+        }
         self.explicit_defer_boundaries
             .insert(declaration_id, ExplicitDeferReason::Fallback);
         self.flush_raw_buffer(fragments);
@@ -4918,6 +4949,20 @@ impl HtmlParser {
             .into()
     }
 
+    #[inline]
+    fn non_deferrable_scope_for_owner(&self, owner: &str) -> Option<NonDeferrableScope> {
+        if self.shadow_template_depth > 0 {
+            return Some(NonDeferrableScope::ShadowRoot);
+        }
+        self.component_dom_analyses.get(owner).map(|analysis| {
+            if analysis.uses_shadow_dom {
+                NonDeferrableScope::ShadowRoot
+            } else {
+                NonDeferrableScope::ComponentSpan
+            }
+        })
+    }
+
     #[cold]
     #[inline(never)]
     fn boundary_not_deferrable_error(
@@ -4925,24 +4970,32 @@ impl HtmlParser {
         element: &Element<'_>,
         name: &str,
         reason: ExplicitDeferReason,
+        scope: NonDeferrableScope,
     ) -> ParserError {
         let feature = match reason {
             ExplicitDeferReason::DeferAttr => "`defer`",
             ExplicitDeferReason::Fallback => "`<fallback>`",
         };
-        self.authoring_error_at(
-            codes::BOUNDARY_NOT_DEFERRABLE,
-            format!("boundary \"{name}\" uses {feature} inside a ShadowRoot"),
-            element,
-        )
-        .element("boundary")
-        .snippet(format!("name=\"{name}\""))
-        .help(
-            "out-of-order `<template for>` patches in `<body>` can only target Document TreeScope \
-             HTML parents; move the `<boundary>` into Document Light DOM (or build with `--dom light`), \
-             or remove `defer`/`<fallback>` to stream this boundary in order",
-        )
-        .into()
+        let (message, help) = match scope {
+            NonDeferrableScope::ShadowRoot => (
+                format!("boundary \"{name}\" uses {feature} inside a ShadowRoot"),
+                "out-of-order `<template for>` patches in `<body>` can only target Document \
+                 TreeScope HTML parents outside component spans; move the `<boundary>` into the \
+                 entry document, or remove `defer`/`<fallback>` to stream this boundary in order",
+            ),
+            NonDeferrableScope::ComponentSpan => (
+                format!("boundary \"{name}\" uses {feature} inside a component template"),
+                "an enclosing component span closes and hydrates before `</body>`, so out-of-order \
+                 `<template for>` patches cannot complete its DOM before hydration; move the \
+                 `<boundary>` into the entry document, or remove `defer`/`<fallback>` to stream \
+                 this boundary in order",
+            ),
+        };
+        self.authoring_error_at(codes::BOUNDARY_NOT_DEFERRABLE, message, element)
+            .element("boundary")
+            .snippet(format!("name=\"{name}\""))
+            .help(help)
+            .into()
     }
 
     #[cold]
@@ -4951,24 +5004,38 @@ impl HtmlParser {
         owner: &str,
         name: &str,
         reason: ExplicitDeferReason,
+        scope: NonDeferrableScope,
     ) -> ParserError {
         let feature = match reason {
             ExplicitDeferReason::DeferAttr => "`defer`",
             ExplicitDeferReason::Fallback => "`<fallback>`",
         };
-        Diagnostic::error(format!(
-            "boundary \"{name}\" uses {feature} in a template rendered inside a ShadowRoot"
-        ))
-        .code(codes::BOUNDARY_NOT_DEFERRABLE)
-        .component(owner)
-        .element("boundary")
-        .snippet(format!("name=\"{name}\""))
-        .help(
-            "out-of-order `<template for>` patches in `<body>` can only target Document TreeScope \
-             HTML parents; render the enclosing component in Light DOM (`--dom light`), move the \
-             `<boundary>` into Document Light DOM, or remove `defer`/`<fallback>` to stream in order",
-        )
-        .into()
+        let (message, help) = match scope {
+            NonDeferrableScope::ShadowRoot => (
+                format!(
+                    "boundary \"{name}\" uses {feature} in a template rendered inside a ShadowRoot"
+                ),
+                "out-of-order `<template for>` patches in `<body>` can only target Document \
+                 TreeScope HTML parents outside component spans; move the `<boundary>` into the \
+                 entry document, or remove `defer`/`<fallback>` to stream in order",
+            ),
+            NonDeferrableScope::ComponentSpan => (
+                format!(
+                    "boundary \"{name}\" uses {feature} in a template rendered inside a component span"
+                ),
+                "an enclosing component span closes and hydrates before `</body>`, so out-of-order \
+                 `<template for>` patches cannot complete its DOM before hydration; move the \
+                 `<boundary>` into the entry document, or remove `defer`/`<fallback>` to stream \
+                 in order",
+            ),
+        };
+        Diagnostic::error(message)
+            .code(codes::BOUNDARY_NOT_DEFERRABLE)
+            .component(owner)
+            .element("boundary")
+            .snippet(format!("name=\"{name}\""))
+            .help(help)
+            .into()
     }
 
     #[cold]
@@ -11998,7 +12065,33 @@ mod tests {
             ParserError::Template(diag) if diag.error_code() == Some(codes::BOUNDARY_NOT_DEFERRABLE)
         ));
 
-        // Same Light DOM component rendered directly in Document Light DOM succeeds and is deferrable:
+        // Light DOM component with explicit `<fallback>` or `defer` is rejected so the
+        // enclosing component span never hydrates against fallback DOM before `</body>`:
+        let mut light_fallback_parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        });
+        light_fallback_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "light-shell",
+                html_content: r#"<boundary name="slow"><fallback>loading</fallback><p>done</p></boundary>"#,
+                css_content: None,
+                is_client_owned: true,
+                script_path: None,
+            })
+            .unwrap();
+        let err = light_fallback_parser
+            .parse("index.html", "<body><light-shell></light-shell></body>")
+            .expect_err("fallback inside Light DOM component template must fail");
+        assert!(matches!(
+            err,
+            ParserError::Template(diag) if diag.error_code() == Some(codes::BOUNDARY_NOT_DEFERRABLE)
+        ));
+
+        // Plain `<boundary>` inside a Light DOM component template compiles for inline resume
+        // (`deferrable == false`), while an entry-document `<boundary>` wrapping a Light DOM
+        // component compiles as `deferrable == true`:
         let mut light_parser = HtmlParser::with_options(ParserOptions {
             dom_strategy: DomStrategy::Light,
             ..Default::default()
@@ -12007,17 +12100,30 @@ mod tests {
             .component_registry_mut()
             .register_component(ComponentRegistration {
                 tag_name: "light-shell",
-                html_content: r#"<boundary name="slow"><fallback>loading</fallback><p>done</p></boundary>"#,
+                html_content: r#"<boundary name="inline-slot"><p>{{greeting}}</p></boundary>"#,
                 css_content: None,
-                is_client_owned: false,
+                is_client_owned: true,
                 script_path: None,
             })
             .unwrap();
         light_parser
-            .parse("index.html", "<body><light-shell></light-shell></body>")
-            .expect("Light DOM component boundary with fallback must parse");
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "light-card",
+                html_content: r#"<p>{{title}}</p>"#,
+                css_content: None,
+                is_client_owned: true,
+                script_path: None,
+            })
+            .unwrap();
+        light_parser
+            .parse(
+                "index.html",
+                r#"<body><light-shell></light-shell><boundary name="entry-slot"><fallback>loading</fallback><light-card></light-card></boundary></body>"#,
+            )
+            .expect("inline component boundary + entry-level deferred Light DOM boundary must parse");
         let records = light_parser.into_fragment_records();
-        let boundary = records["light-shell"]
+        let component_boundary = records["light-shell"]
             .fragments
             .iter()
             .find_map(|f| match f.fragment.as_ref() {
@@ -12025,8 +12131,17 @@ mod tests {
                 _ => None,
             })
             .expect("boundary in light-shell");
-        assert!(boundary.deferrable);
-        assert!(!boundary.fallback_fragment_id.is_empty());
+        assert!(!component_boundary.deferrable);
+        let entry_boundary = records["index.html"]
+            .fragments
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Boundary(b)) if b.phase() == BoundaryPhase::Start => Some(b),
+                _ => None,
+            })
+            .expect("boundary in index.html");
+        assert!(entry_boundary.deferrable);
+        assert!(!entry_boundary.fallback_fragment_id.is_empty());
     }
 
     #[test]

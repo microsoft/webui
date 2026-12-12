@@ -92,8 +92,9 @@ The host receives the next occurrence as:
 - `name` is unique only within that owner.
 - `key` distinguishes multiple static occurrences of one component-owned
   declaration when required.
-- `deferrable` is `true` when the boundary sits in a Document HTML parent and
-  can be deferred out of order via `advance()` and later resolved via
+- `deferrable` is `true` when the boundary sits in an entry-document HTML
+  parent (outside ShadowRoots and enclosing component spans) and can be
+  deferred out of order via `advance()` and later resolved via
   `resume()` / `resume_current()` (`resumeCurrent()`).
 
 ### Optional fallback markup for out-of-order boundaries
@@ -272,13 +273,16 @@ overlays that frozen parent state. Resolution order remains:
   content, raw or inert elements, authored `<template>`, or table/select
   foster-parenting contexts.
 - Out-of-order deferral (`advance()` on a pending boundary, `<fallback>`, or
-  `defer`) requires a Document `TreeScope` HTML parent (entry `<body>`, Light
-  DOM components built with `--dom light`, or Document-scoped route content).
-  Authoring `<fallback>` or `defer` directly or transitively inside a
-  ShadowRoot fails the build with `boundary-not-deferrable`. Boundaries inside
-  Shadow DOM without `<fallback>` or `defer` remain valid for in-order
-  `resume()`. Shadow DOM components *inside* a Document-level `<boundary>` are
-  fully supported for out-of-order streaming.
+  `defer`) requires an entry-document HTML parent outside ShadowRoots and
+  enclosing component spans (entry `<body>`, entry `<if>`, or inline
+  Document-scoped `<route>` content). Authoring `<fallback>` or `defer`
+  directly or transitively inside a ShadowRoot or enclosing component template
+  fails the build with `boundary-not-deferrable` so enclosing component spans
+  always hydrate only after their boundary DOM is present. Boundaries inside
+  ShadowRoots or component templates without `<fallback>` or `defer` remain
+  valid for in-order `resume()`. Shadow DOM and Light DOM components *inside*
+  an entry-document `<boundary>` are fully supported for out-of-order
+  streaming.
 - `<fallback>` must be a single, attribute-free direct child of `<boundary>`
   (`invalid-boundary-fallback`) and cannot contain component hosts, routes,
   outlets, lazy `<if>`, or nested boundaries.

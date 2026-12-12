@@ -44,14 +44,18 @@ out-of-order Declarative Partial Updates (DPU) within one response:
   authored), parks only that occurrence's compact frame coordinates and lexical
   scope (no full-state clone and no DOM buffering), skips its body, and
   continues flushing the shell until the next boundary or `body_end`.
-- Out-of-order deferral requires a Document `TreeScope` HTML parent (entry
-  `<body>`, `--dom light` components, or Document-scoped route content).
+- Out-of-order deferral requires an entry-document HTML parent outside
+  ShadowRoots and enclosing component spans (entry `<body>`, entry `<if>`, or
+  inline Document-scoped `<route>` content; components *inside* that boundary,
+  whether Shadow DOM or Light DOM, hydrate normally when patched).
   Boundaries inside `<svg>` / `<math>` are rejected at compile time; boundaries
   authored with `<fallback>` or `defer` directly or transitively inside a
-  ShadowRoot are rejected at compile time (`boundary-not-deferrable`). Shadow
-  DOM boundaries without `<fallback>` / `defer` remain valid for in-order
-  `resume()`, and attempting to defer them via `advance()` fails before writing
-  a byte without poisoning the session.
+  ShadowRoot or enclosing component template are rejected at compile time
+  (`boundary-not-deferrable`) so enclosing component spans never hydrate against
+  fallback DOM before `body_end`. Boundaries inside ShadowRoots or component
+  templates without `<fallback>` / `defer` remain valid for in-order `resume()`,
+  and attempting to defer them via `advance()` fails before writing a byte
+  without poisoning the session.
 - If deferred occurrences remain when the shell reaches structural `body_end`,
   the handler flushes any `body_inject` / `$webui.bodyEnd` HTML and pauses
   before terminal (`boundary: None, done: false`). Deferred occurrences are

@@ -219,9 +219,9 @@ pub(super) fn boundary_not_deferrable_error(declaration_id: u32) -> HandlerError
     streaming_boundary_error(
         "advance",
         &format!(
-            "boundary declaration {declaration_id} sits inside a ShadowRoot and cannot be \
-             deferred out of order with <template for>; call resume() in order, or move the \
-             boundary into Document Light DOM"
+            "boundary declaration {declaration_id} sits inside a ShadowRoot or enclosing component \
+             span and cannot be deferred out of order with <template for>; call resume() in order, \
+             or move the boundary into the entry document"
         ),
     )
 }
