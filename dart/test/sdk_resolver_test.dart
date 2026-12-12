@@ -285,11 +285,12 @@ void main() {
         out: logs,
         isLinuxMuslHost: () => false,
       );
+      final canonicalLibPath = p.normalize(libFile.resolveSymbolicLinksSync());
       expect(
         logs.toString().trim(),
         allOf(
           startsWith('microsoft_webui: tier=lib_path version=local-lib '),
-          contains('dylib=${libFile.path}'),
+          contains('dylib=$canonicalLibPath'),
           endsWith('sha256=$expectedSha'),
         ),
       );
