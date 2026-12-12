@@ -547,7 +547,7 @@ non-streaming output does not acquire streaming markers or state.
 | --- | --- |
 | `webui` Rust library and CLI | Build/inspect protocols, render requests, serve template previews, and supervise native application builds and hosts. |
 | `@microsoft/webui` | Runtime-only Node API for protocol loading, rendering, streaming, and inspection. The explicit `@microsoft/webui/build.js` entry owns template compilation and external projection proof. Browser framework and router are separate packages. |
-| C FFI, .NET, Go, Python, WASM | Load a protocol once and expose rendering through host-native ownership and errors. Binding-specific APIs expose partial, token, and streaming operations where supported. WASM can also build protocols when its parser feature is selected. |
+| C FFI, .NET, Go, Dart, Python, WASM | Load a protocol once and expose rendering through host-native ownership and errors. Binding-specific APIs expose partial, token, and streaming operations where supported. WASM can also build protocols when its parser feature is selected. |
 | `webui-press` | Convert Markdown/site templates to WebUI page inputs, resolve nested site regions and theme-family styles at build time, and share a validated client projection across page builds. |
 | `webui-desktop` | Run a compiled artifact through a native webview and Rust host, or opt into a native window for an existing loopback HTTP host without rendering its artifact again. |
 
@@ -563,6 +563,12 @@ concurrent renders borrow an immutable loaded protocol, closure waits for
 active calls, thread-local errors are copied on their calling OS thread, and
 returned HTML belongs to Go. The module does not compile templates, acquire
 native libraries, or own an HTTP server.
+The Dart package wraps the C ABI through `@Native` external bindings with
+single-isolate handle ownership, deterministic `close()`, and finalizer backup:
+an offline Native Assets build hook verifies the standalone SDK metadata and
+hashes at build time and bundles the prebuilt shared library without a host C
+compiler. Like Go, the package does not compile templates, download native
+libraries, or own an HTTP server.
 Owned streaming sessions are single-driver even when loaded protocols are
 shared across concurrent requests. Host bindings must preserve the same
 render and state semantics without silently falling back to a different
@@ -610,9 +616,11 @@ the scaffolder or compiling templates at request time.
 Native C ABI SDKs are language-neutral standalone release archives, separate
 from both browser toolchains and npm packages. Release staging owns their
 version, target identity, and integrity inventory. Platform libraries must remain relocatable rather than
-retaining build-machine paths. Go source modules are distributed independently
-of those libraries, with a matching release identity and Go's subdirectory
-module tags. Neither Go consumers nor deployed native renderers require npm.
+retaining build-machine paths. Go source modules and the Dart subdirectory package are distributed
+independently of those libraries with a matching release identity: Go uses
+subdirectory module tags, while Dart consumers pin the `dart` subdirectory via
+Pub `git:` dependencies and bundle the verified dynamic library through Native
+Assets build hooks. Neither Go, Dart, nor deployed native renderers require npm.
 Press's optional browser appearance layer owns document preferences and native
 theme transitions, independently of control presentation. Pre-paint restoration
 uses a build-generated, shared same-origin script loaded before stylesheet

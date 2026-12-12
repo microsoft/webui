@@ -27,3 +27,8 @@ packages/webui/bin/webui.exe
 crates/webui-ffi/tests/fixtures/protocol.bin
 crates/webui-desktop/assets/ipc/
 crates/webui-cli/assets/
+
+# Dart package & build artifacts
+.dart_tool/
+dart/build/
+dart/pubspec.lock

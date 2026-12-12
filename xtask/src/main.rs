@@ -4,6 +4,7 @@
 mod build_examples;
 mod build_wasm;
 mod cargo_artifacts;
+mod dart_tests;
 mod desktop_acceptance;
 mod desktop_assets;
 #[path = "../../crates/webui-desktop/runtime/deployment.rs"]
@@ -17,6 +18,7 @@ mod hotfix;
 mod license_headers;
 mod native_assets;
 mod native_ipc;
+mod native_sdk_test_support;
 mod native_toolchain;
 mod native_toolchain_command;
 mod node_addons;
@@ -89,6 +91,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("test-dart") => match dart_tests::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Dart binding tests failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Some("test-desktop") => with_desktop_assets(|| run_steps(&[Step::TEST_DESKTOP])),
         Some("desktop-acceptance") => with_desktop_assets(|| match desktop_acceptance::run() {
             Ok(()) => ExitCode::SUCCESS,
@@ -132,6 +141,9 @@ fn main() -> ExitCode {
             e2e_approve::run(run_id)
         }
         Some("version") => {
+            if args.len() > 3 {
+                return version::run(None);
+            }
             let ver = args.get(2).map(|s| s.as_str());
             version::run(ver)
         }
@@ -196,6 +208,7 @@ fn usage() -> ExitCode {
            deny    Run cargo-deny license/advisory checks\n  \
            test    Run all tests\n  \
            test-go  Run native Go binding race tests and vet with a compiled fixture\n  \
+           test-dart  Run native Dart binding format, analyzer, FFI, and standalone SDK consumer tests\n  \
            test-desktop  Run desktop SDK feature combinations and isolated Windows native tests\n  \
            desktop-acceptance  Run desktop SDK, binding, and browser contracts\n  \
            native-ipc [--timeout SECONDS] [--fail-fast] [--plan darwin|win32|linux]  Run native IPC source/package and no-IPC contracts\n  \
@@ -213,7 +226,7 @@ fn usage() -> ExitCode {
            dev <app>  Run example app in dev mode (server + client watch concurrently)\n  \
            e2e [--update-snapshots]  Run Playwright E2E tests for all example apps\n  \
            e2e-approve [run-id]  Download CI screenshot baselines and apply locally\n  \
-           version <semver>  Update version across all Cargo.toml and package.json files\n  \
+           version (<semver> | --check)  Update or verify versions across workspace manifests and bindings\n  \
            hotfix <commit> <oldest-tag> [--dry-run] [--support-commit <commit>]  Backport a commit and publish incremented hotfix branches\n  \
            publish-build --target <triple> [--profile release|debug] [--output <dir>] [--native-only|--python-only|--portable-only]  Build, stage, and optionally export one target's native artifacts and Python wheel\n  \
            sdk-stage [--target <triple|all>]  Stage already-built SDK and Go module artifacts without publishing\n  \
@@ -705,6 +718,7 @@ fn check() -> ExitCode {
     eprintln!("\n{} Phase 1 — lint", console::style("▸").cyan().bold());
     if run_steps(&[
         Step::LICENSE_HEADERS,
+        Step::VERSION_CHECK,
         Step::FMT,
         Step::CLIPPY,
         Step::PROTO_CHECK,
@@ -807,6 +821,10 @@ impl Step {
         name: "license-headers",
         run: license_headers::check,
     };
+    const VERSION_CHECK: Self = Self {
+        name: "version (drift check)",
+        run: version::check,
+    };
     const FMT: Self = Self {
         name: "fmt",
         run: || {
@@ -868,6 +886,11 @@ impl Step {
             node_tests::run()?;
             if go_available {
                 go_tests::run_suite()?;
+            }
+            if dart_tests::available()? {
+                dart_tests::run_suite()?;
+            } else {
+                eprintln!("\x1b[33mSkipping Dart binding tests (Dart 3.14+ not found)\x1b[0m");
             }
             run_command_quiet(
                 "node",

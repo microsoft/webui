@@ -26,6 +26,9 @@ jobs:
       - name: License headers
         run: cargo xtask license-headers
 
+      - name: Check version sync
+        run: cargo xtask version --check
+
       - name: Format
         run: cargo fmt --all --check
 
@@ -114,6 +117,7 @@ jobs:
           shared-cache-key: ubuntu-build
           skip-build: 'true'
           go: '1.25.x'
+          dart: '3.14'
           rust-targets: wasm32-unknown-unknown
           install-wasm-pack: 'true'
 
@@ -130,6 +134,9 @@ jobs:
 
       - name: Test native Go binding
         run: cargo xtask test-go
+
+      - name: Test native Dart binding
+        run: cargo xtask test-dart
 
       - name: Install native IPC test display
         run: sudo apt-get install -y -qq apparmor dbus-x11 xvfb xauth
@@ -182,6 +189,7 @@ jobs:
         with:
           skip-build: 'true'
           go: '1.25.x'
+          dart: '3.14'
           rust-targets: wasm32-unknown-unknown
           install-wasm-pack: 'true'
           save-rust-cache: 'false'
@@ -202,6 +210,9 @@ jobs:
 
       - name: Test native Go binding
         run: cargo xtask test-go
+
+      - name: Test native Dart binding
+        run: cargo xtask test-dart
 
       - name: Test native desktop SDK
         run: |
@@ -280,6 +291,7 @@ jobs:
         with:
           skip-build: 'true'
           go: '1.25.x'
+          dart: '3.14'
           rust-targets: wasm32-unknown-unknown
           install-wasm-pack: 'true'
           save-rust-cache: 'false'
@@ -334,6 +346,9 @@ jobs:
 
       - name: Test native Go binding
         run: cargo xtask test-go
+
+      - name: Test native Dart binding
+        run: cargo xtask test-dart
 
       - name: Fetch native IPC test dependencies
         run: cargo fetch --locked

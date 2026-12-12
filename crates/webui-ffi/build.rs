@@ -4,8 +4,12 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Use the target, not the build host: release aggregation must copy an
     // already-relocatable dylib without modifying its bytes or code signature.
+    // Reserve full Mach-O load-command padding so downstream bundlers (such as
+    // Dart's Native Assets hook runner) can rewrite `LC_ID_DYLIB` on staged
+    // copies with `install_name_tool -id <path>`.
     if std::env::var("CARGO_CFG_TARGET_OS")? == "macos" {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libwebui_ffi.dylib");
+        println!("cargo:rustc-cdylib-link-arg=-Wl,-headerpad_max_install_names");
     }
 
     #[cfg(feature = "regenerate-header")]

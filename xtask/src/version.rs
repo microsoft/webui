@@ -1,14 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Atomic version bumping across all Cargo.toml and package.json files.
+//! Atomic version bumping and drift verification across workspace manifests and bindings.
 //!
-//! The update pipeline has two phases:
+//! The pipeline has two phases:
 //!
 //! 1. **Discovery** – [`discover_targets`] walks the workspace and collects
-//!    every file whose version must be bumped into a `Vec<VersionTarget>`.
-//! 2. **Execution** – [`run`] iterates the targets and applies the appropriate
-//!    updater via [`execute_update`], logging each result uniformly.
+//!    every file whose version must be synchronized into a `Vec<VersionTarget>`.
+//! 2. **Execution** – [`run`] either updates every target or checks for drift
+//!    against `[workspace.package].version` via [`execute_update`].
 
 use crate::release_version::ReleaseVersion;
 use std::fs;
@@ -24,12 +24,14 @@ enum VersionFormat {
     Release,
     Python,
     PythonCargo,
+    Dart,
 }
 
 struct VersionValues {
     release: String,
     python: String,
     python_cargo: String,
+    dart: String,
     npm_dist_tag: String,
 }
 
@@ -39,6 +41,7 @@ impl VersionValues {
             release: parsed.to_string(),
             python: parsed.python_version(),
             python_cargo: parsed.python_cargo_version(),
+            dart: parsed.dart_version(),
             npm_dist_tag: parsed.npm_dist_tag(),
         }
     }
@@ -48,6 +51,7 @@ impl VersionValues {
             VersionFormat::Release => &self.release,
             VersionFormat::Python => &self.python,
             VersionFormat::PythonCargo => &self.python_cargo,
+            VersionFormat::Dart => &self.dart,
         }
     }
 }
@@ -79,6 +83,10 @@ enum UpdateStrategy {
     },
     /// Replace the public Go binding's release version.
     GoVersion,
+    /// Replace column-0 `version:` in `dart/pubspec.yaml`.
+    DartPubspec(VersionFormat),
+    /// Replace `webuiSdkVersion` in `dart/lib/src/version.dart`.
+    DartVersionConst,
 }
 
 /// A single file whose version must be updated.
@@ -169,6 +177,24 @@ fn discover_targets(root: &Path) -> Vec<VersionTarget> {
         });
     }
 
+    let dart_pubspec = root.join("dart/pubspec.yaml");
+    if dart_pubspec.exists() {
+        targets.push(VersionTarget {
+            path: dart_pubspec,
+            strategy: UpdateStrategy::DartPubspec(VersionFormat::Dart),
+            required: true,
+        });
+    }
+
+    let dart_version = root.join("dart/lib/src/version.dart");
+    if dart_version.exists() {
+        targets.push(VersionTarget {
+            path: dart_version,
+            strategy: UpdateStrategy::DartVersionConst,
+            required: true,
+        });
+    }
+
     let python_cargo_manifest = root.join("crates").join("webui-python").join("Cargo.toml");
     for toml in find_crate_cargo_tomls(root) {
         let package_format = (toml == python_cargo_manifest).then_some(VersionFormat::PythonCargo);
@@ -191,56 +217,113 @@ fn discover_targets(root: &Path) -> Vec<VersionTarget> {
     targets
 }
 
-/// Dispatch a version update to the right updater function.
-fn execute_update(target: &VersionTarget, versions: &VersionValues) -> Result<bool, String> {
+/// Whether target inspection modifies files on disk or only checks for drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    Write,
+    Check,
+}
+
+/// Outcome of inspecting or updating a single [`VersionTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetOutcome {
+    /// Whether at least one version/tag field managed by this target existed.
+    matched: bool,
+    /// Whether one or more managed fields differed from the expected values.
+    drifted: bool,
+}
+
+fn detect_newline(content: &str) -> &'static str {
+    if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// Dispatch a version inspection or update to the right updater function.
+fn execute_update(
+    target: &VersionTarget,
+    versions: &VersionValues,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     match &target.strategy {
         UpdateStrategy::TomlSection { section, format } => {
-            update_toml_section_version(&target.path, section, versions.get(*format))
+            update_toml_section_version(&target.path, section, versions.get(*format), mode)
         }
-        UpdateStrategy::PackageJson => {
-            update_package_json(&target.path, &versions.release, &versions.npm_dist_tag)
-        }
-        UpdateStrategy::CargoLock => {
-            update_cargo_lock_versions(&target.path, &versions.release, &versions.python_cargo)
-        }
+        UpdateStrategy::PackageJson => update_package_json(
+            &target.path,
+            &versions.release,
+            &versions.npm_dist_tag,
+            mode,
+        ),
+        UpdateStrategy::CargoLock => update_cargo_lock_versions(
+            &target.path,
+            &versions.release,
+            &versions.python_cargo,
+            mode,
+        ),
         UpdateStrategy::CrateManifest { package_format } => update_crate_manifest(
             &target.path,
             package_format.map(|format| versions.get(format)),
             &versions.release,
+            mode,
         ),
-        UpdateStrategy::DotnetProps => update_dotnet_version(&target.path, &versions.release),
+        UpdateStrategy::DotnetProps => update_dotnet_version(&target.path, &versions.release, mode),
         UpdateStrategy::Pyproject(format) => {
-            update_pyproject_version(&target.path, versions.get(*format))
+            update_pyproject_version(&target.path, versions.get(*format), mode)
         }
         UpdateStrategy::RustConst { name, format } => {
-            update_rust_string_const(&target.path, name, versions.get(*format))
+            update_rust_string_const(&target.path, name, versions.get(*format), mode)
         }
-        UpdateStrategy::GoVersion => {
-            update_quoted_const(&target.path, "const Version = \"", &versions.release)
+        UpdateStrategy::GoVersion => update_quoted_const(
+            &target.path,
+            "const Version = \"",
+            '"',
+            &versions.release,
+            mode,
+        ),
+        UpdateStrategy::DartPubspec(format) => {
+            update_dart_pubspec_version(&target.path, versions.get(*format), mode)
         }
+        UpdateStrategy::DartVersionConst => update_quoted_const(
+            &target.path,
+            "const String webuiSdkVersion = '",
+            '\'',
+            &versions.release,
+            mode,
+        ),
     }
 }
 
-fn apply_update(result: Result<bool, String>, target: &VersionTarget) -> Result<bool, String> {
+fn apply_update(
+    result: Result<TargetOutcome, String>,
+    target: &VersionTarget,
+) -> Result<TargetOutcome, String> {
     match result {
-        Ok(true) => Ok(true),
-        Ok(false) if target.required => Err(format!(
+        Ok(outcome) if !outcome.matched && target.required => Err(format!(
             "No version field found in {}",
             target.path.display()
         )),
-        Ok(false) => Ok(false),
-        Err(error) => Err(error),
+        other => other,
     }
 }
 
 /// Update `version = "..."` inside a specific TOML section of a file.
-fn update_toml_section_version(path: &Path, section: &str, version: &str) -> Result<bool, String> {
+fn update_toml_section_version(
+    path: &Path,
+    section: &str,
+    version: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let newline = detect_newline(&content);
 
     let mut result = String::with_capacity(content.len());
     let mut in_section = false;
-    let mut updated = false;
+    let mut matched = false;
+    let mut drifted = false;
 
     for line in content.lines() {
         let trimmed = line.trim();
@@ -249,22 +332,25 @@ fn update_toml_section_version(path: &Path, section: &str, version: &str) -> Res
         } else if trimmed.starts_with('[') {
             in_section = false;
         }
-        if in_section && trimmed.starts_with("version") && trimmed.contains('=') && !updated {
-            result.push_str("version = \"");
-            result.push_str(version);
-            result.push_str("\"\n");
-            updated = true;
+        if in_section && trimmed.starts_with("version") && trimmed.contains('=') && !matched {
+            matched = true;
+            let expected_line = format!("version = \"{version}\"");
+            if line != expected_line {
+                drifted = true;
+            }
+            result.push_str(&expected_line);
+            result.push_str(newline);
         } else {
             result.push_str(line);
-            result.push('\n');
+            result.push_str(newline);
         }
     }
 
-    if updated {
+    if mode == RunMode::Write && matched && drifted {
         fs::write(path, &result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     }
 
-    Ok(updated)
+    Ok(TargetOutcome { matched, drifted })
 }
 
 /// Update first-party package versions in `Cargo.lock`.
@@ -272,12 +358,15 @@ fn update_cargo_lock_versions(
     path: &Path,
     release_version: &str,
     python_cargo_version: &str,
-) -> Result<bool, String> {
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let newline = detect_newline(&content);
     let mut result = String::with_capacity(content.len());
     let mut package_version = None;
-    let mut updated = false;
+    let mut matched = false;
+    let mut drifted = false;
 
     for line in content.lines() {
         let trimmed = line.trim();
@@ -296,21 +385,24 @@ fn update_cargo_lock_versions(
 
         if let Some(version) = package_version.filter(|_| trimmed.starts_with("version = \"")) {
             if let Some(new_line) = replace_inline_version(line, version) {
+                matched = true;
+                if new_line != line {
+                    drifted = true;
+                }
                 result.push_str(&new_line);
-                result.push('\n');
-                updated = true;
+                result.push_str(newline);
                 continue;
             }
         }
         result.push_str(line);
-        result.push('\n');
+        result.push_str(newline);
     }
 
-    if updated {
+    if mode == RunMode::Write && drifted {
         fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     }
 
-    Ok(updated)
+    Ok(TargetOutcome { matched, drifted })
 }
 
 /// Update `version = "..."` in `[workspace.package]` of root Cargo.toml.
@@ -319,7 +411,9 @@ fn update_cargo_lock_versions(
 #[cfg(test)]
 fn update_cargo_workspace_version(root: &Path, version: &str) -> Result<(), String> {
     let cargo_path = root.join("Cargo.toml");
-    if !update_toml_section_version(&cargo_path, "[workspace.package]", version)? {
+    if !update_toml_section_version(&cargo_path, "[workspace.package]", version, RunMode::Write)?
+        .matched
+    {
         return Err("Could not find version in [workspace.package]".to_string());
     }
     Ok(())
@@ -362,16 +456,22 @@ fn find_crate_cargo_tomls(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Update `version = "..."` in inter-crate dependency lines of a crate's Cargo.toml.
-fn update_crate_dep_versions(path: &Path, version: &str) -> Result<bool, String> {
+fn update_crate_dep_versions(
+    path: &Path,
+    version: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     let release = ReleaseVersion::parse(version)
         .ok_or_else(|| format!("Invalid release version for {}: {version}", path.display()))?;
     let exact_version = (!release.is_stable()).then(|| format!("={version}"));
     let dependency_version = exact_version.as_deref().unwrap_or(version);
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let newline = detect_newline(&content);
 
     let mut result = String::with_capacity(content.len());
-    let mut changed = false;
+    let mut matched = false;
+    let mut drifted = false;
 
     for line in content.lines() {
         let trimmed = line.trim();
@@ -380,42 +480,53 @@ fn update_crate_dep_versions(path: &Path, version: &str) -> Result<bool, String>
             && trimmed.contains("version")
         {
             if let Some(new_line) = replace_inline_version(line, dependency_version) {
+                matched = true;
+                if new_line != line {
+                    drifted = true;
+                }
                 result.push_str(&new_line);
-                result.push('\n');
-                changed = true;
+                result.push_str(newline);
                 continue;
             }
         }
         result.push_str(line);
-        result.push('\n');
+        result.push_str(newline);
     }
 
-    if changed {
+    if mode == RunMode::Write && drifted {
         fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     }
 
-    Ok(changed)
+    Ok(TargetOutcome { matched, drifted })
 }
 
 fn update_crate_manifest(
     path: &Path,
     package_version: Option<&str>,
     dependency_version: &str,
-) -> Result<bool, String> {
-    let package_changed = match package_version {
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
+    let package_outcome = match package_version {
         Some(version) => {
-            if !update_toml_section_version(path, "[package]", version)? {
+            let outcome = update_toml_section_version(path, "[package]", version, mode)?;
+            if !outcome.matched {
                 return Err(format!(
                     "Could not find [package].version in {}",
                     path.display()
                 ));
             }
-            true
+            outcome
         }
-        None => false,
+        None => TargetOutcome {
+            matched: false,
+            drifted: false,
+        },
     };
-    let dependencies_changed = update_crate_dep_versions(path, dependency_version)?;
-    Ok(package_changed || dependencies_changed)
+    let dependencies_outcome = update_crate_dep_versions(path, dependency_version, mode)?;
+    Ok(TargetOutcome {
+        matched: package_outcome.matched || dependencies_outcome.matched,
+        drifted: package_outcome.drifted || dependencies_outcome.drifted,
+    })
 }
 
 /// Replace the value of the first occurrence of a JSON field in raw content.
@@ -464,10 +575,20 @@ fn replace_json_object_string_field(
 ///
 /// Uses serde_json to read the structure, then performs surgical string
 /// replacement so only the version values change — all formatting is preserved.
-fn update_package_json(path: &Path, version: &str, npm_dist_tag: &str) -> Result<bool, String> {
+fn update_package_json(
+    path: &Path,
+    version: &str,
+    npm_dist_tag: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
-        Err(_) => return Ok(false),
+        Err(_) => {
+            return Ok(TargetOutcome {
+                matched: false,
+                drifted: false,
+            })
+        }
     };
 
     let value: serde_json::Value = serde_json::from_str(&content)
@@ -477,26 +598,35 @@ fn update_package_json(path: &Path, version: &str, npm_dist_tag: &str) -> Result
         .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
 
     let mut result = content;
-    let mut changed = false;
+    let mut matched = false;
+    let mut drifted = false;
 
-    // Replace top-level "version" field value
-    if obj.contains_key("version") {
-        if let Some(updated) = replace_first_json_field(&result, "version", version) {
-            result = updated;
-            changed = true;
+    // Inspect/replace top-level "version" field value
+    if let Some(current_val) = obj.get("version") {
+        let current = current_val
+            .as_str()
+            .ok_or_else(|| format!("Non-string version in {}", path.display()))?;
+        matched = true;
+        if current != version {
+            result = replace_first_json_field(&result, "version", version)
+                .ok_or_else(|| format!("Could not update version in {}", path.display()))?;
+            drifted = true;
         }
     }
 
-    // Replace @microsoft/webui-* version values in optionalDependencies.
+    // Inspect/replace @microsoft/webui-* version values in optionalDependencies.
     // Skip workspace: protocol values (pnpm resolves them at publish time).
     if let Some(deps) = obj.get("optionalDependencies").and_then(|v| v.as_object()) {
         for (key, val) in deps {
             if key.starts_with("@microsoft/webui") {
                 let current = val.as_str().unwrap_or_default();
                 if !current.starts_with("workspace:") {
-                    if let Some(updated) = replace_first_json_field(&result, key, version) {
-                        result = updated;
-                        changed = true;
+                    matched = true;
+                    if current != version {
+                        if let Some(updated) = replace_first_json_field(&result, key, version) {
+                            result = updated;
+                            drifted = true;
+                        }
                     }
                 }
             }
@@ -521,25 +651,30 @@ fn update_package_json(path: &Path, version: &str, npm_dist_tag: &str) -> Result
                     path.display()
                 )
             })?;
+        matched = true;
         if configured_tag != npm_dist_tag {
             result =
                 replace_json_object_string_field(&result, "publishConfig", "tag", npm_dist_tag)
                     .ok_or_else(|| {
                         format!("Could not update publishConfig.tag in {}", path.display())
                     })?;
-            changed = true;
+            drifted = true;
         }
     }
 
-    if changed {
+    if mode == RunMode::Write && drifted {
         fs::write(path, &result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     }
 
-    Ok(changed)
+    Ok(TargetOutcome { matched, drifted })
 }
 
 /// Update `<Version>...</Version>` in a .NET `Directory.Build.props` file.
-fn update_dotnet_version(path: &Path, version: &str) -> Result<bool, String> {
+fn update_dotnet_version(
+    path: &Path,
+    version: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
 
@@ -558,26 +693,34 @@ fn update_dotnet_version(path: &Path, version: &str) -> Result<bool, String> {
     };
 
     let old_version = &content[tag_value_start..tag_value_start + end];
-    if old_version == version {
-        return Ok(true);
+    let drifted = old_version != version;
+    if mode == RunMode::Write && drifted {
+        let mut result = String::with_capacity(content.len());
+        result.push_str(&content[..tag_value_start]);
+        result.push_str(version);
+        result.push_str(&content[tag_value_start + end..]);
+        fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     }
 
-    let mut result = String::with_capacity(content.len());
-    result.push_str(&content[..tag_value_start]);
-    result.push_str(version);
-    result.push_str(&content[tag_value_start + end..]);
-
-    fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    Ok(true)
+    Ok(TargetOutcome {
+        matched: true,
+        drifted,
+    })
 }
 
 /// Update the PEP 621 version in the Python package's `pyproject.toml`.
-fn update_pyproject_version(path: &Path, version: &str) -> Result<bool, String> {
+fn update_pyproject_version(
+    path: &Path,
+    version: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let newline = detect_newline(&content);
     let mut result = String::with_capacity(content.len());
     let mut in_project = false;
-    let mut updated = false;
+    let mut matched = false;
+    let mut drifted = false;
 
     for line in content.lines() {
         let trimmed = line.trim();
@@ -588,52 +731,112 @@ fn update_pyproject_version(path: &Path, version: &str) -> Result<bool, String> 
         }
 
         if in_project
-            && !updated
+            && !matched
             && (trimmed.starts_with("version = ") || trimmed == r#"dynamic = ["version"]"#)
         {
-            result.push_str("version = \"");
-            result.push_str(version);
-            result.push_str("\"\n");
-            updated = true;
+            matched = true;
+            let expected_line = format!("version = \"{version}\"");
+            if line != expected_line {
+                drifted = true;
+            }
+            result.push_str(&expected_line);
+            result.push_str(newline);
         } else {
             result.push_str(line);
-            result.push('\n');
+            result.push_str(newline);
         }
     }
 
-    if updated {
+    if mode == RunMode::Write && matched && drifted {
         fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     }
 
-    Ok(updated)
+    Ok(TargetOutcome { matched, drifted })
 }
 
 /// Update a `pub(crate) const NAME: &str = "value";` declaration.
-fn update_rust_string_const(path: &Path, name: &str, version: &str) -> Result<bool, String> {
+fn update_rust_string_const(
+    path: &Path,
+    name: &str,
+    version: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     let prefix = format!("pub(crate) const {name}: &str = \"");
-    update_quoted_const(path, &prefix, version)
+    update_quoted_const(path, &prefix, '"', version, mode)
 }
 
-fn update_quoted_const(path: &Path, prefix: &str, version: &str) -> Result<bool, String> {
+fn update_quoted_const(
+    path: &Path,
+    prefix: &str,
+    quote: char,
+    version: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let Some(start) = content.find(prefix) else {
-        return Ok(false);
+        return Ok(TargetOutcome {
+            matched: false,
+            drifted: false,
+        });
     };
     let value_start = start + prefix.len();
-    let Some(end) = content[value_start..].find('"') else {
+    let Some(end) = content[value_start..].find(quote) else {
         return Err(format!(
             "Could not find the closing quote for {prefix} in {}",
             path.display()
         ));
     };
 
+    let drifted = &content[value_start..value_start + end] != version;
+    if mode == RunMode::Write && drifted {
+        let mut result = String::with_capacity(content.len());
+        result.push_str(&content[..value_start]);
+        result.push_str(version);
+        result.push_str(&content[value_start + end..]);
+        fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    }
+
+    Ok(TargetOutcome {
+        matched: true,
+        drifted,
+    })
+}
+
+/// Update column-0 `version: <semver>` in `dart/pubspec.yaml`.
+fn update_dart_pubspec_version(
+    path: &Path,
+    version: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let newline = detect_newline(&content);
     let mut result = String::with_capacity(content.len());
-    result.push_str(&content[..value_start]);
-    result.push_str(version);
-    result.push_str(&content[value_start + end..]);
-    fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    Ok(true)
+    let mut matched = false;
+    let mut drifted = false;
+
+    for line in content.lines() {
+        if !matched && line.starts_with("version:") {
+            matched = true;
+            let expected_line = format!("version: {version}");
+            let current = line["version:".len()..].trim();
+            if current != version || line != expected_line {
+                drifted = true;
+            }
+            result.push_str(&expected_line);
+            result.push_str(newline);
+        } else {
+            result.push_str(line);
+            result.push_str(newline);
+        }
+    }
+
+    if mode == RunMode::Write && matched && drifted {
+        fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    }
+
+    Ok(TargetOutcome { matched, drifted })
 }
 
 /// Find all package.json files under `packages/`.
@@ -795,7 +998,7 @@ fn quoted_assignment<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     remainder.strip_prefix('"')?.strip_suffix('"')
 }
 
-/// Update every workspace version target and return the changed paths.
+/// Update every workspace version target and return the matched paths.
 pub(crate) fn update_workspace(root: &Path, version: &str) -> Result<Vec<PathBuf>, String> {
     let release = ReleaseVersion::parse(version).ok_or_else(|| {
         format!(
@@ -808,7 +1011,8 @@ pub(crate) fn update_workspace(root: &Path, version: &str) -> Result<Vec<PathBuf
     let mut updated = Vec::with_capacity(targets.len());
 
     for target in &targets {
-        if apply_update(execute_update(target, &versions), target)? {
+        let outcome = apply_update(execute_update(target, &versions, RunMode::Write), target)?;
+        if outcome.matched {
             updated.push(target.path.clone());
         }
     }
@@ -816,16 +1020,88 @@ pub(crate) fn update_workspace(root: &Path, version: &str) -> Result<Vec<PathBuf
     Ok(updated)
 }
 
+/// Verify that every discovered workspace version target matches `[workspace.package].version`
+/// without modifying any files on disk.
+pub(crate) fn check_workspace(root: &Path) -> Result<String, String> {
+    let raw_version = workspace_package_version(root)?;
+    let release = ReleaseVersion::parse(&raw_version).ok_or_else(|| {
+        format!(
+            "Invalid workspace release version in Cargo.toml: {raw_version}. Expected \
+             major.minor.patch or major.minor.patch-hotfix.number"
+        )
+    })?;
+    let versions = VersionValues::new(release);
+    let targets = discover_targets(root);
+    let mut drifted = Vec::new();
+
+    for target in &targets {
+        let outcome = apply_update(execute_update(target, &versions, RunMode::Check), target)?;
+        if outcome.drifted {
+            let relative = target
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&target.path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            drifted.push(relative);
+        }
+    }
+
+    if !drifted.is_empty() {
+        return Err(format!(
+            "Version drift detected against workspace version {raw_version} in {} — run `cargo xtask version {raw_version}`",
+            drifted.join(", ")
+        ));
+    }
+
+    Ok(raw_version)
+}
+
+/// Read-only `Step` entry point verifying workspace version synchronization.
+pub fn check() -> Result<(), String> {
+    let root = crate::util::workspace_root()?;
+    check_workspace(&root).map(|_| ())
+}
+
 pub fn run(version: Option<&str>) -> ExitCode {
     let Some(version) = version else {
         eprintln!(
-            "  {} Usage: cargo xtask version <release-version>",
+            "  {} Usage: cargo xtask version (<release-version> | --check)",
             console::style("✘").red().bold()
         );
         eprintln!("  Examples: cargo xtask version 0.2.0");
         eprintln!("            cargo xtask version 0.2.0-hotfix.1");
+        eprintln!("            cargo xtask version --check");
         return ExitCode::FAILURE;
     };
+
+    let root = match std::env::current_dir() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "  {} Failed to read current directory: {e}",
+                console::style("✘").red().bold()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if version == "--check" {
+        return match check_workspace(&root) {
+            Ok(release) => {
+                eprintln!(
+                    "  {} Workspace version targets synchronized at {}",
+                    console::style("✔").green(),
+                    console::style(release).bold(),
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("  {} {error}", console::style("✘").red().bold());
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if ReleaseVersion::parse(version).is_none() {
         eprintln!(
@@ -838,17 +1114,6 @@ pub fn run(version: Option<&str>) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-
-    let root = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!(
-                "  {} Failed to read current directory: {e}",
-                console::style("✘").red().bold()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
 
     eprintln!(
         "\n  {} Updating workspace to {}\n",
@@ -903,7 +1168,7 @@ mod tests {
         )
         .unwrap();
 
-        update_package_json(&pkg, "2.0.0", "latest").unwrap();
+        update_package_json(&pkg, "2.0.0", "latest", RunMode::Write).unwrap();
 
         let content = fs::read_to_string(&pkg).unwrap();
         let val: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -919,8 +1184,13 @@ mod tests {
     #[test]
     fn test_update_package_json_missing_file() {
         let dir = tempfile::TempDir::new().unwrap();
-        let result = update_package_json(&dir.path().join("nope.json"), "1.0.0", "latest");
-        assert!(matches!(result, Ok(false)));
+        let result = update_package_json(
+            &dir.path().join("nope.json"),
+            "1.0.0",
+            "latest",
+            RunMode::Write,
+        );
+        assert!(matches!(result, Ok(TargetOutcome { matched: false, .. })));
     }
 
     #[test]
@@ -931,7 +1201,7 @@ mod tests {
             "{\n  \"name\": \"webui\",\n  \"version\": \"1.0.0\",\n  \"private\": true\n}\n";
         fs::write(&pkg, original).unwrap();
 
-        update_package_json(&pkg, "2.0.0", "latest").unwrap();
+        update_package_json(&pkg, "2.0.0", "latest", RunMode::Write).unwrap();
 
         let content = fs::read_to_string(&pkg).unwrap();
         let expected =
@@ -950,14 +1220,14 @@ mod tests {
         )
         .unwrap();
 
-        update_package_json(&pkg, "1.2.3-hotfix.4", "hotfix-1.2.3").unwrap();
+        update_package_json(&pkg, "1.2.3-hotfix.4", "hotfix-1.2.3", RunMode::Write).unwrap();
 
         let content = fs::read_to_string(&pkg).unwrap();
         let value: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(value["version"], "1.2.3-hotfix.4");
         assert_eq!(value["publishConfig"]["tag"], "hotfix-1.2.3");
 
-        update_package_json(&pkg, "1.2.4", "latest").unwrap();
+        update_package_json(&pkg, "1.2.4", "latest", RunMode::Write).unwrap();
         let content = fs::read_to_string(&pkg).unwrap();
         let value: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(value["version"], "1.2.4");
@@ -974,7 +1244,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = update_package_json(&pkg, "1.2.3-hotfix.1", "hotfix-1.2.3").unwrap_err();
+        let error = update_package_json(&pkg, "1.2.3-hotfix.1", "hotfix-1.2.3", RunMode::Write)
+            .unwrap_err();
 
         assert!(error.contains("must define a string publishConfig.tag"));
     }
@@ -1026,7 +1297,11 @@ version = "0.0.1"
         )
         .unwrap();
 
-        assert!(update_cargo_lock_versions(&lock, "0.0.1-hotfix.1", "0.0.1-post.1").unwrap());
+        assert!(
+            update_cargo_lock_versions(&lock, "0.0.1-hotfix.1", "0.0.1-post.1", RunMode::Write)
+                .unwrap()
+                .matched
+        );
 
         let content = fs::read_to_string(&lock).unwrap();
         assert_eq!(content.matches("version = \"0.0.1-hotfix.1\"").count(), 2);
@@ -1056,7 +1331,9 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
         )
         .unwrap();
 
-        let changed = update_crate_dep_versions(&toml, "2.0.0").unwrap();
+        let changed = update_crate_dep_versions(&toml, "2.0.0", RunMode::Write)
+            .unwrap()
+            .matched;
         assert!(changed);
 
         let content = fs::read_to_string(&toml).unwrap();
@@ -1085,7 +1362,11 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
         let toml = dir.path().join("Cargo.toml");
         fs::write(&toml, include_str!("../../crates/webui-desktop/Cargo.toml")).unwrap();
 
-        assert!(update_crate_dep_versions(&toml, "0.0.30").unwrap());
+        assert!(
+            update_crate_dep_versions(&toml, "0.0.30", RunMode::Write)
+                .unwrap()
+                .matched
+        );
         let content = fs::read_to_string(&toml).unwrap();
         assert!(
             content.contains(r#"microsoft-webui-test-utils = { path = "../webui-test-utils" }"#)
@@ -1109,7 +1390,9 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
         )
         .unwrap();
 
-        let changed = update_dotnet_version(&props, "1.2.3").unwrap();
+        let changed = update_dotnet_version(&props, "1.2.3", RunMode::Write)
+            .unwrap()
+            .matched;
         assert!(changed);
 
         let content = fs::read_to_string(&props).unwrap();
@@ -1121,7 +1404,7 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
     fn test_update_dotnet_version_missing_dir() {
         let dir = tempfile::TempDir::new().unwrap();
         // File doesn't exist — should error
-        let result = update_dotnet_version(&dir.path().join("nope.props"), "1.0.0");
+        let result = update_dotnet_version(&dir.path().join("nope.props"), "1.0.0", RunMode::Write);
         assert!(result.is_err());
     }
 
@@ -1135,7 +1418,11 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
         )
         .unwrap();
 
-        assert!(update_pyproject_version(&pyproject, "1.2.3.post4").unwrap());
+        assert!(
+            update_pyproject_version(&pyproject, "1.2.3.post4", RunMode::Write)
+                .unwrap()
+                .matched
+        );
 
         let content = fs::read_to_string(&pyproject).unwrap();
         assert!(content.contains("version = \"1.2.3.post4\""));
@@ -1157,12 +1444,58 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
             .find(|target| target.path.ends_with("go/version.go"))
             .unwrap();
         let versions = VersionValues::new(ReleaseVersion::parse("3.1.3-hotfix.1").unwrap());
-        assert!(execute_update(&target, &versions).unwrap());
+        assert!(
+            execute_update(&target, &versions, RunMode::Write)
+                .unwrap()
+                .matched
+        );
         let content = fs::read_to_string(root.join("go/version.go")).unwrap();
         assert!(content.contains("const Version = \"3.1.3-hotfix.1\""));
         assert!(content.starts_with("// Keep package release identity aligned."));
         fs::write(root.join("go/version.go"), "package webui\n").unwrap();
-        assert!(apply_update(execute_update(&target, &versions), &target).is_err());
+        assert!(apply_update(execute_update(&target, &versions, RunMode::Write), &target).is_err());
+    }
+
+    #[test]
+    fn bumps_dart_pubspec_and_sdk_version_with_hotfix_and_idempotency() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join("dart/lib/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"3.5.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/pubspec.yaml"),
+            "name: microsoft_webui\nversion: 3.5.0\ndependencies:\n  foo:\n    version: ^1.0.0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/lib/src/version.dart"),
+            "// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\nconst String webuiSdkVersion = '3.5.0';\n",
+        )
+        .unwrap();
+
+        let updated = update_workspace(root, "3.6.0-hotfix.2").unwrap();
+        assert_eq!(updated.len(), 3);
+        let pubspec = fs::read_to_string(root.join("dart/pubspec.yaml")).unwrap();
+        assert!(pubspec.contains("\nversion: 3.6.0+hotfix.2\n"));
+        // Nested indented `version:` keys must not be touched.
+        assert!(pubspec.contains("    version: ^1.0.0\n"));
+        let dart_ver = fs::read_to_string(root.join("dart/lib/src/version.dart")).unwrap();
+        assert!(dart_ver.contains("const String webuiSdkVersion = '3.6.0-hotfix.2';"));
+
+        // Re-running the same version must succeed idempotently (`Ok(true)`).
+        let idempotent = update_workspace(root, "3.6.0-hotfix.2").unwrap();
+        assert!(idempotent.iter().any(|p| p.ends_with("dart/pubspec.yaml")));
+        assert!(idempotent
+            .iter()
+            .any(|p| p.ends_with("dart/lib/src/version.dart")));
+
+        // Missing column-0 `version:` in pubspec must fail closed (`required: true`).
+        fs::write(root.join("dart/pubspec.yaml"), "name: microsoft_webui\n").unwrap();
+        assert!(update_workspace(root, "3.6.1").is_err());
     }
 
     #[test]
@@ -1285,5 +1618,99 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
 
         let error = python_package_version(dir.path(), "1.2.3-hotfix.1").unwrap_err();
         assert!(error.contains("run `cargo xtask version 1.2.3-hotfix.1`"));
+    }
+
+    #[test]
+    fn check_workspace_detects_drift_across_bindings_without_mutating_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("dart/lib/src")).unwrap();
+        fs::create_dir_all(root.join("go")).unwrap();
+        fs::create_dir_all(root.join("dotnet")).unwrap();
+        fs::create_dir_all(root.join("crates/webui-python/src")).unwrap();
+        fs::create_dir_all(root.join("packages/webui-delivery")).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\r\nmembers = []\r\n\r\n[workspace.package]\r\nversion = \"3.5.1\"\r\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.lock"),
+            "[[package]]\r\nname = \"microsoft-webui\"\r\nversion = \"3.5.1\"\r\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/pubspec.yaml"),
+            "name: microsoft_webui\r\nversion: 3.5.1\r\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/lib/src/version.dart"),
+            "const String webuiSdkVersion = '3.5.1';\r\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("go/version.go"),
+            "package webui\n\nconst Version = \"3.5.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dotnet/Directory.Build.props"),
+            "<Project><PropertyGroup><Version>3.5.1</Version></PropertyGroup></Project>\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/webui-python/pyproject.toml"),
+            "[project]\nname = \"microsoft-webui\"\nversion = \"3.5.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/webui-python/Cargo.toml"),
+            "[package]\nname = \"microsoft-webui-python\"\nversion = \"3.5.1\"\n\n[dependencies]\nmicrosoft-webui-handler = { path = \"../webui-handler\", version = \"3.5.1\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/webui-python/src/version.rs"),
+            "pub(crate) const PYTHON_PACKAGE_VERSION: &str = \"3.5.1\";\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/webui-delivery/package.json"),
+            r#"{"name":"@microsoft/webui-delivery","version":"3.5.1","publishConfig":{"tag":"latest"}}"#,
+        )
+        .unwrap();
+
+        // Synchronized workspace (including CRLF files) passes check_workspace cleanly.
+        assert_eq!(check_workspace(root), Ok("3.5.1".to_string()));
+
+        // Introduce version drift in Dart files; check_workspace must list both without modifying them.
+        let stale_pubspec = "name: microsoft_webui\r\nversion: 3.5.0\r\n";
+        let stale_dart_ver = "const String webuiSdkVersion = '3.5.0';\r\n";
+        fs::write(root.join("dart/pubspec.yaml"), stale_pubspec).unwrap();
+        fs::write(root.join("dart/lib/src/version.dart"), stale_dart_ver).unwrap();
+
+        let err = check_workspace(root).unwrap_err();
+        assert!(err.contains("dart/pubspec.yaml"), "unexpected error: {err}");
+        assert!(
+            err.contains("dart/lib/src/version.dart"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("run `cargo xtask version 3.5.1`"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dart/pubspec.yaml")).unwrap(),
+            stale_pubspec
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dart/lib/src/version.dart")).unwrap(),
+            stale_dart_ver
+        );
+
+        // Hotfix bump synchronizes every ecosystem format (+hotfix.N, .postN, -post.N, hotfix-X.Y.Z).
+        update_workspace(root, "3.5.1-hotfix.2").unwrap();
+        assert_eq!(check_workspace(root), Ok("3.5.1-hotfix.2".to_string()));
     }
 }

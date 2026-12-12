@@ -22,7 +22,9 @@ const HASH_HEADER: (&str, &str) = (
 );
 
 /// Extensions that require a language-appropriate license header.
-const CHECKED_EXTENSIONS: &[&str] = &["rs", "ts", "js", "mjs", "cs", "h", "proto", "py", "pyi"];
+const CHECKED_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "js", "mjs", "cs", "h", "proto", "py", "pyi", "dart",
+];
 
 /// Individual tracked files to skip (relative to workspace root).
 /// Generated files that are checked in but not hand-authored belong here.
@@ -305,6 +307,7 @@ mod tests {
         assert!(is_checked_file(Path::new("schema.proto")));
         assert!(is_checked_file(Path::new("package.py")));
         assert!(is_checked_file(Path::new("package.pyi")));
+        assert!(is_checked_file(Path::new("renderer.dart")));
 
         assert!(!is_checked_file(Path::new("page.html")));
         assert!(!is_checked_file(Path::new("style.css")));
