@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use webui_parser::{ComponentRegistration, HtmlParser};
 use webui_protocol::{ComponentData, InitialStateStrategy, StateProjectionMode, WebUIProtocol};
-use webui_state::{JsonTape, OwnedJsonTape};
+use webui_state::OwnedJsonTape;
 
 use super::overlay::TapeSessionState;
 use super::{SessionState, SessionStateView};
@@ -84,8 +84,14 @@ fn build_event_protocol(entry: &str, template: &str) -> Protocol {
 
 #[test]
 fn session_state_view_stays_compact() {
+    assert_eq!(
+        std::mem::size_of::<SessionState>(),
+        std::mem::size_of::<Value>(),
+        "SessionState::Tape must stay boxed so Json sessions pay zero extra stack size"
+    );
     assert!(
-        std::mem::size_of::<SessionStateView<'_>>() <= std::mem::size_of::<JsonTape<'_>>() + 16
+        std::mem::size_of::<SessionStateView<'_>>() <= 16,
+        "SessionStateView must stay a compact 2-word tagged reference"
     );
 }
 
@@ -664,4 +670,167 @@ fn streaming_state_enum_remains_two_variants_with_streaming_tape_enabled() {
         StreamingState::Owned(_) => false,
     };
     assert!(matched);
+}
+
+#[test]
+fn wide_overlay_hash_index_handles_insert_update_and_revert() {
+    let plan = ContinuationStatePlan {
+        requires_full_state: true,
+        has_route_host: false,
+        keys: Box::new([]),
+        events: Box::new([]),
+    };
+    let mut base_map = serde_json::Map::new();
+    for i in 0..64 {
+        base_map.insert(format!("k{i:03}"), json!(i));
+    }
+    let base_tape =
+        Arc::new(OwnedJsonTape::from_string(Value::Object(base_map.clone()).to_string()).unwrap());
+
+    let mut state = SessionState::empty();
+    state
+        .init(
+            SessionStateInput::Tape(Arc::clone(&base_tape)),
+            &plan,
+            false,
+        )
+        .unwrap();
+
+    // Override 40 existing keys and add 30 extra keys (crosses LINEAR_OVERRIDE_MAX = 16).
+    let mut patch_map = serde_json::Map::new();
+    for i in 0..40 {
+        patch_map.insert(format!("k{i:03}"), json!(i + 1000));
+    }
+    for i in 64..94 {
+        patch_map.insert(format!("k{i:03}"), json!(i));
+    }
+    let patch_val = Value::Object(patch_map);
+    assert!(state
+        .overlay(SessionStateInput::Borrowed(&patch_val), &plan, false)
+        .unwrap());
+
+    let mut expected = base_map.clone();
+    for (k, v) in patch_val.as_object().unwrap() {
+        expected.insert(k.clone(), v.clone());
+    }
+    assert_eq!(
+        state.view().as_state_ref().to_value(),
+        Value::Object(expected.clone())
+    );
+
+    // Revert 25 overridden keys back to base while updating 10 others in one batch.
+    let mut second_patch = serde_json::Map::new();
+    for i in 0..25 {
+        second_patch.insert(format!("k{i:03}"), json!(i));
+    }
+    for i in 25..35 {
+        second_patch.insert(format!("k{i:03}"), json!(i + 2000));
+    }
+    let second_val = Value::Object(second_patch);
+    assert!(state
+        .overlay(SessionStateInput::Borrowed(&second_val), &plan, false)
+        .unwrap());
+    for (k, v) in second_val.as_object().unwrap() {
+        expected.insert(k.clone(), v.clone());
+    }
+    assert_eq!(
+        state.view().as_state_ref().to_value(),
+        Value::Object(expected)
+    );
+
+    // Re-passing the base tape reverts all base keys and preserves extra keys.
+    assert!(state
+        .overlay(
+            SessionStateInput::Tape(Arc::clone(&base_tape)),
+            &plan,
+            false
+        )
+        .unwrap());
+    let mut after_base_revert = base_map;
+    for i in 64..94 {
+        after_base_revert.insert(format!("k{i:03}"), json!(i));
+    }
+    assert_eq!(
+        state.view().as_state_ref().to_value(),
+        Value::Object(after_base_revert)
+    );
+}
+
+#[test]
+fn tape_overlay_supports_raw_json_for_unchanged_base_and_tape_overrides() {
+    let plan = ContinuationStatePlan {
+        requires_full_state: true,
+        has_route_host: false,
+        keys: Box::new([]),
+        events: Box::new([]),
+    };
+    let base_tape =
+        Arc::new(OwnedJsonTape::parse_str(r#"{"feed":[1,2,3],"title":"Base"}"#).unwrap());
+    let override_tape =
+        Arc::new(OwnedJsonTape::parse_str(r#"{"weather":{"city":"Seattle","temp":62}}"#).unwrap());
+    let mut state = SessionState::empty();
+    state
+        .init(SessionStateInput::Tape(base_tape), &plan, false)
+        .unwrap();
+    assert!(state
+        .overlay(SessionStateInput::Tape(override_tape), &plan, false)
+        .unwrap());
+
+    let view = state.view();
+    let obj = view.as_state_ref().as_object().unwrap();
+    assert!(obj.supports_raw_json());
+    let mut seen = Vec::new();
+    obj.for_each_entry_with_raw(&mut |key, raw, _| {
+        seen.push((key.to_string(), raw.map(str::to_string)));
+    });
+    assert_eq!(
+        seen,
+        vec![
+            ("feed".to_string(), Some("[1,2,3]".to_string())),
+            ("title".to_string(), Some("\"Base\"".to_string())),
+            (
+                "weather".to_string(),
+                Some(r#"{"city":"Seattle","temp":62}"#.to_string())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn streaming_session_releases_frozen_state_on_done_and_error() -> Result<()> {
+    let protocol = build_streaming_protocol(concat!(
+        "<html><head></head><body>",
+        r#"<boundary name="a"><p>{{msg}}</p></boundary>"#,
+        "</body></html>",
+    ));
+    let handler = WebUIHandler::new();
+    let options = RenderOptions::new("index.html", "/");
+    let tape = Arc::new(OwnedJsonTape::parse_str(r#"{"msg":"hello"}"#).unwrap());
+
+    // Release on completion while session is still alive.
+    let mut sink = StringSink::default();
+    let mut stream = handler.stream_response(&protocol, &options, &mut sink)?;
+    let b = stream.start_tape(Arc::clone(&tape))?.boundary.unwrap();
+    assert!(Arc::strong_count(&tape) >= 2);
+    stream.resume_current(b.instance_id, BoundaryMode::Final)?;
+    assert!(stream.advance()?.done);
+    assert_eq!(
+        Arc::strong_count(&tape),
+        1,
+        "completed session must release its retained base tape before drop"
+    );
+    drop(stream);
+
+    // Release on failure while session is still alive.
+    let mut fail_sink = StringSink::default();
+    let mut fail_stream = handler.stream_response(&protocol, &options, &mut fail_sink)?;
+    let _b = fail_stream.start_tape(Arc::clone(&tape))?.boundary.unwrap();
+    assert!(Arc::strong_count(&tape) >= 2);
+    // Calling resume with an invalid instance ID fails the session.
+    let err =
+        fail_stream.resume_current(crate::BoundaryInstanceId::from_raw(99), BoundaryMode::Final);
+    assert!(err.is_err());
+    drop(fail_stream);
+    assert_eq!(Arc::strong_count(&tape), 1);
+    Ok(())
 }

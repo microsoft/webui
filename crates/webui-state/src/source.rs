@@ -131,9 +131,36 @@ pub trait StateObject {
     fn state_get(&self, key: &str) -> Option<StateRef<'_>>;
 
     /// Look up a field/entry along with its compact validated raw JSON span when available.
+    ///
+    /// # Contract
+    ///
+    /// When returning `Some((_, Some(raw)))`, `raw` **must** be a valid, compact
+    /// RFC 8259 JSON value with no unescaped control characters, duplicate object
+    /// keys, or non-canonical syntax. Consumers such as `webui-handler` emit `raw`
+    /// verbatim into `<script id="webui-data">` after HTML script-boundary escaping
+    /// only. Implementations that cannot uphold this invariant must return `None`
+    /// for the raw span so callers fall back to `serde_json` serialization.
     #[must_use]
     fn state_get_with_raw(&self, key: &str) -> Option<(StateRef<'_>, Option<&str>)> {
         self.state_get(key).map(|value| (value, None))
+    }
+
+    /// Returns `true` when this object can yield compact validated raw JSON spans
+    /// via [`Self::state_get_with_raw`] and [`Self::state_for_each_entry_with_raw`].
+    #[must_use]
+    fn state_supports_raw_json(&self) -> bool {
+        false
+    }
+
+    /// Visit every `(key, compact_raw_value_opt, value)` entry in order without heap allocation.
+    ///
+    /// Any `Some(raw)` yielded to `visitor` must uphold the same compact RFC 8259
+    /// JSON contract as [`Self::state_get_with_raw`].
+    fn state_for_each_entry_with_raw<'a>(
+        &'a self,
+        visitor: &mut dyn FnMut(&'a str, Option<&'a str>, StateRef<'a>),
+    ) {
+        self.state_for_each_entry(&mut |key, value| visitor(key, None, value));
     }
 
     /// Returns `true` when `key` is present on this object.
@@ -1157,6 +1184,18 @@ impl<'a> StateObjectRef<'a> {
         matches!(self.0, StateObjectRepr::Tape(_))
     }
 
+    /// Returns `true` when this object can emit compact validated raw JSON spans
+    /// (either a direct [`crate::JsonTape`] or a raw-JSON-capable [`StateObject`]).
+    #[must_use]
+    #[inline]
+    pub fn supports_raw_json(self) -> bool {
+        match self.0 {
+            StateObjectRepr::Json(_) => false,
+            StateObjectRepr::Tape(_) => true,
+            StateObjectRepr::Dyn(obj) => obj.state_supports_raw_json(),
+        }
+    }
+
     /// Returns the underlying `serde_json::Map` if backed by `serde_json`.
     #[must_use]
     #[inline]
@@ -1203,6 +1242,27 @@ impl<'a> StateObjectRef<'a> {
         match self.0 {
             StateObjectRepr::Tape(obj) => {
                 obj.for_each_tape_entry(visitor);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Visit every `(decoded_key, compact_raw_value_opt, value_ref)` when this object
+    /// supports compact raw JSON spans.
+    ///
+    /// Returns `true` when this object supports raw JSON spans and the callback was invoked.
+    pub fn for_each_entry_with_raw(
+        self,
+        visitor: &mut dyn FnMut(&'a str, Option<&'a str>, StateRef<'a>),
+    ) -> bool {
+        match self.0 {
+            StateObjectRepr::Tape(obj) => {
+                obj.for_each_tape_entry(visitor);
+                true
+            }
+            StateObjectRepr::Dyn(obj) if obj.state_supports_raw_json() => {
+                obj.state_for_each_entry_with_raw(visitor);
                 true
             }
             _ => false,

@@ -130,7 +130,7 @@ struct StreamingSink<'w, W: FlushWriter + ?Sized> {
     opening_buf: String,
     opening_active: bool,
     opening_root_offset: Option<usize>,
-    dirty: bool,
+    written: usize,
 }
 
 impl<'w, W: FlushWriter + ?Sized> StreamingSink<'w, W> {
@@ -148,7 +148,7 @@ impl<'w, W: FlushWriter + ?Sized> StreamingSink<'w, W> {
             opening_buf,
             opening_active: false,
             opening_root_offset: None,
-            dirty: false,
+            written: 0,
         }
     }
 
@@ -167,9 +167,7 @@ impl<'w, W: FlushWriter + ?Sized> StreamingSink<'w, W> {
 
     #[inline]
     fn write_direct(&mut self, content: &str) -> Result<()> {
-        if !content.is_empty() {
-            self.dirty = true;
-        }
+        self.written |= content.len();
         self.transport.write(content)
     }
 }
@@ -188,9 +186,7 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
             crate::append_escaped_to_string(&mut self.opening_buf, content);
             return Ok(());
         }
-        if !content.is_empty() {
-            self.dirty = true;
-        }
+        self.written |= content.len();
         self.transport.write_escaped(content)
     }
 
@@ -203,7 +199,7 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
             self.opening_buf.push('"');
             return Ok(());
         }
-        self.dirty = true;
+        self.written |= 1;
         self.transport.write_escaped_attribute(name, value)
     }
 
@@ -212,7 +208,7 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
             crate::response_writer::append_attribute_to_string(&mut self.opening_buf, name, value);
             return Ok(());
         }
-        self.dirty = true;
+        self.written |= 1;
         self.transport.write_attribute(name, value)
     }
 
@@ -221,7 +217,7 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
             crate::response_writer::append_boolean_attribute_to_string(&mut self.opening_buf, name);
             return Ok(());
         }
-        self.dirty = true;
+        self.written |= 1;
         self.transport.write_boolean_attribute(name)
     }
 
@@ -240,7 +236,7 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
             );
             return Ok(());
         }
-        self.dirty = true;
+        self.written |= 1;
         self.transport
             .write_component_style_link(base, href, resource)
     }
@@ -258,10 +254,10 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         // A flush at a position already delivered would cost a syscall without
         // releasing a byte, so semantic steps that produced no output between
         // two checkpoints collapse into the earlier flush.
-        if !self.dirty {
+        if self.written == 0 {
             return Ok(());
         }
-        self.dirty = false;
+        self.written = 0;
         self.transport.flush()
     }
 
@@ -318,32 +314,36 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         };
         if let Some(id) = span_id {
             write_range_marker(self.transport, "<!--ws:", id)?;
-            self.dirty = true;
+            self.written |= 1;
         }
         let head = &self.opening_buf[..root_offset];
         if !head.is_empty() {
-            self.dirty = true;
+            self.written |= head.len();
             self.transport.write(head)?;
         }
         if deferred {
-            let mut marker = MarkerBuffer::new();
-            marker.push_str(" data-ws")?;
-            if let Some(id) = span_id {
-                marker.push_str(" data-ws-span=\"")?;
-                marker.push_usize(usize::try_from(id).map_err(|_| marker_overflow_error())?)?;
-                marker.push_str("\"")?;
+            self.written |= 1;
+            if span_id.is_none() && enclosing_span_id.is_none() {
+                self.transport.write(" data-ws")?;
+            } else {
+                let mut marker = MarkerBuffer::new();
+                marker.push_str(" data-ws")?;
+                if let Some(id) = span_id {
+                    marker.push_str(" data-ws-span=\"")?;
+                    marker.push_usize(usize::try_from(id).map_err(|_| marker_overflow_error())?)?;
+                    marker.push_str("\"")?;
+                }
+                if let Some(id) = enclosing_span_id {
+                    marker.push_str(" data-ws-enclosing=\"")?;
+                    marker.push_usize(usize::try_from(id).map_err(|_| marker_overflow_error())?)?;
+                    marker.push_str("\"")?;
+                }
+                marker.flush_to(self.transport)?;
             }
-            if let Some(id) = enclosing_span_id {
-                marker.push_str(" data-ws-enclosing=\"")?;
-                marker.push_usize(usize::try_from(id).map_err(|_| marker_overflow_error())?)?;
-                marker.push_str("\"")?;
-            }
-            self.dirty = true;
-            marker.flush_to(self.transport)?;
         }
         let tail = &self.opening_buf[root_offset..];
         if !tail.is_empty() {
-            self.dirty = true;
+            self.written |= tail.len();
             self.transport.write(tail)?;
         }
         self.reset_opening_buf();

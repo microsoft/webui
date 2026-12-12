@@ -26,23 +26,22 @@ use crate::{FlushWriter, RenderOptions, ResponseWriter, Result, WebUIHandler};
 pub struct BufferSink {
     bytes: Vec<u8>,
     last_flush: usize,
+    reserve_hint: usize,
 }
 
 impl BufferSink {
-    fn reset(&mut self) {
+    fn reset(&mut self, reserve_hint: usize) {
         self.bytes.clear();
         self.last_flush = 0;
-    }
-
-    fn reserve_initial(&mut self, capacity: usize) {
-        if capacity > self.bytes.capacity() {
-            self.bytes.reserve(capacity);
-        }
+        self.reserve_hint = reserve_hint;
     }
 }
 
 impl ResponseWriter for BufferSink {
     fn write(&mut self, content: &str) -> Result<()> {
+        if self.bytes.is_empty() && self.reserve_hint > content.len() {
+            self.bytes.reserve(self.reserve_hint);
+        }
         self.bytes.extend_from_slice(content.as_bytes());
         Ok(())
     }
@@ -119,12 +118,11 @@ pub struct StreamingSession {
     core: SessionCore,
     sink: BufferSink,
     opening_buf: String,
+    resume_capacity_hint: usize,
 }
 
 impl StreamingSession {
-    const INITIAL_START_CAPACITY: usize = 2048;
-    const INITIAL_RESUME_CAPACITY: usize = 4096;
-    const INITIAL_UPDATE_CAPACITY: usize = 512;
+    const MAX_RESUME_CAPACITY_HINT: usize = 16 * 1024;
 
     /// Create an unstarted owned session.
     pub fn new(
@@ -140,6 +138,7 @@ impl StreamingSession {
             core,
             sink: BufferSink::default(),
             opening_buf: String::new(),
+            resume_capacity_hint: 0,
         })
     }
 
@@ -152,16 +151,14 @@ impl StreamingSession {
         state: impl Into<StreamingState<'state>>,
     ) -> Result<StreamStep> {
         let state: SessionStateInput<'state> = state.into().into();
-        self.step(Self::INITIAL_START_CAPACITY, move |core, call| {
-            core.start(call, state)
-        })
+        self.step(0, false, move |core, call| core.start(call, state))
     }
 
     /// Render until the first runtime boundary occurrence or terminal using an
     /// immutable parsed JSON tape without allocating a `serde_json::Value` tree.
     #[cfg(feature = "streaming-tape")]
     pub fn start_tape(&mut self, state: Arc<OwnedJsonTape>) -> Result<StreamStep> {
-        self.step(Self::INITIAL_START_CAPACITY, move |core, call| {
+        self.step(0, false, move |core, call| {
             core.start(call, SessionStateInput::Tape(state))
         })
     }
@@ -185,7 +182,8 @@ impl StreamingSession {
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
         let state: SessionStateInput<'state> = state.into().into();
-        self.step(Self::INITIAL_RESUME_CAPACITY, move |core, call| {
+        let hint = self.resume_capacity_hint;
+        self.step(hint, true, move |core, call| {
             core.resume(call, instance_id, state, mode)
         })
     }
@@ -198,7 +196,8 @@ impl StreamingSession {
         state: Arc<OwnedJsonTape>,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
-        self.step(Self::INITIAL_RESUME_CAPACITY, move |core, call| {
+        let hint = self.resume_capacity_hint;
+        self.step(hint, true, move |core, call| {
             core.resume(call, instance_id, SessionStateInput::Tape(state), mode)
         })
     }
@@ -214,7 +213,8 @@ impl StreamingSession {
         state: JsonTape<'_>,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
-        self.step(Self::INITIAL_RESUME_CAPACITY, move |core, call| {
+        let hint = self.resume_capacity_hint;
+        self.step(hint, true, move |core, call| {
             core.resume(
                 call,
                 instance_id,
@@ -241,7 +241,8 @@ impl StreamingSession {
         instance_id: BoundaryInstanceId,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
-        self.step(Self::INITIAL_RESUME_CAPACITY, |core, call| {
+        let hint = self.resume_capacity_hint;
+        self.step(hint, true, |core, call| {
             core.resume_current(call, instance_id, mode)
         })
     }
@@ -250,7 +251,7 @@ impl StreamingSession {
     ///
     /// Valid only after [`Self::resume`].
     pub fn advance(&mut self) -> Result<StreamStep> {
-        self.step(0, SessionCore::advance)
+        self.step(0, false, SessionCore::advance)
     }
 
     /// Emit an update for one committed updatable runtime occurrence.
@@ -258,8 +259,7 @@ impl StreamingSession {
     /// Valid between [`Self::resume`] and [`Self::advance`], so a host can
     /// revise the occurrence it just committed while the response stays open.
     pub fn update(&mut self, instance_id: BoundaryInstanceId, patch: &Value) -> Result<Vec<u8>> {
-        self.sink.reset();
-        self.sink.reserve_initial(Self::INITIAL_UPDATE_CAPACITY);
+        self.sink.reset(0);
         let options = render_options(&self.options);
         let mut sink =
             StreamingSink::with_opening_buf(&mut self.sink, std::mem::take(&mut self.opening_buf));
@@ -280,7 +280,7 @@ impl StreamingSession {
                 Ok(std::mem::take(&mut self.sink.bytes))
             }
             Err(error) => {
-                self.sink.reset();
+                self.sink.reset(0);
                 Err(error)
             }
         }
@@ -294,13 +294,11 @@ impl StreamingSession {
 
     fn step(
         &mut self,
-        initial_capacity: usize,
+        reserve_hint: usize,
+        update_resume_hint: bool,
         operation: impl FnOnce(&mut SessionCore, SessionCall<'_, '_>) -> Result<StreamStatus>,
     ) -> Result<StreamStep> {
-        self.sink.reset();
-        if initial_capacity > 0 {
-            self.sink.reserve_initial(initial_capacity);
-        }
+        self.sink.reset(reserve_hint);
         let options = render_options(&self.options);
         let mut sink =
             StreamingSink::with_opening_buf(&mut self.sink, std::mem::take(&mut self.opening_buf));
@@ -317,14 +315,18 @@ impl StreamingSession {
         match status {
             Ok(status) => {
                 verify_flush_boundary(&self.sink)?;
+                let bytes = std::mem::take(&mut self.sink.bytes);
+                if update_resume_hint && !bytes.is_empty() {
+                    self.resume_capacity_hint = bytes.len().min(Self::MAX_RESUME_CAPACITY_HINT);
+                }
                 Ok(StreamStep {
-                    bytes: std::mem::take(&mut self.sink.bytes),
+                    bytes,
                     boundary: status.boundary,
                     done: status.done,
                 })
             }
             Err(error) => {
-                self.sink.reset();
+                self.sink.reset(0);
                 Err(error)
             }
         }
@@ -393,7 +395,7 @@ mod tests {
         assert!(super::verify_flush_boundary(&sink).is_ok());
         sink.write("tail").expect("write");
         assert!(super::verify_flush_boundary(&sink).is_err());
-        sink.reset();
+        sink.reset(0);
         assert!(super::verify_flush_boundary(&sink).is_ok());
     }
 

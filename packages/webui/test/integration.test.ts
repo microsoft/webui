@@ -863,6 +863,23 @@ describe('streamResponse', () => {
     assert.equal(pDone.done, true);
     assert.equal(pDone.bytes.toString('utf8'), eDone.bytes.toString('utf8'));
   });
+
+  test('enforces nominal PreparedState identity on renderPrepared and streaming APIs', () => {
+    const protocol = streamingProtocol();
+    const prepared = protocol.prepareState({ firstLabel: 'ok' });
+    const session = protocol.streamResponse(streamOptions);
+
+    // PreparedState is a nominal native class that JS cannot directly construct.
+    const PreparedCtor = (prepared as unknown as { constructor: new () => unknown }).constructor;
+    assert.equal(PreparedCtor.name, 'PreparedState');
+    assert.throws(() => new PreparedCtor());
+
+    // Passing plain values or other native wrapper objects to renderPrepared must fail.
+    assert.throws(() => protocol.renderPrepared({} as unknown as typeof prepared));
+    assert.throws(() => protocol.renderPrepared('{"firstLabel":"ok"}' as unknown as typeof prepared));
+    assert.throws(() => protocol.renderPrepared(protocol as unknown as typeof prepared));
+    assert.throws(() => protocol.renderPrepared(session as unknown as typeof prepared));
+  });
 });
 
 describe('streamResponse over node:http', () => {

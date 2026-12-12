@@ -597,16 +597,19 @@ impl SessionCore {
         match result {
             Ok(()) if !self.shadow_style_roots.is_empty() => {
                 self.failed = true;
+                self.frozen_state = SessionState::empty();
                 Err(HandlerError::Invariant(
                     "a Shadow CSS tree escaped its component instance".to_string(),
                 ))
             }
             Ok(()) => {
                 self.done = true;
+                self.frozen_state = SessionState::empty();
                 Ok(())
             }
             Err(error) => {
                 self.failed = true;
+                self.frozen_state = SessionState::empty();
                 Err(error)
             }
         }
@@ -643,6 +646,7 @@ impl SessionCore {
         );
         if result.is_err() {
             self.failed = true;
+            self.frozen_state = SessionState::empty();
         }
         result
     }
@@ -674,7 +678,6 @@ impl SessionCore {
                 },
             )
         };
-        self.frozen_state = state;
         match result {
             Ok(status) => {
                 if status.done && !self.shadow_style_roots.is_empty() {
@@ -682,6 +685,9 @@ impl SessionCore {
                     return Err(HandlerError::Invariant(
                         "a Shadow CSS tree escaped its component instance".to_string(),
                     ));
+                }
+                if !status.done {
+                    self.frozen_state = state;
                 }
                 self.done = status.done;
                 self.awaiting_advance = goal == StepGoal::CommitBoundary && !status.done;
@@ -1455,6 +1461,7 @@ mod tests {
             test_json!({"selection":{"id":1, "unused":"changed"}}),
             BoundaryMode::Final,
         )?;
+        let retained_selection = stream.core.frozen_state.as_json()["selection"].clone();
         assert!(stream.advance()?.done);
         let wire = bytes.0.borrow();
         assert_eq!(wire.matches(r#""state":{"selection":{"id":1}}"#).count(), 1);
@@ -1463,9 +1470,11 @@ mod tests {
             held, 0,
             "unmatched routes must not retain an unread sibling"
         );
+        assert_eq!(retained_selection, test_json!({"id":1}));
         assert_eq!(
-            stream.core.frozen_state.as_json()["selection"],
-            test_json!({"id":1})
+            *stream.core.frozen_state.as_json(),
+            test_json!({}),
+            "completed streaming session must release its frozen state"
         );
         Ok(())
     }

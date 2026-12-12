@@ -1,99 +1,46 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Read-only `StateObject` view over a base `JsonTape` plus sparse top-level overrides.
+//! Zero-allocation read-only `StateObject` view over a `TapeSessionState`.
 
-use webui_state::{serde_json_preserves_order, JsonTape, StateObject, StateObjectRef, StateRef};
+use webui_state::{serde_json_preserves_order, StateObject, StateObjectRef, StateRef};
 
-use super::overlay::{OverlayValue, TapeOverride};
-
-enum OverrideValueView<'a> {
-    Json(&'a serde_json::Value),
-    SingleKeyTape(JsonTape<'a>),
-    ValueTape(JsonTape<'a>),
-}
-
-struct TapeOverrideView<'a> {
-    key: &'a str,
-    value: OverrideValueView<'a>,
-}
-
-impl TapeOverrideView<'_> {
-    #[inline]
-    fn as_state_ref(&self) -> Option<StateRef<'_>> {
-        match &self.value {
-            OverrideValueView::Json(value) => Some(StateRef::from_json_value(value)),
-            OverrideValueView::SingleKeyTape(tape) => {
-                tape.root().as_object().and_then(|obj| obj.get(self.key))
-            }
-            OverrideValueView::ValueTape(tape) => Some(tape.root()),
-        }
-    }
-
-    #[inline]
-    fn as_state_ref_with_raw(&self) -> Option<(StateRef<'_>, Option<&str>)> {
-        match &self.value {
-            OverrideValueView::Json(value) => Some((StateRef::from_json_value(value), None)),
-            OverrideValueView::SingleKeyTape(tape) => tape
-                .root()
-                .as_object()
-                .and_then(|obj| obj.get_with_raw(self.key)),
-            OverrideValueView::ValueTape(tape) => Some((tape.root(), tape.root_compact_raw_json())),
-        }
-    }
-}
+use super::overlay::{TapeOverride, TapeSessionState};
 
 pub(crate) struct TapeOverlayView<'a> {
-    base: JsonTape<'a>,
-    base_allowed_keys: Option<&'a [Box<str>]>,
-    overrides: Vec<TapeOverrideView<'a>>,
-    extra_keys: &'a [usize],
+    state: &'a TapeSessionState,
 }
 
 impl<'a> TapeOverlayView<'a> {
-    pub(super) fn new(
-        base: JsonTape<'a>,
-        base_allowed_keys: Option<&'a [Box<str>]>,
-        overrides: &'a [TapeOverride],
-        extra_keys: &'a [usize],
-    ) -> Self {
-        let mut views = Vec::with_capacity(overrides.len());
-        for entry in overrides {
-            views.push(TapeOverrideView {
-                key: entry.key.as_ref(),
-                value: match &entry.value {
-                    OverlayValue::Json(value) => OverrideValueView::Json(value),
-                    OverlayValue::SingleKeyTape(tape) => {
-                        OverrideValueView::SingleKeyTape(tape.as_tape())
-                    }
-                    OverlayValue::ValueTape(tape) => OverrideValueView::ValueTape(tape.as_tape()),
-                },
-            });
-        }
-        Self {
-            base,
-            base_allowed_keys,
-            overrides: views,
-            extra_keys,
-        }
+    #[inline]
+    pub(super) const fn new(state: &'a TapeSessionState) -> Self {
+        Self { state }
     }
 
     #[inline]
-    fn base_object(&self) -> Option<StateObjectRef<'_>> {
-        self.base.root().as_object()
+    fn base_object(&self) -> Option<StateObjectRef<'a>> {
+        self.state.base.root().as_object()
     }
 
     #[inline]
     fn base_allows_key(&self, key: &str) -> bool {
-        match self.base_allowed_keys {
+        match self.state.base_allowed_keys.as_deref() {
             None => true,
             Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
         }
     }
 
     #[inline]
-    fn find_override(&self, key: &str) -> Option<&TapeOverrideView<'a>> {
-        self.overrides.iter().find(|entry| entry.key == key)
+    fn find_override(&self, key: &str) -> Option<&'a TapeOverride> {
+        if let Some(index) = self.state.override_index.as_ref() {
+            return index
+                .get(key)
+                .and_then(|&pos| self.state.overrides.get(pos));
+        }
+        self.state
+            .overrides
+            .iter()
+            .find(|entry| entry.key.as_ref() == key)
     }
 
     fn next_visible_base_entry<'b>(
@@ -123,11 +70,12 @@ impl<'a> TapeOverlayView<'a> {
         loop {
             let next_base = self.next_visible_base_entry(base_obj, &mut base_pos);
             let extra_entry = self
+                .state
                 .extra_keys
                 .get(extra_pos)
-                .and_then(|&i| self.overrides.get(i));
+                .and_then(|&i| self.state.overrides.get(i));
             let take_extra = match (next_base, extra_entry) {
-                (Some((bk, _)), Some(extra)) => extra.key < bk,
+                (Some((bk, _)), Some(extra)) => extra.key.as_ref() < bk,
                 (None, Some(_)) => true,
                 (Some(_), None) => false,
                 (None, None) => return None,
@@ -135,7 +83,7 @@ impl<'a> TapeOverlayView<'a> {
             if take_extra {
                 let extra = extra_entry?;
                 if seen == target {
-                    return extra.as_state_ref().map(|v| (extra.key, v));
+                    return extra.as_state_ref().map(|v| (extra.key.as_ref(), v));
                 }
                 extra_pos += 1;
             } else {
@@ -143,13 +91,37 @@ impl<'a> TapeOverlayView<'a> {
                 if seen == target {
                     let val = self
                         .find_override(key)
-                        .and_then(TapeOverrideView::as_state_ref)
+                        .and_then(TapeOverride::as_state_ref)
                         .unwrap_or(base_val);
                     return Some((key, val));
                 }
                 base_pos += 1;
             }
             seen += 1;
+        }
+    }
+
+    fn emit_extra_entry<'b>(
+        &'b self,
+        override_idx: usize,
+        visitor: &mut dyn FnMut(&'b str, StateRef<'b>),
+    ) {
+        if let Some(entry) = self.state.overrides.get(override_idx) {
+            if let Some(val) = entry.as_state_ref() {
+                visitor(entry.key.as_ref(), val);
+            }
+        }
+    }
+
+    fn emit_extra_entry_with_raw<'b>(
+        &'b self,
+        override_idx: usize,
+        visitor: &mut dyn FnMut(&'b str, Option<&'b str>, StateRef<'b>),
+    ) {
+        if let Some(entry) = self.state.overrides.get(override_idx) {
+            if let Some((val, raw)) = entry.as_state_ref_with_raw() {
+                visitor(entry.key.as_ref(), raw, val);
+            }
         }
     }
 
@@ -163,44 +135,77 @@ impl<'a> TapeOverlayView<'a> {
             if !self.base_allows_key(key) {
                 return;
             }
-            while extra_pos < self.extra_keys.len() {
-                let Some(extra) = self.overrides.get(self.extra_keys[extra_pos]) else {
-                    extra_pos += 1;
-                    continue;
-                };
-                if extra.key < key {
-                    if let Some(val) = extra.as_state_ref() {
-                        visitor(extra.key, val);
-                    }
-                    extra_pos += 1;
-                } else {
+            while let Some(extra) = self
+                .state
+                .extra_keys
+                .get(extra_pos)
+                .and_then(|&i| self.state.overrides.get(i))
+            {
+                if extra.key.as_ref() >= key {
                     break;
                 }
+                if let Some(val) = extra.as_state_ref() {
+                    visitor(extra.key.as_ref(), val);
+                }
+                extra_pos += 1;
             }
             let val = self
                 .find_override(key)
-                .and_then(TapeOverrideView::as_state_ref)
+                .and_then(TapeOverride::as_state_ref)
                 .unwrap_or(base_val);
             visitor(key, val);
         });
-        while extra_pos < self.extra_keys.len() {
-            if let Some(extra) = self.overrides.get(self.extra_keys[extra_pos]) {
-                if let Some(val) = extra.as_state_ref() {
-                    visitor(extra.key, val);
-                }
+        for &override_idx in &self.state.extra_keys[extra_pos..] {
+            self.emit_extra_entry(override_idx, visitor);
+        }
+    }
+
+    fn for_each_sorted_entry_with_raw<'b>(
+        &'b self,
+        base_obj: StateObjectRef<'b>,
+        visitor: &mut dyn FnMut(&'b str, Option<&'b str>, StateRef<'b>),
+    ) {
+        let mut extra_pos = 0usize;
+        base_obj.for_each_entry_with_raw(&mut |key, base_raw, base_val| {
+            if !self.base_allows_key(key) {
+                return;
             }
-            extra_pos += 1;
+            while let Some(extra) = self
+                .state
+                .extra_keys
+                .get(extra_pos)
+                .and_then(|&i| self.state.overrides.get(i))
+            {
+                if extra.key.as_ref() >= key {
+                    break;
+                }
+                if let Some((val, raw)) = extra.as_state_ref_with_raw() {
+                    visitor(extra.key.as_ref(), raw, val);
+                }
+                extra_pos += 1;
+            }
+            if let Some((val, raw)) = self
+                .find_override(key)
+                .and_then(TapeOverride::as_state_ref_with_raw)
+            {
+                visitor(key, raw, val);
+            } else {
+                visitor(key, base_raw, base_val);
+            }
+        });
+        for &override_idx in &self.state.extra_keys[extra_pos..] {
+            self.emit_extra_entry_with_raw(override_idx, visitor);
         }
     }
 }
 
 impl StateObject for TapeOverlayView<'_> {
     fn state_len(&self) -> usize {
-        let base_len = match self.base_allowed_keys {
+        let base_len = match self.state.base_allowed_keys.as_deref() {
             Some(allowed) => allowed.len(),
             None => self.base_object().map_or(0, StateObjectRef::len),
         };
-        base_len + self.extra_keys.len()
+        base_len + self.state.extra_keys.len()
     }
 
     fn state_get(&self, key: &str) -> Option<StateRef<'_>> {
@@ -223,11 +228,15 @@ impl StateObject for TapeOverlayView<'_> {
         self.base_object().and_then(|obj| obj.get_with_raw(key))
     }
 
+    fn state_supports_raw_json(&self) -> bool {
+        true
+    }
+
     fn state_contains_key(&self, key: &str) -> bool {
         if self.find_override(key).is_some() {
             return true;
         }
-        match self.base_allowed_keys {
+        match self.state.base_allowed_keys.as_deref() {
             Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
             None => self.base_object().is_some_and(|obj| obj.contains_key(key)),
         }
@@ -235,60 +244,84 @@ impl StateObject for TapeOverlayView<'_> {
 
     fn state_entry_at(&self, index: usize) -> Option<(&str, StateRef<'_>)> {
         let Some(base_obj) = self.base_object() else {
-            let &override_idx = self.extra_keys.get(index)?;
-            let entry = self.overrides.get(override_idx)?;
-            return entry.as_state_ref().map(|v| (entry.key, v));
+            let &override_idx = self.state.extra_keys.get(index)?;
+            let entry = self.state.overrides.get(override_idx)?;
+            return entry.as_state_ref().map(|v| (entry.key.as_ref(), v));
         };
-        if self.base_allowed_keys.is_none()
-            && (self.extra_keys.is_empty() || serde_json_preserves_order())
+        if self.state.base_allowed_keys.is_none()
+            && (self.state.extra_keys.is_empty() || serde_json_preserves_order())
         {
             let base_len = base_obj.len();
             if index < base_len {
                 let (key, base_val) = base_obj.entry_at(index)?;
                 let val = self
                     .find_override(key)
-                    .and_then(TapeOverrideView::as_state_ref)
+                    .and_then(TapeOverride::as_state_ref)
                     .unwrap_or(base_val);
                 return Some((key, val));
             }
-            let &override_idx = self.extra_keys.get(index - base_len)?;
-            let entry = self.overrides.get(override_idx)?;
-            return entry.as_state_ref().map(|v| (entry.key, v));
+            let &override_idx = self.state.extra_keys.get(index - base_len)?;
+            let entry = self.state.overrides.get(override_idx)?;
+            return entry.as_state_ref().map(|v| (entry.key.as_ref(), v));
         }
         self.sorted_entry_at(base_obj, index)
     }
 
-    fn state_for_each_entry<'a>(&'a self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
+    fn state_for_each_entry<'b>(&'b self, visitor: &mut dyn FnMut(&'b str, StateRef<'b>)) {
         let Some(base_obj) = self.base_object() else {
-            for &override_idx in self.extra_keys {
-                if let Some(entry) = self.overrides.get(override_idx) {
-                    if let Some(val) = entry.as_state_ref() {
-                        visitor(entry.key, val);
-                    }
-                }
+            for &override_idx in &self.state.extra_keys {
+                self.emit_extra_entry(override_idx, visitor);
             }
             return;
         };
-        if self.extra_keys.is_empty() || serde_json_preserves_order() {
+        if self.state.extra_keys.is_empty() || serde_json_preserves_order() {
             base_obj.for_each_entry(&mut |key, base_val| {
                 if !self.base_allows_key(key) {
                     return;
                 }
                 let val = self
                     .find_override(key)
-                    .and_then(TapeOverrideView::as_state_ref)
+                    .and_then(TapeOverride::as_state_ref)
                     .unwrap_or(base_val);
                 visitor(key, val);
             });
-            for &override_idx in self.extra_keys {
-                if let Some(entry) = self.overrides.get(override_idx) {
-                    if let Some(val) = entry.as_state_ref() {
-                        visitor(entry.key, val);
-                    }
-                }
+            for &override_idx in &self.state.extra_keys {
+                self.emit_extra_entry(override_idx, visitor);
             }
             return;
         }
         self.for_each_sorted_entry(base_obj, visitor);
+    }
+
+    fn state_for_each_entry_with_raw<'b>(
+        &'b self,
+        visitor: &mut dyn FnMut(&'b str, Option<&'b str>, StateRef<'b>),
+    ) {
+        let Some(base_obj) = self.base_object() else {
+            for &override_idx in &self.state.extra_keys {
+                self.emit_extra_entry_with_raw(override_idx, visitor);
+            }
+            return;
+        };
+        if self.state.extra_keys.is_empty() || serde_json_preserves_order() {
+            base_obj.for_each_entry_with_raw(&mut |key, base_raw, base_val| {
+                if !self.base_allows_key(key) {
+                    return;
+                }
+                if let Some((val, raw)) = self
+                    .find_override(key)
+                    .and_then(TapeOverride::as_state_ref_with_raw)
+                {
+                    visitor(key, raw, val);
+                } else {
+                    visitor(key, base_raw, base_val);
+                }
+            });
+            for &override_idx in &self.state.extra_keys {
+                self.emit_extra_entry_with_raw(override_idx, visitor);
+            }
+            return;
+        }
+        self.for_each_sorted_entry_with_raw(base_obj, visitor);
     }
 }

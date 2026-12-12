@@ -124,6 +124,7 @@ export interface PartialResponse {
 
 interface NativeAddon {
   Protocol?: new (protocol: Buffer, plugin?: string) => NativeProtocol;
+  PreparedState?: abstract new (...args: never[]) => PreparedState;
   inspect(protocolData: Buffer): string;
 }
 
@@ -219,11 +220,32 @@ function encodeStateInput(state: object | string | Uint8Array): NativeStateJson 
   return JSON.stringify(state);
 }
 
+const preparedStates = new WeakSet<object>();
+
+function isPreparedState(state: unknown): state is PreparedState {
+  if (typeof state !== "object" || state === null) {
+    return false;
+  }
+  if (preparedStates.has(state)) {
+    return true;
+  }
+  const NativePreparedState = loadAddon().PreparedState;
+  return (
+    typeof NativePreparedState === "function" &&
+    state instanceof NativePreparedState
+  );
+}
+
 function encodeStreamingStateInput(
   state: PreparedState | object | string | Uint8Array,
 ): NativeStreamingState {
+  if (isPreparedState(state)) {
+    return state;
+  }
   if (types.isExternal(state)) {
-    return state as PreparedState;
+    throw new TypeError(
+      "Expected a PreparedState, JSON string, Uint8Array, or plain object; received a foreign external value",
+    );
   }
   return encodeStateInput(state);
 }
@@ -263,7 +285,9 @@ export class Protocol {
    * the source object. Prepare a new snapshot when request state changes.
    */
   prepareState(state: object | string | Uint8Array): PreparedState {
-    return this.#native.prepareState(encodeStateInput(state));
+    const prepared = this.#native.prepareState(encodeStateInput(state));
+    preparedStates.add(prepared);
+    return prepared;
   }
 
   /** Render a prepared state snapshot without serializing or parsing it again. */

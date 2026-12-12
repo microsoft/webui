@@ -409,14 +409,12 @@ impl<'a> JsonTape<'a> {
                 let end = start + len as usize;
                 StateRef::str(self.arena.unescaped.get(start..end).unwrap_or(""))
             }
-            TapeKind::Array { .. } => StateRef::from_tape_array(TapeSeq {
-                tape: self,
-                node_index,
-            }),
-            TapeKind::Object(header_index) => StateRef::from_tape_object(TapeObj {
-                tape: self,
-                header_index,
-            }),
+            TapeKind::Array { .. } => {
+                StateRef::from_tape_array(TapeSeq::Borrowed(self, node_index))
+            }
+            TapeKind::Object(header_index) => {
+                StateRef::from_tape_object(TapeObj::Borrowed(self, header_index))
+            }
         }
     }
 
@@ -503,6 +501,70 @@ impl OwnedJsonTape {
         }
     }
 
+    /// Borrow the root JSON value as a [`StateRef`] directly without an
+    /// intermediate [`JsonTape`] stack slot.
+    #[cfg(feature = "owned-tape-ref")]
+    #[must_use]
+    #[inline]
+    pub fn root(&self) -> StateRef<'_> {
+        self.node_ref(0)
+    }
+
+    /// Borrow the root value's compact, validated raw JSON span when canonical.
+    #[cfg(feature = "owned-tape-ref")]
+    #[must_use]
+    #[inline]
+    pub fn root_compact_raw_json(&self) -> Option<&str> {
+        self.node_compact_raw(0)
+    }
+
+    #[cfg(feature = "owned-tape-ref")]
+    #[inline]
+    pub(crate) fn node_ref(&self, node_index: u32) -> StateRef<'_> {
+        let Some(node) = self.arena.nodes.get(node_index as usize) else {
+            return StateRef::null();
+        };
+        match node.kind {
+            TapeKind::Null => StateRef::null(),
+            TapeKind::Bool(b) => StateRef::bool(b),
+            TapeKind::Int(i) => StateRef::int(i),
+            TapeKind::Uint(u) => StateRef::uint(u),
+            TapeKind::Float(f) => StateRef::float(f),
+            TapeKind::BorrowedStr => {
+                let start = node.raw_start as usize + 1;
+                let end = ((node.raw_end_and_flags & NODE_RAW_END_MASK) as usize).saturating_sub(1);
+                StateRef::str(self.input.get(start..end).unwrap_or(""))
+            }
+            TapeKind::EscapedStr { start, len } => {
+                let start = start as usize;
+                let end = start + len as usize;
+                StateRef::str(self.arena.unescaped.get(start..end).unwrap_or(""))
+            }
+            TapeKind::Array { .. } => StateRef::from_tape_array(TapeSeq::Owned(self, node_index)),
+            TapeKind::Object(header_index) => {
+                StateRef::from_tape_object(TapeObj::Owned(self, header_index))
+            }
+        }
+    }
+
+    #[cfg(feature = "owned-tape-ref")]
+    #[inline]
+    pub(crate) fn node_raw(&self, node_index: u32) -> Option<&str> {
+        self.arena
+            .nodes
+            .get(node_index as usize)?
+            .raw_json(&self.input)
+    }
+
+    #[cfg(feature = "owned-tape-ref")]
+    #[inline]
+    pub(crate) fn node_compact_raw(&self, node_index: u32) -> Option<&str> {
+        self.arena
+            .nodes
+            .get(node_index as usize)?
+            .compact_raw_json(&self.input)
+    }
+
     /// Borrow the exact UTF-8 JSON source text retained by this tape.
     #[must_use]
     #[inline]
@@ -517,6 +579,14 @@ impl OwnedJsonTape {
     }
 }
 
+#[cfg(feature = "owned-tape-ref")]
+impl StateSource for OwnedJsonTape {
+    #[inline]
+    fn as_state_ref(&self) -> StateRef<'_> {
+        self.root()
+    }
+}
+
 impl fmt::Debug for OwnedJsonTape {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OwnedJsonTape")
@@ -527,21 +597,48 @@ impl fmt::Debug for OwnedJsonTape {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TapeSeq<'a> {
-    pub(crate) tape: &'a JsonTape<'a>,
-    pub(crate) node_index: u32,
+pub(crate) enum TapeSeq<'a> {
+    Borrowed(&'a JsonTape<'a>, u32),
+    #[cfg(feature = "owned-tape-ref")]
+    Owned(&'a OwnedJsonTape, u32),
 }
 
 impl<'a> TapeSeq<'a> {
+    #[inline(always)]
+    fn parts(self) -> (&'a str, &'a TapeArena, u32) {
+        match self {
+            Self::Borrowed(tape, node_index) => (tape.input, tape.arena, node_index),
+            #[cfg(feature = "owned-tape-ref")]
+            Self::Owned(tape, node_index) => (&tape.input, &tape.arena, node_index),
+        }
+    }
+
+    #[inline]
+    fn node_ref(self, node_index: u32) -> StateRef<'a> {
+        match self {
+            Self::Borrowed(tape, _) => tape.node_ref(node_index),
+            #[cfg(feature = "owned-tape-ref")]
+            Self::Owned(tape, _) => tape.node_ref(node_index),
+        }
+    }
+
+    #[inline]
+    fn node_compact_raw(self, node_index: u32) -> Option<&'a str> {
+        match self {
+            Self::Borrowed(tape, _) => tape.node_compact_raw(node_index),
+            #[cfg(feature = "owned-tape-ref")]
+            Self::Owned(tape, _) => tape.node_compact_raw(node_index),
+        }
+    }
+
     #[inline]
     fn children_slice(self) -> &'a [u32] {
-        let Some(node) = self.tape.arena.nodes.get(self.node_index as usize) else {
+        let (_, arena, node_index) = self.parts();
+        let Some(node) = arena.nodes.get(node_index as usize) else {
             return &[];
         };
         match node.kind {
-            TapeKind::Array { start, len } => self
-                .tape
-                .arena
+            TapeKind::Array { start, len } => arena
                 .children
                 .get(start as usize..start as usize + len as usize)
                 .unwrap_or(&[]),
@@ -562,57 +659,96 @@ impl<'a> TapeSeq<'a> {
     #[inline]
     pub(crate) fn get(self, index: usize) -> Option<StateRef<'a>> {
         let &child_node = self.children_slice().get(index)?;
-        Some(self.tape.node_ref(child_node))
+        Some(self.node_ref(child_node))
     }
 
     #[inline]
     pub(crate) fn get_with_raw(self, index: usize) -> Option<(StateRef<'a>, Option<&'a str>)> {
         let &child_node = self.children_slice().get(index)?;
-        Some((
-            self.tape.node_ref(child_node),
-            self.tape.node_compact_raw(child_node),
-        ))
+        Some((self.node_ref(child_node), self.node_compact_raw(child_node)))
     }
 
     #[inline]
     pub(crate) fn raw_json(self) -> Option<&'a str> {
-        self.tape
-            .arena
-            .nodes
-            .get(self.node_index as usize)?
-            .raw_json(self.tape.input)
+        let (input, arena, node_index) = self.parts();
+        arena.nodes.get(node_index as usize)?.raw_json(input)
     }
 
     #[inline]
     pub(crate) fn compact_raw_json(self) -> Option<&'a str> {
-        self.tape.node_compact_raw(self.node_index)
+        let (_, _, node_index) = self.parts();
+        self.node_compact_raw(node_index)
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TapeObj<'a> {
-    pub(crate) tape: &'a JsonTape<'a>,
-    pub(crate) header_index: u32,
+pub(crate) enum TapeObj<'a> {
+    Borrowed(&'a JsonTape<'a>, u32),
+    #[cfg(feature = "owned-tape-ref")]
+    Owned(&'a OwnedJsonTape, u32),
 }
 
 impl<'a> TapeObj<'a> {
+    #[inline(always)]
+    fn parts(self) -> (&'a str, &'a TapeArena, u32) {
+        match self {
+            Self::Borrowed(tape, header_index) => (tape.input, tape.arena, header_index),
+            #[cfg(feature = "owned-tape-ref")]
+            Self::Owned(tape, header_index) => (&tape.input, &tape.arena, header_index),
+        }
+    }
+
+    #[inline]
+    fn with_header(self, header_index: u32) -> Self {
+        match self {
+            Self::Borrowed(tape, _) => Self::Borrowed(tape, header_index),
+            #[cfg(feature = "owned-tape-ref")]
+            Self::Owned(tape, _) => Self::Owned(tape, header_index),
+        }
+    }
+
+    #[inline]
+    fn node_ref(self, node_index: u32) -> StateRef<'a> {
+        match self {
+            Self::Borrowed(tape, _) => tape.node_ref(node_index),
+            #[cfg(feature = "owned-tape-ref")]
+            Self::Owned(tape, _) => tape.node_ref(node_index),
+        }
+    }
+
+    #[inline]
+    fn node_raw(self, node_index: u32) -> Option<&'a str> {
+        match self {
+            Self::Borrowed(tape, _) => tape.node_raw(node_index),
+            #[cfg(feature = "owned-tape-ref")]
+            Self::Owned(tape, _) => tape.node_raw(node_index),
+        }
+    }
+
+    #[inline]
+    fn node_compact_raw(self, node_index: u32) -> Option<&'a str> {
+        match self {
+            Self::Borrowed(tape, _) => tape.node_compact_raw(node_index),
+            #[cfg(feature = "owned-tape-ref")]
+            Self::Owned(tape, _) => tape.node_compact_raw(node_index),
+        }
+    }
+
     #[inline]
     fn header(self) -> Option<TapeObjectHeader> {
-        self.tape
-            .arena
-            .objects
-            .get(self.header_index as usize)
-            .copied()
+        let (_, arena, header_index) = self.parts();
+        arena.objects.get(header_index as usize).copied()
     }
 
     #[inline]
     fn members_slice(self) -> &'a [TapeMember] {
-        let Some(header) = self.header() else {
+        let (_, arena, header_index) = self.parts();
+        let Some(header) = arena.objects.get(header_index as usize).copied() else {
             return &[];
         };
         let start = header.members_start as usize;
         let end = start + header.len as usize;
-        self.tape.arena.members.get(start..end).unwrap_or(&[])
+        arena.members.get(start..end).unwrap_or(&[])
     }
 
     #[inline]
@@ -633,12 +769,9 @@ impl<'a> TapeObj<'a> {
 
     #[inline]
     pub(crate) fn raw_json(self) -> Option<&'a str> {
-        let header = self.header()?;
-        self.tape
-            .arena
-            .nodes
-            .get(header.node_index as usize)?
-            .raw_json(self.tape.input)
+        let (input, arena, header_index) = self.parts();
+        let header = arena.objects.get(header_index as usize).copied()?;
+        arena.nodes.get(header.node_index as usize)?.raw_json(input)
     }
 
     #[inline]
@@ -647,20 +780,20 @@ impl<'a> TapeObj<'a> {
         if (header.index_mask_and_flags & OBJ_HAS_RAW_DUPLICATES) != 0 {
             return None;
         }
-        self.tape.node_compact_raw(header.node_index)
+        self.node_compact_raw(header.node_index)
     }
 
     #[inline]
     pub(crate) fn find_value_node(self, key: &str) -> Option<u32> {
-        let header = self.header()?;
+        let (input, arena, header_index) = self.parts();
+        let header = arena.objects.get(header_index as usize).copied()?;
         let start = header.members_start as usize;
         let len = header.len as usize;
-        let members = self.tape.arena.members.get(start..start + len)?;
+        let members = arena.members.get(start..start + len)?;
         let flags = header.index_mask_and_flags;
         let mask = flags & OBJ_INDEX_MASK;
         if mask == 0 && (flags & (OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS)) == 0 {
-            let input = self.tape.input;
-            let unescaped = self.tape.arena.unescaped.as_str();
+            let unescaped = arena.unescaped.as_str();
             let key_len = key.len();
             for member in members {
                 if member.key_len() == key_len && member.key_str(input, unescaped) == key {
@@ -669,80 +802,20 @@ impl<'a> TapeObj<'a> {
             }
             return None;
         }
-        self.find_value_node_indexed(header, members, key)
-    }
-
-    #[inline(never)]
-    fn find_value_node_indexed(
-        self,
-        header: TapeObjectHeader,
-        members: &[TapeMember],
-        key: &str,
-    ) -> Option<u32> {
-        let input = self.tape.input;
-        let unescaped = self.tape.arena.unescaped.as_str();
-        let flags = header.index_mask_and_flags;
-        if (flags & OBJ_BINARY_SEARCH_MEMBERS) != 0 {
-            let idx = members
-                .binary_search_by(|m| m.key_str(input, unescaped).cmp(key))
-                .ok()?;
-            return Some(members[idx].value_node);
-        }
-        if (flags & OBJ_BINARY_SEARCH_SLOTS) != 0 {
-            let index_start = header.index_start as usize;
-            let slots = self
-                .tape
-                .arena
-                .index_slots
-                .get(index_start..index_start + members.len())?;
-            let pos = slots
-                .binary_search_by(|&member_idx| {
-                    members
-                        .get(member_idx as usize)
-                        .map_or("", |m| m.key_str(input, unescaped))
-                        .cmp(key)
-                })
-                .ok()?;
-            return members.get(slots[pos] as usize).map(|m| m.value_node);
-        }
-
-        let mask = (flags & OBJ_INDEX_MASK) as usize;
-        let index_start = header.index_start as usize;
-        let slots = self
-            .tape
-            .arena
-            .index_slots
-            .get(index_start..index_start + mask + 1)?;
-        let mut slot = (hash_key_bytes(key.as_bytes()) as usize) & mask;
-        for _ in 0..=MAX_HASH_PROBES {
-            let entry = slots[slot];
-            if entry == EMPTY_INDEX_SLOT {
-                return None;
-            }
-            if let Some(member) = members.get(entry as usize) {
-                if member.key_len() == key.len() && member.key_str(input, unescaped) == key {
-                    return Some(member.value_node);
-                }
-            }
-            slot = (slot + 1) & mask;
-        }
-        None
+        find_value_node_indexed(input, arena, header, members, key)
     }
 
     #[inline]
     pub(crate) fn lookup_dotted_path(self, path: &str) -> Option<StateRef<'a>> {
+        let (_, arena, _) = self.parts();
         let mut parts = path.split('.');
         let first = parts.next()?;
         let mut node_idx = self.find_value_node(first)?;
         for part in parts {
-            let node = self.tape.arena.nodes.get(node_idx as usize)?;
+            let node = arena.nodes.get(node_idx as usize)?;
             match node.kind {
                 TapeKind::Object(header_index) => {
-                    let obj = TapeObj {
-                        tape: self.tape,
-                        header_index,
-                    };
-                    node_idx = obj.find_value_node(part)?;
+                    node_idx = self.with_header(header_index).find_value_node(part)?;
                 }
                 TapeKind::Array { len, .. } if part == "length" => {
                     return Some(StateRef::uint(u64::from(len)));
@@ -759,31 +832,31 @@ impl<'a> TapeObj<'a> {
                 _ => return None,
             }
         }
-        Some(self.tape.node_ref(node_idx))
+        Some(self.node_ref(node_idx))
     }
 
     #[inline]
     pub(crate) fn get(self, key: &str) -> Option<StateRef<'a>> {
         let node = self.find_value_node(key)?;
-        Some(self.tape.node_ref(node))
+        Some(self.node_ref(node))
     }
 
     #[inline]
     pub(crate) fn get_with_raw(self, key: &str) -> Option<(StateRef<'a>, Option<&'a str>)> {
         let node = self.find_value_node(key)?;
-        Some((self.tape.node_ref(node), self.tape.node_compact_raw(node)))
+        Some((self.node_ref(node), self.node_compact_raw(node)))
     }
 
     #[inline]
     pub(crate) fn get_compact_raw_json(self, key: &str) -> Option<&'a str> {
         let node = self.find_value_node(key)?;
-        self.tape.node_compact_raw(node)
+        self.node_compact_raw(node)
     }
 
     #[inline]
     pub(crate) fn get_raw_json(self, key: &str) -> Option<&'a str> {
         let node = self.find_value_node(key)?;
-        self.tape.node_raw(node)
+        self.node_raw(node)
     }
 
     #[inline]
@@ -793,17 +866,18 @@ impl<'a> TapeObj<'a> {
 
     #[inline]
     pub(crate) fn entry_at(self, index: usize) -> Option<(&'a str, StateRef<'a>)> {
+        let (input, arena, _) = self.parts();
         let member = self.members_slice().get(index)?;
-        let key = member.key_str(self.tape.input, &self.tape.arena.unescaped);
-        Some((key, self.tape.node_ref(member.value_node)))
+        let key = member.key_str(input, &arena.unescaped);
+        Some((key, self.node_ref(member.value_node)))
     }
 
     pub(crate) fn for_each_entry(self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
-        let input = self.tape.input;
-        let unescaped = self.tape.arena.unescaped.as_str();
+        let (input, arena, _) = self.parts();
+        let unescaped = arena.unescaped.as_str();
         for member in self.members_slice() {
             let key = member.key_str(input, unescaped);
-            visitor(key, self.tape.node_ref(member.value_node));
+            visitor(key, self.node_ref(member.value_node));
         }
     }
 
@@ -811,14 +885,65 @@ impl<'a> TapeObj<'a> {
         self,
         visitor: &mut dyn FnMut(&'a str, Option<&'a str>, StateRef<'a>),
     ) {
-        let input = self.tape.input;
-        let unescaped = self.tape.arena.unescaped.as_str();
+        let (input, arena, _) = self.parts();
+        let unescaped = arena.unescaped.as_str();
         for member in self.members_slice() {
             let key = member.key_str(input, unescaped);
-            let raw = self.tape.node_compact_raw(member.value_node);
-            visitor(key, raw, self.tape.node_ref(member.value_node));
+            let raw = self.node_compact_raw(member.value_node);
+            visitor(key, raw, self.node_ref(member.value_node));
         }
     }
+}
+
+#[inline(never)]
+fn find_value_node_indexed(
+    input: &str,
+    arena: &TapeArena,
+    header: TapeObjectHeader,
+    members: &[TapeMember],
+    key: &str,
+) -> Option<u32> {
+    let unescaped = arena.unescaped.as_str();
+    let flags = header.index_mask_and_flags;
+    if (flags & OBJ_BINARY_SEARCH_MEMBERS) != 0 {
+        let idx = members
+            .binary_search_by(|m| m.key_str(input, unescaped).cmp(key))
+            .ok()?;
+        return Some(members[idx].value_node);
+    }
+    if (flags & OBJ_BINARY_SEARCH_SLOTS) != 0 {
+        let index_start = header.index_start as usize;
+        let slots = arena
+            .index_slots
+            .get(index_start..index_start + members.len())?;
+        let pos = slots
+            .binary_search_by(|&member_idx| {
+                members
+                    .get(member_idx as usize)
+                    .map_or("", |m| m.key_str(input, unescaped))
+                    .cmp(key)
+            })
+            .ok()?;
+        return members.get(slots[pos] as usize).map(|m| m.value_node);
+    }
+
+    let mask = (flags & OBJ_INDEX_MASK) as usize;
+    let index_start = header.index_start as usize;
+    let slots = arena.index_slots.get(index_start..index_start + mask + 1)?;
+    let mut slot = (hash_key_bytes(key.as_bytes()) as usize) & mask;
+    for _ in 0..=MAX_HASH_PROBES {
+        let entry = slots[slot];
+        if entry == EMPTY_INDEX_SLOT {
+            return None;
+        }
+        if let Some(member) = members.get(entry as usize) {
+            if member.key_len() == key.len() && member.key_str(input, unescaped) == key {
+                return Some(member.value_node);
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    None
 }
 
 /// Per-process randomized collision-resistant SipHash-1-3 key for large JSON objects.

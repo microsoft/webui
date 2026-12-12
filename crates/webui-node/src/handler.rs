@@ -31,7 +31,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{
-    Buffer, Either, External, FromNapiValue, Function, TypeName, ValidateNapiValue,
+    Buffer, Either, FromNapiValue, Function, ObjectFinalize, TypeName, ValidateNapiValue,
 };
 use napi::Error as NapiError;
 use napi_derive::napi;
@@ -266,6 +266,35 @@ pub fn inspect(protocol_data: Buffer) -> napi::Result<String> {
         .map_err(|e| NapiError::from_reason(format!("Inspect error: Serialization error: {e}")))
 }
 
+/// An immutable, process-local parsed JSON tape snapshot.
+///
+/// Created via `Protocol.prepareState()` and passed to `renderPrepared()`,
+/// `StreamingSession.start()`, or `StreamingSession.resume()`. Exposed as a
+/// nominal N-API class so N-API enforces type-tagged identity checks before
+/// any Rust code accesses the underlying tape.
+#[napi(custom_finalize)]
+pub struct PreparedState {
+    tape: Arc<OwnedJsonTape>,
+    size_hint: i64,
+}
+
+impl PreparedState {
+    fn from_json_input(state_json: StateJsonInput<'_>) -> napi::Result<Self> {
+        let tape = parse_state_tape(state_json)?;
+        let size_hint = i64::try_from(tape.heap_bytes()).unwrap_or(i64::MAX);
+        Ok(Self { tape, size_hint })
+    }
+}
+
+impl ObjectFinalize for PreparedState {
+    fn finalize(self, env: napi::Env) -> napi::Result<()> {
+        if self.size_hint > 0 {
+            let _ = env.adjust_external_memory(-self.size_hint);
+        }
+        Ok(())
+    }
+}
+
 /// A decoded protocol and its reusable deterministic indices.
 ///
 /// Create this once when a Node server loads `protocol.bin`, then reuse it for
@@ -307,29 +336,31 @@ impl Protocol {
 
     /// Parse and retain an immutable, process-local flat JSON tape snapshot.
     ///
-    /// The returned N-API external owns the compact tape until its JavaScript
-    /// handle is garbage-collected.
+    /// The returned handle owns the compact tape until garbage-collected and
+    /// reports its external memory footprint to V8.
     #[napi]
     pub fn prepare_state(
         &self,
+        env: napi::Env,
         state_json: StateJsonInput<'_>,
-    ) -> napi::Result<External<Arc<OwnedJsonTape>>> {
-        let tape = parse_state_tape(state_json)?;
-        let size_hint = tape.heap_bytes();
-        Ok(External::new_with_size_hint(tape, size_hint))
+    ) -> napi::Result<PreparedState> {
+        let prepared = PreparedState::from_json_input(state_json)?;
+        if prepared.size_hint > 0 {
+            let _ = env.adjust_external_memory(prepared.size_hint);
+        }
+        Ok(prepared)
     }
 
     /// Render an immutable state snapshot prepared by this process.
     #[napi]
     pub fn render_prepared(
         &self,
-        state: &External<Arc<OwnedJsonTape>>,
+        state: &PreparedState,
         entry: String,
         request_path: String,
     ) -> napi::Result<Buffer> {
         let options = RenderOptions::new(&entry, &request_path);
-        let tape = state.as_tape();
-        self.render_buffer(&tape, &options)
+        self.render_buffer(state.tape.as_ref(), &options)
     }
 
     /// Stream an existing JSON string or UTF-8 Buffer/Uint8Array in bounded chunks.
@@ -507,10 +538,10 @@ impl StreamingSession {
     #[napi]
     pub fn start(
         &mut self,
-        state: Either<&External<Arc<OwnedJsonTape>>, StateJsonInput<'_>>,
+        state: Either<&PreparedState, StateJsonInput<'_>>,
     ) -> napi::Result<JsStreamStep> {
         let tape = match state {
-            Either::A(prepared) => Arc::clone(prepared),
+            Either::A(prepared) => Arc::clone(&prepared.tape),
             Either::B(json_input) => parse_state_tape(json_input)?,
         };
         self.inner
@@ -527,7 +558,7 @@ impl StreamingSession {
     pub fn resume(
         &mut self,
         instance_id: u32,
-        state: Either<&External<Arc<OwnedJsonTape>>, StateJsonInput<'_>>,
+        state: Either<&PreparedState, StateJsonInput<'_>>,
         mode: Option<String>,
     ) -> napi::Result<JsStreamStep> {
         let mode = parse_boundary_mode(mode.as_deref())?;
@@ -535,7 +566,7 @@ impl StreamingSession {
         match state {
             Either::A(prepared) => self
                 .inner
-                .resume_tape(id, Arc::clone(prepared), mode)
+                .resume_tape(id, Arc::clone(&prepared.tape), mode)
                 .and_then(stream_step)
                 .map_err(streaming_error),
             Either::B(json_input) => {
@@ -599,14 +630,21 @@ impl StreamingSession {
         let patch = parse_state_json(patch_json.as_utf8_str()?)?;
         self.inner
             .update(BoundaryInstanceId::from_raw(instance_id), &patch)
-            .map(Buffer::from)
+            .map(into_bounded_buffer)
             .map_err(streaming_error)
     }
 }
 
+fn into_bounded_buffer(mut bytes: Vec<u8>) -> Buffer {
+    if bytes.capacity() > bytes.len().saturating_mul(2) && bytes.capacity() > 256 {
+        bytes.shrink_to_fit();
+    }
+    Buffer::from(bytes)
+}
+
 fn stream_step(step: HandlerStreamStep) -> webui_handler::Result<JsStreamStep> {
     Ok(JsStreamStep {
-        bytes: Buffer::from(step.bytes),
+        bytes: into_bounded_buffer(step.bytes),
         done: step.done,
         boundary: step.boundary.map(boundary_descriptor).transpose()?,
     })
@@ -1276,8 +1314,7 @@ mod tests {
             baseline_out.extend_from_slice(&s.advance().expect("done").bytes);
         }
 
-        let prepared = protocol
-            .prepare_state(StateJsonInput::Borrowed(state.as_bytes()))
+        let prepared = PreparedState::from_json_input(StateJsonInput::Borrowed(state.as_bytes()))
             .expect("prepare_state should succeed");
         let mut prepared_out = Vec::new();
         {

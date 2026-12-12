@@ -817,6 +817,36 @@ mod tests {
             find_state_by_dotted_path("title", &tape).and_then(StateRef::as_str),
             Some("Cached")
         );
+        // Direct OwnedJsonTape StateSource / root() must match as_tape().root().
+        #[cfg(feature = "owned-tape-ref")]
+        {
+            assert!(owned.root().value_equals(tape.root()));
+            assert_eq!(owned.root_compact_raw_json(), tape.root_compact_raw_json());
+            assert_eq!(
+                find_state_by_dotted_path("title", &owned).and_then(StateRef::as_str),
+                Some("Cached")
+            );
+            let obj = owned.root().as_object().expect("owned root object");
+            let borrowed_obj = tape.root().as_object().expect("borrowed root object");
+            assert!(obj.supports_raw_json());
+            let mut owned_entries = Vec::new();
+            obj.for_each_entry_with_raw(&mut |k, raw, _| {
+                owned_entries.push((k.to_string(), raw.map(str::to_string)));
+            });
+            let mut borrowed_entries = Vec::new();
+            borrowed_obj.for_each_entry_with_raw(&mut |k, raw, _| {
+                borrowed_entries.push((k.to_string(), raw.map(str::to_string)));
+            });
+            assert_eq!(owned_entries, borrowed_entries);
+            owned_entries.sort();
+            assert_eq!(
+                owned_entries,
+                vec![
+                    ("count".to_string(), Some("7".to_string())),
+                    ("title".to_string(), Some("\"Cached\"".to_string())),
+                ]
+            );
+        }
         assert!(owned.heap_bytes() >= json.len());
 
         let mut buf = JsonTapeBuf::new();

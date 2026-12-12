@@ -18,7 +18,7 @@ name = "webui_handler"
 [features]
 default = ["streaming-tape"]
 # Retain immutable OwnedJsonTape snapshots across streaming steps (host bindings).
-streaming-tape = []
+streaming-tape = ["microsoft-webui-state/owned-tape-ref"]
 # Build-time content-addressed lazy-region packs; runtime hosts never need them.
 packs = ["dep:sha2"]
 

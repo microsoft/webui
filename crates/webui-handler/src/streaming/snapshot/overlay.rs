@@ -3,6 +3,7 @@
 
 //! Sparse top-level overlay over an immutable `Arc<OwnedJsonTape>`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use serde_json::Value;
@@ -20,8 +21,11 @@ use crate::{HandlerError, Result};
 /// standalone `OwnedJsonTape` rather than materializing a `serde_json::Value`.
 const STANDALONE_VALUE_TAPE_MIN_BYTES: usize = 2048;
 
+/// Maximum override count searched linearly before building a `HashMap` index.
+const LINEAR_OVERRIDE_MAX: usize = 16;
+
 pub(crate) struct TapeSessionState {
-    base: Arc<OwnedJsonTape>,
+    pub(super) base: Arc<OwnedJsonTape>,
     /// Non-owning identity of the unprojected source tape from which `base` was
     /// projected, enabling O(1) reuse when the caller passes the same prepared
     /// `Arc` again without keeping unprojected buffers alive once dropped.
@@ -29,17 +33,48 @@ pub(crate) struct TapeSessionState {
     /// When `Some`, `base` retains a root object with tiny unprojected slack
     /// (`<= 4 KiB` and `<= 20%` of retained bytes) and ONLY these sorted keys
     /// are visible from `base`.
-    base_allowed_keys: Option<Box<[Box<str>]>>,
-    overrides: Vec<TapeOverride>,
+    pub(super) base_allowed_keys: Option<Box<[Box<str>]>>,
+    pub(super) overrides: Vec<TapeOverride>,
+    /// Lazy key-to-index map populated once `overrides.len() > LINEAR_OVERRIDE_MAX`
+    /// so wide-object overlays stay O(1) per lookup instead of degrading to O(N^2).
+    pub(super) override_index: Option<HashMap<Box<str>, usize>>,
     /// Indices into `overrides` for keys absent from the visible `base`, kept
     /// sorted when `!serde_json_preserves_order()` so iteration matches
     /// `serde_json::Map`.
-    extra_keys: Vec<usize>,
+    pub(super) extra_keys: Vec<usize>,
 }
 
 pub(super) struct TapeOverride {
     pub(super) key: Box<str>,
-    pub(super) value: OverlayValue,
+    /// `None` is a transient tombstone set during a multi-key overlay pass so
+    /// reverting an override back to `base` stays O(1) and compacts in one
+    /// linear `retain` pass before any view is observed.
+    pub(super) value: Option<OverlayValue>,
+}
+
+impl TapeOverride {
+    #[inline]
+    pub(super) fn as_state_ref(&self) -> Option<StateRef<'_>> {
+        match self.value.as_ref()? {
+            OverlayValue::Json(value) => Some(StateRef::from_json_value(value)),
+            OverlayValue::SingleKeyTape(tape) => {
+                tape.root().as_object().and_then(|obj| obj.get(&self.key))
+            }
+            OverlayValue::ValueTape(tape) => Some(tape.root()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_state_ref_with_raw(&self) -> Option<(StateRef<'_>, Option<&str>)> {
+        match self.value.as_ref()? {
+            OverlayValue::Json(value) => Some((StateRef::from_json_value(value), None)),
+            OverlayValue::SingleKeyTape(tape) => tape
+                .root()
+                .as_object()
+                .and_then(|obj| obj.get_with_raw(&self.key)),
+            OverlayValue::ValueTape(tape) => Some((tape.root(), tape.root_compact_raw_json())),
+        }
+    }
 }
 
 pub(super) enum OverlayValue {
@@ -50,6 +85,19 @@ pub(super) enum OverlayValue {
     ValueTape(OwnedJsonTape),
 }
 
+#[derive(Default)]
+struct OverrideBatch {
+    added: bool,
+    removed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TapeKeySource<'a> {
+    value: StateRef<'a>,
+    object: StateObjectRef<'a>,
+    tape: Option<&'a Arc<OwnedJsonTape>>,
+}
+
 impl TapeSessionState {
     pub(super) fn new(base: Arc<OwnedJsonTape>) -> Self {
         Self {
@@ -57,6 +105,7 @@ impl TapeSessionState {
             base_source: None,
             base_allowed_keys: None,
             overrides: Vec::new(),
+            override_index: None,
             extra_keys: Vec::new(),
         }
     }
@@ -70,6 +119,7 @@ impl TapeSessionState {
             base_source: None,
             base_allowed_keys: Some(allowed_keys),
             overrides: Vec::new(),
+            override_index: None,
             extra_keys: Vec::new(),
         }
     }
@@ -80,24 +130,22 @@ impl TapeSessionState {
             base_source: Some(source),
             base_allowed_keys: None,
             overrides: Vec::new(),
+            override_index: None,
             extra_keys: Vec::new(),
         }
     }
 
     #[inline]
     fn base_allows_key(&self, key: &str) -> bool {
-        match self.base_allowed_keys.as_deref() {
-            None => true,
-            Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
-        }
+        base_allows_key(self.base_allowed_keys.as_deref(), key)
     }
 
     #[inline]
-    fn base_get<'a>(&self, base_tape: &'a JsonTape<'a>, key: &str) -> Option<StateRef<'a>> {
+    fn base_get(&self, key: &str) -> Option<StateRef<'_>> {
         if !self.base_allows_key(key) {
             return None;
         }
-        base_tape.root().as_object().and_then(|obj| obj.get(key))
+        self.base.root().as_object().and_then(|obj| obj.get(key))
     }
 
     #[inline]
@@ -106,6 +154,14 @@ impl TapeSessionState {
             Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
             None => base_obj.is_some_and(|obj| obj.contains_key(key)),
         }
+    }
+
+    #[inline]
+    fn find_override_pos(&self, key: &str) -> Option<usize> {
+        if let Some(index) = self.override_index.as_ref() {
+            return index.get(key).copied();
+        }
+        self.overrides.iter().position(|e| e.key.as_ref() == key)
     }
 
     fn matches_source_arc(&mut self, incoming: &Arc<OwnedJsonTape>) -> bool {
@@ -122,7 +178,7 @@ impl TapeSessionState {
     }
 
     pub(super) fn base_is_non_object(&self) -> bool {
-        self.base.as_tape().root().as_object().is_none()
+        self.base.root().as_object().is_none()
     }
 
     pub(super) fn retained_base_tape(&self) -> &Arc<OwnedJsonTape> {
@@ -131,14 +187,9 @@ impl TapeSessionState {
 
     pub(super) fn view(&self) -> SessionStateView<'_> {
         if self.overrides.is_empty() && self.base_allowed_keys.is_none() {
-            return SessionStateView::TapeDirect(self.base.as_tape());
+            return SessionStateView::TapeDirect(&self.base);
         }
-        SessionStateView::TapeOverlay(Box::new(TapeOverlayView::new(
-            self.base.as_tape(),
-            self.base_allowed_keys.as_deref(),
-            &self.overrides,
-            &self.extra_keys,
-        )))
+        SessionStateView::TapeOverlay(TapeOverlayView::new(self))
     }
 
     pub(super) fn overlay(
@@ -161,13 +212,53 @@ impl TapeSessionState {
         }
     }
 
-    fn current_matches(&self, key: &str, incoming: StateRef<'_>) -> bool {
-        if let Some(entry) = self.overrides.iter().find(|e| e.key.as_ref() == key) {
-            return override_matches(entry, incoming);
+    /// Probes the current effective value for `key` in one lookup and returns
+    /// `(existing_override_pos, matches_incoming)`.
+    fn probe_current_match(&self, key: &str, incoming: StateRef<'_>) -> (Option<usize>, bool) {
+        if let Some(pos) = self.find_override_pos(key) {
+            let entry = &self.overrides[pos];
+            if entry.value.is_some() {
+                return (Some(pos), override_matches(entry, incoming));
+            }
+            let matches = self
+                .base_get(key)
+                .is_some_and(|current| current.value_equals(incoming));
+            return (Some(pos), matches);
         }
-        let base_tape = self.base.as_tape();
-        self.base_get(&base_tape, key)
-            .is_some_and(|current| current.value_equals(incoming))
+        let matches = self
+            .base_get(key)
+            .is_some_and(|current| current.value_equals(incoming));
+        (None, matches)
+    }
+
+    fn current_matches(&self, key: &str, incoming: StateRef<'_>) -> bool {
+        self.probe_current_match(key, incoming).1
+    }
+
+    fn probe_current_event_unchanged(
+        &self,
+        root: &FrozenEventRoot,
+        incoming: StateRef<'_>,
+        route_callback: bool,
+    ) -> (Option<usize>, bool) {
+        let key = root.key.as_ref();
+        if let Some(pos) = self.find_override_pos(key) {
+            let entry = &self.overrides[pos];
+            if entry.value.is_some() {
+                return (
+                    Some(pos),
+                    override_event_unchanged(entry, root, incoming, route_callback),
+                );
+            }
+            let unchanged = self.base_get(key).is_some_and(|current| {
+                event_root_unchanged(root, incoming, current, route_callback)
+            });
+            return (Some(pos), unchanged);
+        }
+        let unchanged = self
+            .base_get(key)
+            .is_some_and(|current| event_root_unchanged(root, incoming, current, route_callback));
+        (None, unchanged)
     }
 
     fn current_event_unchanged(
@@ -176,13 +267,8 @@ impl TapeSessionState {
         incoming: StateRef<'_>,
         route_callback: bool,
     ) -> bool {
-        let key = root.key.as_ref();
-        if let Some(entry) = self.overrides.iter().find(|e| e.key.as_ref() == key) {
-            return override_event_unchanged(entry, root, incoming, route_callback);
-        }
-        let base_tape = self.base.as_tape();
-        self.base_get(&base_tape, key)
-            .is_some_and(|current| event_root_unchanged(root, incoming, current, route_callback))
+        self.probe_current_event_unchanged(root, incoming, route_callback)
+            .1
     }
 
     fn overlay_tape(
@@ -191,7 +277,7 @@ impl TapeSessionState {
         plan: &ContinuationStatePlan,
         route_callback: bool,
     ) -> Result<bool> {
-        if incoming.as_tape().root().as_object().is_none() {
+        if incoming.root().as_object().is_none() {
             return Ok(false);
         }
         if Arc::ptr_eq(&self.base, &incoming)
@@ -224,7 +310,7 @@ impl TapeSessionState {
         self.overlay_selected_borrowed_tape(incoming_obj, plan, route_callback)
     }
 
-    /// O(|overrides|) fast path when the caller resumes with the exact base tape.
+    /// O(|overrides| * log(|plan|)) single-pass compaction when resuming with the exact base tape.
     fn revert_overrides_to_base(
         &mut self,
         plan: &ContinuationStatePlan,
@@ -235,56 +321,27 @@ impl TapeSessionState {
         }
         let mut changed = false;
         let mut removed = false;
-        let mut index = 0;
-        while index < self.overrides.len() {
-            match self.base_revert_action(&self.overrides[index], plan, route_callback) {
-                RevertAction::Keep => index += 1,
+        let base_obj = self.base.root().as_object();
+        let allowed = self.base_allowed_keys.as_deref();
+        self.overrides.retain(|entry| {
+            match base_revert_action(base_obj, allowed, entry, plan, route_callback) {
+                RevertAction::Keep => true,
                 RevertAction::RemoveUnchanged => {
-                    self.overrides.remove(index);
                     removed = true;
+                    false
                 }
                 RevertAction::RemoveChanged => {
-                    self.overrides.remove(index);
                     removed = true;
                     changed = true;
+                    false
                 }
             }
-        }
+        });
         if removed {
+            self.rebuild_override_index();
             self.rebuild_extra_keys();
         }
         changed
-    }
-
-    fn base_revert_action(
-        &self,
-        entry: &TapeOverride,
-        plan: &ContinuationStatePlan,
-        route_callback: bool,
-    ) -> RevertAction {
-        let base_tape = self.base.as_tape();
-        let Some(base_val) = self.base_get(&base_tape, &entry.key) else {
-            return RevertAction::Keep;
-        };
-        if plan.requires_full_state || plan.keys.iter().any(|k| k.as_ref() == entry.key.as_ref()) {
-            return if override_matches(entry, base_val) {
-                RevertAction::RemoveUnchanged
-            } else {
-                RevertAction::RemoveChanged
-            };
-        }
-        if let Some(root) = plan
-            .events
-            .iter()
-            .find(|r| r.key.as_ref() == entry.key.as_ref())
-        {
-            return if override_event_unchanged(entry, root, base_val, route_callback) {
-                RevertAction::RemoveUnchanged
-            } else {
-                RevertAction::RemoveChanged
-            };
-        }
-        RevertAction::Keep
     }
 
     /// Returns `true` when replacing `self.base` with `incoming_obj` preserves all
@@ -295,8 +352,7 @@ impl TapeSessionState {
                 .iter()
                 .all(|key| incoming_obj.contains_key(key.as_ref()));
         }
-        let base_tape = self.base.as_tape();
-        let Some(base_obj) = base_tape.root().as_object() else {
+        let Some(base_obj) = self.base.root().as_object() else {
             return false;
         };
         if incoming_obj.len() < base_obj.len() {
@@ -348,12 +404,12 @@ impl TapeSessionState {
         self.base = Arc::clone(incoming);
         self.base_source = None;
         self.base_allowed_keys = allowed_keys;
+        self.rebuild_override_index();
         self.rebuild_extra_keys();
     }
 
     fn overlay_full_tape_arc(&mut self, incoming: &Arc<OwnedJsonTape>) -> bool {
-        let incoming_tape = incoming.as_tape();
-        let Some(incoming_obj) = incoming_tape.root().as_object() else {
+        let Some(incoming_obj) = incoming.root().as_object() else {
             return false;
         };
         if self.can_rebase_onto(incoming_obj) {
@@ -373,20 +429,28 @@ impl TapeSessionState {
             return changed;
         }
         let mut changed = false;
-        let mut keys_modified = false;
+        let mut batch = OverrideBatch::default();
         for index in 0..incoming_obj.len() {
             let Some((key, incoming_val)) = incoming_obj.entry_at(index) else {
                 continue;
             };
-            if self.current_matches(key, incoming_val) {
+            let (existing_pos, matches) = self.probe_current_match(key, incoming_val);
+            if matches {
                 continue;
             }
             changed = true;
-            keys_modified |= self.apply_tape_key(key, incoming_val, incoming_obj, Some(incoming));
+            self.apply_tape_key(
+                key,
+                existing_pos,
+                TapeKeySource {
+                    value: incoming_val,
+                    object: incoming_obj,
+                    tape: Some(incoming),
+                },
+                &mut batch,
+            );
         }
-        if keys_modified {
-            self.rebuild_extra_keys();
-        }
+        self.finalize_batch(batch);
         changed
     }
 
@@ -418,19 +482,27 @@ impl TapeSessionState {
             self.rebase_onto_arc(&new_base, incoming_obj, None);
             return Ok(true);
         }
-        let mut keys_modified = false;
+        let mut batch = OverrideBatch::default();
         for index in 0..incoming_obj.len() {
             let Some((key, incoming_val)) = incoming_obj.entry_at(index) else {
                 continue;
             };
-            if self.current_matches(key, incoming_val) {
+            let (existing_pos, matches) = self.probe_current_match(key, incoming_val);
+            if matches {
                 continue;
             }
-            keys_modified |= self.apply_tape_key(key, incoming_val, incoming_obj, None);
+            self.apply_tape_key(
+                key,
+                existing_pos,
+                TapeKeySource {
+                    value: incoming_val,
+                    object: incoming_obj,
+                    tape: None,
+                },
+                &mut batch,
+            );
         }
-        if keys_modified {
-            self.rebuild_extra_keys();
-        }
+        self.finalize_batch(batch);
         Ok(true)
     }
 
@@ -560,73 +632,83 @@ impl TapeSessionState {
         route_callback: bool,
     ) -> bool {
         let mut changed = false;
-        let mut keys_modified = false;
+        let mut batch = OverrideBatch::default();
         for key in &plan.keys {
             let Some(incoming_val) = incoming_obj.get(key.as_ref()) else {
                 continue;
             };
-            if self.current_matches(key.as_ref(), incoming_val) {
+            let (existing_pos, matches) = self.probe_current_match(key.as_ref(), incoming_val);
+            if matches {
                 continue;
             }
             changed = true;
-            keys_modified |=
-                self.apply_tape_key(key.as_ref(), incoming_val, incoming_obj, incoming_arc);
+            self.apply_tape_key(
+                key.as_ref(),
+                existing_pos,
+                TapeKeySource {
+                    value: incoming_val,
+                    object: incoming_obj,
+                    tape: incoming_arc,
+                },
+                &mut batch,
+            );
         }
         for root in &plan.events {
             let Some(incoming_val) = incoming_obj.get(root.key.as_ref()) else {
                 continue;
             };
-            if self.current_event_unchanged(root, incoming_val, route_callback) {
+            let (existing_pos, unchanged) =
+                self.probe_current_event_unchanged(root, incoming_val, route_callback);
+            if unchanged {
                 continue;
             }
             changed = true;
             if route_callback || root.is_whole() {
-                keys_modified |= self.apply_tape_key(
+                self.apply_tape_key(
                     root.key.as_ref(),
-                    incoming_val,
-                    incoming_obj,
-                    incoming_arc,
+                    existing_pos,
+                    TapeKeySource {
+                        value: incoming_val,
+                        object: incoming_obj,
+                        tape: incoming_arc,
+                    },
+                    &mut batch,
                 );
             } else {
                 let projected = root.snapshot_state_ref(incoming_val);
-                keys_modified |= self.apply_json_key(root.key.as_ref(), projected);
+                self.apply_json_key(root.key.as_ref(), existing_pos, projected, &mut batch);
             }
         }
-        if keys_modified {
-            self.rebuild_extra_keys();
-        }
+        self.finalize_batch(batch);
         changed
     }
 
     fn apply_tape_key(
         &mut self,
         key: &str,
-        incoming_val: StateRef<'_>,
-        incoming_obj: StateObjectRef<'_>,
-        incoming_arc: Option<&Arc<OwnedJsonTape>>,
-    ) -> bool {
-        let matches_base = {
-            let base_tape = self.base.as_tape();
-            self.base_get(&base_tape, key)
-                .is_some_and(|base_val| base_val.value_equals(incoming_val))
-        };
-        if matches_base {
-            if let Some(pos) = self.overrides.iter().position(|e| e.key.as_ref() == key) {
-                self.overrides.remove(pos);
-                return true;
+        existing_pos: Option<usize>,
+        source: TapeKeySource<'_>,
+        batch: &mut OverrideBatch,
+    ) {
+        if let Some(pos) = existing_pos {
+            let matches_base = self
+                .base_get(key)
+                .is_some_and(|base_val| base_val.value_equals(source.value));
+            if matches_base {
+                self.overrides[pos].value = None;
+                batch.removed = true;
+                return;
             }
-            return false;
+            self.overrides[pos].value = Some(build_standalone_overlay_value(
+                key,
+                source.value,
+                source.object,
+                source.tape,
+            ));
+            return;
         }
-        let value = build_standalone_overlay_value(key, incoming_val, incoming_obj, incoming_arc);
-        if let Some(entry) = self.overrides.iter_mut().find(|e| e.key.as_ref() == key) {
-            entry.value = value;
-            return false;
-        }
-        self.overrides.push(TapeOverride {
-            key: Box::from(key),
-            value,
-        });
-        true
+        let value = build_standalone_overlay_value(key, source.value, source.object, source.tape);
+        self.push_override(key, value, batch);
     }
 
     fn overlay_json(
@@ -642,24 +724,27 @@ impl TapeSessionState {
             return self.overlay_full_json(input);
         }
         let mut changed = false;
-        let mut keys_modified = false;
+        let mut batch = OverrideBatch::default();
         for key in &plan.keys {
             let Some(child) = input.reborrow().child(key.as_ref()) else {
                 continue;
             };
             let incoming_ref = StateRef::from_json_value(child.value());
-            if self.current_matches(key.as_ref(), incoming_ref) {
+            let (existing_pos, matches) = self.probe_current_match(key.as_ref(), incoming_ref);
+            if matches {
                 continue;
             }
             changed = true;
-            keys_modified |= self.apply_json_key(key.as_ref(), child.into_owned());
+            self.apply_json_key(key.as_ref(), existing_pos, child.into_owned(), &mut batch);
         }
         for root in &plan.events {
             let Some(child) = input.reborrow().child(root.key.as_ref()) else {
                 continue;
             };
             let incoming_ref = StateRef::from_json_value(child.value());
-            if self.current_event_unchanged(root, incoming_ref, route_callback) {
+            let (existing_pos, unchanged) =
+                self.probe_current_event_unchanged(root, incoming_ref, route_callback);
+            if unchanged {
                 continue;
             }
             changed = true;
@@ -668,75 +753,108 @@ impl TapeSessionState {
             } else {
                 root.snapshot(child)
             };
-            keys_modified |= self.apply_json_key(root.key.as_ref(), value);
+            self.apply_json_key(root.key.as_ref(), existing_pos, value, &mut batch);
         }
-        if keys_modified {
-            self.rebuild_extra_keys();
-        }
+        self.finalize_batch(batch);
         changed
     }
 
     fn overlay_full_json(&mut self, input: SnapshotInput<'_>) -> bool {
         let mut changed = false;
-        let mut keys_modified = false;
+        let mut batch = OverrideBatch::default();
         match input {
             SnapshotInput::Borrowed(Value::Object(source)) => {
                 for (key, value) in source {
                     let incoming_ref = StateRef::from_json_value(value);
-                    if self.current_matches(key, incoming_ref) {
+                    let (existing_pos, matches) = self.probe_current_match(key, incoming_ref);
+                    if matches {
                         continue;
                     }
                     changed = true;
-                    keys_modified |= self.apply_json_key(key, value.clone());
+                    self.apply_json_key(key, existing_pos, value.clone(), &mut batch);
                 }
             }
             SnapshotInput::Owned(Value::Object(source)) => {
                 for (key, value) in std::mem::take(source) {
                     let incoming_ref = StateRef::from_json_value(&value);
-                    if self.current_matches(&key, incoming_ref) {
+                    let (existing_pos, matches) = self.probe_current_match(&key, incoming_ref);
+                    if matches {
                         continue;
                     }
                     changed = true;
-                    keys_modified |= self.apply_json_key(&key, value);
+                    self.apply_json_key(&key, existing_pos, value, &mut batch);
                 }
             }
             _ => return false,
         }
-        if keys_modified {
-            self.rebuild_extra_keys();
-        }
+        self.finalize_batch(batch);
         changed
     }
 
-    fn apply_json_key(&mut self, key: &str, value: Value) -> bool {
-        let matches_base = {
+    fn apply_json_key(
+        &mut self,
+        key: &str,
+        existing_pos: Option<usize>,
+        value: Value,
+        batch: &mut OverrideBatch,
+    ) {
+        if let Some(pos) = existing_pos {
             let incoming_ref = StateRef::from_json_value(&value);
-            let base_tape = self.base.as_tape();
-            self.base_get(&base_tape, key)
-                .is_some_and(|base_val| base_val.value_equals(incoming_ref))
-        };
-        if matches_base {
-            if let Some(pos) = self.overrides.iter().position(|e| e.key.as_ref() == key) {
-                self.overrides.remove(pos);
-                return true;
+            let matches_base = self
+                .base_get(key)
+                .is_some_and(|base_val| base_val.value_equals(incoming_ref));
+            if matches_base {
+                self.overrides[pos].value = None;
+                batch.removed = true;
+                return;
             }
-            return false;
+            self.overrides[pos].value = Some(OverlayValue::Json(value));
+            return;
         }
-        if let Some(entry) = self.overrides.iter_mut().find(|e| e.key.as_ref() == key) {
-            entry.value = OverlayValue::Json(value);
-            return false;
-        }
+        self.push_override(key, OverlayValue::Json(value), batch);
+    }
+
+    fn push_override(&mut self, key: &str, value: OverlayValue, batch: &mut OverrideBatch) {
+        let new_index = self.overrides.len();
         self.overrides.push(TapeOverride {
             key: Box::from(key),
-            value: OverlayValue::Json(value),
+            value: Some(value),
         });
-        true
+        if let Some(index) = self.override_index.as_mut() {
+            index.insert(Box::from(key), new_index);
+        } else if self.overrides.len() > LINEAR_OVERRIDE_MAX {
+            self.rebuild_override_index();
+        }
+        batch.added = true;
+    }
+
+    fn finalize_batch(&mut self, batch: OverrideBatch) {
+        if batch.removed {
+            self.overrides.retain(|entry| entry.value.is_some());
+            self.rebuild_override_index();
+            self.rebuild_extra_keys();
+        } else if batch.added {
+            self.rebuild_extra_keys();
+        }
+    }
+
+    fn rebuild_override_index(&mut self) {
+        if self.overrides.len() <= LINEAR_OVERRIDE_MAX {
+            self.override_index = None;
+            return;
+        }
+        let mut index = self.override_index.take().unwrap_or_default();
+        index.clear();
+        index.reserve(self.overrides.len());
+        for (pos, entry) in self.overrides.iter().enumerate() {
+            index.insert(entry.key.clone(), pos);
+        }
+        self.override_index = Some(index);
     }
 
     fn rebuild_extra_keys(&mut self) {
         self.extra_keys.clear();
-        let base_tape = self.base.as_tape();
-        let base_obj = base_tape.root().as_object();
+        let base_obj = self.base.root().as_object();
         for (index, entry) in self.overrides.iter().enumerate() {
             if !self.base_contains_visible_key(base_obj, &entry.key) {
                 self.extra_keys.push(index);
@@ -748,6 +866,53 @@ impl TapeSessionState {
                 .sort_unstable_by(|&a, &b| overrides[a].key.cmp(&overrides[b].key));
         }
     }
+}
+
+#[inline]
+fn base_allows_key(allowed_keys: Option<&[Box<str>]>, key: &str) -> bool {
+    match allowed_keys {
+        None => true,
+        Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
+    }
+}
+
+fn base_revert_action(
+    base_obj: Option<StateObjectRef<'_>>,
+    base_allowed_keys: Option<&[Box<str>]>,
+    entry: &TapeOverride,
+    plan: &ContinuationStatePlan,
+    route_callback: bool,
+) -> RevertAction {
+    if !base_allows_key(base_allowed_keys, &entry.key) {
+        return RevertAction::Keep;
+    }
+    let Some(base_val) = base_obj.and_then(|obj| obj.get(&entry.key)) else {
+        return RevertAction::Keep;
+    };
+    if plan.requires_full_state
+        || plan
+            .keys
+            .binary_search_by(|k| k.as_ref().cmp(entry.key.as_ref()))
+            .is_ok()
+    {
+        return if override_matches(entry, base_val) {
+            RevertAction::RemoveUnchanged
+        } else {
+            RevertAction::RemoveChanged
+        };
+    }
+    if let Ok(event_idx) = plan
+        .events
+        .binary_search_by(|r| r.key.as_ref().cmp(entry.key.as_ref()))
+    {
+        let root = &plan.events[event_idx];
+        return if override_event_unchanged(entry, root, base_val, route_callback) {
+            RevertAction::RemoveUnchanged
+        } else {
+            RevertAction::RemoveChanged
+        };
+    }
+    RevertAction::Keep
 }
 
 /// Build an override value that never retains unrelated sibling keys from `incoming_obj`.
@@ -791,17 +956,9 @@ enum RevertAction {
 
 #[inline]
 fn override_matches(entry: &TapeOverride, target: StateRef<'_>) -> bool {
-    match &entry.value {
-        OverlayValue::Json(value) => StateRef::from_json_value(value).value_equals(target),
-        OverlayValue::SingleKeyTape(tape) => {
-            let view = tape.as_tape();
-            view.root()
-                .as_object()
-                .and_then(|obj| obj.get(&entry.key))
-                .is_some_and(|current| current.value_equals(target))
-        }
-        OverlayValue::ValueTape(tape) => tape.as_tape().root().value_equals(target),
-    }
+    entry
+        .as_state_ref()
+        .is_some_and(|current| current.value_equals(target))
 }
 
 #[inline]
@@ -811,26 +968,9 @@ fn override_event_unchanged(
     incoming: StateRef<'_>,
     route_callback: bool,
 ) -> bool {
-    match &entry.value {
-        OverlayValue::Json(value) => event_root_unchanged(
-            root,
-            incoming,
-            StateRef::from_json_value(value),
-            route_callback,
-        ),
-        OverlayValue::SingleKeyTape(tape) => {
-            let view = tape.as_tape();
-            view.root()
-                .as_object()
-                .and_then(|obj| obj.get(&entry.key))
-                .is_some_and(|current| {
-                    event_root_unchanged(root, incoming, current, route_callback)
-                })
-        }
-        OverlayValue::ValueTape(tape) => {
-            event_root_unchanged(root, incoming, tape.as_tape().root(), route_callback)
-        }
-    }
+    entry
+        .as_state_ref()
+        .is_some_and(|current| event_root_unchanged(root, incoming, current, route_callback))
 }
 
 #[inline]

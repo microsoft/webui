@@ -41,7 +41,7 @@ use crate::{HandlerError, Result};
 pub(crate) enum SessionState {
     Json(Value),
     #[cfg(feature = "streaming-tape")]
-    Tape(TapeSessionState),
+    Tape(Box<TapeSessionState>),
 }
 
 impl SessionState {
@@ -131,7 +131,7 @@ impl SessionState {
         route_callback: bool,
     ) -> Result<()> {
         if plan.requires_full_state {
-            *self = Self::Tape(TapeSessionState::new(tape));
+            *self = Self::Tape(Box::new(TapeSessionState::new(tape)));
             return Ok(());
         }
         let tape_view = tape.as_tape();
@@ -141,17 +141,20 @@ impl SessionState {
         };
         match classify_tape_projection(source, tape.raw_json().len(), plan, route_callback) {
             TapeProjectionPlan::Exact => {
-                *self = Self::Tape(TapeSessionState::new(tape));
+                *self = Self::Tape(Box::new(TapeSessionState::new(tape)));
             }
             TapeProjectionPlan::Filtered { allowed_keys } => {
-                *self = Self::Tape(TapeSessionState::with_allowed_keys(tape, allowed_keys));
+                *self = Self::Tape(Box::new(TapeSessionState::with_allowed_keys(
+                    tape,
+                    allowed_keys,
+                )));
             }
             TapeProjectionPlan::Materialize => {
                 *self = match project_tape_to_owned(source, plan, route_callback)? {
-                    Some(projected) => Self::Tape(TapeSessionState::with_source(
+                    Some(projected) => Self::Tape(Box::new(TapeSessionState::with_source(
                         projected,
                         Arc::downgrade(&tape),
-                    )),
+                    ))),
                     None => Self::empty(),
                 };
             }
@@ -169,7 +172,7 @@ impl SessionState {
         if plan.requires_full_state {
             let owned =
                 OwnedJsonTape::parse_str(tape.raw_json()).map_err(borrowed_tape_parse_error)?;
-            *self = Self::Tape(TapeSessionState::new(Arc::new(owned)));
+            *self = Self::Tape(Box::new(TapeSessionState::new(Arc::new(owned))));
             return Ok(());
         }
         let Some(source) = tape.root().as_object() else {
@@ -177,7 +180,7 @@ impl SessionState {
             return Ok(());
         };
         *self = match project_tape_to_owned(source, plan, route_callback)? {
-            Some(projected) => Self::Tape(TapeSessionState::new(projected)),
+            Some(projected) => Self::Tape(Box::new(TapeSessionState::new(projected))),
             None => Self::empty(),
         };
         Ok(())
@@ -221,7 +224,7 @@ impl SessionState {
             }
             SessionStateInput::Tape(tape) => {
                 if tape.as_tape().root().as_object().is_some() {
-                    *self = Self::Tape(TapeSessionState::new(tape));
+                    *self = Self::Tape(Box::new(TapeSessionState::new(tape)));
                     Ok(true)
                 } else {
                     Ok(false)
@@ -236,7 +239,7 @@ impl SessionState {
                 } else {
                     let owned = OwnedJsonTape::parse_str(tape.raw_json())
                         .map_err(borrowed_tape_parse_error)?;
-                    *self = Self::Tape(TapeSessionState::new(Arc::new(owned)));
+                    *self = Self::Tape(Box::new(TapeSessionState::new(Arc::new(owned))));
                 }
                 Ok(true)
             }
@@ -294,16 +297,13 @@ fn overlay_selected_json(
     Ok(overlay_selected_state(target, source, plan, route_callback))
 }
 
-/// Compact borrowed view of [`SessionState`] for a single streaming step.
-///
-/// The uncommon overlay variant is boxed so the common `Json` and `TapeDirect`
-/// paths keep `run_step`'s stack frame small and allocation-free.
+/// Zero-allocation borrowed view of [`SessionState`] for a single streaming step.
 pub(crate) enum SessionStateView<'a> {
     Json(&'a Value),
     #[cfg(feature = "streaming-tape")]
-    TapeDirect(JsonTape<'a>),
+    TapeDirect(&'a OwnedJsonTape),
     #[cfg(feature = "streaming-tape")]
-    TapeOverlay(Box<TapeOverlayView<'a>>),
+    TapeOverlay(TapeOverlayView<'a>),
 }
 
 impl SessionStateView<'_> {
@@ -314,7 +314,7 @@ impl SessionStateView<'_> {
             #[cfg(feature = "streaming-tape")]
             Self::TapeDirect(tape) => tape.root(),
             #[cfg(feature = "streaming-tape")]
-            Self::TapeOverlay(overlay) => StateRef::from_object(overlay.as_ref()),
+            Self::TapeOverlay(overlay) => StateRef::from_object(overlay),
         }
     }
 
