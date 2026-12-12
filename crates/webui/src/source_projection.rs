@@ -10,7 +10,11 @@ use crate::{projection, BuildOptions, Diagnostic, RawBuildOutput};
 /// Warning that a component's authored source cannot prove exact state.
 pub const FULL_STATE_WARNING: &str = "PROJ-B003";
 
-pub(crate) fn apply(raw: &mut RawBuildOutput, options: &BuildOptions) {
+pub(crate) fn apply(
+    raw: &mut RawBuildOutput,
+    options: &BuildOptions,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut attr_properties = BTreeMap::new();
     let candidates: BTreeMap<_, _> = raw
         .component_templates
         .iter()
@@ -21,7 +25,7 @@ pub(crate) fn apply(raw: &mut RawBuildOutput, options: &BuildOptions) {
         .map(|artifact| (artifact.tag_name.as_str(), artifact))
         .collect();
     if candidates.is_empty() {
-        return;
+        return attr_properties;
     }
     let mut surfaces = webui_projection::analyze_sources(
         &options.app_dir,
@@ -41,6 +45,9 @@ pub(crate) fn apply(raw: &mut RawBuildOutput, options: &BuildOptions) {
             Some(Ok(surface)) => {
                 let hydration = surface.hydration_keys.into_iter().collect();
                 let navigation = surface.navigation_keys.into_iter().collect::<Vec<_>>();
+                if !surface.attr_properties.is_empty() {
+                    attr_properties.insert(tag.to_owned(), surface.attr_properties);
+                }
                 set_exact(
                     component,
                     hydration,
@@ -60,6 +67,7 @@ pub(crate) fn apply(raw: &mut RawBuildOutput, options: &BuildOptions) {
             }
         }
     }
+    attr_properties
 }
 
 fn set_exact(component: &mut ComponentData, hydration: Vec<String>, navigation: Vec<String>) {

@@ -19,6 +19,7 @@ struct Metafile<'a> {
     lazy_packs: Vec<LazyPackEntry<'a>>,
     #[serde(skip_serializing_if = "slice_is_empty")]
     chunk_groups: &'a [crate::ChunkGroup],
+    runtime_features: u32,
 }
 
 /// The component asset graph half of a build metafile.
@@ -102,11 +103,13 @@ pub(super) fn collect_asset_graph(
 }
 
 /// Serialize a build metafile from an optional component asset graph, the
-/// build's lazy-region packs (sorted by path), and route/pack chunk groups.
+/// build's lazy-region packs (sorted by path), route/pack chunk groups, and
+/// derived browser runtime feature bitmask.
 pub(crate) fn render_metafile(
     graph: Option<&AssetGraphMetafile>,
     packs: &[LazyPackFile],
     chunk_groups: &[crate::ChunkGroup],
+    runtime_features: u32,
 ) -> Result<String, WebUIError> {
     let empty = AssetGraphMetafile::default();
     let graph = graph.unwrap_or(&empty);
@@ -134,6 +137,7 @@ pub(crate) fn render_metafile(
         outputs: &graph.outputs,
         lazy_packs,
         chunk_groups,
+        runtime_features,
     })
     .map_err(|error| {
         WebUIError::Serialization(format!("Failed to serialize the build metafile: {error}"))

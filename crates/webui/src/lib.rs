@@ -20,6 +20,7 @@
 //! println!("Built {} fragments in {:?}", result.stats.fragment_count, result.stats.duration);
 //! ```
 
+mod attr_dedup;
 mod chunk_groups;
 mod chunking;
 pub mod component_asset_output;
@@ -32,6 +33,7 @@ mod lazy_scripts;
 mod module_preload;
 mod prepared_build;
 mod projection;
+pub mod runtime_features;
 pub mod server;
 mod source_projection;
 pub mod streaming;
@@ -43,6 +45,11 @@ pub use error::WebUIError;
 pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule};
 pub use prepared_build::{prepare_build, PreparedBuild};
+pub use runtime_features::{
+    derive_runtime_features, refine_runtime_features_for_source, runtime_defines,
+    source_may_create_client_elements, FEATURE_ALL, FEATURE_CLIENT_MOUNT, FEATURE_CONDITIONS,
+    FEATURE_FOR, FEATURE_RAW_HTML, FEATURE_STREAMING,
+};
 pub use source_projection::FULL_STATE_WARNING;
 pub use webui_handler::lazy_packs::{
     LazyPackFile, LazyScript, LazyTrigger, LAZY_SCRIPTS_DECLARATION, LAZY_SCRIPTS_MODULE,
@@ -63,11 +70,13 @@ pub use webui_handler::serde_json_preserves_order;
 pub use webui_handler::Result as HandlerResult;
 pub use webui_handler::WebUIStateFacade as WebUIState;
 pub use webui_handler::{
-    plugin::HandlerPlugin, with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId,
-    BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf, OwnedJsonTape,
-    Protocol, RenderOptions, ResponseWriter, SessionOptions, SpanInstanceId, StateArrayRef,
-    StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
-    StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
+    collect_get_route_patterns, plugin::HandlerPlugin, render_mpa_head_tags,
+    with_thread_local_tape, write_mpa_head_tags, BoundaryDescriptor, BoundaryInstanceId,
+    BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf,
+    MpaNavigationConfig, OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, SessionOptions,
+    SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef, StateKind, StateObject,
+    StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep, StreamingResponse,
+    StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
 pub use webui_parser::plugin::{ComponentTemplateArtifact, StateSurface};
 pub use webui_parser::CssStrategy;
@@ -373,6 +382,12 @@ pub struct BuildOptions {
     /// Manifests are read only at build time. The runtime handler never
     /// opens a manifest file; the compiled protocol is fully self-contained.
     pub projection_manifests: Vec<ProjectionManifestSource>,
+    /// Keep root `TemplateMeta.h` static HTML in initial `#webui-data` and
+    /// streaming checkpoints even for components proven SSR-only.
+    ///
+    /// Opt-out for hosts that imperatively instantiate SSR-only components via
+    /// `document.createElement()` on the client.
+    pub keep_client_templates: bool,
 }
 
 impl Default for BuildOptions {
@@ -395,6 +410,7 @@ impl Default for BuildOptions {
             minify: false,
             theme: None,
             projection_manifests: Vec::new(),
+            keep_client_templates: false,
         }
     }
 }
@@ -449,6 +465,9 @@ pub struct BuildResult {
     /// Bundler-agnostic route and lazy-pack component groups derived from the
     /// compiled fragment graph without crossing `<if lazy>` boundaries.
     pub chunk_groups: Vec<ChunkGroup>,
+    /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
+    /// dead-code elimination in client bundlers.
+    pub runtime_features: u32,
     /// Component client template payloads.
     /// Includes templates for all components encountered during parsing,
     /// including route-referenced components.
@@ -596,6 +615,7 @@ struct RawBuildOutput {
     /// Source modules selected by discovery for compiled client components.
     component_scripts: lazy_scripts::ComponentScripts,
     component_templates: Vec<ComponentTemplateArtifact>,
+    runtime_features: u32,
     warnings: Vec<Diagnostic>,
     fragment_count: usize,
     component_count: usize,
@@ -930,6 +950,52 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         &options.component_asset_roots,
         options.metafile,
     )?;
+
+    // Classify SSR-only / inert components and derive runtime features on the
+    // unpruned protocol BEFORE `retain_entry_protocol` strips asset-only closures,
+    // so external components shared with `--emit-component-assets` roots keep
+    // their root `h` and asset-only `<for>`/raw/Shadow CSS features stay enabled.
+    let ssr_only_tags = webui_parser::compute_ssr_only_html_components(
+        &protocol,
+        &options.entry,
+        &options.component_asset_roots,
+        options.keep_client_templates,
+    );
+    let has_streaming = protocol
+        .fragments
+        .values()
+        .any(|list| list.contains_boundary);
+    let scripted_tags: std::collections::HashSet<&str> = component_templates
+        .iter()
+        .filter(|artifact| artifact.is_scripted)
+        .map(|artifact| artifact.tag_name.as_str())
+        .collect();
+    let style_closures = &protocol.style_closures;
+    for (tag, component) in &mut protocol.components {
+        component.ssr_only_html = ssr_only_tags.contains(tag);
+        let style_closure_empty = style_closures.get(tag).is_none_or(|closure| {
+            closure.component_tags.is_empty() && closure.style_chunks.is_empty()
+        });
+        component.inert_ssr_only = !has_streaming
+            && component.ssr_only_html
+            && !scripted_tags.contains(tag.as_str())
+            && !component.uses_shadow_dom
+            && component.css.is_empty()
+            && component.css_href.is_empty()
+            && style_closure_empty
+            && component.hydration_mode == webui_protocol::StateProjectionMode::None as i32
+            && component.navigation_mode == Some(webui_protocol::StateProjectionMode::None as i32)
+            && runtime_features::is_inert_static_scriptless_json(&component.template_json);
+    }
+    let mut derived_runtime_features = runtime_features::derive_runtime_features(
+        &protocol,
+        &component_templates,
+        !component_asset_graph.files.is_empty(),
+    );
+    if options.keep_client_templates {
+        derived_runtime_features |= runtime_features::FEATURE_CLIENT_MOUNT;
+    }
+
     component_asset_graph.retain_entry_protocol(&mut protocol)?;
     let fragment_count = protocol
         .fragments
@@ -946,6 +1012,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         asset_metafile,
         component_scripts,
         component_templates,
+        runtime_features: derived_runtime_features,
         warnings,
         fragment_count,
         component_count,

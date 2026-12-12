@@ -2,12 +2,12 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { linkStyles } from '../../../src/styles/link.js';
 import '../../../src/lazy-hydration-entry.js';
 import { attr } from '../../../src/index.js';
 import { WebUIFormElement } from '../../../src/form.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles });
 
 export interface DisabledSyncEntry {
   disabled: boolean;

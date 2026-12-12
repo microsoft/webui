@@ -1,0 +1,347 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import {
+  installIslandDelegation,
+  isIslandReplay,
+} from './island-delegation.js';
+
+type FakeMouseEventInit = EventInit & Partial<Pick<
+  MouseEvent,
+  'altKey' | 'button' | 'ctrlKey' | 'metaKey' | 'shiftKey'
+>>;
+
+class FakeMouseEvent extends Event {
+  readonly altKey: boolean;
+  readonly button: number;
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly shiftKey: boolean;
+
+  constructor(type: string, init: FakeMouseEventInit = {}) {
+    super(type, init);
+    this.altKey = init.altKey ?? false;
+    this.button = init.button ?? 0;
+    this.ctrlKey = init.ctrlKey ?? false;
+    this.metaKey = init.metaKey ?? false;
+    this.shiftKey = init.shiftKey ?? false;
+  }
+}
+
+class FakeNode extends EventTarget {
+  readonly localName: string;
+  readonly ownerDocument = {
+    defaultView: { MouseEvent: FakeMouseEvent },
+  };
+
+  constructor(tag: string) {
+    super();
+    this.localName = tag;
+  }
+}
+
+async function settle(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+test('installIslandDelegation loads only the interacted island, replays primary click, and auto-tears down', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  const mockWindow: Record<string, unknown> = {};
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: mockWindow },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  try {
+    const doc = new FakeNode('#document');
+    const islandA = new FakeNode('like-button');
+    const buttonA = new FakeNode('button');
+    const islandB = new FakeNode('comment-box');
+    const buttonB = new FakeNode('button');
+
+    let loadsA = 0;
+    let loadsB = 0;
+    let clicksA = 0;
+    let clicksB = 0;
+    let replayedA = false;
+    let replayedB = false;
+
+    buttonA.addEventListener('click', (e) => {
+      clicksA++;
+      replayedA = isIslandReplay(e);
+    });
+    buttonB.addEventListener('click', (e) => {
+      clicksB++;
+      replayedB = isIslandReplay(e);
+    });
+
+    const handle = installIslandDelegation(
+      {
+        'like-button': async () => {
+          loadsA++;
+          defined.set('like-button', class {} as unknown as CustomElementConstructor);
+        },
+        'comment-box': async () => {
+          loadsB++;
+          defined.set('comment-box', class {} as unknown as CustomElementConstructor);
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+
+    const exclusions = (mockWindow.__webui as { templateHostExclusions?: Set<string> })
+      ?.templateHostExclusions;
+    assert.ok(exclusions?.has('like-button'));
+    assert.ok(exclusions?.has('comment-box'));
+
+    // Click inside island A only: island B must NOT load.
+    const clickA = new FakeMouseEvent('click', { bubbles: true, cancelable: true });
+    Object.defineProperty(clickA, 'composedPath', {
+      value: () => [buttonA, islandA, doc],
+    });
+    doc.dispatchEvent(clickA);
+    await settle();
+
+    assert.equal(clickA.defaultPrevented, true);
+    assert.equal(loadsA, 1);
+    assert.equal(loadsB, 0, 'unrelated island must remain unloaded');
+    assert.equal(clicksA, 1);
+    assert.equal(replayedA, true);
+    assert.equal(exclusions?.has('like-button'), false);
+    assert.equal(exclusions?.has('comment-box'), true);
+
+    // Click inside island B later: loads B, replays click, and cleans up exclusions.
+    const clickB = new FakeMouseEvent('click', { bubbles: true, cancelable: true });
+    Object.defineProperty(clickB, 'composedPath', {
+      value: () => [buttonB, islandB, doc],
+    });
+    doc.dispatchEvent(clickB);
+    await settle();
+
+    assert.equal(loadsB, 1);
+    assert.equal(clicksB, 1);
+    assert.equal(replayedB, true);
+    assert.equal(
+      (mockWindow.__webui as { templateHostExclusions?: Set<string> }).templateHostExclusions,
+      undefined,
+      'owned exclusions set is deleted once all delegated islands settle',
+    );
+    handle.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});
+
+test('installIslandDelegation deduplicates concurrent wakes and supports programmatic wake()', async () => {
+  const doc = new FakeNode('#document');
+  let loads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+
+  const handle = installIslandDelegation(
+    {
+      'search-box': async () => {
+        loads++;
+        await gate;
+      },
+    },
+    { root: doc as unknown as Document },
+  );
+
+  const p1 = handle.wake('search-box');
+  const p2 = handle.wake('search-box');
+  assert.equal(loads, 0);
+  release();
+  await Promise.all([p1, p2]);
+  assert.equal(loads, 1);
+  handle.dispose();
+});
+
+test('installIslandDelegation preserves external exclusions, ref-counts overlapping delegators, and triggers bootstrap cleanup', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  let releasedBootstrap = 0;
+  const externalExclusions = new Set<string>(['router-owned']);
+  const mockWindow: Record<string, unknown> = {
+    __webui: {
+      templateHostExclusions: externalExclusions,
+      _rb: () => { releasedBootstrap++; },
+    },
+  };
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: mockWindow },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  try {
+    const doc = new FakeNode('#document');
+    // Pre-existing external exclusion must survive dispose().
+    const hExt = installIslandDelegation(
+      { 'router-owned': async () => {}, 'shared-island': async () => {} },
+      { root: doc as unknown as Document },
+    );
+    const hOverlap = installIslandDelegation(
+      { 'shared-island': async () => {} },
+      { root: doc as unknown as Document },
+    );
+    assert.ok(externalExclusions.has('router-owned'));
+    assert.ok(externalExclusions.has('shared-island'));
+
+    hExt.dispose();
+    assert.ok(externalExclusions.has('router-owned'), 'external exclusion must not be removed');
+    assert.ok(externalExclusions.has('shared-island'), 'second delegator keeps ref-counted exclusion');
+
+    hOverlap.dispose();
+    assert.ok(externalExclusions.has('router-owned'), 'external exclusion still preserved');
+    assert.equal(externalExclusions.has('shared-island'), false, 'shared exclusion released when ref-count hits 0');
+    assert.equal(releasedBootstrap, 0, 'externally owned set does not delete templateHostExclusions');
+
+    // When delegator creates the exclusions Set itself, releasing the last tag runs _rb cleanup.
+    delete (mockWindow.__webui as Record<string, unknown>).templateHostExclusions;
+    const hOwned = installIslandDelegation(
+      {
+        'last-island': async () => {
+          defined.set('last-island', class {} as unknown as CustomElementConstructor);
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+    await hOwned.wake('last-island');
+    assert.equal(
+      (mockWindow.__webui as { templateHostExclusions?: Set<string> }).templateHostExclusions,
+      undefined,
+    );
+    assert.equal(releasedBootstrap, 1, 'clearing last owned exclusion triggers deferred bootstrap cleanup');
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});
+
+test('installIslandDelegation wakes nested islands ancestor-first before replaying click and observes visible islands inside open ShadowRoots', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const savedIO = Object.getOwnPropertyDescriptor(globalThis, 'IntersectionObserver');
+  const defined = new Map<string, CustomElementConstructor>();
+  const observed: Element[] = [];
+  let ioCallback: ((entries: Array<{ isIntersecting: boolean; target: Element }>) => void) | undefined;
+
+  class FakeIO {
+    constructor(cb: (entries: Array<{ isIntersecting: boolean; target: Element }>) => void) {
+      ioCallback = cb;
+    }
+    observe(el: Element): void { observed.push(el); }
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+    IntersectionObserver: { configurable: true, value: FakeIO },
+  });
+
+  try {
+    const order: string[] = [];
+    const doc = new FakeNode('#document');
+    const outer = new FakeNode('outer-island');
+    const inner = new FakeNode('inner-island');
+    const btn = new FakeNode('button');
+    let replayedClicks = 0;
+
+    btn.addEventListener('click', (e) => {
+      if (isIslandReplay(e)) {
+        order.push('replay');
+        replayedClicks++;
+      }
+    });
+
+    const shadowVisible = new FakeNode('shadow-widget');
+    Object.assign(shadowVisible, { parentNode: null });
+    const shadowRoot = {
+      nodeType: 11,
+      host: outer,
+      querySelectorAll: () => [shadowVisible],
+    };
+    const hostWithShadow = Object.assign(new FakeNode('shell-host'), { shadowRoot });
+    Object.assign(doc, { querySelectorAll: () => [hostWithShadow] });
+
+    const handle = installIslandDelegation(
+      {
+        'outer-island': async () => {
+          order.push('outer');
+          defined.set('outer-island', class {} as unknown as CustomElementConstructor);
+        },
+        'inner-island': async () => {
+          order.push('inner');
+          defined.set('inner-island', class {} as unknown as CustomElementConstructor);
+        },
+        'shadow-widget': {
+          on: 'visible',
+          load: async () => {
+            order.push('shadow-widget');
+            defined.set('shadow-widget', class {} as unknown as CustomElementConstructor);
+          },
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+
+    assert.equal(observed.length, 1, 'visible island inside open ShadowRoot must be observed');
+    assert.equal(observed[0], shadowVisible as unknown as Element);
+
+    // Click inside nested inner-island must hydrate outer-island -> inner-island -> replay.
+    const click = new FakeMouseEvent('click', { bubbles: true, cancelable: true });
+    Object.defineProperty(click, 'composedPath', {
+      value: () => [btn, inner, outer, doc],
+    });
+    doc.dispatchEvent(click);
+    await settle();
+    await settle();
+
+    assert.deepEqual(order, ['outer', 'inner', 'replay']);
+    assert.equal(replayedClicks, 1);
+
+    // Intersection of shadow-widget loads it.
+    ioCallback?.([{ isIntersecting: true, target: shadowVisible as unknown as Element }]);
+    await settle();
+    assert.ok(order.includes('shadow-widget'));
+
+    handle.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+    if (savedIO) Object.defineProperty(globalThis, 'IntersectionObserver', savedIO);
+    else Reflect.deleteProperty(globalThis, 'IntersectionObserver');
+  }
+});

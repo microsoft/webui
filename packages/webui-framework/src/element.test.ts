@@ -275,6 +275,8 @@ describe('WebUIElement — w-hydrate="eager" SSR escape hatch', () => {
 
 describe('WebUIElement.$whenRendered', () => {
   test('supports guarded callbacks with narrowed return types', async () => {
+    const { installRenderCompletionRuntime } = await import('./render-completion-entry.js');
+    installRenderCompletionRuntime();
     class Panel extends WebUIElement {}
     const el = new Panel();
     const plain: Promise<void> = el.$whenRendered();

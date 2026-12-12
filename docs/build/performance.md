@@ -59,15 +59,84 @@ enforces production bundle ceilings in CI (minified ESM with
 | Entry / mode | Runtime scope | CI enforcement |
 | --- | --- | --- |
 | Scriptless SSR page | No browser runtime required | Omit `@microsoft/webui-framework` on static pages |
-| Default buffered runtime (`startRuntime()` + `WebUIElement`) | Includes Link, Style, and Module CSS handling while keeping optional coordinators separate | Raw and gzip startup ceilings enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
+| Default buffered runtime (`startRuntime()` + `WebUIElement`) | Pure-ESM minimal core (~54 KB raw / ~19.2 KB gzip) with **0 B** CSS strategy runtime, **0 B** `static-host`, and **0 B** `render-completion` — sufficient out of the box for styleless apps and Light DOM SSR-only Link/Style pages | Tight raw (55 KB) and gzip (20 KB) startup ceilings and module exclusions enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
+| Opt-in capability composition (`startRuntime({ styles, staticHosts, renderCompletion })`) | Pure-ESM opt-in for only the CSS strategy your build uses (`lightLinkStyles`, `linkStyles`, `inlineStyles`, `moduleStyles`), dormant `staticHosts`, and `$whenRendered()` `renderCompletion` — tree-shakes in every bundler with zero defines | Per-strategy module exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` |
+| Template-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | 5-bit protocol-derived bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`) dropping unused `TemplateElement` subsystems automatically in `webui app build` or via `createRuntimeDefines()` in custom bundlers | Per-profile exclusions, gzip ceilings, and Rolldown DCE tests enforced in `bundle-boundaries.test.ts` and `treeshake_defines.rs` |
+| Per-island event delegation (`island-delegation.js`) | ~1.7 KB gzip global document-level event delegator (`installIslandDelegation()`) with zero framework core imports, zero `customElements.define()`, and zero `#webui-data` parse at page load; loads and replays clicks per interacted island | Raw/gzip ceilings and core-exclusion assertions enforced in `bundle-boundaries.test.ts` and `island-delegation.spec.ts` |
 | Progressive streaming early bootstrap (`streaming.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing | Raw and gzip bootstrap ceilings enforced in `bundle-boundaries.test.ts` and `streaming-bootstrap.spec.ts` |
-| Optional `<if lazy>` runtime (`lazy.js`) | Added over the buffered runtime only when lazy template packs are used, with no routing dependency | Incremental Brotli ceiling enforced in `bundle-boundaries.test.ts` |
+| Optional `<if lazy>` runtime (`lazy.js`) | Added over the buffered runtime only when lazy template packs are used (automatically enabling `renderCompletion`), with no routing or unselected CSS dependency | Incremental and total Brotli ceilings enforced in `bundle-boundaries.test.ts` |
 | Component-assets startup (`--emit-component-assets`) | Startup graph for non-routed deferred UI; deferred component chunks load on demand | Startup and cold-chunk ceilings enforced in `examples/app/component-assets/tests/performance-budget.mjs` |
 | Optional client router (`@microsoft/webui-delivery/router.js`) | Tree-shakeable by policy; JSON-only excludes NDJSON decoding, cache, actions, preloading, boundaries, and transitions, and shares template/style code once with the framework | Tree-shaking and shared-code boundaries enforced in `bundle-boundaries.test.ts` |
 
 Always set `__WEBUI_DEV__` to `false` and enable minification and tree-shaking
 in production builds so development diagnostics and unselected router or
 hydration coordinators are excluded.
+
+### Pure-ESM opt-in capabilities and build-time template pruning
+
+`startRuntime(options?)` is lean by default in every bundler without requiring
+bundler defines:
+
+- **Styleless or Light DOM SSR-only Link/Style apps:** call `startRuntime()`
+  with no `styles` option — SSR already emits every stylesheet into `<head>`, so
+  client CSS runtime is **0 B**.
+- **Styled Shadow DOM or client-mounted components:** pass the single strategy
+  matching your build — `lightLinkStyles` (`styles/light-link.js`), `linkStyles`
+  (`styles/link.js`), `inlineStyles` (`styles/style.js`), or `moduleStyles`
+  (`styles/module.js`). Pass an array (`styles: [linkStyles, inlineStyles]`)
+  only if a single bundle dynamically serves multiple strategies.
+- **Scriptless dormant hosts / `$whenRendered()`:** opt in via `staticHosts`
+  (`@microsoft/webui-framework/static-hosts.js`) and `renderCompletion`
+  (`@microsoft/webui-framework/render-completion.js`). Importing `lazy.js` or
+  `virtual/*` enables `renderCompletion` automatically.
+
+```typescript
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+
+startRuntime({ styles: linkStyles, staticHosts });
+```
+
+On top of pure-ESM capability selection, `webui app build` automatically derives
+a 5-bit `__WEBUI_FEATURES__` bitmask from the compiled protocol (`FOR`,
+`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`) and passes it to Rolldown
+so unused `TemplateElement` subsystems (`element/diff.ts`, raw `Range` patching,
+`$wire` cloning, streaming hooks, `<if>` conditions) are dead-code-eliminated.
+For custom Vite, Rollup, Rolldown, or esbuild builds, pass
+`createRuntimeDefines()` from `@microsoft/webui/build.js` (or
+`@microsoft/webui/chunks.js`) into your bundler's `define` config:
+
+```typescript
+import { createRuntimeDefines, prepareBuild } from '@microsoft/webui/build.js';
+
+const prepared = prepareBuild({ appDir: './src', plugin: 'webui', css: 'link', dom: 'light' });
+// Passes { __WEBUI_DEV__: "false", __WEBUI_FEATURES__: "<bitmask>" }
+const define = createRuntimeDefines(prepared);
+```
+
+For content/feed pages with scattered interactive islands,
+`installIslandDelegation()` from `@microsoft/webui-framework/island-delegation.js`
+(also re-exported from `interaction-hydration.js`) ships a ~1.7 KB gzip
+document-level delegator with zero framework core code at startup — loading,
+hydrating (ancestor-first for nested islands), and replaying clicks per
+interacted island tag (plus optional `on: 'visible'` / `on: 'idle'` triggers).
+
+### SSR-only template HTML elision & inert static hosts
+
+When a component is proven SSR-only at build time (never referenced inside
+`<for>`, `<if>`, `<route>`, lazy fragments, or `--emit-component-assets`, and
+owning no `<if>`/`<for>` structural blocks), WebUI elides its root
+`TemplateMeta.h` static HTML string from initial buffered `#webui-data` and
+streaming checkpoints while retaining the full template in `protocol.bin` for
+partial navigation. Completely inert styleless Light DOM SSR-only scriptless
+components (no script, no CSS, no bindings, no roots, non-streaming) are
+omitted from initial `#webui-data.templates` altogether — avoiding both wire
+bytes and custom-element upgrades while leaving semantic tags intact for CSS
+`@scope`. Pass `--keep-client-templates` to `webui build` or `webui serve` (or
+`keepClientTemplates: true` in `BuildOptions`) if a host imperatively creates
+SSR-only tags via `document.createElement()`; `webui app build` enables this
+automatically when source scripts reference `createElement`.
 
 ## Project only the state hydration needs
 
@@ -78,7 +147,12 @@ webui build ./src --out ./dist --plugin webui
 ```
 
 For proven components, WebUI narrows initial state to the `@observable` and
-`@attr` properties. Read the [source requirements](/build/hydration#build-time-state-projection)
+`@attr` properties — and omits non-boolean `@attr` keys from `#webui-data.state`
+when build-time call-site proof shows every call-site unconditionally
+serializes that HTML attribute on the host element (static literals and mixed
+template attributes; bare dynamic `attr="{{expr}}"` stays in state so `null`
+values are preserved, along with `navigation_keys`, boolean `@attr`, `:complex`
+props, and `@observable` state). Read the [source requirements](/build/hydration#build-time-state-projection)
 if a build reports a full-state fallback.
 
 Projection is a payload optimization, not a secrecy boundary. Never place
@@ -172,6 +246,12 @@ CSS) without changing cascade order:
 webui build ./src --out ./dist --plugin webui --css link --dom light --css-bundle
 webui build ./src --out ./dist-shadow --plugin webui --css link --dom shadow
 ```
+
+When you want component-level style isolation in Light DOM without Shadow DOM
+wrapper overhead or synthetic HTML attributes, author native CSS `@scope`
+directly in your component `.css` (for example `@scope (my-card) { ... }` or
+donut scoping `@scope (my-card) to (my-child) { ... }`). WebUI preserves native
+`@scope` cleanly through `--minify` and `--css-bundle` with zero client JS.
 
 A common architecture is a Light DOM application shell with selected Shadow DOM
 widgets where encapsulation provides concrete value.

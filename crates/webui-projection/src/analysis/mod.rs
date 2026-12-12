@@ -18,6 +18,14 @@ use oxc::syntax::{node::NodeId, symbol::SymbolId};
 
 use crate::{diagnostic, ProjectionDiagnostic};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AttrOptionsProof {
+    /// Non-boolean `@attr` with optional explicit lowercase HTML attribute name.
+    String { attribute: Option<String> },
+    /// Boolean `@attr({ mode: 'boolean' })` or non-static options (never deduplicate).
+    UnprovenOrBoolean,
+}
+
 #[derive(Debug)]
 pub(super) enum Value {
     Symbol(SymbolId),
@@ -29,6 +37,7 @@ pub(super) enum Value {
         valid: bool,
         literal_arguments: bool,
         static_options: bool,
+        attr_options: AttrOptionsProof,
     },
     Class,
     NeutralDecorator(DecoratorEffect),
@@ -324,6 +333,7 @@ fn value<'a>(
                     .arguments
                     .iter()
                     .all(|arg| arg.as_expression().is_some_and(effects::inert_initializer)),
+            attr_options: extract_attr_options(call, semantic),
         },
         AstKind::Class(_) => Value::Class,
         AstKind::ParenthesizedExpression(node) => Value::Alias(node.expression.node_id()),
@@ -336,6 +346,64 @@ fn value<'a>(
             .and_then(|proof| proof.classify(kind))
             .map_or(Value::Other, Value::NeutralDecorator),
     }
+}
+
+fn extract_attr_options(call: &CallExpression<'_>, semantic: &Semantic<'_>) -> AttrOptionsProof {
+    if !matches!(
+        semantic.nodes().parent_kind(call.node_id.get()),
+        AstKind::Decorator(_)
+    ) {
+        return AttrOptionsProof::UnprovenOrBoolean;
+    }
+    if call.arguments.is_empty() {
+        return AttrOptionsProof::String { attribute: None };
+    }
+    if call.arguments.len() != 1 {
+        return AttrOptionsProof::UnprovenOrBoolean;
+    }
+    let Some(Expression::ObjectExpression(obj)) = call.arguments[0].as_expression() else {
+        return AttrOptionsProof::UnprovenOrBoolean;
+    };
+    let mut attribute: Option<String> = None;
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+            return AttrOptionsProof::UnprovenOrBoolean;
+        };
+        if prop.computed {
+            return AttrOptionsProof::UnprovenOrBoolean;
+        }
+        let key = match &prop.key {
+            PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+            PropertyKey::StringLiteral(s) => {
+                let Some(value) = s.value.as_str() else {
+                    return AttrOptionsProof::UnprovenOrBoolean;
+                };
+                value
+            }
+            _ => return AttrOptionsProof::UnprovenOrBoolean,
+        };
+        match key {
+            "mode" => {
+                let Expression::StringLiteral(val) = &prop.value else {
+                    return AttrOptionsProof::UnprovenOrBoolean;
+                };
+                if val.value.as_str() != Some("string") {
+                    return AttrOptionsProof::UnprovenOrBoolean;
+                }
+            }
+            "attribute" => {
+                let Expression::StringLiteral(val) = &prop.value else {
+                    return AttrOptionsProof::UnprovenOrBoolean;
+                };
+                let Some(name) = val.value.as_str().filter(|s| !s.is_empty()) else {
+                    return AttrOptionsProof::UnprovenOrBoolean;
+                };
+                attribute = Some(name.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    AttrOptionsProof::String { attribute }
 }
 
 fn imports(import: &ImportDeclaration<'_>, result: &mut Analysis) -> Option<()> {

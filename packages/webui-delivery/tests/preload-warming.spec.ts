@@ -26,6 +26,8 @@ test.beforeAll(async () => {
           import '@microsoft/webui-framework/lazy.js';
           import { WebUIElement } from '@microsoft/webui-framework';
           import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+          import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+          import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
           import { WebUIRouter, navigationCache, routePreload } from '@microsoft/webui-delivery/router.js';
 
           const islandLog = [];
@@ -68,7 +70,7 @@ test.beforeAll(async () => {
           PageA.define('page-a');
 
           window.__WebUIElement = WebUIElement;
-          startRuntime();
+          startRuntime({ styles: linkStyles, staticHosts });
 
           const router = new WebUIRouter();
           router.start({

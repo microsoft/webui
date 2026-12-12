@@ -18,7 +18,9 @@
  */
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { inlineStyles } from '../../../src/styles/style.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { WebUIElement, attr, observable } from '../../../src/index.js';
 
 const MARK_PREFIX = 'dom-download-paint:';
@@ -218,7 +220,7 @@ if (!customElements.get('perf-paint-mark')) {
   customElements.define('perf-paint-mark', PerfPaintMark);
 }
 
-startRuntime();
+startRuntime({ styles: [linkStyles, inlineStyles], renderCompletion });
 
 export class TestPaintCard extends WebUIElement {
   @attr cid = '';

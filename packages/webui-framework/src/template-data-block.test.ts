@@ -5,6 +5,9 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { getTemplate } from './template.js';
+import { ensureStyleCatalogBridge } from './element/style-catalog.js';
+
+ensureStyleCatalogBridge();
 
 // `loadWebUIDataBlock` latches after its first run, and that latch is module
 // state. This lives in its own file so the latch starts clean; `node --test`

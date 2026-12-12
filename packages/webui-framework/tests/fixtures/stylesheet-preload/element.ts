@@ -2,7 +2,8 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { linkStyles } from '../../../src/styles/link.js';
+import { inlineStyles } from '../../../src/styles/style.js';
 import {
   registerTemplateData,
   WebUIElement,
@@ -11,7 +12,7 @@ import {
   preloadComponentAssetStyles,
 } from '../../../src/element/link-styles.js';
 
-startRuntime();
+startRuntime({ styles: [linkStyles, inlineStyles] });
 
 const TAG_NAME = 'test-preloaded-stylesheet';
 const STYLESHEET_HREF = '/stylesheet-preload/early.css';

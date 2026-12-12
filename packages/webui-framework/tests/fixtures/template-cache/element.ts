@@ -2,11 +2,12 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
+import { staticHosts } from '../../../src/static-hosts.js';
 import { collectTemplates } from '../../../src/template-cache-entry.js';
 import { getTemplate, observable, WebUIElement } from '../../../src/index.js';
 import type { TemplateMeta } from '../../../src/template-types.js';
 
-startRuntime();
+startRuntime({ staticHosts });
 
 class CacheParent extends WebUIElement {
   @observable show = false;

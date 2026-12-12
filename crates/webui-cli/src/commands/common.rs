@@ -82,6 +82,11 @@ pub struct AppArgs {
     /// Minify component `.css` files and inline `<style>` tags during build
     #[arg(long)]
     pub minify: bool,
+
+    /// Preserve root `TemplateMeta.h` static HTML in initial `#webui-data` and
+    /// streaming checkpoints even for components proven SSR-only.
+    #[arg(long)]
+    pub keep_client_templates: bool,
 }
 
 /// Parse and validate one `--component-module TAG=SPECIFIER` value.
@@ -118,6 +123,7 @@ impl AppArgs {
             modules_out: None,
             legal_comments: self.legal_comments,
             minify: self.minify,
+            keep_client_templates: self.keep_client_templates,
             theme: None,
             projection_manifests: self
                 .projection_manifests
@@ -324,6 +330,7 @@ mod tests {
             component_modules: Vec::new(),
             legal_comments: LegalComments::None,
             minify: true,
+            keep_client_templates: true,
         };
         let options = args
             .to_build_options(std::path::Path::new("."))

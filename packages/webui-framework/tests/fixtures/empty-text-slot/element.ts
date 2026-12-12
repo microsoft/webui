@@ -2,9 +2,11 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
+import { staticHosts } from '../../../src/static-hosts.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { observable, WebUIElement } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ staticHosts, renderCompletion });
 
 export class DetailsFixture extends WebUIElement {
   @observable showClient = false;

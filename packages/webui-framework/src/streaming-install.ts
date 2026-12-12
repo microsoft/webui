@@ -7,7 +7,11 @@ import {
   installStreamingTruncationGuard,
 } from './streaming-coordinator.js';
 import { isStreamingHydrationMode } from './streaming-mode.js';
-import { installTemplateDefinitionPreparation } from './template-registry.js';
+import {
+  installTemplateDefinitionPreparation,
+  installTemplateRegistry,
+} from './template-registry.js';
+import { ensureStyleCatalogBridge } from './element/style-catalog.js';
 import { prepareTemplateDefinitions } from './streaming-template-hosts.js';
 
 const SENTINEL_TAG = 'webui-hydrate';
@@ -27,6 +31,8 @@ class WebUiHydrateSentinel extends HTMLElement {
 export function installStreamingCoordinator(): void {
   if (installed || !isStreamingHydrationMode()) return;
   installed = true;
+  ensureStyleCatalogBridge();
+  installTemplateRegistry();
   installTemplateDefinitionPreparation(prepareTemplateDefinitions);
 
   if (!customElements.get(SENTINEL_TAG)) {

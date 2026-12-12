@@ -39,12 +39,16 @@ interface Bundle {
   initialText: string;
   totalText: string;
   inputCopies: Map<string, number>;
+  inputBytes: Map<string, number>;
 }
 
 const entries = {
   buffered: renderer,
-  // Keep shared dependency order identical so minifier naming does not skew the byte comparison.
-  styled: `${renderer} import '@microsoft/webui-framework/styles.js';`,
+  bufferedLightLink: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js'; ${component} startRuntime({ styles: lightLinkStyles });`,
+  bufferedShadowLink: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; ${component} startRuntime({ styles: linkStyles });`,
+  bufferedStyleOnly: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { inlineStyles } from '@microsoft/webui-framework/styles/style.js'; ${component} startRuntime({ styles: inlineStyles });`,
+  bufferedModuleOnly: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; ${component} startRuntime({ styles: moduleStyles });`,
+  bufferedFull: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; import { inlineStyles } from '@microsoft/webui-framework/styles/style.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; import { staticHosts } from '@microsoft/webui-framework/static-hosts.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts, renderCompletion });`,
   templates: `export { getTemplate, registerTemplateData } from '@microsoft/webui-framework/templates.js';`,
   progressive: `import '@microsoft/webui-framework/streaming.js';`,
   jsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; new WebUIRouter().start();`,
@@ -56,15 +60,24 @@ const entries = {
   formElement: `import { WebUIFormElement } from '@microsoft/webui-framework/form.js'; ${renderer} window.FormWidget = class extends WebUIFormElement {};`,
   combined: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import '@microsoft/webui-framework/lazy.js'; ${renderer} new WebUIRouter().start();`,
   componentAssets: assetConsumer,
-  routedAssets: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; ${renderer} ${assetConsumer} new WebUIRouter().start();`,
+  routedAssets: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; ${component} startRuntime({ styles: linkStyles }); ${assetConsumer} new WebUIRouter().start();`,
   queryHelper: `export { parseQuery } from '@microsoft/webui-delivery/router.js';`,
   decoratorOnly: `export { observable } from '@microsoft/webui-framework';`,
   virtualFixed: `import '@microsoft/webui-framework/virtual/fixed.js'; ${renderer}`,
   virtualMeasured: `import '@microsoft/webui-framework/virtual/measured.js'; ${renderer}`,
   virtualGrid: `import '@microsoft/webui-framework/virtual/grid.js'; ${renderer}`,
   virtualRail: `import '@microsoft/webui-framework/virtual/rail.js'; ${renderer}`,
+  bufferedRenderCompletion: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ renderCompletion });`,
+  simpleIslandLightLink: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js'; ${component} startRuntime({ styles: lightLinkStyles });`,
+  simpleIslandNoCss: renderer,
+  islandDelegation: `import { installIslandDelegation } from '@microsoft/webui-framework/island-delegation.js'; installIslandDelegation({ 'like-button': () => import('@microsoft/webui-framework/runtime.js') });`,
 };
 type Profile = keyof typeof entries;
+
+const profileDefines: Partial<Record<Profile, Record<string, string>>> = {
+  simpleIslandLightLink: { __WEBUI_FEATURES__: '0' },
+  simpleIslandNoCss: { __WEBUI_FEATURES__: '0' },
+};
 const bundles = new Map<Profile, Promise<Bundle>>();
 
 function bundle(profile: Profile): Promise<Bundle> {
@@ -97,7 +110,7 @@ async function buildProfile(profile: Profile): Promise<Bundle> {
     target: 'es2022',
     supported: { 'import-attributes': true },
     tsconfig: resolve(root, 'tsconfig.json'),
-    define: { __WEBUI_DEV__: 'false' },
+    define: { __WEBUI_DEV__: 'false', ...profileDefines[profile] },
     logLevel: 'silent',
   });
   const outputs = result.metafile.outputs;
@@ -118,7 +131,7 @@ async function buildProfile(profile: Profile): Promise<Bundle> {
   const measured: Bundle = {
     initialBytes: 0, initialGzip: 0, totalBytes: 0, totalGzip: 0,
     initialBrotli: 0, totalBrotli: 0, initialRequests: initial.size, chunks: Object.keys(outputs).length,
-    inputs: new Set(), initialInputs: new Set(), initialText: '', totalText: '', inputCopies: new Map(),
+    inputs: new Set(), initialInputs: new Set(), initialText: '', totalText: '', inputCopies: new Map(), inputBytes: new Map(),
   };
   for (const [path, output] of Object.entries(outputs)) {
     const bytes = files.get(resolve(root, path));
@@ -140,10 +153,19 @@ async function buildProfile(profile: Profile): Promise<Bundle> {
       const normalized = input.replaceAll('\\', '/');
       measured.inputs.add(normalized);
       measured.inputCopies.set(normalized, (measured.inputCopies.get(normalized) ?? 0) + 1);
+      measured.inputBytes.set(normalized, (measured.inputBytes.get(normalized) ?? 0) + contribution.bytesInOutput);
       if (initial.has(path)) measured.initialInputs.add(normalized);
     }
   }
   return measured;
+}
+
+function bytesOf(bundleData: Bundle, suffix: string): number {
+  let sum = 0;
+  for (const [input, bytes] of bundleData.inputBytes) {
+    if (input.endsWith(suffix)) sum += bytes;
+  }
+  return sum;
 }
 
 function excludes(inputs: ReadonlySet<string>, files: readonly string[]): void {
@@ -164,37 +186,36 @@ test('public helper imports do not retain navigation or rendering implementation
   ]);
   excludes(decorator.inputs, [
     'template-element.js', 'element.js', 'static-host.js',
-    'element/styles.js', 'element/link-styles.js', 'styles-entry.js',
+    'element/styles.js', 'element/link-styles.js', 'render-completion.js',
   ]);
 });
 
-test('normal bootstrap includes styling once and keeps optional coordinators separate', async () => {
-  const [core, styled] = await Promise.all([bundle('buffered'), bundle('styled')]);
+test('default startRuntime excludes CSS engines, static hosts, render completion, and optional coordinators without defines', async () => {
+  const [core, full] = await Promise.all([bundle('buffered'), bundle('bufferedFull')]);
   excludes(core.inputs, [
-    'styles-entry.js',
+    'element/styles.js', 'element/style-common.js', 'element/style-catalog.js',
+    'element/link-styles.js', 'element/light-link-styles.js',
+    'element/inline-styles.js', 'element/module-styles.js', 'element/sheet-adopt.js',
+    'static-host.js', 'render-completion.js',
     'template-cache.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
     'form.js', 'route-links.js', 'router-core.js',
   ]);
   for (const [encoding, bytes, limit] of [
-    // Includes nested <for> live-range bounds, LIS keyed reconciliation,
-    // progressive moveBefore() + connectedMoveCallback(), and Safari focus fallback.
-    ['raw', core.initialBytes, 89_350], ['gzip', core.initialGzip, 30_950],
+    // Lean pure-ESM default: excludes all CSS engines, static-host.ts, and render-completion.ts
+    // with zero bundler defines.
+    ['raw', core.initialBytes, 55_000], ['gzip', core.initialGzip, 20_000],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
-  assert.ok(Math.abs(core.initialBytes - styled.initialBytes) <= 128,
-    'the compatibility import must not bundle another style implementation');
-  for (const [input, copies] of core.inputCopies) {
-    if (input.endsWith('/buffered.ts')) continue;
-    assert.equal(styled.inputCopies.get(input), copies, `${input} must not be duplicated by the compatibility import`);
+  assert.equal(/import\([\w$]+,\{with:\{type:"css"\}\}\)/.test(core.totalText), false);
+  // Composing all three CSS engines + staticHosts + renderCompletion together stays bounded
+  // and keeps the native CSS module import intact.
+  for (const [encoding, bytes, limit] of [
+    ['raw', full.initialBytes, 89_350], ['gzip', full.initialGzip, 31_600],
+  ] as const) {
+    assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
-  excludes(new Set([...styled.inputs].filter(input => !core.inputs.has(input))), [
-    'style-installation.js', 'element/style-catalog.js',
-    'element/styles.js', 'element/link-styles.js',
-  ]);
-  // The CSS module loader imports a runtime specifier; bundling must leave it native.
-  assert.match(styled.initialText, /import\([\w$]+,\{with:\{type:"css"\}\}\)/);
-  assert.match(core.initialText, /import\([\w$]+,\{with:\{type:"css"\}\}\)/);
+  assert.match(full.initialText, /import\([\w$]+,\{with:\{type:"css"\}\}\)/);
 });
 
 test('production rendering excludes development diagnostics from every chunk', async () => {
@@ -214,8 +235,9 @@ test('production rendering excludes development diagnostics from every chunk', a
 });
 
 test('virtual subpaths are strictly opt-in and tree-shake unselected strategies', async () => {
-  const [core, vFixed, vMeasured, vGrid, vRail] = await Promise.all([
+  const [core, withCompletion, vFixed, vMeasured, vGrid, vRail] = await Promise.all([
     bundle('buffered'),
+    bundle('bufferedRenderCompletion'),
     bundle('virtualFixed'),
     bundle('virtualMeasured'),
     bundle('virtualGrid'),
@@ -236,8 +258,9 @@ test('virtual subpaths are strictly opt-in and tree-shake unselected strategies'
   assert.ok([...vRail.inputs].some(input => input.endsWith('/virtual/rail.js')));
   excludes(vRail.inputs, ['virtual/measured.js', 'virtual/grid.js']);
 
-  // Keep each opt-in virtual subpath compact and bounded.
-  const fixedDelta = vFixed.initialBrotli - core.initialBrotli;
+  // Keep each opt-in virtual subpath compact and bounded (measured above renderCompletion,
+  // which virtual/fixed.js installs automatically).
+  const fixedDelta = vFixed.initialBrotli - withCompletion.initialBrotli;
   const measuredDelta = vMeasured.initialBrotli - vFixed.initialBrotli;
   const gridDelta = vGrid.initialBrotli - vFixed.initialBrotli;
   const railDelta = vRail.initialBrotli - vFixed.initialBrotli;
@@ -247,13 +270,12 @@ test('virtual subpaths are strictly opt-in and tree-shake unselected strategies'
   assert.ok(railDelta <= 800, `virtual/rail.js adds ${railDelta} brotli bytes`);
 });
 
-test('component assets and routing reuse the normal bootstrap style engine', async () => {
+test('component assets and routing reuse the opted-in style engine', async () => {
   const [combined, rendererOnly, assetsOnly, routerOnly] = await Promise.all([
-    bundle('routedAssets'), bundle('buffered'), bundle('componentAssets'), bundle('jsonRouter'),
+    bundle('routedAssets'), bundle('bufferedShadowLink'), bundle('componentAssets'), bundle('jsonRouter'),
   ]);
   for (const file of [
-    '/style-installation.js', '/element/style-catalog.js',
-    '/element/styles.js', '/element/link-styles.js',
+    '/element/style-catalog.js', '/element/styles.js', '/element/link-styles.js',
   ]) {
     const sources = [...combined.inputs].filter(input => input.endsWith(file));
     assert.equal(sources.length, 1, `${file} must have one shared source`);
@@ -297,7 +319,11 @@ test('resource and record consumers have no route or rendering engine dependency
 });
 
 test('lazy regions add one small framework runtime and no delivery code', async () => {
-  const [core, lazy] = await Promise.all([bundle('buffered'), bundle('lazyRegions')]);
+  const [core, withCompletion, lazy] = await Promise.all([
+    bundle('buffered'),
+    bundle('bufferedRenderCompletion'),
+    bundle('lazyRegions'),
+  ]);
   assert.equal(
     [...lazy.inputs].some(input => /\/webui-delivery\/(dist|src)\//.test(input)),
     false,
@@ -307,10 +333,17 @@ test('lazy regions add one small framework runtime and no delivery code', async 
   excludes(core.inputs, ['lazy-entry.js', 'lazy-runtime.js', 'lazy-scripts.js']);
   assert.equal(lazy.initialText.includes('defined at startup'), false, 'the startup guard is development-only');
   assert.equal(lazy.initialText.includes('no script defines'), false, 'the missing-script warning is development-only');
-  // The rendering core holds no lazy logic, so this is the whole cost of the
-  // feature, including script loading through `registerGeneratedLazyScripts()`.
-  const added = lazy.initialBrotli - core.initialBrotli;
-  assert.ok(added <= 3_100, `lazy runtime adds ${added} brotli bytes`);
+  // Measured above renderCompletion (which lazy-entry.js installs automatically) and
+  // excludes all CSS runtime modules when no style strategy is installed.
+  // Because bare `buffered` no longer bundles `asset-base.js` or `speculation.js`,
+  // this delta covers the full lazy runtime plus those shared helpers.
+  excludes(lazy.inputs, [
+    'element/styles.js', 'element/style-common.js', 'element/style-catalog.js',
+    'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
+  ]);
+  const added = lazy.initialBrotli - withCompletion.initialBrotli;
+  assert.ok(added <= 3_300, `lazy runtime adds ${added} brotli bytes`);
+  assert.ok(lazy.initialBrotli <= 23_500, `lazyRegions total ${lazy.initialBrotli} > 23500 brotli bytes`);
 });
 
 test('opt-in WebUIFormElement stays separate from normal bootstrap and unrelated runtimes', async () => {
@@ -328,6 +361,214 @@ test('early progressive HTML remains separate from network partial decoding and 
   assert.ok(progressive.initialBytes <= 32 * 1024, `early bootstrap: ${progressive.initialBytes} bytes`);
 });
 
+test('pure-ESM strategy subpaths and 5-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {
+  const [
+    core,
+    lightLink,
+    shadowLink,
+    styleOnly,
+    moduleOnly,
+    withCompletion,
+    islandLight,
+    islandNoCss,
+  ] = await Promise.all([
+    bundle('buffered'),
+    bundle('bufferedLightLink'),
+    bundle('bufferedShadowLink'),
+    bundle('bufferedStyleOnly'),
+    bundle('bufferedModuleOnly'),
+    bundle('bufferedRenderCompletion'),
+    bundle('simpleIslandLightLink'),
+    bundle('simpleIslandNoCss'),
+  ]);
+
+  // Gap 1: Pure-ESM CSS strategy tree-shaking (zero defines required)
+  excludes(lightLink.inputs, [
+    'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
+    'render-completion.js', 'static-host.js',
+  ]);
+  assert.equal(/import\([\w$]+,\{with:\{type:"css"\}\}\)/.test(lightLink.totalText), false);
+  excludes(shadowLink.inputs, [
+    'element/inline-styles.js', 'element/module-styles.js', 'render-completion.js', 'static-host.js',
+  ]);
+  excludes(styleOnly.inputs, [
+    'element/link-styles.js', 'element/light-link-styles.js', 'element/module-styles.js',
+    'render-completion.js', 'static-host.js',
+  ]);
+  excludes(moduleOnly.inputs, [
+    'element/link-styles.js', 'element/light-link-styles.js', 'element/inline-styles.js',
+    'render-completion.js', 'static-host.js',
+  ]);
+  assert.match(moduleOnly.initialText, /import\([\w$]+,\{with:\{type:"css"\}\}\)/);
+
+  // Gap 2: render-completion excluded by default, opt-in via { renderCompletion }
+  assert.equal(core.totalText.includes('FinalizationRegistry'), false);
+  assert.equal(withCompletion.totalText.includes('FinalizationRegistry'), true);
+
+  // Gap 3: 5-bit __WEBUI_FEATURES__=0 eliminates diff.js / template-conditions.js / template-content.js
+  excludes(islandLight.inputs, [
+    'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
+    'element/diff.js', 'static-host.js', 'template-conditions.js', 'render-completion.js',
+  ]);
+  assert.ok(bytesOf(islandLight, 'template-content.js') <= 600);
+  excludes(islandNoCss.inputs, [
+    'element/styles.js', 'element/style-common.js', 'element/style-catalog.js',
+    'element/link-styles.js', 'element/light-link-styles.js', 'element/inline-styles.js',
+    'element/module-styles.js', 'element/diff.js', 'static-host.js',
+    'template-conditions.js', 'render-completion.js',
+  ]);
+
+  // Tight gzip ceilings protecting the pure-ESM and 5-bit DCE reductions
+  assert.ok(core.initialGzip <= 20_000, `bare buffered gzip ${core.initialGzip} > 20000`);
+  assert.ok(lightLink.initialGzip <= 23_500, `lightLink gzip ${lightLink.initialGzip} > 23500`);
+  assert.ok(shadowLink.initialGzip <= 28_000, `shadowLink gzip ${shadowLink.initialGzip} > 28000`);
+  assert.ok(styleOnly.initialGzip <= 24_000, `styleOnly gzip ${styleOnly.initialGzip} > 24000`);
+  assert.ok(moduleOnly.initialGzip <= 24_000, `moduleOnly gzip ${moduleOnly.initialGzip} > 24000`);
+  assert.ok(islandLight.initialGzip <= 17_800, `islandLight gzip ${islandLight.initialGzip} > 17800`);
+  assert.ok(islandNoCss.initialGzip <= 13_800, `islandNoCss gzip ${islandNoCss.initialGzip} > 13800`);
+
+  // Per-island event-delegated resumability startup stays tiny (~1.7 KB gz)
+  // and pulls in zero core rendering, styling, or registry modules at initial load.
+  const delegation = await bundle('islandDelegation');
+  excludes(delegation.initialInputs, [
+    'template-element.js', 'element.js', 'runtime.js', 'template-registry.js',
+    'element/styles.js', 'element/link-styles.js',
+    'render-completion.js', 'static-host.js', 'element/diff.js',
+  ]);
+  assert.ok(delegation.initialBytes <= 3_800, `islandDelegation raw ${delegation.initialBytes} > 3800`);
+  assert.ok(delegation.initialGzip <= 1_800, `islandDelegation gzip ${delegation.initialGzip} > 1800`);
+});
+
+test('pure-ESM strategy opt-ins preserve Light Link readiness, Style catalog registration, and render-completion error', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const savedHtml = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+
+  async function loadCompiled(contents: string, features?: number): Promise<Record<string, unknown>> {
+    const define: Record<string, string> = { __WEBUI_DEV__: 'true' };
+    if (features !== undefined) define.__WEBUI_FEATURES__ = String(features);
+    const res = await build({
+      stdin: { contents, resolveDir: resolve(root, 'packages/webui-delivery'), loader: 'js' },
+      bundle: true,
+      format: 'esm',
+      write: false,
+      define,
+    });
+    const code = res.outputFiles[0].text;
+    return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  }
+
+  function makeMockEnv() {
+    const appended: Array<Record<string, unknown>> = [];
+    const mockWin = Object.assign(new EventTarget(), { __webui: {} }) as unknown as Record<string, unknown>;
+    const mockDoc = {
+      readyState: 'complete',
+      baseURI: 'http://localhost/',
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      head: {
+        childElementCount: 0,
+        children: [],
+        appendChild: (node: Record<string, unknown>) => {
+          appended.push(node);
+          queueMicrotask(() => (node.onload as (() => void) | null)?.());
+          return node;
+        },
+      },
+      createElement: (tag: string) => ({
+        tagName: tag.toUpperCase(),
+        localName: tag,
+        onload: null,
+        onerror: null,
+        remove() {},
+      }),
+    };
+    Object.defineProperties(globalThis, {
+      HTMLElement: { configurable: true, value: class {} },
+      window: { configurable: true, value: mockWin },
+      document: { configurable: true, value: mockDoc },
+      customElements: { configurable: true, value: { get: () => undefined, define() {} } },
+    });
+    return { mockWin, mockDoc, appended };
+  }
+
+  try {
+    // 1. Light Link opt-in: bridge registers catalog AND returns readiness Promise.
+    const lightEnv = makeMockEnv();
+    const lightMod = await loadCompiled(`
+      import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+      import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js';
+      import { hasRegisteredComponentStyleResource } from '../webui-framework/dist/element/style-catalog.js';
+      export { startRuntime, lightLinkStyles, hasRegisteredComponentStyleResource };
+    `);
+    (lightMod.startRuntime as (opts: unknown) => void)({ styles: lightMod.lightLinkStyles });
+    assert.equal(typeof (lightEnv.mockWin as Record<string, unknown>).__webuiPrepareResources, 'function');
+    assert.equal(typeof (lightEnv.mockWin as Record<string, unknown>).__webuiPreloadStyles, 'function');
+    const regLight = (lightEnv.mockWin as Record<string, (v: unknown) => Promise<void> | undefined>).__webuiRegisterComponentStyles;
+    assert.equal(typeof regLight, 'function');
+    const ready = regLight({
+      version: 1,
+      strategy: 'link',
+      resources: { card: { kind: 'link', href: '/card.css' } },
+      closures: { card: ['card'] },
+    });
+    assert.ok(ready instanceof Promise, 'Light Link bridge must return a readiness promise');
+    await ready;
+    assert.equal(lightEnv.appended.length, 1, 'Light Link preload link was appended');
+    assert.equal(
+      (lightMod.hasRegisteredComponentStyleResource as (id: string) => boolean)('card'),
+      true,
+      'Light Link bridge must register componentStyles into the document catalog',
+    );
+
+    // 2. Inline Style opt-in: bridge registers catalog cleanly.
+    const styleEnv = makeMockEnv();
+    const styleMod = await loadCompiled(`
+      import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+      import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+      import { hasRegisteredComponentStyleResource } from '../webui-framework/dist/element/style-catalog.js';
+      export { startRuntime, inlineStyles, hasRegisteredComponentStyleResource };
+    `);
+    (styleMod.startRuntime as (opts: unknown) => void)({ styles: styleMod.inlineStyles });
+    const regStyle = (styleEnv.mockWin as Record<string, (v: unknown) => Promise<void> | undefined>).__webuiRegisterComponentStyles;
+    const styleRes = regStyle({
+      version: 1,
+      strategy: 'style',
+      resources: { box: { kind: 'style', css: '.box{color:red}' } },
+      closures: { box: ['box'] },
+    });
+    assert.equal(styleRes, undefined);
+    assert.equal(
+      (styleMod.hasRegisteredComponentStyleResource as (id: string) => boolean)('box'),
+      true,
+      'Style-only bridge must register componentStyles into the document catalog',
+    );
+
+    // 3. Bare startRuntime() without renderCompletion rejects $whenRendered() with an actionable message.
+    makeMockEnv();
+    const bareMod = await loadCompiled(`
+      import { requestWhenRendered } from '../webui-framework/dist/render-completion-contract.js';
+      export { requestWhenRendered };
+    `, 0);
+    await assert.rejects(
+      () => (bareMod.requestWhenRendered as (el: unknown, unavailable?: string) => Promise<void>)({ isConnected: true }, undefined),
+      /renderCompletion/,
+    );
+  } finally {
+    for (const [name, desc] of [
+      ['window', savedWindow],
+      ['document', savedDocument],
+      ['HTMLElement', savedHtml],
+      ['customElements', savedCustom],
+    ] as const) {
+      if (desc) Object.defineProperty(globalThis, name, desc);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+});
+
 test('combined delivery reuses shared code and records public bundle measurements', async () => {
   const names = Object.keys(entries) as Profile[];
   const profiles = await Promise.all(names.map(bundle));
@@ -339,7 +580,7 @@ test('combined delivery reuses shared code and records public bundle measurement
     ? 'delivery-packed-public.json' : 'delivery-public-after.json');
   mkdirSync(dirname(output), { recursive: true });
   writeFileSync(output, JSON.stringify(Object.fromEntries(names.map((name, index) => {
-    const { inputs, initialInputs, initialText: _text, totalText: _totalText, inputCopies: _copies, ...sizes } = profiles[index];
+    const { inputs, initialInputs, initialText: _text, totalText: _totalText, inputCopies: _copies, inputBytes: _bytes, ...sizes } = profiles[index];
     return [name, { ...sizes, inputs: [...inputs], initialInputs: [...initialInputs] }];
   })), null, 2));
 });

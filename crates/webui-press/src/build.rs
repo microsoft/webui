@@ -367,6 +367,36 @@ pub fn build_docs_with_cache(
         if !theme_css_link.is_empty() {
             parts.push(theme_css_link);
         }
+        if let Some(mpa) = config.mpa_navigation.as_ref().filter(|cfg| cfg.enabled) {
+            let mpa_config = webui::MpaNavigationConfig {
+                action: match mpa.action {
+                    crate::types::PressSpeculationAction::Prefetch => {
+                        webui::SpeculationAction::Prefetch
+                    }
+                    crate::types::PressSpeculationAction::Prerender => {
+                        webui::SpeculationAction::Prerender
+                    }
+                },
+                eagerness: match mpa.eagerness {
+                    crate::types::PressSpeculationEagerness::Conservative => {
+                        webui::SpeculationEagerness::Conservative
+                    }
+                    crate::types::PressSpeculationEagerness::Moderate => {
+                        webui::SpeculationEagerness::Moderate
+                    }
+                    crate::types::PressSpeculationEagerness::Eager => {
+                        webui::SpeculationEagerness::Eager
+                    }
+                },
+                view_transitions: mpa.view_transitions,
+                exclude_patterns: mpa.exclude.clone(),
+            };
+            let scope_pattern = format!("{base_path}*");
+            let tags = webui::render_mpa_head_tags(&[scope_pattern], &mpa_config, None);
+            if !tags.is_empty() {
+                parts.push(tags);
+            }
+        }
         for tag in &config.head {
             parts.push(tag.to_html());
         }

@@ -591,6 +591,7 @@ mod tests {
                     outputs: vec!["bundle.js".to_string()],
                     hydration_keys: vec!["name".to_string()],
                     navigation_keys: vec!["label".to_string(), "name".to_string()],
+                    ..Default::default()
                 },
             )]),
             entry_closures: BTreeMap::new(),

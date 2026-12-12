@@ -53,6 +53,25 @@ bun add @microsoft/webui-delivery
 
 Only needed when your app has client-side navigation. Server-only apps with full page loads don't need it.
 
+## Zero-JS MPA navigation preset (Speculation Rules + `@view-transition`)
+
+Apps that prefer native multi-page navigation without loading `WebUIRouter` can
+opt into WebUI's zero-JS MPA navigation preset:
+
+- **Rust/handler hosts (`webui-handler` / `webui`):** pass
+  `RenderOptions::new(entry, path).with_mpa_navigation(&MpaNavigationConfig::default())`.
+  At `</head>`, WebUI emits a CSP-nonced `<script type="speculationrules">`
+  scoped to declared non-mutating GET `<route>` patterns (automatically
+  excluding routes with `invalidates` or action/edit/add/logout segments) plus
+  optional `<style>@view-transition{navigation:auto}</style>`.
+- **Static sites (`webui-press`):** enable `"mpaNavigation": { "enabled": true }`
+  in `config.json` (configurable `action`: `"prerender"` | `"prefetch"`,
+  `eagerness`: `"conservative"` | `"moderate"` | `"eager"`, `viewTransitions`,
+  and `exclude`).
+
+`startRuntime()` registers no `unload` listeners and stays eligible for
+Chromium back/forward cache (`pageshow` `event.persisted === true`).
+
 ## Quick Start
 
 **1. Add `<base href="/">` in your `<head>`:**

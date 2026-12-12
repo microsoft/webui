@@ -10,7 +10,6 @@
 
 import { loadComponentAsset } from './component-asset/loader.js';
 import { takeGeneratedComponentAssetStyles } from './component-asset/generated-manifest.js';
-import { preloadComponentAssetStyles } from './element/link-styles.js';
 import type {
   ComponentAssetCreateOptions,
   ComponentAssetManifest,
@@ -48,7 +47,7 @@ export function defineComponentAssets(manifest: ComponentAssetManifest): Compone
     }
     const styles = takeGeneratedComponentAssetStyles(tag);
     if (styles) {
-      preloadComponentAssetStyles(styles);
+      window.__webuiPreloadStyles?.(styles);
     }
 
     const next: ComponentAssetPreload<Data> = {

@@ -4,6 +4,7 @@
 /** Positional and explicit-key reconciliation for `<for>` repeat blocks. */
 
 import type { PathSpec } from '../template-types.js';
+import { dotWalk, pathString } from './path.js';
 import type {
   RepeatBinding,
   RepeatHost,
@@ -12,39 +13,13 @@ import type {
   TemplateInstance,
 } from './types.js';
 
+export { dotWalk, pathString } from './path.js';
+
+declare const __WEBUI_DEV__: boolean;
+
 const EMPTY_ITEMS: readonly unknown[] = [];
 
 // ── Helpers ─────────────────────────────────────────────────────────
-
-/** Walk a dotted path string or pre-split segment array without allocating. When `own` is true, returns whether every segment is an own property (or string `.length`). */
-export function dotWalk(cursor: unknown, path: PathSpec, from: number, own?: boolean): unknown {
-  const isStr = typeof path === 'string';
-  for (const len = path.length; from <= len;) {
-    const dot = isStr ? path.indexOf('.', from) : -1;
-    const segment = isStr ? path.slice(from, dot < 0 ? undefined : dot) : path[from++];
-    const last = isStr ? dot < 0 : from >= len;
-    if (cursor == null || typeof cursor !== 'object') {
-      return typeof cursor === 'string' && last && segment === 'length'
-        ? (own || utf8Length(cursor))
-        : (own ? false : undefined);
-    }
-    if (own && !Object.hasOwn(cursor, segment)) return false;
-    cursor = (cursor as Record<string, unknown>)[segment];
-    if (last) break;
-    if (isStr) from = dot + 1;
-  }
-  return own || cursor;
-}
-
-function utf8Length(value: string): number {
-  let bytes = value.length;
-  let point: number | undefined;
-  for (let i = 0; (point = value.codePointAt(i)) !== undefined; i++) {
-    if (point >= 0x80) bytes += point < 0x800 ? 1 : 2;
-    if (point >= 0x10000) i++;
-  }
-  return bytes;
-}
 
 /** Build a scope frame for a repeat item. */
 function itemScope(rep: RepeatBinding, item: unknown): ScopeFrame {
@@ -284,17 +259,15 @@ export function clearRepeatKeyState(state: RepeatKeyState): void {
   state.map.clear();
 }
 
-export function pathString(path: PathSpec): string {
-  return typeof path === 'string' ? path : path.join('.');
-}
-
 function warnKeyFallback(rep: RepeatBinding, state: RepeatKeyState): void {
   if (state.warned) return;
   state.warned = true;
-  const keyText = pathString(state.path);
-  console.warn(
-    `[webui] repeat "${pathString(rep.collection)}" produced duplicate or invalid values for child key="${keyText ? `${rep.itemVar}.${keyText}` : rep.itemVar}"; using positional reconciliation`,
-  );
+  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+    const keyText = pathString(state.path);
+    console.warn(
+      `[webui] repeat "${pathString(rep.collection)}" produced duplicate or invalid values for child key="${keyText ? `${rep.itemVar}.${keyText}` : rep.itemVar}"; using positional reconciliation`,
+    );
+  }
 }
 
 /** Return ascending indices in `0..len - 1` of the longest increasing subsequence of positive entries. */

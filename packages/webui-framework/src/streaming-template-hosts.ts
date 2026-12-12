@@ -13,14 +13,11 @@ export function loadTemplateHostRuntime(): Promise<void> | undefined {
   if (installed) return;
   if (!pending) {
     const current = generation;
-    pending = Promise.all([
-      import('./static-host.js'),
-      import('./styles-entry.js'),
-    ]).then(([{ installTemplateElementRuntime }]) => {
+    pending = import('./streaming-host-runtime.js').then(({ installStreamedTemplateHostRuntime }) => {
       if (current !== generation) {
         throw new Error('[WebUI] Template-host activation was abandoned.');
       }
-      installTemplateElementRuntime();
+      installStreamedTemplateHostRuntime();
       installed = true;
       pending = undefined;
     });

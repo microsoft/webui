@@ -1,0 +1,113 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+/**
+ * Dependency-free contract for optional render-completion observation.
+ *
+ * Keeps `template-element.ts`, `decorators.ts`, and `element.ts` decoupled from
+ * `render-completion.ts` (~6 KB raw) so apps that do not use `$whenRendered()`
+ * drop `render-completion.ts` automatically in every bundler without requiring
+ * compile-time defines.
+ */
+
+import { finishRender, type RENDER_PENDING } from './render-scheduler.js';
+
+declare const __WEBUI_DEV__: boolean;
+
+export interface WorkElement extends Element {
+  [RENDER_PENDING]?: number;
+}
+
+export interface RenderObserverLike {
+  readonly delivering: boolean;
+  enter(element: WorkElement, queued?: boolean): unknown;
+  leave(element: WorkElement, previous: unknown): void;
+  fail(element: Element, error: unknown): void;
+  disconnect(element: Element): void;
+  remove(start: Node, end?: Node | null): readonly Node[] | undefined;
+  restoreRemoval(previous: readonly Node[] | undefined): void;
+}
+
+export interface RenderCompletionOps {
+  queue(element: WorkElement, kind: number, immediate?: boolean): boolean;
+  finish(element: WorkElement, kind: number): void;
+  invoke(
+    element: Element,
+    callback: (oldValue: unknown, newValue: unknown) => void,
+    oldValue?: unknown,
+    newValue?: unknown,
+  ): void;
+  block(element: Element, reason: string): void;
+  unblock(element: Element): void;
+  destroy(element: WorkElement): void;
+  whenRendered<T>(
+    element: Element,
+    unavailable?: string,
+    callback?: () => T,
+  ): Promise<Awaited<T> | undefined | void>;
+}
+
+export const UPDATE_WORK = 1;
+export const MOUNT_WORK = 2;
+export const STYLE_WORK = 4;
+
+export let observingRender = false;
+export let renderWork: RenderObserverLike | undefined;
+
+let ops: RenderCompletionOps | undefined;
+
+export function installRenderCompletionOps(next: RenderCompletionOps): void {
+  ops = next;
+}
+
+export function setRenderCompletionState(
+  observing: boolean,
+  work: RenderObserverLike | undefined,
+): void {
+  observingRender = observing;
+  renderWork = work;
+}
+
+export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {
+  return ops ? ops.queue(element, kind, immediate) : false;
+}
+
+export function finishRenderWork(element: WorkElement, kind: number): void {
+  ops?.finish(element, kind);
+}
+
+export function invokeRenderCallback(
+  element: Element,
+  callback: (oldValue: unknown, newValue: unknown) => void,
+  oldValue?: unknown,
+  newValue?: unknown,
+): void {
+  if (ops) ops.invoke(element, callback, oldValue, newValue);
+  else callback.call(element, oldValue, newValue);
+}
+
+export function blockRenderWork(element: Element, reason: string): void {
+  ops?.block(element, reason);
+}
+
+export function unblockRenderWork(element: Element): void {
+  ops?.unblock(element);
+}
+
+export function destroyRenderWork(element: WorkElement): void {
+  if (ops) ops.destroy(element);
+  else finishRender(element);
+}
+
+export function requestWhenRendered<T>(
+  element: Element,
+  unavailable?: string,
+  callback?: () => T,
+): Promise<Awaited<T> | undefined | void> {
+  if (ops) return ops.whenRendered(element, unavailable, callback);
+  return Promise.reject(new Error(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? '[WebUI] $whenRendered() requires renderCompletion — pass { renderCompletion } to startRuntime({ renderCompletion }) from "@microsoft/webui-framework/render-completion.js".'
+      : '[WebUI] renderCompletion is not installed.',
+  ));
+}

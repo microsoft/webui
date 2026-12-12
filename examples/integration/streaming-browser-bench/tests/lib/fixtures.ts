@@ -150,7 +150,7 @@ window.__defineBenchIsland = function defineBenchIsland() {
 `;
 
 const ORDINARY_ENTRY =
-  `import { startRuntime } from './runtime.js';\nimport './styles-entry.js';\nimport { WebUIElement } from './index.js';\nstartRuntime();\n${ISLAND_DEFINITION}`;
+  `import { startRuntime } from './runtime.js';\nimport { WebUIElement } from './index.js';\nstartRuntime();\n${ISLAND_DEFINITION}`;
 
 const STREAMING_ENTRY =
   `import './streaming-entry.js';\n${ORDINARY_ENTRY}`;

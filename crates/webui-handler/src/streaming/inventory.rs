@@ -436,6 +436,8 @@ mod tests {
             css_strategy: protocol.css_strategy(),
             head_inject: None,
             body_inject: None,
+            mpa_navigation: None,
+            mpa_route_patterns: None,
             state_inject: crate::StateInject::resolve(webui_state::StateSource::as_state_ref(
                 &state,
             ))?,

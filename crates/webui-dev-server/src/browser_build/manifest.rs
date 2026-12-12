@@ -79,6 +79,7 @@ pub(super) fn build(
                 outputs,
                 hydration_keys: component.hydration_keys.into_iter().collect(),
                 navigation_keys: component.navigation_keys.into_iter().collect(),
+                attr_properties: component.attr_properties,
             },
         );
     }

@@ -372,6 +372,7 @@ pub fn build(app: &std::path::Path, out: &std::path::Path, entry: &str) -> Resul
             legal_comments: LegalComments::Inline,
 
             minify: false,
+            keep_client_templates: false,
         },
         out: out.to_path_buf(),
         emit_component_assets: Vec::new(),
@@ -462,6 +463,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -493,6 +495,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out.to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -574,6 +577,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string()],
@@ -650,6 +654,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["component-mail-card".to_string()],
@@ -703,6 +708,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string(), "mail-thread".to_string()],
@@ -741,6 +747,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -786,6 +793,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: linked_out,
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -831,6 +839,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: linked.join(".."),
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -875,6 +884,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out,
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -917,6 +927,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out,
             emit_component_assets: vec!["lazy-panel".to_string()],
@@ -950,6 +961,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -985,6 +997,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out.to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1165,6 +1178,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["fast-card".to_string()],
@@ -1204,6 +1218,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: vec!["mail-thread".to_string()],
@@ -1333,6 +1348,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1408,6 +1424,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1488,6 +1505,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1554,6 +1572,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: out_dir.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1604,6 +1623,7 @@ mod tests {
                 legal_comments: LegalComments::Inline,
 
                 minify: false,
+                keep_client_templates: false,
             },
             out: custom_path.clone(),
             emit_component_assets: Vec::new(),
@@ -1697,6 +1717,7 @@ mod tests {
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::Inline,
                 minify: true,
+                keep_client_templates: false,
             },
             out: link_out.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1748,6 +1769,7 @@ mod tests {
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::None,
                 minify: true,
+                keep_client_templates: false,
             },
             out: style_out.path().to_path_buf(),
             emit_component_assets: Vec::new(),
@@ -1781,6 +1803,7 @@ mod tests {
                 component_modules: Vec::new(),
                 legal_comments: LegalComments::None,
                 minify: true,
+                keep_client_templates: false,
             },
             out: module_out.path().to_path_buf(),
             emit_component_assets: Vec::new(),

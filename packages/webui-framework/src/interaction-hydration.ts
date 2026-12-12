@@ -1,6 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+export {
+  installIslandDelegation,
+  isIslandReplay,
+  type IslandDelegationHandle,
+  type IslandDelegationOptions,
+  type IslandLoader,
+  type IslandMap,
+  type IslandSpec,
+} from './island-delegation.js';
+
 /** Configuration for loading full component hydration on first interaction. */
 export interface InteractionHydrationOptions {
   /**

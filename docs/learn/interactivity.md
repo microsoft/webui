@@ -24,20 +24,26 @@ import their APIs normally:
 import { WebUIElement, observable } from '@microsoft/webui-framework';
 ```
 
-Start rendering once in the application entry, after its imports.
-Component styling starts automatically:
+Start rendering once in the application entry, after its imports, passing only
+the optional capabilities your application uses:
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import './my-component.js';
 
-startRuntime();
+startRuntime({ styles: linkStyles });
 ```
 
-`startRuntime()` includes Link, Style, and Module styling, including stylesheet
-readiness for client-created components. Initial hydration, route partials,
-lazy packs, and component assets share the framework's stylesheet catalog and
-installation code; their delivery adapters do not install separate style engines.
+`startRuntime(options?)` is lean by default (0 B of CSS engine, static-host, or
+`$whenRendered()` runtime) so every bundler tree-shakes unused subsystems with
+zero defines. Styleless apps and Light DOM SSR-only Link/Style pages can call
+bare `startRuntime()` directly. Pass `{ styles }` (`lightLinkStyles`,
+`linkStyles`, `inlineStyles`, or `moduleStyles`) for Shadow DOM or
+client-created styled components; pass `{ staticHosts }` for scriptless dormant
+custom elements; pass `{ renderCompletion }` if your components call
+`$whenRendered()` directly. Initial hydration, route partials, lazy packs, and
+component assets all share the single installed stylesheet catalog and engine.
 Component modules declare their classes with `.define()`. `startRuntime()`
 registers available declarations synchronously; declarations without metadata
 wait for it to arrive. Repeated startup calls do not repeat installation.
@@ -45,14 +51,20 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | Entry | Use |
 | --- | --- |
 | Package root | Pure component, decorator, and data API exports |
-| `runtime.js` | `startRuntime()` starts compiled hydration/client mounting, component styling, and scriptless hosts |
-| `styles.js` | Stylesheet helper exports and compatibility installer; no separate import is needed for normal startup |
+| `runtime.js` | `startRuntime(options?)` starts compiled hydration/client mounting with pure-ESM opt-in `{ styles, staticHosts, renderCompletion }` |
+| `styles/light-link.js` | `lightLinkStyles` — Light DOM `<link>` stylesheet runtime (`--dom light --css link`) |
+| `styles/link.js` | `linkStyles` — Shadow + Light DOM `<link>` stylesheet runtime (`--css link`) |
+| `styles/style.js` | `inlineStyles` — inline `<style>` harvesting and shared-sheet promotion (`--css style`) |
+| `styles/module.js` | `moduleStyles` — CSS Modules import-map and `with { type: 'css' }` loader (`--css module`) |
+| `static-hosts.js` | `staticHosts` — compiler-owned dormant custom-element host runtime for scriptless components |
+| `render-completion.js` | `renderCompletion` — opt-in `$whenRendered()` observer (auto-enabled by `lazy.js` and `virtual/*`) |
 | `templates.js` | `getTemplate()` and `registerTemplateData(templates, componentStyles?)` without installing a renderer |
 | `template-cache.js` | Optional lifetime-aware template collection |
 | `lazy.js` | Loads `<if lazy>` packs and releases inactive regions; import through generated `lazy.webui.js`. Bare lazy is activation-only; use selective idle or path prefetch for warming |
 | `streaming.js` | Progressive HTML streaming hydration |
 | `lazy-hydration.js` | Visibility-based hydration coordination |
 | `interaction-hydration.js` | Interaction-based activation |
+| `island-delegation.js` | ~1.7 KB gzip per-island event-delegated resumable loader |
 | `form.js` | Opt-in `WebUIFormElement` base class for Form-Associated Custom Elements |
 
 ### Releasing unused templates
@@ -313,11 +325,13 @@ example in an event handler.
 
 ### Wait for affected rendering
 
-**Change state, await rendering, then use the updated DOM.** Use
-`await this.$whenRendered()` for focus, scrolling, or other DOM work that
-depends on the change. It waits for this component **and its affected WebUI
-descendants**. Reactive assignments already request rendering; no explicit
-update or flush is needed.
+**Change state, await rendering, then use the updated DOM.** Pass
+`{ renderCompletion }` from `@microsoft/webui-framework/render-completion.js` to
+`startRuntime()` (installed automatically when `lazy.js` or `virtual/*` is
+loaded), then use `await this.$whenRendered()` for focus, scrolling, or other
+DOM work that depends on the change. It waits for this component **and its
+affected WebUI descendants**. Reactive assignments already request rendering; no
+explicit update or flush is needed.
 
 For example, show a button in the template:
 

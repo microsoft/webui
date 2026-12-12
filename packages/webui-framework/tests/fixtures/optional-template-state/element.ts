@@ -2,10 +2,11 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/styles-entry.js';
+import { staticHosts } from '../../../src/static-hosts.js';
+import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { WebUIElement, observable } from '../../../src/index.js';
 
-startRuntime();
+startRuntime({ staticHosts, renderCompletion });
 
 /**
  * Test component for optional template state.

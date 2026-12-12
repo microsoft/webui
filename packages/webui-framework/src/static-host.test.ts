@@ -88,7 +88,10 @@ Object.defineProperty(globalThis, 'window', {
 });
 
 const { installTemplateElementRuntime } = await import('./static-host.js');
-await import('./styles-entry.js');
+const { installLinkStylesRuntime } = await import('./element/link-only-styles.js');
+const { installInlineStylesRuntime } = await import('./element/inline-styles.js');
+installLinkStylesRuntime();
+installInlineStylesRuntime();
 const { deferTemplateDefinition } = await import('./template.js');
 const { TemplateElement, writeComplexProperty } = await import('./template-element.js');
 const {
