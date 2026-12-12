@@ -225,6 +225,49 @@ void main() {
         );
       }
     });
+
+    test(
+      'detects Alpine libc.musl-* and ld-musl-* /proc/self/maps entries',
+      () {
+        expect(
+          isLinuxMuslProcMaps(
+            '7f9d4a600000-7f9d4a647000 r-xp 00014000 00:31 18 '
+            '/lib/libc.musl-x86_64.so.1\n',
+          ),
+          isTrue,
+        );
+        expect(
+          isLinuxMuslProcMaps(
+            'ffff9a100000-ffff9a155000 r-xp 00000000 08:01 42 '
+            '/lib/libc.musl-aarch64.so.1\n',
+          ),
+          isTrue,
+        );
+        expect(
+          isLinuxMuslProcMaps(
+            '7f2c10000000-7f2c10090000 r-xp 00000000 08:01 12 '
+            '/lib/ld-musl-x86_64.so.1\n',
+          ),
+          isTrue,
+        );
+        expect(
+          isLinuxMuslProcMaps(
+            '7f8b20000000-7f8b20195000 r-xp 00028000 08:02 99 '
+            '/usr/lib/x86_64-linux-gnu/libc.so.6\n'
+            '7f8b20400000-7f8b2042a000 r-xp 00001000 08:02 100 '
+            '/lib64/ld-linux-x86-64.so.2\n',
+          ),
+          isFalse,
+        );
+        expect(
+          isLinuxMuslProcMaps(
+            '55a010000000-55a010010000 r-xp 00000000 08:02 50 '
+            '/home/dev/ld-musl-test/bin/dart\n',
+          ),
+          isFalse,
+        );
+      },
+    );
   });
 
   group('Tier 1 (hooks.user_defines.microsoft_webui.lib_path)', () {
@@ -560,31 +603,40 @@ void main() {
       );
     });
 
-    test('rejects inner symlinks inside canonical SDK root', () async {
-      if (Platform.isWindows) {
-        return;
-      }
-      final sdkDir = Directory(p.join(tempDir.path, 'symlink-sdk'));
+    test('rejects symlinked leaf files and escaping directory symlinks while allowing contained directory symlinks', () async {
+      // 1. Symlinked leaf inventory file -> rejected.
+      final leafSymlinkSdk = Directory(
+        p.join(tempDir.path, 'leaf-symlink-sdk'),
+      );
       await _writeValidSdk(
-        sdkDir: sdkDir,
+        sdkDir: leafSymlinkSdk,
         targetOS: OS.linux,
         targetArch: Architecture.x64,
       );
       final outsideFile = File(p.join(tempDir.path, 'outside_license'))
-        ..writeAsStringSync('MIT License');
-      final licenseFile = File(p.join(sdkDir.path, 'LICENSE'))..deleteSync();
-      Link(licenseFile.path).createSync(outsideFile.path);
-
-      final input = _createCodeBuildInput(
-        tempDir: tempDir,
-        targetOS: OS.linux,
-        targetArchitecture: Architecture.x64,
-        defines: <String, Object?>{'sdk_dir': sdkDir.path},
-      );
+        ..writeAsStringSync('MIT License\n');
+      final licenseFile = File(p.join(leafSymlinkSdk.path, 'LICENSE'))
+        ..deleteSync();
+      try {
+        Link(licenseFile.path).createSync(outsideFile.path);
+      } on FileSystemException catch (error) {
+        if (Platform.isWindows) {
+          stdout.writeln(
+            'Skipping symlink test on unprivileged Windows: $error',
+          );
+          return;
+        }
+        rethrow;
+      }
 
       await expectLater(
         () => runWebUIBuildHook(
-          input,
+          _createCodeBuildInput(
+            tempDir: tempDir,
+            targetOS: OS.linux,
+            targetArchitecture: Architecture.x64,
+            defines: <String, Object?>{'sdk_dir': leafSymlinkSdk.path},
+          ),
           BuildOutputBuilder(),
           out: StringBuffer(),
           isLinuxMuslHost: () => false,
@@ -596,6 +648,100 @@ void main() {
             contains('regular files, not symlinks'),
           ),
         ),
+      );
+
+      // 2. Escaping directory symlink (`lib -> ../outside-lib`) -> rejected.
+      final escapingDirSdk = Directory(
+        p.join(tempDir.path, 'escaping-dir-sdk'),
+      );
+      final escapingBytes = await _writeValidSdk(
+        sdkDir: escapingDirSdk,
+        targetOS: OS.linux,
+        targetArch: Architecture.x64,
+      );
+      final outsideLibDir = Directory(p.join(tempDir.path, 'outside-lib'))
+        ..createSync(recursive: true);
+      File(p.join(outsideLibDir.path, 'libwebui_ffi.so'))
+          .writeAsBytesSync(escapingBytes);
+      Directory(p.join(escapingDirSdk.path, 'lib')).deleteSync(recursive: true);
+      Link(p.join(escapingDirSdk.path, 'lib')).createSync(outsideLibDir.path);
+
+      await expectLater(
+        () => runWebUIBuildHook(
+          _createCodeBuildInput(
+            tempDir: tempDir,
+            targetOS: OS.linux,
+            targetArchitecture: Architecture.x64,
+            defines: <String, Object?>{'sdk_dir': escapingDirSdk.path},
+          ),
+          BuildOutputBuilder(),
+          out: StringBuffer(),
+          isLinuxMuslHost: () => false,
+        ),
+        throwsA(
+          isA<BuildError>().having(
+            (e) => e.message,
+            'message',
+            contains('escapes the SDK directory'),
+          ),
+        ),
+      );
+
+      // 3. Contained directory symlink (`lib -> actual-lib` inside SDK root)
+      // matches `webui sdk check` and succeeds while tracking symlink deps.
+      final containedDirSdk = Directory(
+        p.join(tempDir.path, 'contained-dir-sdk'),
+      );
+      final containedBytes = await _writeValidSdk(
+        sdkDir: containedDirSdk,
+        targetOS: OS.linux,
+        targetArch: Architecture.x64,
+        payloadTag: 'contained-dir-link',
+      );
+      final actualLibDir = Directory(
+        p.join(containedDirSdk.path, 'actual-lib'),
+      );
+      Directory(p.join(containedDirSdk.path, 'lib'))
+          .renameSync(actualLibDir.path);
+      final innerLibLink = Link(p.join(containedDirSdk.path, 'lib'))
+        ..createSync('actual-lib');
+
+      final output = BuildOutputBuilder();
+      await runWebUIBuildHook(
+        _createCodeBuildInput(
+          tempDir: tempDir,
+          targetOS: OS.linux,
+          targetArchitecture: Architecture.x64,
+          defines: <String, Object?>{'sdk_dir': containedDirSdk.path},
+        ),
+        output,
+        out: StringBuffer(),
+        isLinuxMuslHost: () => false,
+      );
+
+      final built = BuildOutput(output.json);
+      final staged = File.fromUri(built.assets.code.single.file!);
+      expect(staged.readAsBytesSync(), equals(containedBytes));
+      final canonicalInnerLib = p.normalize(
+        actualLibDir.resolveSymbolicLinksSync(),
+      );
+      expect(
+        built.dependencies,
+        containsAll(<Uri>{
+          p.toUri(
+            p.join(
+              p.normalize(containedDirSdk.resolveSymbolicLinksSync()),
+              'lib',
+            ),
+          ),
+          Uri.directory(canonicalInnerLib, windows: Platform.isWindows),
+          p.toUri(p.join(canonicalInnerLib, 'libwebui_ffi.so')),
+        }),
+      );
+      expect(innerLibLink.existsSync(), isTrue);
+      expect(
+        FileSystemEntity.typeSync(innerLibLink.path, followLinks: false),
+        FileSystemEntityType.link,
       );
     });
   });

@@ -223,6 +223,7 @@ Future<void> runWebUIBuildHook(
   await _stageSharedLibrary(
     sourcePath: resolved.dylibPath,
     stagedPath: stagedPath,
+    expectedSha256Hex: resolved.sha256Hex,
   );
 
   // `DynamicLoadingBundled()` instructs Dart to bundle the staged shared
@@ -299,15 +300,28 @@ String? _resolveUserDefinePath(BuildInput input, String key) {
   return p.normalize(p.join(p.fromUri(baseUri), raw));
 }
 
+final RegExp _linuxMuslProcMapsPattern = RegExp(
+  r'/(?:ld-musl-|libc\.musl-)[^\s/]+\.so(?:\.\d+)*',
+);
+
+/// Returns `true` when Linux `/proc/self/maps` text [procMapsContent] contains
+/// a mapped musl dynamic loader or C library (`ld-musl-*` or `libc.musl-*`).
+///
+/// On Alpine Linux, `/lib/ld-musl-<arch>.so.1` is a symlink to
+/// `/lib/libc.musl-<arch>.so.1`, and the kernel records the resolved target
+/// path in `/proc/self/maps`.
+bool isLinuxMuslProcMaps(String procMapsContent) =>
+    _linuxMuslProcMapsPattern.hasMatch(procMapsContent);
+
 // Detects Alpine / musl Linux hosts by inspecting the current Dart VM process's
-// mapped dynamic loader (`/lib/ld-musl-*.so.1`). `libwebui_ffi` links against
-// GNU libc symbols and would fail at dlopen time with an opaque symbol error if
-// staged onto a musl host.
+// mapped dynamic loader or libc (`ld-musl-*.so*` / `libc.musl-*.so*`).
+// `libwebui_ffi` links against GNU libc symbols and would fail at dlopen time
+// with an opaque symbol error if staged onto a musl host.
 bool _defaultIsLinuxMuslHost() {
   try {
     final maps = File('/proc/self/maps');
     if (maps.existsSync()) {
-      return maps.readAsStringSync().contains('ld-musl-');
+      return isLinuxMuslProcMaps(maps.readAsStringSync());
     }
   } on FileSystemException {
     // Fall back to assuming glibc when /proc/self/maps is unreadable.
@@ -496,6 +510,10 @@ _ResolvedNativeLibrary _resolveSdkDirectory({
     }
   }
 
+  final canonicalInventoryFiles = <String>[
+    for (final filePath in verifiedPaths)
+      p.normalize(File(filePath).resolveSymbolicLinksSync()),
+  ];
   final normalizedSdkDir = p.normalize(sdkDirPath);
   final dependencySet = <Uri>{
     Uri.directory(normalizedSdkDir, windows: Platform.isWindows),
@@ -517,10 +535,24 @@ _ResolvedNativeLibrary _resolveSdkDirectory({
     ),
     p.toUri(metadataPath),
     for (final filePath in verifiedPaths) p.toUri(filePath),
+    for (final canonicalFile in canonicalInventoryFiles) ...<Uri>{
+      p.toUri(canonicalFile),
+      Uri.directory(p.dirname(canonicalFile), windows: Platform.isWindows),
+    },
   };
   _addSymlinkChainDependencies(
     dependencySet,
     normalizedSdkDir,
+    isDirectory: true,
+  );
+  _addSymlinkChainDependencies(
+    dependencySet,
+    p.join(canonicalRoot, 'lib'),
+    isDirectory: true,
+  );
+  _addSymlinkChainDependencies(
+    dependencySet,
+    p.join(canonicalRoot, 'include'),
     isDirectory: true,
   );
 
@@ -589,12 +621,13 @@ void _addSymlinkChainDependencies(
   }
 }
 
-// Mirrors `crates/webui-cli/src/commands/sdk/validation.rs`:
-// The SDK root directory itself is canonicalized once before calling this
-// helper (so workspaces under OS symlinks such as macOS `/var` -> `/private/var`
-// work normally), while every inner subdirectory and inventory entry inside the
-// SDK root must be a real directory/file (`followLinks: false` / `lstat`) whose
-// resolved path stays strictly inside `canonicalRoot`.
+// Mirrors `crates/webui-cli/src/commands/sdk/validation.rs` (`checked_file`):
+// The SDK root directory is canonicalized once before calling this helper (so
+// workspaces under OS symlinks such as macOS `/var` -> `/private/var` work
+// normally). Contained inner directory symlinks inside `canonicalRoot` are
+// permitted as long as `sdk.json` and every leaf inventory entry is a regular
+// file (`followLinks: false` / `lstat`) whose canonicalized path remains
+// strictly within `canonicalRoot`.
 String _checkedRegularFileInsideRoot(String canonicalRoot, String relative) {
   if (relative.isEmpty ||
       relative.contains(r'\') ||
@@ -611,20 +644,7 @@ String _checkedRegularFileInsideRoot(String canonicalRoot, String relative) {
     );
   }
 
-  var currentPath = canonicalRoot;
-  for (var i = 0; i < segments.length - 1; i++) {
-    currentPath = p.join(currentPath, segments[i]);
-    final dirType = FileSystemEntity.typeSync(currentPath, followLinks: false);
-    if (dirType != FileSystemEntityType.directory) {
-      throw BuildError(
-        message:
-            'SDK directory component must be a regular directory (not a '
-            'symlink or missing): $currentPath',
-      );
-    }
-  }
-
-  final targetPath = p.join(currentPath, segments.last);
+  final targetPath = p.joinAll(<String>[canonicalRoot, ...segments]);
   final entityType = FileSystemEntity.typeSync(targetPath, followLinks: false);
   if (entityType == FileSystemEntityType.notFound) {
     throw BuildError(message: 'Missing required WebUI SDK file: $targetPath');
@@ -734,6 +754,7 @@ final class _SingleDigestSink implements Sink<Digest> {
 Future<void> _stageSharedLibrary({
   required String sourcePath,
   required String stagedPath,
+  required String expectedSha256Hex,
 }) async {
   final stagedFile = File(stagedPath);
   await stagedFile.parent.create(recursive: true);
@@ -766,8 +787,18 @@ Future<void> _stageSharedLibrary({
   }
 
   // Copy raw bytes verbatim via File.copy so embedded macOS Mach-O code
-  // signatures remain intact.
+  // signatures remain intact, then re-verify the staged artifact's SHA-256 so
+  // concurrent modifications to `sourcePath` cannot stage an unverified binary.
   await File(sourcePath).copy(stagedPath);
+  final stagedSha256 = _computeFileSha256Hex(stagedPath);
+  if (stagedSha256 != expectedSha256Hex) {
+    throw BuildError(
+      message:
+          'Staged library integrity check failed for $stagedPath (copied from '
+          '$sourcePath): expected SHA-256 $expectedSha256Hex, computed '
+          '$stagedSha256.',
+    );
+  }
 }
 
 String _formatMissingSdkMessage({

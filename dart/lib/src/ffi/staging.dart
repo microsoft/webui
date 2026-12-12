@@ -492,33 +492,16 @@ String decodeNulTerminatedUtf8(Pointer<Char> ptr) {
   return utf8.decode(copyBorrowedBytes(u8, length), allowMalformed: true);
 }
 
-// Scans a NUL-terminated C string 8 bytes at a time after aligning to an 8-byte
-// boundary. Because 4 KiB virtual memory pages are multiples of 8 bytes, an
-// 8-byte aligned `Uint64` load starting at a valid non-NUL byte can never cross
-// onto an unmapped page.
+// Scans a NUL-terminated C string across an unknown-length native allocation
+// one byte at a time so short `CString` buffers (such as 1-byte `""` from
+// `webui_protocol_tokens`) never read past their heap allocation under
+// AddressSanitizer. Full-document rendering and streaming use length-delimited
+// `webui_render_bytes` and `webui_streaming_step_bytes`, and `copyBorrowedBytes`
+// still copies 8 bytes per word once `length` is known.
 int _nulTerminatedLength(Pointer<Uint8> ptr) {
-  var offset = 0;
-  final misalign = ptr.address & 7;
-  if (misalign != 0) {
-    final prefix = 8 - misalign;
-    while (offset < prefix) {
-      if (ptr[offset] == 0) {
-        return offset;
-      }
-      offset++;
-    }
+  var length = 0;
+  while (ptr[length] != 0) {
+    length++;
   }
-  final words = (ptr + offset).cast<Uint64>();
-  var wordIndex = 0;
-  while (true) {
-    final word = words[wordIndex];
-    if (_wordContainsZeroByte(word)) {
-      var byteOffset = offset + (wordIndex << 3);
-      while (ptr[byteOffset] != 0) {
-        byteOffset++;
-      }
-      return byteOffset;
-    }
-    wordIndex++;
-  }
+  return length;
 }
