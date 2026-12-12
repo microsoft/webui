@@ -880,6 +880,113 @@ describe('streamResponse', () => {
     assert.throws(() => protocol.renderPrepared(protocol as unknown as typeof prepared));
     assert.throws(() => protocol.renderPrepared(session as unknown as typeof prepared));
   });
+
+  test('renders top-level numeric 1 -> 1.0 and 1.0 -> 1 updates during streaming resume', () => {
+    const protocol = streamingProtocol();
+    const session = protocol.streamResponse(streamOptions);
+
+    const start = session.start('{"firstLabel":1,"secondLabel":1.0}');
+    const first = boundaryOf(start);
+    const resumedFirst = session.resume(first.instanceId, '{"firstLabel":1.0}');
+    const firstHtml = resumedFirst.bytes.toString('utf8');
+    assert.ok(firstHtml.includes('<p class="item">1.0</p>'), firstHtml);
+    assert.ok(firstHtml.includes('"firstLabel":1.0'), firstHtml);
+
+    const next = session.advance();
+    const second = boundaryOf(next);
+    const resumedSecond = session.resume(second.instanceId, '{"secondLabel":1}');
+    const secondHtml = resumedSecond.bytes.toString('utf8');
+    assert.ok(secondHtml.includes('<p class="item">1</p>'), secondHtml);
+    assert.ok(secondHtml.includes('"secondLabel":1'), secondHtml);
+    assert.ok(!secondHtml.includes('"secondLabel":1.0'), secondHtml);
+
+    assert.equal(session.advance().done, true);
+  });
+
+  test('validates boundary mode before parsing resume JSON state', () => {
+    const protocol = streamingProtocol();
+    const session = protocol.streamResponse(streamOptions);
+    const first = boundaryOf(session.start({ firstLabel: 'alpha' }));
+
+    assert.throws(
+      () => session.resume(first.instanceId, '{not-valid-json', 'invalid-mode' as 'final'),
+      /final.*updatable|boundary mode|invalid-mode/i,
+    );
+  });
+
+  test('preserves stateRef=0 on unchanged nested scalar intermediate event paths and detects .length changes', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'webui-stream-event-scalar-'));
+    try {
+      writeFileSync(
+        join(directory, 'index.html'),
+        '<html><head></head><body>' +
+          '<boundary name="b0"><scalar-island></scalar-island></boundary>' +
+          '<boundary name="b1"><scalar-island></scalar-island></boundary>' +
+          '</body></html>',
+      );
+      writeFileSync(
+        join(directory, 'scalar-island.html'),
+        '<button @click="{open(selection.a.b)}">Go</button>',
+      );
+      writeFileSync(
+        join(directory, 'scalar-island.ts'),
+        'import { WebUIElement } from "@microsoft/webui-framework";\n' +
+          'export class ScalarIsland extends WebUIElement { open(_v: unknown) {} }\n' +
+          'ScalarIsland.define("scalar-island");\n',
+      );
+
+      const compiled = build({ appDir: directory, plugin: 'webui' });
+      const protocol = new Protocol(compiled.protocol, { plugin: 'webui' });
+      const session = protocol.streamResponse({ entry: 'index.html', requestPath: '/' });
+
+      const start = session.start({ selection: { a: 42 }, other: 1 });
+      const b0 = boundaryOf(start);
+      const r0 = session.resume(b0.instanceId, { selection: { a: 42 }, other: 2 });
+      const adv0 = session.advance();
+      const b1 = boundaryOf(adv0);
+      const r1 = session.resume(b1.instanceId, { selection: { a: false }, other: 3 });
+      const done = session.advance();
+      assert.equal(done.done, true);
+
+      const html = Buffer.concat([
+        start.bytes,
+        r0.bytes,
+        adv0.bytes,
+        r1.bytes,
+        done.bytes,
+      ]).toString('utf8');
+      assert.ok(html.includes('"stateRef":0'), html);
+
+      // Terminal `.length` on a String scalar must detect length changes instead of reusing stateRef=0.
+      writeFileSync(
+        join(directory, 'scalar-island.html'),
+        '<button @click="{open(selection.a.length)}">Go</button>',
+      );
+      const lenCompiled = build({ appDir: directory, plugin: 'webui' });
+      const lenProtocol = new Protocol(lenCompiled.protocol, { plugin: 'webui' });
+      const lenSession = lenProtocol.streamResponse({ entry: 'index.html', requestPath: '/' });
+
+      const lStart = lenSession.start({ selection: { a: 'abc' } });
+      const lb0 = boundaryOf(lStart);
+      const lr0 = lenSession.resume(lb0.instanceId, { selection: { a: 'abc' } });
+      const lAdv0 = lenSession.advance();
+      const lb1 = boundaryOf(lAdv0);
+      const lr1 = lenSession.resume(lb1.instanceId, { selection: { a: 'abcd' } });
+      const lDone = lenSession.advance();
+      assert.equal(lDone.done, true);
+
+      const lenHtml = Buffer.concat([
+        lStart.bytes,
+        lr0.bytes,
+        lAdv0.bytes,
+        lr1.bytes,
+        lDone.bytes,
+      ]).toString('utf8');
+      assert.ok(!lenHtml.includes('"stateRef":0'), lenHtml);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('streamResponse over node:http', () => {

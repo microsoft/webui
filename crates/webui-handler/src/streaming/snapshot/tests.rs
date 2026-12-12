@@ -796,6 +796,370 @@ fn tape_overlay_supports_raw_json_for_unchanged_base_and_tape_overrides() {
     );
 }
 
+struct FailingSink {
+    fail_on_write: Arc<std::sync::atomic::AtomicBool>,
+    output: String,
+}
+
+impl ResponseWriter for FailingSink {
+    fn write(&mut self, content: &str) -> Result<()> {
+        if self
+            .fail_on_write
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(crate::HandlerError::Io(std::io::Error::other(
+                "simulated write failure",
+            )));
+        }
+        self.output.push_str(content);
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::FlushWriter for FailingSink {
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn build_full_state_protocol(entry: &str, template: &str) -> Protocol {
+    use webui_parser::plugin::{webui::WebUIParserPlugin, ParserPluginArtifacts};
+
+    let mut parser = HtmlParser::with_plugin(Box::new(WebUIParserPlugin::new()));
+    parser
+        .component_registry_mut()
+        .register_component(ComponentRegistration::new(
+            "full-island",
+            template,
+            None,
+            true,
+        ))
+        .unwrap();
+    parser.parse("index.html", entry).unwrap();
+    let ParserPluginArtifacts::ComponentTemplates(templates) =
+        parser.take_plugin_artifacts().unwrap()
+    else {
+        panic!("expected compiled WebUI template");
+    };
+    let mut document = WebUIProtocol::new(parser.into_fragment_records());
+    document.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for artifact in templates {
+        let data = ComponentData {
+            uses_shadow_dom: artifact.uses_shadow_dom,
+            template_json: artifact.template_json,
+            hydration_mode: StateProjectionMode::All as i32,
+            ..Default::default()
+        };
+        document.components.insert(artifact.tag_name, data);
+    }
+    document.populate_style_closures(&["index.html"]);
+    Protocol::new(document)
+}
+
+#[test]
+fn numeric_int_to_float_update_renders_updated_html_in_streaming_response() -> Result<()> {
+    let entry = concat!(
+        "<html><head></head><body>",
+        r#"<boundary name="a"><full-island></full-island></boundary>"#,
+        r#"<boundary name="b"><full-island></full-island></boundary>"#,
+        "</body></html>",
+    );
+    let template = "<p>{{price}}</p><p>{{neg}}</p>";
+    let protocols = [
+        build_full_state_protocol(entry, template),
+        build_event_protocol(&entry.replace("full-island", "state-island"), template),
+    ];
+
+    let start_raw = r#"{"price":1,"neg":-1}"#;
+    let float_raw = r#"{"price":1.0,"neg":-1.0}"#;
+    let start_val: Value = serde_json::from_str(start_raw).unwrap();
+    let float_val: Value = serde_json::from_str(float_raw).unwrap();
+
+    let handler = WebUIHandler::new();
+    let options = RenderOptions::new("index.html", "/");
+
+    for protocol in &protocols {
+        let mut value_sink = StringSink::default();
+        {
+            let mut stream = handler.stream_response(protocol, &options, &mut value_sink)?;
+            let a = stream.start(&start_val)?.boundary.unwrap();
+            stream.resume(a.instance_id, &float_val, BoundaryMode::Final)?;
+            let b = stream.advance()?.boundary.unwrap();
+            stream.resume(b.instance_id, &start_val, BoundaryMode::Final)?;
+            assert!(stream.advance()?.done);
+        }
+
+        let start_tape = Arc::new(OwnedJsonTape::parse_str(start_raw).unwrap());
+        let float_tape = Arc::new(OwnedJsonTape::parse_str(float_raw).unwrap());
+        let mut tape_sink = StringSink::default();
+        {
+            let mut stream = handler.stream_response(protocol, &options, &mut tape_sink)?;
+            let a = stream
+                .start_tape(Arc::clone(&start_tape))?
+                .boundary
+                .unwrap();
+            stream.resume_tape(a.instance_id, float_tape, BoundaryMode::Final)?;
+            let b = stream.advance()?.boundary.unwrap();
+            stream.resume_tape(b.instance_id, start_tape, BoundaryMode::Final)?;
+            assert!(stream.advance()?.done);
+        }
+
+        assert_eq!(tape_sink.0, value_sink.0);
+        assert!(tape_sink.0.contains("<p>1.0</p>"), "{}", tape_sink.0);
+        assert!(tape_sink.0.contains("<p>-1.0</p>"), "{}", tape_sink.0);
+        assert!(tape_sink.0.contains("<p>1</p>"), "{}", tape_sink.0);
+        assert!(tape_sink.0.contains("<p>-1</p>"), "{}", tape_sink.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn non_object_number_tape_base_preserves_json_overrides_across_tape_resume_and_empty_object(
+) -> Result<()> {
+    let plan = ContinuationStatePlan {
+        requires_full_state: true,
+        has_route_host: false,
+        keys: Box::new([]),
+        events: Box::new([]),
+    };
+    let num_tape = Arc::new(OwnedJsonTape::parse_str("123").unwrap());
+
+    // start(Tape(123)) -> resume(&json!({})) must transition to {} and report changed=true.
+    let mut empty_case = SessionState::empty();
+    empty_case.init(SessionStateInput::Tape(Arc::clone(&num_tape)), &plan, false)?;
+    let empty_obj = json!({});
+    assert!(empty_case.overlay(SessionStateInput::Borrowed(&empty_obj), &plan, false)?);
+    assert_eq!(empty_case.view().as_state_ref().to_value(), json!({}));
+
+    // End-to-end full-state streaming: start(Tape(123)) -> resume(json({"a":"x"})) -> resume(Tape({"b":"y"}))
+    // must keep "a":"x" instead of clearing overrides when transitioning off a non-object base.
+    let protocol = build_full_state_protocol(
+        concat!(
+            "<html><head></head><body>",
+            r#"<boundary name="b0"><full-island></full-island></boundary>"#,
+            r#"<boundary name="b1"><full-island></full-island></boundary>"#,
+            "</body></html>",
+        ),
+        "<p>{{a}}|{{b}}</p>",
+    );
+    let handler = WebUIHandler::new();
+    let options = RenderOptions::new("index.html", "/");
+    let base_val = json!(123);
+    let patch_a = json!({"a": "x"});
+    let patch_b_val = json!({"b": "y"});
+    let patch_b_tape = Arc::new(OwnedJsonTape::parse_str(r#"{"b":"y"}"#).unwrap());
+
+    let mut value_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&protocol, &options, &mut value_sink)?;
+        let b0 = stream.start(&base_val)?.boundary.unwrap();
+        stream.resume(b0.instance_id, &patch_a, BoundaryMode::Final)?;
+        let b1 = stream.advance()?.boundary.unwrap();
+        stream.resume(b1.instance_id, &patch_b_val, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    let mut tape_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&protocol, &options, &mut tape_sink)?;
+        let b0 = stream.start_tape(num_tape)?.boundary.unwrap();
+        stream.resume(b0.instance_id, &patch_a, BoundaryMode::Final)?;
+        let b1 = stream.advance()?.boundary.unwrap();
+        stream.resume_tape(b1.instance_id, patch_b_tape, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    assert_eq!(tape_sink.0, value_sink.0);
+    assert!(
+        tape_sink.0.contains("<p>x|y</p>"),
+        "prior JSON override 'a' must survive subsequent tape overlay: {}",
+        tape_sink.0
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_scalar_intermediate_event_path_preserves_state_ref_and_tracks_terminal_str_length(
+) -> Result<()> {
+    let entry = concat!(
+        "<html><head></head><body>",
+        r#"<boundary name="b0"><state-island></state-island></boundary>"#,
+        r#"<boundary name="b1"><state-island></state-island></boundary>"#,
+        r#"<boundary name="b2"><state-island></state-island></boundary>"#,
+        "</body></html>",
+    );
+    let protocol = build_event_protocol(
+        entry,
+        r#"<button @click="{open(selection.a.b)}">Go</button>"#,
+    );
+    let handler = WebUIHandler::new();
+    let options = RenderOptions::new("index.html", "/");
+
+    let s0 = json!({"selection": {"a": 42}, "other": 1});
+    let s1 = json!({"selection": {"a": 42}, "other": 2});
+    let s2 = json!({"selection": {"a": false}, "other": 3});
+    let s3 = json!({"selection": {"a": null}, "other": 4});
+
+    let mut value_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&protocol, &options, &mut value_sink)?;
+        let b0 = stream.start(&s0)?.boundary.unwrap();
+        stream.resume(b0.instance_id, &s1, BoundaryMode::Final)?;
+        let b1 = stream.advance()?.boundary.unwrap();
+        stream.resume(b1.instance_id, &s2, BoundaryMode::Final)?;
+        let b2 = stream.advance()?.boundary.unwrap();
+        stream.resume(b2.instance_id, &s3, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    let t0 = Arc::new(OwnedJsonTape::from_string(s0.to_string()).unwrap());
+    let t1 = Arc::new(OwnedJsonTape::from_string(s1.to_string()).unwrap());
+    let t2 = Arc::new(OwnedJsonTape::from_string(s2.to_string()).unwrap());
+    let t3 = Arc::new(OwnedJsonTape::from_string(s3.to_string()).unwrap());
+    let w1 = Arc::downgrade(&t1);
+    let w2 = Arc::downgrade(&t2);
+    let w3 = Arc::downgrade(&t3);
+
+    let mut tape_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&protocol, &options, &mut tape_sink)?;
+        let b0 = stream.start_tape(t0)?.boundary.unwrap();
+        stream.resume_tape(b0.instance_id, t1, BoundaryMode::Final)?;
+        assert!(
+            w1.upgrade().is_none(),
+            "unchanged scalar intermediate must not pin incoming tape"
+        );
+        let b1 = stream.advance()?.boundary.unwrap();
+        stream.resume_tape(b1.instance_id, t2, BoundaryMode::Final)?;
+        assert!(w2.upgrade().is_none());
+        let b2 = stream.advance()?.boundary.unwrap();
+        stream.resume_tape(b2.instance_id, t3, BoundaryMode::Final)?;
+        assert!(w3.upgrade().is_none());
+        assert!(stream.advance()?.done);
+    }
+
+    assert_eq!(tape_sink.0, value_sink.0);
+    assert!(
+        tape_sink.0.contains(r#""stateRef":0"#) && tape_sink.0.contains(r#""stateRef":1"#),
+        "subsequent boundaries with non-container scalar intermediates must chain stateRef without re-emitting state: {}",
+        tape_sink.0
+    );
+    assert_eq!(
+        tape_sink.0.matches(r#""state":"#).count(),
+        1,
+        "only the first boundary should emit inline state: {}",
+        tape_sink.0
+    );
+
+    // Terminal `.length` on a String scalar MUST detect length changes rather than treating
+    // the string as an unreadable intermediate scalar.
+    let len_protocol = build_event_protocol(
+        concat!(
+            "<html><head></head><body>",
+            r#"<boundary name="b0"><state-island></state-island></boundary>"#,
+            r#"<boundary name="b1"><state-island></state-island></boundary>"#,
+            "</body></html>",
+        ),
+        r#"<button @click="{open(selection.a.length)}">Go</button>"#,
+    );
+    let len0 = json!({"selection": {"a": "abc"}});
+    let len1 = json!({"selection": {"a": "abcd"}});
+
+    let mut len_val_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&len_protocol, &options, &mut len_val_sink)?;
+        let b0 = stream.start(&len0)?.boundary.unwrap();
+        stream.resume(b0.instance_id, &len0, BoundaryMode::Final)?;
+        let b1 = stream.advance()?.boundary.unwrap();
+        stream.resume(b1.instance_id, &len1, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    let lt0 = Arc::new(OwnedJsonTape::from_string(len0.to_string()).unwrap());
+    let lt1 = Arc::new(OwnedJsonTape::from_string(len1.to_string()).unwrap());
+    let mut len_tape_sink = StringSink::default();
+    {
+        let mut stream = handler.stream_response(&len_protocol, &options, &mut len_tape_sink)?;
+        let b0 = stream.start_tape(Arc::clone(&lt0))?.boundary.unwrap();
+        stream.resume_tape(b0.instance_id, lt0, BoundaryMode::Final)?;
+        let b1 = stream.advance()?.boundary.unwrap();
+        stream.resume_tape(b1.instance_id, lt1, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
+    }
+
+    assert_eq!(len_tape_sink.0, len_val_sink.0);
+    assert!(
+        !len_tape_sink.0.contains(r#""stateRef":0"#),
+        "changed terminal .length string must emit fresh state rather than stateRef=0: {}",
+        len_tape_sink.0
+    );
+    Ok(())
+}
+
+#[test]
+fn overlay_selected_tape_projects_narrow_event_roots_and_avoids_multi_resume_pinning() -> Result<()>
+{
+    let mut entry = String::from("<html><head></head><body>");
+    for i in 0..32 {
+        entry.push_str(&format!(
+            r#"<boundary name="b{i}"><state-island></state-island></boundary>"#
+        ));
+    }
+    entry.push_str("</body></html>");
+
+    let protocol = build_event_protocol(
+        &entry,
+        r#"<p>{{shown}}</p><button @click="{open(selection.id)}">Go</button>"#,
+    );
+    let handler = WebUIHandler::new();
+    let options = RenderOptions::new("index.html", "/");
+    let big_sibling = "u".repeat(8 * 1024);
+
+    let initial = json!({
+        "shown": "init",
+        "selection": { "id": 0, "unreadSibling": big_sibling },
+        "extraKey": "drop-me"
+    });
+    let base_tape = Arc::new(OwnedJsonTape::from_string(initial.to_string()).unwrap());
+
+    let mut sink = StringSink::default();
+    let mut stream = handler.stream_response(&protocol, &options, &mut sink)?;
+    let mut next_boundary = stream.start_tape(base_tape)?.boundary;
+    let mut weak_resumes = Vec::new();
+
+    for i in 0..32 {
+        let b = next_boundary.take().unwrap();
+        let payload = json!({
+            "shown": format!("step-{i}"),
+            "selection": { "id": i + 1, "unreadSibling": format!("secret-{i}-{big_sibling}") },
+            format!("unused_{i}"): "x".repeat(4096),
+        });
+        let resume_tape = Arc::new(OwnedJsonTape::from_string(payload.to_string()).unwrap());
+        weak_resumes.push(Arc::downgrade(&resume_tape));
+        stream.resume_tape(b.instance_id, resume_tape, BoundaryMode::Final)?;
+        let status = stream.advance()?;
+        next_boundary = status.boundary;
+        if i == 31 {
+            assert!(status.done);
+        }
+    }
+
+    for (i, weak) in weak_resumes.iter().enumerate() {
+        assert!(
+            weak.upgrade().is_none(),
+            "resume tape #{i} must not remain pinned after narrow projection"
+        );
+    }
+    assert!(sink.0.contains("<p>step-31</p>"));
+    assert!(!sink.0.contains("unreadSibling"));
+    assert!(!sink.0.contains("secret-"));
+    Ok(())
+}
+
 #[test]
 fn streaming_session_releases_frozen_state_on_done_and_error() -> Result<()> {
     let protocol = build_streaming_protocol(concat!(
@@ -821,16 +1185,24 @@ fn streaming_session_releases_frozen_state_on_done_and_error() -> Result<()> {
     );
     drop(stream);
 
-    // Release on failure while session is still alive.
-    let mut fail_sink = StringSink::default();
+    // Release on terminal failure while session is still alive.
+    let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut fail_sink = FailingSink {
+        fail_on_write: Arc::clone(&fail_flag),
+        output: String::new(),
+    };
     let mut fail_stream = handler.stream_response(&protocol, &options, &mut fail_sink)?;
-    let _b = fail_stream.start_tape(Arc::clone(&tape))?.boundary.unwrap();
+    let b = fail_stream.start_tape(Arc::clone(&tape))?.boundary.unwrap();
     assert!(Arc::strong_count(&tape) >= 2);
-    // Calling resume with an invalid instance ID fails the session.
-    let err =
-        fail_stream.resume_current(crate::BoundaryInstanceId::from_raw(99), BoundaryMode::Final);
+    // Simulate a transport write error mid-resume (terminal error sets `failed = true`).
+    fail_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = fail_stream.resume_current(b.instance_id, BoundaryMode::Final);
     assert!(err.is_err());
+    assert_eq!(
+        Arc::strong_count(&tape),
+        1,
+        "failed session must release its retained base tape before drop"
+    );
     drop(fail_stream);
-    assert_eq!(Arc::strong_count(&tape), 1);
     Ok(())
 }
