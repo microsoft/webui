@@ -113,6 +113,7 @@ Future<void> main() async {
   final serverDone = Completer<void>();
 
   Future<void> handleRequest(HttpRequest request) async {
+    var responseCommitted = false;
     try {
       final htmlBytes = renderer.renderBytes(
         RenderState.fromMap({
@@ -124,19 +125,20 @@ Future<void> main() async {
       request.response
         ..statusCode = HttpStatus.ok
         ..headers.contentType = ContentType.html
-        ..contentLength = htmlBytes.length
-        ..add(htmlBytes);
-    } on WebUIException catch (error) {
-      stderr.writeln(error);
-      try {
-        request.response
-          ..statusCode = HttpStatus.internalServerError
-          ..write('Internal Server Error');
-      } on Object {
-        // Headers were already committed or the client disconnected.
-      }
+        ..contentLength = htmlBytes.length;
+      responseCommitted = true;
+      request.response.add(htmlBytes);
     } catch (error) {
       stderr.writeln(error);
+      if (!responseCommitted) {
+        try {
+          request.response
+            ..statusCode = HttpStatus.internalServerError
+            ..write('Internal Server Error');
+        } on Object {
+          // Headers were already committed or the client disconnected.
+        }
+      }
     } finally {
       try {
         await request.response.close();

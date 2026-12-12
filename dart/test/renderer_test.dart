@@ -2,14 +2,18 @@
 // Licensed under the MIT license.
 
 import 'dart:convert';
-import 'dart:ffi' show nullptr;
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart' as ffi;
 import 'package:microsoft_webui/microsoft_webui.dart';
 import 'package:microsoft_webui/src/ffi/staging.dart'
-    show validateNoInteriorNulBytes;
+    show
+        copyNulTerminatedBytes,
+        decodeNulTerminatedUtf8,
+        validateNoInteriorNulBytes;
 import 'package:microsoft_webui/src/renderer.dart'
     show debugRendererScratchBuffer;
 import 'package:test/test.dart';
@@ -728,6 +732,38 @@ void main() {
       expect(out, contains('<title>Immutable</title>'));
       expect(utf8Input, equals(snapshot));
     });
+
+    test(
+      'decodes short and unaligned NUL-terminated native strings accurately',
+      () {
+        for (final length in <int>[0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 33]) {
+          final block = ffi.malloc<Uint8>(length + 16);
+          try {
+            for (var i = 0; i < length + 16; i++) {
+              block[i] = 0xFF;
+            }
+            for (var offset = 0; offset < 8; offset++) {
+              final slice = block + offset;
+              final expectedBytes = Uint8List.fromList(
+                List<int>.generate(length, (index) => 0x41 + (index % 26)),
+              );
+              for (var i = 0; i < length; i++) {
+                slice[i] = expectedBytes[i];
+              }
+              slice[length] = 0;
+              final charPtr = slice.cast<Char>();
+              expect(copyNulTerminatedBytes(charPtr), equals(expectedBytes));
+              expect(
+                decodeNulTerminatedUtf8(charPtr),
+                equals(utf8.decode(expectedBytes)),
+              );
+            }
+          } finally {
+            ffi.malloc.free(block);
+          }
+        }
+      },
+    );
 
     test(
       'sustains JIT optimization across _Uint8List, sublistView, and fromMap',

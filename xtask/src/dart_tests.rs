@@ -5,7 +5,7 @@ use crate::native_sdk_test_support::{
     build_native_test_artifacts, checked, stage_and_verify_standalone_sdk, BuiltNativeTestArtifacts,
 };
 use crate::util::build_command;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -337,14 +337,19 @@ fn locate_dart_executable() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         let path_var = std::env::var_os("PATH")?;
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("dart");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        None
+        locate_executable_in_path("dart", &path_var)
     }
+}
+
+#[cfg(any(not(windows), test))]
+fn locate_executable_in_path(executable: &str, path_var: &OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(executable);
+        if candidate.is_file() {
+            return std::path::absolute(&candidate).ok();
+        }
+    }
+    None
 }
 
 fn stage_isolated_dart_shim(bin_dir: &Path) -> Result<(PathBuf, OsString), String> {
@@ -640,5 +645,70 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn relative_path_entry_resolves_to_absolute_executable_path() -> Result<(), String> {
+        const CHILD: &str = "WEBUI_TEST_RELATIVE_DART_PATH";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let rel_bin = temp.path().join("rel-tools").join("bin");
+            fs::create_dir_all(&rel_bin).map_err(|error| error.to_string())?;
+            let fake_dart = rel_bin.join(if cfg!(windows) { "dart.exe" } else { "dart" });
+            fs::write(&fake_dart, b"#!/bin/sh\nexit 0\n").map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&fake_dart, fs::Permissions::from_mode(0o755))
+                    .map_err(|error| error.to_string())?;
+            }
+
+            let output = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+                .args([
+                    "--exact",
+                    "dart_tests::tests::relative_path_entry_resolves_to_absolute_executable_path",
+                    "--nocapture",
+                ])
+                .current_dir(temp.path())
+                .env(CHILD, "1")
+                .env("PATH", "rel-tools/bin")
+                .output()
+                .map_err(|error| error.to_string())?;
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let exe_name = if cfg!(windows) { "dart.exe" } else { "dart" };
+        let resolved = locate_executable_in_path(exe_name, OsStr::new("rel-tools/bin"))
+            .ok_or("expected relative PATH entry to resolve fake dart executable")?;
+        assert!(
+            resolved.is_absolute(),
+            "resolved executable path must be absolute, got {}",
+            resolved.display()
+        );
+        assert!(resolved.is_file());
+
+        let shim_temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let (shim_path, _) = stage_isolated_dart_shim(&shim_temp.path().join("bin"))?;
+        assert!(
+            shim_path.is_file(),
+            "isolated shim must resolve to an existing file (not a broken relative symlink): {}",
+            shim_path.display()
+        );
+        #[cfg(unix)]
+        {
+            let link_target = fs::read_link(&shim_path).map_err(|error| error.to_string())?;
+            assert!(
+                link_target.is_absolute(),
+                "Unix shim symlink target must be absolute, got {}",
+                link_target.display()
+            );
+        }
+        Ok(())
     }
 }
