@@ -209,6 +209,29 @@ fn preserves_shadowed_absent_host_attributes_parity() {
     assert!(inlined_body.contains(">Docs</a>"));
 }
 
+fn extract_stylesheet_hrefs(html_region: &str) -> Vec<String> {
+    let mut hrefs = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = html_region[cursor..].find("<link") {
+        let start = cursor + rel;
+        let Some(end_rel) = html_region[start..].find('>') else {
+            break;
+        };
+        let tag = &html_region[start..=start + end_rel];
+        cursor = start + end_rel + 1;
+        if !tag.contains(r#"rel="stylesheet""#) {
+            continue;
+        }
+        if let Some(href_pos) = tag.find(r#"href=""#) {
+            let value_start = href_pos + r#"href=""#.len();
+            if let Some(value_end) = tag[value_start..].find('"') {
+                hrefs.push(tag[value_start..value_start + value_end].to_string());
+            }
+        }
+    }
+    hrefs
+}
+
 #[test]
 fn delivers_inlined_leaf_css_across_all_strategies_for_light_and_shadow_parents() {
     for parent_is_shadow in [false, true] {
@@ -281,11 +304,57 @@ fn delivers_inlined_leaf_css_across_all_strategies_for_light_and_shadow_parents(
                 assert!(html.contains(r#"<styled-leaf label="Hello"><span class="leaf-label">Hello</span></styled-leaf>"#));
                 match css {
                     CssStrategy::Link => {
+                        let applying_region = if parent_is_shadow {
+                            let start = html
+                                .find(r#"<template shadowrootmode="open">"#)
+                                .expect("shadow root template must exist");
+                            let end = html[start..]
+                                .find("</template>")
+                                .expect("shadow root closing tag must exist")
+                                + start;
+                            &html[start..end]
+                        } else {
+                            let start = html.find("<head>").expect("document <head> must exist");
+                            let end = html[start..]
+                                .find("</head>")
+                                .expect("document </head> must exist")
+                                + start;
+                            &html[start..end]
+                        };
+                        let linked_hrefs = extract_stylesheet_hrefs(applying_region);
                         assert!(
-                            html.contains("styled-leaf") || css_bundle,
-                            "Link stylesheet must be emitted"
+                            !linked_hrefs.is_empty(),
+                            "expected applying rel=\"stylesheet\" link (shadow={parent_is_shadow}, bundle={css_bundle}): {applying_region}"
                         );
-                        assert!(!built.css_files.is_empty());
+                        let css_by_name: HashMap<&str, &str> = built
+                            .css_files
+                            .iter()
+                            .map(|(name, content)| (name.as_str(), content.as_str()))
+                            .collect();
+                        let combined_linked_css: String = linked_hrefs
+                            .iter()
+                            .map(|href| {
+                                let filename =
+                                    href.trim_start_matches("./").trim_start_matches('/');
+                                *css_by_name.get(filename).unwrap_or_else(|| {
+                                    panic!(
+                                        "linked stylesheet '{href}' missing from built.css_files: {:?}",
+                                        css_by_name.keys().collect::<Vec<_>>()
+                                    )
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let parent_pos = combined_linked_css
+                            .find("section { display: block; }")
+                            .expect("applying linked CSS must include parent rule");
+                        let leaf_pos = combined_linked_css
+                            .find("@scope (styled-leaf)")
+                            .expect("applying linked CSS must include inlined leaf rule");
+                        assert!(
+                            parent_pos < leaf_pos,
+                            "parent rule must precede inlined leaf rule in linked cascade order"
+                        );
                     }
                     CssStrategy::Style => {
                         assert!(html.contains("@scope (styled-leaf)"));
