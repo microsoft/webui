@@ -431,24 +431,15 @@ function notifyCommit(mark: string, sequence: number, kind: string): void {
 }
 
 function scheduleTerminalValidation(): void {
-  if (
-    pendingTerminalSequence === null ||
-    terminalValidationScheduled ||
-    slicedDrainActive
-  ) {
-    return;
-  }
+  if (pendingTerminalSequence === null || terminalValidationScheduled || slicedDrainActive) return;
   terminalValidationScheduled = true;
   const generation = coordinatorGeneration;
   queueMicrotask(() => {
     if (generation !== coordinatorGeneration) return;
     terminalValidationScheduled = false;
     if (pendingTerminalSequence === null) return;
-    if (pumpScheduled || queueHead < queue.length) {
-      scheduleTerminalValidation();
-      return;
-    }
-    settlePendingTerminal(!halted);
+    if (pumpScheduled || queueHead < queue.length) scheduleTerminalValidation();
+    else settlePendingTerminal(!halted);
   });
 }
 

@@ -161,8 +161,7 @@ function abandonOpenSpans(): void {
     safeRemove(span.start);
   }
   openSpans.clear();
-  hostScratch.length = idScratch.length = 0;
-  nextExpectedSpanInstanceId = 0;
+  hostScratch.length = idScratch.length = nextExpectedSpanInstanceId = 0;
 }
 
 /**

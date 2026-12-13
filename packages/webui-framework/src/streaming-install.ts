@@ -44,7 +44,6 @@ function watchNonDpuPatches(): void {
       const b = document.body;
       if (!b) return;
       onBody = true;
-      stop();
       hit = hasPatch(b.children);
       if (!hit) observe(b);
     }
