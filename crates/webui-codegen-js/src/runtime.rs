@@ -1,0 +1,1424 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Minimal, dead-code-eliminated JS runtime helpers emitted into the AOT ESM module.
+
+use crate::analyze::AnalyzedProtocol;
+
+/// Emit only the runtime helpers required by `analyzed`.
+pub(crate) fn emit_runtime(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    emit_core_helpers(out, analyzed);
+    if analyzed.flags.has_predicates {
+        emit_predicate_helpers(out);
+    }
+    emit_inventory_and_base_helpers(out);
+    emit_style_helpers(out, analyzed);
+    if analyzed.flags.has_routes {
+        emit_route_helpers(out);
+    }
+    if analyzed.flags.has_hydration_reads {
+        emit_hydration_read_helpers(out);
+    }
+    if analyzed.flags.has_virtual {
+        emit_virtual_ssr_helpers(out);
+    }
+    emit_bootstrap_helpers(out, analyzed);
+}
+
+fn emit_core_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    out.push_str(
+        r#"const _h = Object.hasOwn;
+const _ABS = Symbol();
+let _lv;
+const _B = typeof Buffer === "function" && typeof Bun === "undefined" ? Buffer : null;
+const _te = _B ? null : new TextEncoder();
+let _td = null;
+function _enc(s) { return _B ? _B.from(s) : _te.encode(s); }
+function _parseState(v) {
+  if (typeof v === "object" && v !== null && !(v instanceof Uint8Array)) return v;
+  if (typeof v === "string") return JSON.parse(v);
+  if (v instanceof Uint8Array) {
+    if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
+    return JSON.parse(_td.decode(v));
+  }
+  return v;
+}
+function _isObj(v) { return v !== null && typeof v === "object" && !Array.isArray(v); }
+function _e(s) {
+  const n = s.length;
+  let i = 0;
+  for (; i < n; i++) {
+    const d = (s.charCodeAt(i) - 34) >>> 0;
+    if (d < 29 && ((0x14002031 >>> d) & 1)) break;
+  }
+  if (i === n) return s;
+  let out = i > 0 ? s.slice(0, i) : "";
+  let last = i;
+  for (; i < n; i++) {
+    const c = s.charCodeAt(i);
+    let rep;
+    if (c === 38) rep = "&amp;";
+    else if (c === 60) rep = "&lt;";
+    else if (c === 62) rep = "&gt;";
+    else if (c === 34) rep = "&quot;";
+    else if (c === 39) rep = "&#x27;";
+    else if (c === 47) rep = "&#x2F;";
+    else continue;
+    if (i > last) out += s.slice(last, i);
+    out += rep;
+    last = i + 1;
+  }
+  return last < n ? out + s.slice(last) : out;
+}
+"#,
+    );
+
+    if analyzed.flags.has_value_attr {
+        out.push_str(
+            r#"function _ev(s) {
+  if (s.indexOf("\r") === -1) return _e(s);
+  const n = s.length;
+  let out = "", last = 0;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    let rep;
+    if (c === 13) rep = "&#13;";
+    else if (c === 38) rep = "&amp;";
+    else if (c === 60) rep = "&lt;";
+    else if (c === 62) rep = "&gt;";
+    else if (c === 34) rep = "&quot;";
+    else if (c === 39) rep = "&#x27;";
+    else if (c === 47) rep = "&#x2F;";
+    else continue;
+    if (i > last) out += s.slice(last, i);
+    out += rep;
+    last = i + 1;
+  }
+  return last < n ? out + s.slice(last) : out;
+}
+function _dav(v) {
+  if (v === undefined || v === null) return "";
+  const t = typeof v;
+  if (t === "string") return ' value="' + _ev(v) + '"';
+  if (t === "number" || t === "boolean") return ' value="' + v + '"';
+  return ' value="' + _e(JSON.stringify(v)) + '"';
+}
+"#,
+        );
+    }
+
+    if analyzed.flags.has_string_length {
+        out.push_str(
+            r#"function _slen(s) {
+  const n = s.length;
+  let b = n;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0x80) {
+      if (c < 0x800) b += 1;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < n) {
+        const c2 = s.charCodeAt(i + 1);
+        if (c2 >= 0xdc00 && c2 <= 0xdfff) { b += 2; i++; } else b += 2;
+      } else b += 2;
+    }
+  }
+  return b;
+}
+"#,
+        );
+    }
+
+    let slen_expr = if analyzed.flags.has_string_length {
+        "_slen(cur)"
+    } else {
+        "cur.length"
+    };
+
+    out.push_str(
+        r#"function _et(v) {
+  if (v === undefined) return "";
+  const t = typeof v;
+  if (t === "string") return _e(v);
+  if (t === "number" || t === "boolean") return "" + v;
+  if (v === null) return "null";
+  return _e(JSON.stringify(v));
+}
+function _rt(v) {
+  if (v === undefined) return "";
+  const t = typeof v;
+  if (t === "string") return v;
+  if (t === "number" || t === "boolean") return "" + v;
+  if (v === null) return "null";
+  return JSON.stringify(v);
+}
+function _a(pre, v) {
+  if (v === undefined || v === null) return "";
+  const t = typeof v;
+  if (t === "string") return pre + _e(v) + '"';
+  if (t === "number" || t === "boolean") return pre + v + '"';
+  return pre + _e(JSON.stringify(v)) + '"';
+}
+function _tr(v) {
+  if (!v) return false;
+  if (typeof v === "object") {
+    if (Array.isArray(v)) return v.length > 0;
+    return Object.keys(v).length > 0;
+  }
+  return true;
+}
+function _sj(s) { return s.indexOf("</") === -1 ? s : s.replaceAll("</", "<\\/"); }
+function _jstr(v) { return _sj(JSON.stringify(v)); }
+"#,
+    );
+
+    out.push_str("function _g1(cur, k) {\n");
+    out.push_str("  if (cur === null || cur === undefined) return undefined;\n");
+    out.push_str("  const t = typeof cur;\n");
+    out.push_str("  if (t === \"object\") {\n");
+    out.push_str("    if (Array.isArray(cur)) return k === \"length\" ? cur.length : undefined;\n");
+    out.push_str("    return _h(cur, k) ? cur[k] : undefined;\n");
+    out.push_str("  }\n");
+    out.push_str("  if (t === \"string\" && k === \"length\") return ");
+    out.push_str(slen_expr);
+    out.push_str(";\n  return undefined;\n}\n");
+
+    out.push_str(
+        r#"function _g2(root, k1, k2) {
+  if (root === null || typeof root !== "object" || Array.isArray(root) || !_h(root, k1)) return undefined;
+  const c = root[k1];
+  if (c === null || typeof c !== "object" || Array.isArray(c) || !_h(c, k2)) return undefined;
+  return c[k2];
+}
+"#,
+    );
+
+    out.push_str("function _gp(cur, keys) {\n");
+    out.push_str("  for (let i = 0; i < keys.length; i++) {\n");
+    out.push_str("    if (cur === null || cur === undefined) return undefined;\n");
+    out.push_str("    const k = keys[i], t = typeof cur;\n");
+    out.push_str("    if (t === \"object\") {\n");
+    out.push_str(
+        "      if (Array.isArray(cur)) return k === \"length\" ? cur.length : undefined;\n",
+    );
+    out.push_str("      if (!_h(cur, k)) return undefined;\n");
+    out.push_str("      cur = cur[k];\n");
+    out.push_str("    } else if (t === \"string\" && k === \"length\") {\n");
+    out.push_str("      return ");
+    out.push_str(slen_expr);
+    out.push_str(";\n    } else return undefined;\n  }\n  return cur;\n}\n");
+
+    out.push_str(
+        r#"function _gp2(root, k1, rest) {
+  const v = _g1(root, k1);
+  if (v === undefined) return undefined;
+  return rest === null ? v : _gp(v, rest);
+}
+function _gl(val, rest, s, first) {
+  const v = _gp(val, rest);
+  return v !== undefined ? v : _gp2(s, first, rest);
+}
+function _rl1(loc, s, k) {
+  if (loc !== null && _h(loc, k)) {
+    const v = loc[k];
+    return v === _ABS ? undefined : v;
+  }
+  return _g1(s, k);
+}
+function _rlp(loc, s, k, rest) {
+  if (loc !== null && _h(loc, k)) {
+    const v = loc[k];
+    if (v === _ABS) return undefined;
+    const r = _gp(v, rest);
+    if (r !== undefined) return r;
+    return _gp2(s, k, rest);
+  }
+  return _gp2(s, k, rest);
+}
+function _rlo(loc, loopVal, s, k, rest) {
+  if (loc !== null && _h(loc, k)) {
+    const v = loc[k];
+    if (v === _ABS) return undefined;
+    if (rest === null) return v;
+    const r = _gp(v, rest);
+    return r !== undefined ? r : _gp2(s, k, rest);
+  }
+  if (rest === null) return loopVal;
+  const r = _gp(loopVal, rest);
+  return r !== undefined ? r : _gp2(s, k, rest);
+}
+function _res(loc, lp, s, first, rest) {
+  if (lp !== null && lp.n === first) {
+    if (rest === null) return lp.v;
+    const r = _gp(lp.v, rest);
+    return r !== undefined ? r : _gp2(s, first, rest);
+  }
+  if (loc !== null && _h(loc, first)) {
+    const v = loc[first];
+    if (v === _ABS) return undefined;
+    if (rest === null) return v;
+    const r = _gp(v, rest);
+    return r !== undefined ? r : _gp2(s, first, rest);
+  }
+  for (let cur = lp; cur !== null; cur = cur.p) {
+    if (cur.n === first) {
+      if (rest === null) return cur.v;
+      const r = _gp(cur.v, rest);
+      return r !== undefined ? r : _gp2(s, first, rest);
+    }
+  }
+  return _gp2(s, first, rest);
+}
+function _arr(v, name) {
+  if (v === undefined) return null;
+  if (!Array.isArray(v)) throw new Error("Type error: Collection '" + name + "' is not an array");
+  return v;
+}
+"#,
+    );
+}
+
+fn emit_predicate_helpers(out: &mut String) {
+    out.push_str(
+        r#"let _ct = 0;
+function _cnot(v) { return v === -1 ? -1 : (v === 1 ? 0 : 1); }
+function _eq(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  const st = [a, b];
+  while (st.length > 0) {
+    const y = st.pop(), x = st.pop();
+    if (x === y) continue;
+    if (x === null || y === null || typeof x !== "object" || typeof y !== "object") return false;
+    const xa = Array.isArray(x), ya = Array.isArray(y);
+    if (xa !== ya) return false;
+    if (xa) {
+      if (x.length !== y.length) return false;
+      for (let i = 0; i < x.length; i++) { st.push(x[i], y[i]); }
+    } else {
+      const xk = Object.keys(x), yk = Object.keys(y);
+      if (xk.length !== yk.length) return false;
+      for (let i = 0; i < xk.length; i++) {
+        const k = xk[i];
+        if (!_h(y, k)) return false;
+        st.push(x[k], y[k]);
+      }
+    }
+  }
+  return true;
+}
+function _num(v) {
+  const t = typeof v;
+  if (t === "number") return v;
+  if (t === "boolean") return v ? 1 : 0;
+  if (t === "string") {
+    if (v.length === 0 || v.trim() !== v) throw new Error("Evaluation error: Cannot convert string to number: " + v);
+    const n = Number(v);
+    if (Number.isNaN(n)) throw new Error("Evaluation error: Cannot convert string to number: " + v);
+    return n;
+  }
+  throw new Error("Evaluation error: Cannot convert to number");
+}
+function _cmp(l, op, r) {
+  if (l === undefined || r === undefined) return false;
+  if (op === 0) return _eq(l, r);
+  if (op === 1) return !_eq(l, r);
+  const ln = _num(l), rn = _num(r);
+  if (op === 2) return ln > rn;
+  if (op === 3) return ln < rn;
+  if (op === 4) return ln >= rn;
+  return ln <= rn;
+}
+function _cmp3(l, op, r) {
+  if (l === undefined || r === undefined) return -1;
+  return _cmp(l, op, r) ? 1 : 0;
+}
+"#,
+    );
+}
+
+fn emit_inventory_and_base_helpers(out: &mut String) {
+    out.push_str(
+        r#"const _HEX = "0123456789abcdef";
+function _setBit(arr, idx) {
+  const b = idx >> 3;
+  while (arr.length <= b) arr.push(0);
+  arr[b] |= 1 << (idx & 7);
+}
+function _hasBit(arr, idx) {
+  const b = idx >> 3;
+  return b < arr.length && (arr[b] & (1 << (idx & 7))) !== 0;
+}
+function _encInv(arr) {
+  let s = "";
+  for (let i = 0; i < arr.length; i++) {
+    const b = arr[i];
+    s += _HEX[b >> 4] + _HEX[b & 15];
+  }
+  return s;
+}
+function _hexVal(c) {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 97 && c <= 102) return c - 87;
+  if (c >= 65 && c <= 70) return c - 55;
+  return -1;
+}
+function _parseInv(hex) {
+  if (!hex) return [];
+  if ((hex.length & 1) !== 0) throw new Error("Protocol validation error: inventory hex has odd length: " + hex.length);
+  const out = new Array(hex.length >> 1);
+  for (let i = 0, j = 0; i < hex.length; i += 2, j++) {
+    const hi = _hexVal(hex.charCodeAt(i)), lo = _hexVal(hex.charCodeAt(i + 1));
+    if (hi < 0 || lo < 0) throw new Error("Protocol validation error: invalid hex digit in inventory");
+    out[j] = (hi << 4) | lo;
+  }
+  return out;
+}
+function _isBaseRel(href) {
+  if (href.startsWith("/")) return false;
+  for (let i = 0; i < href.length; i++) {
+    const c = href.charCodeAt(i);
+    if (c === 47) return true;
+    if (c === 58) return false;
+  }
+  return true;
+}
+function _isWsOrCtrl(c) {
+  return c <= 32 || (c >= 127 && c <= 160) || c === 0x1680 || (c >= 0x2000 && c <= 0x200a)
+    || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+function _valBase(base) {
+  if (base.length === 0) throw new Error("invalid state JSON: `$webui.assetBase`: invalid asset base \"\": it is empty");
+  for (let i = 0; i < base.length; i++) {
+    const c = base.charCodeAt(i);
+    if (_isWsOrCtrl(c) || c === 34 || c === 39 || c === 60 || c === 62 || c === 92) {
+      throw new Error("invalid state JSON: `$webui.assetBase`: unsafe character");
+    }
+    if (c === 63 || c === 35) throw new Error("invalid state JSON: `$webui.assetBase`: query or fragment not allowed");
+  }
+  let colon = -1, slash = -1;
+  for (let i = 0; i < base.length; i++) {
+    const c = base.charCodeAt(i);
+    if (c === 58) { colon = i; break; }
+    if (c === 47) { slash = i; break; }
+  }
+  if (colon !== -1) {
+    const sch = base.slice(0, colon).toLowerCase();
+    const rest = base.slice(colon + 1);
+    if ((sch !== "http" && sch !== "https") || !rest.startsWith("//") || rest.length <= 2 || rest[2] === "/") {
+      throw new Error("invalid state JSON: `$webui.assetBase`: unsupported URL");
+    }
+  } else if (base.startsWith("//")) {
+    throw new Error("invalid state JSON: `$webui.assetBase`: unsupported URL");
+  }
+  if (!base.endsWith("/")) throw new Error("invalid state JSON: `$webui.assetBase`: must end with '/'");
+}
+function _resolveInject(s) {
+  if (!_isObj(s) || !_h(s, "$webui")) return { he: null, bs: null, be: null, ab: null };
+  const w = s["$webui"];
+  if (!_isObj(w)) return { he: null, bs: null, be: null, ab: null };
+  let ab = null;
+  if (_h(w, "assetBase") && w.assetBase !== null && w.assetBase !== undefined) {
+    if (typeof w.assetBase !== "string") throw new Error("invalid state JSON: `$webui.assetBase` must be a string");
+    _valBase(w.assetBase);
+    ab = w.assetBase;
+  }
+  return {
+    he: _h(w, "headEnd") && typeof w.headEnd === "string" && w.headEnd.length > 0 ? w.headEnd : null,
+    bs: _h(w, "bodyStart") && typeof w.bodyStart === "string" && w.bodyStart.length > 0 ? w.bodyStart : null,
+    be: _h(w, "bodyEnd") && typeof w.bodyEnd === "string" && w.bodyEnd.length > 0 ? w.bodyEnd : null,
+    ab,
+  };
+}
+function _effBase(inj) { return inj.ab !== null ? inj.ab : (_DEF_BASE || null); }
+function _assetHref(base, href) {
+  return base !== null && _isBaseRel(href) ? _e(base) + _e(href) : _e(href);
+}
+"#,
+    );
+}
+
+fn emit_style_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    out.push_str(
+        r#"function _emitCssModule(ctx, tag) {
+  if (_CSS_STRAT !== 2) return "";
+  const c = _COMP[tag];
+  if (!c || !c.muri) return "";
+  const idx = _CIDX[tag];
+  if (ctx.str && idx !== undefined && _hasBit(ctx.str.sentTmpl, idx)) return "";
+  if (idx !== undefined && _hasBit(ctx.rc, idx)) return "";
+  let t = '<script type="importmap"';
+  if (ctx.nonce !== null) t += ' nonce="' + ctx.nonce + '"';
+  t += ' data-webui-resource="' + _e(tag) + '">{"imports":{' + JSON.stringify(tag) + ":" + JSON.stringify(c.muri) + "}}</script>";
+  return t;
+}
+function _emitBatchImportmap(modules, nonce) {
+  if (modules.length === 0) return "";
+  let body = '{"imports":{';
+  for (let i = 0; i < modules.length; i++) {
+    if (i > 0) body += ",";
+    body += JSON.stringify(modules[i][0]) + ":" + JSON.stringify(modules[i][1]);
+  }
+  body += "}}";
+  let t = '<script type="importmap"';
+  if (nonce !== null) t += ' nonce="' + nonce + '"';
+  return t + ">" + body + "</script>";
+}
+function _closureUnits(closure) {
+  const out = [];
+  if (_CHUNKS.length === 0) {
+    for (let i = 0; i < closure.t.length; i++) {
+      const tag = closure.t[i];
+      const c = _COMP[tag];
+      const res = _CSS_STRAT === 0 ? (c ? c.href : "") : (c ? c.css : "");
+      out.push({ name: tag, res, rawCss: c ? c.rcss : "", chunk: -1, esc: c ? c.cesc : false, inelig: c ? c.inelig : false });
+    }
+    return out;
+  }
+  if (closure.c.length > 0) {
+    for (let i = 0; i < closure.c.length; i++) {
+      const ci = closure.c[i], ch = _CHUNKS[ci];
+      out.push({ name: ch.n, res: _CSS_STRAT === 0 ? ch.href : ch.css, rawCss: ch.rcss, chunk: ci, esc: ch.cesc, inelig: ch.inelig });
+    }
+    return out;
+  }
+  for (let i = 0; i < closure.t.length; i++) {
+    const tag = closure.t[i], ci = _CHUNK_IDX[tag];
+    if (ci !== undefined) {
+      const ch = _CHUNKS[ci];
+      out.push({ name: ch.n, res: _CSS_STRAT === 0 ? ch.href : ch.css, rawCss: ch.rcss, chunk: ci, esc: ch.cesc, inelig: ch.inelig });
+    } else {
+      const c = _COMP[tag];
+      out.push({ name: tag, res: _CSS_STRAT === 0 ? (c ? c.href : "") : (c ? c.css : ""), rawCss: c ? c.rcss : "", chunk: -1, esc: c ? c.cesc : false, inelig: c ? c.inelig : false });
+    }
+  }
+  return out;
+}
+function _emitStyleClosure(ctx, root, install) {
+  if (!_HAS_CLOSURES) return "";
+  const closure = _CLOSURES[root];
+  if (!closure) return "";
+  const isDoc = ctx.ssr.length === 0;
+  let shadowStatic = null;
+  if (install !== 0 && !isDoc) {
+    const sr = ctx.ssr[ctx.ssr.length - 1];
+    shadowStatic = _CLOSURES[sr.tag];
+  }
+  const units = _closureUnits(closure);
+  const emitted = new Set();
+  const ab = ctx.ab;
+  let res = "";
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (emitted.has(u.name)) continue;
+    emitted.add(u.name);
+    if (isDoc) {
+      if (ctx.dsr.has(u.name)) continue;
+      ctx.dsr.add(u.name);
+    }
+    if (shadowStatic !== null) {
+      const sr = ctx.ssr[ctx.ssr.length - 1];
+      if (u.chunk >= 0) {
+        if (shadowStatic.c.includes(u.chunk)) continue;
+        if (sr.routed.includes(u.chunk)) continue;
+        sr.routed.push(u.chunk);
+      } else {
+        if (shadowStatic.t.includes(u.name)) continue;
+        const ci = _CIDX[u.name];
+        if (sr.routed.includes(ci)) continue;
+        sr.routed.push(ci);
+      }
+    }
+    if (_CSS_STRAT === 0) {
+      let s = '<link rel="stylesheet" href="' + _assetHref(ab, u.res) + '" data-webui-resource="' + _e(u.name) + '" data-webui-strategy="link"';
+      if (install === 2) s += " data-webui-lazy-style";
+      res += s + ">";
+    } else {
+      let s = "<style";
+      if (ctx.nonce !== null) s += ' nonce="' + _e(ctx.nonce) + '"';
+      s += ' data-webui-resource="' + _e(u.name) + '" data-webui-strategy="' + (_CSS_STRAT === 2 ? "module" : "style");
+      if (install === 2) s += '" data-webui-lazy-style="';
+      let emitWs = false;
+      if (_CSS_STRAT === 1 && !u.esc) {
+        if (ctx.str !== null) {
+          if (install === 0 && !isDoc) {
+            emitWs = _strRecordStyleSource(ctx.str, u.name, u.inelig);
+          }
+        } else if (install !== 2 && _HYDRATION && ((isDoc && install === 0) || ctx.bss)) {
+          if (!u.inelig) {
+            const si = _SIDX[u.name];
+            if (si !== undefined) _setBit(ctx.bis, si);
+          }
+        }
+      }
+      s += emitWs ? '" data-ws-style>' : '">';
+      s += u.res + "</style>";
+      res += s;
+    }
+  }
+  return res;
+}
+function _emitStylePreloads(ctx, root, preloaded) {
+  if (_CSS_STRAT !== 0) return "";
+  const closure = _CLOSURES[root];
+  if (!closure) return "";
+  const units = _closureUnits(closure);
+  let res = "";
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (!u.res || ctx.dsr.has(u.name)) continue;
+    const si = _SIDX[u.name];
+    if (si === undefined || preloaded.has(si)) continue;
+    preloaded.add(si);
+    res += '<link rel="preload" as="style" href="' + _assetHref(ctx.ab, u.res) + '">';
+  }
+  return res;
+}
+function _emitComponentAssetStyles(ctx) {
+  if (ctx.casEmitted) return "";
+  ctx.casEmitted = true;
+  let res = "";
+  if (_LIGHT_ASSET_HREFS.length > 0) {
+    if (ctx.ab !== null) {
+      for (let i = 0; i < _LIGHT_ASSET_HREFS.length; i++) {
+        res += '<link rel="stylesheet" href="' + _assetHref(ctx.ab, _LIGHT_ASSET_HREFS[i]) + '">';
+      }
+    } else {
+      res += _LIGHT_ASSET_LINKS;
+    }
+  }
+  if (_SHADOW_ASSET_MANIFEST.length > 0) {
+    let t = '<script type="application/json" id="webui-component-assets"';
+    if (ctx.nonce !== null) t += ' nonce="' + _e(ctx.nonce) + '"';
+    res += t + ">" + _SHADOW_ASSET_MANIFEST + "</script>";
+  }
+  return res;
+}
+"#,
+    );
+
+    if analyzed.flags.has_component_assets || !analyzed.flags.has_style_closures {
+        // Already handled unconditionally above via constants.
+    }
+}
+
+fn emit_route_helpers(out: &mut String) {
+    out.push_str(
+        r#"function _splitPath(p) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i <= p.length; i++) {
+    if (i === p.length || p.charCodeAt(i) === 47) {
+      if (i > start) out.push(p.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return out;
+}
+function _isRelRoute(p) { return p.length > 0 && p.charCodeAt(0) !== 47; }
+function _parseRoutePat(tpl) {
+  const s = tpl.startsWith("./") ? tpl.slice(2) : tpl;
+  const parts = _splitPath(s);
+  const segs = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.charCodeAt(0) === 42) segs.push({ k: 3, v: p.length > 1 ? p.slice(1) : "rest" });
+    else if (p.charCodeAt(0) === 58) {
+      if (p.endsWith("?")) segs.push({ k: 2, v: p.slice(1, -1) });
+      else segs.push({ k: 1, v: p.slice(1) });
+    } else segs.push({ k: 0, v: p });
+  }
+  return segs;
+}
+const _PAT_CACHE = Object.create(null);
+function _getPat(tpl) {
+  let p = _PAT_CACHE[tpl];
+  if (p === undefined) { p = _parseRoutePat(tpl); _PAT_CACHE[tpl] = p; }
+  return p;
+}
+function _pctDecode(seg) {
+  if (seg.indexOf("%") === -1) return seg;
+  const bytes = [];
+  for (let i = 0; i < seg.length; ) {
+    if (seg.charCodeAt(i) === 37) {
+      if (i + 2 >= seg.length) return null;
+      const hi = _hexVal(seg.charCodeAt(i + 1)), lo = _hexVal(seg.charCodeAt(i + 2));
+      if (hi < 0 || lo < 0) return null;
+      bytes.push((hi << 4) | lo);
+      i += 3;
+    } else {
+      const ch = seg.charCodeAt(i);
+      if (ch < 128) { bytes.push(ch); i++; }
+      else {
+        const sub = _enc(seg[i]);
+        for (let j = 0; j < sub.length; j++) bytes.push(sub[j]);
+        i++;
+      }
+    }
+  }
+  try {
+    if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
+    return _td.decode(new Uint8Array(bytes));
+  } catch { return null; }
+}
+function _valParam(seg) {
+  const d = _pctDecode(seg);
+  if (d === null || d === ".." || d.indexOf("\0") !== -1) return null;
+  return d;
+}
+function _matchRoute(tpl, base, reqSegs, exact) {
+  const pats = _getPat(tpl);
+  const baseCount = (tpl.length === 0 || _isRelRoute(tpl)) ? _splitPath(base).length : 0;
+  if (baseCount > reqSegs.length) return null;
+  const rem = reqSegs.slice(baseCount);
+  const params = Object.create(null);
+  let spec = 0, ri = 0, pi = 0;
+  while (pi < pats.length) {
+    const seg = pats[pi];
+    if (seg.k === 0) {
+      if (ri >= rem.length || rem[ri] !== seg.v) return null;
+      spec++; ri++;
+    } else if (seg.k === 1) {
+      if (ri >= rem.length) return null;
+      const v = _valParam(rem[ri]);
+      if (v === null) return null;
+      params[seg.v] = v; ri++;
+    } else if (seg.k === 2) {
+      if (ri < rem.length) {
+        const v = _valParam(rem[ri]);
+        if (v === null) return null;
+        params[seg.v] = v; ri++;
+      }
+    } else {
+      const dec = [];
+      for (let j = ri; j < rem.length; j++) {
+        const v = _valParam(rem[j]);
+        if (v === null) return null;
+        dec.push(v);
+      }
+      params[seg.v] = dec.join("/");
+      ri = rem.length;
+    }
+    pi++;
+  }
+  if (exact && ri < rem.length) return null;
+  return { params, spec: spec + baseCount, consumed: ri + baseCount };
+}
+function _bestRoute(routes, reqPath, base) {
+  const segs = _splitPath(reqPath);
+  let best = null, bestIdx = -1;
+  for (let i = 0; i < routes.length; i++) {
+    const r = routes[i];
+    const m = _matchRoute(r.p, base, segs, r.ex);
+    if (m !== null && (best === null || m.spec > best.spec)) {
+      best = m; bestIdx = i;
+    }
+  }
+  return best === null ? null : { idx: bestIdx, r: routes[bestIdx], m: best };
+}
+function _computeBase(reqPath, consumed) {
+  if (consumed === 0) return "/";
+  const segs = _splitPath(reqPath);
+  let out = "";
+  const lim = Math.min(consumed, segs.length);
+  for (let i = 0; i < lim; i++) out += "/" + segs[i];
+  return out.length === 0 ? "/" : out;
+}
+function _routeNavAttrs(r) {
+  let s = "";
+  if (r.pe) s += ' pending="' + r.pe + '"';
+  if (r.er) s += ' error="' + r.er + '"';
+  if (r.ka) s += " keep-alive";
+  return s;
+}
+function _hiddenRoutes(routes, start, end) {
+  let s = "";
+  for (let i = start; i < end; i++) {
+    const r = routes[i];
+    if (!r.f) continue;
+    s += '<webui-route path="' + r.p + '" component="' + r.f + '"';
+    if (r.ex) s += " exact";
+    s += _routeNavAttrs(r) + ' style="display:none"></webui-route>';
+  }
+  return s;
+}
+function _resolveTagTpls(tpls, params) {
+  const out = new Array(tpls.length);
+  for (let i = 0; i < tpls.length; i++) {
+    const t = tpls[i];
+    if (t.indexOf("{") === -1) { out[i] = t; continue; }
+    let res = "", pos = 0;
+    while (pos < t.length) {
+      const open = t.indexOf("{", pos);
+      if (open === -1) { res += t.slice(pos); break; }
+      res += t.slice(pos, open);
+      const close = t.indexOf("}", open + 1);
+      if (close === -1) { res += t.slice(open); break; }
+      const name = t.slice(open + 1, close);
+      res += _h(params, name) ? params[name] : "{" + name + "}";
+      pos = close + 1;
+    }
+    out[i] = res;
+  }
+  return out;
+}
+function _chainEntryJson(e) {
+  // Alphabetical keys matching serde_json::Map (BTreeMap) in @microsoft/webui.
+  const o = {};
+  if (e.aq) o.allowedQuery = e.aq;
+  o.component = e.comp;
+  if (e.er) o.errorComponent = e.er;
+  if (e.ex) o.exact = true;
+  if (e.inv && e.inv.length > 0) o.invalidates = e.inv;
+  if (e.ka) o.keepAlive = true;
+  const pkeys = Object.keys(e.params);
+  if (pkeys.length > 0) {
+    pkeys.sort();
+    const po = {};
+    for (let i = 0; i < pkeys.length; i++) po[pkeys[i]] = e.params[pkeys[i]];
+    o.params = po;
+  }
+  o.path = e.p;
+  if (e.pe) o.pendingComponent = e.pe;
+  return o;
+}
+"#,
+    );
+}
+
+fn emit_hydration_read_helpers(out: &mut String) {
+    out.push_str(
+        r#"function _selectReadPlans(tags, wholeKeys, includeLazy) {
+  const roots = Object.create(null);
+  const wholeSet = new Set(wholeKeys);
+  const eventRoots = new Set();
+  for (let i = 0; i < tags.length; i++) {
+    const plan = _READS[tags[i]];
+    if (!plan) continue;
+    for (let j = 0; j < plan.r.length; j++) {
+      const r = plan.r[j];
+      if (wholeSet.has(r.k) || r.k === "$webui") continue;
+      if (!roots[r.k]) roots[r.k] = [];
+      roots[r.k].push({ plan, node: r.n });
+      if (r.e) eventRoots.add(r.k);
+    }
+  }
+  const keys = Object.keys(roots).sort();
+  if (keys.length === 0) return null;
+  return { keys, roots, eventRoots, includeLazy };
+}
+function _shapeValue(val, sels, includeLazy, compactLen) {
+  const todo = [];
+  for (let i = 0; i < sels.length; i++) todo.push({ p: [], a: 2, s: sels[i] });
+  const seen = new Set();
+  let full = false, truthy = false;
+  const kept = [];
+  for (let i = 0; i < todo.length; i++) {
+    const item = todo[i];
+    if (item.p.length === 0) {
+      if (item.a === 0) { full = true; break; }
+      if (item.a === 1) { truthy = true; continue; }
+      if (item.a === 2) {
+        const key = item.s.plan.id + ":" + item.s.node;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const nd = item.s.plan.n[item.s.node];
+        for (let j = 0; j < nd.v.length; j++) todo.push({ p: nd.v[j].p, a: nd.v[j].t ? 1 : 0, s: null });
+        for (let j = 0; j < nd.r.length; j++) todo.push({ p: nd.r[j].c, a: 3, s: { plan: item.s.plan, node: nd.r[j].i } });
+        for (let j = 0; j < nd.s.length; j++) {
+          const sc = nd.s[j];
+          if (!sc.l || includeLazy) todo.push({ p: [], a: 2, s: { plan: item.s.plan, node: sc.n } });
+        }
+        continue;
+      }
+    }
+    kept.push(item);
+  }
+  if (full) return JSON.stringify(val);
+  if (_isObj(val)) {
+    const byKey = Object.create(null);
+    for (let i = 0; i < kept.length; i++) {
+      const r = kept[i];
+      if (r.p.length === 0) continue;
+      const k = r.p[0].k;
+      if (!byKey[k]) byKey[k] = [];
+      byKey[k].push({ p: r.p.slice(1), a: r.a, s: r.s });
+    }
+    const ks = Object.keys(byKey).sort();
+    let out = "{", first = true;
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      if (!_h(val, k)) continue;
+      if (!first) out += ",";
+      first = false;
+      out += JSON.stringify(k) + ":" + _shapeSub(val[k], byKey[k], includeLazy, compactLen);
+    }
+    if (first && truthy && Object.keys(val).length > 0) {
+      const fk = Object.keys(val)[0];
+      out += JSON.stringify(fk) + ":null";
+    }
+    return out + "}";
+  }
+  if (Array.isArray(val)) {
+    const each = [];
+    for (let i = 0; i < kept.length; i++) if (kept[i].p.length === 0 && kept[i].a === 3) each.push(kept[i].s);
+    if (each.length > 0) {
+      let out = "[";
+      for (let i = 0; i < val.length; i++) {
+        if (i > 0) out += ",";
+        out += _shapeValue(val[i], each, includeLazy, compactLen);
+      }
+      return out + "]";
+    }
+    return JSON.stringify(val);
+  }
+  if (typeof val === "string" && !truthy && kept.some((r) => r.p.length === 1 && r.p[0].k === "length")) {
+    return JSON.stringify(val);
+  }
+  return truthy ? JSON.stringify(val) : "null";
+}
+function _shapeSub(val, reads, includeLazy, compactLen) {
+  let full = false, truthy = false;
+  const sels = [];
+  for (let i = 0; i < reads.length; i++) {
+    const r = reads[i];
+    if (r.p.length === 0) {
+      if (r.a === 0) { full = true; break; }
+      if (r.a === 1) truthy = true;
+      else if (r.a === 2) sels.push(r.s);
+    }
+  }
+  if (full) return JSON.stringify(val);
+  if (sels.length > 0) return _shapeValue(val, sels, includeLazy, compactLen);
+  if (_isObj(val)) {
+    const byKey = Object.create(null);
+    for (let i = 0; i < reads.length; i++) {
+      const r = reads[i];
+      if (r.p.length === 0) continue;
+      const k = r.p[0].k;
+      if (!byKey[k]) byKey[k] = [];
+      byKey[k].push({ p: r.p.slice(1), a: r.a, s: r.s });
+    }
+    const ks = Object.keys(byKey).sort();
+    let out = "{", first = true;
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      if (!_h(val, k)) continue;
+      if (!first) out += ",";
+      first = false;
+      out += JSON.stringify(k) + ":" + _shapeSub(val[k], byKey[k], includeLazy, compactLen);
+    }
+    return out + "}";
+  }
+  return truthy ? JSON.stringify(val) : "null";
+}
+"#,
+    );
+}
+
+fn emit_virtual_ssr_helpers(out: &mut String) {
+    out.push_str(
+        r#"function _writeVirtualStyle(ctx, hasBase, rules) {
+  if (!hasBase && !rules) return "";
+  let s = "<style data-webui-virtual";
+  if (ctx.nonce !== null) s += ' nonce="' + _e(ctx.nonce) + '"';
+  s += ">";
+  if (hasBase) s += _VIRTUAL_BASE_CSS;
+  return s + rules + "</style>";
+}
+"#,
+    );
+}
+
+fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    out.push_str(
+        r#"function _writeSelectedState(s, mode, keys, reads) {
+  if (mode === 0) {
+    // Full state minus $webui
+    if (!_isObj(s)) return JSON.stringify(s);
+    if (!_h(s, "$webui")) return JSON.stringify(s);
+    const ks = Object.keys(s);
+    let out = "{", first = true;
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      if (k === "$webui" || s[k] === undefined) continue;
+      if (!first) out += ",";
+      first = false;
+      out += JSON.stringify(k) + ":" + JSON.stringify(s[k]);
+    }
+    return out + "}";
+  }
+  if (mode === 2) {
+    // FullExcept: all keys of s except `keys` and `$webui`
+    if (!_isObj(s)) return "{}";
+    const skip = new Set(keys);
+    const ks = Object.keys(s);
+    let out = "{", first = true;
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      if (k === "$webui" || skip.has(k) || s[k] === undefined) continue;
+      if (!first) out += ",";
+      first = false;
+      out += JSON.stringify(k) + ":" + JSON.stringify(s[k]);
+    }
+    return out + "}";
+  }
+  // mode === 1: sorted key allowlist (+ optional narrow read selection)
+  if (!_isObj(s)) return "{}";
+  if (reads === null) {
+    if (keys.length === 0) return "{}";
+    let out = "{", first = true;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === "$webui" || !_h(s, k) || s[k] === undefined) continue;
+      if (!first) out += ",";
+      first = false;
+      out += JSON.stringify(k) + ":" + JSON.stringify(s[k]);
+    }
+    return out + "}";
+  }
+"#,
+    );
+
+    if analyzed.flags.has_hydration_reads {
+        out.push_str(
+            r#"  let ai = 0, ni = 0, out = "{", first = true;
+  while (ai < keys.length || ni < reads.keys.length) {
+    let k, isNarrow = false;
+    if (ai < keys.length && (ni >= reads.keys.length || keys[ai] <= reads.keys[ni])) {
+      k = keys[ai++];
+    } else {
+      k = reads.keys[ni++];
+      isNarrow = true;
+    }
+    if (k === "$webui" || !_h(s, k) || s[k] === undefined) continue;
+    if (!first) out += ",";
+    first = false;
+    out += JSON.stringify(k) + ":";
+    if (isNarrow) {
+      out += _shapeValue(s[k], reads.roots[k], reads.includeLazy, !reads.eventRoots.has(k));
+    } else {
+      out += JSON.stringify(s[k]);
+    }
+  }
+  return out + "}";
+}
+"#,
+        );
+    } else {
+        out.push_str("  return \"{}\";\n}\n");
+    }
+
+    out.push_str(
+        r#"function _isStyleRoot(id) {
+  const cf = _CFRAG[id];
+  if (!cf) return true;
+  if (!cf.e) return false;
+  const cl = _CLOSURES[id];
+  return !cl || cl.t.length > 0;
+}
+function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed) {
+  const strat = _CSS_STRAT === 0 ? "link" : (_CSS_STRAT === 1 ? "style" : "module");
+  if (!_HAS_CLOSURES) {
+    return { json: '{"closures":{},"resources":{},"strategy":"' + strat + '","version":1}', resNames: [] };
+  }
+  const seenRoots = new Set();
+  const list = [];
+  for (let i = 0; i < roots.length; i++) {
+    const r = roots[i];
+    if (_isStyleRoot(r) && !seenRoots.has(r)) { seenRoots.add(r); list.push(r); }
+  }
+  if (list.length === 0) {
+    return { json: '{"closures":{},"resources":{},"strategy":"' + strat + '","version":1}', resNames: [] };
+  }
+  const covered = new Set();
+  if (_CHUNKS.length > 0) {
+    for (let i = 0; i < list.length; i++) {
+      const cl = _CLOSURES[list[i]];
+      if (!cl) continue;
+      for (let j = 0; j < cl.c.length; j++) {
+        const ch = _CHUNKS[cl.c[j]];
+        for (let k = 0; k < ch.m.length; k++) covered.add(ch.m[k]);
+      }
+    }
+    if (styleInvBits && chunksIndexed) {
+      for (let i = 0; i < _CHUNKS.length; i++) {
+        const ch = _CHUNKS[i];
+        const si = _SIDX[ch.n];
+        if (si !== undefined && _hasBit(styleInvBits, si)) {
+          for (let k = 0; k < ch.m.length; k++) covered.add(ch.m[k]);
+        }
+      }
+    }
+  }
+  const resMap = Object.create(null);
+  const clMap = Object.create(null);
+  for (let i = 0; i < list.length; i++) {
+    const root = list[i], cl = _CLOSURES[root];
+    if (!cl) continue;
+    if (cl.c.length === 0 && cl.t.length > 0 && cl.t.every((t) => covered.has(t))) continue;
+    const units = _closureUnits(cl);
+    const emitted = new Set();
+    const ord = [];
+    for (let j = 0; j < units.length; j++) {
+      const u = units[j];
+      if (emitted.has(u.name)) continue;
+      emitted.add(u.name);
+      let hasIt = false;
+      if (styleInvBits) {
+        if (u.chunk >= 0) {
+          if (chunksIndexed) {
+            const si = _SIDX[u.name];
+            hasIt = si !== undefined && _hasBit(styleInvBits, si);
+          }
+        } else {
+          const si = chunksIndexed ? _SIDX[u.name] : _CIDX[u.name];
+          hasIt = si !== undefined && _hasBit(styleInvBits, si);
+        }
+      }
+      if (!hasIt && !_h(resMap, u.name)) {
+        let val = _CSS_STRAT === 0 ? u.res : u.rawCss;
+        if (_CSS_STRAT === 1 && inlineSourceBits && inlineSourceBits.length > 0) {
+          const si = _SIDX[u.name];
+          if (si !== undefined && _hasBit(inlineSourceBits, si)) val = null;
+        }
+        const members = u.chunk >= 0 && _CHUNKS[u.chunk].m.length > 1 ? _CHUNKS[u.chunk].m : null;
+        resMap[u.name] = { val, members };
+      }
+      ord.push(u.name);
+    }
+    clMap[root] = ord;
+  }
+  const clKeys = Object.keys(clMap).sort();
+  const resKeys = Object.keys(resMap).sort();
+  let json = '{"closures":{';
+  for (let i = 0; i < clKeys.length; i++) {
+    if (i > 0) json += ",";
+    json += JSON.stringify(clKeys[i]) + ":" + JSON.stringify(clMap[clKeys[i]]);
+  }
+  json += '},"resources":{';
+  for (let i = 0; i < resKeys.length; i++) {
+    if (i > 0) json += ",";
+    const name = resKeys[i], entry = resMap[name];
+    json += JSON.stringify(name) + ":{";
+    if (_CSS_STRAT === 0) {
+      json += '"href":' + JSON.stringify(entry.val) + ',"kind":"link"';
+      if (entry.members !== null) json += ',"members":' + JSON.stringify(entry.members);
+    } else if (_CSS_STRAT === 1) {
+      json += '"css":' + JSON.stringify(entry.val) + ',"kind":"style"';
+      if (entry.members !== null) json += ',"members":' + JSON.stringify(entry.members);
+    } else {
+      json += '"css":' + JSON.stringify(entry.val) + ',"kind":"module"';
+      if (entry.members !== null) json += ',"members":' + JSON.stringify(entry.members);
+      json += ',"specifier":' + JSON.stringify(name);
+    }
+    json += "}";
+  }
+  json += '},"strategy":"' + strat + '","version":1}';
+  return { json, resNames: resKeys };
+}
+function _styleInvHex(resNames) {
+  if (!_BUILD_ID) return "";
+  const bits = [];
+  for (let i = 0; i < resNames.length; i++) {
+    const si = _SIDX[resNames[i]];
+    if (si !== undefined) _setBit(bits, si);
+  }
+  return _encInv(bits);
+}
+function _collectStateSurface(tags, isHydration) {
+  if (isHydration && !_USE_COMP_PROJ) return { mode: 0, keys: [] };
+  const keys = [];
+  for (let i = 0; i < tags.length; i++) {
+    const name = tags[i];
+    const cf = _CFRAG[name];
+    let mode, ckeys;
+    if (cf && !isHydration) {
+      if (cf.sm === null) return { mode: 0, keys: [] };
+      mode = cf.sm; ckeys = cf.sk;
+    } else {
+      const owner = cf ? cf.o : name;
+      const c = _COMP[owner];
+      if (!c) return { mode: 0, keys: [] };
+      if (isHydration) {
+        mode = c.hm; ckeys = c.hk;
+      } else {
+        if (c.nm === null) {
+          if (c.nk.length > 0) { mode = 1; ckeys = c.nk; }
+          else return { mode: 0, keys: [] };
+        } else {
+          mode = c.nm; ckeys = c.nk;
+        }
+      }
+    }
+    if (mode === 2) return { mode: 0, keys: [] };
+    if (mode === 1 || (mode === 0 && ckeys.length > 0)) {
+      for (let j = 0; j < ckeys.length; j++) keys.push(ckeys[j]);
+    } else if (mode !== 0) {
+      return { mode: 0, keys: [] };
+    }
+  }
+  keys.sort();
+  const dedup = [];
+  for (let i = 0; i < keys.length; i++) {
+    if (i === 0 || keys[i] !== keys[i - 1]) dedup.push(keys[i]);
+  }
+  return { mode: 1, keys: dedup };
+}
+function _writeBootstrapJson(b) {
+  let out = "{", w = false;
+  const f = (name, val) => { out += (w ? "," : "") + '"' + name + '":' + val; w = true; };
+  if (_BUILD_ID) {
+    f("buildId", _jstr(_BUILD_ID));
+    f("styleInventory", _jstr(b.styleInv));
+  }
+  if (b.ab !== null) f("assetBase", _jstr(b.ab));
+  if (b.docLinkRoot !== null) f("documentLinkRoot", _jstr(b.docLinkRoot));
+  if (b.declId !== null) f("declarationId", "" + b.declId);
+  if (b.enclosingSpan !== null) f("enclosingSpanInstanceId", "" + b.enclosingSpan);
+  if (b.chain.length > 0) f("chain", _jstr(b.chain));
+  f("componentStyles", _sj(b.stylesJson));
+  if (b.cssHrefs.length > 0) f("css", _jstr(b.cssHrefs));
+  f("inventory", _jstr(b.inv));
+  if (b.nonce !== null) f("nonce", _jstr(b.nonce));
+  if (b.stateRef !== null) {
+    f("stateRef", "" + b.stateRef);
+    if (b.stateDelta !== null) f("stateDelta", _sj(b.stateDelta));
+  } else {
+    f("state", _sj(b.stateJson));
+  }
+  if (b.styleSpecs.length > 0) f("styles", _jstr(b.styleSpecs));
+  if (b.templatesJson !== null) f("templates", b.templatesJson);
+  if (b.virtualSeeds && b.virtualSeeds.length > 0) f("virtualSeeds", _jstr(b.virtualSeeds));
+  return out + "}";
+}
+function _buildBootstrapTemplatesJson(tags) {
+  let out = "{", wrote = false;
+  for (let i = 0; i < tags.length; i++) {
+    const tag = tags[i];
+    const c = _COMP[tag];
+    if (c) {
+      if (!c.btj || c.inert) continue;
+      if (wrote) out += ",";
+      wrote = true;
+      out += _jstr(tag) + ":" + c.btj;
+    } else {
+      const cf = _CFRAG[tag];
+      if (!cf || !cf.btj) continue;
+      if (wrote) out += ",";
+      wrote = true;
+      out += _jstr(tag) + ":" + cf.btj;
+    }
+  }
+  return wrote ? out + "}" : null;
+}
+"#,
+    );
+
+    // Graph walk for reachable components & route chains (used at head_end / body_end / streaming / renderPartial).
+    emit_graph_walk_helpers(out, analyzed);
+}
+
+fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    let has_routes = analyzed.flags.has_routes;
+    out.push_str(
+        r#"function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
+  const stack = [{ id: entryId, inv: rootInv, base: "/" }];
+  const visited = new Set();
+  const seen = new Set();
+  const out = [];
+  const routeSens = reqPath !== null;
+  while (stack.length > 0) {
+    const q = stack.pop();
+    if (!q.id) continue;
+    if ((q.inv || _h(_CFRAG, q.id)) && !seen.has(q.id)) {
+      seen.add(q.id);
+      out.push(q.id);
+    }
+    const vk = routeSens ? q.id + "\0" + q.base : q.id;
+    if (visited.has(vk)) continue;
+    visited.add(vk);
+    const cf = _CFRAG[q.id];
+    if (cf) {
+      for (let i = cf.d.length - 1; i >= 0; i--) stack.push({ id: cf.d[i], inv: true, base: q.base });
+    }
+    const g = _FGRAPH[q.id];
+    if (!g) continue;
+"#,
+    );
+
+    if has_routes {
+        out.push_str(
+            r#"    const best = (reqPath !== null && g.r.length > 0) ? _bestRoute(g.r, reqPath, q.base) : null;
+"#,
+        );
+    }
+
+    out.push_str(
+        r#"    const edges = g.e;
+    for (let i = edges.length - 1; i >= 0; i--) {
+      const e = edges[i];
+      if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base });
+      else if (e.k === 1) stack.push({ id: e.id, inv: false, base: q.base });
+      else if (e.k === 2) {
+        if (!e.lz || (activeLazy !== null && activeLazy.has(e.id))) {
+          stack.push({ id: e.id, inv: false, base: q.base });
+        }
+      } else if (e.k === 3) {
+        stack.push({ id: e.id, inv: false, base: q.base });
+      }
+"#,
+    );
+
+    if has_routes {
+        out.push_str(
+            r#"      else if (e.k === 4) {
+        const r = g.r[e.ri];
+        const sel = best !== null && best.r.f === r.f;
+        if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base });
+        if (sel && r.f) {
+          const cb = reqPath !== null ? _computeBase(reqPath, best.m.consumed) : q.base;
+          const comp = _COMP[r.f];
+          stack.push({ id: r.f, inv: !!(comp && (comp.tj || comp.lt)), base: cb });
+          // Collect pending/error boundary components for the route subtree
+          const rs = [r];
+          while (rs.length > 0) {
+            const nr = rs.pop();
+            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.tj || c.lt)), base: cb }); }
+            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.tj || c.lt)), base: cb }); }
+            for (let j = 0; j < nr.ch.length; j++) rs.push(nr.ch[j]);
+          }
+          if (r.ch.length > 0 && reqPath !== null) {
+            let cur = r.ch, cbase = cb;
+            while (cur.length > 0) {
+              const cm = _bestRoute(cur, reqPath, cbase);
+              if (cm === null || !cm.r.f) break;
+              const nb = _computeBase(reqPath, cm.m.consumed);
+              const c = _COMP[cm.r.f];
+              stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });
+              if (cm.r.pe) { const pc = _COMP[cm.r.pe]; stack.push({ id: cm.r.pe, inv: !!(pc && (pc.tj || pc.lt)), base: nb }); }
+              if (cm.r.er) { const ec = _COMP[cm.r.er]; stack.push({ id: cm.r.er, inv: !!(ec && (ec.tj || ec.lt)), base: nb }); }
+              cur = cm.r.ch; cbase = nb;
+            }
+          }
+        }
+      }
+"#,
+        );
+    }
+
+    out.push_str(
+        r#"    }
+  }
+  return out;
+}
+"#,
+    );
+
+    if has_routes {
+        out.push_str(
+            r#"function _collectChainPlan(entryId, reqPath) {
+  const entries = [], docTargets = [];
+  const visited = new Set();
+  const stack = [{ id: entryId, base: "/", doc: !(_COMP[entryId] && _COMP[entryId].sh) }];
+  while (stack.length > 0) {
+    const q = stack.pop();
+    if (!q.id) continue;
+    const vk = q.id + "\0" + q.base;
+    if (visited.has(vk)) continue;
+    visited.add(vk);
+    const g = _FGRAPH[q.id];
+    if (!g) continue;
+    const best = g.r.length > 0 ? _bestRoute(g.r, reqPath, q.base) : null;
+    for (let i = 0; i < g.e.length; i++) {
+      const e = g.e[i];
+      if (e.k === 0) stack.push({ id: e.id, base: q.base, doc: q.doc && !(_COMP[e.id] && _COMP[e.id].sh) });
+      else if (e.k === 1 || e.k === 2) stack.push({ id: e.id, base: q.base, doc: q.doc });
+      else if (e.k === 4) {
+        const r = g.r[e.ri];
+        if (best !== null && best.r.f === r.f && r.f) {
+          const td = q.doc && !(_COMP[r.f] && _COMP[r.f].sh);
+          entries.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });
+          docTargets.push(td);
+          const cb = _computeBase(reqPath, best.m.consumed);
+          stack.push({ id: r.f, base: cb, doc: td });
+          let cur = r.ch, cbase = cb, cdoc = td;
+          while (cur.length > 0) {
+            const cm = _bestRoute(cur, reqPath, cbase);
+            if (cm === null || !cm.r.f) break;
+            const ntd = cdoc && !(_COMP[cm.r.f] && _COMP[cm.r.f].sh);
+            entries.push({ comp: cm.r.f, p: cm.r.p, params: cm.m.params, ex: cm.r.ex, aq: cm.r.aq, ka: cm.r.ka, ct: cm.r.ct, inv: cm.r.inv, pe: cm.r.pe, er: cm.r.er });
+            docTargets.push(ntd);
+            cbase = _computeBase(reqPath, cm.m.consumed);
+            cur = cm.r.ch; cdoc = ntd;
+          }
+        }
+      }
+    }
+  }
+  return { entries, docTargets };
+}
+function _collectInvAndChain(entryId, reqPath, activeLazy) {
+  const visited = new Set(), seen = new Set(), comps = [], chain = [];
+  const stack = [{ id: entryId, inv: false, base: "/" }];
+  while (stack.length > 0) {
+    const q = stack.pop();
+    if (!q.id) continue;
+    if ((q.inv || _h(_CFRAG, q.id)) && !seen.has(q.id)) { seen.add(q.id); comps.push(q.id); }
+    const vk = q.id + "\0" + q.base;
+    if (visited.has(vk)) continue;
+    visited.add(vk);
+    const cf = _CFRAG[q.id];
+    if (cf) for (let i = 0; i < cf.d.length; i++) stack.push({ id: cf.d[i], inv: true, base: q.base });
+    const g = _FGRAPH[q.id];
+    if (!g) continue;
+    const best = g.r.length > 0 ? _bestRoute(g.r, reqPath, q.base) : null;
+    for (let i = 0; i < g.e.length; i++) {
+      const e = g.e[i];
+      if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base });
+      else if (e.k === 1 || e.k === 3) stack.push({ id: e.id, inv: false, base: q.base });
+      else if (e.k === 2) {
+        if (!e.lz || (activeLazy !== null && activeLazy.has(e.id))) stack.push({ id: e.id, inv: false, base: q.base });
+      } else if (e.k === 4) {
+        const r = g.r[e.ri];
+        const sel = best !== null && best.r.f === r.f;
+        if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base });
+        if (sel && r.f) {
+          chain.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });
+          const cb = _computeBase(reqPath, best.m.consumed);
+          const comp = _COMP[r.f];
+          stack.push({ id: r.f, inv: !!(comp && (comp.tj || comp.lt)), base: cb });
+          const rs = [r];
+          while (rs.length > 0) {
+            const nr = rs.pop();
+            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.tj || c.lt)), base: cb }); }
+            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.tj || c.lt)), base: cb }); }
+            for (let j = 0; j < nr.ch.length; j++) rs.push(nr.ch[j]);
+          }
+          let cur = r.ch, cbase = cb;
+          while (cur.length > 0) {
+            const cm = _bestRoute(cur, reqPath, cbase);
+            if (cm === null || !cm.r.f) break;
+            const nb = _computeBase(reqPath, cm.m.consumed);
+            chain.push({ comp: cm.r.f, p: cm.r.p, params: cm.m.params, ex: cm.r.ex, aq: cm.r.aq, ka: cm.r.ka, ct: cm.r.ct, inv: cm.r.inv, pe: cm.r.pe, er: cm.r.er });
+            const c = _COMP[cm.r.f];
+            stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });
+            cur = cm.r.ch; cbase = nb;
+          }
+        }
+      }
+    }
+  }
+  return { comps, chain };
+}
+"#,
+        );
+    } else {
+        out.push_str(
+            r#"function _collectChainPlan() { return { entries: [], docTargets: [] }; }
+function _collectInvAndChain(entryId, _reqPath, activeLazy) {
+  return { comps: _collectReachable(entryId, null, activeLazy, false), chain: [] };
+}
+"#,
+        );
+    }
+}

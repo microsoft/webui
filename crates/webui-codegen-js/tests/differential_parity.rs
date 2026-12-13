@@ -1,0 +1,1530 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Automated Rust↔Node byte-for-byte differential parity test suite.
+//!
+//! Compiles each fixture through the real WebUI compiler (`webui::build`) into
+//! `protocol.bin`, emits the AOT JS ESM SSR module directly from the compiled
+//! `WebUIProtocol` IR (`webui_codegen_js::emit_from_protobuf`), runs BOTH Rust
+//! `webui-handler` AND the generated JS module in Node.js (and Bun when
+//! available), and asserts exact byte-for-byte equality across:
+//! - Escaping & XSS / script-breakout characters
+//! - Condition expressions & truthiness edge cases
+//! - Single, nested, and recursive `<for>` loops
+//! - Components, attributes, and shadowed-absent unresolved props
+//! - Light DOM, DSD Shadow DOM, CSS strategies (`Link`, `Style`, `Module`),
+//!   CSS bundling, inline CSS dedup, `css: null` harvesting, and `--asset-base`
+//! - CSP nonces and host injections (`headInject`, `bodyInject`, `$webui`)
+//! - Routes, nested `<outlet />`, `renderPartial`, `renderComponentTemplates`, `tokens`
+//! - Progressive `<boundary>` streaming (`start`, `resume`, `resumeCurrent`,
+//!   `advance`, `update`, keyed occurrences, component spans, `data-ws-style`)
+//! - Realistic 100-item × 20-field dynamic SSR workload
+
+#![allow(clippy::disallowed_methods)]
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use webui::{build, BuildOptions, CssStrategy, DomStrategy, Plugin};
+use webui_codegen_js::{emit_from_protobuf, JsSsrOptions, JsSsrPlugin};
+use webui_handler::plugin::webui::WebUIHydrationPlugin;
+use webui_handler::{
+    BoundaryInstanceId, BoundaryMode, Protocol, RenderOptions, ResponseWriter, SessionOptions,
+    StreamingSession, WebUIHandler,
+};
+
+#[derive(Default)]
+struct StringWriter(String);
+
+impl ResponseWriter for StringWriter {
+    fn write(&mut self, content: &str) -> webui_handler::Result<()> {
+        self.0.push_str(content);
+        Ok(())
+    }
+    fn end(&mut self) -> webui_handler::Result<()> {
+        Ok(())
+    }
+}
+
+struct FixtureConfig<'a> {
+    css: CssStrategy,
+    dom: DomStrategy,
+    css_bundle: bool,
+    plugin: Option<Plugin>,
+    asset_base: Option<&'a str>,
+}
+
+struct CompiledFixture {
+    _dir: TempDir,
+    protocol_bytes: Vec<u8>,
+    protocol: Protocol,
+    js_path: std::path::PathBuf,
+    plugin: Option<Plugin>,
+}
+
+impl CompiledFixture {
+    fn build(files: &[(&str, &str)], cfg: FixtureConfig<'_>) -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let app_dir = dir.path().join("app");
+        for (name, content) in files {
+            let path = app_dir.join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create_dir_all");
+            }
+            fs::write(&path, content).expect("write fixture file");
+        }
+
+        let res = build(BuildOptions {
+            app_dir,
+            entry: "index.html".to_owned(),
+            css: cfg.css,
+            dom: cfg.dom,
+            css_bundle: cfg.css_bundle,
+            plugin: cfg.plugin,
+            asset_base: cfg.asset_base.map(str::to_owned),
+            ..BuildOptions::default()
+        })
+        .expect("webui::build");
+
+        let js_plugin = match cfg.plugin {
+            Some(Plugin::WebUI) => JsSsrPlugin::WebUI,
+            None => JsSsrPlugin::None,
+            Some(other) => panic!("unsupported plugin {other}"),
+        };
+
+        // Compile strictly from `protocol_bytes` (`protocol.bin`), never raw HTML.
+        let js_code = emit_from_protobuf(
+            &res.protocol_bytes,
+            &JsSsrOptions {
+                default_entry: "index.html".to_owned(),
+                plugin: js_plugin,
+            },
+        )
+        .expect("emit_from_protobuf");
+
+        // Zero eval / new Function invariant.
+        assert!(
+            !js_code.contains("new Function("),
+            "generated JS must not use new Function"
+        );
+        assert!(!js_code.contains("eval("), "generated JS must not use eval");
+
+        let js_path = dir.path().join("protocol.ssr.mjs");
+        fs::write(&js_path, &js_code).expect("write ssr.mjs");
+
+        let protocol = Protocol::from_protobuf(&res.protocol_bytes).expect("decode protocol");
+
+        Self {
+            _dir: dir,
+            protocol_bytes: res.protocol_bytes,
+            protocol,
+            js_path,
+            plugin: cfg.plugin,
+        }
+    }
+
+    fn handler(&self) -> WebUIHandler {
+        match self.plugin {
+            Some(Plugin::WebUI) => {
+                WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()))
+            }
+            _ => WebUIHandler::new(),
+        }
+    }
+
+    fn rust_render(&self, state: &Value, opts: &RenderOptions<'_>) -> String {
+        let mut writer = StringWriter::default();
+        self.handler()
+            .render(&self.protocol, state, opts, &mut writer)
+            .expect("rust render");
+        writer.0
+    }
+}
+
+/// Run a JS snippet in Node against `js_path` and parse stdout JSON.
+fn run_node_cases(js_path: &Path, cases: &Value) -> Value {
+    let dir = js_path.parent().expect("parent");
+    let runner_path = dir.join("_runner.mjs");
+    let cases_path = dir.join("_cases.json");
+    fs::write(
+        &cases_path,
+        serde_json::to_string(cases).expect("cases json"),
+    )
+    .expect("write cases");
+
+    let runner = r#"
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const [modPath, casesPath] = process.argv.slice(2);
+const mod = await import(pathToFileURL(modPath).href);
+const cases = JSON.parse(fs.readFileSync(casesPath, "utf8"));
+const results = [];
+
+for (const c of cases) {
+  if (c.kind === "render") {
+    const html = mod.render(c.state, c.options);
+    const bytes = mod.renderToBytes(c.state, c.options);
+    const decoded = Buffer.from(bytes).toString("utf8");
+    if (decoded !== html) {
+      throw new Error(`renderToBytes diverged from render for ${c.name}`);
+    }
+    results.push({ name: c.name, html });
+  } else if (c.kind === "partial") {
+    const json = mod.renderPartial(c.state, c.entry, c.requestPath, c.inventory);
+    results.push({ name: c.name, json });
+  } else if (c.kind === "templates") {
+    const json = mod.renderComponentTemplates(c.tags, c.inventory);
+    results.push({ name: c.name, json });
+  } else if (c.kind === "tokens") {
+    results.push({ name: c.name, tokens: mod.tokens() });
+  } else if (c.kind === "stream") {
+    const session = mod.streamResponse(c.options);
+    const steps = [];
+    for (const op of c.ops) {
+      if (op.op === "start") {
+        const s = session.start(op.state);
+        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+      } else if (op.op === "resume") {
+        const s = session.resume(op.id, op.state, op.mode);
+        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+      } else if (op.op === "resumeCurrent") {
+        const s = session.resumeCurrent(op.id, op.mode);
+        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+      } else if (op.op === "advance") {
+        const s = session.advance();
+        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+      } else if (op.op === "update") {
+        const b = session.update(op.id, op.patch);
+        steps.push({ bytes: Buffer.from(b).toString("utf8") });
+      }
+    }
+    results.push({ name: c.name, steps });
+  }
+}
+process.stdout.write(JSON.stringify(results));
+"#;
+    fs::write(&runner_path, runner).expect("write runner");
+
+    let output = Command::new("node")
+        .arg(&runner_path)
+        .arg(js_path)
+        .arg(&cases_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        output.status.success(),
+        "node runner failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse node output JSON")
+}
+
+/// Assert exact byte-for-byte HTML equality with helpful diff context on mismatch.
+fn assert_html_eq(label: &str, js_html: &str, rust_html: &str) {
+    if js_html != rust_html {
+        let diff_pos = js_html
+            .bytes()
+            .zip(rust_html.bytes())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| js_html.len().min(rust_html.len()));
+        let start = diff_pos.saturating_sub(60);
+        let js_slice = &js_html[js_html.floor_char_boundary(start)
+            ..js_html.ceil_char_boundary((diff_pos + 120).min(js_html.len()))];
+        let rust_slice = &rust_html[rust_html.floor_char_boundary(start)
+            ..rust_html.ceil_char_boundary((diff_pos + 120).min(rust_html.len()))];
+        panic!(
+            "Byte-for-byte mismatch in [{label}] at byte {diff_pos} (js len={}, rust len={}):\n  JS  : {js_slice:?}\n  RUST: {rust_slice:?}",
+            js_html.len(),
+            rust_html.len()
+        );
+    }
+}
+
+/// Assert exact JSON equality (strict byte-for-byte when `!serde_json_preserves_order()`,
+/// and exact value equality when workspace feature unification enables `preserve_order`).
+fn assert_json_parity(label: &str, js_json: &str, rust_json: &str) {
+    if !webui_handler::serde_json_preserves_order() {
+        assert_html_eq(label, js_json, rust_json);
+    } else {
+        let jv: Value = serde_json::from_str(js_json).expect("js json");
+        let rv: Value = serde_json::from_str(rust_json).expect("rust json");
+        assert_eq!(jv, rv, "JSON value mismatch in [{label}]");
+    }
+}
+
+#[test]
+fn parity_escaping_xss_and_raw_bindings() {
+    let files = [(
+        "index.html",
+        r#"<!DOCTYPE html>
+<html>
+<head><title>{{title}}</title><style>.x{content:"{{{cssVal}}}"}</style></head>
+<body>
+  <p>{{xss}}</p>
+  <a href="{{url}}" title="prefix/{{slug}}?q={{query}}" data-raw="{{plain}}">{{unicode}}</a>
+  <input type="text" value="{{formVal}}" />
+  <div class="raw">{{{rawHtml}}}</div>
+  <div class="raw2">{{{rawHtml2}}}</div>
+  <span class="scalars">{{num}}|{{neg}}|{{flt}}|{{boolT}}|{{boolF}}|{{nul}}|{{missing}}|{{arr}}|{{obj}}</span>
+  <span data-num="{{num}}" data-bool="{{boolF}}" data-empty="{{empty}}" data-null="{{nul}}" data-missing="{{missing}}"></span>
+</body>
+</html>"#,
+    )];
+
+    let state = json!({
+        "arr": [1, "a&b"],
+        "boolF": false,
+        "boolT": true,
+        "cssVal": "ok",
+        "empty": "",
+        "flt": 3.25,
+        "formVal": "line1\r\nline2 & \"<script>'/",
+        "neg": -42,
+        "nul": null,
+        "num": 0,
+        "obj": { "a": 1, "b": "</script>" },
+        "plain": "safe-value",
+        "query": "a&b=c/d'e\"f<g>h",
+        "rawHtml": "<b>trusted &amp; bold</b>",
+        "rawHtml2": "<i>second raw</i>",
+        "slug": "x/y\"z",
+        "title": "XSS & </script><script>alert(1)</script>",
+        "unicode": "こんにちは 🙂 & <>\"'/",
+        "url": "https://example.com/a?b=1&c=\"<tag>'",
+        "xss": "<script>alert('xss')</script>\" & /"
+    });
+
+    for plugin in [None, Some(Plugin::WebUI)] {
+        let fx = CompiledFixture::build(
+            &files,
+            FixtureConfig {
+                css: CssStrategy::Style,
+                dom: DomStrategy::Light,
+                css_bundle: false,
+                plugin,
+                asset_base: None,
+            },
+        );
+        let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+        let res = run_node_cases(
+            &fx.js_path,
+            &json!([{ "kind": "render", "name": "xss", "state": state }]),
+        );
+        let js_html = res[0]["html"].as_str().expect("js html");
+        assert_html_eq(&format!("escaping plugin={plugin:?}"), js_html, &rust_html);
+    }
+}
+
+#[test]
+fn parity_expressions_truthiness_and_conditions() {
+    let files = [(
+        "index.html",
+        r#"<!DOCTYPE html><html><head></head><body>
+  <if condition="emptyStr">E1</if>
+  <if condition="!emptyStr">E2</if>
+  <if condition="emptyArr">E3</if>
+  <if condition="!emptyArr">E4</if>
+  <if condition="emptyObj">E5</if>
+  <if condition="!emptyObj">E6</if>
+  <if condition="nonEmptyArr">E7</if>
+  <if condition="nonEmptyObj">E8</if>
+  <if condition="zero">E9</if>
+  <if condition="!zero">E10</if>
+  <if condition="missing">E11</if>
+  <if condition="!missing">E12</if>
+  <if condition="status == 'active'">P1</if>
+  <if condition="status != 'inactive'">P2</if>
+  <if condition="count > 5 && count <= 10">P3</if>
+  <if condition="count < 5 || status == 'active'">P4</if>
+  <if condition="missing == 'active' || status == 'active'">P6</if>
+  <if condition="status == 'active' || missing == 'active'">P7</if>
+  <if condition="!missing && status == 'active'">P8</if>
+  <if condition="utf8Str.length == 5">U1</if>
+  <if condition="nonEmptyArr.length == 2">U2</if>
+  <if condition="nonEmptyArr.0">U3</if>
+  <button ?disabled="{{count == 10}}" ?data-ok="{{status == 'active' && nonEmptyObj}}">Go</button>
+</body></html>"#,
+    )];
+
+    let state = json!({
+        "count": 10,
+        "emptyArr": [],
+        "emptyObj": {},
+        "emptyStr": "",
+        "nonEmptyArr": [1, 2],
+        "nonEmptyObj": { "k": 1 },
+        "status": "active",
+        "utf8Str": "A\u{1f642}",
+        "zero": 0
+    });
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{ "kind": "render", "name": "cond", "state": state }]),
+    );
+    assert_html_eq("expressions", res[0]["html"].as_str().unwrap(), &rust_html);
+}
+
+#[test]
+fn parity_loops_nested_and_recursive_tree() {
+    let files = [(
+        "index.html",
+        r#"<!DOCTYPE html><html><head></head><body>
+  <ul>
+    <for each="group in groups">
+      <li data-g="{{group.name}}">
+        <span>{{prefix}}: {{group.name}} ({{group.items.length}})</span>
+        <for each="item in group.items">
+          <em ?data-hi="{{item.hi}}">{{group.name}}/{{item.label}}</em>
+        </for>
+      </li>
+    </for>
+  </ul>
+  <div class="empty"><for each="x in missingList"><b>{{x}}</b></for></div>
+  <div class="tree">
+    <for id="tree" each="node in tree">
+      <div>
+        <span>{{node.name}}</span>
+        <for id="tree" each="node in node.children" />
+      </div>
+    </for>
+  </div>
+</body></html>"#,
+    )];
+
+    let state = json!({
+        "groups": [
+            { "items": [{ "hi": true, "label": "A&1" }, { "hi": false, "label": "B<2>" }], "name": "G1" },
+            { "items": [], "name": "EmptyG" }
+        ],
+        "prefix": "Group",
+        "tree": [
+            {
+                "children": [
+                    { "children": [], "name": "Leaf 1" },
+                    { "children": [{ "children": [], "name": "Deep 2" }], "name": "Branch 2" }
+                ],
+                "name": "Root"
+            }
+        ]
+    });
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{ "kind": "render", "name": "loops", "state": state }]),
+    );
+    assert_html_eq(
+        "loops+recursive",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+}
+
+#[test]
+fn parity_components_shadowed_absent_props_and_scope_isolation() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head></head><body>
+  <badge-item class="host-cls" data-test="keep" label="{{missingProp}}" :meta="{{missingMeta}}" title="Static & Title" href="/items/{{slug}}" ?active="{{isActive}}" readonly="yes"></badge-item>
+  <for each="row in rows">
+    <row-card title="{{row.title}}" :tags="{{row.tags}}"></row-card>
+  </for>
+</body></html>"#,
+        ),
+        (
+            "badge-item.html",
+            r#"<span data-lbl="{{label}}" data-ro="{{readOnly}}">{{label}}|{{meta.secret}}|{{title}}|{{href}}|<if condition="active">ON</if></span>"#,
+        ),
+        (
+            "row-card.html",
+            r#"<article><h4>{{title}}</h4><p>{{row.title}}</p><for each="t in tags"><i>{{t}}</i></for></article>"#,
+        ),
+    ];
+
+    let state = json!({
+        "isActive": true,
+        "label": "GLOBAL_LABEL_MUST_BE_SHADOWED",
+        "meta": { "secret": "GLOBAL_META_MUST_BE_SHADOWED" },
+        "row": { "title": "GLOBAL_ROW_FALLBACK" },
+        "rows": [
+            { "tags": ["rust", "js"], "title": "First" },
+            { "tags": ["ssr"], "title": "Second" }
+        ],
+        "slug": "a/b"
+    });
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{ "kind": "render", "name": "comps", "state": state }]),
+    );
+    let js_html = res[0]["html"].as_str().unwrap();
+    assert_html_eq("components+shadowed-absent", js_html, &rust_html);
+    assert!(!js_html.contains("GLOBAL_LABEL_MUST_BE_SHADOWED"));
+    assert!(!js_html.contains("GLOBAL_META_MUST_BE_SHADOWED"));
+}
+
+#[test]
+fn parity_css_strategies_light_shadow_dedup_bundle_and_asset_base() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{title}}</title></head><body>
+  <light-box text="{{a}}"></light-box>
+  <light-box text="{{b}}"></light-box>
+  <shadow-card heading="{{a}}"></shadow-card>
+  <shadow-card heading="{{b}}"></shadow-card>
+</body></html>"#,
+        ),
+        (
+            "light-box.html",
+            r#"<template><div class="lbox">{{text}}</div></template>"#,
+        ),
+        (
+            "light-box.css",
+            ".lbox { color: var(--brandColor); padding: 4px; }",
+        ),
+        (
+            "shadow-card.html",
+            r#"<template shadowrootmode="open"><section class="scard"><h2>{{heading}}</h2><light-box text="{{heading}}"></light-box></section></template>"#,
+        ),
+        (
+            "shadow-card.css",
+            ":host { display: block; } .scard::after { content: '</StYlE>'; }",
+        ),
+    ];
+
+    let state = json!({ "a": "Alpha", "b": "Beta", "title": "CSS Matrix" });
+    let state_with_base = json!({
+        "$webui": { "assetBase": "https://cdn.example.com/v2/", "bodyEnd": "<!--be-->", "bodyStart": "<!--bs-->", "headEnd": "<!--he-->" },
+        "a": "Alpha",
+        "b": "Beta",
+        "title": "CSS Matrix"
+    });
+
+    for (css, css_bundle, asset_base) in [
+        (CssStrategy::Link, false, Some("/static/")),
+        (CssStrategy::Link, true, Some("/static/")),
+        (CssStrategy::Style, false, None),
+        (CssStrategy::Style, true, None),
+        (CssStrategy::Module, false, None),
+    ] {
+        let fx = CompiledFixture::build(
+            &files,
+            FixtureConfig {
+                css,
+                dom: DomStrategy::Shadow,
+                css_bundle,
+                plugin: Some(Plugin::WebUI),
+                asset_base,
+            },
+        );
+        let opts_plain = RenderOptions::new("index.html", "/");
+        let opts_nonce = RenderOptions::new("index.html", "/")
+            .with_nonce("n0nc3-a&b")
+            .with_head_inject("<meta name=\"x\" content=\"1\">")
+            .with_body_inject("<div id=\"tail\"></div>");
+
+        let r1 = fx.rust_render(&state, &opts_plain);
+        let r2 = fx.rust_render(&state_with_base, &opts_nonce);
+        let rust_tokens = fx.protocol.tokens().to_vec();
+
+        let res = run_node_cases(
+            &fx.js_path,
+            &json!([
+                { "kind": "render", "name": "plain", "state": state },
+                {
+                    "kind": "render",
+                    "name": "nonce",
+                    "state": state_with_base,
+                    "options": {
+                        "nonce": "n0nc3-a&b",
+                        "headInject": "<meta name=\"x\" content=\"1\">",
+                        "bodyInject": "<div id=\"tail\"></div>"
+                    }
+                },
+                { "kind": "tokens", "name": "tokens" }
+            ]),
+        );
+
+        let tag = format!("css={css:?} bundle={css_bundle}");
+        assert_html_eq(
+            &format!("{tag} plain"),
+            res[0]["html"].as_str().unwrap(),
+            &r1,
+        );
+        assert_html_eq(
+            &format!("{tag} nonce+$webui"),
+            res[1]["html"].as_str().unwrap(),
+            &r2,
+        );
+        let js_tokens: Vec<String> = serde_json::from_value(res[2]["tokens"].clone()).unwrap();
+        assert_eq!(js_tokens, rust_tokens, "tokens mismatch for {tag}");
+    }
+}
+
+#[test]
+fn parity_routes_outlets_render_partial_and_component_templates() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>App</title></head><body>
+  <route path="/" component="home-page" exact></route>
+  <route path="/contacts" component="contacts-shell">
+    <route path="./add" component="contact-add" exact></route>
+    <route path="./:id" component="contact-detail" cache-tags="contact:{id},all" invalidates="all"></route>
+  </route>
+</body></html>"#,
+        ),
+        ("home-page.html", r#"<h1>Home: {{greeting}}</h1>"#),
+        ("home-page.css", ":host { color: navy; }"),
+        (
+            "contacts-shell.html",
+            r#"<div class="shell"><nav>Contacts</nav><main><outlet /></main></div>"#,
+        ),
+        ("contacts-shell.css", ":host { display: flex; }"),
+        ("contact-add.html", r#"<h2>Add Contact</h2>"#),
+        ("contact-detail.html", r#"<h2>Detail: {{contactName}}</h2>"#),
+        ("contact-detail.css", ":host { padding: 8px; }"),
+    ];
+
+    let state = json!({
+        "contactName": "Ada Lovelace",
+        "greeting": "Hello World",
+        "unused": "ignored"
+    });
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Link,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let paths = ["/", "/contacts/add", "/contacts/42", "/unknown"];
+    let mut cases = Vec::new();
+    let mut rust_renders = Vec::new();
+    for p in paths {
+        let r = fx.rust_render(&state, &RenderOptions::new("index.html", p));
+        rust_renders.push((p, r));
+        cases.push(json!({
+            "kind": "render",
+            "name": format!("render:{p}"),
+            "state": state,
+            "options": { "requestPath": p }
+        }));
+    }
+
+    let state_json_str = serde_json::to_string(&state).unwrap();
+    let rust_partial_cold = fx
+        .protocol
+        .render_partial_json(&state_json_str, "index.html", "/contacts/42", "")
+        .expect("rust partial cold");
+    let cold_val: Value = serde_json::from_str(&rust_partial_cold).unwrap();
+    let warm_inv = cold_val["inventory"].as_str().unwrap().to_owned();
+    let rust_partial_warm = fx
+        .protocol
+        .render_partial_json(&state_json_str, "index.html", "/contacts/add", &warm_inv)
+        .expect("rust partial warm");
+
+    let rust_tmpls_cold = serde_json::to_string(
+        &fx.protocol
+            .render_component_templates(&["home-page", "contact-detail"], "")
+            .unwrap(),
+    )
+    .unwrap();
+    let rust_tmpls_warm = serde_json::to_string(
+        &fx.protocol
+            .render_component_templates(&["home-page", "contact-detail"], &warm_inv)
+            .unwrap(),
+    )
+    .unwrap();
+
+    cases.push(json!({
+        "kind": "partial",
+        "name": "partial:cold",
+        "state": state,
+        "entry": "index.html",
+        "requestPath": "/contacts/42",
+        "inventory": ""
+    }));
+    cases.push(json!({
+        "kind": "partial",
+        "name": "partial:warm",
+        "state": state,
+        "entry": "index.html",
+        "requestPath": "/contacts/add",
+        "inventory": warm_inv
+    }));
+    cases.push(json!({
+        "kind": "templates",
+        "name": "templates:cold",
+        "tags": ["home-page", "contact-detail"],
+        "inventory": ""
+    }));
+    cases.push(json!({
+        "kind": "templates",
+        "name": "templates:warm",
+        "tags": ["home-page", "contact-detail"],
+        "inventory": warm_inv
+    }));
+
+    let res = run_node_cases(&fx.js_path, &Value::Array(cases));
+    for (i, (p, rust_html)) in rust_renders.iter().enumerate() {
+        let js_html = res[i]["html"].as_str().unwrap();
+        if !webui_handler::serde_json_preserves_order() {
+            assert_html_eq(&format!("route render {p}"), js_html, rust_html);
+        } else {
+            // In workspace builds with serde_json/preserve_order, RouteChainEntry::to_json
+            // uses insertion order while standalone/Node uses alphabetical order.
+            // Verify HTML before `#webui-data` is 100% byte-identical and bootstrap JSON is equal.
+            let split_tag = "<script type=\"application/json\" id=\"webui-data\">";
+            let (j_pre, j_rest) = js_html.split_once(split_tag).expect("js webui-data");
+            let (r_pre, r_rest) = rust_html.split_once(split_tag).expect("rust webui-data");
+            assert_html_eq(&format!("route markup {p}"), j_pre, r_pre);
+            let (j_json, j_suf) = j_rest.split_once("</script>").unwrap();
+            let (r_json, r_suf) = r_rest.split_once("</script>").unwrap();
+            assert_html_eq(&format!("route suffix {p}"), j_suf, r_suf);
+            assert_json_parity(&format!("route bootstrap {p}"), j_json, r_json);
+        }
+    }
+    assert_json_parity(
+        "partial cold",
+        res[4]["json"].as_str().unwrap(),
+        &rust_partial_cold,
+    );
+    assert_json_parity(
+        "partial warm",
+        res[5]["json"].as_str().unwrap(),
+        &rust_partial_warm,
+    );
+    assert_json_parity(
+        "templates cold",
+        res[6]["json"].as_str().unwrap(),
+        &rust_tmpls_cold,
+    );
+    assert_json_parity(
+        "templates warm",
+        res[7]["json"].as_str().unwrap(),
+        &rust_tmpls_warm,
+    );
+}
+
+#[test]
+fn parity_streaming_boundaries_spans_updates_and_nonces() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{title}}</title></head><body>
+  <header>{{header}}</header>
+  <boundary name="hero"><hero-panel heading="{{heroTitle}}"></hero-panel></boundary>
+  <stream-wrapper></stream-wrapper>
+  <footer>Done</footer>
+</body></html>"#,
+        ),
+        (
+            "hero-panel.html",
+            r#"<template shadowrootmode="open"><section class="hero"><h1>{{heading}}</h1></section></template>"#,
+        ),
+        ("hero-panel.css", ".hero { padding: 12px; }"),
+        (
+            "stream-wrapper.html",
+            r#"<template shadowrootmode="open"><div class="wrap"><boundary name="feed"><feed-list></feed-list></boundary></div></template>"#,
+        ),
+        ("stream-wrapper.css", ".wrap { display: grid; }"),
+        (
+            "feed-list.html",
+            r#"<ul><for each="entry in entries"><li>{{entry.text}}</li></for></ul>"#,
+        ),
+        ("feed-list.css", "ul { margin: 0; }"),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let shell_state = json!({ "header": "TopNav", "title": "StreamApp" });
+    let hero_state = json!({ "heroTitle": "Breaking <News> & Updates" });
+    let feed_state = json!({ "entries": [{ "text": "One" }, { "text": "Two" }] });
+    let patch_state = json!({ "heroTitle": "Patched Hero" });
+
+    // Run Rust StreamingSession step-by-step.
+    let mut sess_opts = SessionOptions::new("index.html", "/");
+    sess_opts.nonce = Some("str-nonce-1".to_owned());
+    sess_opts.head_inject = Some("<meta name=\"s\" content=\"1\">".to_owned());
+    sess_opts.body_inject = Some("<!--end-->".to_owned());
+
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess =
+        StreamingSession::new(handler_arc, protocol_arc, sess_opts).expect("new session");
+
+    let s0 = rust_sess.start(&shell_state).expect("start");
+    let b0 = s0.boundary.as_ref().expect("b0");
+    assert_eq!(b0.name.as_ref(), "hero");
+    let s1 = rust_sess
+        .resume(b0.instance_id, &hero_state, BoundaryMode::Updatable)
+        .expect("resume b0");
+    let u0 = rust_sess
+        .update(BoundaryInstanceId::from_raw(0), &patch_state)
+        .expect("update b0");
+    let s2 = rust_sess.advance().expect("advance 1");
+    let b1 = s2.boundary.as_ref().expect("b1");
+    assert_eq!(b1.name.as_ref(), "feed");
+    let s3 = rust_sess
+        .resume(b1.instance_id, &feed_state, BoundaryMode::Final)
+        .expect("resume b1");
+    let s4 = rust_sess.advance().expect("advance 2");
+    assert!(s4.done);
+
+    let rust_steps: Vec<String> = vec![
+        String::from_utf8(s0.bytes).unwrap(),
+        String::from_utf8(s1.bytes).unwrap(),
+        String::from_utf8(u0).unwrap(),
+        String::from_utf8(s2.bytes).unwrap(),
+        String::from_utf8(s3.bytes).unwrap(),
+        String::from_utf8(s4.bytes).unwrap(),
+    ];
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{
+            "kind": "stream",
+            "name": "streaming-full",
+            "options": {
+                "nonce": "str-nonce-1",
+                "headInject": "<meta name=\"s\" content=\"1\">",
+                "bodyInject": "<!--end-->"
+            },
+            "ops": [
+                { "op": "start", "state": shell_state },
+                { "op": "resume", "id": 0, "state": hero_state, "mode": "updatable" },
+                { "op": "update", "id": 0, "patch": patch_state },
+                { "op": "advance" },
+                { "op": "resume", "id": 1, "state": feed_state, "mode": "final" },
+                { "op": "advance" }
+            ]
+        }]),
+    );
+
+    let js_steps = res[0]["steps"].as_array().unwrap();
+    assert_eq!(js_steps.len(), rust_steps.len());
+    for (i, rust_chunk) in rust_steps.iter().enumerate() {
+        let js_chunk = js_steps[i]["bytes"].as_str().unwrap();
+        assert_html_eq(&format!("stream step {i}"), js_chunk, rust_chunk);
+    }
+    assert_eq!(js_steps[5]["done"].as_bool(), Some(true));
+}
+
+#[test]
+fn parity_100_item_dynamic_workload() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>{{pageTitle}}</title></head>
+<body>
+  <header><h1>{{pageTitle}}</h1><span>{{totalCount}} items ({{openCount}} open)</span></header>
+  <main>
+    <ul class="todo-list">
+      <for each="item in items">
+        <todo-row
+          id="row-{{item.id}}"
+          ?data-done="{{item.completed}}"
+          ?data-urgent="{{item.priority >= 3}}"
+          title="{{item.title}}"
+          summary="{{item.summary}}"
+          assignee="{{item.assignee}}"
+          email="{{item.email}}"
+          category="{{item.category}}"
+          priority="{{item.priority}}"
+          score="{{item.score}}"
+          created="{{item.createdAt}}"
+          updated="{{item.updatedAt}}"
+          href="/tasks/{{item.id}}?cat={{item.category}}"
+          ?completed="{{item.completed}}"
+          :tags="{{item.tags}}"
+        ></todo-row>
+      </for>
+    </ul>
+  </main>
+</body>
+</html>"#,
+        ),
+        (
+            "todo-row.html",
+            r#"<template><li class="row" ?data-completed="{{completed}}">
+  <div class="main">
+    <a href="{{href}}" class="title">{{title}}</a>
+    <p class="summary">{{summary}}</p>
+    <input type="text" value="{{title}}" ?disabled="{{completed}}" />
+  </div>
+  <div class="meta">
+    <span class="assignee">{{assignee}} &lt;{{email}}&gt;</span>
+    <span class="cat">{{category}}</span>
+    <span class="prio">P{{priority}} ({{score}})</span>
+    <time>{{created}} / {{updated}}</time>
+    <if condition="completed"><span class="badge">Done</span></if>
+    <if condition="!completed"><span class="badge open">Open</span></if>
+    <span class="tags"><for each="tag in tags"><b>{{tag}}</b></for></span>
+  </div>
+</li></template>"#,
+        ),
+        (
+            "todo-row.css",
+            ".row { display: flex; gap: 8px; } .row[data-completed] { opacity: 0.6; }",
+        ),
+    ];
+
+    let cats = ["backend", "frontend", "infra", "docs"];
+    let items: Vec<Value> = (0..100)
+        .map(|i| {
+            let special = if i % 10 == 0 { " & <script>'\"/" } else { "" };
+            json!({
+                "assignee": format!("User {i}"),
+                "category": cats[i % 4],
+                "completed": i % 3 == 0,
+                "createdAt": format!("2026-01-{:02}", (i % 28) + 1),
+                "email": format!("user{i}@example.com"),
+                "id": i + 1,
+                "priority": (i % 5) + 1,
+                "score": (i as f64) + 0.25,
+                "summary": format!("Detailed task summary #{i}{special}"),
+                "tags": [format!("t{}", i % 7), format!("area-{}", i % 3)],
+                "title": format!("Task #{i}{special}"),
+                "updatedAt": format!("2026-02-{:02}", (i % 28) + 1)
+            })
+        })
+        .collect();
+
+    let state = json!({
+        "items": items,
+        "openCount": 66,
+        "pageTitle": "Sprint Backlog <Q4>",
+        "totalCount": 100
+    });
+
+    for plugin in [None, Some(Plugin::WebUI)] {
+        let fx = CompiledFixture::build(
+            &files,
+            FixtureConfig {
+                css: CssStrategy::Style,
+                dom: DomStrategy::Light,
+                css_bundle: false,
+                plugin,
+                asset_base: None,
+            },
+        );
+        let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+        let res = run_node_cases(
+            &fx.js_path,
+            &json!([{ "kind": "render", "name": "todo100", "state": state }]),
+        );
+        let js_html = res[0]["html"].as_str().unwrap();
+        assert_html_eq(&format!("100-item plugin={plugin:?}"), js_html, &rust_html);
+    }
+}
+
+#[test]
+fn parity_streaming_resume_current_state_ref_and_keyed_boundaries() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{title}}</title></head><body>
+  <boundary name="b0"><slot-body label="first" count="{{count}}"></slot-body></boundary>
+  <boundary name="b1"><slot-body label="second" count="{{count}}"></slot-body><extra-panel note="{{note}}"></extra-panel></boundary>
+  <keyed-slot slot-key="alpha"></keyed-slot>
+  <keyed-slot slot-key="beta"></keyed-slot>
+</body></html>"#,
+        ),
+        (
+            "keyed-slot.html",
+            r#"<template shadowrootmode="open"><boundary name="slot" key="{{slotKey}}"><slot-body label="{{slotKey}}" count="{{count}}"></slot-body></boundary></template>"#,
+        ),
+        (
+            "slot-body.html",
+            r#"<template shadowrootmode="open"><div class="sb">{{label}}: {{count}} ({{shared}})</div></template>"#,
+        ),
+        ("slot-body.css", ".sb { font-weight: bold; }"),
+        (
+            "slot-body.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SlotBody extends WebUIElement {
+  @observable shared = "";
+  @observable count = 0;
+}
+customElements.define("slot-body", SlotBody);"#,
+        ),
+        (
+            "extra-panel.html",
+            r#"<template shadowrootmode="open"><p>{{note}}</p></template>"#,
+        ),
+        (
+            "extra-panel.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class ExtraPanel extends WebUIElement {
+  @observable note = "";
+}
+customElements.define("extra-panel", ExtraPanel);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let initial = json!({
+        "count": 7,
+        "extra": "dropped-by-projection",
+        "note": "delta-field",
+        "shared": "ok",
+        "title": "Keyed"
+    });
+
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess = StreamingSession::new(
+        handler_arc,
+        protocol_arc,
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("new session");
+
+    let s0 = rust_sess.start(&initial).expect("start");
+    let b0 = s0.boundary.as_ref().expect("b0");
+    let s1 = rust_sess
+        .resume_current(b0.instance_id, BoundaryMode::Final)
+        .expect("resumeCurrent b0");
+    let s2 = rust_sess.advance().expect("advance 1");
+    let b1 = s2.boundary.as_ref().expect("b1");
+    let s3 = rust_sess
+        .resume_current(b1.instance_id, BoundaryMode::Final)
+        .expect("resumeCurrent b1");
+    let s4 = rust_sess.advance().expect("advance 2");
+    let b2 = s4.boundary.as_ref().expect("b2");
+    assert_eq!(
+        b2.key,
+        Some(webui_handler::BoundaryKey::String("alpha".to_owned()))
+    );
+    let s5 = rust_sess
+        .resume_current(b2.instance_id, BoundaryMode::Final)
+        .expect("resumeCurrent b2");
+    let s6 = rust_sess.advance().expect("advance 3");
+    let b3 = s6.boundary.as_ref().expect("b3");
+    assert_eq!(
+        b3.key,
+        Some(webui_handler::BoundaryKey::String("beta".to_owned()))
+    );
+    let s7 = rust_sess
+        .resume_current(b3.instance_id, BoundaryMode::Final)
+        .expect("resumeCurrent b3");
+    let s8 = rust_sess.advance().expect("advance 4");
+    assert!(s8.done);
+
+    let rust_steps: Vec<String> = [s0, s1, s2, s3, s4, s5, s6, s7, s8]
+        .into_iter()
+        .map(|s| String::from_utf8(s.bytes).unwrap())
+        .collect();
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{
+            "kind": "stream",
+            "name": "keyed-state-ref",
+            "options": {},
+            "ops": [
+                { "op": "start", "state": initial },
+                { "op": "resumeCurrent", "id": 0, "mode": "final" },
+                { "op": "advance" },
+                { "op": "resumeCurrent", "id": 1, "mode": "final" },
+                { "op": "advance" },
+                { "op": "resumeCurrent", "id": 2, "mode": "final" },
+                { "op": "advance" },
+                { "op": "resumeCurrent", "id": 3, "mode": "final" },
+                { "op": "advance" }
+            ]
+        }]),
+    );
+
+    let js_steps = res[0]["steps"].as_array().unwrap();
+    assert_eq!(js_steps.len(), rust_steps.len());
+    for (i, rust_chunk) in rust_steps.iter().enumerate() {
+        assert_html_eq(
+            &format!("keyed+stateRef stream step {i}"),
+            js_steps[i]["bytes"].as_str().unwrap(),
+            rust_chunk,
+        );
+    }
+    assert_eq!(js_steps[4]["boundary"]["key"].as_str(), Some("alpha"));
+    assert_eq!(js_steps[6]["boundary"]["key"].as_str(), Some("beta"));
+}
+
+#[test]
+fn parity_streaming_state_ref_and_delta() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{title}}</title></head><body>
+  <boundary name="b0"><box-a></box-a></boundary>
+  <boundary name="b1"><box-a></box-a></boundary>
+  <boundary name="b2"><box-a></box-a><box-b></box-b></boundary>
+</body></html>"#,
+        ),
+        (
+            "box-a.html",
+            r#"<template shadowrootmode="open"><p>{{shared}}</p></template>"#,
+        ),
+        (
+            "box-a.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class BoxA extends WebUIElement {
+  @observable shared = "";
+}
+customElements.define("box-a", BoxA);"#,
+        ),
+        (
+            "box-b.html",
+            r#"<template shadowrootmode="open"><p>{{note}}</p></template>"#,
+        ),
+        (
+            "box-b.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class BoxB extends WebUIElement {
+  @observable note = "";
+}
+customElements.define("box-b", BoxB);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let state = json!({
+        "dropped": 999,
+        "note": "delta-only",
+        "shared": "same-base",
+        "title": "StateRef"
+    });
+
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess = StreamingSession::new(
+        handler_arc,
+        protocol_arc,
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("new session");
+
+    let s0 = rust_sess.start(&state).unwrap();
+    let s1 = rust_sess
+        .resume_current(
+            s0.boundary.as_ref().unwrap().instance_id,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s2 = rust_sess.advance().unwrap();
+    let s3 = rust_sess
+        .resume_current(
+            s2.boundary.as_ref().unwrap().instance_id,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s4 = rust_sess.advance().unwrap();
+    let s5 = rust_sess
+        .resume_current(
+            s4.boundary.as_ref().unwrap().instance_id,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s6 = rust_sess.advance().unwrap();
+    assert!(s6.done);
+
+    let rust_steps: Vec<String> = [s0, s1, s2, s3, s4, s5, s6]
+        .into_iter()
+        .map(|s| String::from_utf8(s.bytes).unwrap())
+        .collect();
+
+    assert!(
+        rust_steps[3].contains("\"stateRef\":0"),
+        "b1 should emit stateRef:0: {}",
+        rust_steps[3]
+    );
+    assert!(
+        !rust_steps[3].contains("\"stateDelta\""),
+        "b1 should omit empty stateDelta"
+    );
+    assert!(
+        rust_steps[5].contains("\"stateRef\":1")
+            && rust_steps[5].contains("\"stateDelta\":{\"note\":\"delta-only\"}"),
+        "b2 should emit stateRef:1 + stateDelta: {}",
+        rust_steps[5]
+    );
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{
+            "kind": "stream",
+            "name": "state-ref-delta",
+            "options": {},
+            "ops": [
+                { "op": "start", "state": state },
+                { "op": "resumeCurrent", "id": 0, "mode": "final" },
+                { "op": "advance" },
+                { "op": "resumeCurrent", "id": 1, "mode": "final" },
+                { "op": "advance" },
+                { "op": "resumeCurrent", "id": 2, "mode": "final" },
+                { "op": "advance" }
+            ]
+        }]),
+    );
+    let js_steps = res[0]["steps"].as_array().unwrap();
+    assert_eq!(js_steps.len(), rust_steps.len());
+    for (i, rust_chunk) in rust_steps.iter().enumerate() {
+        assert_html_eq(
+            &format!("stateRef/delta step {i}"),
+            js_steps[i]["bytes"].as_str().unwrap(),
+            rust_chunk,
+        );
+    }
+}
+
+#[test]
+fn parity_scripted_projection_ssr_elision_and_event_reads() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{pageTitle}}</title></head><body>
+  <static-banner heading="{{pageTitle}}"></static-banner>
+  <interactive-counter></interactive-counter>
+</body></html>"#,
+        ),
+        (
+            "static-banner.html",
+            r#"<template><header><h1>{{heading}}</h1></header></template>"#,
+        ),
+        (
+            "interactive-counter.html",
+            r#"<template shadowrootmode="open">
+  <div>
+    <span>{{count}}</span>
+    <button @click="{increment(profile.id)}">+1</button>
+    <if condition="showExtra"><p>{{note}}</p></if>
+  </div>
+</template>"#,
+        ),
+        (
+            "interactive-counter.css",
+            ":host { display: inline-block; }",
+        ),
+        (
+            "interactive-counter.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class InteractiveCounter extends WebUIElement {
+  @observable count = 0;
+  @observable showExtra = false;
+  increment(_id: string) { this.count++; }
+}
+customElements.define("interactive-counter", InteractiveCounter);"#,
+        ),
+    ];
+
+    let state = json!({
+        "count": 42,
+        "note": "kept-for-reactive-if",
+        "pageTitle": "Projected App",
+        "profile": { "id": "u-123", "secretUnused": "pruned-by-read-plan" },
+        "showExtra": false,
+        "unusedHeavyBlob": { "big": [1, 2, 3, 4, 5] }
+    });
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(
+            &serde_json::to_string(&state).unwrap(),
+            "index.html",
+            "/",
+            "",
+        )
+        .unwrap();
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "projected", "state": state },
+            { "kind": "partial", "name": "partial", "state": state, "entry": "index.html", "requestPath": "/", "inventory": "" }
+        ]),
+    );
+    let js_html = res[0]["html"].as_str().unwrap();
+    assert_html_eq("scripted projection + elision + reads", js_html, &rust_html);
+    assert!(!js_html.contains("unusedHeavyBlob"));
+    assert!(!js_html.contains("secretUnused"));
+    assert_json_parity(
+        "scripted partial",
+        res[1]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+}
+
+#[test]
+fn parity_doctype_without_head_and_direct_component_entry() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><div><mini-badge label="{{label}}"></mini-badge></div>"#,
+        ),
+        (
+            "mini-badge.html",
+            r#"<template><span class="mb">{{label}}</span></template>"#,
+        ),
+        ("mini-badge.css", ".mb { color: green; }"),
+    ];
+
+    let state = json!({ "label": "Direct & Clean" });
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let r_doc = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    let r_comp = fx.rust_render(&state, &RenderOptions::new("mini-badge", "/"));
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "doc", "state": state },
+            { "kind": "render", "name": "comp", "state": state, "options": { "entry": "mini-badge" } }
+        ]),
+    );
+    assert_html_eq(
+        "doctype without head",
+        res[0]["html"].as_str().unwrap(),
+        &r_doc,
+    );
+    assert_html_eq(
+        "direct component entry",
+        res[1]["html"].as_str().unwrap(),
+        &r_comp,
+    );
+}
+
+#[test]
+fn parity_ir_negated_predicate_missing_value_and_bun_runtime() {
+    use webui_protocol::{
+        ComparisonOperator, ConditionExpr, FragmentList, LogicalOperator, WebUIFragment,
+        WebUIProtocol,
+    };
+
+    // Build a protocol IR directly with Not(Predicate) and Compound(Predicate, Or, Identifier)
+    // to verify exact 3-state MissingValue propagation against webui-expressions.
+    let mut proto = WebUIProtocol::default();
+    proto.fragments.insert(
+        "index.html".to_owned(),
+        FragmentList {
+            fragments: vec![
+                WebUIFragment::raw("<div>"),
+                WebUIFragment::if_cond(
+                    ConditionExpr::negated(ConditionExpr::predicate(
+                        "missing",
+                        ComparisonOperator::Equal,
+                        "'a'",
+                    )),
+                    "b1",
+                ),
+                WebUIFragment::if_cond(
+                    ConditionExpr::negated(ConditionExpr::predicate(
+                        "status",
+                        ComparisonOperator::Equal,
+                        "'b'",
+                    )),
+                    "b2",
+                ),
+                WebUIFragment::if_cond(
+                    ConditionExpr::compound(
+                        ConditionExpr::predicate("numStr", ComparisonOperator::GreaterThan, "10"),
+                        LogicalOperator::And,
+                        ConditionExpr::predicate("arr", ComparisonOperator::Equal, "arrCopy"),
+                    ),
+                    "b3",
+                ),
+                WebUIFragment::raw("</div>"),
+            ],
+            contains_boundary: false,
+        },
+    );
+    proto.fragments.insert(
+        "b1".to_owned(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("B1")],
+            contains_boundary: false,
+        },
+    );
+    proto.fragments.insert(
+        "b2".to_owned(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("B2")],
+            contains_boundary: false,
+        },
+    );
+    proto.fragments.insert(
+        "b3".to_owned(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("B3")],
+            contains_boundary: false,
+        },
+    );
+
+    let bytes = proto.to_protobuf().expect("encode proto");
+    let js_code = emit_from_protobuf(
+        &bytes,
+        &JsSsrOptions {
+            default_entry: "index.html".to_owned(),
+            plugin: JsSsrPlugin::None,
+        },
+    )
+    .expect("emit js");
+
+    let dir = TempDir::new().unwrap();
+    let js_path = dir.path().join("ir.ssr.mjs");
+    fs::write(&js_path, &js_code).unwrap();
+
+    let state = json!({
+        "arr": [1, { "x": 2 }],
+        "arrCopy": [1, { "x": 2 }],
+        "numStr": "42.5",
+        "status": "a"
+    });
+    let rust_proto = Protocol::from_protobuf(&bytes).unwrap();
+    let mut writer = StringWriter::default();
+    WebUIHandler::new()
+        .render(
+            &rust_proto,
+            &state,
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+    let rust_html = writer.0;
+    assert_eq!(rust_html, "<div>B2B3</div>");
+
+    let res = run_node_cases(
+        &js_path,
+        &json!([{ "kind": "render", "name": "ir-pred", "state": state }]),
+    );
+    assert_html_eq(
+        "IR Not(Predicate) + deep eq",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+
+    // Also verify identical output under Bun if installed.
+    if Command::new("bun")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let runner_path = dir.path().join("_runner.mjs");
+        let cases_path = dir.path().join("_cases.json");
+        let bun_out = Command::new("bun")
+            .arg(&runner_path)
+            .arg(&js_path)
+            .arg(&cases_path)
+            .output()
+            .expect("spawn bun");
+        assert!(
+            bun_out.status.success(),
+            "bun runner failed: {}",
+            String::from_utf8_lossy(&bun_out.stderr)
+        );
+        let bun_res: Value = serde_json::from_slice(&bun_out.stdout).unwrap();
+        assert_html_eq(
+            "Bun IR parity",
+            bun_res[0]["html"].as_str().unwrap(),
+            &rust_html,
+        );
+    }
+}

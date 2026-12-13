@@ -48,6 +48,35 @@ pub struct BuildArgs {
     /// Missing unresolved CSS tokens fail the build.
     #[arg(long)]
     pub theme: Option<String>,
+
+    /// Emit an ahead-of-time JavaScript ESM SSR module (`<protocol>.ssr.mjs` and
+    /// `<protocol>.ssr.d.ts`) alongside the compiled protocol. Zero `eval`,
+    /// zero native addon required; runs on Node, Bun, Deno, and edge runtimes.
+    #[arg(long)]
+    pub emit_js_ssr: bool,
+}
+
+/// Derive `(module_filename, declaration_filename)` for `--emit-js-ssr` from the
+/// protocol filename (e.g. `protocol.bin` -> `protocol.ssr.mjs` + `protocol.ssr.d.ts`).
+fn js_ssr_output_names(protocol_name: &std::ffi::OsStr) -> (OsString, OsString) {
+    let stem = Path::new(protocol_name)
+        .file_stem()
+        .unwrap_or_else(|| std::ffi::OsStr::new("protocol"));
+    let mut module_name = stem.to_os_string();
+    module_name.push(".ssr.mjs");
+    let mut decl_name = stem.to_os_string();
+    decl_name.push(".ssr.d.ts");
+    (module_name, decl_name)
+}
+
+fn resolve_js_ssr_plugin(plugin: Option<Plugin>) -> Result<webui::JsSsrPlugin> {
+    match plugin {
+        None => Ok(webui::JsSsrPlugin::None),
+        Some(Plugin::WebUI) => Ok(webui::JsSsrPlugin::WebUI),
+        Some(other) => anyhow::bail!(
+            "--emit-js-ssr is supported for plain SSR and `--plugin webui`, not `--plugin {other}`.\nhelp: Omit --emit-js-ssr or build with `--plugin webui`."
+        ),
+    }
 }
 
 /// Resolve the `--out` argument into `(output_directory, protocol_filename)`.
@@ -74,19 +103,36 @@ fn resolve_out(out: &Path) -> (PathBuf, OsString) {
     }
 }
 
+struct OutputValidation<'a> {
+    out_dir: &'a Path,
+    modules_out: &'a Path,
+    protocol_name: &'a std::ffi::OsStr,
+    js_ssr_names: Option<&'a (OsString, OsString)>,
+    metafile: Option<&'a Path>,
+}
+
 fn validate_output_file_names(
-    out_dir: &Path,
-    modules_out: &Path,
-    protocol_name: &std::ffi::OsStr,
+    layout: &OutputValidation<'_>,
     result: &webui::BuildResult,
-    metafile: Option<&Path>,
 ) -> Result<()> {
+    let out_dir = layout.out_dir;
+    let modules_out = layout.modules_out;
     let mut paths = OutputPathSet::with_capacity(
-        2 + result.css_files.len()
+        4 + result.css_files.len()
             + result.component_asset_files.len()
-            + usize::from(metafile.is_some()),
+            + usize::from(layout.metafile.is_some()),
     );
-    paths.insert(&out_dir.join(protocol_name))?;
+    paths.insert(&out_dir.join(layout.protocol_name))?;
+    if let Some((module_name, decl_name)) = layout.js_ssr_names {
+        for name in [module_name, decl_name] {
+            if !paths.insert(&out_dir.join(name))? {
+                anyhow::bail!(
+                    "generated JS SSR output '{}' collides with another build output.",
+                    Path::new(name).display()
+                );
+            }
+        }
+    }
     for (name, _) in &result.css_files {
         if !paths.insert(&out_dir.join(name))? {
             anyhow::bail!(
@@ -123,7 +169,7 @@ fn validate_output_file_names(
             );
         }
     }
-    if let Some(metafile) = metafile {
+    if let Some(metafile) = layout.metafile {
         component_asset_output::validate_metafile_path(
             modules_out,
             metafile,
@@ -218,6 +264,14 @@ fn run(args: &BuildArgs) -> Result<()> {
     }
     eprintln!();
 
+    let js_ssr_plugin = args
+        .emit_js_ssr
+        .then(|| resolve_js_ssr_plugin(args.app_args.plugin))
+        .transpose()?;
+    let js_ssr_names = args
+        .emit_js_ssr
+        .then(|| js_ssr_output_names(&protocol_name));
+
     let mut build_options = args.app_args.to_build_options(&app)?;
     build_options.component_asset_roots = args.emit_component_assets.clone();
     build_options.metafile = metafile.is_some();
@@ -228,18 +282,52 @@ fn run(args: &BuildArgs) -> Result<()> {
         .map(|theme| load_theme(theme, &app))
         .transpose()?;
     let result = webui::build(build_options).with_context(|| "Build failed")?;
+    let js_ssr_source = match js_ssr_plugin {
+        Some(plugin) => Some(
+            webui::emit_js_ssr(
+                &result.protocol,
+                &webui::JsSsrOptions {
+                    default_entry: args.app_args.entry.clone(),
+                    plugin,
+                },
+            )
+            .with_context(|| "Failed to emit AOT JS SSR module")?,
+        ),
+        None => None,
+    };
     validate_output_file_names(
-        &out_dir,
-        modules_out,
-        &protocol_name,
+        &OutputValidation {
+            out_dir: &out_dir,
+            modules_out,
+            protocol_name: &protocol_name,
+            js_ssr_names: js_ssr_names.as_ref(),
+            metafile: metafile.as_deref(),
+        },
         &result,
-        metafile.as_deref(),
     )?;
 
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("Failed to create {}", out_dir.display()))?;
     fs::write(&protocol_path, &result.protocol_bytes)
         .with_context(|| format!("Failed to write {}", protocol_path.display()))?;
+    if let (Some((module_name, decl_name)), Some(source)) = (&js_ssr_names, &js_ssr_source) {
+        fs::write(out_dir.join(module_name), source).with_context(|| {
+            format!(
+                "Failed to write {} to {}",
+                Path::new(module_name).display(),
+                out_dir.display()
+            )
+        })?;
+        fs::write(out_dir.join(decl_name), webui::emit_js_ssr_declaration()).with_context(
+            || {
+                format!(
+                    "Failed to write {} to {}",
+                    Path::new(decl_name).display(),
+                    out_dir.display()
+                )
+            },
+        )?;
+    }
     for (name, content) in &result.css_files {
         fs::write(out_dir.join(name), content)
             .with_context(|| format!("Failed to write {name} to {}", out_dir.display()))?;
@@ -333,11 +421,19 @@ fn run(args: &BuildArgs) -> Result<()> {
             .iter()
             .map(|module| module.files().count())
             .sum::<usize>()
-        + usize::from(metafile_written);
+        + usize::from(metafile_written)
+        + if js_ssr_names.is_some() { 2 } else { 0 };
     output::success(&format!(
         "Wrote {}",
         console::style(Path::new(&protocol_name).display()).bold()
     ));
+    if let Some((module_name, decl_name)) = &js_ssr_names {
+        output::success(&format!(
+            "Wrote {} and {}",
+            console::style(Path::new(module_name).display()).bold(),
+            console::style(Path::new(decl_name).display()).bold()
+        ));
+    }
 
     for advisory in &result.warnings {
         output::warning_diagnostic(advisory);
@@ -379,6 +475,7 @@ pub fn build(app: &std::path::Path, out: &std::path::Path, entry: &str) -> Resul
         modules_out: None,
         metafile: None,
         theme: None,
+        emit_js_ssr: false,
     })
 }
 
@@ -470,6 +567,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -502,6 +600,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         }
     }
 
@@ -584,6 +683,7 @@ mod tests {
             modules_out: Some(asset_dir.path().to_path_buf()),
             metafile: Some(out_dir.path().join("component-assets.meta.json")),
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -661,6 +761,7 @@ mod tests {
             modules_out: Some(asset_dir.path().to_path_buf()),
             metafile: Some(metafile.clone()),
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -715,6 +816,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         });
 
         assert!(result.is_err());
@@ -754,6 +856,7 @@ mod tests {
             modules_out: None,
             metafile: Some(collision.clone()),
             theme: None,
+            emit_js_ssr: false,
         });
 
         assert!(result.is_err());
@@ -800,6 +903,7 @@ mod tests {
             modules_out: None,
             metafile: Some(real_out.join("protocol.bin")),
             theme: None,
+            emit_js_ssr: false,
         });
 
         assert!(result.is_err());
@@ -846,6 +950,7 @@ mod tests {
             modules_out: None,
             metafile: Some(target.join("protocol.bin")),
             theme: None,
+            emit_js_ssr: false,
         });
 
         assert!(result.is_err());
@@ -891,6 +996,7 @@ mod tests {
             modules_out: None,
             metafile: Some(metafile_alias),
             theme: None,
+            emit_js_ssr: false,
         });
 
         assert!(result.is_err());
@@ -934,6 +1040,7 @@ mod tests {
             modules_out: None,
             metafile: Some(metafile),
             theme: None,
+            emit_js_ssr: false,
         });
 
         assert!(result.is_err());
@@ -968,6 +1075,7 @@ mod tests {
             modules_out: None,
             metafile: Some(out_dir.path().join("meta.json")),
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -1004,6 +1112,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         }
     }
 
@@ -1185,6 +1294,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         });
 
         let error = result.unwrap_err();
@@ -1225,6 +1335,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -1355,6 +1466,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -1431,6 +1543,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -1512,6 +1625,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -1585,6 +1699,7 @@ mod tests {
                     .to_string_lossy()
                     .to_string(),
             ),
+            emit_js_ssr: false,
         });
 
         let err = result.expect_err("missing theme token must fail");
@@ -1630,6 +1745,7 @@ mod tests {
             modules_out: None,
             metafile: None,
             theme: None,
+            emit_js_ssr: false,
         })
         .unwrap();
 
@@ -1724,6 +1840,7 @@ mod tests {
             metafile: None,
             modules_out: None,
             theme: None,
+            emit_js_ssr: false,
         };
         execute(&link_args).unwrap();
 
@@ -1776,6 +1893,7 @@ mod tests {
             metafile: None,
             modules_out: None,
             theme: None,
+            emit_js_ssr: false,
         };
         execute(&style_args).unwrap();
         let style_proto =
@@ -1810,6 +1928,7 @@ mod tests {
             metafile: None,
             modules_out: None,
             theme: None,
+            emit_js_ssr: false,
         };
         execute(&module_args).unwrap();
         let module_proto = WebUIProtocol::from_protobuf(
@@ -1819,6 +1938,102 @@ mod tests {
         assert_eq!(
             module_proto.components.get("my-card").unwrap().css,
             ":host([size=small]){color:#abc;padding:0 .5rem}"
+        );
+    }
+
+    #[test]
+    fn test_build_emit_js_ssr_writes_esm_and_declaration() {
+        let app_dir = create_app_dir(&[
+            (
+                "index.html",
+                "<!DOCTYPE html><html><head><title>{{title}}</title></head><body><my-card label=\"{{label}}\"></my-card></body></html>",
+            ),
+            ("my-card.html", "<div class=\"card\">{{label}}</div>"),
+            ("my-card.css", ".card { color: blue; }"),
+        ]);
+        let out_dir = TempDir::new().unwrap();
+
+        let args = BuildArgs {
+            app_args: AppArgs {
+                app: app_dir.path().to_path_buf(),
+                entry: "index.html".to_string(),
+                css: CssStrategy::Style,
+                dom: DomStrategy::Light,
+                css_bundle: false,
+                plugin: Some(Plugin::WebUI),
+                components: Vec::new(),
+                projection_manifests: Vec::new(),
+                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
+                asset_base: None,
+                component_modules: Vec::new(),
+                legal_comments: LegalComments::Inline,
+                minify: false,
+                keep_client_templates: false,
+            },
+            out: out_dir.path().to_path_buf(),
+            emit_component_assets: Vec::new(),
+            metafile: None,
+            modules_out: None,
+            theme: None,
+            emit_js_ssr: true,
+        };
+        run(&args).unwrap();
+
+        let mjs_path = out_dir.path().join("protocol.ssr.mjs");
+        let dts_path = out_dir.path().join("protocol.ssr.d.ts");
+        assert!(mjs_path.exists());
+        assert!(dts_path.exists());
+        let mjs = fs::read_to_string(&mjs_path).unwrap();
+        assert!(mjs.contains("export function render("));
+        assert!(mjs.contains("export function streamResponse("));
+        assert!(mjs.contains("export function renderPartial("));
+        assert!(!mjs.contains("new Function("));
+        assert!(!mjs.contains("eval("));
+
+        // Custom .bin output path derives matching .ssr.mjs/.ssr.d.ts stem.
+        let custom_out = TempDir::new().unwrap();
+        let custom_args = BuildArgs {
+            out: custom_out.path().join("custom-app.bin"),
+            ..args
+        };
+        run(&custom_args).unwrap();
+        assert!(custom_out.path().join("custom-app.bin").exists());
+        assert!(custom_out.path().join("custom-app.ssr.mjs").exists());
+        assert!(custom_out.path().join("custom-app.ssr.d.ts").exists());
+    }
+
+    #[test]
+    fn test_build_emit_js_ssr_rejects_unsupported_plugin() {
+        let app_dir = create_app_dir(&[("index.html", "<div>{{msg}}</div>")]);
+        let out_dir = TempDir::new().unwrap();
+        let err = run(&BuildArgs {
+            app_args: AppArgs {
+                app: app_dir.path().to_path_buf(),
+                entry: "index.html".to_string(),
+                css: CssStrategy::Link,
+                dom: DomStrategy::Shadow,
+                css_bundle: false,
+                plugin: Some(Plugin::FastV3),
+                components: Vec::new(),
+                projection_manifests: Vec::new(),
+                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
+                asset_base: None,
+                component_modules: Vec::new(),
+                legal_comments: LegalComments::Inline,
+                minify: false,
+                keep_client_templates: false,
+            },
+            out: out_dir.path().to_path_buf(),
+            emit_component_assets: Vec::new(),
+            metafile: None,
+            modules_out: None,
+            theme: None,
+            emit_js_ssr: true,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--emit-js-ssr"),
+            "unexpected error: {err}"
         );
     }
 }

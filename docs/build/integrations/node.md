@@ -51,7 +51,20 @@ bun add @microsoft/webui
 
 Keep optional dependencies enabled so your manager can install the matching native
 package. This API needs native-addon support; it is not a browser or
-JavaScript-only edge-runtime package.
+JavaScript-only edge-runtime package. For zero-addon JavaScript runtimes (Node,
+Bun, Deno, and Cloudflare Workers) or direct JS-object rendering without
+`JSON.stringify` state crossing, pass `--emit-js-ssr` to `webui build` to emit a
+self-contained ESM module (`protocol.ssr.mjs` and `protocol.ssr.d.ts`) directly
+from the compiled protocol IR:
+
+```js
+import { render, renderToBytes, streamResponse, renderPartial } from './dist/protocol.ssr.mjs';
+
+const html = render({ title: 'Home', items }, { requestPath: '/items' });
+```
+
+The generated module uses no `eval` or `new Function()`, has zero external
+runtime dependencies, and matches the Rust handler byte-for-byte.
 
 ### Choose an entry point
 

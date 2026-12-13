@@ -1,0 +1,1545 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Generator-based AOT progressive streaming SSR emitter (`streamResponse`).
+//!
+//! Emits native ES2015 generator functions (`function*`) for boundary-bearing
+//! fragment records while delegating boundary-free subtrees straight to the
+//! fast non-generator AOT render functions (`_fN`).
+
+use std::fmt::Write as _;
+
+use webui_protocol::{
+    web_ui_fragment::Fragment, BoundaryPhase, CssStrategy, WebUIFragment, WebUIFragmentAttribute,
+    WebUIFragmentBoundary, WebUIFragmentComponent, WebUIFragmentFor, WebUIFragmentIf,
+    WebUIFragmentSignal,
+};
+
+use crate::analyze::{
+    component_prop_name, fragment_list_has_routes, structural_signal_value, AnalyzedProtocol,
+};
+use crate::expr::{emit_condition_expr, emit_resolve_expr, LexicalScope};
+use crate::js_str::{html_escape, push_js_string};
+use crate::CodegenError;
+
+/// Emit the streaming runtime, per-fragment generators, and public `streamResponse`.
+///
+/// Protocols without any `<boundary>` declarations emit a compact 0-boundary
+/// `streamResponse` wrapper (~30 lines) instead of the full continuation/span
+/// engine, cutting generated ESM bundle size significantly.
+pub(crate) fn emit_streaming(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+) -> Result<(), CodegenError> {
+    if !analyzed.flags.has_boundaries {
+        emit_zero_boundary_streaming(out);
+        return Ok(());
+    }
+    emit_streaming_helpers(out, analyzed);
+
+    // Emit streaming generators for every non-inlined fragment that may suspend,
+    // emit `head_start`/`body_end`, or host a route/outlet.
+    let mut streamed_slots: Vec<(&str, usize)> = Vec::new();
+    for (slot, &frag_id) in analyzed.fragment_ids.iter().enumerate() {
+        if analyzed.inline_fragments.contains(frag_id)
+            || analyzed.template_attr_fragments.contains(frag_id)
+        {
+            continue;
+        }
+        let Some(list) = analyzed.protocol.fragments.get(frag_id) else {
+            continue;
+        };
+        let needs_gen = list.contains_boundary
+            || frag_id == analyzed.default_entry
+            || has_streaming_signals(&list.fragments)
+            || fragment_list_has_routes(&list.fragments)
+            || has_outlet(&list.fragments);
+        if needs_gen {
+            emit_streaming_generator(out, analyzed, frag_id, slot, &list.fragments)?;
+            streamed_slots.push((frag_id, slot));
+        }
+    }
+
+    out.push_str("const _SFNS = Object.assign(Object.create(null), {");
+    for (i, &(frag_id, slot)) in streamed_slots.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_js_string(out, frag_id);
+        let _ = write!(out, ":_sf{slot}");
+    }
+    out.push_str("});\n");
+
+    emit_streaming_session_class(out, analyzed);
+    Ok(())
+}
+
+fn emit_zero_boundary_streaming(out: &mut String) {
+    out.push_str(
+        r#"function _strRecordStyleSource() { return false; }
+function _strRecordTag() {}
+export function streamResponse(options) {
+  const entryId = (options && options.entry) || _DEF_ENTRY;
+  if (!_FNS[entryId]) throw new Error("Missing fragment: " + entryId);
+  let started = false, done = false;
+  return {
+    start(state) {
+      if (started) throw new Error("the streaming response has already started");
+      started = true;
+      const html = _renderInternal(state, options, true);
+      done = true;
+      return { bytes: _enc(html), done: true };
+    },
+    resume() { throw new Error("resume called out of order: there is no pending boundary occurrence"); },
+    resumeCurrent() { throw new Error("resumeCurrent called out of order: there is no pending boundary occurrence"); },
+    advance() { throw new Error(done ? "the streaming response has already completed" : "advance called out of order"); },
+    update() { throw new Error("update called outside active streaming response"); },
+  };
+}
+"#,
+    );
+}
+
+fn has_streaming_signals(fragments: &[WebUIFragment]) -> bool {
+    fragments.iter().any(|f| {
+        matches!(
+            f.fragment.as_ref(),
+            Some(Fragment::Signal(s))
+                if matches!(
+                    structural_signal_value(s),
+                    Some("head_start" | "body_end")
+                ) || structural_signal_value(s)
+                    .is_some_and(|v| v.starts_with("streaming_span_"))
+        )
+    })
+}
+
+fn has_outlet(fragments: &[WebUIFragment]) -> bool {
+    fragments
+        .iter()
+        .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::Outlet(_))))
+}
+
+fn emit_streaming_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    out.push_str(
+        r#"const _MAX_BOUNDARIES = 512;
+const _MAX_UPDATABLE = 128;
+const _MAX_SPANS = 32;
+const _MAX_KEYED = 512;
+function _strWrite(ctx, chunk) {
+  if (ctx.str !== null && ctx.str.openActive) {
+    ctx.str.openBuf += chunk;
+  } else {
+    ctx.out += chunk;
+  }
+}
+function _strRecordStyleSource(st, name, inelig) {
+  if ((st.activeBoundary === null && st.currentSpan === null) || !st.styleSrcScope || inelig) return false;
+  const si = _SIDX[name];
+  if (si === undefined) return false;
+  if (_hasBit(st.sentStyles, si) || _hasBit(st.emittedStyleSrcs, si)) return false;
+  _setBit(st.emittedStyleSrcs, si);
+  _setBit(st.inlineStyleSrcs, si);
+  return true;
+}
+function _strRecordTag(st, tag) {
+  if (st.activeBoundary !== null) {
+    if (!st.capSeen.has(tag)) {
+      st.capSeen.add(tag);
+      st.capTags.push(tag);
+    }
+    return;
+  }
+  if (st.openSpans.length > 0) {
+    const sp = st.openSpans[st.openSpans.length - 1];
+    if (!sp.capSeen.has(tag)) {
+      sp.capSeen.add(tag);
+      sp.capTags.push(tag);
+    }
+    return;
+  }
+  throw new Error("streaming root outside boundary: " + tag);
+}
+function _strRequireHead(st, before) {
+  if (!st.headMarker) {
+    throw new Error("streaming protocol is missing the required `head_start` signal before `" + before + "`");
+  }
+}
+function _strRootSignalStr(ctx, tag) {
+  const st = ctx.str;
+  if (st.pendingSpanTag !== null) {
+    if (st.pendingSpanTag !== tag) throw new Error("component root does not match pending span host: " + tag);
+    st.openRootOff = st.openBuf.length;
+    return "";
+  }
+  _strRequireHead(st, "component host");
+  if (st.activeBoundary === null && st.currentSpan === null && st.pendingSpanHost === null) {
+    throw new Error("streaming root outside boundary: " + tag);
+  }
+  let m = " data-ws";
+  if (st.pendingSpanHost !== null) m += ' data-ws-span="' + st.pendingSpanHost + '"';
+  if (st.activeBoundary !== null && st.currentSpan !== null) m += ' data-ws-enclosing="' + st.currentSpan + '"';
+  st.pendingRoot = tag;
+  return m;
+}
+function _strRootSignal(ctx, tag) {
+  const m = _strRootSignalStr(ctx, tag);
+  if (m) _strWrite(ctx, m);
+}
+function _strConsumeParserRoot(st, tag) {
+  if (st.pendingRoot !== tag) throw new Error("mismatched streaming root for " + tag);
+  st.pendingRoot = null;
+}
+function _strPrepGenRootStr(ctx, tag) {
+  const st = ctx.str;
+  _strRequireHead(st, "route component host");
+  if (st.activeBoundary === null && st.currentSpan === null && st.pendingSpanHost === null) {
+    throw new Error("streaming root outside boundary: " + tag);
+  }
+  let m = " data-ws";
+  if (st.pendingSpanHost !== null) m += ' data-ws-span="' + st.pendingSpanHost + '"';
+  if (st.activeBoundary !== null && st.currentSpan !== null) m += ' data-ws-enclosing="' + st.currentSpan + '"';
+  st.genRootReady = true;
+  return m;
+}
+function _strPrepGenRoot(ctx, tag) {
+  ctx.out += _strPrepGenRootStr(ctx, tag);
+}
+function _strConsumeGenRoot(st, tag) {
+  if (!st.genRootReady) throw new Error("generated streaming root missing for " + tag);
+  st.genRootReady = false;
+}
+function _strRunBoundaryFree(ctx, fn) {
+  const st = ctx.str;
+  const swapSpan = st.activeBoundary === null && st.openSpans.length > 0;
+  let savedTags, savedSeen, savedIss;
+  if (swapSpan) {
+    const sp = st.openSpans[st.openSpans.length - 1];
+    savedTags = st.capTags; savedSeen = st.capSeen; savedIss = st.inlineStyleSrcs;
+    st.capTags = sp.capTags; st.capSeen = sp.capSeen; st.inlineStyleSrcs = sp.inlineStyleSrcs;
+  }
+  try {
+    return fn();
+  } finally {
+    if (swapSpan) {
+      const sp = st.openSpans[st.openSpans.length - 1];
+      sp.capTags = st.capTags; sp.capSeen = st.capSeen; sp.inlineStyleSrcs = st.inlineStyleSrcs;
+      st.capTags = savedTags; st.capSeen = savedSeen; st.inlineStyleSrcs = savedIss;
+    }
+  }
+}
+function _strExpandTags(roots, reqPath) {
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < roots.length; i++) {
+    const r = roots[i];
+    const reached = _collectReachable(r, _HAS_ROUTES ? reqPath : null, null, true);
+    for (let j = 0; j < reached.length; j++) {
+      if (!seen.has(reached[j])) { seen.add(reached[j]); out.push(reached[j]); }
+    }
+  }
+  return out;
+}
+function _isKeySubset(base, cur) {
+  let bi = 0, ci = 0;
+  const delta = [];
+  while (ci < cur.length) {
+    if (bi === base.length) {
+      for (let k = ci; k < cur.length; k++) delta.push(cur[k]);
+      return delta;
+    }
+    if (cur[ci] < base[bi]) { delta.push(cur[ci]); ci++; }
+    else if (cur[ci] === base[bi]) { ci++; bi++; }
+    else return null;
+  }
+  return bi === base.length ? delta : null;
+}
+function _strScriptOpen(ctx) {
+  let s = '<script type="application/json" data-webui-boundary';
+  if (ctx.nonce !== null) s += ' nonce="' + _e(ctx.nonce) + '"';
+  return s;
+}
+function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable) {
+  const st = ctx.str;
+  const firstCheckpoint = !st.bootstrapSent;
+  // Commit captured rendered tags into cumulative streaming inventory and encode only this checkpoint's delta.
+  const invDelta = [];
+  for (let i = 0; i < st.capTags.length; i++) {
+    const idx = _CIDX[st.capTags[i]];
+    if (idx !== undefined && !_hasBit(st.inventory, idx)) {
+      _setBit(st.inventory, idx);
+      _setBit(invDelta, idx);
+    }
+  }
+  const allTags = _strExpandTags(st.capTags, ctx.reqPath);
+  const newTmplTags = [];
+  for (let i = 0; i < allTags.length; i++) {
+    const tag = allTags[i], idx = _CIDX[tag];
+    if (idx !== undefined) {
+      if (!_hasBit(st.sentTmpl, idx)) { _setBit(st.sentTmpl, idx); newTmplTags.push(tag); }
+    } else {
+      newTmplTags.push(tag);
+    }
+  }
+  const surf = _collectStateSurface(allTags, true);
+  const reqFull = surf.mode === 0;
+"#,
+    );
+
+    if analyzed.flags.has_hydration_reads {
+        out.push_str(
+            "  const reads = reqFull ? null : _selectReadPlans(allTags, surf.keys, false);\n",
+        );
+    } else {
+        out.push_str("  const reads = null;\n");
+    }
+
+    out.push_str(
+        r#"  const hasNarrow = reads !== null;
+  const seq = st.nextSeq;
+  const canRef = _isObj(ctx.s) && Object.keys(ctx.s).length > 0 && st.lastStateSeq !== null
+    && st.lastStateRev === st.stateRev && (st.lastStateFull || st.lastStateKeys.length > 0);
+  let stateRef = null, stateDelta = null, stateJson = null;
+  if (canRef) {
+    if (hasNarrow || st.lastStateNarrow) {
+      if (hasNarrow && st.lastStateNarrow && allTags.length === st.lastStateKeys.length
+          && allTags.every((v, i) => v === st.lastStateKeys[i])) {
+        stateRef = st.lastStateSeq;
+      }
+    } else if (reqFull) {
+      stateRef = st.lastStateSeq;
+      if (!st.lastStateFull) {
+        stateDelta = _writeSelectedState(ctx.s, 2, st.lastStateKeys, null);
+      }
+    } else if (!st.lastStateFull) {
+      const diff = _isKeySubset(st.lastStateKeys, surf.keys);
+      if (diff !== null) {
+        stateRef = st.lastStateSeq;
+        if (diff.length > 0) stateDelta = _writeSelectedState(ctx.s, 1, diff, null);
+      }
+    }
+  }
+  if (stateRef === null) {
+    stateJson = _writeSelectedState(ctx.s, surf.mode, surf.keys, reads);
+  }
+  let chainJson = [];
+  if (firstCheckpoint && _HAS_ROUTES) {
+    const entries = _ensureChain(ctx).entries;
+    chainJson = new Array(entries.length);
+    for (let i = 0; i < entries.length; i++) chainJson[i] = _chainEntryJson(entries[i]);
+  }
+  const cssHrefs = [], styleSpecs = [], deferredMods = [];
+  if (_CSS_STRAT === 0) {
+    for (let i = 0; i < newTmplTags.length; i++) {
+      const c = _COMP[newTmplTags[i]];
+      if (c && c.href) cssHrefs.push(c.href);
+    }
+  } else if (_CSS_STRAT === 2) {
+    for (let i = 0; i < newTmplTags.length; i++) {
+      const name = newTmplTags[i], c = _COMP[name];
+      if (!c || !c.muri) continue;
+      styleSpecs.push(name);
+      const idx = _CIDX[name];
+      if (idx === undefined || !_hasBit(ctx.rc, idx)) deferredMods.push([name, c.muri]);
+    }
+  }
+  const styleRoots = firstCheckpoint ? [ctx.entryId].concat(newTmplTags) : newTmplTags;
+  const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true);
+  st.inlineStyleSrcs = [];
+  for (let i = 0; i < styles.resNames.length; i++) {
+    const si = _SIDX[styles.resNames[i]];
+    if (si !== undefined) _setBit(st.sentStyles, si);
+  }
+  const styleInv = _styleInvHex(styles.resNames);
+  const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags) : null;
+  const invHex = _encTrimInv(invDelta);
+  ctx.out += _strScriptOpen(ctx) + ">[" + seq + "," + kind + "," + target + "," + _writeBootstrapJson({
+    styleInv,
+    ab: firstCheckpoint ? ctx.ab : null,
+    docLinkRoot: (firstCheckpoint && _HAS_ROUTES && _CSS_STRAT === 0) ? ctx.entryId : null,
+    declId,
+    enclosingSpan,
+    chain: chainJson,
+    stylesJson: styles.json,
+    cssHrefs,
+    inv: invHex,
+    nonce: ctx.nonce,
+    stateRef,
+    stateDelta,
+    stateJson,
+    styleSpecs,
+    templatesJson,
+    virtualSeeds: null,
+  }) + "]</script>";
+  if (deferredMods.length > 0) ctx.out += _emitBatchImportmap(deferredMods, ctx.nonce);
+  ctx.out += "<webui-hydrate></webui-hydrate>";
+
+  if (updatable) {
+    // Update plan = authored hydration keys + navigation/template keys.
+    let uFull = reqFull;
+    const uKeys = reqFull ? [] : surf.keys.slice();
+    if (!uFull) {
+      const keySet = new Set(uKeys);
+      for (let i = 0; i < allTags.length; i++) {
+        const name = allTags[i], cf = _CFRAG[name], c = _COMP[cf ? cf.o : name];
+        if (!c) { uFull = true; break; }
+        const nm = cf ? cf.sm : c.nm;
+        const nk = cf ? cf.sk : c.nk;
+        if (nm === 2) { uFull = true; break; }
+        if (nm === 1 || (nm === null && nk.length > 0)) {
+          for (let j = 0; j < nk.length; j++) keySet.add(nk[j]);
+        }
+      }
+      if (!uFull) {
+        const sorted = Array.from(keySet).sort();
+        uKeys.length = 0;
+        for (let i = 0; i < sorted.length; i++) uKeys.push(sorted[i]);
+      } else {
+        uKeys.length = 0;
+      }
+    }
+    st.updatePlans[target] = { full: uFull, keys: uKeys, tags: allTags.slice() };
+  }
+
+  st.lastStateSeq = seq;
+  st.lastStateRev = st.stateRev;
+  st.lastStateFull = reqFull;
+  st.lastStateNarrow = hasNarrow;
+  st.lastStateKeys = hasNarrow ? allTags.slice() : (reqFull ? [] : surf.keys.slice());
+  st.capTags = [];
+  st.capSeen = new Set();
+  st.bootstrapSent = true;
+  st.nextSeq++;
+}
+function _strEmitTerminal(ctx) {
+  const st = ctx.str;
+  ctx.out += _strScriptOpen(ctx) + ">[" + st.nextSeq + ",4,0,{}]</script><webui-hydrate></webui-hydrate>";
+  st.nextSeq++;
+  st.bodyEnded = true;
+}
+"#,
+    );
+}
+
+fn emit_streaming_generator(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+    frag_id: &str,
+    slot: usize,
+    fragments: &[WebUIFragment],
+) -> Result<(), CodegenError> {
+    let is_component = analyzed.components.contains_key(frag_id);
+    let is_entry = frag_id == analyzed.default_entry;
+    let has_routes = fragment_list_has_routes(fragments);
+
+    let scope = if is_entry && !is_component {
+        LexicalScope::entry()
+    } else if is_component {
+        LexicalScope::component()
+    } else {
+        LexicalScope::dynamic_fragment()
+    };
+
+    let _ = writeln!(out, "function* _sf{slot}(ctx, loc, lp) {{");
+    if scope.has_locals {
+        out.push_str("  const _lo = loc !== null;\n");
+    }
+    out.push_str("  let s = ctx.s, _so = ctx._so;\n");
+    if has_routes {
+        out.push_str("  const _br = _bestRoute(_FGRAPH[");
+        push_js_string(out, frag_id);
+        out.push_str("].r, ctx.reqPath, ctx.routeBase);\n");
+    }
+
+    let mut temp_id = 0usize;
+    let mut route_counter = 0usize;
+
+    for item in fragments {
+        match item.fragment.as_ref() {
+            Some(Fragment::Raw(raw)) => {
+                out.push_str("  _strWrite(ctx, ");
+                push_js_string(out, &raw.value);
+                out.push_str(");\n");
+            }
+            Some(Fragment::Signal(sig)) => {
+                emit_streaming_signal(out, analyzed, sig, &scope, &mut temp_id);
+            }
+            Some(Fragment::Attribute(attr)) => {
+                emit_streaming_attribute(out, analyzed, attr, &scope, &mut temp_id)?;
+            }
+            Some(Fragment::Component(comp)) => {
+                emit_streaming_component(out, analyzed, comp, &mut temp_id)?;
+            }
+            Some(Fragment::IfCond(if_cond)) => {
+                emit_streaming_if(out, analyzed, if_cond, &scope, &mut temp_id)?;
+            }
+            Some(Fragment::ForLoop(for_loop)) => {
+                emit_streaming_for(out, analyzed, for_loop, &scope, &mut temp_id)?;
+            }
+            Some(Fragment::Boundary(boundary)) => {
+                emit_streaming_boundary(out, boundary, &scope, &mut temp_id)?;
+            }
+            Some(Fragment::Route(_)) => {
+                let ri = route_counter;
+                route_counter += 1;
+                out.push_str("  yield* _strRenderRoute(ctx, _FGRAPH[");
+                push_js_string(out, frag_id);
+                let _ = writeln!(out, "].r[{ri}], _br); s = ctx.s; _so = ctx._so;");
+            }
+            Some(Fragment::Outlet(outlet)) => {
+                let _ = writeln!(
+                    out,
+                    "  yield* _strRenderOutlet(ctx, {}); s = ctx.s; _so = ctx._so;",
+                    outlet.streaming_style_source
+                );
+            }
+            Some(Fragment::Plugin(_)) | None => {}
+        }
+    }
+
+    out.push_str("}\n");
+    Ok(())
+}
+
+fn emit_streaming_signal(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+    sig: &WebUIFragmentSignal,
+    scope: &LexicalScope<'_>,
+    temp_id: &mut usize,
+) {
+    if let Some(structural) = structural_signal_value(sig) {
+        if structural == "head_start" {
+            out.push_str("  if (ctx.str.headMarker) throw new Error(\"duplicate head_start\");\n");
+            out.push_str("  ctx.out += '<meta name=\"webui-streaming\" content=\"1\">';\n");
+            out.push_str("  ctx.str.headMarker = true;\n");
+            return;
+        }
+        if structural == "head_end" {
+            out.push_str("  _strRequireHead(ctx.str, \"head_end\");\n");
+            out.push_str("  _strWrite(ctx, _emitHeadEnd(ctx, s));\n");
+            return;
+        }
+        if structural == "body_start" {
+            out.push_str("  _strRequireHead(ctx.str, \"body_start\");\n");
+            out.push_str("  _strWrite(ctx, _emitBodyStart(ctx));\n");
+            return;
+        }
+        if structural == "body_end" {
+            out.push_str("  _strRequireHead(ctx.str, \"body_end\");\n");
+            out.push_str("  if (ctx.str.activeBoundary !== null) throw new Error(\"body_end while boundary active\");\n");
+            out.push_str("  if (ctx.bodyInject !== null) ctx.out += ctx.bodyInject;\n");
+            out.push_str("  if (ctx.inj.be !== null) ctx.out += ctx.inj.be;\n");
+            out.push_str("  _strEmitTerminal(ctx);\n");
+            out.push_str("  ctx.bodyEndEmitted = true;\n");
+            return;
+        }
+        if let Some(root) = structural.strip_prefix("shadow_styles:") {
+            out.push_str(
+                "  _strRunBoundaryFree(ctx, () => { _strWrite(ctx, _emitStyleClosure(ctx, ",
+            );
+            push_js_string(out, root);
+            out.push_str(", 0)); });\n");
+            return;
+        }
+        if let Some(tag) = structural.strip_prefix("streaming_span_start:") {
+            out.push_str("  if (ctx.str.pendingSpanTag !== null) throw new Error(\"nested component opening\");\n");
+            out.push_str("  ctx.str.openBuf = \"\"; ctx.str.openActive = true; ctx.str.openRootOff = -1; ctx.str.pendingSpanTag = ");
+            push_js_string(out, tag);
+            out.push_str(";\n");
+            return;
+        }
+        if let Some(tag) = structural.strip_prefix("streaming_span_end:") {
+            out.push_str("  _strFinishSpan(ctx, ");
+            push_js_string(out, tag);
+            out.push_str(");\n");
+            return;
+        }
+        if let Some(tag) = structural.strip_prefix("streaming_root:") {
+            out.push_str("  _strRootSignal(ctx, ");
+            push_js_string(out, tag);
+            out.push_str(");\n");
+            return;
+        }
+        return;
+    }
+
+    let resolved = emit_resolve_expr(&sig.value, scope);
+    if sig.raw {
+        if analyzed.hydration && !sig.raw_text_context {
+            let rvar = format!("_sri{}", *temp_id);
+            *temp_id += 1;
+            let _ = writeln!(out, "  const {rvar} = ctx.ri++;");
+            let _ = writeln!(
+                out,
+                "  _strWrite(ctx, \"<!--w\" + {rvar} + \"-->\" + _rt({resolved}) + \"<!--/w\" + {rvar} + \"-->\");"
+            );
+        } else {
+            let _ = writeln!(out, "  _strWrite(ctx, _rt({resolved}));");
+        }
+    } else {
+        let _ = writeln!(out, "  _strWrite(ctx, _et({resolved}));");
+    }
+}
+
+fn emit_streaming_attribute(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+    attr: &WebUIFragmentAttribute,
+    scope: &LexicalScope<'_>,
+    temp_id: &mut usize,
+) -> Result<(), CodegenError> {
+    if attr.attr_start {
+        out.push_str("  ctx.ca = Object.create(null); ctx.col = true;\n");
+    }
+
+    if let Some(cond) = attr.condition_tree.as_ref() {
+        let cond_expr = emit_condition_expr(cond, scope)?;
+        let bvar = format!("_sb{}", *temp_id);
+        *temp_id += 1;
+        let _ = writeln!(out, "  const {bvar} = {cond_expr};");
+        if !attr.attr_skip {
+            out.push_str("  if (ctx.col) ctx.ca[");
+            push_js_string(out, &component_prop_name(attr));
+            let _ = writeln!(out, "] = {bvar};");
+        }
+        out.push_str(&format!("  if ({bvar}) _strWrite(ctx, "));
+        push_js_string(out, &format!(" {}", attr.name));
+        out.push_str(");\n");
+        return Ok(());
+    }
+
+    if !attr.template.is_empty() {
+        let list = analyzed
+            .protocol
+            .fragments
+            .get(&attr.template)
+            .ok_or_else(|| {
+                CodegenError::InvalidProtocol(format!(
+                    "missing template attribute `{}`",
+                    attr.template
+                ))
+            })?;
+        let mut parts = Vec::new();
+        for f in &list.fragments {
+            match f.fragment.as_ref() {
+                Some(Fragment::Raw(r)) => {
+                    let mut lit = String::new();
+                    push_js_string(&mut lit, &r.value);
+                    parts.push(lit);
+                }
+                Some(Fragment::Signal(s)) => {
+                    parts.push(format!("_rt({})", emit_resolve_expr(&s.value, scope)));
+                }
+                _ => {}
+            }
+        }
+        let raw_expr = if parts.is_empty() {
+            "\"\"".to_owned()
+        } else {
+            format!("({})", parts.join("+"))
+        };
+        let tvar = format!("_st{}", *temp_id);
+        *temp_id += 1;
+        let _ = writeln!(out, "  const {tvar} = {raw_expr};");
+        if !attr.attr_skip {
+            out.push_str("  if (ctx.col) ctx.ca[");
+            push_js_string(out, &component_prop_name(attr));
+            let _ = writeln!(out, "] = {tvar};");
+        }
+        out.push_str("  _strWrite(ctx, ");
+        push_js_string(out, &format!(" {}=\"", attr.name));
+        let _ = writeln!(out, " + _e({tvar}) + '\"');");
+        return Ok(());
+    }
+
+    if attr.raw_value {
+        if !attr.attr_skip {
+            out.push_str("  if (ctx.col) ctx.ca[");
+            push_js_string(out, &component_prop_name(attr));
+            out.push_str("] = ");
+            push_js_string(out, &attr.value);
+            out.push_str(";\n");
+        }
+        out.push_str("  _strWrite(ctx, ");
+        push_js_string(
+            out,
+            &format!(" {}=\"{}\"", attr.name, html_escape(&attr.value)),
+        );
+        out.push_str(");\n");
+        return Ok(());
+    }
+
+    if attr.value.is_empty() {
+        return Ok(());
+    }
+
+    let resolved = emit_resolve_expr(&attr.value, scope);
+    let vvar = format!("_sv{}", *temp_id);
+    *temp_id += 1;
+    let _ = writeln!(out, "  const {vvar} = {resolved};");
+    if !attr.attr_skip {
+        out.push_str("  if (ctx.col) ctx.ca[");
+        push_js_string(out, &component_prop_name(attr));
+        let _ = writeln!(out, "] = {vvar} === undefined ? _ABS : {vvar};");
+    }
+    if !attr.complex {
+        if attr.name == "value" {
+            let _ = writeln!(out, "  _strWrite(ctx, _dav({vvar}));");
+        } else {
+            out.push_str("  _strWrite(ctx, _a(");
+            push_js_string(out, &format!(" {}=\"", attr.name));
+            let _ = writeln!(out, ", {vvar}));");
+        }
+    }
+    Ok(())
+}
+
+fn emit_streaming_component(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+    comp: &WebUIFragmentComponent,
+    temp_id: &mut usize,
+) -> Result<(), CodegenError> {
+    let tag = comp.fragment_id.as_str();
+    let target_slot = analyzed
+        .fragment_slots
+        .get(tag)
+        .copied()
+        .ok_or_else(|| CodegenError::InvalidProtocol(format!("missing component `{tag}`")))?;
+    let target_list = analyzed
+        .protocol
+        .fragments
+        .get(tag)
+        .ok_or_else(|| CodegenError::InvalidProtocol(format!("missing component `{tag}`")))?;
+
+    if !target_list.contains_boundary {
+        // Delegate boundary-free component straight to fast AOT `_fN`!
+        let pvar = format!("_sp{}", *temp_id);
+        let ssvar = format!("_sss{}", *temp_id);
+        *temp_id += 1;
+        let _ = writeln!(
+            out,
+            "  const {pvar} = ctx.col ? (ctx.col = false, ctx.ca) : null;"
+        );
+        let owns = analyzed.component_owns_css_tree(tag);
+        let bit_idx = analyzed.component_index.get(tag).copied();
+        let _ = writeln!(out, "  _strRunBoundaryFree(ctx, () => {{");
+        out.push_str("    _strConsumeParserRoot(ctx.str, ");
+        push_js_string(out, tag);
+        out.push_str("); _strRecordTag(ctx.str, ");
+        push_js_string(out, tag);
+        out.push_str(");\n");
+        let suppress = !comp.streaming_style_source && analyzed.css_strategy == CssStrategy::Style;
+        if suppress {
+            let _ = writeln!(
+                out,
+                "    const {ssvar} = ctx.str.styleSrcScope; ctx.str.styleSrcScope = false;"
+            );
+        }
+        if analyzed.css_strategy == CssStrategy::Module {
+            out.push_str("    _strWrite(ctx, _emitCssModule(ctx, ");
+            push_js_string(out, tag);
+            out.push_str("));\n");
+        }
+        if let Some(idx) = bit_idx {
+            let _ = writeln!(out, "    ctx.rc[{}] |= {};", idx >> 3, 1u32 << (idx & 7));
+        }
+        if owns {
+            out.push_str("    ctx.ssr.push({ tag: ");
+            push_js_string(out, tag);
+            out.push_str(", routed: [] });\n");
+        }
+        let _ = writeln!(
+            out,
+            "    _strWrite(ctx, _f{target_slot}(ctx, s, _so, {pvar}, null));"
+        );
+        if owns {
+            out.push_str("    ctx.ssr.pop();\n");
+        }
+        if suppress {
+            let _ = writeln!(out, "    ctx.str.styleSrcScope = {ssvar};");
+        }
+        out.push_str("  });\n");
+        return Ok(());
+    }
+
+    // Boundary-bearing component: handle span commit & yield* into `_sf{slot}`.
+    let pvar = format!("_sp{}", *temp_id);
+    let ssvar = format!("_sss{}", *temp_id);
+    *temp_id += 1;
+    let owns = analyzed.component_owns_css_tree(tag);
+    let bit_idx = analyzed.component_index.get(tag).copied();
+    let _ = writeln!(
+        out,
+        "  const {pvar} = ctx.col ? (ctx.col = false, ctx.ca) : null;"
+    );
+    out.push_str("  _strBeginComponent(ctx, ");
+    push_js_string(out, tag);
+    out.push_str(");\n");
+    if analyzed.css_strategy == CssStrategy::Module {
+        out.push_str("  _strWrite(ctx, _emitCssModule(ctx, ");
+        push_js_string(out, tag);
+        out.push_str("));\n");
+    }
+    if let Some(idx) = bit_idx {
+        let _ = writeln!(out, "  ctx.rc[{}] |= {};", idx >> 3, 1u32 << (idx & 7));
+    }
+    if owns {
+        out.push_str("  ctx.ssr.push({ tag: ");
+        push_js_string(out, tag);
+        out.push_str(", routed: [] });\n");
+    }
+    let _ = writeln!(
+        out,
+        "  const {ssvar} = ctx.str.styleSrcScope; ctx.str.styleSrcScope = {ssvar} && {};",
+        comp.streaming_style_source
+    );
+    let _ = writeln!(
+        out,
+        "  yield* _sf{target_slot}(ctx, {pvar}, null); s = ctx.s; _so = ctx._so;"
+    );
+    let _ = writeln!(out, "  ctx.str.styleSrcScope = {ssvar};");
+    if owns {
+        out.push_str("  ctx.ssr.pop();\n");
+    }
+    Ok(())
+}
+
+fn emit_streaming_if(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+    if_cond: &WebUIFragmentIf,
+    scope: &LexicalScope<'_>,
+    _temp_id: &mut usize,
+) -> Result<(), CodegenError> {
+    let cond = if_cond.condition.as_ref().ok_or_else(|| {
+        CodegenError::InvalidProtocol(format!(
+            "if fragment `{}` missing condition",
+            if_cond.fragment_id
+        ))
+    })?;
+    let cond_expr = emit_condition_expr(cond, scope)?;
+    let target_list = analyzed
+        .protocol
+        .fragments
+        .get(&if_cond.fragment_id)
+        .ok_or_else(|| {
+            CodegenError::InvalidProtocol(format!("missing if target `{}`", if_cond.fragment_id))
+        })?;
+
+    if analyzed.hydration {
+        out.push_str("  _strWrite(ctx, \"<!--wc-->\");\n");
+    }
+    let _ = writeln!(out, "  if ({cond_expr}) {{");
+    if if_cond.lazy {
+        out.push_str("    _strRecordTag(ctx.str, ");
+        push_js_string(out, &if_cond.fragment_id);
+        out.push_str(");\n    _strWrite(ctx, _emitStyleClosure(ctx, ");
+        push_js_string(out, &if_cond.fragment_id);
+        out.push_str(", 2));\n");
+    }
+    if target_list.contains_boundary {
+        let slot = analyzed
+            .fragment_slots
+            .get(if_cond.fragment_id.as_str())
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::InvalidProtocol(format!("missing slot `{}`", if_cond.fragment_id))
+            })?;
+        let loc_arg = if scope.has_locals { "loc" } else { "null" };
+        let lp_arg = scope.dynamic_loop_var.unwrap_or("null");
+        let _ = writeln!(
+            out,
+            "    yield* _sf{slot}(ctx, {loc_arg}, {lp_arg}); s = ctx.s; _so = ctx._so;"
+        );
+    } else if analyzed
+        .inline_fragments
+        .contains(if_cond.fragment_id.as_str())
+    {
+        // Inline non-boundary sub-fragment inside streaming generator.
+        let inner_slot_body =
+            emit_inline_streaming_non_boundary(analyzed, &target_list.fragments, scope)?;
+        out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
+        out.push_str(&inner_slot_body);
+        out.push_str("    });\n");
+    } else {
+        let slot = analyzed
+            .fragment_slots
+            .get(if_cond.fragment_id.as_str())
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::InvalidProtocol(format!("missing slot `{}`", if_cond.fragment_id))
+            })?;
+        let loc_arg = if scope.has_locals { "loc" } else { "null" };
+        let lp_arg = scope.dynamic_loop_var.unwrap_or("null");
+        let _ = writeln!(
+            out,
+            "    _strRunBoundaryFree(ctx, () => {{ ctx.out += _f{slot}(ctx, s, _so, {loc_arg}, {lp_arg}); }});"
+        );
+    }
+    out.push_str("  }\n");
+    if analyzed.hydration {
+        out.push_str("  _strWrite(ctx, \"<!--/wc-->\");\n");
+    }
+    Ok(())
+}
+
+fn emit_streaming_for(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+    for_loop: &WebUIFragmentFor,
+    scope: &LexicalScope<'_>,
+    temp_id: &mut usize,
+) -> Result<(), CodegenError> {
+    let collection_expr = emit_resolve_expr(&for_loop.collection, scope);
+    let target_list = analyzed
+        .protocol
+        .fragments
+        .get(&for_loop.fragment_id)
+        .ok_or_else(|| {
+            CodegenError::InvalidProtocol(format!("missing for target `{}`", for_loop.fragment_id))
+        })?;
+    let arr_var = format!("_sa{}", *temp_id);
+    let idx_var = format!("_si{}", *temp_id);
+    let val_var = format!("_sl{}", *temp_id);
+    *temp_id += 1;
+
+    if analyzed.hydration {
+        out.push_str("  _strWrite(ctx, \"<!--wr-->\");\n");
+    }
+    out.push_str(&format!("  const {arr_var} = _arr({collection_expr}, "));
+    push_js_string(out, &for_loop.collection);
+    out.push_str(");\n");
+    let _ = writeln!(
+        out,
+        "  if ({arr_var} !== null) {{ ctx.str.openRepeats++; try {{ for (let {idx_var} = 0; {idx_var} < {arr_var}.length; {idx_var}++) {{"
+    );
+    let _ = writeln!(out, "    const {val_var} = {arr_var}[{idx_var}];");
+    if analyzed.hydration {
+        out.push_str("    _strWrite(ctx, \"<!--wi-->\");\n");
+    }
+    let loc_arg = if scope.has_locals { "loc" } else { "null" };
+    let lp_outer = scope.dynamic_loop_var.unwrap_or("null");
+    if target_list.contains_boundary {
+        return Err(CodegenError::InvalidProtocol(format!(
+            "boundary cannot execute inside repeat `{}`",
+            for_loop.fragment_id
+        )));
+    } else if analyzed
+        .inline_fragments
+        .contains(for_loop.fragment_id.as_str())
+    {
+        let mut inner_scope = scope.clone();
+        let obj_var = format!("_slo{}", *temp_id);
+        *temp_id += 1;
+        let _ = writeln!(
+            out,
+            "    const {obj_var} = {val_var} !== null && typeof {val_var} === \"object\" && !Array.isArray({val_var});"
+        );
+        inner_scope.push_loop(&for_loop.item, val_var, obj_var);
+        let body =
+            emit_inline_streaming_non_boundary(analyzed, &target_list.fragments, &inner_scope)?;
+        out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
+        out.push_str(&body);
+        out.push_str("    });\n");
+    } else {
+        let slot = analyzed
+            .fragment_slots
+            .get(for_loop.fragment_id.as_str())
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::InvalidProtocol(format!("missing slot `{}`", for_loop.fragment_id))
+            })?;
+        out.push_str("    _strRunBoundaryFree(ctx, () => { ctx.out += _f");
+        let _ = write!(out, "{slot}(ctx, s, _so, {loc_arg}, {{n:");
+        push_js_string(out, &for_loop.item);
+        let _ = writeln!(out, ",v:{val_var},p:{lp_outer}}}); }});");
+    }
+    out.push_str("  } } finally { ctx.str.openRepeats--; } }\n");
+    if analyzed.hydration {
+        out.push_str("  _strWrite(ctx, \"<!--/wr-->\");\n");
+    }
+    Ok(())
+}
+
+/// Emit an inline non-boundary fragment body inside a streaming generator
+/// iteratively (handles arbitrary nested inlined `<if>`/`<for>` without recursion).
+fn emit_inline_streaming_non_boundary(
+    analyzed: &AnalyzedProtocol<'_>,
+    fragments: &[WebUIFragment],
+    scope: &LexicalScope<'_>,
+) -> Result<String, CodegenError> {
+    let mut buf = String::new();
+    let mut temp_id = 1000usize;
+    enum Step<'a> {
+        Slice(&'a [WebUIFragment], usize, LexicalScope<'a>),
+        CloseIf,
+        CloseFor,
+    }
+    let mut stack = vec![Step::Slice(fragments, 0, scope.clone())];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::CloseIf => {
+                buf.push_str("    }\n");
+                if analyzed.hydration {
+                    buf.push_str("    _strWrite(ctx, \"<!--/wc-->\");\n");
+                }
+            }
+            Step::CloseFor => {
+                buf.push_str("    }\n");
+                if analyzed.hydration {
+                    buf.push_str("    _strWrite(ctx, \"<!--/wr-->\");\n");
+                }
+            }
+            Step::Slice(frags, idx, cur_scope) => {
+                let mut i = idx;
+                while i < frags.len() {
+                    match frags[i].fragment.as_ref() {
+                        Some(Fragment::Raw(r)) => {
+                            buf.push_str("      _strWrite(ctx, ");
+                            push_js_string(&mut buf, &r.value);
+                            buf.push_str(");\n");
+                            i += 1;
+                        }
+                        Some(Fragment::Signal(s)) => {
+                            emit_streaming_signal(&mut buf, analyzed, s, &cur_scope, &mut temp_id);
+                            i += 1;
+                        }
+                        Some(Fragment::Attribute(a)) => {
+                            emit_streaming_attribute(
+                                &mut buf,
+                                analyzed,
+                                a,
+                                &cur_scope,
+                                &mut temp_id,
+                            )?;
+                            i += 1;
+                        }
+                        Some(Fragment::Component(c)) => {
+                            emit_streaming_component(&mut buf, analyzed, c, &mut temp_id)?;
+                            i += 1;
+                        }
+                        Some(Fragment::IfCond(ic)) => {
+                            let cond = ic.condition.as_ref().ok_or_else(|| {
+                                CodegenError::InvalidProtocol("if missing condition".to_owned())
+                            })?;
+                            let ce = emit_condition_expr(cond, &cur_scope)?;
+                            if analyzed.hydration {
+                                buf.push_str("      _strWrite(ctx, \"<!--wc-->\");\n");
+                            }
+                            let _ = writeln!(buf, "      if ({ce}) {{");
+                            if let Some(body) = analyzed.protocol.fragments.get(&ic.fragment_id) {
+                                stack.push(Step::Slice(frags, i + 1, cur_scope.clone()));
+                                stack.push(Step::CloseIf);
+                                stack.push(Step::Slice(&body.fragments, 0, cur_scope));
+                                break;
+                            }
+                            buf.push_str("      }\n");
+                            if analyzed.hydration {
+                                buf.push_str("      _strWrite(ctx, \"<!--/wc-->\");\n");
+                            }
+                            i += 1;
+                        }
+                        Some(Fragment::ForLoop(fl)) => {
+                            let col = emit_resolve_expr(&fl.collection, &cur_scope);
+                            let av = format!("_ia{temp_id}");
+                            let iv = format!("_ii{temp_id}");
+                            let vv = format!("_il{temp_id}");
+                            let ov = format!("_ilo{temp_id}");
+                            temp_id += 1;
+                            if analyzed.hydration {
+                                buf.push_str("      _strWrite(ctx, \"<!--wr-->\");\n");
+                            }
+                            let _ = write!(buf, "      const {av} = _arr({col}, ");
+                            push_js_string(&mut buf, &fl.collection);
+                            let _ = writeln!(
+                                buf,
+                                ");\n      if ({av} !== null) for (let {iv} = 0; {iv} < {av}.length; {iv}++) {{"
+                            );
+                            let _ = writeln!(
+                                buf,
+                                "        const {vv} = {av}[{iv}], {ov} = {vv} !== null && typeof {vv} === \"object\" && !Array.isArray({vv});"
+                            );
+                            if analyzed.hydration {
+                                buf.push_str("        _strWrite(ctx, \"<!--wi-->\");\n");
+                            }
+                            if let Some(body) = analyzed.protocol.fragments.get(&fl.fragment_id) {
+                                let mut next_scope = cur_scope.clone();
+                                next_scope.push_loop(&fl.item, vv, ov);
+                                stack.push(Step::Slice(frags, i + 1, cur_scope));
+                                stack.push(Step::CloseFor);
+                                stack.push(Step::Slice(&body.fragments, 0, next_scope));
+                                break;
+                            }
+                            buf.push_str("      }\n");
+                            if analyzed.hydration {
+                                buf.push_str("      _strWrite(ctx, \"<!--/wr-->\");\n");
+                            }
+                            i += 1;
+                        }
+                        _ => {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(buf)
+}
+
+fn emit_streaming_boundary(
+    out: &mut String,
+    boundary: &WebUIFragmentBoundary,
+    scope: &LexicalScope<'_>,
+    temp_id: &mut usize,
+) -> Result<(), CodegenError> {
+    if boundary.phase() == BoundaryPhase::End {
+        let _ = writeln!(
+            out,
+            "  _strFinishBoundary(ctx, {});",
+            boundary.declaration_id
+        );
+        out.push_str("  yield { type: \"committed\" };\n");
+        out.push_str("  s = ctx.s; _so = ctx._so;\n");
+        return Ok(());
+    }
+
+    let key_expr = match boundary.key.as_deref() {
+        Some(raw) => {
+            let trimmed = raw
+                .trim()
+                .strip_prefix("{{")
+                .and_then(|s| s.strip_suffix("}}"))
+                .unwrap_or(raw)
+                .trim();
+            emit_resolve_expr(trimmed, scope)
+        }
+        None => "undefined".to_owned(),
+    };
+    let dvar = format!("_bd{}", *temp_id);
+    *temp_id += 1;
+    let _ = write!(
+        out,
+        "  const {dvar} = _strDiscoverBoundary(ctx, {}, ",
+        boundary.declaration_id
+    );
+    push_js_string(out, &boundary.owner_fragment_id);
+    out.push(',');
+    push_js_string(out, &boundary.name);
+    let _ = writeln!(
+        out,
+        ", {}, {}, {key_expr});",
+        boundary.key.is_some(),
+        boundary.may_repeat
+    );
+    let _ = writeln!(out, "  yield {{ type: \"boundary\", boundary: {dvar} }};");
+    out.push_str("  s = ctx.s; _so = ctx._so;\n");
+    Ok(())
+}
+
+fn emit_streaming_session_class(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    out.push_str(
+        r#"function _strDiscoverBoundary(ctx, declId, owner, name, hasKey, mayRepeat, keyVal) {
+  const st = ctx.str;
+  if (st.pending !== null || st.activeBoundary !== null) {
+    throw new Error("nested boundary occurrence is not valid");
+  }
+  if (st.openRepeats !== 0) {
+    throw new Error("boundary `" + name + "` cannot execute inside a repeat");
+  }
+  if (st.nextBoundaryId >= _MAX_BOUNDARIES) {
+    throw new Error("boundary occurrence limit exceeded (" + _MAX_BOUNDARIES + ")");
+  }
+  const instanceId = st.nextBoundaryId++;
+  let key;
+  if (hasKey) {
+    if (keyVal === undefined) throw new Error("boundary key for `" + name + "` did not resolve");
+    if (typeof keyVal !== "string" && (typeof keyVal !== "number" || !Number.isFinite(keyVal))) {
+      throw new Error("boundary key for `" + name + "` must be a string or finite number");
+    }
+    key = keyVal;
+  }
+  if (mayRepeat) {
+    if (key === undefined) throw new Error("repeated boundary `" + name + "` requires a key");
+    if (st.keyedCount >= _MAX_KEYED) throw new Error("keyed boundary instance limit exceeded");
+    let set = st.keyed[declId];
+    if (!set) { set = new Set(); st.keyed[declId] = set; }
+    const ktag = (typeof key === "string" ? "s:" : "n:") + key;
+    if (set.has(ktag)) throw new Error("duplicate boundary key for `" + name + "`: " + key);
+    set.add(ktag);
+    st.keyedCount++;
+  }
+  const desc = { instanceId, declarationId: declId, owner, name };
+  if (key !== undefined) desc.key = key;
+  st.pending = { instanceId, declarationId: declId };
+  return desc;
+}
+function _strFinishBoundary(ctx, declId) {
+  const st = ctx.str;
+  if (st.activeBoundary === null || st.activeDeclId !== declId) {
+    throw new Error("boundary end marker has no matching active occurrence");
+  }
+  const id = st.activeBoundary;
+  const updatable = st.activeMode === "updatable";
+  ctx.out += "<!--/wb:" + id + "-->";
+  _strEmitRangeRecord(ctx, updatable ? 1 : 0, id, declId, st.currentSpan, updatable);
+  st.activeBoundary = null;
+  st.activeDeclId = null;
+  if (updatable) st.updatableCount++;
+  st.committedModes[id] = st.activeMode;
+}
+function _strBeginComponent(ctx, tag) {
+  const st = ctx.str;
+  if (st.pendingSpanTag !== null) {
+    if (st.pendingSpanTag !== tag) throw new Error("component does not match buffered span opening: " + tag);
+    st.pendingSpanTag = null;
+    st.openActive = false;
+    if (st.openRootOff < 0) throw new Error("buffered component opening has no root marker: " + tag);
+    if (st.openSpans.length >= _MAX_SPANS) throw new Error("span nesting limit exceeded");
+    const spanId = st.nextSpanId++;
+    const activeB = st.activeBoundary !== null;
+    const encSpan = st.currentSpan;
+    st.openSpans.push({ id: spanId, tag, capTags: [], capSeen: new Set(), inlineStyleSrcs: [] });
+    let marker = ' data-ws data-ws-span="' + spanId + '"';
+    if (activeB && encSpan !== null) marker += ' data-ws-enclosing="' + encSpan + '"';
+    ctx.out += "<!--ws:" + spanId + "-->" + st.openBuf.slice(0, st.openRootOff) + marker + st.openBuf.slice(st.openRootOff);
+    st.openBuf = ""; st.openRootOff = -1;
+    st.currentSpan = spanId;
+    _strRecordTag(st, tag);
+  } else {
+    _strConsumeParserRoot(st, tag);
+    if (st.pendingSpanHost !== null) {
+      st.currentSpan = st.pendingSpanHost;
+      st.pendingSpanHost = null;
+    }
+    _strRecordTag(st, tag);
+  }
+}
+function _strFinishSpan(ctx, tag) {
+  const st = ctx.str;
+  if (st.openSpans.length === 0) throw new Error("component span end has no matching start: " + tag);
+  const sp = st.openSpans.pop();
+  if (sp.tag !== tag) throw new Error("component span end mismatch: " + tag);
+  if (st.activeBoundary !== null) throw new Error("component host closed before boundary committed");
+  ctx.out += "<!--/ws:" + sp.id + "-->";
+  const savedTags = st.capTags, savedSeen = st.capSeen, savedIss = st.inlineStyleSrcs;
+  st.capTags = sp.capTags; st.capSeen = sp.capSeen; st.inlineStyleSrcs = sp.inlineStyleSrcs;
+  try {
+    _strEmitRangeRecord(ctx, 3, sp.id, null, null, false);
+  } finally {
+    st.capTags = savedTags; st.capSeen = savedSeen; st.inlineStyleSrcs = savedIss;
+  }
+  st.currentSpan = st.openSpans.length > 0 ? st.openSpans[st.openSpans.length - 1].id : null;
+  st.pendingSpanHost = null;
+}
+"#,
+    );
+
+    if analyzed.flags.has_routes {
+        out.push_str(
+            r#"function* _strRenderGenComponent(ctx, tag) {
+  const st = ctx.str;
+  const sfn = _SFNS[tag];
+  const spanning = !!sfn;
+  if (spanning) {
+    if (st.openSpans.length >= _MAX_SPANS) throw new Error("span nesting limit exceeded");
+    const spanId = st.nextSpanId++;
+    ctx.out += "<!--ws:" + spanId + "-->";
+    st.openSpans.push({ id: spanId, tag, capTags: [], capSeen: new Set(), inlineStyleSrcs: [] });
+    st.pendingSpanHost = spanId;
+  }
+  const comp = _COMP[tag];
+  ctx.out += "<" + tag;
+  if (comp && comp.inter) ctx.out += " data-webui-interaction";
+  _strPrepGenRoot(ctx, tag);
+  ctx.out += ">";
+  _strConsumeGenRoot(st, tag);
+  if (st.pendingSpanHost !== null) { st.currentSpan = st.pendingSpanHost; st.pendingSpanHost = null; }
+  _strRecordTag(st, tag);
+  if (_CSS_STRAT === 2) ctx.out += _emitCssModule(ctx, tag);
+  const idx = _CIDX[tag];
+  if (idx !== undefined) ctx.rc[idx >> 3] |= (1 << (idx & 7));
+  const owns = _HAS_CLOSURES && !!(comp && comp.sh);
+  if (owns) ctx.ssr.push({ tag, routed: [] });
+  const savedSs = st.styleSrcScope;
+  st.styleSrcScope = false;
+  if (spanning) {
+    yield* sfn(ctx, null, null);
+  } else {
+    _strRunBoundaryFree(ctx, () => {
+      const fn = _FNS[tag];
+      if (!fn) throw new Error("Missing fragment: " + tag);
+      ctx.out += fn(ctx, ctx.s, ctx._so, null, null);
+    });
+  }
+  st.styleSrcScope = savedSs;
+  if (owns) ctx.ssr.pop();
+  ctx.out += "</" + tag + ">";
+  if (spanning) _strFinishSpan(ctx, tag);
+}
+function* _strRenderRoute(ctx, r, best) {
+  const isMatched = best !== null && best.r.f === r.f;
+  let h = '<webui-route path="' + r.p + '"';
+  if (r.f) h += ' component="' + r.f + '"';
+  if (r.ex) h += " exact";
+  h += _routeNavAttrs(r);
+  if (!isMatched) { ctx.out += h + ' style="display:none"></webui-route>'; return; }
+  const ri = ctx.routeChainIdx++;
+  ctx.out += h + ' data-ri="' + ri + '" active>';
+  const savedBase = ctx.routeBase;
+  ctx.routeBase = _computeBase(ctx.reqPath, best.m.consumed);
+  const savedCh = ctx.routeChildren;
+  ctx.routeChildren = r.ch;
+  if (r.cf) {
+    const cfGen = _SFNS[r.cf];
+    if (cfGen) yield* cfGen(ctx, null, null);
+    else { const cfFn = _FNS[r.cf]; if (cfFn) ctx.out += cfFn(ctx, ctx.s, ctx._so, null, null); }
+  }
+  if (r.f) {
+    const comp = _COMP[r.f];
+    if (!(_HAS_CLOSURES && comp && comp.sh)) ctx.out += _emitStyleClosure(ctx, r.f, 1);
+    yield* _strRenderGenComponent(ctx, r.f);
+  }
+  ctx.routeBase = savedBase;
+  ctx.routeChildren = savedCh;
+  ctx.out += "</webui-route>";
+}
+function* _strRenderOutlet(ctx) {
+  const children = ctx.routeChildren;
+  ctx.routeChildren = [];
+  if (!children || children.length === 0) return;
+  const best = _bestRoute(children, ctx.reqPath, ctx.routeBase);
+  if (best === null) { ctx.out += _hiddenRoutes(children, 0, children.length); return; }
+  ctx.out += _hiddenRoutes(children, 0, best.idx);
+  const mc = best.r;
+  if (mc.f) {
+    const savedBase = ctx.routeBase;
+    if (best.m.consumed > 0) ctx.routeBase = _computeBase(ctx.reqPath, best.m.consumed);
+    ctx.routeChildren = mc.ch;
+    const ri = ctx.routeChainIdx++;
+    let h = '<webui-route path="' + mc.p + '" component="' + mc.f + '"';
+    if (mc.ex) h += " exact";
+    h += _routeNavAttrs(mc) + ' data-ri="' + ri + '" active>';
+    ctx.out += h;
+    const comp = _COMP[mc.f];
+    if (!(_HAS_CLOSURES && comp && comp.sh)) ctx.out += _emitStyleClosure(ctx, mc.f, 1);
+    if (mc.cf) {
+      const cfGen = _SFNS[mc.cf];
+      if (cfGen) yield* cfGen(ctx, null, null);
+      else { const cfFn = _FNS[mc.cf]; if (cfFn) ctx.out += cfFn(ctx, ctx.s, ctx._so, null, null); }
+    }
+    yield* _strRenderGenComponent(ctx, mc.f);
+    ctx.out += "</webui-route>";
+    ctx.routeBase = savedBase;
+    ctx.routeChildren = [];
+  }
+  ctx.out += _hiddenRoutes(children, best.idx + 1, children.length);
+}
+"#,
+        );
+    }
+
+    let has_lazy = if analyzed.flags.has_lazy_if {
+        "true"
+    } else {
+        "false"
+    };
+    let eq_check = if analyzed.flags.has_predicates {
+        "_eq(cur[k], nv)"
+    } else {
+        "cur[k] === nv"
+    };
+
+    out.push_str(&format!(
+        r#"function _overlayState(cur, next) {{
+  if (!_isObj(next)) return {{ state: next, changed: true }};
+  if (!_isObj(cur)) return {{ state: Object.assign({{}}, next), changed: true }};
+  const keys = Object.keys(next);
+  let changed = false;
+  const merged = Object.assign({{}}, cur);
+  for (let i = 0; i < keys.length; i++) {{
+    const k = keys[i], nv = next[k];
+    if (nv === undefined) continue;
+    if (!_h(cur, k) || !({eq_check})) changed = true;
+    merged[k] = nv;
+  }}
+  return {{ state: merged, changed }};
+}}
+export function streamResponse(options) {{
+  const entryId = (options && options.entry) || _DEF_ENTRY;
+  if (!_FNS[entryId] && !_SFNS[entryId]) throw new Error("Missing fragment: " + entryId);
+  const reqPath = (options && options.requestPath) || "/";
+  const nonce = (options && options.nonce) ? options.nonce : null;
+  const headInject = (options && options.headInject) ? options.headInject : null;
+  const bodyInject = (options && options.bodyInject) ? options.bodyInject : null;
+  let started = false, done = false, failed = false, awaitingAdvance = false, gen = null;
+  const st = {{
+    headMarker: false,
+    activeBoundary: null,
+    activeDeclId: null,
+    activeMode: "final",
+    currentSpan: null,
+    pendingSpanHost: null,
+    pendingSpanTag: null,
+    pendingRoot: null,
+    genRootReady: false,
+    openBuf: "",
+    openActive: false,
+    openRootOff: -1,
+    openSpans: [],
+    openRepeats: 0,
+    pending: null,
+    nextBoundaryId: 0,
+    nextSpanId: 0,
+    nextSeq: 0,
+    stateRev: 0,
+    lastStateSeq: null,
+    lastStateRev: 0,
+    lastStateFull: false,
+    lastStateNarrow: false,
+    lastStateKeys: [],
+    bootstrapSent: false,
+    bodyEnded: false,
+    inventory: [],
+    sentTmpl: [],
+    sentStyles: [],
+    styleSrcScope: true,
+    emittedStyleSrcs: [],
+    inlineStyleSrcs: [],
+    capTags: [],
+    capSeen: new Set(),
+    keyed: Object.create(null),
+    keyedCount: 0,
+    committedModes: [],
+    updatableCount: 0,
+    updatePlans: [],
+  }};
+  const ctx = {{
+    out: "", s: null, _so: false, entryId, reqPath, routeBase: "/", routeChildren: [],
+    routeChainIdx: 0, nonce, headInject, bodyInject, inj: {{ he: null, bs: null, be: null, ab: null }},
+    ab: _DEF_BASE || null, fastShadow: false, rc: new Uint8Array(_RC_BYTES),
+    bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
+    ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,
+    bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null,
+    hasLazy: {has_lazy}, activeLazy: null, str: st,
+  }};
+  function stepGen() {{
+    try {{
+      const res = gen.next();
+      const bytes = _enc(ctx.out);
+      ctx.out = "";
+      if (res.done) {{
+        if (!st.headMarker) throw new Error("streaming protocol is missing the required `head_start` signal before `terminal`");
+        if (!st.bodyEnded) throw new Error("streaming render ended before `body_end`; no terminal boundary record was emitted");
+        done = true;
+        return {{ bytes, done: true }};
+      }}
+      if (res.value.type === "boundary") {{
+        return {{ bytes, done: false, boundary: res.value.boundary }};
+      }}
+      awaitingAdvance = true;
+      return {{ bytes, done: false }};
+    }} catch (err) {{
+      failed = true;
+      ctx.out = "";
+      throw err;
+    }}
+  }}
+  function parseMode(mode) {{
+    const m = mode === undefined ? "final" : mode;
+    if (m !== "final" && m !== "updatable") throw new Error("Invalid boundary mode: " + m);
+    return m;
+  }}
+  return {{
+    start(state) {{
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      if (started) throw new Error("the streaming response has already started");
+      const parsed = _parseState(state);
+      const inj = _resolveInject(parsed);
+      ctx.s = _isObj(parsed) ? Object.assign({{}}, parsed) : parsed;
+      ctx._so = _isObj(ctx.s);
+      ctx.inj = inj;
+      ctx.ab = _effBase(inj);
+      started = true;
+      const entryGen = _SFNS[entryId];
+      gen = entryGen ? entryGen(ctx, null, null) : (function*() {{ ctx.out += _FNS[entryId](ctx, ctx.s, ctx._so, null, null); }})();
+      return stepGen();
+    }},
+    resume(instanceId, state, mode) {{
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      if (!started || done || awaitingAdvance) throw new Error("resume called out of order");
+      if (st.pending === null || st.pending.instanceId !== instanceId) throw new Error("stale or unexpected boundary instanceId: " + instanceId);
+      const m = parseMode(mode);
+      if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
+      const parsed = _parseState(state);
+      const ov = _overlayState(ctx.s, parsed);
+      ctx.s = ov.state;
+      ctx._so = _isObj(ctx.s);
+      const inj = _resolveInject(ctx.s);
+      ctx.inj = inj;
+      ctx.ab = _effBase(inj);
+      if (ov.changed) st.stateRev++;
+      const p = st.pending;
+      st.pending = null;
+      st.activeBoundary = p.instanceId;
+      st.activeDeclId = p.declarationId;
+      st.activeMode = m;
+      st.capTags = [];
+      st.capSeen = new Set();
+      ctx.out += "<!--wb:" + p.instanceId + "-->";
+      return stepGen();
+    }},
+    resumeCurrent(instanceId, mode) {{
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      if (!started || done || awaitingAdvance) throw new Error("resumeCurrent called out of order");
+      if (st.pending === null || st.pending.instanceId !== instanceId) throw new Error("stale or unexpected boundary instanceId: " + instanceId);
+      const m = parseMode(mode);
+      if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
+      const p = st.pending;
+      st.pending = null;
+      st.activeBoundary = p.instanceId;
+      st.activeDeclId = p.declarationId;
+      st.activeMode = m;
+      st.capTags = [];
+      st.capSeen = new Set();
+      ctx.out += "<!--wb:" + p.instanceId + "-->";
+      return stepGen();
+    }},
+    advance() {{
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      if (!started || done || !awaitingAdvance) throw new Error("advance called out of order");
+      awaitingAdvance = false;
+      return stepGen();
+    }},
+    update(instanceId, patch) {{
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      if (!started || done) throw new Error("update called outside active streaming response");
+      const parsed = _parseState(patch);
+      if (!_isObj(parsed)) throw new Error("state update payload must be a JSON object");
+      if (st.committedModes[instanceId] !== "updatable") throw new Error("boundary " + instanceId + " is not updatable");
+      const plan = st.updatePlans[instanceId];
+      if (!plan) throw new Error("boundary " + instanceId + " has no update plan");
+      const seq = st.nextSeq;
+      let body;
+      if (plan.full) {{
+        body = _writeSelectedState(parsed, 0, [], null);
+      }} else {{
+        const reads = {_update_reads};
+        body = _writeSelectedState(parsed, 1, plan.keys, reads);
+      }}
+      const out = _strScriptOpen(ctx) + ">[" + seq + ",2," + instanceId + "," + _sj(body) + "]</script><webui-hydrate></webui-hydrate>";
+      st.nextSeq++;
+      return _enc(out);
+    }},
+  }};
+}}
+"#,
+        _update_reads = if analyzed.flags.has_hydration_reads {
+            "_selectReadPlans(plan.tags, plan.keys, true)"
+        } else {
+            "null"
+        }
+    ));
+}
