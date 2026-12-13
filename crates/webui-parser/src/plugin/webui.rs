@@ -415,11 +415,8 @@ impl ParserPlugin for WebUIParserPlugin {
         true
     }
 
-    fn component_processing(&self) -> crate::plugin::ComponentProcessing {
-        crate::plugin::ComponentProcessing {
-            inline_scriptless_light_dom: true,
-            ..crate::plugin::ComponentProcessing::default()
-        }
+    fn inline_scriptless_light_dom(&self) -> bool {
+        true
     }
 
     fn outlet_markers(&self) -> Option<(&'static str, &'static str)> {

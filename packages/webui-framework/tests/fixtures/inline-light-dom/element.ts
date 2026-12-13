@@ -24,6 +24,10 @@ export class InlineLightHost extends WebUIElement {
     );
     if (!target) return;
     const id = target.dataset.rowId;
+    if (id) this.flipRow(id);
+  }
+
+  flipRow(id: string): void {
     this.rows = this.rows.map((row) =>
       row.id === id
         ? {
@@ -43,8 +47,8 @@ export class InlineLightHost extends WebUIElement {
       {
         id: `r${nextNum}`,
         title: `Row ${nextNum}`,
-        done: false,
-        status: 'Open',
+        done: true,
+        status: 'Done',
         url: `https://example.com/${nextNum}`,
       },
     ];

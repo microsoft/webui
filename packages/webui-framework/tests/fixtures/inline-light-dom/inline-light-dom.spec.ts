@@ -52,20 +52,31 @@ test.describe('compile-time inlined scriptless Light DOM leaves', () => {
     await expect(row2Link).toHaveAttribute('href', 'https://example.com/2');
     await expect(row2Link.locator('.leaf-anchor')).toHaveAttribute('href', 'https://example.com/2');
 
-    // Toggle row 1 checkbox: reactive updates flow directly into all 3 inlined leaves.
+    // Verify initial SSR checked state on both rows before any user interaction.
     const row1Checkbox = page.locator('li[data-row-id="r1"] input.leaf-checkbox');
+    const row2Checkbox = page.locator('li[data-row-id="r2"] input.leaf-checkbox');
     await expect(row1Checkbox).not.toBeChecked();
-    await row1Checkbox.click();
+    await expect(row2Checkbox).toBeChecked();
+
+    // Flip row 1 and row 2 from external non-checkbox controls to prove the
+    // framework's inlined `:checked` property binding writes `.checked` directly.
+    await page.locator('.flip-r1').click();
     await expect(row1Checkbox).toBeChecked();
     await expect(page.locator('li[data-row-id="r1"] inline-leaf-badge')).toHaveText('Done');
     await expect(row1Link).toHaveAttribute('label', 'First item (checked)');
     await expect(row1Link.locator('.leaf-anchor')).toHaveText('First item (checked)');
 
-    // Append row 3 client-side: mounts inlined leaves cleanly without leaf custom element definitions.
+    await page.locator('.flip-r2').click();
+    await expect(row2Checkbox).not.toBeChecked();
+    await expect(page.locator('li[data-row-id="r2"] inline-leaf-badge')).toHaveText('Open');
+
+    // Append row 3 client-side with `done: true`: mounts inlined leaves cleanly
+    // and initializes `.checked = true` without leaf custom element definitions.
     await page.locator('.add-row').click();
     await expect(page.locator('li.row')).toHaveCount(3);
     const row3 = page.locator('li[data-row-id="r3"]');
-    await expect(row3.locator('inline-leaf-badge')).toHaveText('Open');
+    await expect(row3.locator('input.leaf-checkbox')).toBeChecked();
+    await expect(row3.locator('inline-leaf-badge')).toHaveText('Done');
     await expect(row3.locator('inline-leaf-link .leaf-anchor')).toHaveAttribute('href', 'https://example.com/3');
     await expect(row3.locator('inline-leaf-link .leaf-anchor')).toHaveText('Row 3');
 

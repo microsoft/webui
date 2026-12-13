@@ -503,7 +503,7 @@ fn invalid_asset_base_option(error: AssetBaseError) -> WebUIError {
 /// invalid, or the protocol cannot be serialized.
 #[must_use = "BuildResult contains the compiled protocol and statistics"]
 pub fn build(options: BuildOptions) -> Result<BuildResult, WebUIError> {
-    prepare_build(options)?.finish(Vec::new())
+    prepared_build::prepare_build_for_build(options)?.finish(Vec::new())
 }
 
 /// Build a WebUI application and write output files to disk.
@@ -624,8 +624,11 @@ struct RawBuildOutput {
     all_module_entry_srcs: Vec<String>,
 }
 
-/// Internal build logic shared by `build()` and `build_to_disk()`.
-fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIError> {
+/// Internal build logic shared by `build()` and `prepare_build()`.
+fn build_protocol_inner(
+    options: &BuildOptions,
+    allow_late_manifests: bool,
+) -> Result<RawBuildOutput, WebUIError> {
     let projection_enabled = !options.projection_manifests.is_empty();
     if projection_enabled && options.plugin != Some(Plugin::WebUI) {
         return Err(projection::incompatible_plugin_error());
@@ -646,8 +649,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         options.legal_comments,
     )
     .map_err(|e| WebUIError::InvalidBuildOptions(e.to_string()))?
-    .with_minify(options.minify)
-    .with_keep_client_templates(options.keep_client_templates);
+    .with_minify(options.minify);
     let css_link_options = parser_options.css_link_options.clone();
 
     let mut parser = match options.plugin {
@@ -662,6 +664,9 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         }
         None => HtmlParser::with_options(parser_options),
     };
+    if options.keep_client_templates || allow_late_manifests {
+        parser.set_inline_scriptless_light_dom(false);
+    }
     if !options.component_asset_roots.is_empty() {
         parser.set_component_asset_roots(&options.component_asset_roots);
     }

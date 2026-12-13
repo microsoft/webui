@@ -31,13 +31,35 @@ pub struct PreparedBuild {
 ///
 /// Write the generated module and component assets, bundle the client, then
 /// call [`PreparedBuild::finish`], optionally with managed-bundle proof.
+///
+/// Because managed-bundle class ownership can arrive later in `finish()`,
+/// compile-time Light-DOM leaf inlining is deferred on split builds so a leaf
+/// class declared in a shared module never loses its standalone template.
 pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError> {
+    prepare_build_inner(options, true)
+}
+
+/// Internal entry used by one-shot [`crate::build`] where every projection
+/// manifest is supplied up front (unless a [`ProjectionManifestSource::Pending`]
+/// barrier is present).
+pub(crate) fn prepare_build_for_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError> {
+    let has_pending = options
+        .projection_manifests
+        .iter()
+        .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
+    prepare_build_inner(options, has_pending)
+}
+
+fn prepare_build_inner(
+    options: BuildOptions,
+    allow_late_manifests: bool,
+) -> Result<PreparedBuild, WebUIError> {
     let started = Instant::now();
     if let Some(base) = options.asset_base.as_deref() {
         validate_asset_base(base).map_err(invalid_asset_base_option)?;
     }
     lazy_scripts::validate_mappings(&options.component_modules)?;
-    let mut raw = build_protocol_inner(&options)?;
+    let mut raw = build_protocol_inner(&options, allow_late_manifests)?;
     // Pack payloads and generated imports do not depend on state projection.
     let mut lazy_pack_files = webui_handler::lazy_packs::emit(&mut raw.protocol)?;
     let startup = if lazy_pack_files.is_empty() {

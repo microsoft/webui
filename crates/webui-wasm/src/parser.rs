@@ -4,7 +4,7 @@
 //! Parser-only WASM exports.
 
 use crate::error::WasmError;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
 use webui_parser::plugin::webui::WebUIParserPlugin;
 use webui_parser::plugin::{ParserPluginArtifacts, StateSurface};
@@ -57,6 +57,7 @@ pub fn build_protocol(
             dom,
             asset_base: String::new(),
             minify: minify.unwrap_or(false),
+            external_client_owned: Vec::new(),
         },
     )
     .map_err(|e| JsValue::from_str(&e.to_string()))
@@ -67,6 +68,7 @@ pub(crate) struct CompileOptions {
     pub(crate) dom: DomStrategy,
     pub(crate) asset_base: String,
     pub(crate) minify: bool,
+    pub(crate) external_client_owned: Vec<String>,
 }
 
 type BuildInputs = (
@@ -180,23 +182,34 @@ fn component_script<'a>(files: &'a HashMap<String, String>, tag_name: &str) -> O
     })
 }
 
-type ComponentDeliverySnapshot = (
-    Vec<(String, String)>,
-    Vec<(String, bool)>,
-    Vec<(String, u8)>,
-);
+struct ComponentDeliverySnapshot {
+    css: Vec<(String, String)>,
+    shadow_dom: Vec<(String, bool)>,
+    work_policies: Vec<(String, u8)>,
+    inlined_style_deps: HashMap<String, Vec<(usize, String)>>,
+    inlined_style_tags: HashSet<String>,
+}
 
 fn component_delivery_snapshot(parser: &HtmlParser) -> ComponentDeliverySnapshot {
-    let css = parser
+    let css: Vec<(String, String)> = parser
         .component_registry()
         .get_all()
-        .filter(|component| parser.has_fragment(&component.tag_name))
+        .filter(|component| {
+            parser.has_fragment(&component.tag_name)
+                || parser.is_inlined_style_component(&component.tag_name)
+        })
         .filter_map(|component| {
             component
                 .css_content
                 .as_ref()
                 .map(|css| (component.tag_name.clone(), css.clone()))
         })
+        .collect();
+    let inlined_style_deps = parser.inlined_style_deps().clone();
+    let inlined_style_tags: HashSet<String> = css
+        .iter()
+        .filter(|(tag, _)| parser.is_inlined_style_component(tag))
+        .map(|(tag, _)| tag.clone())
         .collect();
     let shadow_dom = parser
         .component_shadow_dom_usage()
@@ -206,7 +219,13 @@ fn component_delivery_snapshot(parser: &HtmlParser) -> ComponentDeliverySnapshot
         .component_work_policies()
         .map(|(tag_name, policy)| (tag_name.to_string(), policy))
         .collect();
-    (css, shadow_dom, work_policies)
+    ComponentDeliverySnapshot {
+        css,
+        shadow_dom,
+        work_policies,
+        inlined_style_deps,
+        inlined_style_tags,
+    }
 }
 
 fn apply_component_delivery(
@@ -215,7 +234,7 @@ fn apply_component_delivery(
     entry: &str,
 ) {
     protocol.set_css_strategy(webui_protocol::CssStrategy::Style);
-    for (tag_name, uses_shadow_dom) in snapshot.1 {
+    for (tag_name, uses_shadow_dom) in snapshot.shadow_dom {
         if !protocol.fragments.contains_key(&tag_name) {
             continue;
         }
@@ -225,17 +244,19 @@ fn apply_component_delivery(
             .or_default()
             .uses_shadow_dom = uses_shadow_dom;
     }
-    for (tag_name, css) in snapshot.0 {
-        if protocol.fragments.contains_key(&tag_name) {
+    for (tag_name, css) in snapshot.css {
+        if protocol.fragments.contains_key(&tag_name)
+            || snapshot.inlined_style_tags.contains(&tag_name)
+        {
             protocol.components.entry(tag_name).or_default().css = css;
         }
     }
-    for (tag_name, work_policy) in snapshot.2 {
+    for (tag_name, work_policy) in snapshot.work_policies {
         if protocol.fragments.contains_key(&tag_name) {
             protocol.components.entry(tag_name).or_default().work_policy = i32::from(work_policy);
         }
     }
-    protocol.populate_style_closures(&[entry]);
+    protocol.populate_style_closures_with_inlined(&[entry], &snapshot.inlined_style_deps);
 }
 
 /// Parse virtual files into a `WebUIProtocol` using the real `webui-parser`
@@ -264,6 +285,7 @@ pub(crate) fn parse_to_protocol_with_dom(
             dom,
             asset_base: String::new(),
             minify: false,
+            external_client_owned: Vec::new(),
         },
     )?;
     protocol.assign_build_id().map_err(WasmError::Protocol)?;
@@ -294,6 +316,13 @@ fn compile(
         },
     );
     let asset_base = options.asset_base;
+    let mut external_client_owned = options.external_client_owned;
+    for manifest in projection_manifests {
+        external_client_owned.extend(manifest.components.keys().cloned());
+    }
+    if !external_client_owned.is_empty() {
+        parser.set_external_client_owned_tags(external_client_owned);
+    }
     register_components(&mut parser, files, entry)?;
     parser.parse(entry, entry_html)?;
     let component_delivery = component_delivery_snapshot(&parser);
@@ -722,5 +751,48 @@ mod tests {
         assert!(protocol
             .component_render_css
             .contains("content-visibility:auto"));
+    }
+
+    #[test]
+    fn parse_to_protocol_preserves_paired_css_for_inlined_light_dom_leaf() {
+        let files = HashMap::from([
+            (
+                "index.html".to_string(),
+                "<html><head></head><body><card-host></card-host></body></html>".to_string(),
+            ),
+            (
+                "card-host.html".to_string(),
+                "<section><styled-leaf label=\"{{title}}\"></styled-leaf></section>".to_string(),
+            ),
+            (
+                "card-host.css".to_string(),
+                "section { display: block; }".to_string(),
+            ),
+            (
+                "styled-leaf.html".to_string(),
+                "<span class=\"leaf\">{{label}}</span>".to_string(),
+            ),
+            (
+                "styled-leaf.css".to_string(),
+                "styled-leaf .leaf { color: crimson; }".to_string(),
+            ),
+        ]);
+
+        let protocol =
+            parse_to_protocol_with_dom(&files, "index.html", &[], DomStrategy::Light).unwrap();
+        assert!(
+            !protocol.fragments.contains_key("styled-leaf"),
+            "eligible Light-DOM leaf should be inlined"
+        );
+        let leaf = protocol
+            .components
+            .get("styled-leaf")
+            .expect("style-only inlined leaf CSS record must be retained in WASM builds");
+        assert!(leaf.template_json.is_empty());
+        assert_eq!(leaf.css, "styled-leaf .leaf { color: crimson; }");
+        assert_eq!(
+            protocol.style_closure("index.html").unwrap(),
+            ["card-host", "styled-leaf"]
+        );
     }
 }

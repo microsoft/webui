@@ -348,9 +348,6 @@ pub struct ParserOptions {
     pub legal_comments: LegalComments,
     /// Minify component `.css` files and inline `<style>` tags during build.
     pub minify: bool,
-    /// Preserve standalone client templates and disable compile-time inlining
-    /// of pure Light-DOM scriptless leaf components.
-    pub keep_client_templates: bool,
 }
 
 impl ParserOptions {
@@ -377,7 +374,6 @@ impl ParserOptions {
             css_link_options,
             legal_comments,
             minify: false,
-            keep_client_templates: false,
         })
     }
 
@@ -385,13 +381,6 @@ impl ParserOptions {
     #[must_use]
     pub fn with_minify(mut self, minify: bool) -> Self {
         self.minify = minify;
-        self
-    }
-
-    /// Preserve standalone client templates and disable compile-time inlining.
-    #[must_use]
-    pub fn with_keep_client_templates(mut self, keep_client_templates: bool) -> Self {
-        self.keep_client_templates = keep_client_templates;
         self
     }
 }
@@ -1005,6 +994,9 @@ pub struct HtmlParser {
     /// Component tags proven externally client-owned (e.g. via projection
     /// manifests or explicit module mappings without sibling `.ts`/`.js` files).
     external_client_owned_tags: HashSet<String>,
+    /// Whether compile-time inlining of eligible pure Light-DOM scriptless leaf
+    /// components is enabled for this parser instance.
+    inline_scriptless_light_dom: bool,
     /// Active build-time plan for inlining eligible pure Light-DOM scriptless
     /// leaf components.
     inline_plan: Option<inline_light_dom::InlinePlan>,
@@ -2050,6 +2042,7 @@ impl HtmlParser {
             all_module_entry_srcs: Vec::new(),
             component_asset_roots: HashSet::new(),
             external_client_owned_tags: HashSet::new(),
+            inline_scriptless_light_dom: false,
             inline_plan: None,
             current_inlined_host_offsets: Vec::new(),
             current_inlined_style_sites: Vec::new(),
@@ -2079,6 +2072,7 @@ impl HtmlParser {
         p.component_registry
             .set_component_source_transform(component_processing.source_transform);
         p.component_processing = component_processing;
+        p.inline_scriptless_light_dom = plugin.inline_scriptless_light_dom();
         p.plugin = Some(plugin);
         p
     }
@@ -2128,6 +2122,12 @@ impl HtmlParser {
         self.external_client_owned_tags.clear();
         self.external_client_owned_tags
             .extend(tags.into_iter().map(Into::into));
+    }
+
+    /// Enable or disable compile-time inlining of eligible pure Light-DOM
+    /// scriptless leaf components.
+    pub fn set_inline_scriptless_light_dom(&mut self, enabled: bool) {
+        self.inline_scriptless_light_dom = enabled;
     }
 
     /// Return interleaved `(fragment_index, css_tag)` style dependencies
@@ -3127,10 +3127,7 @@ impl HtmlParser {
         if is_token_root {
             self.module_entry_srcs.clear();
             self.all_module_entry_srcs.clear();
-            if self.component_processing.inline_scriptless_light_dom
-                && !self.options.keep_client_templates
-                && !self.component_registry.is_empty()
-            {
+            if self.inline_scriptless_light_dom && !self.component_registry.is_empty() {
                 self.inline_plan = Some(inline_light_dom::InlinePlan::build(
                     inline_light_dom::InlinePlanInput {
                         registry: &self.component_registry,

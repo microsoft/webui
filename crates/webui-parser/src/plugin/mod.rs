@@ -281,8 +281,6 @@ pub struct ComponentProcessing {
     pub process_root_template_attributes: bool,
     /// Place inline component styles after template content.
     pub inline_styles_after_content: bool,
-    /// Inline eligible pure Light-DOM scriptless leaf components at compile time.
-    pub inline_scriptless_light_dom: bool,
 }
 
 /// A parser plugin that can customize template parsing behavior.
@@ -295,6 +293,12 @@ pub struct ComponentProcessing {
 pub trait ParserPlugin {
     /// Whether the plugin can represent deferred bodies without a component boundary.
     fn supports_lazy_fragments(&self) -> bool {
+        false
+    }
+
+    /// Whether the parser may compile-time inline eligible pure Light-DOM
+    /// scriptless leaf components into enclosing component templates.
+    fn inline_scriptless_light_dom(&self) -> bool {
         false
     }
 

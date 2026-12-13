@@ -486,3 +486,242 @@ fn all_or_nothing_guards_preserve_boundary_w_ref_route_alpha_capture_and_scripte
     ));
     assert!(!html.contains("<i>Demo</i>"));
 }
+
+#[test]
+fn alpha_capture_guard_rejects_colliding_loop_var_while_inlining_matched_noncolliding_control() {
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><list-host></list-host></body></html>",
+        ),
+        // Scriptless parent so the scripted-parent `<for>` guard does not fire;
+        // only the alpha-capture guard distinguishes colliding-leaf from clean-leaf.
+        (
+            "list-host/list-host.html",
+            r#"<section><for each="tag in rows"><colliding-leaf :label="{{tag.name}}" :tags="{{tag.tags}}"></colliding-leaf><clean-leaf :label="{{tag.name}}" :tags="{{tag.tags}}"></clean-leaf></for></section>"#,
+        ),
+        (
+            "colliding-leaf/colliding-leaf.html",
+            r#"<div><for each="tag in tags"><em>{{label}}:{{tag}}</em></for></div>"#,
+        ),
+        (
+            "clean-leaf/clean-leaf.html",
+            r#"<div><for each="inner in tags"><b>{{label}}:{{inner}}</b></for></div>"#,
+        ),
+    ]);
+
+    let built = build(light_webui_options(app.path())).unwrap();
+    assert!(
+        built.protocol.fragments.contains_key("colliding-leaf"),
+        "leaf whose inner <for each=\"tag\"> collides with substituted root `tag` must not be inlined"
+    );
+    assert!(
+        !built.protocol.fragments.contains_key("clean-leaf"),
+        "matched non-colliding control leaf with <for each=\"inner\"> must be inlined"
+    );
+
+    let state = json!({
+        "rows": [{ "name": "OuterName", "tags": ["t1", "t2"] }]
+    });
+    let html = render_ssr(&built.protocol_bytes, &state).unwrap();
+    assert!(html.contains("<em>OuterName:t1</em>"));
+    assert!(html.contains("<em>OuterName:t2</em>"));
+    assert!(html.contains("<b>OuterName:t1</b>"));
+    assert!(html.contains("<b>OuterName:t2</b>"));
+}
+
+#[test]
+fn preserves_comment_looking_text_inside_quoted_attributes_on_inlined_leaves() {
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><attr-host></attr-host></body></html>",
+        ),
+        (
+            "attr-host/attr-host.html",
+            r#"<section><literal-leaf label="{{title}}"></literal-leaf></section>"#,
+        ),
+        (
+            "literal-leaf/literal-leaf.html",
+            r#"<!-- real comment --><span data-label="a<!--literal-->b">{{label}}</span>"#,
+        ),
+    ]);
+
+    let built = build(light_webui_options(app.path())).unwrap();
+    assert!(
+        !built.protocol.fragments.contains_key("literal-leaf"),
+        "literal-leaf should be compile-time inlined"
+    );
+
+    let html = render_ssr(&built.protocol_bytes, &json!({ "title": "Kept" })).unwrap();
+    assert!(
+        html.contains(r#"<span data-label="a<!--literal-->b">Kept</span>"#),
+        "comment-looking text inside quoted attribute must be preserved verbatim: {html}"
+    );
+    assert!(!html.contains("real comment"));
+}
+
+#[test]
+fn route_direct_boundary_vetoes_inlining_across_top_and_nested_routes() {
+    let app = create_app(&[
+        (
+            "index.html",
+            r#"<!doctype html><html><head></head><body>
+  <route path="/a" component="page-a">
+    <boundary name="top-boundary"><top-leaf label="{{title}}"></top-leaf></boundary>
+    <route path="/nested" component="page-b">
+      <boundary name="nested-boundary"><nested-leaf label="{{title}}"></nested-leaf></boundary>
+    </route>
+  </route>
+</body></html>"#,
+        ),
+        (
+            "page-a/page-a.html",
+            r#"<main><top-leaf label="{{title}}"></top-leaf><outlet /></main>"#,
+        ),
+        (
+            "page-b/page-b.html",
+            r#"<section><nested-leaf label="{{title}}"></nested-leaf></section>"#,
+        ),
+        (
+            "top-leaf/top-leaf.html",
+            r#"<if condition="label"><span>{{label}}</span></if>"#,
+        ),
+        (
+            "nested-leaf/nested-leaf.html",
+            r#"<if condition="label"><em>{{label}}</em></if>"#,
+        ),
+    ]);
+
+    let built = build(light_webui_options(app.path())).unwrap();
+    assert!(
+        built.protocol.fragments.contains_key("top-leaf"),
+        "leaf used inside a route's direct <boundary> must not be inlined anywhere"
+    );
+    assert!(
+        built.protocol.fragments.contains_key("nested-leaf"),
+        "leaf used inside a nested route's direct <boundary> must not be inlined anywhere"
+    );
+}
+
+#[test]
+fn retains_inlined_entry_leaf_css_when_unrelated_component_asset_root_emits_files() {
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><entry-host></entry-host></body></html>",
+        ),
+        (
+            "entry-host/entry-host.html",
+            r#"<main><entry-leaf label="{{title}}"></entry-leaf></main>"#,
+        ),
+        (
+            "entry-leaf/entry-leaf.html",
+            r#"<span class="entry-leaf-text">{{label}}</span>"#,
+        ),
+        (
+            "entry-leaf/entry-leaf.css",
+            "entry-leaf .entry-leaf-text { color: teal; }",
+        ),
+        (
+            "unrelated-dialog/unrelated-dialog.html",
+            r#"<aside><p>Separate asset root</p></aside>"#,
+        ),
+    ]);
+
+    for css in [CssStrategy::Link, CssStrategy::Style] {
+        let built = build(BuildOptions {
+            css,
+            component_asset_roots: vec!["unrelated-dialog".into()],
+            ..light_webui_options(app.path())
+        })
+        .unwrap();
+
+        assert!(!built.component_asset_files.is_empty());
+        assert!(
+            !built.protocol.fragments.contains_key("entry-leaf"),
+            "entry-leaf should be inlined ({css:?})"
+        );
+        assert_eq!(
+            built.protocol.style_closure("index.html").unwrap(),
+            ["entry-leaf"],
+            "surviving entry style closure must keep entry-leaf ({css:?})"
+        );
+
+        let html = render_ssr(&built.protocol_bytes, &json!({ "title": "Active" })).unwrap();
+        match css {
+            CssStrategy::Link => {
+                assert!(
+                    html.contains("entry-leaf.css"),
+                    "unbundled Link SSR must emit entry-leaf.css link: {html}"
+                );
+                assert!(
+                    built
+                        .css_files
+                        .iter()
+                        .any(|(name, _)| name == "entry-leaf.css"),
+                    "unbundled Link build must emit entry-leaf.css file"
+                );
+            }
+            CssStrategy::Style => {
+                assert!(
+                    html.contains("color: teal"),
+                    "unbundled Style SSR must emit entry-leaf inline CSS: {html}"
+                );
+            }
+            CssStrategy::Module => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn prepare_build_defers_inlining_when_late_class_ownership_arrives_at_finish() {
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><page-host></page-host></body></html>",
+        ),
+        (
+            "page-host/page-host.html",
+            r#"<main><shared-leaf label="{{title}}"></shared-leaf></main>"#,
+        ),
+        // No sibling shared-leaf.ts; class is defined in a shared module whose
+        // projection manifest is supplied only to `PreparedBuild::finish(...)`.
+        (
+            "shared-leaf/shared-leaf.html",
+            r#"<span class="shared">{{label}}</span>"#,
+        ),
+        ("shared-leaf/shared-leaf.css", ".shared { color: navy; }"),
+    ]);
+
+    let prepared = webui::prepare_build(light_webui_options(app.path())).unwrap();
+    let built = prepared.finish(Vec::new()).unwrap();
+    assert!(
+        built.protocol.fragments.contains_key("shared-leaf"),
+        "split prepare_build must retain standalone template for late-owned leaf classes"
+    );
+    assert!(
+        !built.protocol.components["shared-leaf"]
+            .template_json
+            .is_empty(),
+        "split prepare_build must retain TemplateMeta for shared-leaf"
+    );
+}
+
+#[test]
+fn public_parser_options_and_component_processing_remain_exhaustively_constructible() {
+    let options = webui_parser::ParserOptions {
+        css_strategy: CssStrategy::Link,
+        dom_strategy: DomStrategy::Light,
+        css_link_options: webui_parser::CssLinkOptions::default(),
+        legal_comments: webui_parser::LegalComments::Inline,
+        minify: false,
+    };
+    let processing = webui_parser::plugin::ComponentProcessing {
+        source_transform: None,
+        process_root_template_attributes: false,
+        inline_styles_after_content: false,
+    };
+    assert_eq!(options.dom_strategy, DomStrategy::Light);
+    assert!(!processing.inline_styles_after_content);
+}

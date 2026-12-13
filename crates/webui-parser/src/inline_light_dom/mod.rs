@@ -151,6 +151,10 @@ impl InlinePlan {
             non_inlinable.insert(target.clone());
             seeds.push(target.clone());
         }
+        for child in &entry_scan.boundary_children {
+            non_inlinable.insert(child.clone());
+            seeds.push(child.clone());
+        }
         for child in &entry_scan.direct_children {
             if !entry_is_component {
                 non_inlinable.insert(child.clone());
@@ -462,17 +466,42 @@ fn strip_html_comments(input: &str) -> String {
     if !input.contains("<!--") {
         return input.to_string();
     }
+    // Walk actual HTML lexer comment tokens via `Walker` so `<!--...-->`
+    // inside quoted attribute values (e.g. `data-label="a<!--literal-->b"`)
+    // is preserved verbatim.
+    let mut comment_ranges: Vec<Range<usize>> = Vec::new();
+    let mut stack = Vec::with_capacity(8);
+    stack.push(0..input.len());
+    while let Some(range) = stack.pop() {
+        for event in Walker::new_range(input, range.start, range.end) {
+            match event {
+                Event::Comment(r) => comment_ranges.push(r),
+                Event::Element(el) => {
+                    if !el.self_closing() && !el.is_void() && !is_raw_text_scan_skip(el.name()) {
+                        let inner = el.inner();
+                        if !inner.is_empty() {
+                            stack.push(inner);
+                        }
+                    }
+                }
+                Event::Text(_) | Event::Declaration(_) | Event::ClosingTag(_) => {}
+            }
+        }
+    }
+    if comment_ranges.is_empty() {
+        return input.to_string();
+    }
+    comment_ranges.sort_unstable_by_key(|r| r.start);
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
-    while cursor < input.len() {
-        let Some(rel) = input[cursor..].find("<!--") else {
-            out.push_str(&input[cursor..]);
-            break;
-        };
-        let start = cursor + rel;
-        out.push_str(&input[cursor..start]);
-        let close = html::find_comment_close(&input[start..]).unwrap_or(input.len() - start);
-        cursor = start + close;
+    for r in comment_ranges {
+        if r.start >= cursor {
+            out.push_str(&input[cursor..r.start]);
+            cursor = r.end;
+        }
+    }
+    if cursor < input.len() {
+        out.push_str(&input[cursor..]);
     }
     out
 }
@@ -538,7 +567,12 @@ fn scan_html_graph(
                             }
                             if name == "route" {
                                 leaf_disqualified = true;
-                                collect_route_targets_from_element(&el, &mut route_targets);
+                                collect_route_targets_from_element(
+                                    &el,
+                                    registry,
+                                    &mut route_targets,
+                                    &mut boundary_children,
+                                );
                                 break;
                             }
                             if name == "boundary" {
@@ -672,25 +706,52 @@ fn element_has_forbidden_leaf_attrs(el: &Element<'_>, condition_parser: &Conditi
     false
 }
 
-fn collect_route_targets_from_element(root: &Element<'_>, out: &mut Vec<String>) {
+fn collect_route_targets_from_element(
+    root: &Element<'_>,
+    registry: &ComponentRegistry,
+    out: &mut Vec<String>,
+    boundary_children: &mut HashSet<String>,
+) {
     let mut stack = Vec::with_capacity(4);
-    stack.push(root.start..root.close_end());
+    stack.push((root.start..root.close_end(), false));
     let source = root.source();
-    while let Some(range) = stack.pop() {
+    while let Some((range, in_route_boundary)) = stack.pop() {
         for event in Walker::new_range(source, range.start, range.end) {
-            if let Event::Element(el) = event {
-                if el.name() == "route" {
-                    for attr in ["component", "pending", "error"] {
-                        if let Some(target) = el.attr(attr).filter(|t| !t.is_empty()) {
-                            out.push(target.to_string());
-                        }
+            let Event::Element(el) = event else {
+                continue;
+            };
+            let name = el.name();
+            if name == "route" {
+                for attr in ["component", "pending", "error"] {
+                    if let Some(target) = el.attr(attr).filter(|t| !t.is_empty()) {
+                        out.push(target.to_string());
                     }
                 }
                 if !el.self_closing() && !el.is_void() {
                     let inner = el.inner();
                     if !inner.is_empty() {
-                        stack.push(inner);
+                        stack.push((inner, false));
                     }
+                }
+                continue;
+            }
+            if name == "boundary" {
+                if !el.self_closing() && !el.is_void() {
+                    let inner = el.inner();
+                    if !inner.is_empty() {
+                        stack.push((inner, true));
+                    }
+                }
+                continue;
+            }
+            if in_route_boundary && registry.contains(name) {
+                boundary_children.insert(name.to_string());
+                out.push(name.to_string());
+            }
+            if !el.self_closing() && !el.is_void() && !is_raw_text_scan_skip(name) {
+                let inner = el.inner();
+                if !inner.is_empty() {
+                    stack.push((inner, in_route_boundary));
                 }
             }
         }
