@@ -172,17 +172,25 @@ const mod = await import(pathToFileURL(modPath).href);
 const cases = JSON.parse(fs.readFileSync(casesPath, "utf8"));
 const results = [];
 
+const resolveInput = (obj, strKey, bytesKey, valKey) => {
+  if (obj[bytesKey] !== undefined) return new TextEncoder().encode(obj[bytesKey]);
+  if (obj[strKey] !== undefined) return obj[strKey];
+  return obj[valKey];
+};
+
 for (const c of cases) {
   if (c.kind === "render") {
-    const html = mod.render(c.state, c.options);
-    const bytes = mod.renderToBytes(c.state, c.options);
+    const st = resolveInput(c, "stateString", "stateBytes", "state");
+    const html = mod.render(st, c.options);
+    const bytes = mod.renderToBytes(st, c.options);
     const decoded = Buffer.from(bytes).toString("utf8");
     if (decoded !== html) {
       throw new Error(`renderToBytes diverged from render for ${c.name}`);
     }
     results.push({ name: c.name, html });
   } else if (c.kind === "partial") {
-    const json = mod.renderPartial(c.state, c.entry, c.requestPath, c.inventory);
+    const st = resolveInput(c, "stateString", "stateBytes", "state");
+    const json = mod.renderPartial(st, c.entry, c.requestPath, c.inventory);
     results.push({ name: c.name, json });
   } else if (c.kind === "templates") {
     const json = mod.renderComponentTemplates(c.tags, c.inventory);
@@ -195,12 +203,12 @@ for (const c of cases) {
     const saved = Object.create(null);
     for (const op of c.ops) {
       if (op.op === "start") {
-        const st = op.stateBytes ? new TextEncoder().encode(op.stateBytes) : op.state;
+        const st = resolveInput(op, "stateString", "stateBytes", "state");
         if (op.saveAs) saved[op.saveAs] = st;
         const s = session.start(st);
         steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
       } else if (op.op === "resume") {
-        const st = op.stateBytes ? new TextEncoder().encode(op.stateBytes) : op.state;
+        const st = resolveInput(op, "stateString", "stateBytes", "state");
         if (op.saveAs) saved[op.saveAs] = st;
         const s = session.resume(op.id, st, op.mode);
         steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
@@ -215,7 +223,8 @@ for (const c of cases) {
         const s = session.advance();
         steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
       } else if (op.op === "update") {
-        const b = session.update(op.id, op.patch);
+        const pt = resolveInput(op, "patchString", "patchBytes", "patch");
+        const b = session.update(op.id, pt);
         steps.push({ bytes: Buffer.from(b).toString("utf8") });
       }
     }
@@ -271,6 +280,24 @@ fn assert_json_parity(label: &str, js_json: &str, rust_json: &str) {
         let jv: Value = serde_json::from_str(js_json).expect("js json");
         let rv: Value = serde_json::from_str(rust_json).expect("rust json");
         assert_eq!(jv, rv, "JSON value mismatch in [{label}]");
+    }
+}
+
+/// Assert byte-for-byte HTML parity for routed documents (splitting `#webui-data`
+/// JSON comparison when workspace feature unification enables `serde_json/preserve_order`,
+/// which changes `RouteChainEntry::to_json` key order from alphabetical to insertion order).
+fn assert_route_html_parity(label: &str, js_html: &str, rust_html: &str) {
+    if !webui_handler::serde_json_preserves_order() {
+        assert_html_eq(label, js_html, rust_html);
+    } else {
+        let split_tag = "<script type=\"application/json\" id=\"webui-data\">";
+        let (j_pre, j_rest) = js_html.split_once(split_tag).expect("js webui-data");
+        let (r_pre, r_rest) = rust_html.split_once(split_tag).expect("rust webui-data");
+        assert_html_eq(&format!("{label} markup"), j_pre, r_pre);
+        let (j_json, j_suf) = j_rest.split_once("</script>").expect("js script close");
+        let (r_json, r_suf) = r_rest.split_once("</script>").expect("rust script close");
+        assert_html_eq(&format!("{label} suffix"), j_suf, r_suf);
+        assert_json_parity(&format!("{label} bootstrap"), j_json, r_json);
     }
 }
 
@@ -732,21 +759,7 @@ fn parity_routes_outlets_render_partial_and_component_templates() {
     let res = run_node_cases(&fx.js_path, &Value::Array(cases));
     for (i, (p, rust_html)) in rust_renders.iter().enumerate() {
         let js_html = res[i]["html"].as_str().unwrap();
-        if !webui_handler::serde_json_preserves_order() {
-            assert_html_eq(&format!("route render {p}"), js_html, rust_html);
-        } else {
-            // In workspace builds with serde_json/preserve_order, RouteChainEntry::to_json
-            // uses insertion order while standalone/Node uses alphabetical order.
-            // Verify HTML before `#webui-data` is 100% byte-identical and bootstrap JSON is equal.
-            let split_tag = "<script type=\"application/json\" id=\"webui-data\">";
-            let (j_pre, j_rest) = js_html.split_once(split_tag).expect("js webui-data");
-            let (r_pre, r_rest) = rust_html.split_once(split_tag).expect("rust webui-data");
-            assert_html_eq(&format!("route markup {p}"), j_pre, r_pre);
-            let (j_json, j_suf) = j_rest.split_once("</script>").unwrap();
-            let (r_json, r_suf) = r_rest.split_once("</script>").unwrap();
-            assert_html_eq(&format!("route suffix {p}"), j_suf, r_suf);
-            assert_json_parity(&format!("route bootstrap {p}"), j_json, r_json);
-        }
+        assert_route_html_parity(&format!("route render {p}"), js_html, rust_html);
     }
     assert_json_parity(
         "partial cold",
@@ -1915,7 +1928,7 @@ fn parity_render_partial_supplementary_unicode_with_percent_escape() {
             { "kind": "partial", "name": "unicode-partial", "state": state, "entry": "index.html", "requestPath": path, "inventory": "" }
         ]),
     );
-    assert_html_eq(
+    assert_route_html_parity(
         "unicode route render",
         res[0]["html"].as_str().unwrap(),
         &rust_html,
@@ -2162,6 +2175,331 @@ customElements.define("proto-view", ProtoView);"#,
                 js_chunk,
                 rust_chunk,
             );
+        }
+    }
+}
+
+#[test]
+fn parity_serialized_large_integers_buffered_and_streaming() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{id}}</title></head><body>
+  <p data-id="{{id}}" data-min="{{minI64}}" data-max="{{maxU64}}">{{id}}|{{{id}}}|{{minI64}}|{{maxU64}}|{{nested}}</p>
+  <input type="text" value="{{id}}" />
+  <if condition="id == 9007199254740993"><span class="exact">matched-993</span></if>
+  <if condition="id == 9007199254740992"><span class="wrong">matched-992</span></if>
+  <boundary name="b0"><int-card></int-card></boundary>
+  <boundary name="b1"><int-card></int-card></boundary>
+</body></html>"#,
+        ),
+        (
+            "int-card.html",
+            r#"<template shadowrootmode="open"><div data-k="{{id}}">{{id}}/{{minI64}}/{{maxU64}}</div></template>"#,
+        ),
+        (
+            "int-card.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class IntCard extends WebUIElement {
+  @observable id = 0;
+  @observable minI64 = 0;
+  @observable maxU64 = 0;
+}
+customElements.define("int-card", IntCard);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let initial_json = concat!(
+        r#"{"id":9007199254740993,"#,
+        r#""maxU64":18446744073709551615,"#,
+        r#""minI64":-9223372036854775808,"#,
+        r#""nested":{"arr":[9007199254740992,9007199254740993],"id":9007199254740993}}"#
+    );
+    let resume_json = r#"{"id":9007199254740992}"#;
+    let update_json = r#"{"id":9007199254740995}"#;
+
+    let initial_val: Value = serde_json::from_str(initial_json).unwrap();
+    let resume_val: Value = serde_json::from_str(resume_json).unwrap();
+    let update_val: Value = serde_json::from_str(update_json).unwrap();
+
+    // Buffered render + renderPartial parity
+    let rust_html = fx.rust_render(&initial_val, &RenderOptions::new("index.html", "/"));
+    assert!(rust_html.contains("9007199254740993"));
+    assert!(rust_html.contains("-9223372036854775808"));
+    assert!(rust_html.contains("18446744073709551615"));
+    assert!(rust_html.contains("matched-993"));
+    assert!(!rust_html.contains("matched-992"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(initial_json, "index.html", "/", "")
+        .unwrap();
+
+    // Streaming parity (verifies start, updatable resume, update, and revision bump 993 -> 992)
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess = StreamingSession::new(
+        handler_arc,
+        protocol_arc,
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("new session");
+    let s0 = rust_sess.start(&initial_val).unwrap();
+    let b0_id = s0.boundary.as_ref().unwrap().instance_id;
+    let s1 = rust_sess
+        .resume_current(b0_id, BoundaryMode::Updatable)
+        .unwrap();
+    let u0 = rust_sess.update(b0_id, &update_val).unwrap();
+    let s2 = rust_sess.advance().unwrap();
+    let b1_id = s2.boundary.as_ref().unwrap().instance_id;
+    let s3 = rust_sess
+        .resume(b1_id, &resume_val, BoundaryMode::Final)
+        .unwrap();
+    let s4 = rust_sess.advance().unwrap();
+    assert!(s4.done);
+
+    let rust_steps: Vec<String> = vec![
+        String::from_utf8(s0.bytes).unwrap(),
+        String::from_utf8(s1.bytes).unwrap(),
+        String::from_utf8(u0).unwrap(),
+        String::from_utf8(s2.bytes).unwrap(),
+        String::from_utf8(s3.bytes).unwrap(),
+        String::from_utf8(s4.bytes).unwrap(),
+    ];
+    assert!(rust_steps[1].contains("9007199254740993/-9223372036854775808/18446744073709551615"));
+    assert!(rust_steps[2].contains("9007199254740995"));
+    assert!(rust_steps[4].contains("9007199254740992/-9223372036854775808/18446744073709551615"));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "json-string", "stateString": initial_json },
+            { "kind": "render", "name": "utf8-bytes", "stateBytes": initial_json },
+            { "kind": "partial", "name": "partial-string", "stateString": initial_json, "entry": "index.html", "requestPath": "/", "inventory": "" },
+            { "kind": "partial", "name": "partial-bytes", "stateBytes": initial_json, "entry": "index.html", "requestPath": "/", "inventory": "" },
+            {
+                "kind": "stream",
+                "name": "stream-string",
+                "options": {},
+                "ops": [
+                    { "op": "start", "stateString": initial_json },
+                    { "op": "resumeCurrent", "id": 0, "mode": "updatable" },
+                    { "op": "update", "id": 0, "patchString": update_json },
+                    { "op": "advance" },
+                    { "op": "resume", "id": 1, "stateString": resume_json, "mode": "final" },
+                    { "op": "advance" }
+                ]
+            },
+            {
+                "kind": "stream",
+                "name": "stream-bytes",
+                "options": {},
+                "ops": [
+                    { "op": "start", "stateBytes": initial_json },
+                    { "op": "resumeCurrent", "id": 0, "mode": "updatable" },
+                    { "op": "update", "id": 0, "patchBytes": update_json },
+                    { "op": "advance" },
+                    { "op": "resume", "id": 1, "stateBytes": resume_json, "mode": "final" },
+                    { "op": "advance" }
+                ]
+            }
+        ]),
+    );
+
+    assert_html_eq(
+        "large int render (string)",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_html_eq(
+        "large int render (bytes)",
+        res[1]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_json_parity(
+        "large int partial (string)",
+        res[2]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+    assert_json_parity(
+        "large int partial (bytes)",
+        res[3]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+    for (idx, label) in [(4, "string"), (5, "bytes")] {
+        let js_steps = res[idx]["steps"].as_array().unwrap();
+        assert_eq!(js_steps.len(), rust_steps.len());
+        for (step_i, rust_chunk) in rust_steps.iter().enumerate() {
+            assert_html_eq(
+                &format!("large int stream ({label}) step {step_i}"),
+                js_steps[step_i]["bytes"].as_str().unwrap(),
+                rust_chunk,
+            );
+        }
+    }
+}
+
+#[test]
+fn parity_guard_only_hydration_reads_never_elect_keys() {
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!DOCTYPE html><html><head></head><body>",
+                r#"<route path="/both" component="both-page"></route>"#,
+                r#"<route path="/len-only" component="len-reader"></route>"#,
+                r#"<route path="/static-only" component="static-viewer"></route>"#,
+                r#"<route path="/prop-unselected" component="static-prop-host"></route>"#,
+                "</body></html>",
+            ),
+        ),
+        (
+            "both-page.html",
+            "<len-reader></len-reader><static-viewer></static-viewer><prop-host></prop-host>",
+        ),
+        (
+            "len-reader.html",
+            r#"<template shadowrootmode="open"><if condition="visible"><span>{{copy.body.length}}</span></if></template>"#,
+        ),
+        (
+            "len-reader.ts",
+            concat!(
+                "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                "export class LenReader extends WebUIElement {\n",
+                "  @observable visible = false;\n",
+                "}\n",
+                "LenReader.define('len-reader');\n",
+            ),
+        ),
+        ("static-viewer.html", "<p>{{copy.body}}</p>"),
+        (
+            "prop-host.html",
+            r#"<template shadowrootmode="open"><user-card :user="{{profile}}"></user-card><button @click="{pick(profile.id)}">Pick</button></template>"#,
+        ),
+        (
+            "prop-host.ts",
+            concat!(
+                "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                "export class PropHost extends WebUIElement { pick() {} }\n",
+                "PropHost.define('prop-host');\n",
+            ),
+        ),
+        (
+            "static-prop-host.html",
+            r#"<template shadowrootmode="open"><user-card :user="{{otherProfile}}"></user-card></template>"#,
+        ),
+        (
+            "static-prop-host.ts",
+            concat!(
+                "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                "export class StaticPropHost extends WebUIElement {}\n",
+                "StaticPropHost.define('static-prop-host');\n",
+            ),
+        ),
+        ("user-card.html", "<p>{{user.name}}</p>"),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let long_body = "x".repeat(2048);
+    let state = json!({
+        "copy": { "body": long_body, "unused": "drop" },
+        "otherProfile": { "id": 9, "name": "Grace" },
+        "profile": { "id": 7, "name": "Ada" },
+        "visible": false,
+    });
+    let state_str = serde_json::to_string(&state).unwrap();
+
+    let routes = ["/both", "/len-only", "/static-only", "/prop-unselected"];
+    let mut rust_htmls = Vec::with_capacity(routes.len());
+    let mut rust_partials = Vec::with_capacity(routes.len());
+    let mut cases = Vec::with_capacity(routes.len() * 2);
+    for &route in &routes {
+        rust_htmls.push(fx.rust_render(&state, &RenderOptions::new("index.html", route)));
+        rust_partials.push(
+            fx.protocol
+                .render_partial_json(&state_str, "index.html", route, "")
+                .unwrap(),
+        );
+        cases.push(json!({
+            "kind": "render",
+            "name": format!("render:{route}"),
+            "state": state,
+            "options": { "requestPath": route }
+        }));
+        cases.push(json!({
+            "kind": "partial",
+            "name": format!("partial:{route}"),
+            "state": state,
+            "entry": "index.html",
+            "requestPath": route,
+            "inventory": ""
+        }));
+    }
+
+    let res = run_node_cases(&fx.js_path, &Value::Array(cases));
+    for (i, &route) in routes.iter().enumerate() {
+        let js_html = res[i * 2]["html"].as_str().unwrap();
+        let js_partial = res[i * 2 + 1]["json"].as_str().unwrap();
+        assert_route_html_parity(
+            &format!("guard-only render {route}"),
+            js_html,
+            &rust_htmls[i],
+        );
+        assert_json_parity(
+            &format!("guard-only partial {route}"),
+            js_partial,
+            &rust_partials[i],
+        );
+
+        let marker = r#"<script type="application/json" id="webui-data">"#;
+        let start = js_html.find(marker).unwrap() + marker.len();
+        let end = js_html[start..].find("</script>").unwrap();
+        let bootstrap: Value = serde_json::from_str(&js_html[start..start + end]).unwrap();
+        match route {
+            "/both" => {
+                assert_eq!(
+                    bootstrap["state"],
+                    json!({
+                        "copy": { "body": long_body },
+                        "profile": { "id": 7, "name": "Ada" },
+                        "visible": false,
+                    })
+                );
+            }
+            "/len-only" => {
+                assert_eq!(
+                    bootstrap["state"],
+                    json!({
+                        "copy": { "body": { "length": 2048 } },
+                        "visible": false,
+                    })
+                );
+            }
+            "/static-only" | "/prop-unselected" => {
+                assert_eq!(bootstrap["state"], json!({}));
+            }
+            _ => unreachable!(),
         }
     }
 }

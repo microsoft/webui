@@ -33,15 +33,185 @@ let _lv;
 const _B = typeof Buffer === "function" && typeof Bun === "undefined" ? Buffer : null;
 const _te = _B ? null : new TextEncoder();
 let _td = null;
+const _RAW_JSON = typeof JSON.rawJSON === "function" ? JSON.rawJSON : null;
+const _HAS_JSON_SRC = (() => {
+  let ok = false;
+  JSON.parse("1", (_k, _v, c) => { ok = !!(c && c.source === "1"); return 1; });
+  return ok;
+})();
+const _I64_MIN = -9223372036854775808n;
+const _U64_MAX = 18446744073709551615n;
 function _enc(s) { return _B ? _B.from(s) : _te.encode(s); }
+function _setOwn(dst, k, v) {
+  if (k === "__proto__") Object.defineProperty(dst, k, { value: v, writable: true, enumerable: true, configurable: true });
+  else dst[k] = v;
+}
+function _hasLongDigits(s) {
+  let run = 0;
+  for (let i = 0, n = s.length; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 48 && c <= 57) { if (++run >= 16) return true; }
+    else run = 0;
+  }
+  return false;
+}
+function _exactInt(src, v) {
+  if (Number.isSafeInteger(v) || src.length < 16 || src.length > 20) return v;
+  let i = src.charCodeAt(0) === 45 ? 1 : 0;
+  for (; i < src.length; i++) {
+    const c = src.charCodeAt(i);
+    if (c < 48 || c > 57) return v;
+  }
+  const b = BigInt(src);
+  return (b >= _I64_MIN && b <= _U64_MAX) ? b : v;
+}
+function _intRev(_k, v, c) {
+  return typeof v === "number" && c && typeof c.source === "string" ? _exactInt(c.source, v) : v;
+}
+function _parseJsonFallback(s) {
+  let i = 0;
+  const n = s.length;
+  function ws() {
+    while (i < n) {
+      const c = s.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+      else break;
+    }
+  }
+  function str() {
+    const start = i++;
+    let esc = false;
+    while (i < n) {
+      const c = s.charCodeAt(i++);
+      if (c === 92) { esc = true; i++; }
+      else if (c === 34) return esc ? JSON.parse(s.slice(start, i)) : s.slice(start + 1, i - 1);
+    }
+    return "";
+  }
+  let root;
+  const stack = [];
+  function attach(v) {
+    if (stack.length === 0) { root = v; return; }
+    const top = stack[stack.length - 1];
+    if (top.a) top.c.push(v);
+    else _setOwn(top.c, top.k, v);
+  }
+  for (;;) {
+    ws();
+    const ch = s.charCodeAt(i);
+    if (ch === 123) {
+      const o = {}; attach(o); i++; ws();
+      if (s.charCodeAt(i) === 125) { i++; }
+      else { const k = str(); ws(); i++; stack.push({ a: false, c: o, k }); continue; }
+    } else if (ch === 91) {
+      const a = []; attach(a); i++; ws();
+      if (s.charCodeAt(i) === 93) { i++; }
+      else { stack.push({ a: true, c: a, k: null }); continue; }
+    } else if (ch === 34) { attach(str()); }
+    else if (ch === 116) { attach(true); i += 4; }
+    else if (ch === 102) { attach(false); i += 5; }
+    else if (ch === 110) { attach(null); i += 4; }
+    else {
+      const start = i;
+      while (i < n) {
+        const c = s.charCodeAt(i);
+        if ((c >= 48 && c <= 57) || c === 45 || c === 43 || c === 46 || c === 101 || c === 69) i++;
+        else break;
+      }
+      const tok = s.slice(start, i);
+      attach(_exactInt(tok, Number(tok)));
+    }
+    while (stack.length > 0) {
+      ws();
+      const sep = s.charCodeAt(i);
+      const top = stack[stack.length - 1];
+      if (sep === 44) {
+        i++;
+        if (!top.a) { ws(); top.k = str(); ws(); i++; }
+        break;
+      }
+      i++;
+      stack.pop();
+    }
+    if (stack.length === 0) return root;
+  }
+}
+function _parseJsonStr(text) {
+  if (!_hasLongDigits(text)) return JSON.parse(text);
+  if (_HAS_JSON_SRC) return JSON.parse(text, _intRev);
+  JSON.parse(text);
+  return _parseJsonFallback(text);
+}
 function _parseState(v) {
   if (typeof v === "object" && v !== null && !(v instanceof Uint8Array)) return v;
-  if (typeof v === "string") return JSON.parse(v);
+  if (typeof v === "string") return _parseJsonStr(v);
   if (v instanceof Uint8Array) {
     if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
-    return JSON.parse(_td.decode(v));
+    return _parseJsonStr(_td.decode(v));
   }
   return v;
+}
+function _unwrapJson(v) {
+  return v !== null && typeof v === "object" && typeof v.toJSON === "function" ? v.toJSON() : v;
+}
+function _jsonBigIter(root) {
+  const prim = (v) => {
+    const t = typeof v;
+    if (t === "bigint") return "" + v;
+    if (v === null || t === "boolean" || t === "number" || t === "string") return JSON.stringify(v);
+    return undefined;
+  };
+  root = _unwrapJson(root);
+  if (root === null || typeof root !== "object") return prim(root);
+  let out = "";
+  const stack = [];
+  const pushVal = (v, inArr) => {
+    if (v === null || typeof v !== "object") {
+      const p = prim(v);
+      out += p === undefined ? (inArr ? "null" : "") : p;
+      return;
+    }
+    if (Array.isArray(v)) {
+      out += "[";
+      stack.push({ a: true, c: v, i: 0, first: true });
+    } else {
+      out += "{";
+      stack.push({ a: false, c: v, ks: Object.keys(v), i: 0, first: true });
+    }
+  };
+  pushVal(root, false);
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    if (top.a) {
+      if (top.i >= top.c.length) { out += "]"; stack.pop(); continue; }
+      if (top.i > 0) out += ",";
+      pushVal(_unwrapJson(top.c[top.i++]), true);
+    } else {
+      if (top.i >= top.ks.length) { out += "}"; stack.pop(); continue; }
+      const k = top.ks[top.i++];
+      const v = _unwrapJson(top.c[k]);
+      const t = typeof v;
+      if (v === undefined || t === "function" || t === "symbol") continue;
+      if (!top.first) out += ",";
+      top.first = false;
+      out += JSON.stringify(k) + ":";
+      pushVal(v, false);
+    }
+  }
+  return out;
+}
+function _jsonBig(root) {
+  if (_RAW_JSON !== null) {
+    return JSON.stringify(root, (_k, x) => (typeof x === "bigint" ? _RAW_JSON("" + x) : x));
+  }
+  return _jsonBigIter(root);
+}
+function _json(v) {
+  if (typeof v === "bigint") return "" + v;
+  try { return JSON.stringify(v); } catch (e) {
+    if (e instanceof TypeError) return _jsonBig(v);
+    throw e;
+  }
 }
 function _isObj(v) { return v !== null && typeof v === "object" && !Array.isArray(v); }
 function _e(s) {
@@ -100,8 +270,8 @@ function _dav(v) {
   if (v === undefined || v === null) return "";
   const t = typeof v;
   if (t === "string") return ' value="' + _ev(v) + '"';
-  if (t === "number" || t === "boolean") return ' value="' + v + '"';
-  return ' value="' + _e(JSON.stringify(v)) + '"';
+  if (t === "number" || t === "boolean" || t === "bigint") return ' value="' + v + '"';
+  return ' value="' + _e(_json(v)) + '"';
 }
 "#,
         );
@@ -139,24 +309,24 @@ function _dav(v) {
   if (v === undefined) return "";
   const t = typeof v;
   if (t === "string") return _e(v);
-  if (t === "number" || t === "boolean") return "" + v;
+  if (t === "number" || t === "boolean" || t === "bigint") return "" + v;
   if (v === null) return "null";
-  return _e(JSON.stringify(v));
+  return _e(_json(v));
 }
 function _rt(v) {
   if (v === undefined) return "";
   const t = typeof v;
   if (t === "string") return v;
-  if (t === "number" || t === "boolean") return "" + v;
+  if (t === "number" || t === "boolean" || t === "bigint") return "" + v;
   if (v === null) return "null";
-  return JSON.stringify(v);
+  return _json(v);
 }
 function _a(pre, v) {
   if (v === undefined || v === null) return "";
   const t = typeof v;
   if (t === "string") return pre + _e(v) + '"';
-  if (t === "number" || t === "boolean") return pre + v + '"';
-  return pre + _e(JSON.stringify(v)) + '"';
+  if (t === "number" || t === "boolean" || t === "bigint") return pre + v + '"';
+  return pre + _e(_json(v)) + '"';
 }
 function _tr(v) {
   if (!v) return false;
@@ -283,12 +453,23 @@ fn emit_predicate_helpers(out: &mut String) {
 function _cnot(v) { return v === -1 ? -1 : (v === 1 ? 0 : 1); }
 function _eq(a, b) {
   if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  const ta = typeof a, tb = typeof b;
+  if ((ta === "bigint" && tb === "number") || (ta === "number" && tb === "bigint")) {
+    const n = ta === "number" ? a : b, bi = ta === "bigint" ? a : b;
+    return Number.isInteger(n) && BigInt(n) === bi;
+  }
+  if (a === null || b === null || ta !== "object" || tb !== "object") return false;
   const st = [a, b];
   while (st.length > 0) {
     const y = st.pop(), x = st.pop();
     if (x === y) continue;
-    if (x === null || y === null || typeof x !== "object" || typeof y !== "object") return false;
+    const tx = typeof x, ty = typeof y;
+    if ((tx === "bigint" && ty === "number") || (tx === "number" && ty === "bigint")) {
+      const n = tx === "number" ? x : y, bi = tx === "bigint" ? x : y;
+      if (Number.isInteger(n) && BigInt(n) === bi) continue;
+      return false;
+    }
+    if (x === null || y === null || tx !== "object" || ty !== "object") return false;
     const xa = Array.isArray(x), ya = Array.isArray(y);
     if (xa !== ya) return false;
     if (xa) {
@@ -309,6 +490,7 @@ function _eq(a, b) {
 function _num(v) {
   const t = typeof v;
   if (t === "number") return v;
+  if (t === "bigint") return Number(v);
   if (t === "boolean") return v ? 1 : 0;
   if (t === "string") {
     if (v.length === 0 || v.trim() !== v) throw new Error("Evaluation error: Cannot convert string to number: " + v);
@@ -793,23 +975,45 @@ function _chainEntryJson(e) {
 fn emit_hydration_read_helpers(out: &mut String) {
     out.push_str(
         r#"function _selectReadPlans(tags, wholeKeys, includeLazy) {
-  const roots = Object.create(null);
-  const wholeSet = new Set(wholeKeys);
-  const eventRoots = new Set();
+  const plans = [];
+  const owners = new Set();
   for (let i = 0; i < tags.length; i++) {
-    const plan = _READS[tags[i]];
-    if (!plan) continue;
+    const tag = tags[i];
+    const cf = _CFRAG[tag];
+    const owner = cf ? cf.o : tag;
+    if (owners.has(owner)) continue;
+    const plan = _READS[owner];
+    if (plan) { owners.add(owner); plans.push(plan); }
+  }
+  if (plans.length === 0) return null;
+  const wholeSet = new Set(wholeKeys);
+  const roots = Object.create(null);
+  let elected = 0;
+  for (let i = 0; i < plans.length; i++) {
+    const plan = plans[i];
     for (let j = 0; j < plan.r.length; j++) {
       const r = plan.r[j];
-      if (wholeSet.has(r.k) || r.k === "$webui") continue;
-      if (!roots[r.k]) roots[r.k] = [];
-      roots[r.k].push({ plan, node: r.n });
-      if (r.e) eventRoots.add(r.k);
+      if (r.e && r.k !== "$webui" && !wholeSet.has(r.k) && !roots[r.k]) {
+        roots[r.k] = [];
+        elected++;
+      }
+    }
+  }
+  if (elected === 0) return null;
+  for (let i = 0; i < plans.length; i++) {
+    const plan = plans[i];
+    for (let j = 0; j < plan.r.length; j++) {
+      const r = plan.r[j];
+      if (roots[r.k]) roots[r.k].push({ plan, node: r.n });
     }
   }
   const keys = Object.keys(roots).sort();
-  if (keys.length === 0) return null;
-  return { keys, roots, eventRoots, includeLazy };
+  const compact = new Set();
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i], sels = roots[k];
+    if (sels.every((sel) => !sel.plan.hl)) compact.add(k);
+  }
+  return { keys, roots, compact, includeLazy };
 }
 function _isLenRead(r) {
   return r.p.length === 1 && r.p[0].k === "length" && (r.a === 0 || r.a === 1);
@@ -845,7 +1049,7 @@ function _shapeReads(val, initReads, includeLazy, compactLen) {
     }
     kept.push(item);
   }
-  if (full) return JSON.stringify(val);
+  if (full) return _json(val);
   if (_isObj(val)) {
     const byKey = Object.create(null);
     for (let i = 0; i < kept.length; i++) {
@@ -902,7 +1106,7 @@ function _shapeReads(val, initReads, includeLazy, compactLen) {
     }
     return JSON.stringify(val);
   }
-  return truthy ? JSON.stringify(val) : "null";
+  return truthy ? _json(val) : "null";
 }
 "#,
     );
@@ -927,8 +1131,8 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         r#"function _writeSelectedState(s, mode, keys, reads) {
   if (mode === 0) {
     // Full state minus $webui
-    if (!_isObj(s)) return JSON.stringify(s);
-    if (!_h(s, "$webui")) return JSON.stringify(s);
+    if (!_isObj(s)) return _json(s);
+    if (!_h(s, "$webui")) return _json(s);
     const ks = Object.keys(s);
     let out = "{", first = true;
     for (let i = 0; i < ks.length; i++) {
@@ -936,7 +1140,7 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
       if (k === "$webui" || s[k] === undefined) continue;
       if (!first) out += ",";
       first = false;
-      out += JSON.stringify(k) + ":" + JSON.stringify(s[k]);
+      out += JSON.stringify(k) + ":" + _json(s[k]);
     }
     return out + "}";
   }
@@ -951,7 +1155,7 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
       if (k === "$webui" || skip.has(k) || s[k] === undefined) continue;
       if (!first) out += ",";
       first = false;
-      out += JSON.stringify(k) + ":" + JSON.stringify(s[k]);
+      out += JSON.stringify(k) + ":" + _json(s[k]);
     }
     return out + "}";
   }
@@ -965,7 +1169,7 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
       if (k === "$webui" || !_h(s, k) || s[k] === undefined) continue;
       if (!first) out += ",";
       first = false;
-      out += JSON.stringify(k) + ":" + JSON.stringify(s[k]);
+      out += JSON.stringify(k) + ":" + _json(s[k]);
     }
     return out + "}";
   }
@@ -988,9 +1192,9 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     first = false;
     out += JSON.stringify(k) + ":";
     if (isNarrow) {
-      out += _shapeValue(s[k], reads.roots[k], reads.includeLazy, !reads.eventRoots.has(k));
+      out += _shapeValue(s[k], reads.roots[k], reads.includeLazy, reads.compact.has(k));
     } else {
-      out += JSON.stringify(s[k]);
+      out += _json(s[k]);
     }
   }
   return out + "}";

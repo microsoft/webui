@@ -526,7 +526,11 @@ fn emit_hydration_read_plans(out: &mut String, analyzed: &AnalyzedProtocol<'_>) 
 }
 
 fn push_hydration_read_plan(out: &mut String, id: usize, plan: &HydrationReadPlan) {
-    let _ = write!(out, "{{id:{id},r:[");
+    let _ = write!(
+        out,
+        "{{id:{id},hl:{},r:[",
+        if plan.has_lazy_edges { "true" } else { "false" }
+    );
     for (i, root) in plan.roots.iter().enumerate() {
         if i > 0 {
             out.push(',');

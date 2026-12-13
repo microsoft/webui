@@ -50,14 +50,14 @@ pub struct BuildArgs {
     pub theme: Option<String>,
 
     /// Emit an ahead-of-time JavaScript ESM SSR module (`<protocol>.ssr.mjs` and
-    /// `<protocol>.ssr.d.ts`) alongside the compiled protocol. Zero `eval`,
+    /// `<protocol>.ssr.d.mts`) alongside the compiled protocol. Zero `eval`,
     /// zero native addon required; runs on Node, Bun, Deno, and edge runtimes.
     #[arg(long)]
     pub emit_js_ssr: bool,
 }
 
 /// Derive `(module_filename, declaration_filename)` for `--emit-js-ssr` from the
-/// protocol filename (e.g. `protocol.bin` -> `protocol.ssr.mjs` + `protocol.ssr.d.ts`).
+/// protocol filename (e.g. `protocol.bin` -> `protocol.ssr.mjs` + `protocol.ssr.d.mts`).
 fn js_ssr_output_names(protocol_name: &std::ffi::OsStr) -> (OsString, OsString) {
     let stem = Path::new(protocol_name)
         .file_stem()
@@ -65,7 +65,7 @@ fn js_ssr_output_names(protocol_name: &std::ffi::OsStr) -> (OsString, OsString) 
     let mut module_name = stem.to_os_string();
     module_name.push(".ssr.mjs");
     let mut decl_name = stem.to_os_string();
-    decl_name.push(".ssr.d.ts");
+    decl_name.push(".ssr.d.mts");
     (module_name, decl_name)
 }
 
@@ -1980,9 +1980,10 @@ mod tests {
         run(&args).unwrap();
 
         let mjs_path = out_dir.path().join("protocol.ssr.mjs");
-        let dts_path = out_dir.path().join("protocol.ssr.d.ts");
+        let dmts_path = out_dir.path().join("protocol.ssr.d.mts");
         assert!(mjs_path.exists());
-        assert!(dts_path.exists());
+        assert!(dmts_path.exists());
+        assert!(!out_dir.path().join("protocol.ssr.d.ts").exists());
         let mjs = fs::read_to_string(&mjs_path).unwrap();
         assert!(mjs.contains("export function render("));
         assert!(mjs.contains("export function streamResponse("));
@@ -1990,7 +1991,7 @@ mod tests {
         assert!(!mjs.contains("new Function("));
         assert!(!mjs.contains("eval("));
 
-        // Custom .bin output path derives matching .ssr.mjs/.ssr.d.ts stem.
+        // Custom .bin output path derives matching .ssr.mjs/.ssr.d.mts stem.
         let custom_out = TempDir::new().unwrap();
         let custom_args = BuildArgs {
             out: custom_out.path().join("custom-app.bin"),
@@ -1999,7 +2000,103 @@ mod tests {
         run(&custom_args).unwrap();
         assert!(custom_out.path().join("custom-app.bin").exists());
         assert!(custom_out.path().join("custom-app.ssr.mjs").exists());
-        assert!(custom_out.path().join("custom-app.ssr.d.ts").exists());
+        assert!(custom_out.path().join("custom-app.ssr.d.mts").exists());
+        assert!(!custom_out.path().join("custom-app.ssr.d.ts").exists());
+
+        // Verify TypeScript resolves both default and custom `.ssr.mjs` imports under strict NodeNext.
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let tsc_script = workspace_root.join("packages/webui/node_modules/typescript/bin/tsc");
+        assert!(
+            tsc_script.exists(),
+            "workspace TypeScript compiler missing at {}",
+            tsc_script.display()
+        );
+        let ts_check_dir = TempDir::new().unwrap();
+        fs::copy(
+            out_dir.path().join("protocol.ssr.mjs"),
+            ts_check_dir.path().join("protocol.ssr.mjs"),
+        )
+        .unwrap();
+        fs::copy(
+            out_dir.path().join("protocol.ssr.d.mts"),
+            ts_check_dir.path().join("protocol.ssr.d.mts"),
+        )
+        .unwrap();
+        fs::copy(
+            custom_out.path().join("custom-app.ssr.mjs"),
+            ts_check_dir.path().join("custom-app.ssr.mjs"),
+        )
+        .unwrap();
+        fs::copy(
+            custom_out.path().join("custom-app.ssr.d.mts"),
+            ts_check_dir.path().join("custom-app.ssr.d.mts"),
+        )
+        .unwrap();
+        fs::write(
+            ts_check_dir.path().join("package.json"),
+            r#"{"type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(
+            ts_check_dir.path().join("tsconfig.json"),
+            r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["check.ts"]
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            ts_check_dir.path().join("check.ts"),
+            r#"import {
+  render,
+  renderToBytes,
+  streamResponse,
+  renderPartial,
+  renderComponentTemplates,
+  tokens,
+  type RenderOptions,
+  type StreamOptions,
+  type StreamStep,
+  type StreamingSession,
+} from "./protocol.ssr.mjs";
+import { render as renderCustom } from "./custom-app.ssr.mjs";
+
+const opts: RenderOptions = { requestPath: "/", nonce: "n" };
+const html: string = render({ msg: "hi" }, opts);
+const bytes: Uint8Array = renderToBytes('{"msg":"hi"}', opts);
+const streamOpts: StreamOptions = { entry: "index.html" };
+const session: StreamingSession = streamResponse(streamOpts);
+const step: StreamStep = session.start({ msg: "hi" });
+const partial: string = renderPartial({ msg: "hi" }, "index.html", "/", "");
+const tmpls: string = renderComponentTemplates(["my-card"], "");
+const toks: string[] = tokens();
+const customHtml: string = renderCustom({ msg: "hi" });
+void [html, bytes, step, partial, tmpls, toks, customHtml];
+"#,
+        )
+        .unwrap();
+        let tsc_out = std::process::Command::new("node")
+            .arg(&tsc_script)
+            .arg("--noEmit")
+            .arg("-p")
+            .arg(ts_check_dir.path().join("tsconfig.json"))
+            .output()
+            .expect("spawn node tsc");
+        assert!(
+            tsc_out.status.success(),
+            "strict NodeNext tsc check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&tsc_out.stdout),
+            String::from_utf8_lossy(&tsc_out.stderr)
+        );
     }
 
     #[test]

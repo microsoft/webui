@@ -51,10 +51,10 @@ bun add @microsoft/webui
 
 Keep optional dependencies enabled so your manager can install the matching native
 package. This API needs native-addon support; it is not a browser or
-JavaScript-only edge-runtime package. For zero-addon JavaScript runtimes (Node,
-Bun, Deno, and Cloudflare Workers) or direct JS-object rendering without
+JavaScript-only edge-runtime package. For zero-addon JavaScript runtimes (Node.js,
+Bun, and Cloudflare Workers) or direct JS-object rendering without
 `JSON.stringify` state crossing, pass `--emit-js-ssr` to `webui build` to emit a
-self-contained ESM module (`protocol.ssr.mjs` and `protocol.ssr.d.ts`) directly
+self-contained ESM module (`protocol.ssr.mjs` and `protocol.ssr.d.mts`) directly
 from the compiled protocol IR:
 
 ```js

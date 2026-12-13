@@ -126,7 +126,7 @@ pub fn emit_from_protobuf(bytes: &[u8], options: &JsSsrOptions) -> Result<String
     emit(&protocol, options)
 }
 
-/// Static TypeScript declaration source (`*.ssr.d.ts`) matching every emitted
+/// Static TypeScript declaration source (`*.ssr.d.mts`) matching every emitted
 /// AOT JS SSR module.
 #[must_use]
 pub const fn emit_declaration() -> &'static str {

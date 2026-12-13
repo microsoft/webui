@@ -592,6 +592,8 @@ fn emit_predicate_expr(
             Ok(format!("{helper}({left_expr},{op_code},{right_expr})"))
         }
         literal => {
+            const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+            let mut is_bigint_lit = false;
             let right_lit = match literal {
                 PredicateOperand::String(s) => {
                     let mut lit = String::with_capacity(s.len() + 2);
@@ -605,7 +607,14 @@ fn emit_predicate_expr(
                         "false".to_owned()
                     }
                 }
-                PredicateOperand::Integer(i) => i.to_string(),
+                PredicateOperand::Integer(i) => {
+                    if (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
+                        i.to_string()
+                    } else {
+                        is_bigint_lit = true;
+                        format!("{i}n")
+                    }
+                }
                 PredicateOperand::Float(f) if f.is_finite() => {
                     let mut s = f.to_string();
                     if s == "-0" {
@@ -620,17 +629,11 @@ fn emit_predicate_expr(
                     )));
                 }
             };
-            // Fast path for non-tristate `==` / `!=` against a primitive literal!
-            if !tristate && matches!(op, ComparisonOperator::Equal | ComparisonOperator::NotEqual) {
-                let cmp = if op == ComparisonOperator::Equal {
-                    "==="
-                } else {
-                    "!=="
-                };
-                // If left is missing (`undefined`), Rust returns MissingValue -> `false` even for `!=`!
-                if op == ComparisonOperator::Equal {
-                    return Ok(format!("({left_expr}{cmp}{right_lit})"));
-                }
+            // Fast path for non-tristate `==` against a safe primitive literal!
+            if !tristate && !is_bigint_lit && op == ComparisonOperator::Equal {
+                return Ok(format!("({left_expr}==={right_lit})"));
+            }
+            if !tristate && op == ComparisonOperator::NotEqual {
                 return Ok(format!("_cmp({left_expr},1,{right_lit})"));
             }
             let helper = if tristate { "_cmp3" } else { "_cmp" };

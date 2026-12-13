@@ -1233,20 +1233,27 @@ fn emit_streaming_session_class(out: &mut String, analyzed: &AnalyzedProtocol<'_
     throw new Error("boundary occurrence limit exceeded (" + _MAX_BOUNDARIES + ")");
   }
   const instanceId = st.nextBoundaryId++;
-  let key;
+  let key, ktag;
   if (hasKey) {
     if (keyVal === undefined) throw new Error("boundary key for `" + name + "` did not resolve");
-    if (typeof keyVal !== "string" && (typeof keyVal !== "number" || !Number.isFinite(keyVal))) {
+    if (typeof keyVal === "bigint") {
+      ktag = "n:" + keyVal;
+      key = Number(keyVal);
+    } else if (typeof keyVal === "string") {
+      ktag = "s:" + keyVal;
+      key = keyVal;
+    } else if (typeof keyVal === "number" && Number.isFinite(keyVal)) {
+      ktag = "n:" + keyVal;
+      key = keyVal;
+    } else {
       throw new Error("boundary key for `" + name + "` must be a string or finite number");
     }
-    key = keyVal;
   }
   if (mayRepeat) {
     if (key === undefined) throw new Error("repeated boundary `" + name + "` requires a key");
     if (st.keyedCount >= _MAX_KEYED) throw new Error("keyed boundary instance limit exceeded");
     let set = st.keyed[declId];
     if (!set) { set = new Set(); st.keyed[declId] = set; }
-    const ktag = (typeof key === "string" ? "s:" : "n:") + key;
     if (set.has(ktag)) throw new Error("duplicate boundary key for `" + name + "`: " + key);
     set.add(ktag);
     st.keyedCount++;
@@ -1427,11 +1434,7 @@ function* _strRenderOutlet(ctx) {
         "false"
     };
     out.push_str(&format!(
-        r#"function _setOwn(dst, k, v) {{
-  if (k === "__proto__") Object.defineProperty(dst, k, {{ value: v, writable: true, enumerable: true, configurable: true }});
-  else dst[k] = v;
-}}
-function _copyOwnObj(obj) {{
+        r#"function _copyOwnObj(obj) {{
   const out = {{}}, ks = Object.keys(obj);
   for (let i = 0; i < ks.length; i++) _setOwn(out, ks[i], obj[ks[i]]);
   return out;
