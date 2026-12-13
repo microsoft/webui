@@ -622,30 +622,31 @@ struct RawBuildOutput {
     token_count: usize,
     module_entry_srcs: Vec<String>,
     all_module_entry_srcs: Vec<String>,
-    /// Validated projection snapshot loaded before template parsing so
-    /// compile-time inlining and finalization always observe one consistent
-    /// ownership and artifact-hash snapshot.
-    preloaded_projection: Option<std::sync::Arc<projection::ProjectionSnapshot>>,
+    /// Validated projection snapshot and physical artifact inventory loaded
+    /// before template parsing so compile-time inlining and finalization
+    /// always share one ownership snapshot while still re-checking artifact
+    /// bytes at finalization.
+    preloaded_projection: Option<projection::PreloadedProjection>,
 }
 
 fn configure_inlining_and_preload_projection(
     parser: &mut HtmlParser,
     options: &BuildOptions,
     allow_late_manifests: bool,
-) -> Result<Option<std::sync::Arc<projection::ProjectionSnapshot>>, WebUIError> {
+) -> Result<Option<projection::PreloadedProjection>, WebUIError> {
     if options.keep_client_templates || allow_late_manifests {
         parser.set_inline_scriptless_light_dom(false);
         return Ok(None);
     }
     let preloaded =
         if options.plugin == Some(Plugin::WebUI) && !options.projection_manifests.is_empty() {
-            projection::load_and_merge(&options.projection_manifests)?
+            projection::load_and_merge_preloaded(&options.projection_manifests)?
         } else {
             None
         };
     let mut external_client_owned: Vec<String> = preloaded
         .as_ref()
-        .map(|snapshot| snapshot.components.keys().cloned().collect())
+        .map(|loaded| loaded.snapshot.components.keys().cloned().collect())
         .unwrap_or_default();
     external_client_owned.extend(options.component_modules.keys().cloned());
     if !external_client_owned.is_empty() {
