@@ -1,0 +1,12 @@
+<section class="host" @click="{onClick(e)}">
+  <ul class="rows">
+    <for each="row in rows">
+      <li class="row" data-row-id="{{row.id}}">
+        <inline-leaf-check :item="{{row}}" data-leaf="check"></inline-leaf-check>
+        <inline-leaf-badge class="badge" data-leaf="badge">{{row.status}}</inline-leaf-badge>
+        <inline-leaf-link href="{{row.url}}" label="{{row.title}}" data-leaf="link"></inline-leaf-link>
+      </li>
+    </for>
+  </ul>
+  <button class="add-row" type="button" @click="{addRow()}">Add</button>
+</section>

@@ -76,6 +76,7 @@ pub struct Protocol {
     component_asset_style_hrefs: Vec<String>,
     component_index: HashMap<String, u32>,
     style_resource_index: HashMap<String, u32>,
+    has_style_only_inlined: bool,
     style_resources_requiring_escape: HashSet<String>,
     inline_style_source_ineligible: Box<[u8]>,
     prepared_shadow_styles: Box<[PreparedShadowStyle]>,
@@ -168,6 +169,7 @@ impl Protocol {
             Ok(String::new())
         };
         let component_index = build_component_index(&protocol);
+        let has_style_only_inlined = has_style_only_inlined_components(&protocol);
         let style_resource_index = build_style_resource_index(&protocol);
         let effective_style_index = if style_resource_index.is_empty() {
             &component_index
@@ -225,6 +227,7 @@ impl Protocol {
             component_asset_style_hrefs,
             component_index,
             style_resource_index,
+            has_style_only_inlined,
             style_resources_requiring_escape,
             inline_style_source_ineligible,
             prepared_shadow_styles,
@@ -296,6 +299,11 @@ impl Protocol {
         } else {
             &self.style_resource_index
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_style_only_inlined(&self) -> bool {
+        self.has_style_only_inlined
     }
 
     pub(crate) fn style_resources_requiring_escape(&self) -> &HashSet<String> {
@@ -1357,8 +1365,14 @@ pub(crate) fn build_component_index(protocol: &WebUIProtocol) -> HashMap<String,
 }
 
 /// Build the exact resource-ID index used by streaming style deduplication.
+fn has_style_only_inlined_components(protocol: &WebUIProtocol) -> bool {
+    protocol.components.keys().any(|tag| {
+        !protocol.fragments.contains_key(tag) && protocol.component_style_resource(tag).is_some()
+    })
+}
+
 fn build_style_resource_index(protocol: &WebUIProtocol) -> HashMap<String, u32> {
-    if protocol.style_chunks.is_empty() {
+    if protocol.style_chunks.is_empty() && !has_style_only_inlined_components(protocol) {
         return HashMap::new();
     }
     let mut sorted: Vec<&str> = protocol

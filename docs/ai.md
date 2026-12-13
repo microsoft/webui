@@ -1150,9 +1150,14 @@ application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
 HTML from initial `#webui-data` and streaming checkpoints (and completely inert
 styleless Light DOM SSR-only scriptless components omit their
 `#webui-data.templates` entry altogether) while preserving full templates in
-`protocol.bin` for partial navigation (opt out with `--keep-client-templates`
-on `webui build`/`webui serve`; `webui app build` preserves them automatically
-when source calls `createElement`).
+`protocol.bin` for partial navigation. Pure Light-DOM scriptless leaf components
+(effective Light DOM, no authored script, no `w-render`/`w-hydrate` policy) are
+also compile-time inlined all-or-nothing into enclosing component templates
+within strict size/depth budgets, keeping the outer `<leaf-tag>` and CSS style
+closures intact while eliminating standalone `TemplateMeta` entries and
+`customElements.define()` upgrades (opt out of both elision and inlining with
+`--keep-client-templates` on `webui build`/`webui serve`; `webui app build`
+preserves them automatically when source calls `createElement`).
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
 from `@microsoft/webui-framework/island-delegation.js` (~1.7 KB gzip) defers
 loading and hydrating each island until first interaction (with ancestor-first

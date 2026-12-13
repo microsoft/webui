@@ -646,7 +646,8 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         options.legal_comments,
     )
     .map_err(|e| WebUIError::InvalidBuildOptions(e.to_string()))?
-    .with_minify(options.minify);
+    .with_minify(options.minify)
+    .with_keep_client_templates(options.keep_client_templates);
     let css_link_options = parser_options.css_link_options.clone();
 
     let mut parser = match options.plugin {
@@ -661,6 +662,15 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         }
         None => HtmlParser::with_options(parser_options),
     };
+    if !options.component_asset_roots.is_empty() {
+        parser.set_component_asset_roots(&options.component_asset_roots);
+    }
+    let mut external_client_owned =
+        projection::collect_declared_tags(&options.projection_manifests);
+    external_client_owned.extend(options.component_modules.keys().cloned());
+    if !external_client_owned.is_empty() {
+        parser.set_external_client_owned_tags(external_client_owned);
+    }
     let discovery_plugin: Box<dyn DiscoveryPlugin> = match options.plugin {
         Some(Plugin::Fast | Plugin::FastV2 | Plugin::FastV3) => {
             Box::new(FastDiscoveryPlugin::new())
@@ -763,13 +773,22 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     let css_snapshot: Vec<(String, String)> = parser
         .component_registry()
         .get_all()
-        .filter(|component| parser.has_fragment(&component.tag_name))
+        .filter(|component| {
+            parser.has_fragment(&component.tag_name)
+                || parser.is_inlined_style_component(&component.tag_name)
+        })
         .filter_map(|component| {
             component
                 .css_content
                 .as_ref()
                 .map(|css| (component.tag_name.clone(), css.clone()))
         })
+        .collect();
+    let inlined_style_deps = parser.inlined_style_deps().clone();
+    let inlined_style_tags: HashSet<String> = css_snapshot
+        .iter()
+        .filter(|(tag, _)| parser.is_inlined_style_component(tag))
+        .map(|(tag, _)| tag.clone())
         .collect();
     let component_shadow_dom_usage: Vec<(String, bool)> = parser
         .component_shadow_dom_usage()
@@ -859,7 +878,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     let mut emitted_names: HashSet<String> = HashSet::new();
     let mut bundle_inputs: Vec<(String, String)> = Vec::new();
     for (tag, css) in css_snapshot {
-        if !protocol.fragments.contains_key(&tag) {
+        if !protocol.fragments.contains_key(&tag) && !inlined_style_tags.contains(&tag) {
             continue;
         }
         if options.css_bundle {
@@ -883,7 +902,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
 
     // CSS order is load-bearing, so compute this independently from the sorted
     // component-asset reachability sets.
-    protocol.populate_style_closures(&[options.entry.as_str()]);
+    protocol.populate_style_closures_with_inlined(&[options.entry.as_str()], &inlined_style_deps);
 
     if options.css_bundle {
         // Chunks are planned from the closures above, so this has to run after

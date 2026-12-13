@@ -159,6 +159,7 @@ impl ParserPlugin for FastV2ParserPlugin {
             source_transform: Some(super::shared::transform_component_source),
             process_root_template_attributes: true,
             inline_styles_after_content: true,
+            inline_scriptless_light_dom: false,
         }
     }
 

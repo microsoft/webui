@@ -138,6 +138,30 @@ bytes and custom-element upgrades while leaving semantic tags intact for CSS
 SSR-only tags via `document.createElement()`; `webui app build` enables this
 automatically when source scripts reference `createElement`.
 
+### Compile-time inlining of pure Light-DOM scriptless leaves
+
+When building with `--plugin webui`, pure Light-DOM scriptless leaf components
+(effective Light DOM, no authored `.ts`/`.js` module, no `w-render`/`w-hydrate`
+policy, and no `<boundary>`, `<route>`, `<outlet>`, `<if lazy>`, or named
+`<for id>`) are automatically inlined into their enclosing component templates
+at build time within strict depth and size budgets. Inlining is all-or-nothing
+per component tag:
+
+- The outer `<my-leaf ...>` tag and all non-complex HTML attributes (`class`,
+  `data-*`, `aria-*`, dynamic attributes) remain in SSR and client DOM, so CSS
+  selectors and `@scope` rules match unchanged.
+- `:prop` complex bindings are substituted directly into the parent's compiled
+  flat slot table (`dp`/`p`/`tx`/`a`/`c`/`r`) and stripped from the host tag.
+- Paired `.css` stylesheets remain registered in the enclosing style closure in
+  exact cascade order across `Link`, `Style`, `Module`, and `--css-bundle`.
+- Fully inlined leaves emit no `TemplateMeta` entry and never register via
+  `customElements.define()`, eliminating per-instance custom-element upgrades,
+  `TemplateInstance` allocations, and SSR component scope switches.
+- `<for>`-owning leaves are never inlined directly into eagerly hydrating
+  scripted parents so dormant SSR boundaries stay `O(1)` at startup, and
+  `--keep-client-templates` opts out of inlining for imperative
+  `document.createElement()` hosts.
+
 ## Project only the state hydration needs
 
 The WebUI plugin projects client state automatically:

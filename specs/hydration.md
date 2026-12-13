@@ -294,6 +294,30 @@ their boundaries explicit.
 
 Static-position bindings (text, attributes, events) do not have this problem. Their position relative to the static skeleton is fixed at compile time, so a pre-order element index is enough.
 
+### Compile-time inlining of pure Light-DOM scriptless leaves
+
+When compiling with the WebUI plugin (unless `--keep-client-templates` is set),
+`webui-parser` runs a bounded, iterative, all-or-nothing build-time inlining
+pass for pure Light-DOM scriptless leaf components (effective Light DOM, no
+authored `.ts`/`.js` or projection-manifest class, no `w-render`/`w-hydrate`
+work policy, no `<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/
+`<if lazy>`/named `<for id>`/virtual repeat/`@event`/`w-ref`). Eligible leaves
+expand directly inside their preserved outer `<leaf-tag ...>` host element in
+enclosing component templates while stripping `:prop` bindings from the host
+opening tag and substituting host inputs into the parent's scope (preserving
+shadowed-absent forwarding and preventing `<for>` variable alpha-capture).
+
+Because `window.customElements` is global per tag name, eligibility is
+all-or-nothing across the build: if any call site is top-level in the entry
+document, inside `<boundary>`, a `<route>` target, a component-asset root,
+carries `w-*` attributes, would violate unpassed-root soundness, exceeds the
+size/depth budget, or would inline a `<for>`-owning component into an eagerly
+hydrating scripted parent (defeating dormant `StaticTemplateHost` deferral),
+the tag is not inlined anywhere. Fully inlined leaves emit no `TemplateMeta`
+and never call `customElements.define()`, while any paired `.css` file stays
+registered as a style-only resource in exact cascade order within its enclosing
+`style_closures` and CSS token analysis.
+
 ### Example
 
 Template:
