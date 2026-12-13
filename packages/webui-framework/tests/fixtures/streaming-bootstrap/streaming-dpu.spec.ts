@@ -443,10 +443,15 @@ test('non-DPU fallback stays stopped on halt during chunk load and during initia
 
   // Case 1: stream halts while streaming-dpu-fallback.js import is in flight.
   await setupPage();
+  const consoleErrors1: string[] = [];
+  const onConsole1 = (msg: { type: () => string; text: () => string }) => {
+    if (msg.type() === 'error') consoleErrors1.push(msg.text());
+  };
+  page.on('console', onConsole1);
   const gate1 = Promise.withResolvers<void>();
-  let fallbackRequested1 = false;
+  let fallbackUrl1 = '';
   await page.route('**/streaming-dpu-fallback*.js', async (route) => {
-    fallbackRequested1 = true;
+    fallbackUrl1 = route.request().url();
     await gate1.promise;
     await route.continue().catch(() => {});
   });
@@ -460,7 +465,7 @@ test('non-DPU fallback stays stopped on halt during chunk load and during initia
 
     // Trigger lazy fallback import with wb2 while the fallback chunk is gated.
     await request.post(`/streaming-bootstrap/dpu-step?id=${id1}&action=fast-counter`);
-    await expect.poll(() => fallbackRequested1).toBe(true);
+    await expect.poll(() => fallbackUrl1).not.toBe('');
 
     // Overflow MAX_REPLAY_RECORDS (4096) while paused so the coordinator halts before import resolves.
     const beforeHaltStats = await page.evaluate(() => {
@@ -473,29 +478,39 @@ test('non-DPU fallback stays stopped on halt during chunk load and during initia
       }
       return (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats();
     });
+    await expect.poll(() => consoleErrors1.some((m) => m.includes('queued boundaries exceed 4096'))).toBe(true);
     expect(beforeHaltStats.active).toBe(0);
 
-    // Release the fallback chunk; stale import completion must not touch the DOM or create observers.
+    // Release the fallback chunk and synchronize on its module evaluation + import `.then()` continuation.
+    const fallbackResponse1 = page.waitForResponse((res) => res.url() === fallbackUrl1 && res.ok());
     gate1.resolve();
-    await page.waitForTimeout(80);
-    const afterReleaseStats = await page.evaluate(() =>
-      (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats(),
-    );
+    await fallbackResponse1;
+    const afterReleaseStats = await page.evaluate(async (url: string) => {
+      await import(url);
+      await new Promise<void>((r) => setTimeout(r, 0));
+      return (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats();
+    }, fallbackUrl1);
     expect(afterReleaseStats.created).toBe(beforeHaltStats.created);
     expect(afterReleaseStats.active).toBe(0);
     await expect(page.locator('template[for="wb2"]')).toHaveCount(1);
     await expect(page.locator('[data-testid="slot-2"] test-stream-counter')).toHaveCount(0);
   } finally {
+    page.off('console', onConsole1);
     gate1.resolve();
     await page.unroute('**/streaming-dpu-fallback*.js');
     await request.post(`/streaming-bootstrap/dpu-step?id=${id1}&action=finish`);
   }
 
   // Case 2: stream is live when import resolves, then initial adoption hits MAX_REPLAY_RECORDS synchronously.
+  const consoleErrors2: string[] = [];
+  const onConsole2 = (msg: { type: () => string; text: () => string }) => {
+    if (msg.type() === 'error') consoleErrors2.push(msg.text());
+  };
+  page.on('console', onConsole2);
   const gate2 = Promise.withResolvers<void>();
-  let fallbackRequested2 = false;
+  let fallbackUrl2 = '';
   await page.route('**/streaming-dpu-fallback*.js', async (route) => {
-    fallbackRequested2 = true;
+    fallbackUrl2 = route.request().url();
     await gate2.promise;
     await route.continue().catch(() => {});
   });
@@ -509,12 +524,12 @@ test('non-DPU fallback stays stopped on halt during chunk load and during initia
 
     // Queue wb2 (interactive) followed by wb1 (scriptless) while fallback import is gated.
     await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=fast-counter`);
-    await expect.poll(() => fallbackRequested2).toBe(true);
+    await expect.poll(() => fallbackUrl2).not.toBe('');
     await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=scriptless-note`);
     await expect(page.locator('template[for="wb1"]')).toHaveCount(1);
 
-    // Fill the replay buffer to exact capacity (4096) so adopting wb2's <webui-hydrate> is #4097 and halts.
-    await page.evaluate(() => {
+    // Fill the replay buffer to exact capacity (4096) so the stream stays live until wb2's <webui-hydrate> is #4097.
+    const beforeReleaseStats = await page.evaluate(() => {
       for (let i = 0; i < 4096; i++) {
         const s = document.createElement('script');
         s.setAttribute('data-webui-boundary', '');
@@ -522,25 +537,34 @@ test('non-DPU fallback stays stopped on halt during chunk load and during initia
         const h = document.createElement('webui-hydrate');
         document.body.append(s, h);
       }
+      return (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats();
     });
+    expect(consoleErrors2.some((m) => m.includes('queued boundaries exceed 4096'))).toBe(false);
 
     gate2.resolve();
-    await page.waitForTimeout(80);
+    // Wait deterministically for wb2 adoption to trigger the replay-limit halt.
+    await expect.poll(() => consoleErrors2.some((m) => m.includes('queued boundaries exceed 4096'))).toBe(true);
+    await expect(page.locator('template[for="wb2"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="slot-2"] test-stream-counter')).toHaveCount(1);
 
-    // Halt during wb2 adoption must stop the initial scan before wb1 and leave 0 active MutationObservers.
+    // Halt during wb2 adoption must have created & disconnected the fallback observer and stopped before wb1.
     const stats = await page.evaluate(() =>
       (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats(),
     );
+    expect(stats.created).toBeGreaterThan(beforeReleaseStats.created);
     expect(stats.active).toBe(0);
     await expect(page.getByTestId('fb-1')).toBeVisible();
     await expect(page.locator('template[for="wb1"]')).toHaveCount(1);
     await expect(page.getByTestId('note-body')).toHaveCount(0);
 
-    // Appending another template after the halt must not be adopted either.
+    // Appending another template after the halt must arrive unadopted with 0 active observers.
     await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=slow-parent`);
-    await page.waitForTimeout(50);
+    await expect(page.locator('template[for="wb0"]')).toHaveCount(1);
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
     await expect(page.getByTestId('fb-0')).toBeVisible();
+    await expect(page.locator('template[for="wb0"]')).toHaveCount(1);
   } finally {
+    page.off('console', onConsole2);
     gate2.resolve();
     await page.unroute('**/streaming-dpu-fallback*.js');
     await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=finish`);
