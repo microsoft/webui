@@ -862,23 +862,26 @@ fn parity_partial_lazy_discovery_prunes_ssr_only_branches() {
         rt_plain.as_bytes(),
     );
 
-    // 5. Per-partial traversal budget:
-    // - Nested 1,001 x 1,001 inside a pruned SSR-only repeat + skipped `runNested: false` succeeds
-    //   byte-for-byte (neither raw array length nor skipped/SSR-only work exhausts the budget).
-    // - Nested 1,001 x 1,001 inside active `runNested: true` exhausts the work budget identically
-    //   in both runtime and AOT (`HandlerError::Rendering("lazy-selection limit exceeded...")`).
-    let outer_rows: Vec<serde_json::Value> = (0..1001).map(|_| json!({})).collect();
-    let inner_rows: Vec<serde_json::Value> = (0..1001).map(|_| json!({ "show": false })).collect();
+    // 5. Exact per-partial traversal budget parity (either side of the 1,000,000-step cutoff):
+    // - Pruned SSR-only 1,001 x 1,001 matrix + skipped `runNested: false` succeeds byte-for-byte.
+    // - 499 x 499 (`~999,020` frame pops <= 1,000,000) succeeds byte-for-byte in BOTH backends.
+    // - 500 x 500 (`~1,003,020` frame pops > 1,000,000) and 530 x 530 reject identically in BOTH.
+    let make_matrix = |n: usize| {
+        let outer: Vec<serde_json::Value> = (0..n).map(|_| json!({})).collect();
+        let inner: Vec<serde_json::Value> = (0..n).map(|_| json!({ "show": false })).collect();
+        (outer, inner)
+    };
+    let (outer_1001, inner_1001) = make_matrix(1001);
     let skipped_budget_state = json!({
         "rows": 0,
         "pageRows": 0,
-        "ssrOuter": outer_rows,
-        "ssrInner": inner_rows,
+        "ssrOuter": outer_1001,
+        "ssrInner": inner_1001,
         "openLazy": true,
         "lazyGroups": [],
         "runNested": false,
-        "lazyOuter": outer_rows,
-        "lazyInner": inner_rows,
+        "lazyOuter": outer_1001,
+        "lazyInner": inner_1001,
         "cardTitle": "Still Fast"
     });
     let rt_skipped = rt_proto
@@ -893,31 +896,56 @@ fn parity_partial_lazy_discovery_prunes_ssr_only_branches() {
         rt_skipped.as_bytes(),
     );
 
-    let exceeded_budget_state = json!({
+    let (outer_499, inner_499) = make_matrix(499);
+    let below_cutoff_state = json!({
         "rows": 0,
         "pageRows": 0,
         "openLazy": false,
         "lazyGroups": [],
         "runNested": true,
-        "lazyOuter": outer_rows,
-        "lazyInner": inner_rows
+        "lazyOuter": outer_499,
+        "lazyInner": inner_499
     });
-    let rt_limit_err = rt_proto
-        .render_partial(exceeded_budget_state.clone(), "index.html", "/panel", "")
+    let rt_below = rt_proto
+        .render_partial(below_cutoff_state.clone(), "index.html", "/panel", "")
+        .unwrap();
+    let aot_below =
+        fx::partial_lazy_pruning::render_partial(&below_cutoff_state, "index.html", "/panel", "")
+            .unwrap();
+    assert_bytes_eq(
+        "partial_lazy_pruning/below_cutoff_499x499",
+        aot_below.as_bytes(),
+        rt_below.as_bytes(),
+    );
+
+    for n in [500usize, 530usize] {
+        let (outer, inner) = make_matrix(n);
+        let exceeded_budget_state = json!({
+            "rows": 0,
+            "pageRows": 0,
+            "openLazy": false,
+            "lazyGroups": [],
+            "runNested": true,
+            "lazyOuter": outer,
+            "lazyInner": inner
+        });
+        let rt_limit_err = rt_proto
+            .render_partial(exceeded_budget_state.clone(), "index.html", "/panel", "")
+            .unwrap_err();
+        let aot_limit_err = fx::partial_lazy_pruning::render_partial(
+            &exceeded_budget_state,
+            "index.html",
+            "/panel",
+            "",
+        )
         .unwrap_err();
-    let aot_limit_err = fx::partial_lazy_pruning::render_partial(
-        &exceeded_budget_state,
-        "index.html",
-        "/panel",
-        "",
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&rt_limit_err, HandlerError::Rendering(m) if m.contains("lazy-selection limit exceeded")),
-        "expected runtime lazy-selection limit error, got {rt_limit_err:?}"
-    );
-    assert!(
-        matches!(&aot_limit_err, HandlerError::Rendering(m) if m.contains("lazy-selection limit exceeded")),
-        "expected AOT lazy-selection limit error, got {aot_limit_err:?}"
-    );
+        assert!(
+            matches!(&rt_limit_err, HandlerError::Rendering(m) if m.contains("lazy-selection limit exceeded")),
+            "expected runtime lazy-selection limit error for {n}x{n}, got {rt_limit_err:?}"
+        );
+        assert!(
+            matches!(&aot_limit_err, HandlerError::Rendering(m) if m.contains("lazy-selection limit exceeded")),
+            "expected AOT lazy-selection limit error for {n}x{n}, got {aot_limit_err:?}"
+        );
+    }
 }

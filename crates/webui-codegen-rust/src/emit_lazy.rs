@@ -87,19 +87,14 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    }}\n");
 
     let _ = writeln!(out, "    #[inline]");
-    let _ = writeln!(out, "    fn step(&mut self) -> aot::Result<()> {{");
-    let _ = writeln!(out, "        self.steps += 1;");
-    let _ = writeln!(
-        out,
-        "        if self.steps > aot::LAZY_MAX_STEPS {{ return Err(aot::lazy_selection_limit()); }}"
-    );
-    let _ = writeln!(out, "        Ok(())");
+    let _ = writeln!(out, "    fn push_frame(&mut self) {{");
+    let _ = writeln!(out, "        self.depth += 1;");
     let _ = writeln!(out, "    }}\n");
 
     let _ = writeln!(out, "    #[inline]");
-    let _ = writeln!(out, "    fn enter(&mut self) -> aot::Result<()> {{");
+    let _ = writeln!(out, "    fn pop_frame(&mut self) -> aot::Result<()> {{");
+    let _ = writeln!(out, "        self.depth = self.depth.saturating_sub(1);");
     let _ = writeln!(out, "        self.steps += 1;");
-    let _ = writeln!(out, "        self.depth += 1;");
     let _ = writeln!(
         out,
         "        if self.steps > aot::LAZY_MAX_STEPS || self.depth > aot::LAZY_MAX_DEPTH {{ return Err(aot::lazy_selection_limit()); }}"
@@ -108,8 +103,25 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    }}\n");
 
     let _ = writeln!(out, "    #[inline]");
-    let _ = writeln!(out, "    fn leave(&mut self) {{");
-    let _ = writeln!(out, "        self.depth = self.depth.saturating_sub(1);");
+    let _ = writeln!(out, "    fn advance_step(&mut self) -> aot::Result<()> {{");
+    let _ = writeln!(out, "        self.advance_steps(1)");
+    let _ = writeln!(out, "    }}\n");
+
+    let _ = writeln!(out, "    #[inline]");
+    let _ = writeln!(
+        out,
+        "    fn advance_steps(&mut self, count: usize) -> aot::Result<()> {{"
+    );
+    let _ = writeln!(out, "        let after_pop = self.depth.saturating_sub(1);");
+    let _ = writeln!(
+        out,
+        "        self.steps = self.steps.saturating_add(count);"
+    );
+    let _ = writeln!(
+        out,
+        "        if self.steps > aot::LAZY_MAX_STEPS || after_pop > aot::LAZY_MAX_DEPTH {{ return Err(aot::lazy_selection_limit()); }}"
+    );
+    let _ = writeln!(out, "        Ok(())");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 }
@@ -154,15 +166,11 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
         out,
         "fn select_lazy_outlet(ctx: &mut LazySelectCtx<'_, '_>) -> aot::Result<()> {{"
     );
-    let _ = writeln!(out, "    ctx.enter()?;");
     let _ = writeln!(
         out,
         "    let __children = std::mem::take(&mut ctx.route_children);"
     );
-    let _ = writeln!(
-        out,
-        "    if __children.is_empty() {{ ctx.leave(); return Ok(()); }}"
-    );
+    let _ = writeln!(out, "    if __children.is_empty() {{ return Ok(()); }}");
     let _ = writeln!(
         out,
         "    let __segs = aot::routes::split_path(ctx.request_path);"
@@ -177,6 +185,11 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
         "        let __saved_base = std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments)));"
     );
     let _ = writeln!(out, "        ctx.route_children = __child.children;");
+    let _ = writeln!(out, "        ctx.push_frame();");
+    let _ = writeln!(
+        out,
+        "        if !__child.component.is_empty() {{ ctx.push_frame(); }}"
+    );
     let _ = writeln!(
         out,
         "        if let Some(__cfrag) = __child.content_fragment_idx {{"
@@ -184,15 +197,16 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "            select_lazy_sub_by_slot(ctx, __cfrag)?;");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "        if !__child.component.is_empty() {{");
+    let _ = writeln!(out, "            ctx.pop_frame()?;");
     let _ = writeln!(
         out,
         "            select_lazy_comp_by_name(ctx, __child.component)?;"
     );
     let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "        ctx.pop_frame()?;");
     let _ = writeln!(out, "        ctx.route_base = __saved_base;");
     let _ = writeln!(out, "        ctx.route_children = &[];");
     let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    ctx.leave();");
     let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}\n");
 
@@ -213,10 +227,13 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
                 if flags == LAZY_FLAG_HAS_OUTLET {
                     let _ = writeln!(
                         out,
-                        "        {lit} => if !ctx.route_children.is_empty() {{ {call} }} else {{ Ok(()) }},"
+                        "        {lit} => {{ if !ctx.route_children.is_empty() {{ ctx.push_frame(); {call}?; ctx.pop_frame()?; }} Ok(()) }}"
                     );
                 } else {
-                    let _ = writeln!(out, "        {lit} => {call},");
+                    let _ = writeln!(
+                        out,
+                        "        {lit} => {{ ctx.push_frame(); {call}?; ctx.pop_frame() }}"
+                    );
                 }
             }
         }
@@ -292,7 +309,6 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
             out,
             "fn select_lazy_sub_{slot}<'state>(ctx: &mut LazySelectCtx<'_, 'state>, dyn_loops: &[(&str, aot::StateRef<'state>)]) -> aot::Result<()> {{"
         );
-        let _ = writeln!(out, "    ctx.enter()?;");
         let scope = LexicalScope {
             loops: Vec::new(),
             props: &[],
@@ -300,7 +316,6 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(sub_id, 4, scope);
-        let _ = writeln!(out, "    ctx.leave();");
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
     }
@@ -334,7 +349,6 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
                 "fn select_lazy_comp_{slot}<'props, 'state: 'props>(ctx: &mut LazySelectCtx<'_, 'state>, props: &Props_{slot}<'props>) -> aot::Result<()> {{"
             );
         }
-        let _ = writeln!(out, "    ctx.enter()?;");
         let scope = LexicalScope {
             loops: Vec::new(),
             props,
@@ -342,7 +356,6 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(comp_id, 4, scope);
-        let _ = writeln!(out, "    ctx.leave();");
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
     }
@@ -364,7 +377,6 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
             out,
             "fn select_lazy_entry_{slot}<'state>(ctx: &mut LazySelectCtx<'_, 'state>) -> aot::Result<()> {{"
         );
-        let _ = writeln!(out, "    ctx.enter()?;");
         let scope = LexicalScope {
             loops: Vec::new(),
             props: &[],
@@ -372,7 +384,6 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(entry_id, 4, scope);
-        let _ = writeln!(out, "    ctx.leave();");
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
     }
@@ -390,19 +401,28 @@ fn comp_default_call(analyzed: &AnalyzedProtocol, comp_id: &str, slot: usize) ->
     }
 }
 
+#[derive(Clone, Copy)]
+enum CloseTrailer {
+    None,
+    /// Closes `for` loop body: pops `Frame::IterationEnd` before `}`.
+    IterationEnd,
+    /// Closes `if let Some(__arr)`: emits `}` then pops `Frame::Repeat { next: len }` and `Frame::RepeatEnd`.
+    RepeatEnd,
+}
+
 struct LazyInlineChild<'a> {
     child_id: &'a str,
     fragments: &'a [WebUIFragment],
     child_indent: usize,
     scope: LexicalScope<'a>,
-    close_blocks: Vec<(usize, bool)>,
+    close_blocks: Vec<(usize, CloseTrailer)>,
 }
 
 struct LazyChildSpec<'a> {
     frag_id: &'a str,
     slot: usize,
     child_indent: usize,
-    close_blocks: Vec<(usize, bool)>,
+    close_blocks: Vec<(usize, CloseTrailer)>,
 }
 
 struct LazyBodyEmitter<'a, 'out> {
@@ -449,10 +469,11 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                 attr_start: Option<usize>,
                 route_group_var: Option<String>,
                 route_emitted_idx: usize,
+                pending_steps: usize,
             },
             CloseBlock {
                 indent: usize,
-                leave_budget: bool,
+                trailer: CloseTrailer,
             },
         }
 
@@ -469,6 +490,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             return;
         };
 
+        let _ = writeln!(self.out, "{}ctx.push_frame();", spaces(initial_indent));
         let root_route_var = self.prepare_route_var(root_id, initial_indent);
         let mut stack = vec![Frame::List {
             frag_id: root_id,
@@ -479,18 +501,13 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             attr_start: None,
             route_group_var: root_route_var,
             route_emitted_idx: 0,
+            pending_steps: 0,
         }];
 
         while let Some(frame) = stack.pop() {
             match frame {
-                Frame::CloseBlock {
-                    indent,
-                    leave_budget,
-                } => {
-                    if leave_budget {
-                        let _ = writeln!(self.out, "{}ctx.leave();", spaces(indent + 4));
-                    }
-                    let _ = writeln!(self.out, "{}}}", spaces(indent));
+                Frame::CloseBlock { indent, trailer } => {
+                    emit_close_block(self.out, indent, trailer);
                 }
                 Frame::List {
                     frag_id: cur_frag_id,
@@ -501,8 +518,10 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                     mut attr_start,
                     route_group_var,
                     mut route_emitted_idx,
+                    mut pending_steps,
                 } => {
                     let ind = spaces(indent);
+                    let mut pushed_child = false;
                     while index < fragments.len() {
                         let cur_idx = index;
                         index += 1;
@@ -512,22 +531,40 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                                 None
                             }
                             Some(Fragment::Component(comp)) => {
+                                pending_steps += 1;
                                 let start = attr_start.take().unwrap_or(cur_idx);
-                                self.emit_component(
-                                    indent,
-                                    &comp.fragment_id,
-                                    &fragments[start..cur_idx],
-                                    &scope,
-                                );
+                                if self.component_is_active(&comp.fragment_id) {
+                                    flush_pending_steps(self.out, &ind, &mut pending_steps);
+                                    self.emit_component(
+                                        indent,
+                                        &comp.fragment_id,
+                                        &fragments[start..cur_idx],
+                                        &scope,
+                                    );
+                                }
                                 None
                             }
                             Some(Fragment::IfCond(if_cond)) => {
-                                self.emit_if(indent, if_cond, &scope)
+                                pending_steps += 1;
+                                if self.if_is_active(if_cond) {
+                                    flush_pending_steps(self.out, &ind, &mut pending_steps);
+                                    self.emit_if(indent, if_cond, &scope)
+                                } else {
+                                    None
+                                }
                             }
                             Some(Fragment::ForLoop(for_loop)) => {
-                                self.emit_for(indent, for_loop, &scope)
+                                pending_steps += 1;
+                                if self.for_is_active(for_loop) {
+                                    flush_pending_steps(self.out, &ind, &mut pending_steps);
+                                    self.emit_for(indent, for_loop, &scope)
+                                } else {
+                                    None
+                                }
                             }
                             Some(Fragment::Route(_)) => {
+                                pending_steps += 1;
+                                flush_pending_steps(self.out, &ind, &mut pending_steps);
                                 if let (Some(g), Some(ref best_var)) = (
                                     self.analyzed.fragment_route_group.get(cur_frag_id).copied(),
                                     &route_group_var,
@@ -537,8 +574,12 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                                 route_emitted_idx += 1;
                                 None
                             }
-                            Some(Fragment::Outlet(_)) if self.analyzed.has_routes => {
-                                let _ = writeln!(self.out, "{ind}select_lazy_outlet(ctx)?;");
+                            Some(Fragment::Outlet(_)) => {
+                                pending_steps += 1;
+                                if self.analyzed.has_routes {
+                                    flush_pending_steps(self.out, &ind, &mut pending_steps);
+                                    let _ = writeln!(self.out, "{ind}select_lazy_outlet(ctx)?;");
+                                }
                                 None
                             }
                             _ => None,
@@ -554,13 +595,19 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                                 attr_start,
                                 route_group_var,
                                 route_emitted_idx,
+                                pending_steps,
                             });
-                            for (close_ind, leave_budget) in child.close_blocks {
+                            for (close_ind, trailer) in child.close_blocks {
                                 stack.push(Frame::CloseBlock {
                                     indent: close_ind,
-                                    leave_budget,
+                                    trailer,
                                 });
                             }
+                            let _ = writeln!(
+                                self.out,
+                                "{}ctx.push_frame();",
+                                spaces(child.child_indent)
+                            );
                             let child_route_var =
                                 self.prepare_route_var(child.child_id, child.child_indent);
                             stack.push(Frame::List {
@@ -572,28 +619,47 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                                 attr_start: None,
                                 route_group_var: child_route_var,
                                 route_emitted_idx: 0,
+                                pending_steps: 0,
                             });
+                            pushed_child = true;
                             break;
                         }
+                    }
+
+                    if !pushed_child {
+                        flush_pending_steps(self.out, &ind, &mut pending_steps);
+                        let _ = writeln!(self.out, "{ind}ctx.pop_frame()?;");
                     }
                 }
             }
         }
     }
 
+    fn component_is_active(&self, comp_id: &str) -> bool {
+        self.analyzed
+            .fragment_slots
+            .get(comp_id)
+            .is_none_or(|&slot| self.analyzed.effective_lazy_flag(slot) != 0)
+    }
+
+    fn if_is_active(&self, if_cond: &WebUIFragmentIf) -> bool {
+        if_cond.lazy
+            || self
+                .analyzed
+                .fragment_slots
+                .get(&if_cond.fragment_id)
+                .is_none_or(|&slot| self.analyzed.effective_lazy_flag(slot) != 0)
+    }
+
+    fn for_is_active(&self, for_loop: &WebUIFragmentFor) -> bool {
+        self.analyzed
+            .fragment_slots
+            .get(&for_loop.fragment_id)
+            .is_none_or(|&slot| self.analyzed.effective_lazy_flag(slot) != 0)
+    }
+
     fn prepare_route_var(&mut self, frag_id: &str, indent: usize) -> Option<String> {
         let &g = self.analyzed.fragment_route_group.get(frag_id)?;
-        let group = self.analyzed.route_groups.get(g)?;
-        let any_relevant = group.nodes.iter().any(|node| {
-            self.analyzed.effective_lazy_flag_for(&node.component) != 0
-                || self
-                    .analyzed
-                    .effective_lazy_flag_for(&node.content_fragment_id)
-                    != 0
-        });
-        if !any_relevant {
-            return None;
-        }
         let ind = spaces(indent);
         let var_name = format!("__lroute_{}", self.fresh_id());
         let _ = writeln!(
@@ -659,6 +725,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             }
         }
 
+        let _ = writeln!(self.out, "{inner}ctx.push_frame();");
         if props.is_empty() {
             let _ = writeln!(self.out, "{inner}select_lazy_comp_{slot}(ctx)?;");
         } else {
@@ -667,6 +734,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                 "{inner}select_lazy_comp_{slot}(ctx, &__props_{var_id})?;"
             );
         }
+        let _ = writeln!(self.out, "{inner}ctx.pop_frame()?;");
         let _ = writeln!(self.out, "{ind}}}");
     }
 
@@ -775,7 +843,6 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         let cond_expr = match emit_condition_expr(cond, scope) {
             CompiledCondition::PureBool(e) | CompiledCondition::FallibleBool(e) => e,
         };
-        let _ = writeln!(self.out, "{cond_ind}ctx.step()?;");
         let _ = writeln!(self.out, "{cond_ind}if {cond_expr} {{");
 
         let body_indent_n = cond_indent_n + 4;
@@ -798,14 +865,14 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
 
         let mut close_blocks = Vec::with_capacity(2);
         if guard_outer_outlet {
-            close_blocks.push((indent_n, false));
+            close_blocks.push((indent_n, CloseTrailer::None));
         }
-        close_blocks.push((cond_indent_n, false));
+        close_blocks.push((cond_indent_n, CloseTrailer::None));
 
         let guard_inner_outlet = if_cond.lazy && target_flags == LAZY_FLAG_HAS_OUTLET;
         let child_indent_n = if guard_inner_outlet {
             let _ = writeln!(self.out, "{body_ind}if !ctx.route_children.is_empty() {{");
-            close_blocks.push((body_indent_n, false));
+            close_blocks.push((body_indent_n, CloseTrailer::None));
             body_indent_n + 4
         } else {
             body_indent_n
@@ -853,11 +920,12 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         let arr_var = format!("__larr_{}", self.fresh_id());
         let col_expr = emit_path_expr(&for_loop.collection, scope);
         let col_lit = rust_str_lit(&for_loop.collection);
-        let _ = writeln!(self.out, "{base_ind}ctx.step()?;");
         let _ = writeln!(
             self.out,
             "{base_ind}let {arr_var} = match {col_expr} {{ Some(__c) => match __c.as_array() {{ Some(__a) => Some(__a), None => return Err(aot::collection_not_array({col_lit})) }}, None => None }};"
         );
+        let _ = writeln!(self.out, "{base_ind}ctx.push_frame();");
+        let _ = writeln!(self.out, "{base_ind}ctx.push_frame();");
         let _ = writeln!(self.out, "{base_ind}if let Some(__arr) = {arr_var} {{");
 
         let loop_n = base_n + 4;
@@ -869,7 +937,9 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
 
         let body_n = loop_n + 4;
         let body_ind = spaces(body_n);
-        let _ = writeln!(self.out, "{body_ind}ctx.enter()?;");
+        let _ = writeln!(self.out, "{body_ind}ctx.pop_frame()?;");
+        let _ = writeln!(self.out, "{body_ind}ctx.push_frame();");
+        let _ = writeln!(self.out, "{body_ind}ctx.push_frame();");
         let _ = writeln!(
             self.out,
             "{body_ind}let {obj_ident} = {ref_ident}.as_object();"
@@ -882,18 +952,26 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             obj_ident,
         });
 
-        let mut close_blocks = Vec::with_capacity(3);
+        let mut close_blocks = Vec::with_capacity(4);
         if guard_outlet {
-            close_blocks.push((indent_n, false));
+            close_blocks.push((indent_n, CloseTrailer::None));
         }
-        close_blocks.push((base_n, false));
-        close_blocks.push((loop_n, true));
+        close_blocks.push((base_n, CloseTrailer::RepeatEnd));
+        close_blocks.push((loop_n, CloseTrailer::IterationEnd));
+
+        let child_indent_n = if guard_outlet {
+            let _ = writeln!(self.out, "{body_ind}if !ctx.route_children.is_empty() {{");
+            close_blocks.push((body_n, CloseTrailer::None));
+            body_n + 4
+        } else {
+            body_n
+        };
 
         self.enter_child_fragment(
             LazyChildSpec {
                 frag_id: &for_loop.fragment_id,
                 slot: target_slot,
-                child_indent: body_n,
+                child_indent: child_indent_n,
                 close_blocks,
             },
             child_scope,
@@ -917,11 +995,8 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             .contains(frag_id)
         {
             emit_lazy_shared_sub_call(self.out, &spaces(child_indent), slot, &scope);
-            for (close_ind, leave_budget) in close_blocks.into_iter().rev() {
-                if leave_budget {
-                    let _ = writeln!(self.out, "{}ctx.leave();", spaces(close_ind + 4));
-                }
-                let _ = writeln!(self.out, "{}}}", spaces(close_ind));
+            for (close_ind, trailer) in close_blocks.into_iter().rev() {
+                emit_close_block(self.out, close_ind, trailer);
             }
             return None;
         }
@@ -932,11 +1007,8 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                 spaces(child_indent),
                 rust_str_lit(frag_id)
             );
-            for (close_ind, leave_budget) in close_blocks.into_iter().rev() {
-                if leave_budget {
-                    let _ = writeln!(self.out, "{}ctx.leave();", spaces(close_ind + 4));
-                }
-                let _ = writeln!(self.out, "{}}}", spaces(close_ind));
+            for (close_ind, trailer) in close_blocks.into_iter().rev() {
+                emit_close_block(self.out, close_ind, trailer);
             }
             return None;
         };
@@ -969,16 +1041,12 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             .analyzed
             .effective_lazy_flag_for(&route.content_fragment_id);
         let comp_flags = self.analyzed.effective_lazy_flag_for(&route.component);
-        if content_flags == 0 && comp_flags == 0 {
-            return;
-        }
 
         let _ = writeln!(
             self.out,
             "{indent}if let Some((__midx, ref __rm)) = {best_var} {{ if __midx == {node_idx} {{"
         );
         let inner = format!("{indent}    ");
-        let _ = writeln!(self.out, "{inner}ctx.step()?;");
         let _ = writeln!(
             self.out,
             "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments)));"
@@ -987,6 +1055,10 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             self.out,
             "{inner}let __saved_children = std::mem::replace(&mut ctx.route_children, ROUTE_GROUP_{group_idx}[{node_idx}].children);"
         );
+        let _ = writeln!(self.out, "{inner}ctx.push_frame();");
+        if !route.component.is_empty() {
+            let _ = writeln!(self.out, "{inner}ctx.push_frame();");
+        }
 
         if content_flags != 0 {
             if let Some(&cslot) = self.analyzed.fragment_slots.get(&route.content_fragment_id) {
@@ -1001,23 +1073,62 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             }
         }
 
-        if comp_flags != 0 {
-            if let Some(&slot) = self.analyzed.fragment_slots.get(&route.component) {
-                let call = comp_default_call(self.analyzed, &route.component, slot);
-                if comp_flags == LAZY_FLAG_HAS_OUTLET {
-                    let _ = writeln!(
-                        self.out,
-                        "{inner}if !ctx.route_children.is_empty() {{ {call}?; }}"
-                    );
-                } else {
-                    let _ = writeln!(self.out, "{inner}{call}?;");
+        if !route.component.is_empty() {
+            let _ = writeln!(self.out, "{inner}ctx.pop_frame()?;");
+            if comp_flags != 0 {
+                if let Some(&slot) = self.analyzed.fragment_slots.get(&route.component) {
+                    let call = comp_default_call(self.analyzed, &route.component, slot);
+                    if comp_flags == LAZY_FLAG_HAS_OUTLET {
+                        let _ = writeln!(
+                            self.out,
+                            "{inner}if !ctx.route_children.is_empty() {{ ctx.push_frame(); {call}?; ctx.pop_frame()?; }}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "{inner}ctx.push_frame(); {call}?; ctx.pop_frame()?;"
+                        );
+                    }
                 }
             }
         }
 
+        let _ = writeln!(self.out, "{inner}ctx.pop_frame()?;");
         let _ = writeln!(self.out, "{inner}ctx.route_base = __saved_base;");
         let _ = writeln!(self.out, "{inner}ctx.route_children = __saved_children;");
         let _ = writeln!(self.out, "{indent}}} }}");
+    }
+}
+
+fn flush_pending_steps(out: &mut String, indent: &str, pending: &mut usize) {
+    match *pending {
+        0 => {}
+        1 => {
+            let _ = writeln!(out, "{indent}ctx.advance_step()?;");
+            *pending = 0;
+        }
+        n => {
+            let _ = writeln!(out, "{indent}ctx.advance_steps({n})?;");
+            *pending = 0;
+        }
+    }
+}
+
+fn emit_close_block(out: &mut String, indent: usize, trailer: CloseTrailer) {
+    let ind = spaces(indent);
+    match trailer {
+        CloseTrailer::None => {
+            let _ = writeln!(out, "{ind}}}");
+        }
+        CloseTrailer::IterationEnd => {
+            let _ = writeln!(out, "{}ctx.pop_frame()?;", spaces(indent + 4));
+            let _ = writeln!(out, "{ind}}}");
+        }
+        CloseTrailer::RepeatEnd => {
+            let _ = writeln!(out, "{ind}}}");
+            let _ = writeln!(out, "{ind}ctx.pop_frame()?;");
+            let _ = writeln!(out, "{ind}ctx.pop_frame()?;");
+        }
     }
 }
 
