@@ -76,6 +76,7 @@ struct PhysicalArtifactCheck {
     root: Arc<Path>,
     key: String,
     expected_hash: String,
+    expected_canonical: PathBuf,
     kind: ArtifactKind,
 }
 
@@ -107,7 +108,8 @@ impl PhysicalArtifactCheck {
 
 /// Validated projection snapshot plus the physical input/output inventory
 /// loaded from `Path`/`Inline` sources, allowing finalization to re-verify
-/// artifact bytes against the exact pinned ownership snapshot.
+/// artifact bytes and canonical identities against the exact pinned ownership
+/// snapshot.
 #[derive(Debug)]
 pub(crate) struct PreloadedProjection {
     pub(crate) snapshot: Arc<ProjectionSnapshot>,
@@ -117,7 +119,17 @@ pub(crate) struct PreloadedProjection {
 impl PreloadedProjection {
     pub(crate) fn revalidate_artifacts(&self) -> Result<(), WebUIError> {
         for check in &self.physical_checks {
-            check.verify()?;
+            let canonical = check.verify()?;
+            if canonical != check.expected_canonical {
+                return Err(invalid_field(
+                    &check.manifest_path,
+                    &format!(
+                        "{} '{}' resolved to a different canonical file after preload",
+                        check.kind.label(),
+                        check.key
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -452,14 +464,16 @@ fn validate_files(
         if !projection_manifest::is_sha256(&expected_hash) {
             return Err(invalid_hash(manifest_path, &key));
         }
-        let check = PhysicalArtifactCheck {
+        let mut check = PhysicalArtifactCheck {
             manifest_path: Arc::clone(manifest_path),
             root: Arc::clone(root),
             key: key.clone(),
             expected_hash: expected_hash.clone(),
+            expected_canonical: PathBuf::new(),
             kind,
         };
         let canonical = check.verify()?;
+        check.expected_canonical = canonical.clone();
 
         physical_paths.insert(key.clone(), canonical.clone());
         let identity = ArtifactIdentity::Physical(canonical);
@@ -1230,6 +1244,75 @@ mod tests {
             ),
             ["client", "server", "shared"]
         );
+    }
+
+    #[test]
+    fn preloaded_revalidation_rejects_canonical_identity_drift() {
+        let dir = TempDir::new().unwrap();
+        let json = build_valid_manifest_json(
+            dir.path(),
+            &[("src/card.ts", "source")],
+            &[
+                ("dist/a.js", "identical-bytes"),
+                ("dist/b.js", "identical-bytes"),
+            ],
+            &[(
+                "demo-card",
+                "src/card.ts",
+                &["dist/a.js", "dist/b.js"],
+                &["name"],
+                &["name"],
+            )],
+        );
+        let manifest = write_manifest(dir.path(), "projection.json", &json);
+        let preloaded = load_and_merge_preloaded(&[manifest.into()])
+            .unwrap()
+            .unwrap();
+        assert!(preloaded.revalidate_artifacts().is_ok());
+
+        // On Unix (and Windows when symlink privileges are enabled), verify
+        // replacing dist/b.js with an in-root symlink to dist/a.js is rejected
+        // even though both files carry identical SHA-256 bytes.
+        let path_a = dir.path().join("dist/a.js");
+        let path_b = dir.path().join("dist/b.js");
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path_b).unwrap();
+            std::os::unix::fs::symlink(&path_a, &path_b).unwrap();
+            assert_error_code(
+                &preloaded.revalidate_artifacts().unwrap_err(),
+                codes::INVALID_FIELD,
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            {
+                fs::remove_file(&path_b).unwrap();
+                if std::os::windows::fs::symlink_file(&path_a, &path_b).is_ok() {
+                    assert_error_code(
+                        &preloaded.revalidate_artifacts().unwrap_err(),
+                        codes::INVALID_FIELD,
+                    );
+                    return;
+                }
+                fs::write(&path_b, "identical-bytes").unwrap();
+            }
+            // Fallback when OS symlink creation is unprivileged: pin b.js to
+            // a.js's canonical path to verify identity mismatch rejection.
+            let mut preloaded = preloaded;
+            let canon_a = std::fs::canonicalize(&path_a).unwrap();
+            let b_check = preloaded
+                .physical_checks
+                .iter_mut()
+                .find(|c| c.key == "dist/b.js")
+                .unwrap();
+            b_check.expected_canonical = canon_a;
+            assert_error_code(
+                &preloaded.revalidate_artifacts().unwrap_err(),
+                codes::INVALID_FIELD,
+            );
+        }
     }
 
     #[test]
