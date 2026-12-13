@@ -20,7 +20,6 @@ import { mergeInventoryBits } from './inventory-bits.js';
 import {
   failLazy,
   loadScripts,
-  noop,
   terminal,
   warnUnscriptedComponents,
 } from './lazy-scripts.js';
@@ -48,8 +47,6 @@ export interface LazyCondHandle {
   readonly owner: TemplateInstance;
   readonly index: number;
   readonly region: string;
-  /** Set when the current active attempt ended in a terminal failure. */
-  failed?: boolean;
 }
 
 /** The element surface the runtime re-enters once a region's pack loads. */
@@ -90,6 +87,7 @@ const INTENT_EVENTS = ['pointerover', 'focusin', 'touchstart', 'pointerdown'];
 const LISTEN = { capture: true, passive: true };
 /** Matches the delivery request deadline. */
 const PACK_TIMEOUT_MS = 10_000;
+const noop = (): void => {};
 function mapEntry<K extends object, V>(map: WeakMap<K, V>, key: K, create: () => V): V;
 function mapEntry<K, V>(map: Map<K, V>, key: K, create: () => V): V;
 function mapEntry(map: Map<unknown, unknown> | WeakMap<object, unknown>, key: unknown, create: () => unknown): unknown {
@@ -130,7 +128,7 @@ interface Activation extends RenderTask {
 const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
-/** Errors already surfaced per owner (`host`) or globally (`notified`). */
+/** Owners already notified for a failure identity (`host` for `lazyerror`, `notified` for global `reportError`). */
 const notified = new WeakMap<object, WeakSet<object>>();
 /** Intent, idle, and eager prefetch queues, keyed by owner tag (intent) or trigger code. */
 const queues = new Map<string | number, Map<string, Armed>>();
@@ -211,16 +209,11 @@ export function load(
   if (!pack && (unready.has(url) || !resolve(region, undefined, true))) {
     // Transient failures drop from `loads` so the next activation can retry;
     // terminal failures stay cached as their rejected promise to avoid refetches.
-    pack = install(region, url, priority).then(
-      () => { loads.delete(url); },
-      (error: unknown) => {
-        if (terminal.has(error)) terminal.add(pack);
-        else loads.delete(url);
-        throw error;
-      },
-    );
-    pack.catch(noop);
-    loads.set(url, pack);
+    loads.set(url, pack = install(region, url, priority).catch((error: unknown) => {
+      if (terminal.has(error as object)) terminal.add(pack!);
+      else loads.delete(url);
+      throw error;
+    }));
   }
   let scripts: Promise<unknown> | undefined;
   if (priority !== 'low' || !waitForLoad(() => { loadScripts(region)?.catch(noop); })) {
@@ -294,6 +287,7 @@ async function install(region: string, url: string, priority: Priority): Promise
     runtime.styleInventory = mergeInventoryBits(runtime.styleInventory, pack.styleInventory);
   }
   unready.delete(url);
+  loads.delete(url);
 }
 
 function mismatch(url: string, region: string): never {
@@ -315,7 +309,7 @@ export function activate(
   styles?: readonly string[],
   prepare?: (meta: TemplateMeta) => Promise<unknown> | undefined,
 ): boolean {
-  if (handle.failed) return true;
+  if (terminal.has(handle)) return true;
   return !!track(host, handle, () => {
     const region = handle.region;
     if (prepare) {
@@ -332,13 +326,6 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
   if (!active) return;
   if (instance) (active.i ??= new Set()).add(instance);
   hydrating.add(active);
-}
-
-function shouldNotify(owner: object, value: unknown, permanent: boolean): boolean {
-  const seen = mapEntry(notified, owner, () => new WeakSet<object>());
-  if (permanent && seen.has(value as object)) return false;
-  if (value && typeof value === 'object') seen.add(value);
-  return true;
 }
 
 /**
@@ -365,47 +352,50 @@ function track(
   entries.set(key, entry);
   queueRenderTask(entry);
   const done = (error?: { readonly value: unknown }): void => {
-    if (entries.get(key) !== entry) {
-      finishRenderTask(entry);
-      return;
-    }
+    if (entries.get(key) !== entry) return;
     entries.delete(key);
     hydrating.delete(entry);
     const before = enterRenderTask(entry);
     try {
       if (error) {
         const value = error.value;
-        const permanent = terminal.has(value);
-        if (permanent && typeof key !== 'string') key.failed = true;
-        if (
-          shouldNotify(host, value, permanent)
-          && host.dispatchEvent(new CustomEvent('lazyerror', {
-            bubbles: true, composed: true, cancelable: true, detail: { error: value },
-          }))
-          && shouldNotify(notified, value, permanent)
-        ) {
-          (globalThis.reportError ?? console.error)(value);
+        const id = loadScripts(typeof key === 'string' ? key : key.region, error) ?? value;
+        const permanent = terminal.has(id as object);
+        if (permanent && typeof key !== 'string') terminal.add(key);
+        const seen = id && typeof id === 'object'
+          ? mapEntry(notified, id, () => new WeakSet<object>())
+          : undefined;
+        if (!permanent || !seen?.has(host)) {
+          seen?.add(host);
+          if (
+            host.dispatchEvent(new CustomEvent('lazyerror', {
+              bubbles: true, composed: true, cancelable: true, detail: { error: value },
+            }))
+            && (!permanent || !seen?.has(notified))
+          ) {
+            seen?.add(notified);
+            (globalThis.reportError ?? console.error)(value);
+          }
         }
       } else if (typeof key !== 'string' && attached(key)) {
         host.$toggleCond(key.owner, key.index);
       }
     } catch (thrown) {
       error ??= { value: thrown };
-      throw thrown;
     } finally {
       leaveRenderTask(before);
       finishRenderTask(entry, error);
       if (!entries.size && pending.get(host) === entries) pending.delete(host);
     }
   };
-  work.then(() => done(), (value: unknown) => done({ value })).catch(noop);
+  work.then(() => done(), (value: unknown) => done({ value }));
   return entry;
 }
 
 /** A closed region no longer belongs to completions that captured its load. */
 export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefined): void {
   if (!handle) return;
-  handle.failed = false;
+  terminal.delete(handle);
   const entries = pending.get(host);
   const entry = entries?.get(handle);
   if (!entry) return;
@@ -540,7 +530,7 @@ export function warmTemplatePack(
 function arm(list: readonly Armed[]): void {
   for (const armed of list) {
     const [region, url, trigger] = armed;
-    if (resolve(region) || loads.has(url)) continue;
+    if (resolve(region)) continue;
     const isIntent = trigger === INTENT;
     if (!isIntent && backgroundBlocked(region)) continue;
     if (isIntent && !listening) {

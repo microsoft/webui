@@ -918,35 +918,108 @@ test('a module evaluation error rejecting with the same cached exception becomes
   assert.equal(reported.length, 1);
 });
 
-test('a terminal undefined script rejection does not disable unrelated pack loads', async () => {
+test('a terminal undefined script rejection deduplicates per owner and globally without affecting unrelated loads', async () => {
   const brokenId = region(112);
   const brokenUrl = '_webui/packs/test-shell.0112.json';
   const healthyId = region(113);
   const healthyUrl = '_webui/packs/test-shell.0113.json';
+  const transientId = region(114);
+  const transientUrl = '_webui/packs/test-shell.0114.json';
   let calls = 0;
-  registerLazyScripts({ [brokenId]: ['undef-error-card'] }, {
+  let transientCalls = 0;
+  registerLazyScripts({
+    [brokenId]: ['undef-error-card'],
+    [transientId]: ['transient-undef-card'],
+  }, {
     'undef-error-card': () => {
       calls++;
       return Promise.reject(undefined);
     },
+    'transient-undef-card': () => {
+      transientCalls++;
+      if (transientCalls === 1) return Promise.reject(undefined);
+      defined.set('transient-undef-card', class {});
+      return Promise.resolve();
+    },
   });
-  const host = shell({ [brokenId]: brokenUrl, [healthyId]: healthyUrl });
+  const host = shell({
+    [brokenId]: brokenUrl,
+    [healthyId]: healthyUrl,
+    [transientId]: transientUrl,
+  });
   host.$meta!.c = [[[[0], [0]], healthyId, [0, 0], 4]];
   host.$meta!.p = ['open'];
-  host.addEventListener('lazyerror', event => { event.preventDefault(); });
+  const hostErrors: unknown[] = [];
+  host.addEventListener('lazyerror', event => {
+    hostErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  reported.length = 0;
 
   const c = binding(brokenId);
   host.$toggleCond(c, 0);
   serve(brokenId, brokenUrl);
   await assert.rejects(host.$whenRendered(), error => error === undefined);
+  assert.equal(calls, 1);
+  assert.deepEqual(hostErrors, [undefined]);
+  assert.deepEqual(reported, [undefined]);
 
-  // Close and reopen so the second identical `undefined` rejection marks `undefined` terminal.
+  // Close and reopen so the second identical `undefined` rejection promotes to terminal.
   c.meta = binding(brokenId, false).meta;
   host.$toggleCond(c, 0);
   c.meta = binding(brokenId, true).meta;
   host.$toggleCond(c, 0);
   await assert.rejects(host.$whenRendered(), error => error === undefined);
   assert.equal(calls, 2);
+  assert.deepEqual(hostErrors, [undefined], 'promoting identical primitive rejection does not re-dispatch lazyerror');
+  assert.deepEqual(reported, [undefined], 'promoting identical primitive rejection does not re-invoke reportError');
+
+  // Reopening a third and fourth time must not invoke the loader or re-report.
+  for (let i = 0; i < 2; i++) {
+    c.meta = binding(brokenId, false).meta;
+    host.$toggleCond(c, 0);
+    c.meta = binding(brokenId, true).meta;
+    host.$toggleCond(c, 0);
+    await assert.rejects(host.$whenRendered(), error => error === undefined);
+  }
+  assert.equal(calls, 2, 'cached primitive failure does not re-invoke loader');
+  assert.deepEqual(hostErrors, [undefined], 'cached primitive failure does not re-dispatch lazyerror on reopen');
+  assert.deepEqual(reported, [undefined], 'cached primitive failure does not re-invoke reportError on reopen');
+
+  // A second mounted owner still receives lazyerror once with the original `undefined` reason,
+  // while global uncanceled reportError remains deduplicated.
+  const secondHost = shell({ [brokenId]: brokenUrl });
+  const secondErrors: unknown[] = [];
+  secondHost.addEventListener('lazyerror', event => {
+    secondErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  const secondBinding = binding(brokenId);
+  secondHost.$toggleCond(secondBinding, 0);
+  await assert.rejects(secondHost.$whenRendered(), error => error === undefined);
+  assert.equal(calls, 2);
+  assert.deepEqual(secondErrors, [undefined], 'second owner receives lazyerror once with raw primitive reason');
+  assert.deepEqual(reported, [undefined], 'global reportError does not repeat for second owner');
+
+  secondBinding.meta = binding(brokenId, false).meta;
+  secondHost.$toggleCond(secondBinding, 0);
+  secondBinding.meta = binding(brokenId, true).meta;
+  secondHost.$toggleCond(secondBinding, 0);
+  await assert.rejects(secondHost.$whenRendered(), error => error === undefined);
+  assert.deepEqual(secondErrors, [undefined], 'second owner does not receive duplicate lazyerror on reopen');
+  assert.deepEqual(reported, [undefined]);
+
+  // Another script rejecting with `undefined` once remains transient and recovers on reopen.
+  const transientBinding = binding(transientId);
+  host.$toggleCond(transientBinding, 0);
+  serve(transientId, transientUrl);
+  await assert.rejects(host.$whenRendered(), error => error === undefined);
+  assert.equal(transientCalls, 1);
+  transientBinding.meta = binding(transientId, false).meta;
+  host.$toggleCond(transientBinding, 0);
+  transientBinding.meta = binding(transientId, true).meta;
+  host.$toggleCond(transientBinding, 0);
+  await host.$whenRendered();
+  assert.equal(transientCalls, 2);
+  assert.ok(defined.has('transient-undef-card'), 'unrelated tag rejecting once with undefined stays transient');
 
   // Speculative prefetch and activation for an unrelated pack must still fetch and install normally.
   requests.length = 0;

@@ -26,12 +26,13 @@ type LazyRegions = Readonly<Record<string, readonly string[]>>;
 type LazyScriptLoaders = Readonly<Record<string, LazyScriptLoader>>;
 
 type RegionScripts = readonly [tags: readonly string[], scripts: LazyScriptLoaders];
+/** `[error]` for a transient failure, `[error, rejectedPromise]` once terminal. */
+type ScriptFailure = [error: unknown, rejected?: Promise<void>];
 const loaders = new Map<string, RegionScripts>();
-/** Settled successes are removed; transient failures store `[error]` and terminal failures stay as their rejected promise. */
-const loads = new Map<string, Promise<void> | [unknown]>();
-/** Terminal (non-transient) lazy load failures across packs and scripts. */
-export const terminal = new Set<unknown>();
-export const noop = (): void => {};
+/** Settled successes are removed; failures store `[error]` (transient) or `[error, rejected]` (terminal). */
+const loads = new Map<string, Promise<void> | ScriptFailure>();
+/** Terminal (non-transient) object errors, script failure boxes, dead pack promises, and failed handles. */
+export const terminal = new WeakSet<object>();
 /** Development only: tags a region asked for, and tags already reported. */
 let requested: Set<string> | undefined;
 let warned: Set<string> | undefined;
@@ -44,16 +45,6 @@ export function failLazy(message: string, permanent?: boolean): never {
   throw error;
 }
 
-/**
- * Detect native ES module `import()` failures whose rejection is cached or
- * permanent for the document lifetime (browser module map rejections and parse
- * errors).
- */
-function isNativeImportError(error: unknown): boolean {
-  return error instanceof SyntaxError
-    || (error instanceof TypeError && error.message.includes('module'));
-}
-
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
   for (const region of Object.keys(regions)) {
@@ -64,30 +55,43 @@ export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): vo
   }
 }
 
-/** Load a region's custom elements; `undefined` when every one is already available. */
-export function loadScripts(region: string): Promise<unknown> | undefined {
+/**
+ * Load a region's custom elements; `undefined` when every one is already available.
+ * With `failure`, returns the stable failure box matching `failure.value` without
+ * starting new loads so primitive and object rejections deduplicate identically.
+ */
+export function loadScripts(
+  region: string,
+  failure?: { readonly value: unknown },
+): Promise<unknown> | undefined {
   const entry = loaders.get(region);
   if (!entry) return;
   let waits: Promise<unknown>[] | undefined;
   for (const tag of entry[0]) {
+    const cur = loads.get(tag);
+    const prev = Array.isArray(cur) ? cur : undefined;
+    if (failure) {
+      if (prev && prev[0] === failure.value) return prev as unknown as Promise<unknown>;
+      continue;
+    }
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
-    let loading = loads.get(tag);
-    if (loading === undefined && declared(tag)) continue;
-    if (!loading || Array.isArray(loading)) {
-      const prev = loading;
-      loading = startScript(tag, entry[1][tag]).then(
-        () => { loads.delete(tag); },
-        (error: unknown) => {
-          if (terminal.has(error) || isNativeImportError(error) || (prev && prev[0] === error)) {
-            terminal.add(error);
-          } else {
-            loads.set(tag, [error]);
-          }
-          throw error;
-        },
-      );
-      loading.catch(noop);
-      loads.set(tag, loading);
+    if (!cur && declared(tag)) continue;
+    let loading = prev ? prev[1] : cur as Promise<void> | undefined;
+    if (!loading) {
+      loads.set(tag, loading = startScript(tag, entry[1][tag]).catch((error: unknown) => {
+        const box: ScriptFailure = prev && prev[0] === error ? prev : [error];
+        if (
+          box === prev
+          || terminal.has(error as object)
+          || error instanceof SyntaxError
+          || (error instanceof TypeError && error.message.includes('module'))
+        ) {
+          box[1] = loading;
+          terminal.add(box);
+        }
+        loads.set(tag, box);
+        throw error;
+      }));
     }
     (waits ??= []).push(loading);
   }
@@ -105,6 +109,7 @@ async function startScript(tag: string, loader: LazyScriptLoader | undefined): P
       true,
     );
   }
+  loads.delete(tag);
 }
 
 function declared(tag: string): boolean {
