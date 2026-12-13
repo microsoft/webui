@@ -274,6 +274,24 @@ pub fn find_comment_end(bytes: &[u8], after_open: usize) -> usize {
     bytes.len()
 }
 
+/// Find the byte index immediately after `]]>` starting at `after_open`.
+#[inline]
+#[must_use]
+pub fn find_cdata_end(bytes: &[u8], after_open: usize) -> usize {
+    let mut cursor = after_open;
+    while cursor + 2 < bytes.len() {
+        let Some(rel) = memchr::memchr(b']', &bytes[cursor..bytes.len() - 2]) else {
+            break;
+        };
+        let pos = cursor + rel;
+        if bytes[pos + 1] == b']' && bytes[pos + 2] == b'>' {
+            return pos + 3;
+        }
+        cursor = pos + 1;
+    }
+    bytes.len()
+}
+
 /// Return true for HTML5 void elements that do not accept end tags.
 #[inline]
 #[must_use]
@@ -330,7 +348,8 @@ impl HtmlNamespace {
 /// `<svg>` or `<math>` elements.
 #[derive(Default)]
 pub struct ForeignNamespaceStack<'a> {
-    frames: Vec<(&'a str, HtmlNamespace)>,
+    /// Stack of `(tag_name, child_namespace, own_element_is_foreign)`.
+    frames: Vec<(&'a str, HtmlNamespace, bool)>,
 }
 
 impl<'a> ForeignNamespaceStack<'a> {
@@ -345,7 +364,7 @@ impl<'a> ForeignNamespaceStack<'a> {
     pub fn current(&self) -> HtmlNamespace {
         self.frames
             .last()
-            .map_or(HtmlNamespace::Html, |&(_, ns)| ns)
+            .map_or(HtmlNamespace::Html, |&(_, ns, _)| ns)
     }
 
     #[inline]
@@ -354,20 +373,31 @@ impl<'a> ForeignNamespaceStack<'a> {
         self.current().is_html_context()
     }
 
+    /// Return true when the current open element's own namespace is foreign
+    /// (SVG or MathML), including foreign HTML/MathML text integration points
+    /// such as `<svg><foreignObject>` and `<math><mtext>`.
+    #[inline]
+    #[must_use]
+    pub fn in_foreign_element(&self) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|&(_, _, own_foreign)| own_foreign)
+    }
+
     #[inline]
     pub fn enter_tag(&mut self, tag_name: &'a str, attrs: &str, self_closing: bool) {
         let current = self.current();
         if self_closing || (current.is_html_context() && is_void_element(tag_name)) {
             return;
         }
-        let next = match current {
+        let (next, own_foreign) = match current {
             HtmlNamespace::Html => {
                 if tag_name.eq_ignore_ascii_case("svg") {
-                    HtmlNamespace::Svg
+                    (HtmlNamespace::Svg, true)
                 } else if tag_name.eq_ignore_ascii_case("math") {
-                    HtmlNamespace::MathMl
+                    (HtmlNamespace::MathMl, true)
                 } else {
-                    HtmlNamespace::Html
+                    (HtmlNamespace::Html, false)
                 }
             }
             HtmlNamespace::Svg => {
@@ -375,9 +405,9 @@ impl<'a> ForeignNamespaceStack<'a> {
                     || tag_name.eq_ignore_ascii_case("desc")
                     || tag_name.eq_ignore_ascii_case("title")
                 {
-                    HtmlNamespace::Html
+                    (HtmlNamespace::Html, true)
                 } else {
-                    HtmlNamespace::Svg
+                    (HtmlNamespace::Svg, true)
                 }
             }
             HtmlNamespace::MathMl => {
@@ -387,33 +417,33 @@ impl<'a> ForeignNamespaceStack<'a> {
                     || tag_name.eq_ignore_ascii_case("ms")
                     || tag_name.eq_ignore_ascii_case("mtext")
                 {
-                    HtmlNamespace::MathMlTextIntegration
+                    (HtmlNamespace::MathMlTextIntegration, true)
                 } else if tag_name.eq_ignore_ascii_case("annotation-xml")
                     && is_html_annotation_xml(attrs)
                 {
-                    HtmlNamespace::Html
+                    (HtmlNamespace::Html, true)
                 } else {
-                    HtmlNamespace::MathMl
+                    (HtmlNamespace::MathMl, true)
                 }
             }
             HtmlNamespace::MathMlTextIntegration => {
                 if tag_name.eq_ignore_ascii_case("mglyph")
                     || tag_name.eq_ignore_ascii_case("malignmark")
                 {
-                    HtmlNamespace::MathMl
+                    (HtmlNamespace::MathMl, true)
                 } else if tag_name.eq_ignore_ascii_case("svg") {
-                    HtmlNamespace::Svg
+                    (HtmlNamespace::Svg, true)
                 } else if tag_name.eq_ignore_ascii_case("math") {
-                    HtmlNamespace::MathMl
+                    (HtmlNamespace::MathMl, true)
                 } else {
-                    HtmlNamespace::Html
+                    (HtmlNamespace::Html, false)
                 }
             }
         };
-        if self.frames.is_empty() && next == HtmlNamespace::Html {
+        if self.frames.is_empty() && !own_foreign && next == HtmlNamespace::Html {
             return;
         }
-        self.frames.push((tag_name, next));
+        self.frames.push((tag_name, next, own_foreign));
     }
 
     #[inline]
@@ -424,7 +454,7 @@ impl<'a> ForeignNamespaceStack<'a> {
         if let Some(pos) = self
             .frames
             .iter()
-            .rposition(|&(open, _)| open.eq_ignore_ascii_case(tag_name))
+            .rposition(|&(open, _, _)| open.eq_ignore_ascii_case(tag_name))
         {
             self.frames.truncate(pos);
         }
@@ -589,5 +619,55 @@ mod tests {
             .find(|a| a.name == "href")
             .and_then(|a| a.value);
         assert_eq!(href, Some("styles/theme/"));
+    }
+
+    #[test]
+    fn tracks_foreign_element_own_namespace_and_cdata_end() {
+        let cdata = "<![CDATA[a]]]><link>tail";
+        assert_eq!(&cdata[find_cdata_end(cdata.as_bytes(), 9)..], "<link>tail");
+        let unterminated = "<![CDATA[<link rel=\"preload\">";
+        assert_eq!(
+            find_cdata_end(unterminated.as_bytes(), 9),
+            unterminated.len()
+        );
+
+        let mut ns = ForeignNamespaceStack::new();
+        assert!(!ns.in_foreign_element());
+        ns.enter_tag("div", "", false);
+        assert!(!ns.in_foreign_element());
+        assert!(ns.is_html_context());
+
+        ns.enter_tag("svg", "", false);
+        assert!(ns.in_foreign_element());
+        assert!(!ns.is_html_context());
+
+        // SVG <foreignObject> is an SVG element (foreign own namespace) whose
+        // children parse as HTML.
+        ns.enter_tag("foreignObject", "", false);
+        assert!(ns.in_foreign_element());
+        assert!(ns.is_html_context());
+
+        // An HTML <div> inside <foreignObject> has HTML own namespace.
+        ns.enter_tag("div", "", false);
+        assert!(!ns.in_foreign_element());
+        assert!(ns.is_html_context());
+        ns.exit_tag("div");
+        assert!(ns.in_foreign_element());
+        assert!(ns.is_html_context());
+
+        ns.exit_tag("foreignObject");
+        ns.exit_tag("svg");
+        assert!(!ns.in_foreign_element());
+
+        ns.enter_tag("math", "", false);
+        ns.enter_tag("mtext", "", false);
+        assert!(ns.in_foreign_element());
+        assert!(ns.is_html_context());
+        ns.exit_tag("mtext");
+        ns.enter_tag("annotation-xml", r#"encoding="text/html""#, false);
+        assert!(ns.in_foreign_element());
+        assert!(ns.is_html_context());
+        ns.exit_tag("math");
+        assert!(!ns.in_foreign_element());
     }
 }

@@ -27,7 +27,7 @@
 use std::ops::Range;
 
 use webui_protocol::html_scan::{
-    find_comment_end, find_raw_text_close, is_raw_text_element, parse_html_tag,
+    find_cdata_end, find_comment_end, find_raw_text_close, is_raw_text_element, parse_html_tag,
     ForeignNamespaceStack, HtmlAttrs,
 };
 
@@ -176,6 +176,10 @@ pub(super) fn extract_hoisted_links(
 
         if rem.starts_with(b"<!--") {
             index = find_comment_end(bytes, index + 4);
+            continue;
+        }
+        if rem.starts_with(b"<![CDATA[") && namespaces.in_foreign_element() {
+            index = find_cdata_end(bytes, index + 9);
             continue;
         }
         if rem.starts_with(b"<!") || rem.starts_with(b"<?") {
@@ -581,5 +585,33 @@ mod tests {
             omitted.is_empty(),
             "literal <link rel=\"preload\"> inside <svg><foreignObject><textarea> must stay intact"
         );
+    }
+
+    #[test]
+    fn preserves_foreign_cdata_and_keeps_html_bogus_comment_first_gt() {
+        let foreign_html = concat!(
+            r#"<svg><![CDATA[a><link rel="preload" as="script" href="/in-svg.js">]]></svg>"#,
+            r#"<svg><foreignObject><![CDATA[b><link rel="preload" as="script" href="/in-fo.js">]]></foreignObject></svg>"#,
+            r#"<svg><foreignObject><div><![CDATA[c><link rel="preload" as="script" href="/in-fo-div.js">]]></div><![CDATA[d><link rel="preload" as="script" href="/after-fo-div.js">]]></foreignObject></svg>"#,
+            r#"<div><![CDATA[e><link rel="preload" as="script" href="/in-html.js">]]></div>"#,
+        );
+        let mut hoisted = String::new();
+        let mut omitted = Vec::new();
+        extract_hoisted_links(foreign_html, None, &mut hoisted, &mut omitted);
+        assert_eq!(
+            hoisted,
+            concat!(
+                r#"<link rel="preload" as="script" href="/in-fo-div.js">"#,
+                r#"<link rel="preload" as="script" href="/in-html.js">"#,
+            )
+        );
+        assert_eq!(omitted.len(), 2);
+
+        // Unterminated CDATA in foreign content runs to EOF without hoisting.
+        let unterminated =
+            r#"<svg><foreignObject><![CDATA[x><link rel="preload" as="script" href="/eof.js">"#;
+        extract_hoisted_links(unterminated, None, &mut hoisted, &mut omitted);
+        assert!(hoisted.is_empty());
+        assert!(omitted.is_empty());
     }
 }

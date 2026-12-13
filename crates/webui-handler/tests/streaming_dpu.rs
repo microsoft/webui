@@ -667,3 +667,66 @@ fn late_deferred_boundary_after_many_inline_commits_works_cleanly() {
     assert_eq!(session.deferred_count(), 0);
     assert!(session.advance().unwrap().done);
 }
+
+#[test]
+fn deferred_resume_preserves_foreign_cdata_and_hoists_after_html_bogus_cdata() {
+    let protocol = build_protocol(
+        &document(concat!(
+            r#"<boundary name="foreign">{{{foreignRaw}}}</boundary>"#,
+            r#"<boundary name="html">{{{htmlRaw}}}</boundary>"#,
+        )),
+        &[],
+        ParserOptions::default(),
+    );
+
+    let mut session = new_session(protocol, None);
+    let s0 = session.start(&test_json!({})).unwrap();
+    let b0 = s0.boundary.expect("foreign boundary");
+    let s1 = session.advance().unwrap();
+    let b1 = s1.boundary.expect("html boundary");
+    let s2 = session.advance().unwrap();
+    assert!(!s2.done && s2.boundary.is_none());
+
+    // Foreign CDATA directly inside <svg><foreignObject> must stay verbatim
+    // inside <template for="wb0"> without hoisting or removing its text.
+    let foreign_payload = r#"<svg><foreignObject><![CDATA[keep><link rel="preload" as="script" href="/foreign-cdata.js">]]></foreignObject></svg>"#;
+    let p0 = session
+        .resume(
+            b0.instance_id,
+            &test_json!({ "foreignRaw": foreign_payload }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let p0_html = utf8(&p0.bytes);
+    assert!(
+        p0_html.starts_with(r#"<template for="wb0">"#),
+        "foreign CDATA must not hoist links ahead of <template>: {p0_html}"
+    );
+    assert!(
+        p0_html.contains(foreign_payload),
+        "foreign CDATA bytes must stay intact inside deferred patch: {p0_html}"
+    );
+
+    // True HTML treats `<![CDATA[...>` as a bogus comment ending at the first
+    // `>`, so a following `<link rel="preload">` is hoisted before `<template>`.
+    let html_payload = r#"<div><![CDATA[bogus><link rel="preload" as="script" href="/html-after-bogus.js">]]></div>"#;
+    let p1 = session
+        .resume(
+            b1.instance_id,
+            &test_json!({ "htmlRaw": html_payload }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let p1_html = utf8(&p1.bytes);
+    let hoisted_tag = r#"<link rel="preload" as="script" href="/html-after-bogus.js">"#;
+    assert!(
+        p1_html.starts_with(&format!(r#"{hoisted_tag}<template for="wb1">"#)),
+        "HTML bogus-comment CDATA must hoist following preload link ahead of <template>: {p1_html}"
+    );
+    assert!(
+        p1_html.contains(r#"<div><![CDATA[bogus>]]></div>"#),
+        "hoisted link should be moved out of deferred template body: {p1_html}"
+    );
+
+    assert!(session.advance().unwrap().done);
+}
