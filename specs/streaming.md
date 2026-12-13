@@ -134,43 +134,50 @@ writes:
    `body_end`).
 3. **Scriptless pure-HTML patch** (`BoundaryMode::Final` with zero WebUI
    component hosts and no virtual SSR seeds):
-   `<template for="wb{id}">...HTML...</template>`, omitting `<!--wb:{id}-->`,
+   `<template for="wb{id}">...HTML...</template>\n`, omitting `<!--wb:{id}-->`,
    `<!--/wb:{id}-->`, `<script data-webui-boundary>`, and `<webui-hydrate>`
-   entirely (and not consuming a `recordSequence`).
+   entirely (and not consuming a `recordSequence`). Both interactive and
+   scriptless deferred patches terminate with `</template>\n` so non-DPU HTML
+   parsers immediately append a following sibling text node when `</template>`
+   closes.
 
 In Chrome/Edge 150+ (`'htmlFor' in HTMLTemplateElement.prototype`), the browser
 patches `<template for="wb{id}">` natively in the HTML parser with zero JS
 fallback bytes loaded, zero allocations, and zero `MutationObserver`s. For
 pure-HTML scriptless out-of-order pages, browsers supporting native DPU require
 0 B of JavaScript and non-DPU browsers can conditionally import the standalone
-`@microsoft/webui-framework/dpu-fallback.js` leaf module. For interactive
-streaming, applications can compose `startStreaming(options?)` from
-`@microsoft/webui-framework/streaming/runtime.js` (opting into
-`streaming/spans.js`, `streaming/styles.js`, and `streaming/static-hosts.js`
-independently) or import the batteries-included `@microsoft/webui-framework/streaming.js`
-facade. In browsers without native `<template for>` (Firefox, Safari), the
-coordinator defines `<webui-hydrate>` immediately so in-order streams hydrate
-with zero extra network fetches or fallback dependency. A lightweight body
-watcher lazily imports `streaming-dpu-fallback.js` only when a deferred
-`<template for="wb...">` patch arrives, temporarily pausing queue draining
-(and deferring `DOMContentLoaded` truncation checks) until the fallback loads,
-adopts pending templates, and reorders any unconsumed sentinels by wire
-`recordSequence`. Once loaded, the fallback indexes
-`<!--?marker name="wb...">` / `<!--?start name="wb...">` / `<!--?end-->`
-bogus comments lazily in a single `TreeWalker` pass, waits for each interactive
-template's trailing `<webui-hydrate>` sentinel (and for closing `</template>`
-on scriptless patches containing `<script>` or `<template>`) before adopting,
-attaches Declarative Shadow DOM (forwarding `shadowrootreferencetarget`) and
-revives scripts inside the adopted fragment, drains pending observer records
-ahead of subsequent top-level sentinels, and disconnects cleanly on terminal or
-halt. When `streaming.js` finishes loading after out-of-order patches have
-already landed in the DOM, the initial synchronous upgrade batch is sorted by
-wire `recordSequence` before draining so `stateRef` deltas resolve strictly in
-wire order. Checkpoints attach to compiler-owned range markers in the parsed
-DOM, not selectors or document-wide searches. State updates and terminal have
-no range markers. A completed span can activate eligible children before its
-enclosing component has finished, without relaxing the usual parent hydration
-barrier for unrelated roots.
+`@microsoft/webui-framework/dpu-fallback.js` leaf module (~1.4 KB brotli). For
+interactive streaming, applications start the coordinator with pure-ESM
+`startStreaming(options?)` from `@microsoft/webui-framework/streaming.js`
+(opting into `streaming/spans.js`, `streaming/styles.js`, and
+`streaming/static-hosts.js` independently). In browsers without native
+`<template for>` (Firefox, Safari), the coordinator defines `<webui-hydrate>`
+immediately so in-order streams hydrate with zero extra network fetches or
+fallback dependency. A lightweight body watcher lazily imports
+`streaming-dpu-fallback.js` only when a deferred `<template for="wb...">` patch
+arrives, temporarily pausing queue draining (and deferring `DOMContentLoaded`
+truncation checks) until the fallback loads, adopts pending templates, and
+reorders any unconsumed sentinels by wire `recordSequence`. Once loaded, the
+fallback indexes `<!--?marker name="wb...">` / `<!--?start name="wb...">` /
+`<!--?end-->` bogus comments lazily in a single `TreeWalker` pass and operates
+with O(1) `MutationObserver` instances across the whole document (one `body`
+observer plus at most one reused tail observer for a split interactive
+`<template>`): interactive templates adopt once their trailing `<webui-hydrate>`
+or closing `</template>\n` arrives, while scriptless templates always wait for
+closing `</template>\n` (or `DOMContentLoaded` / terminal flush) before running
+`prepareFragment` so network chunk splits mid-element or mid-Declarative-Shadow-DOM
+never detach an open parser node. It attaches Declarative Shadow DOM (forwarding
+`shadowrootreferencetarget`) and revives scripts inside the adopted fragment,
+drains pending observer records ahead of subsequent top-level sentinels, and
+disconnects cleanly on terminal or halt. When `streaming.js` finishes loading
+after out-of-order patches have already landed in the DOM, the initial
+synchronous upgrade batch is sorted by wire `recordSequence` in O(N) before
+draining so `stateRef` deltas resolve strictly in wire order. Checkpoints attach
+to compiler-owned range markers in the parsed DOM, not selectors or
+document-wide searches. State updates and terminal have no range markers. A
+completed span can activate eligible children before its enclosing component has
+finished, without relaxing the usual parent hydration barrier for unrelated
+roots.
 
 Each checkpoint carries the boundary-local state and the additive template,
 inventory, style, and route information required after earlier records.

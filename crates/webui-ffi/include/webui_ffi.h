@@ -40,20 +40,85 @@ typedef struct webui_render_options_t {
 typedef void webui_streaming_session_t;
 
 /**
- * Opaque owned result from one streaming start, resume, or advance call.
+ * C-safe boundary key discriminator returned in [`webui_streaming_step_view_t`].
  */
-typedef void webui_streaming_step_t;
+typedef uint32_t webui_boundary_key_type_t;
+
+/**
+ * Flat C-compatible view of one streaming session step.
+ *
+ * All borrowed pointers (`bytes`, `boundary_owner`, `boundary_name`,
+ * `boundary_key_string`) are NOT NUL-terminated and point directly into the
+ * owning session's reusable buffers; they remain valid until the next call on
+ * the same [`webui_streaming_session_t`] or [`webui_streaming_session_destroy`].
+ */
+typedef struct webui_streaming_step_view_t {
+  /**
+   * Borrowed HTML chunk bytes written by this step, or `NULL` when empty.
+   */
+  const uint8_t *bytes;
+  /**
+   * Exact byte length of `bytes`.
+   */
+  uintptr_t bytes_len;
+  /**
+   * Borrowed UTF-8 owner template ID when `has_boundary` is true, else `NULL`.
+   */
+  const char *boundary_owner;
+  /**
+   * Exact byte length of `boundary_owner`.
+   */
+  uintptr_t boundary_owner_len;
+  /**
+   * Borrowed UTF-8 authored boundary name when `has_boundary` is true, else `NULL`.
+   */
+  const char *boundary_name;
+  /**
+   * Exact byte length of `boundary_name`.
+   */
+  uintptr_t boundary_name_len;
+  /**
+   * Borrowed UTF-8 string key when `boundary_key_type == WEBUI_BOUNDARY_KEY_STRING`, else `NULL`.
+   */
+  const char *boundary_key_string;
+  /**
+   * Exact byte length of `boundary_key_string`.
+   */
+  uintptr_t boundary_key_string_len;
+  /**
+   * Finite numeric key when `boundary_key_type == WEBUI_BOUNDARY_KEY_NUMBER`, else `0.0`.
+   */
+  double boundary_key_number;
+  /**
+   * Response-local occurrence ID passed to `resume`, `resume_current`, and `update`.
+   */
+  uint32_t boundary_instance_id;
+  /**
+   * Build-local declaration ID.
+   */
+  uint32_t boundary_declaration_id;
+  /**
+   * Key discriminator (`WEBUI_BOUNDARY_KEY_*`).
+   */
+  webui_boundary_key_type_t boundary_key_type;
+  /**
+   * True once the document tail and terminal record have been emitted.
+   */
+  bool done;
+  /**
+   * True when this step stopped at a pending `<boundary>` occurrence.
+   */
+  bool has_boundary;
+  /**
+   * True when the pending boundary may be deferred out of order via `advance`.
+   */
+  bool boundary_deferrable;
+} webui_streaming_step_view_t;
 
 /**
  * C-safe boundary mode value accepted by [`webui_streaming_session_resume`].
  */
 typedef uint32_t webui_boundary_mode_t;
-
-/**
- * C-safe boundary key discriminator returned by
- * [`webui_streaming_step_boundary_key_type`].
- */
-typedef uint32_t webui_boundary_key_type_t;
 
 /**
  * Commit the boundary once and release its boundary-local roots.
@@ -353,53 +418,59 @@ void webui_streaming_session_destroy(webui_streaming_session_t *session_ptr);
 /**
  * Render until the first runtime boundary occurrence or terminal completion.
  *
- * The returned owned step must be released with
- * [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
- * available through [`webui_last_error`].
+ * On success, populates `out_step` with borrowed pointers valid until the next
+ * call on `session_ptr` or [`webui_streaming_session_destroy`] and returns
+ * `true`. Returns `false` on error with details in [`webui_last_error`].
  *
  * # Safety
  *
  * * `session_ptr` must be a live session handle with no concurrent operation.
  * * `state_json` must be non-null, null-terminated UTF-8 and remain readable
  *   for this call.
+ * * `out_step` must be non-null and writable.
  */
-webui_streaming_step_t *webui_streaming_session_start(webui_streaming_session_t *session_ptr,
-                                                      const char *state_json);
+bool webui_streaming_session_start(webui_streaming_session_t *session_ptr,
+                                   const char *state_json,
+                                   struct webui_streaming_step_view_t *out_step);
 
 /**
- * Commit the pending occurrence through its checkpoint and stop.
+ * Commit the pending or deferred occurrence through its checkpoint and stop.
  *
  * `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
- * [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. The returned owned step must be released
- * with [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
- * available through [`webui_last_error`].
+ * [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. On success, populates `out_step` with
+ * borrowed pointers valid until the next call on `session_ptr` or
+ * [`webui_streaming_session_destroy`] and returns `true`.
  *
  * # Safety
  *
  * * `session_ptr` must be a live session handle with no concurrent operation.
  * * `state_json` must be non-null, null-terminated UTF-8 and remain readable
  *   for this call.
+ * * `out_step` must be non-null and writable.
  */
-webui_streaming_step_t *webui_streaming_session_resume(webui_streaming_session_t *session_ptr,
-                                                       uint32_t instance_id,
-                                                       const char *state_json,
-                                                       webui_boundary_mode_t mode);
+bool webui_streaming_session_resume(webui_streaming_session_t *session_ptr,
+                                    uint32_t instance_id,
+                                    const char *state_json,
+                                    webui_boundary_mode_t mode,
+                                    struct webui_streaming_step_view_t *out_step);
 
 /**
  * Commit the pending or deferred occurrence against the session's retained state.
  *
  * `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
- * [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. The returned owned step must be released
- * with [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
- * available through [`webui_last_error`].
+ * [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. On success, populates `out_step` with
+ * borrowed pointers valid until the next call on `session_ptr` or
+ * [`webui_streaming_session_destroy`] and returns `true`.
  *
  * # Safety
  *
- * `session_ptr` must be a live session handle with no concurrent operation.
+ * * `session_ptr` must be a live session handle with no concurrent operation.
+ * * `out_step` must be non-null and writable.
  */
-webui_streaming_step_t *webui_streaming_session_resume_current(webui_streaming_session_t *session_ptr,
-                                                               uint32_t instance_id,
-                                                               webui_boundary_mode_t mode);
+bool webui_streaming_session_resume_current(webui_streaming_session_t *session_ptr,
+                                            uint32_t instance_id,
+                                            webui_boundary_mode_t mode,
+                                            struct webui_streaming_step_view_t *out_step);
 
 /**
  * Return the number of deferred boundary occurrences still awaiting resume.
@@ -416,206 +487,39 @@ uintptr_t webui_streaming_session_deferred_count(const webui_streaming_session_t
  * Advance past a committed boundary, defer a pending boundary out of order,
  * or emit the terminal record once all deferred boundaries have resumed.
  *
- * The returned owned step follows the same ownership rules as start and resume
- * and must be released with [`webui_streaming_step_destroy`]. A `NULL` return
- * indicates an error available through [`webui_last_error`].
+ * On success, populates `out_step` with borrowed pointers valid until the next
+ * call on `session_ptr` or [`webui_streaming_session_destroy`] and returns
+ * `true`.
  *
  * # Safety
  *
- * `session_ptr` must be a live session handle with no concurrent operation.
+ * * `session_ptr` must be a live session handle with no concurrent operation.
+ * * `out_step` must be non-null and writable.
  */
-webui_streaming_step_t *webui_streaming_session_advance(webui_streaming_session_t *session_ptr);
+bool webui_streaming_session_advance(webui_streaming_session_t *session_ptr,
+                                     struct webui_streaming_step_view_t *out_step);
 
 /**
  * Emit a projected state patch for a committed updatable occurrence.
  *
- * Returns allocated bytes that must be freed with [`webui_free`]. On success,
- * `out_len` receives the authoritative byte length excluding the allocation's
- * trailing NUL. On failure, `NULL` is returned and `out_len` is untouched.
- * Call [`webui_last_error`] for details.
+ * On success, writes borrowed patch bytes and their exact length into
+ * `out_bytes` and `out_len` (valid until the next call on `session_ptr` or
+ * [`webui_streaming_session_destroy`]) and returns `true`. The caller must
+ * NOT pass `*out_bytes` to [`webui_free`]. On failure, returns `false` and
+ * leaves `out_bytes`/`out_len` untouched; call [`webui_last_error`] for details.
  *
  * # Safety
  *
  * * `session_ptr` must be a live session handle with no concurrent operation.
  * * `patch_json` must be non-null, null-terminated UTF-8 and remain readable
  *   for this call.
- * * `out_len` must be non-null and writable.
+ * * `out_bytes` and `out_len` must be non-null and writable.
  */
-char *webui_streaming_session_update(webui_streaming_session_t *session_ptr,
-                                     uint32_t instance_id,
-                                     const char *patch_json,
-                                     uintptr_t *out_len);
-
-/**
- * Release an owned streaming step.
- *
- * Destroying a step invalidates its byte pointer and all descriptor string
- * pointers previously returned by step accessors.
- *
- * # Safety
- *
- * `step_ptr` must be a pointer returned by
- * [`webui_streaming_session_start`], [`webui_streaming_session_resume`], or
- * [`webui_streaming_session_advance`], or `NULL` for a no-op. A non-null
- * pointer must not be used after this call.
- */
-void webui_streaming_step_destroy(webui_streaming_step_t *step_ptr);
-
-/**
- * Borrow the bytes produced by this step and write their length to `out_len`.
- *
- * The returned pointer is borrowed from `step_ptr`, is not NUL-terminated,
- * and remains valid only until [`webui_streaming_step_destroy`]. It may be
- * read for exactly `out_len` bytes. Returns `NULL` on error.
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_len` must be non-null and writable.
- */
-const uint8_t *webui_streaming_step_bytes(const webui_streaming_step_t *step_ptr,
-                                          uintptr_t *out_len);
-
-/**
- * Observe whether this step emitted the terminal record.
- *
- * A valid non-terminal step returns `false` with no last error. A null handle
- * returns `false` and sets [`webui_last_error`].
- *
- * # Safety
- *
- * `step_ptr` must be a live step handle with no concurrent destroy.
- */
-bool webui_streaming_step_done(const webui_streaming_step_t *step_ptr);
-
-/**
- * Observe whether this step carries a pending boundary descriptor.
- *
- * A valid boundary-free step returns `false` with no last error. A null handle
- * returns `false` and sets [`webui_last_error`].
- *
- * # Safety
- *
- * `step_ptr` must be a live step handle with no concurrent destroy.
- */
-bool webui_streaming_step_has_boundary(const webui_streaming_step_t *step_ptr);
-
-/**
- * Read the pending boundary's response-local instance ID.
- *
- * Returns `false` and leaves `out_instance_id` untouched when the step has no
- * boundary or an argument is invalid.
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_instance_id` must be non-null and writable.
- */
-bool webui_streaming_step_boundary_instance_id(const webui_streaming_step_t *step_ptr,
-                                               uint32_t *out_instance_id);
-
-/**
- * Read the pending boundary's stable compiler declaration ID.
- *
- * Returns `false` and leaves `out_declaration_id` untouched when the step has
- * no boundary or an argument is invalid.
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_declaration_id` must be non-null and writable.
- */
-bool webui_streaming_step_boundary_declaration_id(const webui_streaming_step_t *step_ptr,
-                                                  uint32_t *out_declaration_id);
-
-/**
- * Read whether the pending boundary may be deferred out of order via `advance`.
- *
- * Returns `false` and leaves `out_deferrable` untouched when the step has no
- * boundary or an argument is invalid.
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_deferrable` must be non-null and writable.
- */
-bool webui_streaming_step_boundary_deferrable(const webui_streaming_step_t *step_ptr,
-                                              bool *out_deferrable);
-
-/**
- * Borrow the pending boundary owner's UTF-8 bytes.
- *
- * The returned string pointer is not NUL-terminated. It is borrowed from the
- * step and remains valid only until [`webui_streaming_step_destroy`]. Read it
- * for exactly the byte length written to `out_len`. Returns `NULL` on error.
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_len` must be non-null and writable.
- */
-const char *webui_streaming_step_boundary_owner(const webui_streaming_step_t *step_ptr,
-                                                uintptr_t *out_len);
-
-/**
- * Borrow the pending boundary name's UTF-8 bytes.
- *
- * The returned string pointer is not NUL-terminated. It is borrowed from the
- * step and remains valid only until [`webui_streaming_step_destroy`]. Read it
- * for exactly the byte length written to `out_len`. Returns `NULL` on error.
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_len` must be non-null and writable.
- */
-const char *webui_streaming_step_boundary_name(const webui_streaming_step_t *step_ptr,
-                                               uintptr_t *out_len);
-
-/**
- * Read the pending boundary key discriminator.
- *
- * On success, writes exactly one of [`WEBUI_BOUNDARY_KEY_NONE`],
- * [`WEBUI_BOUNDARY_KEY_STRING`], or [`WEBUI_BOUNDARY_KEY_NUMBER`]. Returns
- * `false` and leaves `out_key_type` untouched on error.
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_key_type` must be non-null and writable.
- */
-bool webui_streaming_step_boundary_key_type(const webui_streaming_step_t *step_ptr,
-                                            webui_boundary_key_type_t *out_key_type);
-
-/**
- * Borrow the pending boundary's string key as UTF-8 bytes.
- *
- * The returned string pointer is not NUL-terminated. It is borrowed from the
- * step and remains valid only until [`webui_streaming_step_destroy`]. Read it
- * for exactly the byte length written to `out_len`. A non-string key returns
- * `NULL`, leaves `out_len` untouched, and sets [`webui_last_error`].
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_len` must be non-null and writable.
- */
-const char *webui_streaming_step_boundary_key_string(const webui_streaming_step_t *step_ptr,
-                                                     uintptr_t *out_len);
-
-/**
- * Read the pending boundary's numeric key.
- *
- * Returns `false`, leaves `out_value` untouched, and sets
- * [`webui_last_error`] when the key is absent or is a string.
- *
- * # Safety
- *
- * * `step_ptr` must be a live step handle with no concurrent destroy.
- * * `out_value` must be non-null and writable.
- */
-bool webui_streaming_step_boundary_key_number(const webui_streaming_step_t *step_ptr,
-                                              double *out_value);
+bool webui_streaming_session_update(webui_streaming_session_t *session_ptr,
+                                    uint32_t instance_id,
+                                    const char *patch_json,
+                                    const uint8_t **out_bytes,
+                                    uintptr_t *out_len);
 
 #ifdef __cplusplus
 }  // extern "C"

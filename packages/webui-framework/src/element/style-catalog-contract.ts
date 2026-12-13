@@ -20,15 +20,19 @@ export type StyleCatalogBridge = readonly [
 ];
 
 export let styleCatalogBridge: StyleCatalogBridge | undefined;
-export let pendingCatalogStyles: Array<readonly [unknown, Document | undefined]> | undefined;
 
-export function installStyleCatalogBridge(next: StyleCatalogBridge): void {
+export const pendingCatalogStyles = new WeakMap<Document, unknown[]>();
+
+export function installStyleCatalogBridge(
+  next: StyleCatalogBridge,
+  doc: Document | undefined = globalThis.document,
+): void {
   if (styleCatalogBridge === next) return;
   styleCatalogBridge = next;
-  const queued = pendingCatalogStyles;
+  const queued = doc && pendingCatalogStyles.get(doc);
   if (!queued) return;
-  pendingCatalogStyles = undefined;
-  for (let i = 0; i < queued.length; i++) next[3](queued[i][0], queued[i][1]);
+  pendingCatalogStyles.delete(doc);
+  for (let i = 0; i < queued.length; i++) next[3](queued[i], doc);
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -43,13 +47,16 @@ const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).
 
 export function queueCatalogStyles(
   value: unknown,
-  document: Document | undefined = globalThis.document,
+  doc: Document | undefined = globalThis.document,
 ): void {
   if (
-    isPlainObject(value) && value.version === 1 && isStyleCatalogStrategy(value.strategy)
-    && isEmptyObj(value.resources) && isEmptyObj(value.closures)
+    !doc ||
+    (isPlainObject(value) && value.version === 1 && isStyleCatalogStrategy(value.strategy)
+      && isEmptyObj(value.resources) && isEmptyObj(value.closures))
   ) {
     return;
   }
-  (pendingCatalogStyles ??= []).push([value, document]);
+  let list = pendingCatalogStyles.get(doc);
+  if (!list) pendingCatalogStyles.set(doc, (list = []));
+  list.push(value);
 }

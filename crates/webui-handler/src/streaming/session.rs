@@ -409,17 +409,7 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
     }
 }
 
-pub(crate) struct SessionCore {
-    pub(crate) vm: ContinuationVm,
-    state_plan: Arc<ContinuationStatePlan>,
-    route_callback: bool,
-    frozen_state: SessionState,
-    started: bool,
-    pub(crate) done: bool,
-    failed: bool,
-    /// True between a committed occurrence and the `advance` that writes the
-    /// parent bytes following it.
-    awaiting_advance: bool,
+struct PersistentRenderState {
     local_vars: crate::ScopeMap,
     component_attrs: crate::ScopeMap,
     route_base: Option<String>,
@@ -436,11 +426,51 @@ pub(crate) struct SessionCore {
     route_chain: Option<Vec<crate::route_handler::RouteChainEntry>>,
     route_document_style_targets: Vec<bool>,
     reachable_components: Option<Vec<String>>,
-    streaming: Option<StreamingProgress>,
     json_scratch: Vec<u8>,
-    deferred_scratch: Option<Box<DeferredScratch>>,
     scope_pool: Vec<crate::ScopeMap>,
     virtual_ssr: crate::virtual_ssr::VirtualSsrState,
+}
+
+impl PersistentRenderState {
+    fn new(plugin: Option<Box<dyn HandlerPlugin>>) -> Self {
+        Self {
+            local_vars: crate::ScopeMap::default(),
+            component_attrs: crate::ScopeMap::default(),
+            route_base: None,
+            rendered_components: HashSet::new(),
+            document_style_resources: HashSet::new(),
+            shadow_style_roots: Vec::new(),
+            plugin,
+            route_children: Cow::Owned(Vec::new()),
+            head_end_emitted: false,
+            body_start_emitted: false,
+            component_asset_styles_emitted: false,
+            body_end_emitted: false,
+            route_chain_index: 0,
+            route_chain: None,
+            route_document_style_targets: Vec::new(),
+            reachable_components: None,
+            json_scratch: Vec::new(),
+            scope_pool: Vec::new(),
+            virtual_ssr: crate::virtual_ssr::VirtualSsrState::default(),
+        }
+    }
+}
+
+pub(crate) struct SessionCore {
+    pub(crate) vm: ContinuationVm,
+    state_plan: Arc<ContinuationStatePlan>,
+    route_callback: bool,
+    frozen_state: SessionState,
+    started: bool,
+    pub(crate) done: bool,
+    failed: bool,
+    /// True between a committed occurrence and the `advance` that writes the
+    /// parent bytes following it.
+    awaiting_advance: bool,
+    render: PersistentRenderState,
+    streaming: StreamingProgress,
+    deferred_scratch: Option<Box<DeferredScratch>>,
 }
 
 #[derive(Default)]
@@ -472,31 +502,13 @@ impl SessionCore {
             done: false,
             failed: false,
             awaiting_advance: false,
-            local_vars: crate::ScopeMap::default(),
-            component_attrs: crate::ScopeMap::default(),
-            route_base: None,
-            rendered_components: HashSet::new(),
-            document_style_resources: HashSet::new(),
-            shadow_style_roots: Vec::new(),
-            plugin: handler.plugin_factory.map(|factory| factory()),
-            route_children: Cow::Owned(Vec::new()),
-            head_end_emitted: false,
-            body_start_emitted: false,
-            component_asset_styles_emitted: false,
-            body_end_emitted: false,
-            route_chain_index: 0,
-            route_chain: None,
-            route_document_style_targets: Vec::new(),
-            reachable_components: None,
-            streaming: Some(StreamingProgress::new(
+            render: PersistentRenderState::new(handler.plugin_factory.map(|factory| factory())),
+            streaming: StreamingProgress::new(
                 protocol.component_index().len(),
                 protocol.style_resource_index().len(),
                 protocol.check_streaming_root_openings(),
-            )),
-            json_scratch: Vec::new(),
+            ),
             deferred_scratch: None,
-            scope_pool: Vec::new(),
-            virtual_ssr: crate::virtual_ssr::VirtualSsrState::default(),
         })
     }
 
@@ -515,6 +527,7 @@ impl SessionCore {
         if self.state_plan.has_route_host
             && !self.state_plan.events.is_empty()
             && self
+                .render
                 .plugin
                 .as_ref()
                 .is_some_and(|p| p.reads_route_component_state())
@@ -528,12 +541,9 @@ impl SessionCore {
                 call.protocol.route_index(),
             );
             self.route_callback = !routes.entries.is_empty() || routes.matched_inline_content;
-            self.route_chain = Some(routes.entries);
-            self.route_document_style_targets = routes.document_style_targets;
+            self.render.route_chain = Some(routes.entries);
+            self.render.route_document_style_targets = routes.document_style_targets;
         }
-        // The snapshot is moved into each render context and back, so protocols
-        // requiring full projection pay for at most one response-local clone on
-        // JSON inputs and zero clones on immutable tapes.
         self.frozen_state
             .init(state, &self.state_plan, self.route_callback)?;
         self.started = true;
@@ -547,19 +557,7 @@ impl SessionCore {
         state: SessionStateInput<'_>,
         mode: BoundaryMode,
     ) -> Result<StreamStatus> {
-        self.require_resumable()?;
-        let kind = self.vm.validate_resume(instance_id)?;
-        self.vm.validate_resume_mode(mode)?;
-        let changed = self
-            .frozen_state
-            .overlay(state, &self.state_plan, self.route_callback)?;
-        self.record_state_change(changed)?;
-        match kind {
-            ResumeKind::Inline => {
-                self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
-            }
-            ResumeKind::Deferred => self.run_deferred_resume(call, instance_id, mode),
-        }
+        self.resume_inner(call, instance_id, Some(state), mode)
     }
 
     #[cfg(feature = "streaming-tape")]
@@ -573,9 +571,25 @@ impl SessionCore {
         instance_id: BoundaryInstanceId,
         mode: BoundaryMode,
     ) -> Result<StreamStatus> {
+        self.resume_inner(call, instance_id, None, mode)
+    }
+
+    fn resume_inner(
+        &mut self,
+        call: SessionCall<'_, '_>,
+        instance_id: BoundaryInstanceId,
+        state: Option<SessionStateInput<'_>>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
         self.require_resumable()?;
         let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
+        if let Some(state) = state {
+            let changed =
+                self.frozen_state
+                    .overlay(state, &self.state_plan, self.route_callback)?;
+            self.record_state_change(changed)?;
+        }
         match kind {
             ResumeKind::Inline => {
                 self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
@@ -598,7 +612,16 @@ impl SessionCore {
         }
         if self.vm.has_pending() {
             self.vm.validate_defer()?;
-            return self.run_defer_step(call);
+            let handler = call.handler;
+            let protocol = call.protocol;
+            return self.execute_step(call, false, |vm, context| {
+                vm.defer_pending(handler, protocol, context)?;
+                let status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+                if !status.done {
+                    context.writer.stream_flush()?;
+                }
+                Ok(status)
+            });
         }
         if self.vm.is_at_body_end() {
             let remaining = self.vm.deferred_count();
@@ -651,7 +674,7 @@ impl SessionCore {
             },
         );
         match result {
-            Ok(()) if !self.shadow_style_roots.is_empty() => {
+            Ok(()) if !self.render.shadow_style_roots.is_empty() => {
                 self.failed = true;
                 self.frozen_state = SessionState::empty();
                 Err(HandlerError::Invariant(
@@ -713,73 +736,37 @@ impl SessionCore {
         goal: StepGoal,
         resume: Option<(BoundaryInstanceId, BoundaryMode)>,
     ) -> Result<StreamStatus> {
-        let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
         let handler = call.handler;
         let protocol = call.protocol;
-        let result = {
-            let view = state.view();
-            self.with_context(
-                call,
-                view.as_state_ref(),
-                view.as_json_value(),
-                |vm, context| {
-                    if let Some((instance_id, mode)) = resume {
-                        vm.begin_resume(instance_id, mode, context)?;
-                    }
-                    let status = vm.advance(goal, handler, protocol, context)?;
-                    if !status.done {
-                        context.writer.stream_flush()?;
-                    }
-                    Ok(status)
-                },
-            )
-        };
-        match result {
-            Ok(status) => {
-                if status.done && !self.shadow_style_roots.is_empty() {
-                    self.failed = true;
-                    return Err(HandlerError::Invariant(
-                        "a Shadow CSS tree escaped its component instance".to_string(),
-                    ));
-                }
-                if !status.done {
-                    self.frozen_state = state;
-                }
-                self.done = status.done;
-                self.awaiting_advance = goal == StepGoal::CommitBoundary && !status.done;
-                Ok(status)
+        self.execute_step(call, goal == StepGoal::CommitBoundary, |vm, context| {
+            if let Some((instance_id, mode)) = resume {
+                vm.begin_resume(instance_id, mode, context)?;
             }
-            Err(error) => {
-                self.failed = true;
-                Err(error)
+            let status = vm.advance(goal, handler, protocol, context)?;
+            if !status.done {
+                context.writer.stream_flush()?;
             }
-        }
+            Ok(status)
+        })
     }
 
-    #[inline(never)]
-    fn run_defer_step(&mut self, call: SessionCall<'_, '_>) -> Result<StreamStatus> {
+    fn execute_step<'data>(
+        &mut self,
+        call: SessionCall<'_, 'data>,
+        awaiting_advance_on_open: bool,
+        operation: impl for<'state, 'output> FnOnce(
+            &mut ContinuationVm,
+            &mut WebUIProcessContext<'data, 'state, 'output>,
+        ) -> Result<StreamStatus>,
+    ) -> Result<StreamStatus> {
         let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
-        let handler = call.handler;
-        let protocol = call.protocol;
         let result = {
             let view = state.view();
-            self.with_context(
-                call,
-                view.as_state_ref(),
-                view.as_json_value(),
-                |vm, context| {
-                    vm.defer_pending(handler, protocol, context)?;
-                    let status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-                    if !status.done {
-                        context.writer.stream_flush()?;
-                    }
-                    Ok(status)
-                },
-            )
+            self.with_context(call, view.as_state_ref(), view.as_json_value(), operation)
         };
         match result {
             Ok(status) => {
-                if status.done && !self.shadow_style_roots.is_empty() {
+                if status.done && !self.render.shadow_style_roots.is_empty() {
                     self.failed = true;
                     return Err(HandlerError::Invariant(
                         "a Shadow CSS tree escaped its component instance".to_string(),
@@ -789,7 +776,7 @@ impl SessionCore {
                     self.frozen_state = state;
                 }
                 self.done = status.done;
-                self.awaiting_advance = false;
+                self.awaiting_advance = awaiting_advance_on_open && !status.done;
                 Ok(status)
             }
             Err(error) => {
@@ -809,11 +796,6 @@ impl SessionCore {
         let deferred = self.vm.take_deferred(instance_id)?;
         let declaration_id = deferred.target.declaration_id;
         let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
-        let mut scratch = self.deferred_scratch.take().unwrap_or_default();
-        scratch.body.clear();
-        scratch.hoisted_links.clear();
-        scratch.hoisted_omitted.clear();
-
         let SessionCall {
             handler,
             protocol,
@@ -821,31 +803,94 @@ impl SessionCore {
             writer: real_writer,
         } = call;
 
-        let commit_result = {
-            let view = state.view();
-            let state_ref = view.as_state_ref();
-            let root_json = view.as_json_value();
-            let render_result = {
-                let mut body_writer = DeferredBodyWriter {
-                    out: &mut scratch.body,
-                };
-                let body_call = SessionCall {
-                    handler,
-                    protocol,
-                    options,
-                    writer: &mut body_writer,
-                };
-                self.render_deferred_body_into(body_call, deferred, mode, (state_ref, root_json))
+        let decl = protocol.boundary_declaration(declaration_id);
+        let can_stream_direct = decl.is_some_and(|d| {
+            !d.may_emit_link
+                && (mode == BoundaryMode::Updatable
+                    || d.hydration_class
+                        != crate::route_handler::BoundaryHydrationClass::Conditional)
+        });
+        let static_scriptless = can_stream_direct
+            && mode == BoundaryMode::Final
+            && decl.is_some_and(|d| {
+                d.hydration_class == crate::route_handler::BoundaryHydrationClass::StaticScriptless
+            });
+
+        let saved_frames = self.vm.take_frames();
+        let saved_local_vars = std::mem::replace(&mut self.render.local_vars, deferred.local_vars);
+        let saved_route_base = std::mem::replace(
+            &mut self.render.route_base,
+            deferred.route_base.map(String::from),
+        );
+        let saved_route_children = std::mem::replace(
+            &mut self.render.route_children,
+            Cow::Owned(deferred.route_children),
+        );
+        let saved_style_scope = self.streaming.style_source_scope();
+        self.streaming
+            .restore_style_source_scope(deferred.style_source_scope);
+        let target = deferred.target;
+
+        let commit_result = if can_stream_direct {
+            let direct_call = SessionCall {
+                handler,
+                protocol,
+                options,
+                writer: real_writer,
             };
-            render_result.and_then(|()| {
-                let emit_call = SessionCall {
-                    handler,
-                    protocol,
-                    options,
-                    writer: real_writer,
-                };
-                self.with_context(emit_call, state_ref, root_json, |vm, context| {
-                    emit_deferred_patch(
+            let view = state.view();
+            self.with_context(
+                direct_call,
+                view.as_state_ref(),
+                view.as_json_value(),
+                |vm, context| {
+                    emit_deferred_direct(
+                        vm,
+                        context,
+                        DirectDeferredArgs {
+                            handler,
+                            protocol,
+                            target,
+                            instance_id,
+                            declaration_id,
+                            mode,
+                            static_scriptless,
+                        },
+                    )
+                },
+            )
+        } else {
+            let mut scratch = self.deferred_scratch.take().unwrap_or_default();
+            scratch.body.clear();
+            scratch.hoisted_links.clear();
+            scratch.hoisted_omitted.clear();
+            let body_buf = std::mem::take(&mut scratch.body);
+            let mut dispatch = DeferredDispatchWriter::new(real_writer, body_buf);
+            let dispatch_call = SessionCall {
+                handler,
+                protocol,
+                options,
+                writer: &mut dispatch,
+            };
+            let view = state.view();
+            let res = self.with_context(
+                dispatch_call,
+                view.as_state_ref(),
+                view.as_json_value(),
+                |vm, context| {
+                    vm.begin_deferred_body(target, mode, context)?;
+                    let step = vm.advance(StepGoal::CommitBoundary, handler, protocol, context)?;
+                    if step.done || step.boundary.is_some() {
+                        return Err(HandlerError::Invariant(
+                            "deferred boundary body did not stop at its end marker".to_string(),
+                        ));
+                    }
+                    let body = context.writer.stream_take_deferred_body().ok_or_else(|| {
+                        HandlerError::Invariant(
+                            "deferred dispatch writer lost its body buffer".to_string(),
+                        )
+                    })?;
+                    let emit_res = emit_deferred_patch(
                         vm,
                         context,
                         DeferredPatchArgs {
@@ -853,32 +898,46 @@ impl SessionCore {
                             instance_id,
                             declaration_id,
                             mode,
-                            body: &scratch.body,
+                            body: &body,
                         },
                         (&mut scratch.hoisted_links, &mut scratch.hoisted_omitted),
-                    )
-                })
-            })
+                    );
+                    scratch.body = body;
+                    emit_res
+                },
+            );
+            if scratch.body.capacity() == 0 {
+                if let Some(body) = dispatch.body.take() {
+                    scratch.body = body;
+                }
+            }
+            if self.vm.deferred_count() > 0 {
+                const MAX_RETAINED_DEFERRED_BODY_CAPACITY: usize = 8 * 1024;
+                const MAX_RETAINED_HOISTED_LINKS_CAPACITY: usize = 2 * 1024;
+                const MAX_RETAINED_OMITTED_RANGES_CAPACITY: usize = 32;
+                scratch.body.clear();
+                if scratch.body.capacity() > MAX_RETAINED_DEFERRED_BODY_CAPACITY {
+                    scratch.body = String::new();
+                }
+                scratch.hoisted_links.clear();
+                if scratch.hoisted_links.capacity() > MAX_RETAINED_HOISTED_LINKS_CAPACITY {
+                    scratch.hoisted_links = String::new();
+                }
+                scratch.hoisted_omitted.clear();
+                if scratch.hoisted_omitted.capacity() > MAX_RETAINED_OMITTED_RANGES_CAPACITY {
+                    scratch.hoisted_omitted = Vec::new();
+                }
+                self.deferred_scratch = Some(scratch);
+            }
+            res
         };
 
-        if self.vm.deferred_count() > 0 {
-            const MAX_RETAINED_DEFERRED_BODY_CAPACITY: usize = 8 * 1024;
-            const MAX_RETAINED_HOISTED_LINKS_CAPACITY: usize = 2 * 1024;
-            const MAX_RETAINED_OMITTED_RANGES_CAPACITY: usize = 32;
-            scratch.body.clear();
-            if scratch.body.capacity() > MAX_RETAINED_DEFERRED_BODY_CAPACITY {
-                scratch.body = String::new();
-            }
-            scratch.hoisted_links.clear();
-            if scratch.hoisted_links.capacity() > MAX_RETAINED_HOISTED_LINKS_CAPACITY {
-                scratch.hoisted_links = String::new();
-            }
-            scratch.hoisted_omitted.clear();
-            if scratch.hoisted_omitted.capacity() > MAX_RETAINED_OMITTED_RANGES_CAPACITY {
-                scratch.hoisted_omitted = Vec::new();
-            }
-            self.deferred_scratch = Some(scratch);
-        }
+        self.vm.restore_frames(saved_frames);
+        let used_locals = std::mem::replace(&mut self.render.local_vars, saved_local_vars);
+        crate::recycle_scope_map(&mut self.render.scope_pool, used_locals);
+        self.render.route_base = saved_route_base;
+        self.render.route_children = saved_route_children;
+        self.streaming.restore_style_source_scope(saved_style_scope);
 
         match commit_result {
             Ok(()) => {
@@ -896,59 +955,9 @@ impl SessionCore {
         }
     }
 
-    #[inline(never)]
-    fn render_deferred_body_into<'data, 'state>(
-        &mut self,
-        body_call: SessionCall<'_, 'data>,
-        deferred: super::vm::DeferredBoundary,
-        mode: BoundaryMode,
-        state: (StateRef<'state>, Option<&'state Value>),
-    ) -> Result<()> {
-        let (state_ref, root_json) = state;
-        let handler = body_call.handler;
-        let protocol = body_call.protocol;
-        let saved_frames = self.vm.take_frames();
-        let saved_local_vars = std::mem::replace(&mut self.local_vars, deferred.local_vars);
-        let saved_route_base = std::mem::replace(
-            &mut self.route_base,
-            deferred.route_base.as_deref().map(str::to_owned),
-        );
-        let saved_route_children = std::mem::replace(
-            &mut self.route_children,
-            Cow::Owned(deferred.route_children),
-        );
-        let mut saved_style_scope = true;
-        let style_source_scope = deferred.style_source_scope;
-        let target = deferred.target;
-
-        let result = self.with_context(body_call, state_ref, root_json, |vm, context| {
-            let streaming = super::streaming_state(context)?;
-            saved_style_scope = streaming.style_source_scope();
-            streaming.restore_style_source_scope(style_source_scope);
-            vm.begin_deferred_body(target, mode, context)?;
-            let step = vm.advance(StepGoal::CommitBoundary, handler, protocol, context)?;
-            if step.done || step.boundary.is_some() {
-                return Err(HandlerError::Invariant(
-                    "deferred boundary body did not stop at its end marker".to_string(),
-                ));
-            }
-            Ok(())
-        });
-
-        self.vm.restore_frames(saved_frames);
-        let used_locals = std::mem::replace(&mut self.local_vars, saved_local_vars);
-        crate::recycle_scope_map(&mut self.scope_pool, used_locals);
-        self.route_base = saved_route_base;
-        self.route_children = saved_route_children;
-        if let Some(progress) = self.streaming.as_mut() {
-            progress.restore_style_source_scope(saved_style_scope);
-        }
-        result
-    }
-
     fn record_state_change(&mut self, changed: bool) -> Result<()> {
         if changed {
-            increment_state_revision(self.streaming.as_mut().ok_or_else(missing_progress_error)?)?;
+            increment_state_revision(&mut self.streaming)?;
         }
         Ok(())
     }
@@ -971,9 +980,9 @@ impl SessionCore {
         } = call;
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
         let state_inject = crate::StateInject::resolve(state_ref)?;
-        let progress = self.streaming.take().ok_or_else(missing_progress_error)?;
+        let render = &mut self.render;
         let mut streaming =
-            StreamingRenderState::from_progress(progress, protocol.component_reachability());
+            StreamingRenderState::new(&mut self.streaming, protocol.component_reachability());
         let mut context = WebUIProcessContext {
             protocol: protocol.protocol(),
             render_fragments: protocol.render_fragments().resolve(protocol.protocol()),
@@ -985,21 +994,21 @@ impl SessionCore {
             root_json_value,
             materialized_route_state: std::cell::OnceCell::new(),
             writer,
-            local_vars: std::mem::take(&mut self.local_vars),
+            local_vars: std::mem::take(&mut render.local_vars),
             local_borrowed_vars: super::super::BorrowedScope::default(),
             loop_vars: Vec::new(),
             visible_loop_scope: super::super::VisibleLoopScope::EMPTY,
-            component_attrs: std::mem::take(&mut self.component_attrs),
+            component_attrs: std::mem::take(&mut render.component_attrs),
             component_borrowed_attrs: super::super::BorrowedScope::default(),
             collecting_component_attrs: false,
             request_path: options.request_path,
-            route_base: self
+            route_base: render
                 .route_base
                 .take()
                 .map_or(Cow::Borrowed("/"), Cow::Owned),
-            rendered_components: std::mem::take(&mut self.rendered_components),
-            plugin: self.plugin.take(),
-            route_children: std::mem::take(&mut self.route_children),
+            rendered_components: std::mem::take(&mut render.rendered_components),
+            plugin: render.plugin.take(),
+            route_children: std::mem::take(&mut render.route_children),
             entry_id: options.entry_id,
             nonce: options.nonce.filter(|nonce| !nonce.is_empty()),
             component_index: protocol.component_index(),
@@ -1016,50 +1025,50 @@ impl SessionCore {
                 .mpa_navigation
                 .and_then(|_| protocol.mpa_route_patterns(options.entry_id)),
             state_inject,
-            head_end_emitted: self.head_end_emitted,
-            body_start_emitted: self.body_start_emitted,
-            component_asset_styles_emitted: self.component_asset_styles_emitted,
-            body_end_emitted: self.body_end_emitted,
+            head_end_emitted: render.head_end_emitted,
+            body_start_emitted: render.body_start_emitted,
+            component_asset_styles_emitted: render.component_asset_styles_emitted,
+            body_end_emitted: render.body_end_emitted,
             route_index: protocol.route_index(),
-            route_chain_index: self.route_chain_index,
-            route_chain: std::mem::take(&mut self.route_chain),
-            route_document_style_targets: std::mem::take(&mut self.route_document_style_targets),
-            reachable_components: std::mem::take(&mut self.reachable_components),
+            route_chain_index: render.route_chain_index,
+            route_chain: std::mem::take(&mut render.route_chain),
+            route_document_style_targets: std::mem::take(&mut render.route_document_style_targets),
+            reachable_components: std::mem::take(&mut render.reachable_components),
             streaming: Some(&mut streaming),
-            json_scratch: std::mem::take(&mut self.json_scratch),
-            scope_pool: std::mem::take(&mut self.scope_pool),
-            document_style_resources: std::mem::take(&mut self.document_style_resources),
+            json_scratch: std::mem::take(&mut render.json_scratch),
+            scope_pool: std::mem::take(&mut render.scope_pool),
+            document_style_resources: std::mem::take(&mut render.document_style_resources),
             buffered_style_source_scope: false,
             buffered_inline_style_sources: Vec::new(),
-            shadow_style_roots: std::mem::take(&mut self.shadow_style_roots),
+            shadow_style_roots: std::mem::take(&mut render.shadow_style_roots),
             borrowed_scope_pool: Vec::new(),
-            virtual_ssr: std::mem::take(&mut self.virtual_ssr),
+            virtual_ssr: std::mem::take(&mut render.virtual_ssr),
         };
         let result = operation(&mut self.vm, &mut context);
-        self.virtual_ssr = std::mem::take(&mut context.virtual_ssr);
-        self.local_vars = std::mem::take(&mut context.local_vars);
-        self.component_attrs = std::mem::take(&mut context.component_attrs);
-        self.route_base = match std::mem::replace(&mut context.route_base, Cow::Borrowed("/")) {
+        render.virtual_ssr = std::mem::take(&mut context.virtual_ssr);
+        render.local_vars = std::mem::take(&mut context.local_vars);
+        render.component_attrs = std::mem::take(&mut context.component_attrs);
+        render.route_base = match std::mem::replace(&mut context.route_base, Cow::Borrowed("/")) {
             Cow::Owned(base) => Some(base),
             Cow::Borrowed(_) => None,
         };
-        self.rendered_components = std::mem::take(&mut context.rendered_components);
-        self.plugin = context.plugin.take();
-        self.route_children = Cow::Owned(std::mem::take(&mut context.route_children).into_owned());
-        self.head_end_emitted = context.head_end_emitted;
-        self.body_start_emitted = context.body_start_emitted;
-        self.component_asset_styles_emitted = context.component_asset_styles_emitted;
-        self.body_end_emitted = context.body_end_emitted;
-        self.route_chain_index = context.route_chain_index;
-        self.route_chain = std::mem::take(&mut context.route_chain);
-        self.route_document_style_targets =
+        render.rendered_components = std::mem::take(&mut context.rendered_components);
+        render.plugin = context.plugin.take();
+        render.route_children =
+            Cow::Owned(std::mem::take(&mut context.route_children).into_owned());
+        render.head_end_emitted = context.head_end_emitted;
+        render.body_start_emitted = context.body_start_emitted;
+        render.component_asset_styles_emitted = context.component_asset_styles_emitted;
+        render.body_end_emitted = context.body_end_emitted;
+        render.route_chain_index = context.route_chain_index;
+        render.route_chain = std::mem::take(&mut context.route_chain);
+        render.route_document_style_targets =
             std::mem::take(&mut context.route_document_style_targets);
-        self.reachable_components = std::mem::take(&mut context.reachable_components);
-        self.json_scratch = std::mem::take(&mut context.json_scratch);
-        self.scope_pool = std::mem::take(&mut context.scope_pool);
-        self.shadow_style_roots = std::mem::take(&mut context.shadow_style_roots);
-        self.document_style_resources = std::mem::take(&mut context.document_style_resources);
-        self.streaming = Some(streaming.into_progress());
+        render.reachable_components = std::mem::take(&mut context.reachable_components);
+        render.json_scratch = std::mem::take(&mut context.json_scratch);
+        render.scope_pool = std::mem::take(&mut context.scope_pool);
+        render.shadow_style_roots = std::mem::take(&mut context.shadow_style_roots);
+        render.document_style_resources = std::mem::take(&mut context.document_style_resources);
         result
     }
 
@@ -1108,21 +1117,182 @@ impl SessionCore {
     }
 }
 
-struct DeferredBodyWriter<'a> {
-    out: &'a mut String,
+struct DeferredDispatchWriter<'a> {
+    real: &'a mut dyn ResponseWriter,
+    body: Option<String>,
 }
 
-impl ResponseWriter for DeferredBodyWriter<'_> {
+impl<'a> DeferredDispatchWriter<'a> {
+    fn new(real: &'a mut dyn ResponseWriter, body: String) -> Self {
+        Self {
+            real,
+            body: Some(body),
+        }
+    }
+}
+
+impl ResponseWriter for DeferredDispatchWriter<'_> {
     fn write(&mut self, content: &str) -> Result<()> {
-        self.out.push_str(content);
-        Ok(())
+        match &mut self.body {
+            Some(out) => {
+                out.push_str(content);
+                Ok(())
+            }
+            None => self.real.write(content),
+        }
     }
 
-    crate::string_response_writer_methods!(out);
+    fn write_escaped(&mut self, content: &str) -> Result<()> {
+        match &mut self.body {
+            Some(out) => {
+                crate::append_escaped_to_string(out, content);
+                Ok(())
+            }
+            None => self.real.write_escaped(content),
+        }
+    }
+
+    fn write_escaped_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        match &mut self.body {
+            Some(out) => {
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("=\"");
+                crate::append_escaped_to_string(out, value);
+                out.push('"');
+                Ok(())
+            }
+            None => self.real.write_escaped_attribute(name, value),
+        }
+    }
+
+    fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        match &mut self.body {
+            Some(out) => {
+                crate::response_writer::append_attribute_to_string(out, name, value);
+                Ok(())
+            }
+            None => self.real.write_attribute(name, value),
+        }
+    }
+
+    fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
+        match &mut self.body {
+            Some(out) => {
+                crate::response_writer::append_boolean_attribute_to_string(out, name);
+                Ok(())
+            }
+            None => self.real.write_boolean_attribute(name),
+        }
+    }
+
+    fn write_component_style_link(
+        &mut self,
+        base: Option<&str>,
+        href: &str,
+        resource: &str,
+    ) -> Result<()> {
+        match &mut self.body {
+            Some(out) => {
+                crate::response_writer::append_component_style_link_to_string(
+                    out, base, href, resource,
+                );
+                Ok(())
+            }
+            None => self.real.write_component_style_link(base, href, resource),
+        }
+    }
 
     fn end(&mut self) -> Result<()> {
-        Ok(())
+        match self.body {
+            Some(_) => Ok(()),
+            None => self.real.end(),
+        }
     }
+
+    fn stream_flush(&mut self) -> Result<()> {
+        match self.body {
+            Some(_) => Ok(()),
+            None => self.real.stream_flush(),
+        }
+    }
+
+    fn stream_take_deferred_body(&mut self) -> Option<String> {
+        self.body.take()
+    }
+}
+
+struct DirectDeferredArgs<'a> {
+    handler: &'a WebUIHandler,
+    protocol: &'a Protocol,
+    target: super::vm::DeferredBodyTarget,
+    instance_id: BoundaryInstanceId,
+    declaration_id: u32,
+    mode: BoundaryMode,
+    static_scriptless: bool,
+}
+
+#[inline(never)]
+fn emit_deferred_direct<'data>(
+    vm: &mut ContinuationVm,
+    context: &mut WebUIProcessContext<'data, '_, '_>,
+    args: DirectDeferredArgs<'data>,
+) -> Result<()> {
+    let raw_id = args.instance_id.raw();
+    if args.static_scriptless {
+        super::write_id_wrapped(context.writer, "<template for=\"wb", raw_id, "\">")?;
+    } else {
+        let mut marker = super::MarkerBuffer::new();
+        marker.push_str("<template for=\"wb")?;
+        marker.push_usize(raw_id as usize)?;
+        marker.push_str("\"><!--wb:")?;
+        marker.push_usize(raw_id as usize)?;
+        marker.push_str("-->")?;
+        marker.flush_to(context.writer)?;
+    }
+
+    vm.begin_deferred_body(args.target, args.mode, context)?;
+    let step = vm.advance(
+        StepGoal::CommitBoundary,
+        args.handler,
+        args.protocol,
+        context,
+    )?;
+    if step.done || step.boundary.is_some() {
+        return Err(HandlerError::Invariant(
+            "deferred boundary body did not stop at its end marker".to_string(),
+        ));
+    }
+
+    if args.static_scriptless {
+        context.writer.write("</template>\n")?;
+        let streaming = super::streaming_state(context)?;
+        streaming.inline_style_sources.clear();
+        streaming.active_boundary = None;
+        super::flush_streaming_transport(context)?;
+    } else {
+        let light_virtual_css = context.virtual_ssr.take_light_style_rules();
+        crate::virtual_ssr::write_virtual_ssr_style_tag(
+            context.writer,
+            context.nonce,
+            false,
+            &light_virtual_css,
+        )?;
+        super::write_range_marker(context.writer, "<!--/wb:", raw_id)?;
+        args.handler.emit_streaming_range_record(
+            super::checkpoint::RangeRecord::Boundary {
+                instance_id: raw_id,
+                declaration_id: args.declaration_id,
+                enclosing_span_instance_id: None,
+                updatable: args.mode == BoundaryMode::Updatable,
+                deferred: true,
+            },
+            context,
+        )?;
+        increment_streaming_record_sequence("boundary", super::streaming_state(context)?)?;
+        super::streaming_state(context)?.active_boundary = None;
+    }
+    vm.record_committed_boundary(args.instance_id, args.mode)
 }
 
 struct DeferredPatchArgs<'a> {
@@ -1169,7 +1339,9 @@ fn emit_deferred_patch(
             args.body,
             omitted_ranges,
         )?;
-        context.writer.write("</template>")?;
+        // Trailing newline ensures `tpl.nextSibling` is immediately non-null on
+        // non-DPU browsers when `</template>` closes on an open HTTP stream.
+        context.writer.write("</template>\n")?;
         let streaming = super::streaming_state(context)?;
         streaming.inline_style_sources.clear();
         streaming.active_boundary = None;
@@ -1202,12 +1374,6 @@ fn emit_deferred_patch(
         super::streaming_state(context)?.active_boundary = None;
     }
     vm.record_committed_boundary(args.instance_id, args.mode)
-}
-
-#[cold]
-#[inline(never)]
-fn missing_progress_error() -> HandlerError {
-    HandlerError::Invariant("streaming progress is unavailable".to_string())
 }
 
 #[cfg(test)]
@@ -1851,7 +2017,7 @@ mod tests {
                 &mut sink,
             )?;
             let step = stream.start(test_json!({"selection":"callback-visible"}))?;
-            assert!(stream.core.route_chain.as_ref().unwrap().is_empty());
+            assert!(stream.core.render.route_chain.as_ref().unwrap().is_empty());
             assert_eq!(step.boundary.is_some(), should_call);
             assert_eq!(
                 bytes
@@ -1928,25 +2094,27 @@ mod tests {
         let mut response = handler.stream_response(&protocol, &render_options, &mut sink)?;
 
         let first = response.start(&state)?;
-        assert!(matches!(response.core.route_children, Cow::Owned(_)));
+        assert!(matches!(response.core.render.route_children, Cow::Owned(_)));
         let Some(boundary) = first.boundary else {
             panic!("the first boundary should suspend");
         };
 
         response.resume(boundary.instance_id, &state, BoundaryMode::Final)?;
-        assert!(matches!(response.core.route_children, Cow::Owned(_)));
+        assert!(matches!(response.core.render.route_children, Cow::Owned(_)));
         let pooled_capacity = response
             .core
+            .render
             .scope_pool
             .first()
             .map(crate::ScopeMap::capacity)
             .unwrap_or_else(|| panic!("the completed component should recycle its scope map"));
 
         response.advance()?;
-        assert!(matches!(response.core.route_children, Cow::Owned(_)));
+        assert!(matches!(response.core.render.route_children, Cow::Owned(_)));
         assert_eq!(
             response
                 .core
+                .render
                 .scope_pool
                 .first()
                 .map(crate::ScopeMap::capacity),
@@ -2151,9 +2319,7 @@ mod tests {
                 continue;
             };
             status = response.resume(boundary.instance_id, &state, BoundaryMode::Updatable)?;
-            let Some(progress) = response.core.streaming.as_ref() else {
-                panic!("a suspended response must retain its progress");
-            };
+            let progress = &response.core.streaming;
             let observed = (
                 progress.state_key_ids.capacity(),
                 progress.state_key_ids.as_ptr().addr(),
@@ -2197,9 +2363,7 @@ mod tests {
         let mut retained: Option<(usize, usize)> = None;
         for _ in 0..4 {
             response.update(instance_id, &state)?;
-            let Some(progress) = response.core.streaming.as_ref() else {
-                panic!("a live response must retain its progress");
-            };
+            let progress = &response.core.streaming;
             let Some(Some(plan)) = progress.update_plans.first() else {
                 panic!("an updatable occurrence must retain its projection plan");
             };

@@ -60,9 +60,8 @@ use crate::plugin::{
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use webui_protocol::{
-    web_ui_fragment, web_ui_fragment::Fragment, BoundaryPhase, ConditionExpr, FragmentList,
-    WebUIFragment, WebUIFragmentAttribute, WebUIFragmentRecords, WebUiFragmentBoundary,
-    WebUiFragmentRoute,
+    web_ui_fragment, web_ui_fragment::Fragment, ConditionExpr, FragmentList, WebUIFragment,
+    WebUIFragmentAttribute, WebUIFragmentRecords, WebUiFragmentBoundary, WebUiFragmentRoute,
 };
 
 struct TagAttributesResult {
@@ -2200,19 +2199,17 @@ impl HtmlParser {
                 }
                 for fragment in &mut list.fragments {
                     if let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_mut() {
-                        if boundary.phase() == BoundaryPhase::Start {
-                            boundary.may_repeat = true;
-                            if boundary.key.is_none()
-                                && unkeyed_repeat
-                                    .as_ref()
-                                    .is_none_or(|(id, _, _)| boundary.declaration_id < *id)
-                            {
-                                unkeyed_repeat = Some((
-                                    boundary.declaration_id,
-                                    boundary.owner_fragment_id.clone(),
-                                    boundary.name.clone(),
-                                ));
-                            }
+                        boundary.may_repeat = true;
+                        if boundary.key.is_none()
+                            && unkeyed_repeat
+                                .as_ref()
+                                .is_none_or(|(id, _, _)| boundary.declaration_id < *id)
+                        {
+                            unkeyed_repeat = Some((
+                                boundary.declaration_id,
+                                boundary.owner_fragment_id.clone(),
+                                boundary.name.clone(),
+                            ));
                         }
                     }
                 }
@@ -2230,25 +2227,26 @@ impl HtmlParser {
         Ok(())
     }
 
-    fn propagate_record_scope(
-        seeds: HashSet<String>,
-        outgoing: &HashMap<String, Vec<BoundaryGraphEdge>>,
-        mounts: &HashMap<String, Vec<String>>,
-    ) -> HashSet<String> {
+    fn propagate_record_scope<'a>(
+        seeds: HashSet<&'a str>,
+        outgoing: &'a HashMap<String, Vec<BoundaryGraphEdge>>,
+        mounts: &HashMap<&'a str, Vec<&'a str>>,
+    ) -> HashSet<&'a str> {
         let mut enclosed = seeds;
-        let mut pending: Vec<String> = enclosed.iter().cloned().collect();
+        let mut pending: Vec<&'a str> = enclosed.iter().copied().collect();
         while let Some(id) = pending.pop() {
-            if let Some(edges) = outgoing.get(&id) {
+            if let Some(edges) = outgoing.get(id) {
                 for edge in edges {
-                    if enclosed.insert(edge.target.clone()) {
-                        pending.push(edge.target.clone());
+                    let target = edge.target.as_str();
+                    if enclosed.insert(target) {
+                        pending.push(target);
                     }
                 }
             }
-            if let Some(mounted) = mounts.get(&id) {
-                for target in mounted {
-                    if enclosed.insert(target.clone()) {
-                        pending.push(target.clone());
+            if let Some(mounted) = mounts.get(id) {
+                for &target in mounted {
+                    if enclosed.insert(target) {
+                        pending.push(target);
                     }
                 }
             }
@@ -2260,35 +2258,56 @@ impl HtmlParser {
         &mut self,
         outgoing: &HashMap<String, Vec<BoundaryGraphEdge>>,
     ) -> Result<()> {
-        let mut shadow_seeds: HashSet<String> = self
-            .component_dom_analyses
-            .iter()
-            .filter(|(_, analysis)| analysis.uses_shadow_dom)
-            .map(|(id, _)| id.clone())
-            .collect();
-        shadow_seeds.extend(self.shadow_entered_records.iter().cloned());
-        let component_seeds: HashSet<String> =
-            self.component_dom_analyses.keys().cloned().collect();
-        let mounts: HashMap<String, Vec<String>> = self
-            .route_mount_targets()
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.into_iter().map(str::to_string).collect()))
-            .collect();
-        let shadow_records = Self::propagate_record_scope(shadow_seeds, outgoing, &mounts);
-        let component_records = Self::propagate_record_scope(component_seeds, outgoing, &mounts);
+        let (shadow_records, component_records): (HashSet<String>, HashSet<String>) = {
+            let mut shadow_seeds: HashSet<&str> = self
+                .component_dom_analyses
+                .iter()
+                .filter(|(_, analysis)| analysis.uses_shadow_dom)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            shadow_seeds.extend(self.shadow_entered_records.iter().map(String::as_str));
+            let component_seeds: HashSet<&str> = self
+                .component_dom_analyses
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let mounts = self.route_mount_targets();
+            let shadow = Self::propagate_record_scope(shadow_seeds, outgoing, &mounts);
+            let component = Self::propagate_record_scope(component_seeds, outgoing, &mounts);
+            // Only collect IDs actually present in `fragment_records` with boundaries.
+            let shadow_owned = shadow
+                .into_iter()
+                .filter(|id| {
+                    self.fragment_records
+                        .get(*id)
+                        .is_some_and(|l| l.contains_boundary)
+                })
+                .map(str::to_owned)
+                .collect();
+            let component_owned = component
+                .into_iter()
+                .filter(|id| {
+                    self.fragment_records
+                        .get(*id)
+                        .is_some_and(|l| l.contains_boundary)
+                })
+                .map(str::to_owned)
+                .collect();
+            (shadow_owned, component_owned)
+        };
 
         let mut violation: Option<(u32, String, String, ExplicitDeferReason, NonDeferrableScope)> =
             None;
         for (fragment_id, list) in &mut self.fragment_records {
+            if !list.contains_boundary {
+                continue;
+            }
             let record_in_shadow = shadow_records.contains(fragment_id);
             let record_in_component = component_records.contains(fragment_id);
             for fragment in &mut list.fragments {
                 let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_mut() else {
                     continue;
                 };
-                if boundary.phase() != BoundaryPhase::Start {
-                    continue;
-                }
                 let scope = if record_in_shadow
                     || self
                         .shadow_authored_boundaries
@@ -2389,10 +2408,8 @@ impl HtmlParser {
                     Some(Fragment::IfCond(if_cond)) => {
                         Self::push_boundary_edge(edges, &if_cond.fragment_id);
                     }
-                    Some(Fragment::Boundary(boundary)) => {
-                        if boundary.phase() == BoundaryPhase::Start {
-                            direct_boundary_records.push(fragment_id.clone());
-                        }
+                    Some(Fragment::Boundary(_)) => {
+                        direct_boundary_records.push(fragment_id.clone());
                     }
                     Some(Fragment::Route(route)) => {
                         Self::push_route_boundary_edges(edges, route);
@@ -2602,10 +2619,9 @@ impl HtmlParser {
             };
             for fragment in &list.fragments {
                 if let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_ref() {
-                    if boundary.phase() == BoundaryPhase::Start
-                        && found
-                            .as_ref()
-                            .is_none_or(|(id, _, _)| boundary.declaration_id < *id)
+                    if found
+                        .as_ref()
+                        .is_none_or(|(id, _, _)| boundary.declaration_id < *id)
                     {
                         found = Some((boundary.declaration_id, seed, boundary));
                     }
@@ -2733,16 +2749,12 @@ impl HtmlParser {
             for fragment in &list.fragments {
                 let Some(boundary) = active else {
                     if let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_ref() {
-                        if boundary.phase() == BoundaryPhase::Start {
-                            active = Some(boundary);
-                        }
+                        active = Some(boundary);
                     }
                     continue;
                 };
-                if let Some(Fragment::Boundary(marker)) = fragment.fragment.as_ref() {
-                    if marker.phase() == BoundaryPhase::End {
-                        active = None;
-                    }
+                if matches!(fragment.fragment.as_ref(), Some(Fragment::BoundaryEnd(_))) {
+                    active = None;
                     continue;
                 }
                 if !self.fragment_reaches_boundary(fragment) {
@@ -3015,8 +3027,7 @@ impl HtmlParser {
                     ops.push(TokenGraphOp::EnterRoute(route));
                 }
                 Some(web_ui_fragment::Fragment::Boundary(boundary))
-                    if boundary.phase() == BoundaryPhase::Start
-                        && !boundary.fallback_fragment_id.is_empty() =>
+                    if !boundary.fallback_fragment_id.is_empty() =>
                 {
                     ops.push(TokenGraphOp::EnterFragment(
                         boundary.fallback_fragment_id.as_str(),
@@ -4535,7 +4546,6 @@ impl HtmlParser {
                     name,
                     key,
                     may_repeat: false,
-                    phase: BoundaryPhase::Start as i32,
                     fallback_fragment_id: String::new(),
                     deferrable: non_deferrable_scope.is_none(),
                 }))),
@@ -4692,19 +4702,20 @@ impl HtmlParser {
         };
         let trimmed = raw.trim();
         let braced = trimmed.starts_with("{{") || trimmed.ends_with("}}");
-        let valid = if braced {
+        let normalized = if braced {
             trimmed
                 .strip_prefix("{{")
                 .and_then(|value| value.strip_suffix("}}"))
                 .filter(|value| !value.starts_with('{') && !value.ends_with('}'))
-                .is_some_and(|value| !value.trim().is_empty())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
         } else {
-            !trimmed.is_empty()
+            (!trimmed.is_empty()).then_some(trimmed)
         };
-        if !valid {
+        let Some(normalized) = normalized else {
             return Err(self.invalid_boundary_key_error(element, raw));
-        }
-        Ok(Some(raw.to_string()))
+        };
+        Ok(Some(normalized.to_string()))
     }
 
     fn allocate_boundary_declaration_id(&mut self, element: &Element<'_>) -> Result<u32> {
@@ -6016,61 +6027,11 @@ impl HtmlParser {
                 "keep <fallback> to static HTML, {{bindings}}, <if>, and <for>; move <route> outside <fallback>",
             ));
         }
-        let attrs = Self::route_attrs_from_element(element);
-        let path = attrs.path.clone();
-        let component = attrs.component.clone();
-        route_parser::validate_attributes(&attrs)?;
-
-        let route_params: std::collections::HashSet<String> =
-            route_parser::extract_params(&path)?.into_iter().collect();
-        if !attrs.cache_tags.is_empty() {
-            route_parser::validate_tag_placeholders(
-                &attrs.cache_tags,
-                &route_params,
-                "cache-tags",
-                &path,
-            )?;
-        }
-        if !attrs.invalidates.is_empty() {
-            route_parser::validate_tag_placeholders(
-                &attrs.invalidates,
-                &route_params,
-                "invalidates",
-                &path,
-            )?;
-        }
-
-        if !attrs.pending_component.is_empty() {
-            self.ensure_route_component_parsed(&attrs.pending_component)?;
-        }
-        if !attrs.error_component.is_empty() {
-            self.ensure_route_component_parsed(&attrs.error_component)?;
-        }
-        self.ensure_route_component_parsed(&component)?;
         self.flush_raw_buffer(fragments);
-        let content_fragment_id = self.parse_route_boundary_content(element, depth)?;
-
-        let mut all_params = std::collections::HashSet::new();
-        all_params.extend(route_params);
         self.validate_route_nesting_depth(element.source(), element.inner(), 1)?;
-        let children =
-            self.parse_child_routes(element.source(), element.inner(), &all_params, 1)?;
-
-        let mut route_fragment =
-            route_parser::build_route_fragment(&attrs, component.clone(), children);
-        if self.shadow_template_depth > 0 {
-            if !component.is_empty() {
-                self.shadow_entered_records.insert(component);
-            }
-            if !content_fragment_id.is_empty() {
-                self.shadow_entered_records
-                    .insert(content_fragment_id.clone());
-            }
-        }
-        route_fragment.content_fragment_id = content_fragment_id;
-        route_fragment.streaming_style_source = self.current_style_source_eligible();
+        let route_fragment =
+            self.parse_route_as_fragment(element, &std::collections::HashSet::new(), depth, 0)?;
         fragments.push(WebUIFragment::route_from(route_fragment));
-
         Ok(())
     }
 
@@ -6156,6 +6117,7 @@ impl HtmlParser {
                         children.push(self.parse_route_as_fragment(
                             &element,
                             ancestor_params,
+                            depth,
                             depth,
                         )?);
                     } else if element.name().eq_ignore_ascii_case("style") {
@@ -6402,7 +6364,8 @@ impl HtmlParser {
         &mut self,
         element: &Element<'_>,
         ancestor_params: &std::collections::HashSet<String>,
-        depth: usize,
+        html_depth: usize,
+        route_depth: usize,
     ) -> Result<WebUiFragmentRoute> {
         let attrs = Self::route_attrs_from_element(element);
         let path = attrs.path.clone();
@@ -6413,7 +6376,7 @@ impl HtmlParser {
         let own_params: std::collections::HashSet<String> =
             route_parser::extract_params(&path)?.into_iter().collect();
         let mut all_params = ancestor_params.clone();
-        all_params.extend(own_params.iter().cloned());
+        all_params.extend(own_params);
         if !attrs.cache_tags.is_empty() {
             route_parser::validate_tag_placeholders(
                 &attrs.cache_tags,
@@ -6439,10 +6402,23 @@ impl HtmlParser {
         }
 
         self.ensure_route_component_parsed(&component)?;
-        let content_fragment_id = self.parse_route_boundary_content(element, depth)?;
-        let children =
-            self.parse_child_routes(element.source(), element.inner(), &all_params, depth + 1)?;
+        let content_fragment_id = self.parse_route_boundary_content(element, html_depth)?;
+        let children = self.parse_child_routes(
+            element.source(),
+            element.inner(),
+            &all_params,
+            route_depth + 1,
+        )?;
 
+        if self.shadow_template_depth > 0 {
+            if !component.is_empty() {
+                self.shadow_entered_records.insert(component.clone());
+            }
+            if !content_fragment_id.is_empty() {
+                self.shadow_entered_records
+                    .insert(content_fragment_id.clone());
+            }
+        }
         let mut route = route_parser::build_route_fragment(&attrs, component, children);
         route.content_fragment_id = content_fragment_id;
         route.streaming_style_source = self.current_style_source_eligible();
@@ -11005,7 +10981,6 @@ mod tests {
             Some(Fragment::Boundary(boundary)) => boundary,
             other => panic!("expected typed boundary start, got {other:?}"),
         };
-        assert_eq!(boundary.phase(), BoundaryPhase::Start);
         assert_eq!(boundary.declaration_id, 0);
         assert_eq!(boundary.owner_fragment_id, "index.html");
         assert_eq!(boundary.name, "counter-ready");
@@ -11122,9 +11097,7 @@ mod tests {
             .fragments
             .iter()
             .filter_map(|fragment| match fragment.fragment.as_ref() {
-                Some(Fragment::Boundary(boundary)) if boundary.phase() == BoundaryPhase::Start => {
-                    Some(boundary.name.as_str())
-                }
+                Some(Fragment::Boundary(boundary)) => Some(boundary.name.as_str()),
                 _ => None,
             })
             .collect();
@@ -11674,7 +11647,7 @@ mod tests {
             })
             .expect("component boundary");
         assert!(boundary.may_repeat);
-        assert_eq!(boundary.key.as_deref(), Some("{{rowId}}"));
+        assert_eq!(boundary.key.as_deref(), Some("rowId"));
     }
 
     #[test]
@@ -11968,7 +11941,7 @@ mod tests {
             .fragments
             .iter()
             .find_map(|f| match f.fragment.as_ref() {
-                Some(Fragment::Boundary(b)) if b.phase() == BoundaryPhase::Start => Some(b),
+                Some(Fragment::Boundary(b)) => Some(b),
                 _ => None,
             })
             .expect("start boundary fragment");
@@ -12131,7 +12104,7 @@ mod tests {
             .fragments
             .iter()
             .find_map(|f| match f.fragment.as_ref() {
-                Some(Fragment::Boundary(b)) if b.phase() == BoundaryPhase::Start => Some(b),
+                Some(Fragment::Boundary(b)) => Some(b),
                 _ => None,
             })
             .expect("boundary in light-shell");
@@ -12140,7 +12113,7 @@ mod tests {
             .fragments
             .iter()
             .find_map(|f| match f.fragment.as_ref() {
-                Some(Fragment::Boundary(b)) if b.phase() == BoundaryPhase::Start => Some(b),
+                Some(Fragment::Boundary(b)) => Some(b),
                 _ => None,
             })
             .expect("boundary in index.html");

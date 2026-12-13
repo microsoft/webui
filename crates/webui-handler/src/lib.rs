@@ -325,6 +325,11 @@ pub trait ResponseWriter {
             "component opening commit requires a streaming sink".to_string(),
         ))
     }
+
+    #[doc(hidden)]
+    fn stream_take_deferred_body(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// Serialize every application state key except a sorted base projection.
@@ -866,9 +871,22 @@ pub(crate) struct RenderFragmentList<'protocol> {
 
 impl<'protocol> RenderFragmentList<'protocol> {
     /// Render slot the fragment at `index` descends into, if any.
-    fn target(self, index: usize) -> Option<usize> {
+    #[inline]
+    pub(crate) fn target(self, index: usize) -> Option<usize> {
         let target = self.metadata.get(index)?.target;
         (target != NO_RENDER_SLOT).then_some(target as usize)
+    }
+
+    /// Matching `BoundaryEnd` index for the `Boundary` start fragment at `index`.
+    #[inline]
+    pub(crate) fn boundary_end_index(self, index: usize) -> Option<usize> {
+        let end = self.metadata.get(index)?.detail;
+        (end != NO_RENDER_SLOT).then_some(end as usize)
+    }
+
+    #[inline]
+    pub(crate) fn has_routes(self) -> bool {
+        self.has_routes
     }
 
     fn component_target(self, index: usize) -> ComponentRenderTarget {
@@ -995,7 +1013,7 @@ impl RenderFragmentIndex {
                 continue;
             };
             let mut has_routes = false;
-            for fragment in &list.fragments {
+            for (frag_idx, fragment) in list.fragments.iter().enumerate() {
                 let inner = fragment.fragment.as_ref();
                 if matches!(inner, Some(Fragment::Route(_))) {
                     has_routes = true;
@@ -1028,6 +1046,20 @@ impl RenderFragmentIndex {
                                 .unwrap_or(NO_PREPARED_SHADOW_STYLE)
                         };
                         (NO_ATTR_NAME, u32::from(slot))
+                    }
+                    Some(Fragment::Boundary(boundary)) => {
+                        let end = list.fragments[frag_idx + 1..]
+                            .iter()
+                            .position(|f| {
+                                matches!(
+                                    f.fragment.as_ref(),
+                                    Some(Fragment::BoundaryEnd(id))
+                                        if *id == boundary.declaration_id
+                                )
+                            })
+                            .and_then(|offset| u32::try_from(frag_idx + 1 + offset).ok())
+                            .unwrap_or(NO_RENDER_SLOT);
+                        (NO_ATTR_NAME, end)
                     }
                     _ => (NO_ATTR_NAME, 0),
                 };
@@ -1178,6 +1210,9 @@ fn fragment_target_id(fragment: &WebUIFragment) -> Option<&str> {
         Fragment::IfCond(if_cond) => Some(&if_cond.fragment_id),
         Fragment::Attribute(attribute) if !attribute.template.is_empty() => {
             Some(&attribute.template)
+        }
+        Fragment::Boundary(boundary) if !boundary.fallback_fragment_id.is_empty() => {
+            Some(&boundary.fallback_fragment_id)
         }
         _ => None,
     }
@@ -1330,7 +1365,7 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// twice per request.
     pub(crate) reachable_components: Option<Vec<String>>,
     /// Present only for the opt-in progressive streaming render path.
-    pub(crate) streaming: Option<&'output mut StreamingRenderState<'protocol>>,
+    pub(crate) streaming: Option<&'output mut StreamingRenderState<'protocol, 'output>>,
     /// Reusable serialization scratch buffer, owned by the render context.
     /// The bootstrap/field/template helpers borrow it so each render reuses one
     /// buffer across JSON fields, native template attributes, and streaming
@@ -1551,34 +1586,10 @@ fn serialize_component_asset_style_links(hrefs: &[String]) -> String {
     let mut links = String::with_capacity(hrefs.len().saturating_mul(48));
     for href in hrefs {
         links.push_str("<link rel=\"stylesheet\" href=\"");
-        push_escaped_html_attribute(&mut links, href);
+        crate::html_encode::append_escaped_href_to_string(&mut links, href);
         links.push_str("\">");
     }
     links
-}
-
-fn push_escaped_html_attribute(output: &mut String, value: &str) {
-    let mut start = 0;
-    for (index, ch) in value.char_indices() {
-        let escaped = match ch {
-            '&' => Some("&amp;"),
-            '"' => Some("&quot;"),
-            '<' => Some("&lt;"),
-            '>' => Some("&gt;"),
-            _ => None,
-        };
-        let Some(entity) = escaped else {
-            continue;
-        };
-        if start < index {
-            output.push_str(&value[start..index]);
-        }
-        output.push_str(entity);
-        start = index + ch.len_utf8();
-    }
-    if start < value.len() {
-        output.push_str(&value[start..]);
-    }
 }
 
 /// Drop an owned component prop that a state-backed value now shadows.
@@ -3171,7 +3182,7 @@ impl WebUIHandler {
                 Some(Fragment::Outlet(outlet)) => {
                     self.process_outlet(outlet, context)?;
                 }
-                Some(Fragment::Boundary(_)) => {}
+                Some(Fragment::Boundary(_) | Fragment::BoundaryEnd(_)) => {}
                 None => {}
             }
         }

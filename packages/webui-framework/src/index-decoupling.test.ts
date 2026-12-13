@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
  * Item 1 (separate streaming entry): the default `@microsoft/webui-framework`
  * entry must NOT pull the streaming coordinator into its graph. Streaming is
  * opt-in via the `@microsoft/webui-framework/streaming.js` subpath
- * (`streaming-entry.ts`), so a non-streaming host never pays for the
+ * (`streaming-runtime.ts`), so a non-streaming host never pays for the
  * coordinator.
  *
  * Same guarantee applies to lazy hydration: the default entry must not

@@ -300,8 +300,12 @@ fn collect_elements(html: &str, components: &mut HashSet<String>) {
             components.insert(tag.name.to_owned());
         }
 
-        if !tag.closing && !tag.self_closing && super::is_raw_text_or_rcdata_element(tag.name) {
-            cursor += super::raw_text_element_end(remaining, tag.name, tag.close + 1);
+        if !tag.closing && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+            cursor += webui_protocol::html_scan::find_raw_text_close(
+                remaining.as_bytes(),
+                tag.close + 1,
+                tag.name,
+            );
         } else {
             cursor += tag.close + 1;
         }

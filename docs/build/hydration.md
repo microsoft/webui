@@ -232,15 +232,18 @@ is still rendering. Author a
 </main>
 ```
 
-For a manually authored early entry, import the coordinator before the
-component registrations needed for early interactivity:
+For a manually authored early entry, start the coordinator before component
+hydration (when `<boundary>` is declared inside a component like `<ntp-page>`,
+opt into `streamingSpans`):
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import '@microsoft/webui-framework/streaming.js';
+import { startStreaming } from '@microsoft/webui-framework/streaming.js';
+import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
 import './ntp-page.js';
 import './search-box.js';
 
+startStreaming({ spans: streamingSpans });
 startRuntime();
 ```
 
@@ -296,14 +299,14 @@ and boundaries before or after a `<for>` are valid.
 
 ### Separate coordinator and application assets
 
-The application must explicitly import or start the coordinator. To keep
-unrelated application code out of `<head>`, author a small entry using either
-the composable pure-ESM API or the batteries-included facade:
+The application must explicitly start the coordinator. To keep unrelated
+application code out of `<head>`, author a small pure-ESM entry using
+`startStreaming(options?)` from `@microsoft/webui-framework/streaming.js`:
 
 ```typescript
 // src/streaming.ts - lean pure-ESM entry (~8 KB gzip, zero defines)
 // Ideal for entry-document streaming and out-of-order Declarative Partial Updates
-import { startStreaming } from '@microsoft/webui-framework/streaming/runtime.js';
+import { startStreaming } from '@microsoft/webui-framework/streaming.js';
 
 startStreaming();
 ```
@@ -317,12 +320,20 @@ capabilities are tree-shaken automatically by standard ES module bundlers:
 | `styles` | `@microsoft/webui-framework/streaming/styles.js` (`streamingStyles`) | `--css style` builds or Shadow DOM checkpoints with inline `<style data-ws-style>` |
 | `staticHosts` | `@microsoft/webui-framework/streaming/static-hosts.js` (`streamingStaticHosts`) | Streamed boundaries contain scriptless components needing dormant custom-element hosts |
 
-For applications that use all three capabilities, the batteries-included entry
-wires them automatically:
+For applications that use all three capabilities, pass them explicitly:
 
 ```typescript
-// src/streaming.ts - batteries-included (~11 KB gzip)
-import '@microsoft/webui-framework/streaming.js';
+// src/streaming.ts - full opt-in (~11 KB gzip)
+import { startStreaming } from '@microsoft/webui-framework/streaming.js';
+import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
+import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js';
+import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js';
+
+startStreaming({
+  spans: streamingSpans,
+  styles: streamingStyles,
+  staticHosts: streamingStaticHosts,
+});
 ```
 
 Register this file as a normal entry in your bundler, alongside the application

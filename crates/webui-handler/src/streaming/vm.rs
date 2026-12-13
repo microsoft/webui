@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use webui_protocol::{
-    condition_expr, web_ui_fragment::Fragment, BoundaryPhase, ConditionExpr, InitialStateStrategy,
+    condition_expr, web_ui_fragment::Fragment, ConditionExpr, InitialStateStrategy,
     PredicateOperand, StateProjectionMode, WebUIFragment, WebUIFragmentBoundary,
     WebUIFragmentComponent, WebUIFragmentFor, WebUIFragmentIf, WebUIProtocol, WebUiFragmentRoute,
 };
@@ -97,7 +97,7 @@ pub(crate) struct ContinuationVm {
     frames: Vec<Frame>,
     pending: Option<PendingBoundary>,
     active: Option<ActiveBoundary>,
-    deferred: Vec<Option<Box<DeferredBoundary>>>,
+    deferred: Vec<Option<DeferredBoundary>>,
     deferred_count: usize,
     at_body_end: bool,
     open_spans: Vec<OpenSpan>,
@@ -106,7 +106,9 @@ pub(crate) struct ContinuationVm {
     next_span_id: u32,
     keyed_instances: HashMap<u32, HashSet<BoundaryKey>>,
     keyed_instance_count: usize,
-    committed_modes: Vec<Option<BoundaryMode>>,
+    /// Fixed 64-byte bitsets covering `MAX_BOUNDARY_OCCURRENCES = 512` with zero heap allocation.
+    committed_bits: [u64; 8],
+    updatable_bits: [u64; 8],
     /// Occurrences already committed as [`BoundaryMode::Updatable`].
     ///
     /// The browser retains every updatable occurrence for the life of the
@@ -220,9 +222,8 @@ pub(crate) struct DeferredBodyTarget {
     pub(crate) instance_id: BoundaryInstanceId,
     pub(crate) declaration_id: u32,
     pub(crate) slot: u32,
-    pub(crate) render_slot: usize,
     pub(crate) body_start_index: usize,
-    pub(crate) best_route: Option<(String, RouteMatch)>,
+    pub(crate) best_route: Option<Box<(String, RouteMatch)>>,
 }
 
 /// Compact parked continuation for one deferred boundary occurrence.
@@ -262,23 +263,18 @@ struct OpenSpan {
 enum Frame {
     EnterFragment(u32),
     Fragment(FragmentFrame),
-    ComponentEnd(ComponentEndFrame),
-    IfEnd {
-        slot: u32,
-    },
-    Repeat(RepeatFrame),
-    GeneratedComponentStart {
-        tag: Box<str>,
-    },
-    GeneratedComponentEnd {
-        tag: Box<str>,
-        spanning: bool,
-    },
-    RouteEnd {
-        saved_route_base: Box<str>,
-        saved_route_children: Vec<WebUiFragmentRoute>,
-    },
-    Outlet(OutletFrame),
+    ComponentEnd(Box<ComponentEndFrame>),
+    IfEnd { slot: u32 },
+    Repeat(Box<RepeatFrame>),
+    GeneratedComponentStart { tag: Box<str> },
+    GeneratedComponentEnd { tag: Box<str>, spanning: bool },
+    RouteEnd(Box<RouteEndFrame>),
+    Outlet(Box<OutletFrame>),
+}
+
+struct RouteEndFrame {
+    saved_route_base: Box<str>,
+    saved_route_children: Vec<WebUiFragmentRoute>,
 }
 
 struct ComponentEndFrame {
@@ -290,11 +286,8 @@ struct ComponentEndFrame {
 
 struct FragmentFrame {
     slot: u32,
-    /// Prepared render slot for the same fragment list, used to read the
-    /// per-fragment metadata prepared when the protocol was loaded.
-    render_slot: usize,
     index: usize,
-    best_route: Option<(String, RouteMatch)>,
+    best_route: Option<Box<(String, RouteMatch)>>,
 }
 
 /// One in-flight `<for>` repeat.
@@ -361,7 +354,8 @@ impl ContinuationVm {
             next_span_id: 0,
             keyed_instances: HashMap::new(),
             keyed_instance_count: 0,
-            committed_modes: Vec::new(),
+            committed_bits: [0; 8],
+            updatable_bits: [0; 8],
             updatable_count: 0,
             component_count: protocol.component_index().len(),
             pending_span_candidate: None,
@@ -437,16 +431,33 @@ impl ContinuationVm {
 
     pub(crate) fn validate_update(&self, instance_id: BoundaryInstanceId) -> Result<usize> {
         let index = instance_id.index()?;
-        let Some(Some(mode)) = self.committed_modes.get(index) else {
+        let word = index >> 6;
+        let bit = 1u64 << (index & 63);
+        if self.committed_bits[word] & bit == 0 {
             return Err(boundary_order_error(
                 "update",
                 "the target boundary occurrence has not committed",
             ));
-        };
-        if *mode != BoundaryMode::Updatable {
+        }
+        if self.updatable_bits[word] & bit == 0 {
             return Err(super::error::boundary_not_updatable_error(index));
         }
         Ok(index)
+    }
+
+    fn activate_boundary(
+        &mut self,
+        active: ActiveBoundary,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Result<()> {
+        let streaming = streaming_state(context)?;
+        streaming.active_boundary = Some(active.instance_id.raw());
+        streaming.checkpoint_tags.clear();
+        streaming.checkpoint_walk_roots.clear();
+        streaming.checkpoint_seen.fill(0);
+        streaming.checkpoint_needs_expansion = false;
+        self.active = Some(active);
+        Ok(())
     }
 
     pub(crate) fn begin_resume(
@@ -468,19 +479,15 @@ impl ContinuationVm {
             ));
         };
         super::write_range_marker(context.writer, "<!--wb:", instance_id.raw())?;
-        let streaming = streaming_state(context)?;
-        streaming.active_boundary = Some(instance_id.raw());
-        streaming.checkpoint_tags.clear();
-        streaming.checkpoint_walk_roots.clear();
-        streaming.checkpoint_seen.fill(0);
-        streaming.checkpoint_needs_expansion = false;
-        self.active = Some(ActiveBoundary {
-            instance_id: pending.instance_id,
-            declaration_id: pending.declaration_id,
-            mode,
-            deferred: false,
-        });
-        Ok(())
+        self.activate_boundary(
+            ActiveBoundary {
+                instance_id: pending.instance_id,
+                declaration_id: pending.declaration_id,
+                mode,
+                deferred: false,
+            },
+            context,
+        )
     }
 
     pub(crate) fn take_deferred(
@@ -498,7 +505,7 @@ impl ContinuationVm {
         if self.deferred_count == 0 {
             self.deferred.clear();
         }
-        Ok(*deferred)
+        Ok(deferred)
     }
 
     pub(super) fn take_frames(&mut self) -> SavedFrames {
@@ -515,22 +522,18 @@ impl ContinuationVm {
         mode: BoundaryMode,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
-        let streaming = streaming_state(context)?;
-        streaming.active_boundary = Some(target.instance_id.raw());
-        streaming.checkpoint_tags.clear();
-        streaming.checkpoint_walk_roots.clear();
-        streaming.checkpoint_seen.fill(0);
-        streaming.checkpoint_needs_expansion = false;
-        self.active = Some(ActiveBoundary {
-            instance_id: target.instance_id,
-            declaration_id: target.declaration_id,
-            mode,
-            deferred: true,
-        });
+        self.activate_boundary(
+            ActiveBoundary {
+                instance_id: target.instance_id,
+                declaration_id: target.declaration_id,
+                mode,
+                deferred: true,
+            },
+            context,
+        )?;
         self.frames.clear();
         self.frames.push(Frame::Fragment(FragmentFrame {
             slot: target.slot,
-            render_slot: target.render_slot,
             index: target.body_start_index,
             best_route: target.best_route,
         }));
@@ -543,24 +546,24 @@ impl ContinuationVm {
         mode: BoundaryMode,
     ) -> Result<()> {
         let index = instance_id.index()?;
-        if self.committed_modes.len() <= index {
-            self.committed_modes.resize(index + 1, None);
-        }
-        if self.committed_modes[index].is_some() {
+        let word = index >> 6;
+        let bit = 1u64 << (index & 63);
+        if self.committed_bits[word] & bit != 0 {
             return Err(duplicate_boundary_commit_error(instance_id.raw()));
         }
+        self.committed_bits[word] |= bit;
         // Counted only when a checkpoint reaches the client so refused commits
         // never consume the browser's updatable retention budget.
         if mode == BoundaryMode::Updatable {
+            self.updatable_bits[word] |= bit;
             self.updatable_count = self.updatable_count.saturating_add(1);
         }
-        self.committed_modes[index] = Some(mode);
         Ok(())
     }
 
     /// Defer the pending cursor boundary: emit its DPU placeholder (`<?marker>`
     /// or `<?start>...fallback...<?end>`), park its compact continuation, and
-    /// advance the frame past its inline body.
+    /// advance the frame past its inline body in O(1).
     pub(crate) fn defer_pending<'data>(
         &mut self,
         handler: &WebUIHandler,
@@ -596,22 +599,15 @@ impl ContinuationVm {
                 "pending boundary start marker is missing".to_string(),
             ));
         };
-        let end_index = list.fragments[frame.index..]
-            .iter()
-            .position(|f| {
-                matches!(
-                    f.fragment.as_ref(),
-                    Some(Fragment::Boundary(b))
-                        if b.phase() == BoundaryPhase::End
-                            && b.declaration_id == pending.declaration_id
-                )
-            })
-            .map(|offset| frame.index + offset)
+        let prepared = context.render_fragments.list(frame.slot as usize);
+        let end_index = prepared
+            .and_then(|p| p.boundary_end_index(start_index))
             .ok_or_else(|| {
                 HandlerError::Invariant(
                     "pending boundary is missing its matching end marker".to_string(),
                 )
             })?;
+        let fallback_slot = prepared.and_then(|p| p.target(start_index));
 
         let raw_id = pending.instance_id.raw();
         if start_boundary.fallback_fragment_id.is_empty() {
@@ -620,7 +616,11 @@ impl ContinuationVm {
             super::write_id_wrapped(context.writer, "<?start name=\"wb", raw_id, "\">")?;
             let saved_plugin = context.plugin.take();
             let render_result = self.render_boundary_free(context, |ctx| {
-                handler.process_fragment_target(None, &start_boundary.fallback_fragment_id, ctx)
+                handler.process_fragment_target(
+                    fallback_slot,
+                    &start_boundary.fallback_fragment_id,
+                    ctx,
+                )
             });
             context.plugin = saved_plugin;
             render_result?;
@@ -641,21 +641,25 @@ impl ContinuationVm {
         } else {
             context.route_children.as_ref().to_vec()
         };
+        let local_vars = if context.local_vars.is_empty() {
+            crate::ScopeMap::default()
+        } else {
+            context.local_vars.clone()
+        };
         let style_source_scope = streaming_state(context)?.style_source_scope();
-        self.deferred[index] = Some(Box::new(DeferredBoundary {
+        self.deferred[index] = Some(DeferredBoundary {
             target: DeferredBodyTarget {
                 instance_id: pending.instance_id,
                 declaration_id: pending.declaration_id,
                 slot: frame.slot,
-                render_slot: frame.render_slot,
                 body_start_index: frame.index,
                 best_route: frame.best_route.clone(),
             },
-            local_vars: context.local_vars.clone(),
+            local_vars,
             route_base,
             route_children,
             style_source_scope,
-        }));
+        });
         self.deferred_count = self.deferred_count.saturating_add(1);
         frame.index = end_index + 1;
         self.push(Frame::Fragment(frame))
@@ -695,7 +699,7 @@ impl ContinuationVm {
                         return Ok(status);
                     }
                 }
-                Frame::ComponentEnd(frame) => self.end_component(frame, protocol, context)?,
+                Frame::ComponentEnd(frame) => self.end_component(*frame, protocol, context)?,
                 Frame::IfEnd { slot } => {
                     if let Some(plugin) = context.plugin.as_mut() {
                         let fragment_id = protocol
@@ -717,13 +721,10 @@ impl ContinuationVm {
                         self.finish_span(&tag, handler, context)?;
                     }
                 }
-                Frame::RouteEnd {
-                    saved_route_base,
-                    saved_route_children,
-                } => {
+                Frame::RouteEnd(frame) => {
                     context.writer.write("</webui-route>")?;
-                    context.route_base = Cow::Owned(saved_route_base.into_string());
-                    context.route_children = Cow::Owned(saved_route_children);
+                    context.route_base = Cow::Owned(frame.saved_route_base.into_string());
+                    context.route_children = Cow::Owned(frame.saved_route_children);
                 }
                 Frame::Outlet(frame) => self.step_outlet(frame, handler, protocol, context)?,
             }
@@ -827,7 +828,7 @@ impl ContinuationVm {
                     self.process_signal(signal, handler, context)?;
                 }
                 Some(Fragment::Attribute(attribute)) => {
-                    let prepared = context.render_fragments.list(frame.render_slot);
+                    let prepared = context.render_fragments.list(frame.slot as usize);
                     handler.process_attribute(
                         attribute,
                         prepared.and_then(|prepared| prepared.target(index)),
@@ -840,21 +841,20 @@ impl ContinuationVm {
                         active.on_element_data(&plugin.data, context.writer)?;
                     }
                 }
-                Some(Fragment::Boundary(boundary)) => {
-                    if boundary.phase() == BoundaryPhase::End {
-                        self.finish_boundary(boundary, handler, context)?;
-                        if goal == StepGoal::CommitBoundary {
-                            // The checkpoint just flushed, so the committed
-                            // occurrence ends this step: the parent bytes that
-                            // follow belong to the caller's next `advance`.
-                            self.push(Frame::Fragment(frame))?;
-                            return Ok(Some(StreamStatus {
-                                boundary: None,
-                                done: false,
-                            }));
-                        }
-                        continue;
+                Some(Fragment::BoundaryEnd(declaration_id)) => {
+                    self.finish_boundary(*declaration_id, handler, context)?;
+                    if goal == StepGoal::CommitBoundary {
+                        // The checkpoint just flushed, so the committed
+                        // occurrence ends this step: the parent bytes that
+                        // follow belong to the caller's next `advance`.
+                        self.push(Frame::Fragment(frame))?;
+                        return Ok(Some(StreamStatus {
+                            boundary: None,
+                            done: false,
+                        }));
                     }
+                }
+                Some(Fragment::Boundary(boundary)) => {
                     let descriptor =
                         self.discover_boundary(boundary, handler, protocol, context)?;
                     self.push(Frame::Fragment(frame))?;
@@ -869,7 +869,7 @@ impl ContinuationVm {
                     };
                     let target = context
                         .render_fragments
-                        .list(frame.render_slot)
+                        .list(frame.slot as usize)
                         .map(|prepared| prepared.component_target(index))
                         .unwrap_or(crate::ComponentRenderTarget::UNRESOLVED);
                     if target
@@ -894,7 +894,7 @@ impl ContinuationVm {
                 Some(Fragment::IfCond(if_cond)) => {
                     let target = context
                         .render_fragments
-                        .list(frame.render_slot)
+                        .list(frame.slot as usize)
                         .and_then(|prepared| prepared.target(index));
                     if target
                         .and_then(|target| context.render_fragments.list(target))
@@ -912,7 +912,7 @@ impl ContinuationVm {
                 Some(Fragment::ForLoop(for_loop)) => {
                     let target = context
                         .render_fragments
-                        .list(frame.render_slot)
+                        .list(frame.slot as usize)
                         .and_then(|prepared| prepared.target(index));
                     if target
                         .and_then(|target| context.render_fragments.list(target))
@@ -930,7 +930,7 @@ impl ContinuationVm {
                 Some(Fragment::Route(route)) => {
                     let route_match = frame
                         .best_route
-                        .as_ref()
+                        .as_deref()
                         .filter(|(key, _)| *key == route.fragment_id)
                         .map(|(_, route_match)| route_match.clone());
                     self.push(Frame::Fragment(frame))?;
@@ -1107,12 +1107,12 @@ impl ContinuationVm {
             plugin.push_scope();
         }
         let saved_style_source_scope = streaming_state(context)?.enter_style_source_scope(origin);
-        self.push(Frame::ComponentEnd(ComponentEndFrame {
+        self.push(Frame::ComponentEnd(Box::new(ComponentEndFrame {
             saved_local_vars,
             component_slot: slot,
             owns_css_tree,
             saved_style_source_scope,
-        }))?;
+        })))?;
         self.push(Frame::EnterFragment(slot))?;
         Ok(())
     }
@@ -1210,19 +1210,19 @@ impl ContinuationVm {
             .open_repeats
             .checked_add(1)
             .ok_or_else(|| continuation_limit_error(MAX_CONTINUATION_DEPTH))?;
-        self.push(Frame::Repeat(RepeatFrame {
+        self.push(Frame::Repeat(Box::new(RepeatFrame {
             slot: fragment_slot(protocol, &for_loop.fragment_id)?,
             item_name: for_loop.item.clone().into(),
             items: items.into_iter(),
             index: 0,
             saved_value,
-        }))
+        })))
     }
 
     /// Close the item the repeat just rendered, then open the next one.
     fn step_repeat(
         &mut self,
-        mut frame: RepeatFrame,
+        mut frame: Box<RepeatFrame>,
         protocol: &crate::Protocol,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
@@ -1324,16 +1324,16 @@ impl ContinuationVm {
             }
             self.keyed_instance_count += 1;
         }
-        let (owner, name) = match protocol.boundary_declaration(boundary.declaration_id) {
-            Some(declaration) => (
-                Arc::clone(&declaration.owner),
-                Arc::clone(&declaration.name),
-            ),
-            None => (
-                Arc::from(boundary.owner_fragment_id.as_str()),
-                Arc::from(boundary.name.as_str()),
-            ),
-        };
+        let declaration = protocol
+            .boundary_declaration(boundary.declaration_id)
+            .ok_or_else(|| {
+                HandlerError::Invariant(format!(
+                    "boundary declaration {} is missing from protocol index",
+                    boundary.declaration_id
+                ))
+            })?;
+        let owner = Arc::clone(&declaration.owner);
+        let name = Arc::clone(&declaration.name);
         let deferrable = boundary.deferrable
             && context.shadow_style_roots.is_empty()
             && self.open_spans.is_empty();
@@ -1393,10 +1393,9 @@ impl ContinuationVm {
         handler: &WebUIHandler,
         context: &WebUIProcessContext<'_, '_, '_>,
     ) -> Result<Option<BoundaryKey>> {
-        let Some(raw) = boundary.key.as_deref() else {
+        let Some(path) = boundary.key.as_deref() else {
             return Ok(None);
         };
-        let path = boundary_key_path(raw);
         let Some(value) = handler.resolve_value_owned(path, context) else {
             return Err(invalid_boundary_key_error(
                 boundary.declaration_id,
@@ -1417,7 +1416,7 @@ impl ContinuationVm {
 
     fn finish_boundary(
         &mut self,
-        marker: &WebUIFragmentBoundary,
+        declaration_id: u32,
         handler: &WebUIHandler,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
@@ -1427,7 +1426,7 @@ impl ContinuationVm {
                 "a boundary end marker has no active occurrence",
             ));
         };
-        if active.declaration_id != marker.declaration_id
+        if active.declaration_id != declaration_id
             || streaming_state(context)?.active_boundary != Some(active.instance_id.raw())
         {
             return Err(boundary_order_error(
@@ -1677,10 +1676,10 @@ impl ContinuationVm {
             Cow::Owned(route.children.clone()),
         )
         .into_owned();
-        self.push(Frame::RouteEnd {
+        self.push(Frame::RouteEnd(Box::new(RouteEndFrame {
             saved_route_base,
             saved_route_children,
-        })?;
+        })))?;
         if !route.fragment_id.is_empty() {
             self.push(Frame::GeneratedComponentStart {
                 tag: route.fragment_id.clone().into(),
@@ -1716,16 +1715,16 @@ impl ContinuationVm {
                 }
             }
         }
-        self.push(Frame::Outlet(OutletFrame {
+        self.push(Frame::Outlet(Box::new(OutletFrame {
             routes,
             index: 0,
             best,
-        }))
+        })))
     }
 
     fn step_outlet(
         &mut self,
-        mut frame: OutletFrame,
+        mut frame: Box<OutletFrame>,
         handler: &WebUIHandler,
         protocol: &crate::Protocol,
         context: &mut WebUIProcessContext<'_, '_, '_>,
@@ -1877,7 +1876,7 @@ impl ContinuationVm {
             }
             Some(Fragment::Boundary(boundary)) => {
                 if let Some(key) = boundary.key.as_deref() {
-                    insert_top_level_key(keys, boundary_key_path(key));
+                    insert_top_level_key(keys, key);
                 }
                 if !boundary.fallback_fragment_id.is_empty() {
                     pending.push(&boundary.fallback_fragment_id);
@@ -1982,14 +1981,6 @@ fn collect_condition_keys(condition: &ConditionExpr, keys: &mut HashSet<String>)
     }
 }
 
-fn boundary_key_path(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix("{{")
-        .and_then(|value| value.strip_suffix("}}"))
-        .map_or(trimmed, str::trim)
-}
-
 fn insert_top_level_key(keys: &mut HashSet<String>, path: &str) {
     let Some(first) = path.split('.').next() else {
         return;
@@ -2006,27 +1997,30 @@ fn fragment_slot(protocol: &crate::Protocol, id: &str) -> Result<u32> {
         .ok_or_else(|| HandlerError::MissingFragment(id.to_string()))
 }
 
-/// Park a freshly entered record, pre-selecting its best route match.
-///
-/// The record is already resolved by the caller's step-local cache, so entering
-/// a child costs no additional lookup.
+/// Park a freshly entered record, pre-selecting its best route match only when
+/// the compiled fragment list actually contains `<route>` children.
 fn open_fragment(
     slot: u32,
     list: &webui_protocol::FragmentList,
     context: &WebUIProcessContext<'_, '_, '_>,
 ) -> FragmentFrame {
-    let best_route = crate::route_renderer::find_best_route_match(
-        &list.fragments,
-        context.request_path,
-        &context.route_base,
-        context.route_index,
-    );
+    let has_routes = context
+        .render_fragments
+        .list(slot as usize)
+        .is_some_and(crate::RenderFragmentList::has_routes);
+    let best_route = if has_routes {
+        crate::route_renderer::find_best_route_match(
+            &list.fragments,
+            context.request_path,
+            &context.route_base,
+            context.route_index,
+        )
+        .map(Box::new)
+    } else {
+        None
+    };
     FragmentFrame {
         slot,
-        // Render slots and continuation slots are the same numbering: both index
-        // the protocol's sorted fragment IDs. Reading prepared metadata therefore
-        // costs no ID lookup. `render_slots_match_continuation_slots` pins this.
-        render_slot: slot as usize,
         index: 0,
         best_route,
     }
@@ -2188,7 +2182,6 @@ mod tests {
                             name: "row".to_string(),
                             key: None,
                             may_repeat: false,
-                            phase: BoundaryPhase::Start as i32,
                             fallback_fragment_id: String::new(),
                             deferrable: false,
                         }))),

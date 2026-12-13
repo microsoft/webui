@@ -1936,24 +1936,22 @@ describe('streaming coordinator pipeline', () => {
   });
 
   test('queueCatalogStyles skips well-formed empty deltas while preserving non-empty and malformed payloads', () => {
-    const startLen = styleCatalogContract.pendingCatalogStyles?.length ?? 0;
+    const doc = {} as Document;
     try {
       for (const strategy of ['link', 'style', 'module'] as const) {
-        styleCatalogContract.queueCatalogStyles({ version: 1, strategy, resources: {}, closures: {} }, undefined);
+        styleCatalogContract.queueCatalogStyles({ version: 1, strategy, resources: {}, closures: {} }, doc);
       }
-      assert.equal(styleCatalogContract.pendingCatalogStyles?.length ?? 0, startLen);
+      assert.equal(styleCatalogContract.pendingCatalogStyles.get(doc)?.length ?? 0, 0);
 
       const nonEmpty = { version: 1, strategy: 'link', resources: { a: { kind: 'link', href: 'a.css' } }, closures: {} };
       const malformed = { version: 2, strategy: 'link', resources: {}, closures: {} };
       const badStrategy = { version: 1, strategy: 'invalid', resources: {}, closures: {} };
-      styleCatalogContract.queueCatalogStyles(nonEmpty, undefined);
-      styleCatalogContract.queueCatalogStyles(malformed, undefined);
-      styleCatalogContract.queueCatalogStyles(badStrategy, undefined);
-      assert.equal(styleCatalogContract.pendingCatalogStyles?.length, startLen + 3);
+      styleCatalogContract.queueCatalogStyles(nonEmpty, doc);
+      styleCatalogContract.queueCatalogStyles(malformed, doc);
+      styleCatalogContract.queueCatalogStyles(badStrategy, doc);
+      assert.equal(styleCatalogContract.pendingCatalogStyles.get(doc)?.length, 3);
     } finally {
-      if (styleCatalogContract.pendingCatalogStyles) {
-        styleCatalogContract.pendingCatalogStyles.length = startLen;
-      }
+      styleCatalogContract.pendingCatalogStyles.delete(doc);
     }
   });
 

@@ -337,6 +337,8 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
   } else {
     expect(pure48.jsRequests).toBe(1);
     expect(pure48.observerInstances).toBeGreaterThanOrEqual(1);
+    // O(1) observer budget: body observer (+ at most one reused tail observer).
+    expect(pure48.observerInstances).toBeLessThanOrEqual(2);
     expect(pure48.observerCallbacks).toBeGreaterThan(0);
   }
 
@@ -349,6 +351,7 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
   } else {
     expect(pure120.jsRequests).toBe(1);
     expect(pure120.observerInstances).toBeGreaterThanOrEqual(1);
+    expect(pure120.observerInstances).toBeLessThanOrEqual(2);
   }
 
   // 3) Interactive 48-slot reverse-order proof (pure-ESM bare startStreaming() + metric-card)
@@ -361,6 +364,8 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
   } else {
     expect(interactive48.dpuFallbackBrotli).toBeGreaterThan(0);
     expect(interactive48.observerInstances).toBeGreaterThanOrEqual(1);
+    // O(1) observer budget: watcher + body observer (+ at most one reused tail observer).
+    expect(interactive48.observerInstances).toBeLessThanOrEqual(3);
     expect(interactive48.observerCallbacks).toBeGreaterThan(0);
   }
 });

@@ -41,15 +41,8 @@ type BoundaryAbandonable = Element & {
 
 /** Clear both coordinator and element-owned streaming state from one root. */
 export function abandonDeferredElement(el: Element): void {
-  let marked = false;
   try {
-    marked = STREAMING_ROOT_ATTRS.some((attr) => el.hasAttribute(attr));
-  } catch {
-    removeStreamingAttributes(el);
-    return;
-  }
-  if (!marked) return;
-  try {
+    if (!STREAMING_ROOT_ATTRS.some((attr) => el.hasAttribute(attr))) return;
     const hook = (el as BoundaryAbandonable)[STREAMING_BOUNDARY_ABANDON];
     if (typeof hook === 'function') hook.call(el);
   } catch (error) {

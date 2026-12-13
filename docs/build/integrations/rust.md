@@ -467,7 +467,8 @@ The entry template must load its application module with an early
 [Progressive Streaming Hydration](/build/hydration#progressive-streaming-hydration)
 and the
 [`<boundary>` directive](/learn/directives/boundary) for the
-authoring and lifecycle contract. That application entry must import
+authoring and lifecycle contract. That application entry must start the
+coordinator with `startStreaming(options?)` from
 `@microsoft/webui-framework/streaming.js` before component registration
 modules. The default framework entry does not include the streaming coordinator.
 

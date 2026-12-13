@@ -952,8 +952,9 @@ For a coordinator-only head script, follow the
 [bundler-independent delivery contract](/build/hydration#separate-coordinator-and-application-assets).
 Configure script URLs through your existing asset handoff; the native
 `StreamingSession` does not depend on a bundler or read asset manifests.
-The application explicitly imports `@microsoft/webui-framework/streaming.js`
-in its own early entry and registers that entry with its bundler.
+The application explicitly calls `startStreaming(options?)` from
+`@microsoft/webui-framework/streaming.js` in its own early entry and registers
+that entry with its bundler.
 Application registrations may load later, but are required before their
 components become interactive.
 

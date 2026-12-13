@@ -28,9 +28,9 @@ import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
  * streaming gate is open before any authored `.define()` runs.
  */
 
-// Install the streaming coordinator (side effect) before component imports so
-// the gate is open before their `.define()` calls run.
-import '@microsoft/webui-framework/streaming.js';
+// Install the streaming coordinator before component imports so the gate is
+// open before their `.define()` calls run.
+import './streaming-init.js';
 
 window.addEventListener('webui:hydration-complete', logHydrationTiming);
 

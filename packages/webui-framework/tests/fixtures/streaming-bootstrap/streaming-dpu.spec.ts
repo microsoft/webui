@@ -345,3 +345,52 @@ test('hydrates out-of-order patches when streaming.js loads late after response 
     gate.resolve();
   }
 });
+
+test('non-DPU fallback holds mid-element scriptless chunk splits until </template>\\n closes without truncation', async ({
+  page,
+  request,
+  browserName,
+}) => {
+  if (browserName === 'webkit') test.skip();
+  const isSimulatedFallback = browserName === 'chromium';
+  if (isSimulatedFallback) {
+    await page.addInitScript(() => {
+      delete (HTMLTemplateElement.prototype as unknown as Record<string, unknown>).htmlFor;
+    });
+  }
+
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
+  const id = randomUUID();
+  const query = new URLSearchParams({ id });
+  if (isSimulatedFallback) query.set('simulateNonDpu', '1');
+
+  try {
+    await page.goto(`/streaming-bootstrap/dpu.html?${query.toString()}`, { waitUntil: 'commit' });
+    await expect(page.getByTestId('shell-footer')).toHaveText('Shell painted immediately');
+
+    // First half of `<template for="wb1"><p data-testid="note-body">Split ` arrives without `</template>\n`.
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=scriptless-split-1`);
+    // Wait briefly to confirm fallback does NOT prematurely tear down the fallback or detach mid-element.
+    await page.waitForTimeout(40);
+    await expect(page.getByTestId('fb-1')).toBeVisible();
+
+    // Second half `across TCP chunks</p></template>\n` closes the template atomically.
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=scriptless-split-2`);
+    await expect(page.getByTestId('note-body')).toHaveText('Split across TCP chunks');
+    await expect(page.getByTestId('fb-1')).toHaveCount(0);
+
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=finish`);
+    await page.waitForFunction(() => window.__streamingCompletions === 1);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    await expect(page.locator('template[for]')).toHaveCount(0);
+  } finally {
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=finish`);
+  }
+});

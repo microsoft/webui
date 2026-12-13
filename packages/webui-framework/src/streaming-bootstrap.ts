@@ -43,24 +43,25 @@ export function applyBoundaryBootstrap(
   for (const key of Object.keys(bootstrap)) {
     if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
     const val = (bootstrap as Record<string, unknown>)[key];
+    const cur = runtime[key];
     if (key === 'inventory' || key === 'styleInventory') {
-      runtime[key] = mergeInventoryBits(typeof runtime[key] === 'string' ? runtime[key] as string : '', (val as string) ?? '');
+      runtime[key] = mergeInventoryBits(typeof cur === 'string' ? cur : '', (val as string) ?? '');
     } else if (key === 'css' || key === 'styles') {
       if (Array.isArray(val)) {
-        const list = Array.isArray(runtime[key]) ? (runtime[key] as string[]) : (runtime[key] = []);
+        const list = Array.isArray(cur) ? (cur as string[]) : (runtime[key] = []);
         for (const item of val) if (!list.includes(item)) list.push(item);
       }
-    } else if (key === 'virtualSeeds') {
-      if (Array.isArray(val) && val.length > 0) {
-        const cur = runtime[key];
-        if (Array.isArray(cur)) {
-          for (const seed of val as Array<{ id?: unknown } | undefined>) {
-            const idx = cur.findIndex((s: { id?: unknown } | undefined) => s?.id === seed?.id);
-            if (idx >= 0) cur[idx] = seed;
-            else cur.push(seed);
-          }
-        } else runtime[key] = val.slice();
-      }
+    } else if (key === 'virtualSeeds' && Array.isArray(val) && val.length) {
+      if (Array.isArray(cur)) {
+        for (const s of val as Array<{ id?: unknown } | undefined>) {
+          const l = (cur[cur.length - 1] as { id?: unknown } | undefined)?.id;
+          const i = typeof s?.id === 'number' && typeof l === 'number' && s.id > l
+            ? -1
+            : cur.findIndex((x: { id?: unknown } | undefined) => x?.id === s?.id);
+          if (i >= 0) cur[i] = s;
+          else cur.push(s);
+        }
+      } else runtime[key] = val.slice();
     } else {
       runtime[key] = val;
     }

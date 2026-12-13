@@ -7,7 +7,10 @@ import {
   isPendingInline,
 } from './element/style-catalog.js';
 import { streamingHooks } from './streaming-hooks.js';
-import { MAX_MARKER_SCAN_NODES } from './streaming-dom.js';
+import {
+  MAX_MARKER_SCAN_NODES,
+  nextWithinRoot,
+} from './streaming-dom.js';
 import type { HydrationRange } from './streaming-dom.js';
 import type { StreamedComponentStyles } from './streaming-protocol.js';
 import type { ComponentStyles } from './element/style-catalog.js';
@@ -17,31 +20,26 @@ function resolveInlineStyles(
   range?: HydrationRange,
 ): void {
   let pending = 0;
-  for (const id in resources) if (isPendingInline(resources[id])) pending++;
+  for (const id in resources) {
+    if (Object.hasOwn(resources, id) && isPendingInline(resources[id])) pending++;
+  }
   if (!pending) return;
 
-  let cursor: Node | null = range?.start?.nextSibling ?? null;
+  const root = range?.start?.parentNode;
   const end = range?.end ?? null;
-  const stack: Element[] = [];
-  let visited = 0;
-
-  while (pending > 0) {
-    let el = stack.pop();
-    if (!el) {
-      while (cursor && cursor !== end && cursor.nodeType !== 1) cursor = cursor.nextSibling;
-      if (!cursor || cursor === end) break;
-      el = cursor as Element;
-      cursor = cursor.nextSibling;
-    } else if (el.nextElementSibling) {
-      stack.push(el.nextElementSibling);
-    }
-
-    if (++visited > MAX_MARKER_SCAN_NODES) {
-      fail(`Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes.`);
-    }
-
-    if (el.tagName === 'STYLE') {
-      if (el.hasAttribute('data-ws-style')) {
+  if (root) {
+    let visited = 0;
+    for (
+      let node: Node | null = range!.start!.nextSibling;
+      pending > 0 && node && node !== end;
+      node = nextWithinRoot(node, root)
+    ) {
+      if (node.nodeType !== 1) continue;
+      if (++visited > MAX_MARKER_SCAN_NODES) {
+        fail(`Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes.`);
+      }
+      const el = node as Element;
+      if (el.tagName === 'STYLE' && el.hasAttribute('data-ws-style')) {
         const r = resources[el.getAttribute('data-webui-resource') ?? ''];
         if (isPendingInline(r)) {
           (r as { css: string | null }).css = el.textContent ?? '';
@@ -49,9 +47,6 @@ function resolveInlineStyles(
           pending--;
         }
       }
-    } else {
-      if (el.firstElementChild) stack.push(el.firstElementChild);
-      if (el.shadowRoot?.firstElementChild) stack.push(el.shadowRoot.firstElementChild);
     }
   }
 

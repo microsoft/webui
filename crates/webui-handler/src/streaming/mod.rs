@@ -7,7 +7,7 @@ mod checkpoint;
 mod error;
 mod inventory;
 mod owned;
-mod preload_hoist;
+pub(crate) mod preload_hoist;
 mod root;
 mod session;
 mod snapshot;
@@ -56,7 +56,7 @@ pub(super) struct MarkerBuffer {
 }
 
 impl MarkerBuffer {
-    const CAPACITY: usize = 96;
+    const CAPACITY: usize = 160;
 
     pub(super) const fn new() -> Self {
         Self {
@@ -258,8 +258,8 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
 
     fn stream_flush(&mut self) -> Result<()> {
         if self.opening_active {
-            return Err(HandlerError::Invariant(
-                "streaming flush attempted while a component opening was buffered".to_string(),
+            return Err(streaming_invariant_error(
+                "streaming flush attempted while a component opening was buffered",
             ));
         }
         // A flush at a position already delivered would cost a syscall without
@@ -274,8 +274,8 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
 
     fn stream_begin_component(&mut self) -> Result<()> {
         if self.opening_active {
-            return Err(HandlerError::Invariant(
-                "nested component opening buffers are not valid".to_string(),
+            return Err(streaming_invariant_error(
+                "nested component opening buffers are not valid",
             ));
         }
         self.opening_buf.clear();
@@ -289,8 +289,8 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
 
     fn stream_mark_component_root(&mut self) -> Result<()> {
         if !self.opening_active {
-            return Err(HandlerError::Invariant(
-                "component root marker has no buffered opening".to_string(),
+            return Err(streaming_invariant_error(
+                "component root marker has no buffered opening",
             ));
         }
         if self
@@ -298,8 +298,8 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
             .replace(self.opening_buf.len())
             .is_some()
         {
-            return Err(HandlerError::Invariant(
-                "component opening contains duplicate root markers".to_string(),
+            return Err(streaming_invariant_error(
+                "component opening contains duplicate root markers",
             ));
         }
         Ok(())
@@ -312,15 +312,15 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         deferred: bool,
     ) -> Result<()> {
         if !self.opening_active {
-            return Err(HandlerError::Invariant(
-                "component opening commit has no buffered bytes".to_string(),
+            return Err(streaming_invariant_error(
+                "component opening commit has no buffered bytes",
             ));
         }
         self.opening_active = false;
         let Some(root_offset) = self.opening_root_offset.take() else {
             self.reset_opening_buf();
-            return Err(HandlerError::Invariant(
-                "buffered component opening has no compiler root marker".to_string(),
+            return Err(streaming_invariant_error(
+                "buffered component opening has no compiler root marker",
             ));
         };
         if let Some(id) = span_id {
@@ -362,11 +362,18 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
     }
 }
 
-pub(super) fn streaming_state<'a, 'data>(
-    context: &'a mut WebUIProcessContext<'data, '_, '_>,
-) -> Result<&'a mut StreamingRenderState<'data>> {
+#[cold]
+#[inline(never)]
+fn streaming_invariant_error(reason: &'static str) -> HandlerError {
+    HandlerError::Invariant(reason.to_string())
+}
+
+#[inline]
+pub(super) fn streaming_state<'a, 'data, 'output>(
+    context: &'a mut WebUIProcessContext<'data, '_, 'output>,
+) -> Result<&'a mut StreamingRenderState<'data, 'output>> {
     context.streaming.as_deref_mut().ok_or_else(|| {
-        HandlerError::Invariant("streaming signal processed outside a streaming render".to_string())
+        streaming_invariant_error("streaming signal processed outside a streaming render")
     })
 }
 

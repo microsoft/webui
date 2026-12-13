@@ -153,7 +153,7 @@ const ORDINARY_ENTRY =
   `import { startRuntime } from './runtime.js';\nimport { WebUIElement } from './index.js';\nstartRuntime();\n${ISLAND_DEFINITION}`;
 
 const STREAMING_ENTRY =
-  `import './streaming-entry.js';\n${ORDINARY_ENTRY}`;
+  `import { startStreaming } from './streaming-runtime.js';\nimport { streamingSpans } from './streaming-spans.js';\nimport { streamingStyles } from './streaming-styles-entry.js';\nimport { streamingStaticHosts } from './streaming-template-hosts.js';\nstartStreaming({ spans: streamingSpans, styles: streamingStyles, staticHosts: streamingStaticHosts(() => import('./static-hosts.js').then((m) => m.staticHosts())) });\n${ORDINARY_ENTRY}`;
 
 async function bundle(kind: Fixture['kind'], contents: string): Promise<Fixture> {
   const result = await build({

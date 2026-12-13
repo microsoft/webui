@@ -1476,7 +1476,7 @@ mod tests {
     #[test]
     fn streaming_checkpoint_flushes_light_spacer_css_before_end_marker() {
         use crate::{FlushWriter, Protocol};
-        use webui_protocol::{BoundaryPhase, WebUiFragmentBoundary};
+        use webui_protocol::WebUiFragmentBoundary;
 
         struct FlushSink(String);
         impl ResponseWriter for FlushSink {
@@ -1519,7 +1519,6 @@ mod tests {
                                 name: "feed".to_string(),
                                 key: None,
                                 may_repeat: false,
-                                phase: BoundaryPhase::Start as i32,
                                 fallback_fragment_id: String::new(),
                                 deferrable: true,
                             }),
@@ -1528,20 +1527,7 @@ mod tests {
                     WebUIFragment::raw("<div class=\"list\">"),
                     WebUIFragment::for_loop_with_virtual("item", "items", "for-0", Some(vcfg)),
                     WebUIFragment::raw("</div>"),
-                    WebUIFragment {
-                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
-                            Box::new(WebUiFragmentBoundary {
-                                declaration_id: 0,
-                                owner_fragment_id: "index.html".to_string(),
-                                name: "feed".to_string(),
-                                key: None,
-                                may_repeat: false,
-                                phase: BoundaryPhase::End as i32,
-                                fallback_fragment_id: String::new(),
-                                deferrable: false,
-                            }),
-                        )),
-                    },
+                    WebUIFragment::boundary_end(0),
                     WebUIFragment::signal("}}}webui:body_end", true),
                     WebUIFragment::raw("</body></html>"),
                 ],

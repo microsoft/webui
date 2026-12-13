@@ -306,7 +306,10 @@ pub struct FragmentList {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WebUiFragment {
-    #[prost(oneof = "web_ui_fragment::Fragment", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(
+        oneof = "web_ui_fragment::Fragment",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+    )]
     pub fragment: ::core::option::Option<web_ui_fragment::Fragment>,
 }
 /// Nested message and enum types in `WebUIFragment`.
@@ -334,14 +337,20 @@ pub mod web_ui_fragment {
         Outlet(super::WebUiFragmentOutlet),
         #[prost(message, tag = "10")]
         Boundary(::prost::alloc::boxed::Box<super::WebUiFragmentBoundary>),
+        /// Closes the inline boundary tape opened by the matching Boundary start in
+        /// the same fragment list. Carries only the declaration_id without allocating
+        /// a boxed WebUIFragmentBoundary struct.
+        #[prost(uint32, tag = "11")]
+        BoundaryEnd(u32),
     }
 }
-/// Compile-time streaming boundary declaration, written as an inline tape.
+/// Compile-time streaming boundary declaration start marker, written as an
+/// inline tape.
 ///
-/// A declaration emits a start marker and an end marker into its owner's
-/// fragment record, with the body fragments in between. Ordinary rendering
-/// therefore walks the body without any extra record lookup, and streaming
-/// suspends and resumes inside the record it is already traversing.
+/// A declaration emits a Boundary start marker and a BoundaryEnd marker into
+/// its owner's fragment record, with the body fragments in between. Ordinary
+/// rendering therefore walks the body without any extra record lookup, and
+/// streaming suspends and resumes inside the record it is already traversing.
 ///
 /// A declaration can produce multiple response-local occurrences through
 /// components, conditions, loops, and routes. Runtime occurrence IDs are
@@ -358,7 +367,8 @@ pub struct WebUiFragmentBoundary {
     /// Free-form authored name, unique only within owner_fragment_id.
     #[prost(string, tag = "3")]
     pub name: ::prost::alloc::string::String,
-    /// Optional authored key expression preserved verbatim for handler evaluation.
+    /// Optional normalized key expression (braces stripped at parse time) for
+    /// handler evaluation.
     #[prost(string, optional, tag = "4")]
     pub key: ::core::option::Option<::prost::alloc::string::String>,
     /// Conservative graph result: this declaration may produce multiple runtime
@@ -367,9 +377,6 @@ pub struct WebUiFragmentBoundary {
     /// (`boundary-in-repeat`), because a repeat iteration cannot suspend.
     #[prost(bool, tag = "6")]
     pub may_repeat: bool,
-    /// Whether this fragment opens or closes the declaration's body.
-    #[prost(enumeration = "BoundaryPhase", tag = "7")]
-    pub phase: i32,
     /// Optional compiled fragment record for authored `<fallback>...</fallback>`
     /// markup, emitted inside `<?start name="wb{id}">...<?end>` only when this
     /// boundary is deferred out of order. Empty when no fallback was authored
@@ -787,37 +794,6 @@ impl CssStrategy {
             "CSS_STRATEGY_LINK" => Some(Self::Link),
             "CSS_STRATEGY_STYLE" => Some(Self::Style),
             "CSS_STRATEGY_MODULE" => Some(Self::Module),
-            _ => None,
-        }
-    }
-}
-/// Which end of an inline boundary tape a fragment marks.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum BoundaryPhase {
-    /// Opens a boundary body. Carries the full declaration metadata.
-    Start = 0,
-    /// Closes the body opened by the matching start in the same record. Only
-    /// declaration_id is meaningful.
-    End = 1,
-}
-impl BoundaryPhase {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Start => "BOUNDARY_PHASE_START",
-            Self::End => "BOUNDARY_PHASE_END",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "BOUNDARY_PHASE_START" => Some(Self::Start),
-            "BOUNDARY_PHASE_END" => Some(Self::End),
             _ => None,
         }
     }

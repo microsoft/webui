@@ -56,6 +56,7 @@ import {
   resolveRangeState,
 } from './streaming-record-state.js';
 import { streamingHooks } from './streaming-hooks.js';
+import { pendingCatalogStyles } from './element/style-catalog-contract.js';
 
 const MAX_QUEUED_BOUNDARIES = 512;
 const MAX_UPDATABLE_BOUNDARIES = 128;
@@ -91,8 +92,7 @@ let deferredDomContentLoaded = false;
 function clearDpuFallback(): void {
   dpuFallback?.[0]();
   dpuFallback = null;
-  dpuPaused = false;
-  deferredDomContentLoaded = false;
+  dpuPaused = deferredDomContentLoaded = false;
 }
 
 function scheduleDrain(): void {
@@ -172,19 +172,16 @@ function drainQueue(): void {
     .__WEBUI_STREAMING_SLICE_MS__;
   if (typeof raw === 'number' && raw > 0) {
     const generation = coordinatorGeneration;
-    const now = (): number => (perf ? perf.now() : Date.now());
+    const now = (): number => perf?.now() ?? Date.now();
     slicedDrainActive = true;
     void (async () => {
       let deadline = now() + raw;
       while (queueHead < queue.length && !dpuPaused) {
         step();
         if (now() >= deadline) {
-          const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
-          await (sched?.yield ? sched.yield() : new Promise<void>((r) => setTimeout(r, 0)));
-          if (generation !== coordinatorGeneration) {
-            slicedDrainActive = false;
-            return;
-          }
+          await ((globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler?.yield?.()
+            ?? new Promise<void>((r) => setTimeout(r, 0)));
+          if (generation !== coordinatorGeneration) return void (slicedDrainActive = false);
           deadline = now() + raw;
         }
       }
@@ -202,17 +199,23 @@ function drainQueue(): void {
 export function sortInitialUpgradedQueue(): void {
   if (queueHead > 0) queue.splice(0, queueHead), queueHead = 0;
   if (queue.length < 2) return;
-  const seq = (el: Element): number => {
+  const m = new Map<Element, number>();
+  let prev = -1;
+  let ordered = true;
+  for (const el of queue) {
     const t = findBoundaryScript(el)?.textContent;
-    const n = t ? parseInt(t.slice(t.indexOf('[') + 1), 10) : 1e9;
-    return n >= 0 ? n : 1e9;
-  };
-  queue.sort((a, b) => seq(a) - seq(b));
+    const n = t ? parseInt(t.slice(t.indexOf('[') + 1, 13), 10) : 1e9;
+    const s = n >= 0 ? n : 1e9;
+    if (s < prev) ordered = false;
+    m.set(el, (prev = s));
+  }
+  if (!ordered) queue.sort((a, b) => m.get(a)! - m.get(b)!);
 }
 
 function fail(reason: string): void {
   halted = true;
   clearDpuFallback();
+  if (typeof document !== 'undefined') pendingCatalogStyles.delete(document);
   committedBoundaries.fill(0);
   console.error(`[WebUI] streaming hydration halted: ${reason}.`);
   // Abort before balancing waiters so malformed streams never dispatch the
@@ -245,30 +248,17 @@ function discardRejectedBoundary(sentinel: Element): void {
 }
 
 function processSentinel(sentinel: Element): void {
-  if (terminalCommitted) {
-    failBoundary(sentinel, 'record after terminal');
-    return;
-  }
+  if (terminalCommitted) return failBoundary(sentinel, 'record after terminal');
 
   const scriptEl = findBoundaryScript(sentinel);
-  if (!scriptEl) {
-    failBoundary(sentinel, 'missing boundary script');
-    return;
-  }
+  if (!scriptEl) return failBoundary(sentinel, 'missing boundary script');
 
   const parsed = parseBoundaryEnvelope(scriptEl.textContent ?? '');
-  if (!parsed.ok) {
-    failBoundary(sentinel, parsed.reason);
-    return;
-  }
+  if (!parsed.ok) return failBoundary(sentinel, parsed.reason);
 
   const [sequence, kind, target, payload] = parsed.envelope;
   if (sequence !== nextExpectedRecordSequence) {
-    failBoundary(
-      sentinel,
-      `expected sequence ${nextExpectedRecordSequence}, got ${sequence}`,
-    );
-    return;
+    return failBoundary(sentinel, `expected sequence ${nextExpectedRecordSequence}, got ${sequence}`);
   }
 
   if (kind === RECORD_KIND_STATE_UPDATE || kind === RECORD_KIND_TERMINAL) {
@@ -285,6 +275,7 @@ function processSentinel(sentinel: Element): void {
       terminalCommitted = true;
       pendingTerminalSequence = sequence;
       clearRangeState();
+      if (typeof document !== 'undefined') pendingCatalogStyles.delete(document);
       clearUpdatableBoundaries(true);
       return scheduleTerminalValidation();
     }
@@ -484,18 +475,13 @@ export function resetStreamingCoordinatorStateForTests(): void {
   settlePendingTerminal(false);
   clearUpdatableBoundaries();
   clearRangeState();
+  if (typeof document !== 'undefined') pendingCatalogStyles.delete(document);
   coordinatorGeneration++;
   clearDpuFallback();
   committedBoundaries.fill(0);
-  queue.length = 0;
-  queueHead = 0;
-  pumpScheduled = false;
-  slicedDrainActive = false;
-  halted = false;
-  nextExpectedRecordSequence = 0;
-  terminalCommitted = false;
+  queue.length = queueHead = nextExpectedRecordSequence = 0;
+  pumpScheduled = slicedDrainActive = halted = terminalCommitted = terminalValidationScheduled = false;
   pendingTerminalSequence = null;
-  terminalValidationScheduled = false;
 }
 
 export function isStreamingHaltedForTests(): boolean {

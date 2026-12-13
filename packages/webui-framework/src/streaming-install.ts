@@ -26,38 +26,31 @@ function watchNonDpuPatches(): void {
   let obs: MutationObserver | null = null;
   let onBody = false;
   const stop = (): void => { obs?.disconnect(); obs = null; };
-  const observe = (target: Node): void => {
-    stop();
-    (obs = new MutationObserver(check)).observe(target, { childList: true });
-  };
-  const hasPatch = (nodes: Iterable<Node>): boolean => {
-    for (const n of nodes) {
-      if ((n as Element).tagName === 'TEMPLATE' && (n as Element).getAttribute('for')?.startsWith('wb')) return true;
-    }
-    return false;
-  };
   const check = (recs?: MutationRecord[]): void => {
+    const b = document.body;
+    if (!b) return;
     let hit = false;
     if (onBody) {
-      for (const r of recs ?? obs?.takeRecords() ?? []) if (hasPatch(r.addedNodes)) { hit = true; break; }
-    } else {
-      const b = document.body;
-      if (!b) return;
-      onBody = true;
-      hit = hasPatch(b.children);
-      if (!hit) observe(b);
+      for (const r of recs ?? obs?.takeRecords() ?? []) {
+        for (const n of r.addedNodes) {
+          if ((n as Element).tagName === 'TEMPLATE' && (n as Element).getAttribute('for')?.startsWith('wb')) hit = true;
+        }
+      }
+    } else if ((onBody = true), !(hit = !!b.querySelector('template[for^="wb"]'))) {
+      (obs ??= new MutationObserver(check)).disconnect();
+      obs.observe(b, { childList: true });
     }
     if (!hit) return;
     stop();
     configureDpuFallback(null, true);
     void import('./streaming-dpu-fallback.js').then(
-      (m) => { if (installed) configureDpuFallback(m.installDpuFallback(setImportMapJson), false); },
-      (e) => { if (installed) failStreamingCoordinator(e); },
+      (m) => installed && configureDpuFallback(m.installDpuFallback(setImportMapJson), false),
+      (e) => installed && failStreamingCoordinator(e),
     );
   };
   check();
-  if (!onBody && document.documentElement) observe(document.documentElement);
-  if (obs) configureDpuFallback([stop, () => check()]);
+  if (!onBody && document.documentElement) (obs = new MutationObserver(check)).observe(document.documentElement, { childList: true });
+  if (obs) configureDpuFallback([stop, check]);
 }
 
 /**

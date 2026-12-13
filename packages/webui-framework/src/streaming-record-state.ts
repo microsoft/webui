@@ -13,6 +13,11 @@ type StreamedState = Record<string, unknown> | undefined;
 let lastRangeSequence: number | undefined;
 let lastRangeState: StreamedState;
 
+function cloneState(s: Record<string, unknown>): Record<string, unknown> {
+  for (const k of Object.keys(s)) if (typeof s[k] === 'object' && s[k] !== null) return structuredClone(s);
+  return { ...s };
+}
+
 /**
  * Resolve one range record's exact state from its complete projection or an
  * ordered reference to the immediately preceding range record.
@@ -31,7 +36,7 @@ export function resolveRangeState(
       throw new Error('streaming range state must be an object');
     }
     lastRangeSequence = sequence;
-    lastRangeState = state === undefined ? undefined : structuredClone(state);
+    lastRangeState = state === undefined ? undefined : cloneState(state);
     return state;
   }
 
@@ -58,7 +63,7 @@ export function resolveRangeState(
   }
   lastRangeSequence = sequence;
   lastRangeState = state;
-  return state === undefined ? undefined : structuredClone(state);
+  return state === undefined ? undefined : cloneState(state);
 }
 
 export function clearRangeState(): void {

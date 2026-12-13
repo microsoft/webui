@@ -50,9 +50,9 @@ const entries = {
   bufferedModuleOnly: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; ${component} startRuntime({ styles: moduleStyles });`,
   bufferedFull: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; import { inlineStyles } from '@microsoft/webui-framework/styles/style.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; import { staticHosts } from '@microsoft/webui-framework/static-hosts.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts, renderCompletion });`,
   templates: `export { getTemplate, registerTemplateData } from '@microsoft/webui-framework/templates.js';`,
-  progressive: `import '@microsoft/webui-framework/streaming.js';`,
-  progressiveLite: `import { startStreaming } from '@microsoft/webui-framework/streaming/runtime.js'; startStreaming();`,
-  progressiveWithStyles: `import { startStreaming } from '@microsoft/webui-framework/streaming/runtime.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; startStreaming({ styles: streamingStyles });`,
+  progressive: `import { startStreaming } from '@microsoft/webui-framework/streaming.js'; import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js'; startStreaming({ spans: streamingSpans, styles: streamingStyles, staticHosts: streamingStaticHosts(() => import('@microsoft/webui-framework/static-hosts.js').then((m) => m.staticHosts())) });`,
+  progressiveLite: `import { startStreaming } from '@microsoft/webui-framework/streaming.js'; startStreaming();`,
+  progressiveWithStyles: `import { startStreaming } from '@microsoft/webui-framework/streaming.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; startStreaming({ styles: streamingStyles });`,
   dpuFallback: `import { installDpuFallback } from '@microsoft/webui-framework/dpu-fallback.js'; installDpuFallback();`,
   jsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; new WebUIRouter().start();`,
   ndjsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson() });`,
@@ -385,14 +385,14 @@ test('early progressive HTML remains separate from network partial decoding and 
   ]);
   assert.ok(withStyles.initialGzip <= 9_800, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 9800`);
 
-  // Standalone scriptless DPU fallback stays a tiny zero-import leaf (~1.5 KB brotli).
+  // Standalone scriptless DPU fallback stays a tiny zero-import leaf (~1.4 KB brotli).
   excludes(fallback.inputs, [
     'streaming-coordinator.js', 'streaming-install.js', 'template-registry.js',
     'lifecycle.js', 'trusted-types-policy.js', 'element/style-catalog.js',
   ]);
-  assert.ok(fallback.initialBytes <= 4_400, `dpuFallback raw ${fallback.initialBytes} > 4400`);
-  assert.ok(fallback.initialGzip <= 1_900, `dpuFallback gzip ${fallback.initialGzip} > 1900`);
-  assert.ok(fallback.initialBrotli <= 1_700, `dpuFallback brotli ${fallback.initialBrotli} > 1700`);
+  assert.ok(fallback.initialBytes <= 3_800, `dpuFallback raw ${fallback.initialBytes} > 3800`);
+  assert.ok(fallback.initialGzip <= 1_700, `dpuFallback gzip ${fallback.initialGzip} > 1700`);
+  assert.ok(fallback.initialBrotli <= 1_500, `dpuFallback brotli ${fallback.initialBrotli} > 1500`);
 });
 
 test('pure-ESM strategy subpaths and 5-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {

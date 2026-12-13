@@ -119,10 +119,11 @@ pub struct StreamingSession {
     sink: BufferSink,
     opening_buf: String,
     resume_capacity_hint: usize,
+    advance_capacity_hint: usize,
 }
 
 impl StreamingSession {
-    const MAX_RESUME_CAPACITY_HINT: usize = 16 * 1024;
+    const MAX_CAPACITY_HINT: usize = 16 * 1024;
 
     /// Create an unstarted owned session.
     pub fn new(
@@ -139,7 +140,15 @@ impl StreamingSession {
             sink: BufferSink::default(),
             opening_buf: String::new(),
             resume_capacity_hint: 0,
+            advance_capacity_hint: 0,
         })
+    }
+
+    /// Borrow the bytes written by the most recent `*_in_place` step.
+    #[inline]
+    #[must_use]
+    pub fn last_bytes(&self) -> &[u8] {
+        &self.sink.bytes
     }
 
     /// Render until the first runtime boundary occurrence or terminal.
@@ -151,30 +160,29 @@ impl StreamingSession {
         state: impl Into<StreamingState<'state>>,
     ) -> Result<StreamStep> {
         let state: SessionStateInput<'state> = state.into().into();
-        self.step(0, false, move |core, call| core.start(call, state))
+        self.step(0, StepHint::None, move |core, call| core.start(call, state))
+    }
+
+    /// Render until the first runtime boundary occurrence or terminal, leaving
+    /// the emitted bytes in the session's reusable buffer ([`Self::last_bytes`]).
+    pub fn start_in_place<'state>(
+        &mut self,
+        state: impl Into<StreamingState<'state>>,
+    ) -> Result<StreamStatus> {
+        let state: SessionStateInput<'state> = state.into().into();
+        self.run_in_place(0, move |core, call| core.start(call, state))
     }
 
     /// Render until the first runtime boundary occurrence or terminal using an
     /// immutable parsed JSON tape without allocating a `serde_json::Value` tree.
     #[cfg(feature = "streaming-tape")]
     pub fn start_tape(&mut self, state: Arc<OwnedJsonTape>) -> Result<StreamStep> {
-        self.step(0, false, move |core, call| {
+        self.step(0, StepHint::None, move |core, call| {
             core.start(call, SessionStateInput::Tape(state))
         })
     }
 
     /// Commit the pending occurrence through its checkpoint, then stop.
-    ///
-    /// The returned bytes hold that occurrence's record and nothing that
-    /// follows it. Call [`Self::advance`] for the parent bytes.
-    ///
-    /// [`BoundaryMode::Updatable`] is refused once the response has committed
-    /// as many updatable occurrences as the browser retains. The refusal
-    /// produces no bytes and leaves the occurrence pending, so it can be
-    /// committed with [`BoundaryMode::Final`] instead.
-    /// Pass an owned [`Value`] to move changed subtrees, or a reference to retain
-    /// caller ownership. Equal values preserve the prior state-reference base.
-    /// Use [`Self::resume_current`] when no state changed.
     pub fn resume<'state>(
         &mut self,
         instance_id: BoundaryInstanceId,
@@ -183,7 +191,20 @@ impl StreamingSession {
     ) -> Result<StreamStep> {
         let state: SessionStateInput<'state> = state.into().into();
         let hint = self.resume_capacity_hint;
-        self.step(hint, true, move |core, call| {
+        self.step(hint, StepHint::Resume, move |core, call| {
+            core.resume(call, instance_id, state, mode)
+        })
+    }
+
+    /// Commit the pending or deferred occurrence, leaving bytes in [`Self::last_bytes`].
+    pub fn resume_in_place<'state>(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: impl Into<StreamingState<'state>>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
+        let state: SessionStateInput<'state> = state.into().into();
+        self.run_in_place(0, move |core, call| {
             core.resume(call, instance_id, state, mode)
         })
     }
@@ -197,15 +218,12 @@ impl StreamingSession {
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
         let hint = self.resume_capacity_hint;
-        self.step(hint, true, move |core, call| {
+        self.step(hint, StepHint::Resume, move |core, call| {
             core.resume(call, instance_id, SessionStateInput::Tape(state), mode)
         })
     }
 
     /// Commit the pending occurrence using a borrowed JSON tape.
-    ///
-    /// Allows callers backed by a reusable scratch tape buffer to diff and
-    /// overlay state changes without allocating a per-call [`OwnedJsonTape`].
     #[cfg(feature = "streaming-tape")]
     pub fn resume_borrowed_tape(
         &mut self,
@@ -214,7 +232,7 @@ impl StreamingSession {
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
         let hint = self.resume_capacity_hint;
-        self.step(hint, true, move |core, call| {
+        self.step(hint, StepHint::Resume, move |core, call| {
             core.resume(
                 call,
                 instance_id,
@@ -232,58 +250,51 @@ impl StreamingSession {
     }
 
     /// Commit the pending occurrence against the session's retained state.
-    ///
-    /// The call still returns immediately after the checkpoint flush, preserving
-    /// the host's async pause point before [`Self::advance`], but avoids a state
-    /// overlay when no data changed since the preceding step.
     pub fn resume_current(
         &mut self,
         instance_id: BoundaryInstanceId,
         mode: BoundaryMode,
     ) -> Result<StreamStep> {
         let hint = self.resume_capacity_hint;
-        self.step(hint, true, |core, call| {
+        self.step(hint, StepHint::Resume, |core, call| {
             core.resume_current(call, instance_id, mode)
         })
     }
 
-    /// Write the ordinary parent bytes that follow a committed occurrence.
-    ///
-    /// Valid only after [`Self::resume`].
+    /// Commit against the retained state, leaving bytes in [`Self::last_bytes`].
+    pub fn resume_current_in_place(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
+        self.run_in_place(0, |core, call| core.resume_current(call, instance_id, mode))
+    }
+
+    /// Write the ordinary parent bytes that follow a committed occurrence, or
+    /// defer a pending boundary out of order.
     pub fn advance(&mut self) -> Result<StreamStep> {
-        self.step(0, false, SessionCore::advance)
+        let hint = self.advance_capacity_hint;
+        self.step(hint, StepHint::Advance, SessionCore::advance)
+    }
+
+    /// Advance or defer, leaving bytes in [`Self::last_bytes`].
+    pub fn advance_in_place(&mut self) -> Result<StreamStatus> {
+        self.run_in_place(0, SessionCore::advance)
     }
 
     /// Emit an update for one committed updatable runtime occurrence.
-    ///
-    /// Valid between [`Self::resume`] and [`Self::advance`], so a host can
-    /// revise the occurrence it just committed while the response stays open.
     pub fn update(&mut self, instance_id: BoundaryInstanceId, patch: &Value) -> Result<Vec<u8>> {
-        self.sink.reset(0);
-        let options = render_options(&self.options);
-        let mut sink =
-            StreamingSink::with_opening_buf(&mut self.sink, std::mem::take(&mut self.opening_buf));
-        let result = self.core.update(
-            SessionCall {
-                handler: &self.handler,
-                protocol: &self.protocol,
-                options: &options,
-                writer: &mut sink,
-            },
-            instance_id,
-            patch,
-        );
-        self.opening_buf = sink.into_opening_buf();
-        match result {
-            Ok(()) => {
-                verify_flush_boundary(&self.sink)?;
-                Ok(std::mem::take(&mut self.sink.bytes))
-            }
-            Err(error) => {
-                self.sink.reset(0);
-                Err(error)
-            }
-        }
+        self.run_in_place(0, |core, call| core.update(call, instance_id, patch))?;
+        Ok(std::mem::take(&mut self.sink.bytes))
+    }
+
+    /// Emit a state update, leaving bytes in [`Self::last_bytes`].
+    pub fn update_in_place(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        patch: &Value,
+    ) -> Result<()> {
+        self.run_in_place(0, |core, call| core.update(call, instance_id, patch))
     }
 
     /// Whether terminal emission completed.
@@ -298,17 +309,16 @@ impl StreamingSession {
         self.core.vm.deferred_count()
     }
 
-    fn step(
+    fn run_in_place<T>(
         &mut self,
         reserve_hint: usize,
-        update_resume_hint: bool,
-        operation: impl FnOnce(&mut SessionCore, SessionCall<'_, '_>) -> Result<StreamStatus>,
-    ) -> Result<StreamStep> {
+        operation: impl FnOnce(&mut SessionCore, SessionCall<'_, '_>) -> Result<T>,
+    ) -> Result<T> {
         self.sink.reset(reserve_hint);
         let options = render_options(&self.options);
         let mut sink =
             StreamingSink::with_opening_buf(&mut self.sink, std::mem::take(&mut self.opening_buf));
-        let status = operation(
+        let result = operation(
             &mut self.core,
             SessionCall {
                 handler: &self.handler,
@@ -318,18 +328,10 @@ impl StreamingSession {
             },
         );
         self.opening_buf = sink.into_opening_buf();
-        match status {
-            Ok(status) => {
+        match result {
+            Ok(value) => {
                 verify_flush_boundary(&self.sink)?;
-                let bytes = std::mem::take(&mut self.sink.bytes);
-                if update_resume_hint && !bytes.is_empty() {
-                    self.resume_capacity_hint = bytes.len().min(Self::MAX_RESUME_CAPACITY_HINT);
-                }
-                Ok(StreamStep {
-                    bytes,
-                    boundary: status.boundary,
-                    done: status.done,
-                })
+                Ok(value)
             }
             Err(error) => {
                 self.sink.reset(0);
@@ -337,6 +339,36 @@ impl StreamingSession {
             }
         }
     }
+
+    fn step(
+        &mut self,
+        reserve_hint: usize,
+        hint_kind: StepHint,
+        operation: impl FnOnce(&mut SessionCore, SessionCall<'_, '_>) -> Result<StreamStatus>,
+    ) -> Result<StreamStep> {
+        let status = self.run_in_place(reserve_hint, operation)?;
+        let bytes = std::mem::take(&mut self.sink.bytes);
+        if !bytes.is_empty() {
+            let capped = bytes.len().min(Self::MAX_CAPACITY_HINT);
+            match hint_kind {
+                StepHint::Resume => self.resume_capacity_hint = capped,
+                StepHint::Advance => self.advance_capacity_hint = capped,
+                StepHint::None => {}
+            }
+        }
+        Ok(StreamStep {
+            bytes,
+            boundary: status.boundary,
+            done: status.done,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StepHint {
+    None,
+    Resume,
+    Advance,
 }
 
 /// Reject a step whose buffered bytes extend past the last transport flush.

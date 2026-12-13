@@ -215,9 +215,12 @@ public sealed class StreamingSession : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(stateJson);
 
-        return TakeStep(
-            NativeBindings.StartStreamingSession(_handle, stateJson),
-            nameof(Start));
+        if (!NativeBindings.webui_streaming_session_start(_handle, stateJson, out var view))
+        {
+            throw NativeFailure(nameof(Start));
+        }
+
+        return ReadStepView(in view, nameof(Start));
     }
 
     /// <summary>
@@ -245,13 +248,17 @@ public sealed class StreamingSession : IDisposable
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        return TakeStep(
-            NativeBindings.ResumeStreamingSession(
+        if (!NativeBindings.webui_streaming_session_resume(
                 _handle,
                 instanceId,
                 stateJson,
-                (uint)mode),
-            nameof(Resume));
+                (uint)mode,
+                out var view))
+        {
+            throw NativeFailure(nameof(Resume));
+        }
+
+        return ReadStepView(in view, nameof(Resume));
     }
 
     /// <summary>
@@ -267,12 +274,16 @@ public sealed class StreamingSession : IDisposable
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        return TakeStep(
-            NativeBindings.ResumeCurrentStreamingSession(
+        if (!NativeBindings.webui_streaming_session_resume_current(
                 _handle,
                 instanceId,
-                (uint)mode),
-            nameof(ResumeCurrent));
+                (uint)mode,
+                out var view))
+        {
+            throw NativeFailure(nameof(ResumeCurrent));
+        }
+
+        return ReadStepView(in view, nameof(ResumeCurrent));
     }
 
     /// <summary>
@@ -299,9 +310,12 @@ public sealed class StreamingSession : IDisposable
     public StreamingStep Advance()
     {
         ThrowIfDisposed();
-        return TakeStep(
-            NativeBindings.AdvanceStreamingSession(_handle),
-            nameof(Advance));
+        if (!NativeBindings.webui_streaming_session_advance(_handle, out var view))
+        {
+            throw NativeFailure(nameof(Advance));
+        }
+
+        return ReadStepView(in view, nameof(Advance));
     }
 
     /// <summary>
@@ -319,12 +333,20 @@ public sealed class StreamingSession : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(patchJson);
 
-        IntPtr chunk = NativeBindings.webui_streaming_session_update(
-            _handle,
-            instanceId,
-            patchJson,
-            out nuint length);
-        return TakeChunk(chunk, length, nameof(Update));
+        if (!NativeBindings.webui_streaming_session_update(
+                _handle,
+                instanceId,
+                patchJson,
+                out IntPtr bytesPtr,
+                out nuint length))
+        {
+            throw NativeFailure(nameof(Update));
+        }
+
+        return length == 0
+            ? Array.Empty<byte>()
+            : NativeBindings.ReadBorrowedBytes(bytesPtr, length)
+                ?? throw NativeFailure($"{nameof(Update)} byte copy");
     }
 
     /// <summary>
@@ -340,111 +362,60 @@ public sealed class StreamingSession : IDisposable
         _handle.Dispose();
     }
 
-    private static StreamingStep TakeStep(
-        NativeBindings.WebUIStreamingStepSafeHandle nativeStep,
+    private static StreamingStep ReadStepView(
+        in NativeBindings.WebuiStreamingStepView view,
         string operation)
     {
-        using (nativeStep)
-        {
-            if (nativeStep.IsInvalid)
-            {
-                throw NativeFailure(operation);
-            }
-
-            IntPtr bytesPtr = NativeBindings.webui_streaming_step_bytes(
-                nativeStep,
-                out nuint bytesLength);
-            byte[] bytes = NativeBindings.ReadBorrowedBytes(bytesPtr, bytesLength)
+        byte[] bytes = view.BytesLen == 0
+            ? Array.Empty<byte>()
+            : NativeBindings.ReadBorrowedBytes(view.Bytes, view.BytesLen)
                 ?? throw NativeFailure($"{operation} byte access");
-            bool done = NativeBindings.webui_streaming_step_done(nativeStep);
-            bool hasBoundary = NativeBindings.webui_streaming_step_has_boundary(nativeStep);
-            BoundaryDescriptor? boundary = hasBoundary ? ReadBoundary(nativeStep) : null;
-            return new StreamingStep(bytes, done, boundary);
-        }
+        bool done = view.Done != 0;
+        BoundaryDescriptor? boundary = view.HasBoundary != 0 ? ReadBoundary(in view) : null;
+        return new StreamingStep(bytes, done, boundary);
     }
 
     private static BoundaryDescriptor ReadBoundary(
-        NativeBindings.WebUIStreamingStepSafeHandle nativeStep)
+        in NativeBindings.WebuiStreamingStepView view)
     {
-        RequireNative(
-            NativeBindings.webui_streaming_step_boundary_instance_id(
-                nativeStep,
-                out uint instanceId),
-            "Read boundary instance ID");
-        RequireNative(
-            NativeBindings.webui_streaming_step_boundary_declaration_id(
-                nativeStep,
-                out uint declarationId),
-            "Read boundary declaration ID");
-
-        IntPtr ownerPtr = NativeBindings.webui_streaming_step_boundary_owner(
-            nativeStep,
-            out nuint ownerLength);
-        string owner = NativeBindings.ReadBorrowedString(ownerPtr, ownerLength)
-            ?? throw NativeFailure("Read boundary owner");
-        IntPtr namePtr = NativeBindings.webui_streaming_step_boundary_name(
-            nativeStep,
-            out nuint nameLength);
-        string name = NativeBindings.ReadBorrowedString(namePtr, nameLength)
-            ?? throw NativeFailure("Read boundary name");
-
-        RequireNative(
-            NativeBindings.webui_streaming_step_boundary_key_type(
-                nativeStep,
-                out uint keyType),
-            "Read boundary key type");
-        BoundaryKey key = ReadBoundaryKey(nativeStep, keyType);
-        RequireNative(
-            NativeBindings.webui_streaming_step_boundary_deferrable(
-                nativeStep,
-                out bool deferrable),
-            "Read boundary deferrable flag");
-        return new BoundaryDescriptor(instanceId, declarationId, owner, name, key, deferrable);
+        string owner = view.BoundaryOwnerLen == 0
+            ? string.Empty
+            : NativeBindings.ReadBorrowedString(view.BoundaryOwner, view.BoundaryOwnerLen)
+                ?? throw NativeFailure("Read boundary owner");
+        string name = view.BoundaryNameLen == 0
+            ? string.Empty
+            : NativeBindings.ReadBorrowedString(view.BoundaryName, view.BoundaryNameLen)
+                ?? throw NativeFailure("Read boundary name");
+        BoundaryKey key = ReadBoundaryKey(in view);
+        return new BoundaryDescriptor(
+            view.BoundaryInstanceId,
+            view.BoundaryDeclarationId,
+            owner,
+            name,
+            key,
+            view.BoundaryDeferrable != 0);
     }
 
     private static BoundaryKey ReadBoundaryKey(
-        NativeBindings.WebUIStreamingStepSafeHandle nativeStep,
-        uint keyType)
+        in NativeBindings.WebuiStreamingStepView view)
     {
-        switch ((BoundaryKeyType)keyType)
+        switch ((BoundaryKeyType)view.BoundaryKeyType)
         {
             case BoundaryKeyType.None:
                 return default;
             case BoundaryKeyType.String:
-                IntPtr valuePtr = NativeBindings.webui_streaming_step_boundary_key_string(
-                    nativeStep,
-                    out nuint valueLength);
-                string value = NativeBindings.ReadBorrowedString(valuePtr, valueLength)
-                    ?? throw NativeFailure("Read boundary string key");
+                string value = view.BoundaryKeyStringLen == 0
+                    ? string.Empty
+                    : NativeBindings.ReadBorrowedString(
+                        view.BoundaryKeyString,
+                        view.BoundaryKeyStringLen)
+                        ?? throw NativeFailure("Read boundary string key");
                 return new BoundaryKey(BoundaryKeyType.String, value, null);
             case BoundaryKeyType.Number:
-                RequireNative(
-                    NativeBindings.webui_streaming_step_boundary_key_number(
-                        nativeStep,
-                        out double number),
-                    "Read boundary numeric key");
-                return new BoundaryKey(BoundaryKeyType.Number, null, number);
+                return new BoundaryKey(BoundaryKeyType.Number, null, view.BoundaryKeyNumber);
             default:
-                throw new WebUIException($"Native streaming step returned unknown key type {keyType}.");
-        }
-    }
-
-    private static byte[] TakeChunk(IntPtr chunk, nuint length, string operation)
-    {
-        if (chunk == IntPtr.Zero)
-        {
-            throw NativeFailure(operation);
-        }
-
-        return NativeBindings.ReadAndFreeBytes(chunk, length)
-            ?? throw NativeFailure($"{operation} byte copy");
-    }
-
-    private static void RequireNative(bool succeeded, string operation)
-    {
-        if (!succeeded)
-        {
-            throw NativeFailure(operation);
+                throw new WebUIException(
+                    $"Native streaming step returned unknown key type {view.BoundaryKeyType}.");
         }
     }
 

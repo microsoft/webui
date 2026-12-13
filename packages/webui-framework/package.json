@@ -9,13 +9,11 @@
     "./tests/**",
     "./dist/lazy-entry.js",
     "./dist/template-cache-entry.js",
-    "./dist/streaming-entry.js",
     "./dist/streaming-coordinator.js",
     "./dist/streaming-deferred.js",
     "./dist/lazy-hydration-entry.js",
     "./src/lazy-entry.ts",
     "./src/template-cache-entry.ts",
-    "./src/streaming-entry.ts",
     "./src/streaming-coordinator.ts",
     "./src/streaming-deferred.ts",
     "./src/lazy-hydration-entry.ts",
@@ -116,12 +114,6 @@
       }
     },
     "./streaming.js": {
-      "import": {
-        "types": "./dist/streaming-entry.d.ts",
-        "default": "./dist/streaming-entry.js"
-      }
-    },
-    "./streaming/runtime.js": {
       "import": {
         "types": "./dist/streaming-runtime.d.ts",
         "default": "./dist/streaming-runtime.js"

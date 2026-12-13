@@ -72,29 +72,24 @@ function registerEnclosingSpans(
     for (let i = hostScratch.length - 1; i >= 0; i--) {
       const id = idScratch[i];
       const host = hostScratch[i];
-      const parentId = i + 1 < idScratch.length ? idScratch[i + 1] : undefined;
+      const parentId = idScratch[i + 1];
       const existing = openSpans.get(id);
       if (existing) {
-        if (existing.host !== host || existing.parentId !== parentId) {
-          return `span ${id} ancestry mismatch`;
-        }
+        if (existing.host !== host || existing.parentId !== parentId) return `span ${id} ancestry mismatch`;
         continue;
       }
-      if (id !== nextExpectedSpanInstanceId) {
-        return `expected span ${nextExpectedSpanInstanceId}, got ${id}`;
-      }
+      if (id !== nextExpectedSpanInstanceId) return `expected span ${nextExpectedSpanInstanceId}, got ${id}`;
       const marker = host.previousSibling;
       if (marker?.nodeType !== 8 || (marker as Comment).data !== `${SPAN_START_PREFIX}${id}`) {
         return `missing start marker for span ${id}`;
       }
-      const parent = parentId === undefined ? undefined : openSpans.get(parentId);
+      const parent = openSpans.get(parentId!);
       if (parentId !== undefined && !parent) return `parent span ${parentId} not open`;
       openSpans.set(id, { host, start: marker as Comment, parentId, openChildren: 0 });
       if (parent) parent.openChildren++;
       nextExpectedSpanInstanceId++;
     }
-    const host = openSpans.get(enclosingSpanInstanceId)?.host;
-    return host ? { id: String(enclosingSpanInstanceId), host } : undefined;
+    return { id: String(enclosingSpanInstanceId), host: hostScratch[0] };
   } finally {
     hostScratch.length = idScratch.length = 0;
   }
@@ -151,7 +146,7 @@ function completeSpan(id: number): void {
   if (!span) return;
   openSpans.delete(id);
   safeRemoveAttribute(span.host, STREAMING_SPAN_HOST_ATTR);
-  const parent = span.parentId === undefined ? undefined : openSpans.get(span.parentId);
+  const parent = openSpans.get(span.parentId!);
   if (parent && parent.openChildren > 0) parent.openChildren--;
 }
 

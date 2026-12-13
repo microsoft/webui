@@ -26,12 +26,15 @@
 
 use std::ops::Range;
 
-use crate::html_encode::encode_safe;
+use webui_protocol::html_scan::{
+    find_comment_end, find_raw_text_close, is_raw_text_element, parse_html_tag, HtmlAttrs,
+};
+
 use crate::{ResponseWriter, Result};
 
 /// Fast byte check avoiding a full scan for boundaries with no `<link` tags.
 #[inline]
-fn may_contain_link_tag(html: &str) -> bool {
+pub(crate) fn may_contain_link_tag(html: &str) -> bool {
     let bytes = html.as_bytes();
     let mut pos = 0;
     while let Some(rel) = memchr::memchr(b'<', &bytes[pos..]) {
@@ -52,11 +55,92 @@ fn may_contain_link_tag(html: &str) -> bool {
     false
 }
 
-#[derive(PartialEq, Eq)]
+/// Zero-allocation stack tracking nested `<template>` shadow vs inert flags
+/// up to depth 64, falling back to a `Vec` only beyond depth 64.
+struct TemplateStack {
+    bits: u64,
+    depth: u32,
+    overflow: Vec<bool>,
+}
+
+impl TemplateStack {
+    const fn new() -> Self {
+        Self {
+            bits: 0,
+            depth: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, is_shadow: bool) {
+        if self.depth < 64 {
+            if is_shadow {
+                self.bits |= 1u64 << self.depth;
+            } else {
+                self.bits &= !(1u64 << self.depth);
+            }
+        } else {
+            self.overflow.push(is_shadow);
+        }
+        self.depth = self.depth.saturating_add(1);
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<bool> {
+        if self.depth == 0 {
+            return None;
+        }
+        self.depth -= 1;
+        if self.depth < 64 {
+            Some((self.bits & (1u64 << self.depth)) != 0)
+        } else {
+            self.overflow.pop()
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct StylePreloadKey<'a> {
     href: &'a str,
     media: Option<&'a str>,
     crossorigin: Option<Option<&'a str>>,
+}
+
+/// Stack-backed deduplication for up to 8 stylesheets per boundary without heap allocation.
+struct StylePreloadSet<'a> {
+    inline: [Option<StylePreloadKey<'a>>; 8],
+    len: usize,
+    overflow: Vec<StylePreloadKey<'a>>,
+}
+
+impl<'a> StylePreloadSet<'a> {
+    const fn new() -> Self {
+        Self {
+            inline: [None; 8],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: StylePreloadKey<'a>) -> bool {
+        for slot in &self.inline[..self.len] {
+            if *slot == Some(key) {
+                return false;
+            }
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = Some(key);
+            self.len += 1;
+            return true;
+        }
+        if self.overflow.contains(&key) {
+            return false;
+        }
+        self.overflow.push(key);
+        true
+    }
 }
 
 /// Extract hoisted `<link>` hints from a deferred boundary body into
@@ -76,10 +160,10 @@ pub(super) fn extract_hoisted_links(
 
     let bytes = html.as_bytes();
     let mut index = 0usize;
-    let mut template_stack: Vec<bool> = Vec::new(); // true = shadowrootmode, false = inert
+    let mut template_stack = TemplateStack::new();
     let mut shadow_depth = 0usize;
     let mut inert_depth = 0usize;
-    let mut preloaded_styles: Vec<StylePreloadKey<'_>> = Vec::new();
+    let mut preloaded_styles = StylePreloadSet::new();
 
     while index < bytes.len() {
         let Some(rel) = memchr::memchr(b'<', &bytes[index..]) else {
@@ -97,7 +181,7 @@ pub(super) fn extract_hoisted_links(
             continue;
         }
 
-        let Some(tag) = parse_open_or_close_tag(html, index) else {
+        let Some(tag) = parse_html_tag(html, index) else {
             index += 1;
             continue;
         };
@@ -116,17 +200,14 @@ pub(super) fn extract_hoisted_links(
             continue;
         }
 
-        if is_raw_text_tag(tag.name) {
-            if tag.name.eq_ignore_ascii_case("plaintext") {
-                break;
-            }
-            if !tag.self_closing || tag.name.eq_ignore_ascii_case("noscript") {
-                index = find_raw_text_close(bytes, tag.end, tag.name);
-                continue;
-            }
+        // HTML5 raw-text/RCDATA/opaque elements never self-close on `/>`.
+        if is_raw_text_element(tag.name) {
+            index = find_raw_text_close(bytes, tag.end, tag.name);
+            continue;
         }
 
-        if tag.name.eq_ignore_ascii_case("template") && !tag.self_closing {
+        // HTML5 `<template>` never self-closes on `/>`.
+        if tag.name.eq_ignore_ascii_case("template") {
             let is_shadow = has_attr_ignore_case(tag.attrs, "shadowrootmode");
             template_stack.push(is_shadow);
             if is_shadow {
@@ -147,8 +228,7 @@ pub(super) fn extract_hoisted_links(
                         media: info.media,
                         crossorigin: info.crossorigin,
                     };
-                    if !preloaded_styles.contains(&dedup_key) {
-                        preloaded_styles.push(dedup_key);
+                    if preloaded_styles.insert(dedup_key) {
                         write_style_preload_link(hoisted_links, &info, href, nonce);
                     }
                 }
@@ -185,57 +265,6 @@ pub(super) fn write_body_excluding_ranges<W: ResponseWriter + ?Sized>(
     Ok(())
 }
 
-struct ParsedTag<'a> {
-    name: &'a str,
-    attrs: &'a str,
-    closing: bool,
-    self_closing: bool,
-    end: usize,
-}
-
-fn parse_open_or_close_tag(html: &str, start: usize) -> Option<ParsedTag<'_>> {
-    let bytes = html.as_bytes();
-    let mut cursor = start + 1;
-    let closing = bytes.get(cursor) == Some(&b'/');
-    if closing {
-        cursor += 1;
-    }
-    let name_start = cursor;
-    while cursor < bytes.len()
-        && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'-' || bytes[cursor] == b':')
-    {
-        cursor += 1;
-    }
-    if cursor == name_start {
-        return None;
-    }
-    let name = &html[name_start..cursor];
-    let attrs_start = cursor;
-    let mut quote = 0u8;
-    while cursor < bytes.len() {
-        let b = bytes[cursor];
-        if quote != 0 {
-            if b == quote {
-                quote = 0;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = b;
-        } else if b == b'>' {
-            let self_closing = !closing && cursor > attrs_start && bytes[cursor - 1] == b'/';
-            let attrs_end = if self_closing { cursor - 1 } else { cursor };
-            return Some(ParsedTag {
-                name,
-                attrs: &html[attrs_start..attrs_end],
-                closing,
-                self_closing,
-                end: cursor + 1,
-            });
-        }
-        cursor += 1;
-    }
-    None
-}
-
 struct LinkAttrInfo<'a> {
     is_preload_hint: bool,
     is_stylesheet: bool,
@@ -266,7 +295,9 @@ fn inspect_link_attrs(attrs: &str) -> LinkAttrInfo<'_> {
         fetchpriority: None,
         media: None,
     };
-    for_each_attr(attrs, |name, value| {
+    for attr in HtmlAttrs::new(attrs) {
+        let name = attr.name;
+        let value = attr.value;
         if name.eq_ignore_ascii_case("rel") {
             if let Some(rel) = value {
                 for token in rel.split_ascii_whitespace() {
@@ -300,76 +331,12 @@ fn inspect_link_attrs(attrs: &str) -> LinkAttrInfo<'_> {
         } else if name.eq_ignore_ascii_case("data-webui-resource") {
             info.is_webui_resource = true;
         }
-    });
+    }
     info
 }
 
 fn has_attr_ignore_case(attrs: &str, target: &str) -> bool {
-    let mut found = false;
-    for_each_attr(attrs, |name, _| {
-        if name.eq_ignore_ascii_case(target) {
-            found = true;
-        }
-    });
-    found
-}
-
-fn for_each_attr<'a>(attrs: &'a str, mut visit: impl FnMut(&'a str, Option<&'a str>)) {
-    let bytes = attrs.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        if i == name_start {
-            // Skip stray `=` so every loop iteration strictly advances.
-            i += 1;
-            continue;
-        }
-        let name = &attrs[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let value = if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let val_start = i;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                let val = &attrs[val_start..i];
-                if i < bytes.len() {
-                    i += 1;
-                }
-                Some(val)
-            } else {
-                let val_start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                Some(&attrs[val_start..i])
-            }
-        } else {
-            None
-        };
-        visit(name, value);
-    }
+    HtmlAttrs::new(attrs).any(|attr| attr.name.eq_ignore_ascii_case(target))
 }
 
 /// Write ` name="value"` escaping literal `"` to `&quot;` while preserving
@@ -423,65 +390,15 @@ fn write_style_preload_link(
     } else if info.is_webui_resource {
         if let Some(nonce) = response_nonce {
             out.push_str(" nonce=\"");
-            out.push_str(&encode_safe(nonce));
+            crate::html_encode::append_escaped_to_string(out, nonce);
             out.push('"');
         }
     }
     out.push('>');
 }
 
-fn is_raw_text_tag(name: &str) -> bool {
-    name.eq_ignore_ascii_case("script")
-        || name.eq_ignore_ascii_case("style")
-        || name.eq_ignore_ascii_case("textarea")
-        || name.eq_ignore_ascii_case("title")
-        || name.eq_ignore_ascii_case("xmp")
-        || name.eq_ignore_ascii_case("iframe")
-        || name.eq_ignore_ascii_case("noembed")
-        || name.eq_ignore_ascii_case("noframes")
-        || name.eq_ignore_ascii_case("noscript")
-        || name.eq_ignore_ascii_case("plaintext")
-}
-
-fn find_comment_end(bytes: &[u8], mut pos: usize) -> usize {
-    while pos + 2 < bytes.len() {
-        if let Some(rel) = memchr::memchr(b'-', &bytes[pos..]) {
-            let idx = pos + rel;
-            if idx + 2 < bytes.len() && bytes[idx + 1] == b'-' && bytes[idx + 2] == b'>' {
-                return idx + 3;
-            }
-            pos = idx + 1;
-        } else {
-            return bytes.len();
-        }
-    }
-    bytes.len()
-}
-
 fn find_gt(bytes: &[u8], pos: usize) -> usize {
     memchr::memchr(b'>', &bytes[pos..]).map_or(bytes.len(), |rel| pos + rel + 1)
-}
-
-fn find_raw_text_close(bytes: &[u8], mut pos: usize, tag_name: &str) -> usize {
-    let tag_bytes = tag_name.as_bytes();
-    while let Some(rel) = memchr::memchr(b'<', &bytes[pos..]) {
-        let idx = pos + rel;
-        let name_start = idx + 2;
-        if bytes.get(idx + 1) == Some(&b'/')
-            && bytes.len() >= name_start + tag_bytes.len()
-            && bytes[name_start..name_start + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
-        {
-            let after = name_start + tag_bytes.len();
-            if bytes
-                .get(after)
-                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
-            {
-                return find_gt(bytes, after);
-            }
-        }
-        pos = idx + 1;
-    }
-    bytes.len()
 }
 
 #[cfg(test)]
@@ -604,5 +521,31 @@ mod tests {
             )
         );
         assert!(omitted.is_empty());
+    }
+
+    #[test]
+    fn enforces_html5_tag_open_and_non_self_closing_raw_text_and_template() {
+        let html = concat!(
+            r#"<p>Save <10% on men's coats &amp; we <3 WebUI's speed!</p>"#,
+            r#"<link rel="stylesheet" href="/after-prose.css">"#,
+            r#"<textarea /><link rel="preload" href="/inside-textarea.js"></textarea>"#,
+            r#"<script /><link rel="preload" href="/inside-script.js"></script>"#,
+            r#"<template id="x" /><link rel="preload" href="/inside-template.js"></template>"#,
+            r#"<link rel="stylesheet" href="/after-inert.css">"#,
+        );
+        let mut hoisted = String::new();
+        let mut omitted = Vec::new();
+        extract_hoisted_links(html, None, &mut hoisted, &mut omitted);
+        assert_eq!(
+            hoisted,
+            concat!(
+                r#"<link rel="preload" as="style" href="/after-prose.css">"#,
+                r#"<link rel="preload" as="style" href="/after-inert.css">"#,
+            )
+        );
+        assert!(
+            omitted.is_empty(),
+            "inert/raw-text bytes inside <textarea />/<script />/<template /> must never be omitted"
+        );
     }
 }

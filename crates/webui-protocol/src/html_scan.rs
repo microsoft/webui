@@ -1,0 +1,353 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Shared, zero-allocation HTML5 byte scanner primitives.
+//!
+//! Used by both `webui-parser` and `webui-handler` so compile-time parsing and
+//! streaming preload hoisting share identical HTML5 tag-open, comment,
+//! attribute, and raw-text scanning rules (WHATWG HTML §13.2.5).
+
+/// Parsed HTML opening or closing tag slice borrowing from the source string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlTag<'a> {
+    /// Tag name slice (starts with an ASCII letter per HTML5 §13.2.5.6).
+    pub name: &'a str,
+    /// Raw attribute slice between the tag name and the closing `>` / `/>`.
+    pub attrs: &'a str,
+    /// True for closing tags (`</name>`).
+    pub closing: bool,
+    /// True when an opening tag ends with `/` before `>`.
+    pub self_closing: bool,
+    /// Byte index of `>` in the source string.
+    pub close: usize,
+    /// Byte index immediately after `>` (`close + 1`).
+    pub end: usize,
+}
+
+/// One parsed HTML attribute borrowing from the tag's attribute slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlAttr<'a> {
+    /// Attribute name.
+    pub name: &'a str,
+    /// Unquoted attribute value (`None` for boolean attributes without `=`).
+    pub value: Option<&'a str>,
+}
+
+/// Zero-allocation iterator over HTML attributes in a tag's attribute slice.
+pub struct HtmlAttrs<'a> {
+    input: &'a str,
+    cursor: usize,
+}
+
+impl<'a> HtmlAttrs<'a> {
+    /// Create a new attribute iterator over `attrs`.
+    #[inline]
+    #[must_use]
+    pub const fn new(attrs: &'a str) -> Self {
+        Self {
+            input: attrs,
+            cursor: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for HtmlAttrs<'a> {
+    type Item = HtmlAttr<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.input.as_bytes();
+        while self.cursor < bytes.len()
+            && (bytes[self.cursor].is_ascii_whitespace()
+                || bytes[self.cursor] == b'/'
+                || bytes[self.cursor] == b'=')
+        {
+            self.cursor += 1;
+        }
+        if self.cursor >= bytes.len() {
+            return None;
+        }
+        let name_start = self.cursor;
+        while self.cursor < bytes.len()
+            && !bytes[self.cursor].is_ascii_whitespace()
+            && bytes[self.cursor] != b'='
+            && bytes[self.cursor] != b'/'
+        {
+            self.cursor += 1;
+        }
+        let name = &self.input[name_start..self.cursor];
+        while self.cursor < bytes.len() && bytes[self.cursor].is_ascii_whitespace() {
+            self.cursor += 1;
+        }
+        let value = if self.cursor < bytes.len() && bytes[self.cursor] == b'=' {
+            self.cursor += 1;
+            while self.cursor < bytes.len() && bytes[self.cursor].is_ascii_whitespace() {
+                self.cursor += 1;
+            }
+            if self.cursor >= bytes.len() {
+                Some("")
+            } else if bytes[self.cursor] == b'"' || bytes[self.cursor] == b'\'' {
+                let quote = bytes[self.cursor];
+                self.cursor += 1;
+                let val_start = self.cursor;
+                let val_end = memchr::memchr(quote, &bytes[val_start..])
+                    .map_or(bytes.len(), |rel| val_start + rel);
+                self.cursor = if val_end < bytes.len() {
+                    val_end + 1
+                } else {
+                    bytes.len()
+                };
+                Some(&self.input[val_start..val_end])
+            } else {
+                let val_start = self.cursor;
+                while self.cursor < bytes.len() && !bytes[self.cursor].is_ascii_whitespace() {
+                    self.cursor += 1;
+                }
+                Some(&self.input[val_start..self.cursor])
+            }
+        } else {
+            None
+        };
+        Some(HtmlAttr { name, value })
+    }
+}
+
+/// Find the byte index of the unquoted `>` that closes a tag starting at `start`.
+#[inline]
+#[must_use]
+pub fn find_tag_close(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    while pos < bytes.len() {
+        let rel = memchr::memchr3(b'>', b'"', b'\'', &bytes[pos..])?;
+        let idx = pos + rel;
+        let b = bytes[idx];
+        if b == b'>' {
+            return Some(idx);
+        }
+        let next = memchr::memchr(b, &bytes[idx + 1..])?;
+        pos = idx + 1 + next + 1;
+    }
+    None
+}
+
+/// Parse an HTML5 opening or closing tag beginning at `start` (`html[start] == '<'`).
+///
+/// Enforces WHATWG HTML §13.2.5.6: the first byte of a tag name must be an
+/// ASCII letter (`A-Z` / `a-z`), so prose like `<10%` or `<3` is never
+/// misinterpreted as a tag start.
+#[inline]
+#[must_use]
+pub fn parse_html_tag(html: &str, start: usize) -> Option<HtmlTag<'_>> {
+    let bytes = html.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    let closing = bytes.get(cursor) == Some(&b'/');
+    if closing {
+        cursor += 1;
+    }
+    if !bytes.get(cursor).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let name_start = cursor;
+    cursor += 1;
+    while cursor < bytes.len()
+        && !bytes[cursor].is_ascii_whitespace()
+        && bytes[cursor] != b'/'
+        && bytes[cursor] != b'>'
+    {
+        cursor += 1;
+    }
+    let name = &html[name_start..cursor];
+    let close = find_tag_close(bytes, cursor)?;
+    let trimmed_end = html[cursor..close].trim_end().len() + cursor;
+    let self_closing = !closing && trimmed_end > cursor && bytes[trimmed_end - 1] == b'/';
+    let attrs = if closing {
+        ""
+    } else if self_closing {
+        &html[cursor..trimmed_end - 1]
+    } else {
+        &html[cursor..close]
+    };
+    Some(HtmlTag {
+        name,
+        attrs,
+        closing,
+        self_closing,
+        close,
+        end: close + 1,
+    })
+}
+
+/// Find the byte index immediately after `-->` starting at `after_open`.
+#[inline]
+#[must_use]
+pub fn find_comment_end(bytes: &[u8], after_open: usize) -> usize {
+    let mut cursor = after_open;
+    while cursor + 2 < bytes.len() {
+        let Some(rel) = memchr::memchr(b'-', &bytes[cursor..bytes.len() - 2]) else {
+            break;
+        };
+        let pos = cursor + rel;
+        if bytes[pos + 1] == b'-' && bytes[pos + 2] == b'>' {
+            return pos + 3;
+        }
+        cursor = pos + 1;
+    }
+    bytes.len()
+}
+
+/// Return true for HTML5 void elements that do not accept end tags.
+#[inline]
+#[must_use]
+pub fn is_void_element(tag_name: &str) -> bool {
+    let bytes = tag_name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 6 {
+        return false;
+    }
+    let mut buf = [0u8; 6];
+    let name = &mut buf[..bytes.len()];
+    name.copy_from_slice(bytes);
+    name.make_ascii_lowercase();
+    matches!(
+        &*name,
+        b"area"
+            | b"base"
+            | b"br"
+            | b"col"
+            | b"embed"
+            | b"hr"
+            | b"img"
+            | b"input"
+            | b"link"
+            | b"meta"
+            | b"param"
+            | b"source"
+            | b"track"
+            | b"wbr"
+    )
+}
+
+/// Return true for HTML5 raw-text, RCDATA, and opaque elements whose bodies
+/// must be scanned as text until their matching closing tag.
+#[inline]
+#[must_use]
+pub fn is_raw_text_element(tag_name: &str) -> bool {
+    let bytes = tag_name.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 9 {
+        return false;
+    }
+    let mut buf = [0u8; 9];
+    let name = &mut buf[..bytes.len()];
+    name.copy_from_slice(bytes);
+    name.make_ascii_lowercase();
+    matches!(
+        &*name,
+        b"script"
+            | b"style"
+            | b"textarea"
+            | b"title"
+            | b"xmp"
+            | b"iframe"
+            | b"noembed"
+            | b"noframes"
+            | b"noscript"
+            | b"plaintext"
+    )
+}
+
+/// Find the byte index immediately after the matching closing tag of a
+/// raw-text / RCDATA / opaque element. `plaintext` consumes to EOF.
+#[inline]
+#[must_use]
+pub fn find_raw_text_close(bytes: &[u8], content_start: usize, tag_name: &str) -> usize {
+    if tag_name.eq_ignore_ascii_case("plaintext") {
+        return bytes.len();
+    }
+    let tag_bytes = tag_name.as_bytes();
+    let mut cursor = content_start;
+    while cursor < bytes.len() {
+        let Some(rel) = memchr::memchr(b'<', &bytes[cursor..]) else {
+            break;
+        };
+        let pos = cursor + rel;
+        let name_start = pos + 2;
+        let name_end = name_start + tag_bytes.len();
+        if name_end < bytes.len()
+            && bytes[pos + 1] == b'/'
+            && bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
+            && matches!(
+                bytes[name_end],
+                b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0C
+            )
+        {
+            if let Some(gt) = find_tag_close(bytes, name_end) {
+                return gt + 1;
+            }
+            return bytes.len();
+        }
+        cursor = pos + 1;
+    }
+    bytes.len()
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_alphabetic_tag_starts() {
+        assert!(parse_html_tag("<10% on men's coats>", 0).is_none());
+        assert!(parse_html_tag("<3 WebUI's speed>", 0).is_none());
+        assert!(parse_html_tag("<-foo>", 0).is_none());
+        assert!(parse_html_tag("<:bar>", 0).is_none());
+        assert!(parse_html_tag("<!-- comment -->", 0).is_none());
+        assert!(parse_html_tag("<?start name=\"wb0\">", 0).is_none());
+    }
+
+    #[test]
+    fn parses_opening_closing_and_self_closing_tags() {
+        let html = r#"<link rel="preload" data-x="a>b" href="/a.js" />"#;
+        let tag = parse_html_tag(html, 0).expect("valid tag");
+        assert_eq!(tag.name, "link");
+        assert!(!tag.closing);
+        assert!(tag.self_closing);
+        assert_eq!(tag.end, html.len());
+        let attrs: Vec<_> = HtmlAttrs::new(tag.attrs).collect();
+        assert_eq!(
+            attrs,
+            vec![
+                HtmlAttr {
+                    name: "rel",
+                    value: Some("preload")
+                },
+                HtmlAttr {
+                    name: "data-x",
+                    value: Some("a>b")
+                },
+                HtmlAttr {
+                    name: "href",
+                    value: Some("/a.js")
+                },
+            ]
+        );
+
+        let close = parse_html_tag("</my-card>", 0).expect("closing tag");
+        assert!(close.closing);
+        assert!(!close.self_closing);
+        assert_eq!(close.name, "my-card");
+    }
+
+    #[test]
+    fn finds_raw_text_close_and_comments() {
+        let html = r#"<textarea />hello <link rel="preload"> </TEXTAREA>after"#;
+        let tag = parse_html_tag(html, 0).unwrap();
+        assert!(is_raw_text_element(tag.name));
+        let end = find_raw_text_close(html.as_bytes(), tag.end, tag.name);
+        assert_eq!(&html[end..], "after");
+
+        let comment = "<!-- a -- b -->tail";
+        assert_eq!(&comment[find_comment_end(comment.as_bytes(), 4)..], "tail");
+    }
+}

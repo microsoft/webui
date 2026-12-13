@@ -205,6 +205,7 @@ export async function prepareStreamingFixture({
         dpuControllers.delete(id);
         res.off('close', cleanup);
       };
+      let pendingSplitTail: Buffer | undefined;
       const handleAction = (action: string): void => {
         if (action === 'fast-counter') {
           const bid = boundaries.get('fast-counter');
@@ -219,6 +220,31 @@ export async function prepareStreamingFixture({
           if (bid !== undefined) {
             boundaries.delete('scriptless-note');
             writeChunk(session.resume(bid, { ...state, noteText: 'Patched out of order' }, 'final').bytes);
+          }
+          return;
+        }
+        if (action === 'scriptless-split-1') {
+          const bid = boundaries.get('scriptless-note');
+          if (bid !== undefined) {
+            boundaries.delete('scriptless-note');
+            const full = Buffer.from(
+              session.resume(bid, { ...state, noteText: 'Split across TCP chunks' }, 'final').bytes,
+            );
+            const splitAt = full.indexOf('across');
+            if (splitAt > 0) {
+              pendingSplitTail = full.subarray(splitAt);
+              writeChunk(full.subarray(0, splitAt));
+            } else {
+              writeChunk(full);
+            }
+          }
+          return;
+        }
+        if (action === 'scriptless-split-2') {
+          if (pendingSplitTail) {
+            const tail = pendingSplitTail;
+            pendingSplitTail = undefined;
+            writeChunk(tail);
           }
           return;
         }

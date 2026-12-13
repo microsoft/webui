@@ -14,11 +14,11 @@ const BOUNDARY_ATTR = 'data-webui-boundary';
 type ImportMapSetter = (script: HTMLScriptElement, json: string, view: Window | null) => void;
 
 let observer: MutationObserver | null = null;
+let tailObs: MutationObserver | null = null;
+let openTpl: HTMLTemplateElement | null = null;
 let markers: Map<string, readonly [Comment, Comment | null]> | null = null;
-let pending: Map<HTMLTemplateElement, MutationObserver> | null = null;
-let waitingTemplates: Set<HTMLTemplateElement> | null = null;
-let activeScriptless: Array<[HTMLTemplateElement, Comment]> | null = null;
 let importMapSetter: ImportMapSetter | null = null;
+let domReadyBound = false;
 let indexed = false;
 let flushing = false;
 let applying = false;
@@ -102,52 +102,25 @@ function isInteractiveTemplate(content: DocumentFragment): boolean {
   return first?.nodeType === 8 && (first as Comment).data.startsWith('wb:');
 }
 
-function finalizeWaiting(force = false): void {
-  if (waitingTemplates) {
-    for (const tpl of [...waitingTemplates]) {
-      if (force || tpl.nextSibling || document.readyState !== 'loading') {
-        waitingTemplates.delete(tpl);
-        applyTemplate(tpl, force);
-      }
-    }
-  }
-  if (!activeScriptless) return;
-  for (let i = activeScriptless.length - 1; i >= 0; i--) {
-    const [tpl, anchor] = activeScriptless[i];
-    if (force || tpl.nextSibling || document.readyState !== 'loading') {
-      if (tpl.content.childNodes.length > 0 && anchor.parentNode) {
-        const frag = document.adoptNode(tpl.content);
-        prepareFragment(frag);
-        applying = true;
-        try {
-          anchor.parentNode.insertBefore(frag, anchor);
-        } finally {
-          applying = false;
-        }
-      }
-      pending?.get(tpl)?.disconnect();
-      pending?.delete(tpl);
-      anchor.remove();
-      tpl.remove();
-      activeScriptless.splice(i, 1);
-    }
+function onTailMutation(): void {
+  if (flushing || applying || !openTpl) return;
+  flushing = true;
+  try {
+    applyTemplate(openTpl);
+  } finally {
+    flushing = false;
   }
 }
 
-function watchTemplateContent(tpl: HTMLTemplateElement): void {
-  const map = pending ?? (pending = new Map());
-  if (map.has(tpl)) return;
-  const obs = new MutationObserver(() => {
-    if (flushing) return;
-    flushing = true;
-    try {
-      applyTemplate(tpl);
-    } finally {
-      flushing = false;
-    }
-  });
-  map.set(tpl, obs);
-  obs.observe(tpl.content, { childList: true });
+function watchOpenTail(tpl: HTMLTemplateElement, observeContent: boolean): void {
+  if (openTpl && openTpl !== tpl) applyTemplate(openTpl, true);
+  openTpl = tpl;
+  if (observeContent) {
+    tailObs?.disconnect();
+    (tailObs ??= new MutationObserver(onTailMutation)).observe(tpl.content, { childList: true });
+  } else {
+    tailObs?.disconnect();
+  }
 }
 
 function applyTemplate(el: Element, forceComplete = false): void {
@@ -157,25 +130,27 @@ function applyTemplate(el: Element, forceComplete = false): void {
   if (!name || !WB_NAME.test(name)) return;
   const content = tpl.content;
   const closed = forceComplete || tpl.nextSibling !== null || document.readyState !== 'loading';
-  if (content.childNodes.length === 0 && !closed) {
-    watchTemplateContent(tpl);
-    return;
-  }
-  const interactive = isInteractiveTemplate(content);
-  if (interactive) {
-    if (content.lastElementChild?.tagName !== 'WEBUI-HYDRATE') {
-      // Wait for the parser to finish appending `<webui-hydrate>` after `</script>`
-      // (WebKit and chunked HTTP streams fire a microtask checkpoint at `</script>`).
-      watchTemplateContent(tpl);
+  if (!closed) {
+    if (content.childNodes.length === 0) {
+      watchOpenTail(tpl, true);
       return;
     }
-  } else if (!closed && content.querySelector('script,template') !== null) {
-    // Wait for `</template>` before running `prepareFragment` on a scriptless
-    // patch containing `<script>` or declarative `<template>`, so a network
-    // chunk split mid-element never detaches a still-open parser node.
-    (waitingTemplates ??= new Set()).add(tpl);
-    watchTemplateContent(tpl);
-    return;
+    if (isInteractiveTemplate(content)) {
+      if (content.lastElementChild?.tagName !== 'WEBUI-HYDRATE') {
+        // Wait for `<webui-hydrate>` after `</script>` (chunked streams and
+        // WebKit can run a microtask checkpoint immediately after `</script>`).
+        watchOpenTail(tpl, true);
+        return;
+      }
+    } else {
+      // Never adopt a scriptless `<template for>` before `</template>` closes
+      // (signaled by the server's trailing `\n` creating `tpl.nextSibling`, or
+      // `DOMContentLoaded` / terminal flush). This guarantees mid-element and
+      // declarative-shadow-DOM chunk splits never detach an open parser node,
+      // and requires zero per-template `MutationObserver` instances.
+      watchOpenTail(tpl, false);
+      return;
+    }
   }
 
   const body = document.body;
@@ -205,56 +180,45 @@ function applyTemplate(el: Element, forceComplete = false): void {
     applying = false;
   }
   markers?.delete(name);
-
-  if (!interactive && !closed) {
-    // Pure-HTML scriptless patch arrived at the current parse tail; keep `start`
-    // anchored until the next sibling or terminal closes `<template>`.
-    (activeScriptless ??= []).push([tpl, start]);
-    const map = pending ?? (pending = new Map());
-    map.get(tpl)?.disconnect();
-    const obs = new MutationObserver(() => {
-      if (tpl.content.childNodes.length > 0 && start.parentNode) {
-        const extra = document.adoptNode(tpl.content);
-        prepareFragment(extra);
-        applying = true;
-        try {
-          start.parentNode.insertBefore(extra, start);
-        } finally {
-          applying = false;
-        }
-      }
-    });
-    map.set(tpl, obs);
-    obs.observe(tpl.content, { childList: true });
-    return;
+  if (openTpl === tpl) {
+    openTpl = null;
+    tailObs?.disconnect();
   }
-
-  waitingTemplates?.delete(tpl);
-  pending?.get(tpl)?.disconnect();
-  pending?.delete(tpl);
   start.remove();
   tpl.remove();
 }
 
+function flushOpen(force = false): void {
+  const tpl = openTpl;
+  if (tpl && (force || tpl.nextSibling !== null || document.readyState !== 'loading')) {
+    applyTemplate(tpl, force);
+  }
+}
+
 function drainRecords(records: MutationRecord[]): void {
-  finalizeWaiting();
+  flushOpen();
   for (let i = 0; i < records.length; i++) {
     for (let j = 0, a = records[i].addedNodes; j < a.length; j++) {
       if (a[j].nodeType === 1) applyTemplate(a[j] as Element);
     }
   }
-  finalizeWaiting();
+  flushOpen();
 }
 
-function flushPending(): void {
+function flushPending(force = false): void {
   if (flushing || applying) return;
   flushing = true;
   try {
     if (observer) drainRecords(observer.takeRecords());
-    else finalizeWaiting();
+    flushOpen(force);
   } finally {
     flushing = false;
   }
+}
+
+function onDomContentLoaded(): void {
+  domReadyBound = false;
+  flushPending(true);
 }
 
 function observeBody(body: HTMLElement): void {
@@ -269,14 +233,18 @@ function observeBody(body: HTMLElement): void {
     }
   });
   observer.observe(body, { childList: true });
+  if (!domReadyBound && document.readyState === 'loading') {
+    domReadyBound = true;
+    document.addEventListener('DOMContentLoaded', onDomContentLoaded, { once: true });
+  }
   flushing = true;
   try {
-    finalizeWaiting();
+    flushOpen();
     for (let el = body.firstElementChild, n: Element | null; el; el = n) {
       n = el.nextElementSibling;
       applyTemplate(el);
     }
-    finalizeWaiting();
+    flushOpen();
   } finally {
     flushing = false;
   }
@@ -303,22 +271,21 @@ export function installDpuFallback(
       observer.observe(document.documentElement, { childList: true });
     }
   }
-  return [disconnectDpuFallback, flushPending];
+  return [disconnectDpuFallback, () => flushPending()];
 }
 
 /** Disconnect the fallback observer and release indexed comment markers. */
 export function disconnectDpuFallback(): void {
+  if (domReadyBound && typeof document !== 'undefined') {
+    domReadyBound = false;
+    document.removeEventListener('DOMContentLoaded', onDomContentLoaded);
+  }
   observer?.disconnect();
   observer = null;
-  finalizeWaiting(true);
-  waitingTemplates?.clear();
-  waitingTemplates = null;
-  activeScriptless = null;
-  if (pending) {
-    for (const obs of pending.values()) obs.disconnect();
-    pending.clear();
-    pending = null;
-  }
+  flushOpen(true);
+  tailObs?.disconnect();
+  tailObs = null;
+  openTpl = null;
   markers?.clear();
   markers = null;
   indexed = false;

@@ -264,25 +264,7 @@ pub(crate) fn leading_content(source: &str) -> (&str, usize) {
 /// attribute values. Returns `None` if the tag is unterminated.
 #[inline]
 pub(crate) fn find_tag_close(input: &str) -> Option<usize> {
-    let bytes = input.as_bytes();
-    let mut quote: u8 = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if quote != 0 {
-            if c == quote {
-                quote = 0;
-            }
-        } else {
-            match c {
-                b'>' => return Some(i),
-                b'"' | b'\'' => quote = c,
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
+    webui_protocol::html_scan::find_tag_close(input.as_bytes(), 0)
 }
 
 /// Parse the first tag in `input`.
@@ -452,33 +434,7 @@ pub(crate) fn find_declaration_close(input: &str) -> Option<usize> {
 /// element and swallow the remainder of the document as its body.
 #[inline]
 pub(crate) fn is_void_element(tag_name: &str) -> bool {
-    let bytes = tag_name.as_bytes();
-    // The longest void tag name ("source") is six bytes; anything longer or
-    // empty cannot be a void element, so skip the case-folding work entirely.
-    if bytes.is_empty() || bytes.len() > 6 {
-        return false;
-    }
-    let mut buf = [0u8; 6];
-    let name = &mut buf[..bytes.len()];
-    name.copy_from_slice(bytes);
-    name.make_ascii_lowercase();
-    matches!(
-        &*name,
-        b"area"
-            | b"base"
-            | b"br"
-            | b"col"
-            | b"embed"
-            | b"hr"
-            | b"img"
-            | b"input"
-            | b"link"
-            | b"meta"
-            | b"param"
-            | b"source"
-            | b"track"
-            | b"wbr"
-    )
+    webui_protocol::html_scan::is_void_element(tag_name)
 }
 
 #[inline]
@@ -489,38 +445,13 @@ fn tag_is_self_closing(input: &str, close: usize) -> bool {
 // Return true for elements whose bodies must be scanned as opaque text.
 #[inline]
 pub(crate) fn is_raw_text_element(tag_name: &str) -> bool {
-    tag_name.eq_ignore_ascii_case("script")
-        || tag_name.eq_ignore_ascii_case("style")
-        || tag_name.eq_ignore_ascii_case("textarea")
-        || tag_name.eq_ignore_ascii_case("title")
-        || tag_name.eq_ignore_ascii_case("xmp")
-        || tag_name.eq_ignore_ascii_case("iframe")
-        || tag_name.eq_ignore_ascii_case("noembed")
-        || tag_name.eq_ignore_ascii_case("noframes")
-        || tag_name.eq_ignore_ascii_case("noscript")
-        || tag_name.eq_ignore_ascii_case("plaintext")
+    webui_protocol::html_scan::is_raw_text_element(tag_name)
 }
 
 // Find the end of an opaque raw-text body; `plaintext` consumes the remainder.
 #[inline]
 pub(crate) fn find_raw_text_end(source: &str, tag_name: &str, content_start: usize) -> usize {
-    if tag_name.eq_ignore_ascii_case("plaintext") {
-        return source.len();
-    }
-    let mut cursor = content_start;
-    while cursor < source.len() {
-        let Some(relative) = source[cursor..].find('<') else {
-            return source.len();
-        };
-        cursor += relative;
-        if let Some(tag) = parse_tag(&source[cursor..]) {
-            if tag.closing && tag.name.eq_ignore_ascii_case(tag_name) {
-                return cursor + tag.close + 1;
-            }
-        }
-        cursor += 1;
-    }
-    source.len()
+    webui_protocol::html_scan::find_raw_text_close(source.as_bytes(), content_start, tag_name)
 }
 
 impl<'a> Iterator for Attrs<'a> {

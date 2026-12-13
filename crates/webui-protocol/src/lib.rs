@@ -14,6 +14,9 @@ use std::fmt;
 use std::io;
 use thiserror::Error;
 
+/// Shared zero-allocation HTML5 byte scanner primitives.
+pub mod html_scan;
+
 /// Plugin-specific protocol helpers for framework hydration metadata.
 pub mod plugin;
 
@@ -350,7 +353,6 @@ impl WebUiFragment {
                     name: name.into(),
                     key,
                     may_repeat: false,
-                    phase: BoundaryPhase::Start as i32,
                     fallback_fragment_id: String::new(),
                     deferrable: false,
                 },
@@ -358,17 +360,11 @@ impl WebUiFragment {
         }
     }
 
-    /// Create the end marker that closes an inline streaming boundary tape.
+    /// Create the compact end marker that closes an inline streaming boundary tape.
     #[must_use]
-    pub fn boundary_end(declaration_id: u32) -> Self {
+    pub const fn boundary_end(declaration_id: u32) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::Boundary(Box::new(
-                WebUiFragmentBoundary {
-                    declaration_id,
-                    phase: BoundaryPhase::End as i32,
-                    ..Default::default()
-                },
-            ))),
+            fragment: Some(web_ui_fragment::Fragment::BoundaryEnd(declaration_id)),
         }
     }
 
@@ -1011,14 +1007,12 @@ impl WebUiProtocol {
                         )))
                     }
                     Some(web_ui_fragment::Fragment::Boundary(boundary))
-                        if boundary.phase() == BoundaryPhase::Start
-                            && !fragments.contains_key(&boundary.owner_fragment_id) =>
+                        if !fragments.contains_key(&boundary.owner_fragment_id) =>
                     {
                         Some(Self::missing_boundary_owner_error(boundary))
                     }
                     Some(web_ui_fragment::Fragment::Boundary(boundary))
-                        if boundary.phase() == BoundaryPhase::Start
-                            && !boundary.fallback_fragment_id.is_empty()
+                        if !boundary.fallback_fragment_id.is_empty()
                             && !fragments.contains_key(&boundary.fallback_fragment_id) =>
                     {
                         Some(Self::missing_boundary_fallback_error(boundary))
@@ -1042,37 +1036,40 @@ impl WebUiProtocol {
         for fragment_list in fragments.values() {
             let mut open: Option<u32> = None;
             for fragment in &fragment_list.fragments {
-                let Some(web_ui_fragment::Fragment::Boundary(boundary)) =
-                    fragment.fragment.as_ref()
-                else {
-                    continue;
-                };
-                if boundary.phase() == BoundaryPhase::End {
-                    match open.take() {
-                        Some(declaration_id) if declaration_id == boundary.declaration_id => {}
-                        _ => return Err(Self::unbalanced_boundary_tape_error(boundary)),
+                match fragment.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::BoundaryEnd(declaration_id)) => {
+                        match open.take() {
+                            Some(open_id) if open_id == *declaration_id => {}
+                            _ => {
+                                return Err(Self::unbalanced_boundary_tape_error(*declaration_id));
+                            }
+                        }
                     }
-                    continue;
-                }
-                if open.is_some() {
-                    return Err(Self::unbalanced_boundary_tape_error(boundary));
-                }
-                open = Some(boundary.declaration_id);
-                if boundary.name.trim().is_empty() {
-                    return Err(Self::empty_boundary_name_error(boundary));
-                }
-                if boundary
-                    .key
-                    .as_ref()
-                    .is_some_and(|key| key.trim().is_empty())
-                {
-                    return Err(Self::empty_boundary_key_error(boundary));
-                }
-                if !declaration_ids.insert(boundary.declaration_id) {
-                    return Err(Self::duplicate_boundary_id_error(boundary));
-                }
-                if !owner_names.insert((&boundary.owner_fragment_id, &boundary.name)) {
-                    return Err(Self::duplicate_boundary_name_error(boundary));
+                    Some(web_ui_fragment::Fragment::Boundary(boundary)) => {
+                        if open.is_some() {
+                            return Err(Self::unbalanced_boundary_tape_error(
+                                boundary.declaration_id,
+                            ));
+                        }
+                        open = Some(boundary.declaration_id);
+                        if boundary.name.trim().is_empty() {
+                            return Err(Self::empty_boundary_name_error(boundary));
+                        }
+                        if boundary
+                            .key
+                            .as_ref()
+                            .is_some_and(|key| key.trim().is_empty())
+                        {
+                            return Err(Self::empty_boundary_key_error(boundary));
+                        }
+                        if !declaration_ids.insert(boundary.declaration_id) {
+                            return Err(Self::duplicate_boundary_id_error(boundary));
+                        }
+                        if !owner_names.insert((&boundary.owner_fragment_id, &boundary.name)) {
+                            return Err(Self::duplicate_boundary_name_error(boundary));
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some(declaration_id) = open {
@@ -1135,10 +1132,9 @@ impl WebUiProtocol {
 
     #[cold]
     #[inline(never)]
-    fn unbalanced_boundary_tape_error(boundary: &WebUiFragmentBoundary) -> ProtocolError {
+    fn unbalanced_boundary_tape_error(declaration_id: u32) -> ProtocolError {
         ProtocolError::Validation(format!(
-            "Boundary declaration {} has an unbalanced inline tape marker",
-            boundary.declaration_id
+            "Boundary declaration {declaration_id} has an unbalanced inline tape marker"
         ))
     }
 
@@ -1963,7 +1959,7 @@ mod tests {
         let bytes = protocol.to_protobuf().expect("encode failed");
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
 
-        let markers: Vec<&WebUiFragmentBoundary> = decoded.fragments["index.html"]
+        let starts: Vec<&WebUiFragmentBoundary> = decoded.fragments["index.html"]
             .fragments
             .iter()
             .filter_map(|fragment| match fragment.fragment.as_ref() {
@@ -1971,17 +1967,23 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(markers.len(), 2, "the tape survives roundtrip as a pair");
-        let boundary = markers[0];
-        assert_eq!(boundary.phase(), BoundaryPhase::Start);
+        let ends: Vec<u32> = decoded.fragments["index.html"]
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment.fragment.as_ref() {
+                Some(web_ui_fragment::Fragment::BoundaryEnd(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 1, "start marker survives roundtrip");
+        assert_eq!(ends, vec![7], "compact end marker survives roundtrip");
+        let boundary = starts[0];
         assert_eq!(boundary.declaration_id, 7);
         assert_eq!(boundary.owner_fragment_id, "index.html");
         assert_eq!(boundary.name, "weather shell");
         assert_eq!(boundary.key.as_deref(), Some("forecast.id"));
         assert!(boundary.fallback_fragment_id.is_empty());
         assert!(!boundary.deferrable);
-        assert_eq!(markers[1].phase(), BoundaryPhase::End);
-        assert_eq!(markers[1].declaration_id, 7);
         assert!(decoded.fragments["index.html"].contains_boundary);
         assert_eq!(protocol, decoded);
     }
@@ -2008,7 +2010,6 @@ mod tests {
                     name: "hero".to_string(),
                     key: None,
                     may_repeat: false,
-                    phase: BoundaryPhase::Start as i32,
                     fallback_fragment_id: "boundary_fallback_0".to_string(),
                     deferrable: true,
                 },
@@ -2020,14 +2021,17 @@ mod tests {
 
         let bytes = protocol.to_protobuf().expect("encode failed");
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
-        let Some(web_ui_fragment::Fragment::Boundary(boundary)) =
-            decoded.fragments["index.html"].fragments.iter().find_map(|f| {
+        let Some(web_ui_fragment::Fragment::Boundary(boundary)) = decoded.fragments["index.html"]
+            .fragments
+            .iter()
+            .find_map(|f| {
                 matches!(
                     f.fragment.as_ref(),
-                    Some(web_ui_fragment::Fragment::Boundary(b)) if b.phase() == BoundaryPhase::Start
+                    Some(web_ui_fragment::Fragment::Boundary(_))
                 )
                 .then_some(f.fragment.as_ref())
-            }).flatten()
+            })
+            .flatten()
         else {
             panic!("expected boundary start fragment");
         };
@@ -2051,7 +2055,6 @@ mod tests {
                     name: "hero".to_string(),
                     key: None,
                     may_repeat: false,
-                    phase: BoundaryPhase::Start as i32,
                     fallback_fragment_id: "missing_fallback".to_string(),
                     deferrable: true,
                 },

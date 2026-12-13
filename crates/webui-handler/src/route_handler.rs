@@ -83,7 +83,7 @@ pub struct Protocol {
     fragment_ids: Vec<Arc<str>>,
     fragment_slots: HashMap<Arc<str>, u32>,
     route_index: CompiledRouteIndex,
-    boundary_declarations: OnceLock<HashMap<u32, BoundaryDeclaration>>,
+    boundary_declarations: OnceLock<Box<[Option<BoundaryDeclaration>]>>,
     continuation_state_plans: OnceLock<Box<[OnceLock<PreparedContinuationStatePlan>]>>,
     mpa_route_patterns: OnceLock<Box<[OnceLock<crate::mpa::MpaRoutePatterns>]>>,
     // Validate static opening placement once, only when this artifact streams.
@@ -92,13 +92,31 @@ pub struct Protocol {
     template_metadata_cache: RwLock<HashMap<String, Value>>,
 }
 
-/// Build-time identity of one streaming boundary declaration.
+/// Compile-time hydration classification for a streaming boundary body.
 ///
-/// Interned once per protocol so a discovered occurrence clones two pointers
-/// instead of allocating the authored owner and name on every response.
+/// Precomputed once per protocol so deferred `<template for="wb{id}">` patches
+/// that cannot emit `<link>` tags can stream directly to the response writer
+/// without heap-buffering their HTML body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BoundaryHydrationClass {
+    /// Reachable body has zero components, routes, outlets, or virtual loops.
+    StaticScriptless,
+    /// Direct inline body unconditionally renders at least one component host.
+    StaticInteractive,
+    /// Interactivity depends on runtime branches (`<if>`, `<for>`, `<route>`).
+    Conditional,
+}
+
+/// Build-time identity and fast-path metadata of one streaming boundary declaration.
+///
+/// Interned once per protocol in a dense declaration-ID slice so a discovered
+/// occurrence clones two pointers with O(1) indexing instead of hashing or
+/// allocating authored strings on every response.
 pub(crate) struct BoundaryDeclaration {
     pub(crate) owner: Arc<str>,
     pub(crate) name: Arc<str>,
+    pub(crate) may_emit_link: bool,
+    pub(crate) hydration_class: BoundaryHydrationClass,
 }
 
 impl Protocol {
@@ -340,10 +358,12 @@ impl Protocol {
     /// The table is built on first streaming use and shared by every later
     /// response, so discovering an occurrence never re-allocates the authored
     /// owner or name.
+    #[inline]
     pub(crate) fn boundary_declaration(&self, declaration_id: u32) -> Option<&BoundaryDeclaration> {
-        self.boundary_declarations
-            .get_or_init(|| build_boundary_declarations(&self.protocol))
-            .get(&declaration_id)
+        let table = self
+            .boundary_declarations
+            .get_or_init(|| build_boundary_declarations(&self.protocol, self.css_strategy));
+        table.get(declaration_id as usize)?.as_ref()
     }
 
     /// Borrow the memoized continuation projection surface for one entry.
@@ -1306,29 +1326,164 @@ struct RequestProtocolIndex<'a> {
 
 // ── Component Inventory ─────────────────────────────────────────────────
 
-/// Intern the owner and authored name of every boundary declaration.
-///
-/// Only start markers carry identity; end markers repeat the declaration ID.
-fn build_boundary_declarations(protocol: &WebUIProtocol) -> HashMap<u32, BoundaryDeclaration> {
-    let mut declarations = HashMap::new();
+/// Intern the owner, authored name, and static DPU streaming fast-path flags
+/// of every boundary declaration into a dense declaration-ID table.
+fn build_boundary_declarations(
+    protocol: &WebUIProtocol,
+    css_strategy: webui_protocol::CssStrategy,
+) -> Box<[Option<BoundaryDeclaration>]> {
+    let mut max_id: Option<usize> = None;
     for list in protocol.fragments.values() {
         for fragment in &list.fragments {
+            if let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_ref() {
+                let id = boundary.declaration_id as usize;
+                max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+            }
+        }
+    }
+    let Some(max_id) = max_id else {
+        return Box::new([]);
+    };
+    let mut table: Vec<Option<BoundaryDeclaration>> = (0..=max_id).map(|_| None).collect();
+    for list in protocol.fragments.values() {
+        let frags = &list.fragments;
+        for (start_idx, fragment) in frags.iter().enumerate() {
             let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_ref() else {
                 continue;
             };
-            if boundary.phase() != webui_protocol::BoundaryPhase::Start {
-                continue;
-            }
-            declarations.insert(
-                boundary.declaration_id,
-                BoundaryDeclaration {
-                    owner: Arc::from(boundary.owner_fragment_id.as_str()),
-                    name: Arc::from(boundary.name.as_str()),
-                },
-            );
+            let end_idx = frags[start_idx + 1..]
+                .iter()
+                .position(|f| {
+                    matches!(
+                        f.fragment.as_ref(),
+                        Some(Fragment::BoundaryEnd(id)) if *id == boundary.declaration_id
+                    )
+                })
+                .map_or(frags.len(), |off| start_idx + 1 + off);
+            let (may_emit_link, hydration_class) =
+                analyze_boundary_body(protocol, css_strategy, &frags[start_idx + 1..end_idx]);
+            table[boundary.declaration_id as usize] = Some(BoundaryDeclaration {
+                owner: Arc::from(boundary.owner_fragment_id.as_str()),
+                name: Arc::from(boundary.name.as_str()),
+                may_emit_link,
+                hydration_class,
+            });
         }
     }
-    declarations
+    table.into_boxed_slice()
+}
+
+fn analyze_boundary_body(
+    protocol: &WebUIProtocol,
+    css_strategy: webui_protocol::CssStrategy,
+    direct_body: &[webui_protocol::WebUIFragment],
+) -> (bool, BoundaryHydrationClass) {
+    let mut may_emit_link = false;
+    let mut direct_component = false;
+    let mut any_interactive = false;
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut work: Vec<&[webui_protocol::WebUIFragment]> = vec![direct_body];
+    let mut is_direct = true;
+
+    while let Some(slice) = work.pop() {
+        for frag in slice {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Raw(raw)) => {
+                    if !may_emit_link
+                        && crate::streaming::preload_hoist::may_contain_link_tag(&raw.value)
+                    {
+                        may_emit_link = true;
+                    }
+                }
+                Some(Fragment::Signal(sig)) => {
+                    if sig.raw && !sig.value.starts_with("}}}webui:") {
+                        may_emit_link = true;
+                    }
+                }
+                Some(Fragment::Component(comp)) => {
+                    any_interactive = true;
+                    if is_direct {
+                        direct_component = true;
+                    }
+                    if css_strategy == webui_protocol::CssStrategy::Link
+                        && (protocol
+                            .components
+                            .get(&comp.fragment_id)
+                            .is_some_and(|c| !c.css_href.is_empty())
+                            || protocol
+                                .style_closures
+                                .get(&comp.fragment_id)
+                                .is_some_and(|c| {
+                                    !c.component_tags.is_empty() || !c.style_chunks.is_empty()
+                                }))
+                    {
+                        may_emit_link = true;
+                    }
+                    if visited.insert(comp.fragment_id.as_str()) {
+                        if let Some(child) = protocol.fragments.get(&comp.fragment_id) {
+                            work.push(&child.fragments);
+                        }
+                    }
+                }
+                Some(Fragment::ForLoop(for_loop)) => {
+                    if for_loop.virtual_config.is_some() {
+                        any_interactive = true;
+                    }
+                    if visited.insert(for_loop.fragment_id.as_str()) {
+                        if let Some(child) = protocol.fragments.get(&for_loop.fragment_id) {
+                            work.push(&child.fragments);
+                        }
+                    }
+                }
+                Some(Fragment::IfCond(if_cond)) => {
+                    if visited.insert(if_cond.fragment_id.as_str()) {
+                        if let Some(child) = protocol.fragments.get(&if_cond.fragment_id) {
+                            work.push(&child.fragments);
+                        }
+                    }
+                }
+                Some(Fragment::Route(route)) => {
+                    any_interactive = true;
+                    if css_strategy == webui_protocol::CssStrategy::Link {
+                        may_emit_link = true;
+                    }
+                    let mut route_stack: Vec<&webui_protocol::WebUiFragmentRoute> = vec![route];
+                    while let Some(r) = route_stack.pop() {
+                        for id in [
+                            r.fragment_id.as_str(),
+                            r.content_fragment_id.as_str(),
+                            r.pending_component.as_str(),
+                            r.error_component.as_str(),
+                        ] {
+                            if !id.is_empty() && visited.insert(id) {
+                                if let Some(child) = protocol.fragments.get(id) {
+                                    work.push(&child.fragments);
+                                }
+                            }
+                        }
+                        route_stack.extend(r.children.iter());
+                    }
+                }
+                Some(Fragment::Outlet(_)) => {
+                    any_interactive = true;
+                    if css_strategy == webui_protocol::CssStrategy::Link {
+                        may_emit_link = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        is_direct = false;
+    }
+
+    let class = if !any_interactive {
+        BoundaryHydrationClass::StaticScriptless
+    } else if direct_component {
+        BoundaryHydrationClass::StaticInteractive
+    } else {
+        BoundaryHydrationClass::Conditional
+    };
+    (may_emit_link, class)
 }
 
 /// Build a deterministic component-name → bit-index map from the protocol.
@@ -1848,13 +2003,19 @@ pub fn parse_inventory(hex: &str) -> Result<Vec<u8>, HandlerError> {
 
 /// Encode an inventory bitfield as a hex string.
 pub fn encode_inventory(inv: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(inv.len() * 2);
-    for byte in inv {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
+    encode_inventory_into(inv, &mut encoded);
     encoded
+}
+
+pub(crate) fn encode_inventory_into(inv: &[u8], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.clear();
+    out.reserve(inv.len() * 2);
+    for byte in inv {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
 }
 
 pub(crate) fn style_inventory(
@@ -1873,18 +2034,31 @@ pub(crate) fn style_inventory(
     Ok(encode_inventory(&bits))
 }
 
+pub(crate) fn borrowed_style_inventory_into(
+    styles: &BorrowedComponentStyleDelta<'_>,
+    index: &HashMap<String, u32>,
+    bits_scratch: &mut Vec<u8>,
+    hex_scratch: &mut String,
+) -> Result<(), HandlerError> {
+    bits_scratch.clear();
+    for name in styles.resource_names() {
+        let slot = index.get(name).ok_or_else(|| {
+            HandlerError::Invariant(format!("style resource '{name}' has no inventory index"))
+        })?;
+        set_component(bits_scratch, *slot);
+    }
+    encode_inventory_into(bits_scratch, hex_scratch);
+    Ok(())
+}
+
 pub(crate) fn borrowed_style_inventory(
     styles: &BorrowedComponentStyleDelta<'_>,
     index: &HashMap<String, u32>,
 ) -> Result<String, HandlerError> {
     let mut bits = Vec::new();
-    for name in styles.resource_names() {
-        let slot = index.get(name).ok_or_else(|| {
-            HandlerError::Invariant(format!("style resource '{name}' has no inventory index"))
-        })?;
-        set_component(&mut bits, *slot);
-    }
-    Ok(encode_inventory(&bits))
+    let mut hex = String::new();
+    borrowed_style_inventory_into(styles, index, &mut bits, &mut hex)?;
+    Ok(hex)
 }
 
 /// Encode the inventory bitfield for a known set of rendered components.

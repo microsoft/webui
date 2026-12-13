@@ -100,13 +100,12 @@ export type ParseBoundaryEnvelopeResult =
   | { readonly ok: false; readonly reason: string };
 
 export function parseBoundaryEnvelope(text: string): ParseBoundaryEnvelopeResult {
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
+    return Array.isArray(parsed) && parsed.length === 4
+      ? { ok: true, envelope: parsed as unknown as BoundaryEnvelope }
+      : { ok: false, reason: 'boundary envelope must be a 4-element array' };
   } catch {
     return { ok: false, reason: 'boundary payload is not valid JSON' };
   }
-  return Array.isArray(parsed) && parsed.length === 4
-    ? { ok: true, envelope: parsed as unknown as BoundaryEnvelope }
-    : { ok: false, reason: 'boundary envelope must be a 4-element array' };
 }

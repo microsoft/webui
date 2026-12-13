@@ -47,17 +47,16 @@ Do not add an outer boundary around `<ntp-page>`: boundaries cannot nest.
 `resume` writes through the checkpoint; `advance` writes the following parent
 content.
 
-Load the coordinator before component registrations (use
-`startStreaming(options?)` from `@microsoft/webui-framework/streaming/runtime.js`
-to tree-shake unused spans, inline-style, and static-host code, or import
-`@microsoft/webui-framework/streaming.js` for the batteries-included facade;
-pure-HTML scriptless out-of-order pages can use only a conditional
+Load the coordinator before component registrations using
+`startStreaming(options?)` from `@microsoft/webui-framework/streaming.js` so
+unused spans, inline-style, and static-host code tree-shake cleanly (pure-HTML
+scriptless out-of-order pages can use only a conditional
 `@microsoft/webui-framework/dpu-fallback.js` import for 0 B JS on Chrome/Edge
 150+):
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { startStreaming } from '@microsoft/webui-framework/streaming/runtime.js';
+import { startStreaming } from '@microsoft/webui-framework/streaming.js';
 import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
 import './ntp-page.js';
 import './search-box.js';

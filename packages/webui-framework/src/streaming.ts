@@ -20,16 +20,20 @@ import { streamingSpans } from './streaming-spans.js';
 import { streamingStaticHosts } from './streaming-template-hosts.js';
 import { streamingStyles } from './streaming-styles-entry.js';
 
+const installTestStaticHosts = streamingStaticHosts(() =>
+  import('./static-hosts.js').then((m) => m.staticHosts()),
+);
+
 // Register all optional streaming capabilities for the batteries-included
 // facade and unit-test entry points.
 streamingSpans();
 streamingStyles();
-streamingStaticHosts();
+installTestStaticHosts();
 
 export function installStreamingCoordinator(): void {
   streamingSpans();
   streamingStyles();
-  streamingStaticHosts();
+  installTestStaticHosts();
   installCoreCoordinator();
 }
 

@@ -168,7 +168,7 @@ fn out_of_order_defer_with_fallback_and_marker_resolves_in_reverse_order() {
         "{p1_html}"
     );
     assert!(
-        p1_html.ends_with("<webui-hydrate></webui-hydrate></template>"),
+        p1_html.ends_with("<webui-hydrate></webui-hydrate></template>\n"),
         "{p1_html}"
     );
 
@@ -193,7 +193,7 @@ fn out_of_order_defer_with_fallback_and_marker_resolves_in_reverse_order() {
         "{p0_html}"
     );
     assert!(
-        p0_html.ends_with("<webui-hydrate></webui-hydrate></template>"),
+        p0_html.ends_with("<webui-hydrate></webui-hydrate></template>\n"),
         "{p0_html}"
     );
 
@@ -279,7 +279,7 @@ fn hybrid_in_order_and_out_of_order_in_same_response_plus_scriptless_patch() {
         .unwrap();
     assert_eq!(
         utf8(&p1.bytes),
-        r#"<template for="wb1"><article><p>Pure HTML</p></article></template>"#
+        "<template for=\"wb1\"><article><p>Pure HTML</p></article></template>\n"
     );
 
     // Final advance emits monotonic sequence 2 for terminal.

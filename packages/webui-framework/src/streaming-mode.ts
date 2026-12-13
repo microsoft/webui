@@ -89,6 +89,7 @@ export type ActivationOutcome =
 export function isStreamingHydrationMode(): boolean {
   if (cached !== undefined) return cached;
   cached = typeof document !== 'undefined' &&
+    typeof document.querySelector === 'function' &&
     !!document.querySelector('meta[name="webui-streaming"][content="1"]');
   return cached;
 }

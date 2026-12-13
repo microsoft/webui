@@ -217,6 +217,7 @@ export function validateComponentStylesRegistration(
 ): void {
   const catalog = styles && existingCatalogFor(document);
   if (!catalog) return;
+  // Prepared `resources` and `closures` use `Object.create(null)`.
   for (const id in styles.resources) {
     const current = catalog.resources.get(id);
     if (!current) continue;

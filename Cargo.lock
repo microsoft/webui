@@ -2646,6 +2646,7 @@ name = "microsoft-webui-protocol"
 version = "3.5.1"
 dependencies = [
  "criterion",
+ "memchr",
  "prost",
  "prost-build",
  "serde",

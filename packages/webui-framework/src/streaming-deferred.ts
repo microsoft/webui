@@ -193,18 +193,18 @@ function activateMarkedElement(
   const tag = tagOf(el);
   if (!tag.includes('-')) return ELEMENT_IGNORED;
 
-  if (customElements.get(tag)) {
-    if (pendingBarrierRoots.has(el)) return activatePendingBarrierRoot(el);
-    if (pendingRootRecords?.has(el)) return ELEMENT_DEFERRED;
+  if (pendingRootRecords?.has(el)) {
+    if (customElements.get(tag)) {
+      return pendingBarrierRoots.has(el) ? activatePendingBarrierRoot(el) : ELEMENT_DEFERRED;
+    }
+  } else if (customElements.get(tag)) {
     const outcome = invokeActivationHook(el, state, bypass);
     if (outcome !== ACTIVATION_ANCESTOR_BARRIER) return outcome;
     if (pendingBarrierRoots.size >= MAX_PENDING_BARRIER_ROOTS) return ELEMENT_BARRIER_LIMIT_FAILURE;
     stashPendingRecord(el, state, updates, bypass);
     pendingBarrierRoots.add(el);
     return ELEMENT_DEFERRED;
-  }
-
-  if (!pendingRootRecords?.has(el)) {
+  } else {
     if (pendingUndefinedRoots >= MAX_PENDING_UNDEFINED_ROOTS) return ELEMENT_LIMIT_FAILURE;
     stashPendingRecord(el, state, updates, bypass);
   }
@@ -215,7 +215,13 @@ function activateMarkedElement(
     markLateActivationPending();
     const generation = activationGeneration;
     customElements.whenDefined(tag).then(() => onTagDefined(tag, generation));
-    requestTemplateHostRuntime(tag, generation);
+    if (!templateHostRuntimeRequested && streamingHooks.staticHosts) {
+      templateHostRuntimeRequested = streamingHooks.staticHosts[0](tag, (error: unknown) => {
+        if (generation === activationGeneration) {
+          fail(`failed to load template-host runtime: ${streamingErrorMessage(error)}`);
+        }
+      });
+    }
   }
   if (!waiter.roots.has(el)) {
     waiter.roots.add(el);
@@ -226,18 +232,25 @@ function activateMarkedElement(
 
 function resumeRetainedElement(el: Element): boolean {
   if (!pendingRootRecords?.has(el)) return false;
-  if (pendingBarrierRoots.has(el)) resumeBarrierRoot(el);
-  else resumePendingRoot(el);
-  return true;
-}
-
-function requestTemplateHostRuntime(tag: string, generation: number): void {
-  if (templateHostRuntimeRequested || !streamingHooks.staticHosts) return;
-  templateHostRuntimeRequested = streamingHooks.staticHosts[0](tag, (error: unknown) => {
-    if (generation === activationGeneration) {
-      fail(`failed to load template-host runtime: ${streamingErrorMessage(error)}`);
+  const tag = tagOf(el);
+  if (pendingBarrierRoots.has(el)) {
+    try {
+      const err = outcomeFailure(tag, activatePendingBarrierRoot(el));
+      if (err) {
+        abandonDeferredTree(el);
+        fail(err);
+      }
+    } catch (error) {
+      abandonDeferredDescendants(el);
+      reportActivationFailure(tag, error);
     }
-  });
+  } else {
+    const waiter = pendingTagWaiters.get(tag);
+    if (waiter?.generation === activationGeneration && waiter.roots.has(el)) {
+      activatePendingRoot(tag, waiter, el);
+    }
+  }
+  return true;
 }
 
 function activatePendingBarrierRoot(el: Element): number {
@@ -270,22 +283,6 @@ function resumeRetainedRoot(
   return outcome;
 }
 
-function failDeferredTree(el: Element, reason: string): void {
-  abandonDeferredTree(el);
-  fail(reason);
-}
-
-/** Resume coordinator-owned activation when a component barrier releases. */
-function resumeBarrierRoot(el: Element): void {
-  try {
-    const err = outcomeFailure(tagOf(el), activatePendingBarrierRoot(el));
-    if (err) failDeferredTree(el, err);
-  } catch (error) {
-    abandonDeferredDescendants(el);
-    reportActivationFailure(tagOf(el), error);
-  }
-}
-
 function onTagDefined(tag: string, generation: number): void {
   if (generation !== activationGeneration) return;
   const waiter = pendingTagWaiters.get(tag);
@@ -306,15 +303,6 @@ function onTagDefined(tag: string, generation: number): void {
   }
 }
 
-/** Shared reconnect seam for roots that were undefined at checkpoint time. */
-function resumePendingRoot(el: Element): void {
-  const tag = tagOf(el);
-  const waiter = pendingTagWaiters.get(tag);
-  if (waiter?.generation === activationGeneration && waiter.roots.has(el)) {
-    activatePendingRoot(tag, waiter, el);
-  }
-}
-
 function activatePendingRoot(
   tag: string,
   waiter: PendingTagWaiter,
@@ -327,10 +315,14 @@ function activatePendingRoot(
   try {
     const outcome = resumeRetainedRoot(el, record, updates);
     const err = outcomeFailure(tag, outcome);
-    if (err) return failDeferredTree(el, err);
+    if (err) {
+      abandonDeferredTree(el);
+      return fail(err);
+    }
     if (outcome === ACTIVATION_ANCESTOR_BARRIER) {
       if (pendingBarrierRoots.size > MAX_PENDING_BARRIER_ROOTS) {
-        failDeferredTree(el, outcomeFailure(tag, ELEMENT_BARRIER_LIMIT_FAILURE)!);
+        abandonDeferredTree(el);
+        fail(outcomeFailure(tag, ELEMENT_BARRIER_LIMIT_FAILURE)!);
       }
       return;
     }
@@ -459,20 +451,19 @@ function abandonDeferredTree(el: Element): void {
 export function abandonPendingWaiters(): void {
   activationGeneration++;
   streamingHooks.staticHosts?.[1]();
-  for (const el of pendingBarrierRoots) clearPendingRoot(el);
+  const clear = (el: Element): void => {
+    releaseUpdates(takePendingRecord(el));
+    abandonDeferredTree(el);
+  };
+  for (const el of pendingBarrierRoots) clear(el);
   pendingBarrierRoots.clear();
   for (const waiter of pendingTagWaiters.values()) {
-    for (const el of waiter.roots) clearPendingRoot(el);
+    for (const el of waiter.roots) clear(el);
     settleLateActivation();
   }
   pendingTagWaiters.clear();
   pendingUndefinedRoots = 0;
   pendingRootRecords = undefined;
-}
-
-function clearPendingRoot(el: Element): void {
-  releaseUpdates(takePendingRecord(el));
-  abandonDeferredTree(el);
 }
 
 function stashPendingRecord(

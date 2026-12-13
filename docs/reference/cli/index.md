@@ -954,17 +954,24 @@ backend can return a versioned NDJSON control stream:
 
 ```text
 {"type":"start","version":2,"state":{"query":""}}
+{"type":"defer","boundary":{"owner":"index.html","name":"slow-section"}}
 {"type":"resume","boundary":{"owner":"ntp-page","name":"search-ready"},"state":{"query":""},"mode":"updatable"}
 {"type":"update","boundary":{"owner":"ntp-page","name":"search-ready"},"state":{"query":"webui"}}
+{"type":"resume","boundary":{"owner":"index.html","name":"slow-section"}}
 ```
 
 `start` appears once. It renders until the first runtime occurrence or terminal.
-Each `resume.boundary` must match the descriptor currently returned by WebUI
-using `owner`, `name`, and `key`; omit `key` only when that descriptor has none.
-An optional `declarationId` can tighten the match. Resume `state` is passed to
-that occurrence and `mode` is `final` by default or `updatable`.
-`update.boundary` uses the same identity to target one previously committed
-updatable occurrence and requires object-valued `state`.
+`defer` parks a pending `deferrable` boundary with its placeholder so the shell
+continues streaming immediately. Each `resume.boundary` targets either an
+already-deferred boundary or the current pending cursor using `owner`, `name`,
+and `key` (omitting `key` only when the descriptor has none; an optional
+`declarationId` tightens the match). If `resume.boundary` names a later
+boundary while the current cursor is `deferrable`, the CLI automatically defers
+intervening deferrable boundaries until the target is reached. Resume `state`
+is optional: provide an object to overlay state via core `resume`, or omit
+`state` to reuse the retained state via `resume_current`. `mode` is `final` by
+default or `updatable`. `update.boundary` uses the same identity to target one
+previously committed updatable occurrence and requires object-valued `state`.
 
 The control stream has no `advance` record because the CLI drives that core
 operation:

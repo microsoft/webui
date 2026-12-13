@@ -76,13 +76,10 @@ export function hasCatalogStyleWork(
   if (styleCatalogBridge) return styleCatalogBridge[4](rootId, document, onlyModule);
   const bag = (document?.defaultView ?? globalThis.window)?.__webui;
   if (rawHasStyleWork(bag?.componentStyles, rootId, onlyModule)) return true;
-  if (pendingCatalogStyles) {
-    for (let i = 0; i < pendingCatalogStyles.length; i++) {
-      const entry = pendingCatalogStyles[i];
-      if (
-        (entry[1] ?? globalThis.document) === document &&
-        rawHasStyleWork(entry[0] as ComponentStyles | undefined, rootId, onlyModule)
-      ) {
+  const queued = document && pendingCatalogStyles.get(document);
+  if (queued) {
+    for (let i = 0; i < queued.length; i++) {
+      if (rawHasStyleWork(queued[i] as ComponentStyles | undefined, rootId, onlyModule)) {
         return true;
       }
     }

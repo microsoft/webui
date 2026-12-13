@@ -69,16 +69,12 @@ export function resolveMarkerRange(
   isSpan: boolean,
 ): RangeResolution {
   const prefix = isSpan ? SPAN_START_PREFIX : BOUNDARY_START_PREFIX;
-  const kind = isSpan ? 'span' : 'boundary';
-  const prev = previousComment(scriptEl);
-  const end = prev?.data === `/${prefix}${instanceId}` ? prev : null;
+  const prev = scriptEl.previousSibling;
+  const end = prev?.nodeType === 8 && (prev as Comment).data === `/${prefix}${instanceId}` ? (prev as Comment) : null;
   const start = findCommentBefore(end ?? scriptEl, `${prefix}${instanceId}`);
-  if (end) {
-    return start
-      ? { ok: true, range: { start, end } }
-      : { ok: false, reason: `missing ${kind} ${instanceId} start`, truncated: false };
-  }
-  return { ok: false, reason: `missing ${kind} ${instanceId} end`, truncated: true, start };
+  if (end && start) return { ok: true, range: { start, end } };
+  const reason = `missing ${isSpan ? 'span' : 'boundary'} ${instanceId} ${end ? 'start' : 'end'}`;
+  return end ? { ok: false, reason, truncated: false } : { ok: false, reason, truncated: true, start };
 }
 
 export function findBoundaryScript(sentinel: Element): Element | null {
@@ -92,15 +88,8 @@ export function findBoundaryScript(sentinel: Element): Element | null {
 
 /** Find a rejected record's end marker without a valid parsed target. */
 export function findRangeEndMarkerByPrefix(scriptEl: Element): Comment | null {
-  const marker = previousComment(scriptEl);
-  return marker && isRangeEndMarker(marker.data) ? marker : null;
-}
-
-function previousComment(node: Node): Comment | null {
-  const previous = node.previousSibling;
-  return previous?.nodeType === 8 /* COMMENT_NODE */
-    ? (previous as Comment)
-    : null;
+  const prev = scriptEl.previousSibling;
+  return prev?.nodeType === 8 && isRangeEndMarker((prev as Comment).data) ? (prev as Comment) : null;
 }
 export function findCommentBefore(nodeBefore: Node, target: string): Comment | null {
   let node: Node | null = nodeBefore.previousSibling;

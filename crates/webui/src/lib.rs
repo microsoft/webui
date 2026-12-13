@@ -2024,9 +2024,7 @@ mod tests {
                 .fragments
                 .iter()
                 .filter_map(|fragment| match fragment.fragment.as_ref() {
-                    Some(webui_protocol::web_ui_fragment::Fragment::Boundary(boundary))
-                        if boundary.phase() == webui_protocol::BoundaryPhase::Start =>
-                    {
+                    Some(webui_protocol::web_ui_fragment::Fragment::Boundary(boundary)) => {
                         Some(boundary.name.clone())
                     }
                     _ => None,
