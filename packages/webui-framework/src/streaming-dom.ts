@@ -32,12 +32,9 @@ export function streamingErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Root-local runtime BoundaryInstanceId marker prefixes. */
+/** Root-local runtime BoundaryInstanceId and SpanInstanceId marker prefixes. */
 export const BOUNDARY_START_PREFIX = 'wb:';
-export const BOUNDARY_END_PREFIX = '/wb:';
-/** Root-local runtime SpanInstanceId marker prefixes. */
 export const SPAN_START_PREFIX = 'ws:';
-export const SPAN_END_PREFIX = '/ws:';
 
 /**
  * Whether one comment closes a boundary or span range.
@@ -46,8 +43,7 @@ export const SPAN_END_PREFIX = '/ws:';
  * lets `findRangeStartMarkerByPrefix` pair the two with a single slice.
  */
 export function isRangeEndMarker(data: string): boolean {
-  return data.startsWith(BOUNDARY_END_PREFIX) ||
-    data.startsWith(SPAN_END_PREFIX);
+  return data.startsWith('/wb:') || data.startsWith('/ws:');
 }
 
 /** The DOM span one committed boundary activates. */
@@ -72,23 +68,17 @@ export function resolveMarkerRange(
   instanceId: number,
   isSpan: boolean,
 ): RangeResolution {
-  const startPrefix = isSpan ? SPAN_START_PREFIX : BOUNDARY_START_PREFIX;
-  const endPrefix = isSpan ? SPAN_END_PREFIX : BOUNDARY_END_PREFIX;
+  const prefix = isSpan ? SPAN_START_PREFIX : BOUNDARY_START_PREFIX;
   const kind = isSpan ? 'span' : 'boundary';
   const prev = previousComment(scriptEl);
-  const end = prev?.data === `${endPrefix}${instanceId}` ? prev : null;
+  const end = prev?.data === `/${prefix}${instanceId}` ? prev : null;
+  const start = findCommentBefore(end ?? scriptEl, `${prefix}${instanceId}`);
   if (end) {
-    const start = findCommentBefore(end, `${startPrefix}${instanceId}`);
     return start
       ? { ok: true, range: { start, end } }
       : { ok: false, reason: `missing ${kind} ${instanceId} start`, truncated: false };
   }
-  return {
-    ok: false,
-    reason: `missing ${kind} ${instanceId} end`,
-    truncated: true,
-    start: findCommentBefore(scriptEl, `${startPrefix}${instanceId}`),
-  };
+  return { ok: false, reason: `missing ${kind} ${instanceId} end`, truncated: true, start };
 }
 
 export function findBoundaryScript(sentinel: Element): Element | null {
@@ -182,12 +172,9 @@ export function firstNodeWithin(root: Element): Node | null {
 
 /** Continue boundary-order traversal without leaving `root`. */
 export function nextWithinRoot(node: Node, root: Node): Node | null {
-  if (node.nodeType === 1 /* ELEMENT_NODE */) {
-    const shadowRoot = (node as Element).shadowRoot;
-    if (shadowRoot?.firstChild) return shadowRoot.firstChild;
-  }
-  if (node.firstChild) return node.firstChild;
-  return nextAfterSubtreeWithin(node, root);
+  return (node.nodeType === 1 && (node as Element).shadowRoot?.firstChild)
+    || node.firstChild
+    || nextAfterSubtreeWithin(node, root);
 }
 
 /** Return the node after `node`'s subtree without leaving `root`. */

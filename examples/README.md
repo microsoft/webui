@@ -23,6 +23,7 @@ Current entries:
 | `app/routes` | Nested declarative routing demo showing 4-level deep routes, full server side and client handoff |
 | `app/service-worker` | Static/CDN service worker app using `webui_wasm_handler` to stream WASM-rendered chunks from public API state |
 | `app/streaming` | Progressive hydration demo with runtime-discovered component boundaries, descriptor-driven backend pacing, and a bounded browser stream |
+| `app/streaming-out-of-order` | Hybrid Declarative Partial Updates (DPU) out-of-order streaming demo with pure-ESM `startStreaming()`, zero-JS pure-HTML streaming on Chrome/Edge 150+, automatic Firefox/Safari fallback, and a 48-slot cross-browser proof benchmark |
 | `integration/node` | Node.js integration via native addon |
 | `integration/node-addon-bench` | Node/V8/N-API runtime benchmark for the native addon |
 | `integration/lazy-ui-bench` | Reproducible eager/lazy startup, prefetch-trigger, interaction, payload, retained-heap, and portal-shaped comparison with component assets |

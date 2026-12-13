@@ -140,11 +140,18 @@ writes:
 
 In Chrome/Edge 150+ (`'htmlFor' in HTMLTemplateElement.prototype`), the browser
 patches `<template for="wb{id}">` natively in the HTML parser with zero JS
-fallback bytes loaded, zero allocations, and zero `MutationObserver`s. In
-browsers without native `<template for>` (Firefox, Safari), the coordinator
-defines `<webui-hydrate>` immediately so in-order streams hydrate with zero
-extra network fetches or fallback dependency. A lightweight body watcher
-lazily imports `streaming-dpu-fallback.js` only when a deferred
+fallback bytes loaded, zero allocations, and zero `MutationObserver`s. For
+pure-HTML scriptless out-of-order pages, browsers supporting native DPU require
+0 B of JavaScript and non-DPU browsers can conditionally import the standalone
+`@microsoft/webui-framework/dpu-fallback.js` leaf module. For interactive
+streaming, applications can compose `startStreaming(options?)` from
+`@microsoft/webui-framework/streaming/runtime.js` (opting into
+`streaming/spans.js`, `streaming/styles.js`, and `streaming/static-hosts.js`
+independently) or import the batteries-included `@microsoft/webui-framework/streaming.js`
+facade. In browsers without native `<template for>` (Firefox, Safari), the
+coordinator defines `<webui-hydrate>` immediately so in-order streams hydrate
+with zero extra network fetches or fallback dependency. A lightweight body
+watcher lazily imports `streaming-dpu-fallback.js` only when a deferred
 `<template for="wb...">` patch arrives, temporarily pausing queue draining
 (and deferring `DOMContentLoaded` truncation checks) until the fallback loads,
 adopts pending templates, and reorders any unconsumed sentinels by wire

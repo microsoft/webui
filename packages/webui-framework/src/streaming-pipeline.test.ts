@@ -376,10 +376,12 @@ const {
 } = await import('./streaming.js');
 
 const {
+  configureDpuFallback,
   openSpanCountForTests: __openSpanCountForTests,
   pendingBarrierRootCountForTests: __pendingBarrierRootCountForTests,
-  setDpuPaused,
 } = await import('./streaming-coordinator.js');
+
+const { streamingHooks } = await import('./streaming-hooks.js');
 
 /**
  * The shared activation-outcome contract (`streaming-mode.ts`).
@@ -1827,13 +1829,13 @@ describe('streaming coordinator pipeline', () => {
 
         // Fallback load pauses while the slice is yielded; deferred boundary (seq 1)
         // is not yet in the queue when pause begins.
-        setDpuPaused(true);
+        configureDpuFallback(null, true);
 
         if (resumeBeforeYield) {
           // Fallback finishes BEFORE the yielded slice resumes: sorting must drop
           // already-consumed seq 0 (whose script was removed) and order [seq 1, seq 2].
           enqueue(buildBoundary(1, 0, [deferredRoot], { state: {}, instanceId: 1 }).sentinel);
-          setDpuPaused(false);
+          configureDpuFallback(null, false);
           releaseFirstYield!();
           await settle();
         } else {
@@ -1846,7 +1848,7 @@ describe('streaming coordinator pipeline', () => {
             [0],
           );
           enqueue(buildBoundary(1, 0, [deferredRoot], { state: {}, instanceId: 1 }).sentinel);
-          setDpuPaused(false);
+          configureDpuFallback(null, false);
           await settle();
         }
 
@@ -1886,6 +1888,50 @@ describe('streaming coordinator pipeline', () => {
       ['checkpoint', 'update', 'terminal'],
       'the update commit reports its own signal',
     );
+  });
+
+  test('bare startStreaming() hydrates entry-document out-of-order boundaries without optional hooks and fails closed on span records', async () => {
+    const savedSpans = streamingHooks.spans;
+    const savedStyles = streamingHooks.styles;
+    const savedStaticHosts = streamingHooks.staticHosts;
+    const previousError = console.error;
+    const errors: string[] = [];
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    try {
+      streamingHooks.spans = undefined;
+      streamingHooks.styles = undefined;
+      streamingHooks.staticHosts = undefined;
+
+      const hydrated: string[] = [];
+      const b2Root = element('lite-fast', { hook() { hydrated.push('fast'); } });
+      const b0Root = element('lite-slow', { hook() { hydrated.push('slow'); } });
+      predefine('lite-fast', 'lite-slow');
+
+      enqueue(buildBoundary(0, 2, [b2Root], { state: { slot: 2 }, instanceId: 2 }).sentinel);
+      enqueue(buildBoundary(1, 0, [b0Root], { state: { slot: 0 }, instanceId: 0 }).sentinel);
+      enqueue(buildMarkerless(2, 1, {}).sentinel);
+      await flush();
+
+      assert.equal(__isHaltedForTests(), false);
+      assert.deepEqual(hydrated, ['fast', 'slow']);
+      assert.equal(dispatchedEvents.some((e) => e.type === 'webui:hydration-complete'), true);
+
+      // A span completion record without streamingSpans() installed must fail closed.
+      __resetStreamingCoordinatorForTests();
+      const spanHost = element('lite-span', { hook() {} });
+      predefine('lite-span');
+      const span = buildSpanCompletion(0, 0, spanHost, { state: {} });
+      enqueue(span.sentinel);
+      await flush();
+
+      assert.equal(__isHaltedForTests(), true);
+      assert.ok(errors.some((m) => m.includes('spans disabled')), `expected spans disabled error, got: ${errors.join('; ')}`);
+    } finally {
+      console.error = previousError;
+      streamingHooks.spans = savedSpans;
+      streamingHooks.styles = savedStyles;
+      streamingHooks.staticHosts = savedStaticHosts;
+    }
   });
 
   test('every commit is marked in the performance timeline without a listener', async () => {

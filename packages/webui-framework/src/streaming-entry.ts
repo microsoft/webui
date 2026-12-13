@@ -30,8 +30,14 @@
  * one cached meta-tag query and returns.
  */
 
-import { installStreamingCoordinator } from './streaming.js';
 import { installHydrationLifecycle } from './lifecycle.js';
+import { installStreamingCoordinator } from './streaming-install.js';
+import { streamingSpans } from './streaming-spans.js';
+import { streamingStaticHosts } from './streaming-template-hosts.js';
+import { streamingStyles } from './streaming-styles-entry.js';
 
+streamingSpans();
+streamingStyles();
+streamingStaticHosts();
 installHydrationLifecycle();
 installStreamingCoordinator();

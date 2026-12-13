@@ -121,6 +121,36 @@
         "default": "./dist/streaming-entry.js"
       }
     },
+    "./streaming/runtime.js": {
+      "import": {
+        "types": "./dist/streaming-runtime.d.ts",
+        "default": "./dist/streaming-runtime.js"
+      }
+    },
+    "./streaming/spans.js": {
+      "import": {
+        "types": "./dist/streaming-spans.d.ts",
+        "default": "./dist/streaming-spans.js"
+      }
+    },
+    "./streaming/styles.js": {
+      "import": {
+        "types": "./dist/streaming-styles-entry.d.ts",
+        "default": "./dist/streaming-styles-entry.js"
+      }
+    },
+    "./streaming/static-hosts.js": {
+      "import": {
+        "types": "./dist/streaming-template-hosts.d.ts",
+        "default": "./dist/streaming-template-hosts.js"
+      }
+    },
+    "./dpu-fallback.js": {
+      "import": {
+        "types": "./dist/streaming-dpu-fallback.d.ts",
+        "default": "./dist/streaming-dpu-fallback.js"
+      }
+    },
     "./lazy-hydration.js": {
       "import": {
         "types": "./dist/lazy-hydration-entry.d.ts",

@@ -83,21 +83,18 @@ export function abandonDeferredRange(
 
 /** Bounded failure-only sweep for roots preceding a missing sentinel. */
 export function abandonDeferredDocumentRoots(): void {
-  if (typeof document === 'undefined' || typeof document.getElementsByTagName !== 'function') {
-    return;
-  }
+  if (typeof document === 'undefined') return;
   const docRoot = document.documentElement;
   if (docRoot) {
     abandonWalk(docRoot.firstChild, docRoot, null, true);
     abandonDeferredElement(docRoot);
-    return;
-  }
-  const elements = document.getElementsByTagName('*');
-  const limit = Math.min(elements.length, MAX_MARKER_SCAN_NODES);
-  for (let i = 0; i < limit; i++) {
-    const el = elements[i];
-    abandonDeferredElement(el);
-    if (el.shadowRoot) abandonWalk(el.shadowRoot.firstChild, el.shadowRoot, null, true);
+  } else if (typeof document.getElementsByTagName === 'function') {
+    const elements = document.getElementsByTagName('*');
+    for (let i = 0, limit = Math.min(elements.length, MAX_MARKER_SCAN_NODES); i < limit; i++) {
+      const el = elements[i];
+      abandonDeferredElement(el);
+      if (el.shadowRoot) abandonWalk(el.shadowRoot.firstChild, el.shadowRoot, null, true);
+    }
   }
 }
 

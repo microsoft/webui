@@ -51,6 +51,9 @@ const entries = {
   bufferedFull: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; import { inlineStyles } from '@microsoft/webui-framework/styles/style.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; import { staticHosts } from '@microsoft/webui-framework/static-hosts.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts, renderCompletion });`,
   templates: `export { getTemplate, registerTemplateData } from '@microsoft/webui-framework/templates.js';`,
   progressive: `import '@microsoft/webui-framework/streaming.js';`,
+  progressiveLite: `import { startStreaming } from '@microsoft/webui-framework/streaming/runtime.js'; startStreaming();`,
+  progressiveWithStyles: `import { startStreaming } from '@microsoft/webui-framework/streaming/runtime.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; startStreaming({ styles: streamingStyles });`,
+  dpuFallback: `import { installDpuFallback } from '@microsoft/webui-framework/dpu-fallback.js'; installDpuFallback();`,
   jsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; new WebUIRouter().start();`,
   ndjsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson() });`,
   fullRouter: `import { WebUIRouter, navigationCache, routeActions, routePreload, routeBoundaries, viewTransitions, routeDiagnostics } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson(), cache: navigationCache(), actions: routeActions(), preload: routePreload(), boundaries: routeBoundaries, transitions: viewTransitions, diagnostics: routeDiagnostics });`,
@@ -354,11 +357,42 @@ test('opt-in WebUIFormElement stays separate from normal bootstrap and unrelated
   ]);
 });
 test('early progressive HTML remains separate from network partial decoding and authored rendering', async () => {
-  const progressive = await bundle('progressive');
+  const [progressive, lite, withStyles, fallback] = await Promise.all([
+    bundle('progressive'),
+    bundle('progressiveLite'),
+    bundle('progressiveWithStyles'),
+    bundle('dpuFallback'),
+  ]);
   excludes(progressive.inputs, ['router-core.js', 'ndjson-reader.js']);
-  excludes(progressive.initialInputs, ['template-element.js', 'element.js', 'element/link-styles.js']);
+  excludes(progressive.initialInputs, [
+    'template-element.js', 'element.js', 'element/link-styles.js', 'streaming-dpu-fallback.js',
+  ]);
   // Bound parsed code; compressed sizes remain measurements in the profile report.
   assert.ok(progressive.initialBytes <= 32 * 1024, `early bootstrap: ${progressive.initialBytes} bytes`);
+
+  // Pure-ESM startStreaming() drops spans, inline style catalog, and the dormant static-host runtime.
+  excludes(lite.inputs, [
+    'streaming-spans.js', 'streaming-styles-entry.js', 'element/style-catalog.js',
+    'streaming-template-hosts.js', 'streaming-host-runtime.js',
+    'template-element.js', 'element.js', 'router-core.js', 'ndjson-reader.js',
+  ]);
+  excludes(lite.initialInputs, ['streaming-dpu-fallback.js']);
+  assert.ok(lite.initialGzip <= 8_400, `progressiveLite initialGzip ${lite.initialGzip} > 8400`);
+  assert.ok(lite.totalBytes <= 26_000, `progressiveLite totalBytes ${lite.totalBytes} > 26000`);
+
+  excludes(withStyles.inputs, [
+    'streaming-spans.js', 'streaming-template-hosts.js', 'streaming-host-runtime.js',
+  ]);
+  assert.ok(withStyles.initialGzip <= 9_800, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 9800`);
+
+  // Standalone scriptless DPU fallback stays a tiny zero-import leaf (~1.5 KB brotli).
+  excludes(fallback.inputs, [
+    'streaming-coordinator.js', 'streaming-install.js', 'template-registry.js',
+    'lifecycle.js', 'trusted-types-policy.js', 'element/style-catalog.js',
+  ]);
+  assert.ok(fallback.initialBytes <= 4_400, `dpuFallback raw ${fallback.initialBytes} > 4400`);
+  assert.ok(fallback.initialGzip <= 1_900, `dpuFallback gzip ${fallback.initialGzip} > 1900`);
+  assert.ok(fallback.initialBrotli <= 1_700, `dpuFallback brotli ${fallback.initialBrotli} > 1700`);
 });
 
 test('pure-ESM strategy subpaths and 5-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {

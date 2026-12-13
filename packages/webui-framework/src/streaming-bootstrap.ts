@@ -3,8 +3,7 @@
 
 import { registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
-import { isPendingInline, registerComponentStyleCatalog } from './element/style-catalog.js';
-import { MAX_MARKER_SCAN_NODES } from './streaming-dom.js';
+import { streamingHooks } from './streaming-hooks.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
 import type {
@@ -36,19 +35,16 @@ export function applyBoundaryBootstrap(
     fail('Resources use a different document build. Reload the document.');
   }
   const styles = bootstrap.componentStyles;
-  if (styles?.strategy === 'style' && styles.resources) {
-    resolveInlineStyles(styles.resources, range);
-  }
-  registerComponentStyleCatalog(styles);
-  if (bootstrap.templates) registerTemplateData(bootstrap.templates);
+  if (styles === undefined) fail('componentStyles is required.');
+  streamingHooks.styles?.(styles, range);
+  registerTemplateData(bootstrap.templates ?? {}, styles);
 
   const runtime = window.__webui ??= {};
   for (const key of Object.keys(bootstrap)) {
     if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
     const val = (bootstrap as Record<string, unknown>)[key];
     if (key === 'inventory' || key === 'styleInventory') {
-      const cur = runtime[key];
-      runtime[key] = mergeInventoryBits(typeof cur === 'string' ? cur : '', (val as string) ?? '');
+      runtime[key] = mergeInventoryBits(typeof runtime[key] === 'string' ? runtime[key] as string : '', (val as string) ?? '');
     } else if (key === 'css' || key === 'styles') {
       if (Array.isArray(val)) {
         const list = Array.isArray(runtime[key]) ? (runtime[key] as string[]) : (runtime[key] = []);
@@ -56,77 +52,17 @@ export function applyBoundaryBootstrap(
       }
     } else if (key === 'virtualSeeds') {
       if (Array.isArray(val) && val.length > 0) {
-        const cur = (runtime as Record<string, unknown>)[key];
+        const cur = runtime[key];
         if (Array.isArray(cur)) {
           for (const seed of val as Array<{ id?: unknown } | undefined>) {
             const idx = cur.findIndex((s: { id?: unknown } | undefined) => s?.id === seed?.id);
             if (idx >= 0) cur[idx] = seed;
             else cur.push(seed);
           }
-        } else (runtime as Record<string, unknown>)[key] = val.slice();
+        } else runtime[key] = val.slice();
       }
     } else {
       runtime[key] = val;
     }
-  }
-}
-
-/**
- * Fill `{ kind: "style", css: null }` resources in a streaming checkpoint from
- * inline `<style data-ws-style>` elements rendered inside its range.
- *
- * Uses element-only traversal (`firstElementChild`/`nextElementSibling` plus
- * open Shadow DOM roots) to skip text and comment markers.
- */
-function resolveInlineStyles(
-  resources: Record<string, { kind: string; css?: string | null }>,
-  range?: HydrationRange,
-): void {
-  const keys = Object.keys(resources);
-  let pending = 0;
-  for (const id of keys) if (isPendingInline(resources[id])) pending++;
-  if (!pending) return;
-
-  let cursor: Node | null = range?.start?.nextSibling ?? null;
-  const end = range?.end ?? null;
-  const stack: Element[] = [];
-  let visited = 0;
-
-  while (pending > 0) {
-    let el = stack.pop();
-    if (!el) {
-      while (cursor && cursor !== end && cursor.nodeType !== 1) cursor = cursor.nextSibling;
-      if (!cursor || cursor === end) break;
-      el = cursor as Element;
-      cursor = cursor.nextSibling;
-    } else if (el.nextElementSibling) {
-      stack.push(el.nextElementSibling);
-    }
-
-    if (++visited > MAX_MARKER_SCAN_NODES) {
-      fail(`Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes.`);
-    }
-
-    if (el.tagName === 'STYLE') {
-      if (el.hasAttribute('data-ws-style')) {
-        const r = resources[el.getAttribute('data-webui-resource') ?? ''];
-        if (isPendingInline(r)) {
-          (r as { css: string | null }).css = el.textContent ?? '';
-          el.removeAttribute('data-ws-style');
-          pending--;
-        }
-      }
-    } else {
-      if (el.firstElementChild) stack.push(el.firstElementChild);
-      if (el.shadowRoot?.firstElementChild) stack.push(el.shadowRoot.firstElementChild);
-    }
-  }
-
-  if (pending > 0) {
-    fail(
-      `Missing inline component stylesheet in streaming checkpoint: ${
-        keys.filter((id) => isPendingInline(resources[id])).join(', ')
-      }`,
-    );
   }
 }

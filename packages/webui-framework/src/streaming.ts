@@ -12,7 +12,26 @@
 import {
   resetStreamingCoordinatorStateForTests,
 } from './streaming-coordinator.js';
-import { resetStreamingInstallForTests } from './streaming-install.js';
+import {
+  installStreamingCoordinator as installCoreCoordinator,
+  resetStreamingInstallForTests,
+} from './streaming-install.js';
+import { streamingSpans } from './streaming-spans.js';
+import { streamingStaticHosts } from './streaming-template-hosts.js';
+import { streamingStyles } from './streaming-styles-entry.js';
+
+// Register all optional streaming capabilities for the batteries-included
+// facade and unit-test entry points.
+streamingSpans();
+streamingStyles();
+streamingStaticHosts();
+
+export function installStreamingCoordinator(): void {
+  streamingSpans();
+  streamingStyles();
+  streamingStaticHosts();
+  installCoreCoordinator();
+}
 
 export {
   enqueueStreamingSentinel as __enqueueSentinelForTests,
@@ -23,7 +42,6 @@ export {
   pendingUndefinedRootCountForTests as __pendingUndefinedRootCountForTests,
   streamingRetentionStateForTests as __streamingRetentionStateForTests,
 } from './streaming-coordinator.js';
-export { installStreamingCoordinator } from './streaming-install.js';
 export { parseBoundaryEnvelope } from './streaming-protocol.js';
 export type {
   BoundaryBootstrap,

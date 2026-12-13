@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import type { SpanBypass } from './streaming-deferred.js';
 import {
   MAX_MARKER_SCAN_NODES,
   safeRemove,
@@ -9,6 +10,7 @@ import {
   STREAMING_SPAN_HOST_ATTR,
 } from './streaming-dom.js';
 import type { HydrationRange } from './streaming-dom.js';
+import { streamingHooks } from './streaming-hooks.js';
 
 /** Maximum runtime component ancestry crossed by one early boundary. */
 export const MAX_SPAN_NESTING = 32;
@@ -23,32 +25,13 @@ interface OpenSpan {
   openChildren: number;
 }
 
-/**
- * Unfinished component hosts, keyed by SpanInstanceId.
- *
- * This is the *current* ancestor chain, not a growing pool: a span is only ever
- * registered as part of one boundary's spanning ancestry, and the server opens
- * and closes spans as a strict stack, so an entry is dropped by `completeSpan`
- * before any span outside that chain can register. `MAX_SPAN_NESTING` bounds
- * the chain — and therefore this map — on the one walk that fills it.
- */
 const openSpans = new Map<number, OpenSpan>();
-// Reused by the single-record pump while it validates one ancestor chain.
 const hostScratch: Element[] = [];
 const idScratch: number[] = [];
 let nextExpectedSpanInstanceId = 0;
 
-/**
- * Read one element's declared SpanInstanceId.
- *
- * `NOT_A_SPAN_HOST` when the element carries no marker at all and
- * `INVALID_SPAN_ID` when it carries one that is not a canonical base-10
- * integer, so both discovery walks share one attribute read and one parse.
- */
 function spanIdOf(element: Element): number {
-  const raw = typeof element.getAttribute === 'function'
-    ? element.getAttribute(STREAMING_SPAN_HOST_ATTR)
-    : null;
+  const raw = element.getAttribute?.(STREAMING_SPAN_HOST_ATTR) ?? null;
   if (raw === null) return NOT_A_SPAN_HOST;
   const value = Number(raw);
   return raw.length > 0 && Number.isSafeInteger(value) && value >= 0 && String(value) === raw
@@ -56,29 +39,10 @@ function spanIdOf(element: Element): number {
     : INVALID_SPAN_ID;
 }
 
-/**
- * The element one already-registered span will eventually activate.
- *
- * The coordinator hands this to the activation walk so an entitled early root
- * can skip that exact ancestor by identity — no attribute name, and no span
- * bookkeeping, ever reaches the always-shipped bundle.
- */
-export function spanHostFor(id: number): Element | undefined {
-  return openSpans.get(id)?.host;
-}
-
-/**
- * Register the unfinished component ancestry enclosing an early boundary.
- *
- * Span IDs are allocated where `<!--ws:S-->` starts, outer-first and gapless.
- * Walking from the boundary render root discovers them inner-first, so the two
- * module-level scratch arrays are replayed backwards without per-record maps.
- */
-export function registerEnclosingSpans(
+function registerEnclosingSpans(
   renderRoot: Node,
   enclosingSpanInstanceId: number,
-): string | null {
-  hostScratch.length = idScratch.length = 0;
+): SpanBypass | string | undefined {
   try {
     let current: Node | null = renderRoot;
     let hops = 0;
@@ -129,7 +93,8 @@ export function registerEnclosingSpans(
       if (parent) parent.openChildren++;
       nextExpectedSpanInstanceId++;
     }
-    return null;
+    const host = openSpans.get(enclosingSpanInstanceId)?.host;
+    return host ? { id: String(enclosingSpanInstanceId), host } : undefined;
   } finally {
     hostScratch.length = idScratch.length = 0;
   }
@@ -143,7 +108,7 @@ export function registerEnclosingSpans(
  * marker confirmed; a zero-occurrence span has never been seen at all, so the
  * same scan discovers the host its ancestry is registered from.
  */
-export function prepareSpanCompletion(
+function prepareSpanCompletion(
   id: number,
   range: HydrationRange,
 ): string | null {
@@ -169,8 +134,8 @@ export function prepareSpanCompletion(
 
   let span = openSpans.get(id);
   if (!span) {
-    const error = registerEnclosingSpans(host, id);
-    if (error) return error;
+    const res = registerEnclosingSpans(host, id);
+    if (typeof res === 'string') return res;
     span = openSpans.get(id);
   }
   if (!span) return `span ${id} is not open`;
@@ -181,7 +146,7 @@ export function prepareSpanCompletion(
 }
 
 /** Release one successfully completed span and its ancestry accounting. */
-export function completeSpan(id: number): void {
+function completeSpan(id: number): void {
   const span = openSpans.get(id);
   if (!span) return;
   openSpans.delete(id);
@@ -191,8 +156,7 @@ export function completeSpan(id: number): void {
   if (parent && parent.openChildren > 0) parent.openChildren--;
 }
 
-/** Fail-closed release of every retained span host and opening marker. */
-export function abandonOpenSpans(): void {
+function abandonOpenSpans(): void {
   for (const span of openSpans.values()) {
     safeRemoveAttribute(span.host, STREAMING_SPAN_HOST_ATTR);
     safeRemove(span.start);
@@ -202,11 +166,18 @@ export function abandonOpenSpans(): void {
   nextExpectedSpanInstanceId = 0;
 }
 
-export function openSpanCountForTests(): number {
-  return openSpans.size;
-}
-
-/** Whether terminal validation still has unfinished component spans. */
-export function hasOpenSpans(): boolean {
-  return openSpans.size !== 0;
+/**
+ * Opt-in installer for component-local streaming spans (`<!--ws:S-->`).
+ *
+ * Pass to `startStreaming({ spans: streamingSpans })` when `<boundary>`
+ * declarations live inside reusable component templates.
+ */
+export function streamingSpans(): void {
+  streamingHooks.spans = [
+    registerEnclosingSpans,
+    prepareSpanCompletion,
+    completeSpan,
+    abandonOpenSpans,
+    () => openSpans.size,
+  ];
 }

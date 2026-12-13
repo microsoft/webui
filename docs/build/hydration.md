@@ -260,18 +260,34 @@ Deferred boundaries stream as HTML Declarative Partial Updates
 
 - **Chrome and Edge 150+**: patched natively in the HTML parser with zero
   fallback JS downloaded, zero allocations, and zero `MutationObserver`s.
-- **Firefox, Safari, and older browsers**: `@microsoft/webui-framework/streaming.js`
-  detects the absence of `HTMLTemplateElement.prototype.htmlFor`, lazily loads
-  a compact fallback chunk, swaps `<template for="wb...">` patches into their
-  placeholder ranges (including attaching Declarative Shadow DOM), and
-  hydrates through the exact same coordinator.
+- **Firefox, Safari, and older browsers**: the coordinator detects the absence
+  of `HTMLTemplateElement.prototype.htmlFor`, lazily loads a ~1.5 KB brotli
+  fallback chunk only when a `<template for="wb...">` patch arrives, swaps
+  patches into their placeholder ranges (including attaching Declarative Shadow
+  DOM), and hydrates through the exact same coordinator.
 - **Preload scanner hoisting**: WebUI automatically hoists `<link rel="preload">`,
   `<link rel="modulepreload">`, and CSS `<link>` hints immediately ahead of
   each `<template for="wb{id}">` (preserving CSP nonces) so browsers begin
   fetching boundary assets immediately instead of waiting for patch adoption.
-- **Scriptless deferred boundaries**: `Final` deferred boundaries containing
-  pure HTML (no WebUI component hosts) omit `<script>` and `<webui-hydrate>`
-  scaffolding completely.
+- **Scriptless deferred boundaries (0 B JS on Chrome/Edge 150+)**: `Final`
+  deferred boundaries containing pure HTML (no WebUI component hosts) omit
+  `<script>` and `<webui-hydrate>` scaffolding completely. A page with only
+  scriptless out-of-order boundaries needs no streaming coordinator at all -
+  feature-detect native support and lazily import the standalone fallback only
+  for browsers that lack `htmlFor`:
+
+```html
+<script type="module">
+  if (!('htmlFor' in HTMLTemplateElement.prototype)) {
+    import('@microsoft/webui-framework/dpu-fallback.js')
+      .then((m) => m.installDpuFallback());
+  }
+</script>
+```
+
+On Chrome/Edge 150+, that downloads **0 B** of external JavaScript. On Firefox
+and Safari, it loads only the standalone `@microsoft/webui-framework/dpu-fallback.js`
+module (~1.5 KB brotli).
 
 Boundaries can also occur in true conditions and selected route content. A
 boundary-bearing subtree reached from a `<for>` body fails the build with
@@ -280,11 +296,32 @@ and boundaries before or after a `<for>` are valid.
 
 ### Separate coordinator and application assets
 
-The application must explicitly import the coordinator. To keep unrelated
-application code out of `<head>`, author a small entry containing only:
+The application must explicitly import or start the coordinator. To keep
+unrelated application code out of `<head>`, author a small entry using either
+the composable pure-ESM API or the batteries-included facade:
 
 ```typescript
-// src/streaming.ts
+// src/streaming.ts - lean pure-ESM entry (~8 KB gzip, zero defines)
+// Ideal for entry-document streaming and out-of-order Declarative Partial Updates
+import { startStreaming } from '@microsoft/webui-framework/streaming/runtime.js';
+
+startStreaming();
+```
+
+`startStreaming(options?)` mirrors `startRuntime(options?)`: omitted streaming
+capabilities are tree-shaken automatically by standard ES module bundlers:
+
+| Option | Subpath export | Needed when |
+|---|---|---|
+| `spans` | `@microsoft/webui-framework/streaming/spans.js` (`streamingSpans`) | `<boundary>` declarations live inside reusable component templates |
+| `styles` | `@microsoft/webui-framework/streaming/styles.js` (`streamingStyles`) | `--css style` builds or Shadow DOM checkpoints with inline `<style data-ws-style>` |
+| `staticHosts` | `@microsoft/webui-framework/streaming/static-hosts.js` (`streamingStaticHosts`) | Streamed boundaries contain scriptless components needing dormant custom-element hosts |
+
+For applications that use all three capabilities, the batteries-included entry
+wires them automatically:
+
+```typescript
+// src/streaming.ts - batteries-included (~11 KB gzip)
 import '@microsoft/webui-framework/streaming.js';
 ```
 

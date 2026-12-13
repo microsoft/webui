@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WebUI Out-of-Order Streaming Demo</title>
+
+  <!--
+    Pure-ESM lean streaming coordinator (~8 KB gzip, zero bundler defines).
+    Loaded async so fast out-of-order boundaries hydrate immediately while
+    slow boundaries are still in flight. On Chrome/Edge 150+, 0 B of DPU
+    fallback JS is ever fetched; Firefox/Safari lazy-load ~1.5 KB brotli.
+  -->
+  <script type="module" async src="./streaming.js"></script>
+  <script type="module" async src="./app.js"></script>
+
+  <style>
+    :root {
+      /*{{{tokens.light}}}*/
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        /*{{{tokens.dark}}}*/
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-family-base);
+      background: var(--color-neutral-50);
+      color: var(--color-neutral-950);
+      line-height: var(--line-height-base);
+    }
+
+    .shell {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: var(--spacing-xl);
+      display: flex;
+      flex-direction: column;
+      gap: var(--spacing-l);
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--spacing-m);
+      border-bottom: 1px solid var(--color-neutral-200);
+      padding-bottom: var(--spacing-m);
+    }
+
+    .topbar h1 {
+      margin: 0;
+      font-size: var(--font-size-xxl);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: var(--font-size-m);
+      color: var(--color-neutral-500);
+    }
+
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--spacing-s);
+      font-size: var(--font-size-s);
+    }
+
+    .nav-links a {
+      color: var(--color-brand-primary);
+      text-decoration: none;
+      padding: 4px 10px;
+      border: 1px solid var(--color-neutral-200);
+      border-radius: var(--border-radius-s);
+      background: var(--color-white);
+    }
+
+    .status-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: var(--spacing-m);
+      border-radius: var(--border-radius-l);
+      background: var(--color-white);
+      border: 1px solid var(--color-neutral-200);
+      font-size: var(--font-size-s);
+    }
+
+    .engine-pill {
+      font-weight: 600;
+    }
+
+    .timeline {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: var(--font-size-xs);
+      color: var(--color-neutral-500);
+      word-break: break-word;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: var(--spacing-m);
+    }
+
+    .slot-wrap {
+      min-height: 168px;
+    }
+
+    .skeleton {
+      height: 100%;
+      min-height: 168px;
+      background: var(--color-white);
+      border: 1px dashed var(--color-neutral-300);
+      border-radius: var(--border-radius-l);
+      padding: var(--spacing-l);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: var(--spacing-s);
+      color: var(--color-neutral-500);
+    }
+
+    .skeleton-bar {
+      height: 14px;
+      width: 65%;
+      border-radius: var(--border-radius-s);
+      background: var(--color-neutral-200);
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 0.9; }
+    }
+
+    .scriptless-card {
+      background: var(--color-white);
+      border: 1px solid var(--color-neutral-200);
+      border-radius: var(--border-radius-l);
+      padding: var(--spacing-l);
+      display: flex;
+      flex-direction: column;
+      gap: var(--spacing-s);
+      height: 100%;
+      box-shadow: var(--shadow-s);
+    }
+
+    .scriptless-card h2 {
+      margin: 0;
+      font-size: var(--font-size-l);
+    }
+
+    .scriptless-pill {
+      display: inline-block;
+      align-self: flex-start;
+      font-size: var(--font-size-xs);
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: var(--border-radius-pill);
+      background: var(--color-success-light);
+      color: var(--color-success-text);
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <h1>Hybrid Out-of-Order Streaming (DPU)</h1>
+        <p class="subtitle">
+          All 4 placeholders paint on chunk 1; fast slots arrive &amp; hydrate first ([3 → 2 → 1 → 0]) while final DOM order stays [0, 1, 2, 3].
+        </p>
+      </div>
+      <nav class="nav-links" aria-label="Demo modes">
+        <a href="/">Interactive (Default)</a>
+        <a href="/?delays=1400,900,450,100">Slow-Mo Replay</a>
+        <a href="/pure-html">Zero-JS Pure HTML</a>
+        <a href="/bench?n=48&amp;mode=pure">48-Slot Bench</a>
+      </nav>
+    </header>
+
+    <section class="status-bar" aria-live="polite">
+      <div class="engine-pill" id="dpu-engine" data-testid="dpu-engine">Detecting browser DPU support…</div>
+      <div class="timeline" id="dpu-timeline" data-testid="dpu-timeline">Waiting for boundary commits…</div>
+    </section>
+
+    <section class="grid" data-testid="dashboard-grid">
+      <div class="slot-wrap" data-slot="0">
+        <boundary name="hero-forecast">
+          <fallback>
+            <div class="skeleton" data-testid="fallback-0">
+              <strong>Slot 0 · Revenue &amp; Forecast</strong>
+              <span class="skeleton-bar"></span>
+              <span>Waiting on slow warehouse query…</span>
+            </div>
+          </fallback>
+          <metric-card
+            panel="0"
+            heading="{{heading}}"
+            metric="{{metric}}"
+            note="{{note}}"
+            badge="{{badge}}"
+            :acks="{{acks}}"
+          ></metric-card>
+        </boundary>
+      </div>
+
+      <div class="slot-wrap" data-slot="1">
+        <boundary name="regional-feed">
+          <fallback>
+            <div class="skeleton" data-testid="fallback-1">
+              <strong>Slot 1 · Regional Breakdown</strong>
+              <span class="skeleton-bar"></span>
+              <span>Waiting on regional rollup…</span>
+            </div>
+          </fallback>
+          <metric-card
+            panel="1"
+            heading="{{heading}}"
+            metric="{{metric}}"
+            note="{{note}}"
+            badge="{{badge}}"
+            :acks="{{acks}}"
+          ></metric-card>
+        </boundary>
+      </div>
+
+      <div class="slot-wrap" data-slot="2">
+        <boundary name="status-strip">
+          <fallback>
+            <div class="skeleton" data-testid="fallback-2">
+              <strong>Slot 2 · Cluster Health (Scriptless)</strong>
+              <span class="skeleton-bar"></span>
+              <span>Checking cluster status…</span>
+            </div>
+          </fallback>
+          <article class="scriptless-card" data-testid="scriptless-panel-2">
+            <span class="scriptless-pill">SCRIPTLESS · 0 HYDRATION JS</span>
+            <h2>{{statusTitle}}</h2>
+            <p data-testid="status-summary-2">{{statusSummary}}</p>
+            <p class="subtitle">Emitted as pure <code>&lt;template for="wb2"&gt;</code> with zero <code>&lt;script&gt;</code> or <code>&lt;webui-hydrate&gt;</code>.</p>
+          </article>
+        </boundary>
+      </div>
+
+      <div class="slot-wrap" data-slot="3">
+        <boundary name="alert-ticker">
+          <fallback>
+            <div class="skeleton" data-testid="fallback-3">
+              <strong>Slot 3 · Live Alert Ticker</strong>
+              <span class="skeleton-bar"></span>
+              <span>Connecting to edge alerts…</span>
+            </div>
+          </fallback>
+          <metric-card
+            panel="3"
+            heading="{{heading}}"
+            metric="{{metric}}"
+            note="{{note}}"
+            badge="{{badge}}"
+            :acks="{{acks}}"
+          ></metric-card>
+        </boundary>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

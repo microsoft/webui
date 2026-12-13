@@ -1305,7 +1305,13 @@ ShadowRoots and enclosing component spans) to defer slow regions via
 (and component-owned boundaries) to stream inline in order in the same
 response. Out-of-order
 deferral uses native HTML `<template for>` on Chrome/Edge 150+ and an automatic
-lazy fallback in `@microsoft/webui-framework/streaming.js` on Firefox/Safari.
+lazy fallback (~1.5 KB brotli) on Firefox/Safari. Start the browser streaming
+coordinator with pure-ESM `startStreaming(options?)` from
+`@microsoft/webui-framework/streaming/runtime.js` (~8 KB gzip, opting into
+`streaming/spans.js`, `streaming/styles.js`, or `streaming/static-hosts.js`
+only when needed), `@microsoft/webui-framework/streaming.js` (batteries-included),
+or a conditional `@microsoft/webui-framework/dpu-fallback.js` import for
+zero-JS scriptless HTML out-of-order streaming on Chrome/Edge 150+.
 Never author generated `<webui-hydrate>` elements or construct browser
 streaming records yourself.
 

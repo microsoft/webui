@@ -8,6 +8,7 @@ import {
 import {
   abandonDeferredDescendants,
   abandonDeferredElement,
+  abandonDeferredRange,
   removeStreamingAttributes,
 } from './streaming-cleanup.js';
 import {
@@ -29,12 +30,7 @@ import {
   STREAMING_BOUNDARY_ACTIVATE,
 } from './streaming-mode.js';
 import { applyStateUpdate } from './streaming-state.js';
-import { templateNeedsStaticHost } from './template-roots.js';
-import {
-  invalidateTemplateHostRuntime,
-  loadTemplateHostRuntime,
-  resetTemplateHostRuntimeForTests,
-} from './streaming-template-hosts.js';
+import { streamingHooks } from './streaming-hooks.js';
 
 // Coordinator-internal walk results, deliberately in a decade disjoint from the
 // shared `ACTIVATION_*` outcomes (1..4) declared in `streaming-mode.ts`. Both
@@ -145,18 +141,6 @@ export interface PendingBoundaryUpdates {
   patch?: Record<string, unknown>;
 }
 
-export interface DeferredActivationOptions {
-  updates?: PendingBoundaryUpdates;
-  /** Span barrier this boundary's compiler-marked early roots may bypass. */
-  bypass?: SpanBypass;
-  /**
-   * Set only by the checkpoint scan, which owns the boundary's retention
-   * budget. A late activation re-walks a subtree the scan already counted, so
-   * counting there again would charge the same roots twice.
-   */
-  countRetention?: boolean;
-}
-
 /** Install the coordinator's fatal-error callback once for this document. */
 export function configureStreamingFailureHandler(
   handler: (reason: string) => void,
@@ -165,8 +149,8 @@ export function configureStreamingFailureHandler(
 }
 
 function fail(reason: string): void {
-  if (!failureHandler) throw new Error('no failure handler');
-  failureHandler(reason);
+  if (failureHandler) failureHandler(reason);
+  else throw new Error(reason);
 }
 
 function tagOf(el: Element): string {
@@ -178,34 +162,19 @@ function outcomeFailure(tag: string, outcome: number): string | null {
   if (outcome === ELEMENT_INVALID_OUTCOME) {
     return `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`;
   }
+  if (outcome === ELEMENT_LIMIT_FAILURE) return `pending roots exceed ${MAX_PENDING_UNDEFINED_ROOTS}`;
+  if (outcome === ELEMENT_BARRIER_LIMIT_FAILURE) return `barrier roots exceed ${MAX_PENDING_BARRIER_ROOTS}`;
   return null;
 }
 
-function barrierLimitReason(): string {
-  return `barrier roots exceed ${MAX_PENDING_BARRIER_ROOTS}`;
-}
-
-function requireStateUpdate(
-  el: Element,
-  patch: Record<string, unknown>,
-): void {
-  if (applyStateUpdate(el, patch)) return;
-  fail(`<${tagOf(el)}> lacks setState()`);
-}
-
-/** Join one activated root to its boundary and replay any collapsed patch. */
 function joinBoundaryUpdates(
   el: Element,
   updates: PendingBoundaryUpdates,
 ): void {
-  // Joining only on a known-good outcome is what keeps a failed or ignored
-  // element out of the update set for the life of the page.
   if (updates.active) updates.roots.push(el);
-  // Replayed rather than merged into hydration state: `$hydrate` wires
-  // bindings against the server's bytes without evaluating them, so seeding a
-  // post-render value first would bind the old branch while the element
-  // believed it held the new one.
-  if (updates.patch) requireStateUpdate(el, updates.patch);
+  if (updates.patch && !applyStateUpdate(el, updates.patch)) {
+    fail(`<${tagOf(el)}> lacks setState()`);
+  }
 }
 
 /**
@@ -263,11 +232,8 @@ function resumeRetainedElement(el: Element): boolean {
 }
 
 function requestTemplateHostRuntime(tag: string, generation: number): void {
-  if (templateHostRuntimeRequested) return;
-  const meta = window.__webui?.templates?.[tag];
-  if (!meta || !templateNeedsStaticHost(meta) || window.__webui?.templateHostExclusions?.has(tag)) return;
-  templateHostRuntimeRequested = true;
-  void loadTemplateHostRuntime()?.catch((error: unknown) => {
+  if (templateHostRuntimeRequested || !streamingHooks.staticHosts) return;
+  templateHostRuntimeRequested = streamingHooks.staticHosts[0](tag, (error: unknown) => {
     if (generation === activationGeneration) {
       fail(`failed to load template-host runtime: ${streamingErrorMessage(error)}`);
     }
@@ -378,7 +344,7 @@ function activatePendingRoot(
       // Re-retained by `resumeRetainedRoot`; only the budget is enforced here.
       if (pendingBarrierRoots.size > MAX_PENDING_BARRIER_ROOTS) {
         abandonDeferredTree(el);
-        fail(barrierLimitReason());
+        fail(`barrier roots exceed ${MAX_PENDING_BARRIER_ROOTS}`);
       }
       return;
     }
@@ -387,7 +353,8 @@ function activatePendingRoot(
       el,
       null,
       state,
-      updates || bypass ? { updates, bypass } : undefined,
+      updates,
+      bypass,
     );
     if (failure) fail(failure);
   } catch (error) {
@@ -405,6 +372,30 @@ function activatePendingRoot(
   }
 }
 
+/** Activate marked roots in one allocation-free, parent-first range walk. */
+export function activateRootsBetween(
+  startMarker: Comment,
+  endMarker: Comment,
+  state: Record<string, unknown> | undefined,
+  updates?: PendingBoundaryUpdates,
+  bypass?: SpanBypass,
+): void {
+  const root = startMarker.parentNode;
+  if (!root) throw new Error('detached boundary start marker');
+  const failure = activateDeferredTree(
+    startMarker.nextSibling,
+    root,
+    endMarker,
+    state,
+    updates,
+    bypass,
+    updates !== undefined,
+  );
+  if (!failure) return;
+  abandonDeferredRange(startMarker, endMarker);
+  throw new Error(failure);
+}
+
 /**
  * Activate one bounded DOM range while preserving undefined-parent barriers.
  *
@@ -416,11 +407,11 @@ export function activateDeferredTree(
   root: Node,
   end: Node | null,
   state: Record<string, unknown> | undefined,
-  options?: DeferredActivationOptions,
+  updates?: PendingBoundaryUpdates,
+  bypass?: SpanBypass,
+  countRetention = false,
 ): string | null {
-  const updates = options?.updates;
-  const bypass = options?.bypass;
-  const countRetention = options?.countRetention === true && updates !== undefined;
+  const count = countRetention && updates !== undefined;
   let node = first;
   let resumeAfterDeferred: Node | null = null;
   let skipping = false;
@@ -430,7 +421,7 @@ export function activateDeferredTree(
     if (visited++ >= MAX_MARKER_SCAN_NODES) return `walk exceeds ${MAX_MARKER_SCAN_NODES}`;
     const isElement = node.nodeType === 1;
     const marked = isElement && (node as Element).hasAttribute(STREAMED_HOST_ATTR);
-    if (countRetention && marked) {
+    if (count && marked) {
       if (updates.retained >= MAX_ELEMENTS_PER_BOUNDARY) {
         return `boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
       }
@@ -451,10 +442,6 @@ export function activateDeferredTree(
           const outcome = activateMarkedElement(el, state, updates, bypass);
           const err = outcomeFailure(tagOf(el), outcome);
           if (err) return err;
-          if (outcome === ELEMENT_LIMIT_FAILURE) {
-            return `pending roots exceed ${MAX_PENDING_UNDEFINED_ROOTS}`;
-          }
-          if (outcome === ELEMENT_BARRIER_LIMIT_FAILURE) return barrierLimitReason();
           if (outcome === ELEMENT_DEFERRED) {
             resumeAfterDeferred = nextAfterSubtreeWithin(node, root);
             skipping = true;
@@ -488,7 +475,7 @@ function abandonDeferredTree(el: Element): void {
 /** Balance and clear every pending undefined-tag waiter exactly once. */
 export function abandonPendingWaiters(): void {
   activationGeneration++;
-  invalidateTemplateHostRuntime();
+  streamingHooks.staticHosts?.[1]();
   for (const el of pendingBarrierRoots) clearPendingRoot(el);
   pendingBarrierRoots.clear();
   for (const waiter of pendingTagWaiters.values()) {
@@ -565,7 +552,7 @@ function invokeActivationHook(
 export function resetDeferredActivationForTests(): void {
   abandonPendingWaiters();
   templateHostRuntimeRequested = false;
-  resetTemplateHostRuntimeForTests();
+  streamingHooks.staticHosts?.[1](true);
 }
 
 export function pendingTagWaiterCountForTests(): number {
