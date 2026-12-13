@@ -4,6 +4,9 @@
 //! Strict byte-for-byte differential parity test suite comparing AOT generated
 //! Rust SSR modules against runtime `webui-handler`.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+
 use serde_json::json;
 use webui_codegen_rust_tests as fx;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
@@ -11,6 +14,13 @@ use webui_handler::{
     BoundaryMode, FlushWriter, JsonTapeBuf, MpaNavigationConfig, Protocol, RenderOptions,
     ResponseWriter, StateSource, WebUIHandler,
 };
+
+fn test_nonce(seed: u64) -> String {
+    format!(
+        "{:016x}",
+        RandomState::new().hash_one((std::process::id(), seed))
+    )
+}
 
 struct VecWriter {
     buf: Vec<u8>,
@@ -186,8 +196,9 @@ fn parity_dom_css_style_dedup_and_nonce() {
     assert_bytes_eq("dom_css_style/plain", &aot_plain, &rt_plain);
 
     // With CSP nonce + head/body inject
+    let nonce = test_nonce(1);
     let opts_nonce = RenderOptions::new("index.html", "/")
-        .with_nonce("nonce-abc123")
+        .with_nonce(&nonce)
         .with_head_inject("<!--head-inj-->")
         .with_body_inject("<!--body-inj-->");
     let rt_nonce = render_runtime(fx::DOM_CSS_STYLE_PROTO, true, &state, &opts_nonce).unwrap();
@@ -239,7 +250,8 @@ fn parity_dom_css_module_dedup_and_unrendered_reachable() {
         "showExtra": false,
         "note": "Hidden note"
     });
-    let opts = RenderOptions::new("index.html", "/").with_nonce("mod-nonce-7");
+    let nonce = test_nonce(2);
+    let opts = RenderOptions::new("index.html", "/").with_nonce(&nonce);
     let rt = render_runtime(fx::DOM_CSS_MODULE_PROTO, true, &state, &opts).unwrap();
     let aot = fx::dom_css_module::render_to_bytes(&state, &opts).unwrap();
     assert_bytes_eq("dom_css_module/hidden-extra", &aot, &rt);
@@ -313,8 +325,9 @@ fn parity_routes_outlets_mpa_and_partials() {
 
         // MPA navigation preset parity
         let mpa = MpaNavigationConfig::default();
+        let mpa_nonce = test_nonce(3);
         let opts_mpa = RenderOptions::new("index.html", path)
-            .with_nonce("mpa-nonce")
+            .with_nonce(&mpa_nonce)
             .with_mpa_navigation(&mpa);
         let rt_mpa = render_runtime(fx::ROUTING_PROTO, true, &state, &opts_mpa).unwrap();
         let aot_mpa = fx::routing::render_to_bytes(&state, &opts_mpa).unwrap();
