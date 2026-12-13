@@ -18,8 +18,8 @@ streaming with minimal pure-ESM JavaScript budgets across all browsers.
   `import('./dpu-fallback.js')`. Chrome/Edge 150+ downloads **0 bytes** of
   external JS; Firefox/Safari downloads only the ~1.5 KB brotli
   `dpu-fallback.js` leaf.
-- `/bench?n=48&mode=pure|interactive&stepMs=2` — **Multi-Boundary Out-of-Order
-  Benchmark**: streams `n` deferred slots in reverse order to compare native
+- `/bench?n=48&mode=pure|interactive&pace=streamed|burst` — **Multi-Boundary Out-of-Order
+  Benchmark**: streams `48` or `120` deferred slots in reverse order to compare native
   HTML DPU (`htmlFor: true`) against JS fallback (`htmlFor: false`) in
   Playwright.
 

@@ -119,7 +119,7 @@ test('interactive hybrid out-of-order streaming hydrates fast slots before slow 
   page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
   page.on('pageerror', (err) => errors.push(err.message));
   const js = trackJsResponses(page);
-  await page.goto('/?delays=750,480,260,40&updateDelay=80', { waitUntil: 'commit' });
+  await page.goto('/?pace=test', { waitUntil: 'commit' });
 
   // Slot 3 (fastest) must appear and become interactive WHILE Slot 0 is still showing its fallback.
   await expect(page.getByTestId('metric-card-3')).toBeVisible({ timeout: 5_000 });
@@ -184,7 +184,7 @@ test('interactive hybrid out-of-order streaming hydrates fast slots before slow 
 
 test('zero-JS pure-HTML out-of-order streaming downloads 0 B JS on Chromium and ~1.5 KB brotli on Firefox', async ({ page, browserName }) => {
   const js = trackJsResponses(page);
-  await page.goto('/pure-html?delays=650,420,200,40', { waitUntil: 'commit' });
+  await page.goto('/pure-html?pace=test', { waitUntil: 'commit' });
 
   // Fast slot 3 arrives while slow slot 0 is still showing its fallback.
   await expect(page.getByTestId('pure-card-3')).toBeVisible({ timeout: 5_000 });
@@ -234,8 +234,8 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
   async function runBench(
     label: string,
     mode: 'pure' | 'interactive',
-    count: number,
-    stepMs: number,
+    count: 48 | 120,
+    pace: 'streamed' | 'burst',
     disableNativeDpu: boolean,
   ) {
     const context = await browser.newContext({ baseURL: 'http://127.0.0.1:3024' });
@@ -251,7 +251,7 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
     const js = trackJsResponses(page);
 
     const navStart = Date.now();
-    await page.goto(`/bench?n=${count}&mode=${mode}&stepMs=${stepMs}`, { waitUntil: 'load' });
+    await page.goto(`/bench?n=${count}&mode=${mode}&pace=${pace}`, { waitUntil: 'load' });
     // Wait without injecting a Playwright MutationObserver: poll in Node via evaluate until settled.
     for (let attempt = 0; attempt < 200; attempt++) {
       const done = await page.evaluate(({ sel, interactive }) =>
@@ -306,7 +306,7 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
       browser: browserName,
       mode,
       count,
-      stepMs,
+      pace,
       nativeDpu: result.nativeDpu,
       jsRequests: js.length,
       jsRawBytes: js.reduce((s, f) => s + f.rawBytes, 0),
@@ -326,8 +326,8 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
     return metrics;
   }
 
-  // 1) Pure-HTML 48-slot streamed reverse-order proof (stepMs=2)
-  const pure48 = await runBench(`${browserName}`, 'pure', 48, 2, false);
+  // 1) Pure-HTML 48-slot streamed reverse-order proof
+  const pure48 = await runBench(`${browserName}`, 'pure', 48, 'streamed', false);
   if (pure48.nativeDpu) {
     expect(pure48.jsRequests).toBe(0);
     expect(pure48.jsRawBytes).toBe(0);
@@ -340,8 +340,8 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
     expect(pure48.observerCallbacks).toBeGreaterThan(0);
   }
 
-  // 2) Pure-HTML 120-slot wire-speed burst (stepMs=0) measuring pure client patching overhead
-  const pure120 = await runBench(`${browserName}`, 'pure', 120, 0, false);
+  // 2) Pure-HTML 120-slot wire-speed burst measuring pure client patching overhead
+  const pure120 = await runBench(`${browserName}`, 'pure', 120, 'burst', false);
   if (pure120.nativeDpu) {
     expect(pure120.jsRequests).toBe(0);
     expect(pure120.observerInstances).toBe(0);
@@ -352,7 +352,7 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
   }
 
   // 3) Interactive 48-slot reverse-order proof (pure-ESM bare startStreaming() + metric-card)
-  const interactive48 = await runBench(`${browserName}`, 'interactive', 48, 2, false);
+  const interactive48 = await runBench(`${browserName}`, 'interactive', 48, 'streamed', false);
   if (interactive48.nativeDpu) {
     expect(interactive48.dpuFallbackBrotli).toBe(0);
     expect(interactive48.observerInstances).toBe(0);

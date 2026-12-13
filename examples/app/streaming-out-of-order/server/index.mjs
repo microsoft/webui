@@ -98,14 +98,32 @@ function getBenchProtocol(count, mode) {
   }
 }
 
+const INTERACTIVE_PACES = Object.freeze({
+  default: Object.freeze({ delays: [420, 240, 110, 35], updateDelay: 90 }),
+  slow: Object.freeze({ delays: [1400, 900, 450, 100], updateDelay: 120 }),
+  test: Object.freeze({ delays: [750, 480, 260, 40], updateDelay: 80 }),
+  fast: Object.freeze({ delays: [120, 80, 40, 10], updateDelay: 30 }),
+  instant: Object.freeze({ delays: [0, 0, 0, 0], updateDelay: 0 }),
+});
+
+const PURE_HTML_PACES = Object.freeze({
+  default: [360, 220, 110, 30],
+  slow: [1200, 800, 400, 100],
+  test: [650, 420, 200, 40],
+  instant: [0, 0, 0, 0],
+});
+
+const BENCH_STEP_MS = Object.freeze({
+  streamed: 2,
+  burst: 0,
+});
+
 function sleep(ms) {
   return ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseDelays(param, fallback) {
-  if (!param) return fallback;
-  const parsed = param.split(',').map((s) => Math.max(0, Math.min(5000, Number(s) || 0)));
-  return parsed.length === fallback.length ? parsed : fallback;
+function selectPreset(table, key, fallbackKey) {
+  return key && Object.hasOwn(table, key) ? table[key] : table[fallbackKey];
 }
 
 function writeChunk(res, bytes) {
@@ -113,8 +131,11 @@ function writeChunk(res, bytes) {
 }
 
 async function streamInteractive(url, res) {
-  const delays = parseDelays(url.searchParams.get('delays'), [420, 240, 110, 35]);
-  const updateDelay = Math.max(0, Math.min(3000, Number(url.searchParams.get('updateDelay') ?? 90)));
+  const { delays, updateDelay } = selectPreset(
+    INTERACTIVE_PACES,
+    url.searchParams.get('pace'),
+    'default',
+  );
 
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
@@ -212,7 +233,7 @@ async function streamInteractive(url, res) {
 }
 
 async function streamPureHtml(url, res) {
-  const delays = parseDelays(url.searchParams.get('delays'), [360, 220, 110, 30]);
+  const delays = selectPreset(PURE_HTML_PACES, url.searchParams.get('pace'), 'default');
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -253,9 +274,9 @@ async function streamPureHtml(url, res) {
 }
 
 async function streamBench(url, res) {
-  const count = Math.max(4, Math.min(200, Number(url.searchParams.get('n') ?? 48)));
+  const count = url.searchParams.get('n') === '120' ? 120 : 48;
   const mode = url.searchParams.get('mode') === 'interactive' ? 'interactive' : 'pure';
-  const stepMs = Math.max(0, Math.min(100, Number(url.searchParams.get('stepMs') ?? 2)));
+  const stepMs = selectPreset(BENCH_STEP_MS, url.searchParams.get('pace'), 'streamed');
   const protocol = getBenchProtocol(count, mode);
 
   res.writeHead(200, {
