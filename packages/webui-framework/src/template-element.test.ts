@@ -3406,6 +3406,137 @@ describe('TemplateElement — nested root structural block placement and movemen
     runDeferredCase(['item', 'label'], [Object.freeze({ label: 'Frozen Updated' })], 'Frozen Updated');
   });
 
+  test('unknown-to-known SSR repeat transition reconciles gated outer bindings and live-property rows reset edited DOM values', () => {
+    // 1. Unknown-to-known transition catches up outer `theme` updates that were gated while collection was missing.
+    const nameNode = { nodeType: 3, data: 'SSR Name' };
+    const themeNode = { nodeType: 3, data: 'light' };
+    const rowBlock: TemplateBlockMeta = {
+      h: '<li><span></span><em></em></li>',
+      tx: [[[1, 0], [1]], [[2, 0], [2]]],
+      fs: 1,
+      dp: { row: [0], theme: [1] },
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '<ul></ul>',
+      r: [[0, 'row', 0, [1, 0]]],
+      dp: { rows: [0], theme: [-1] },
+      p: ['rows', ['row', 'name'], 'theme'],
+      b: [rowBlock],
+    };
+    const obs = new Set(['rows', 'theme']);
+    const host = Object.assign(new TemplateElement(), { theme: 'light', rows: undefined as unknown });
+    Object.defineProperty(host, '$observableNames', { value: () => obs });
+    Object.defineProperty(host, '$meta', { value: meta, writable: true });
+    Object.defineProperty(host, '$ready', { value: true, writable: true });
+    Object.defineProperty(host, '$hydrated', { value: true, writable: true });
+    Object.defineProperty(host, '$us', { value: true, writable: true });
+
+    const container = new FakeContainer();
+    const start = fakeNode(8, 'wr', 'wr');
+    container.insertBefore(start, null);
+    const rowInst: TemplateInstance = {
+      meta: rowBlock,
+      scope: { name: 'row', value: undefined, known: false },
+      container: container as unknown as ParentNode & Node,
+      nodes: [fakeNode(1, 'li') as unknown as Node],
+      targets: [nameNode as unknown as Node, themeNode as unknown as Node],
+      conds: [],
+      repeats: [],
+    };
+    const rootInst: TemplateInstance = {
+      meta,
+      container: container as unknown as ParentNode & Node,
+      nodes: [],
+      targets: [],
+      conds: [],
+      repeats: [{
+        collection: 'rows',
+        itemVar: 'row',
+        blockIndex: 0,
+        container: container as unknown as ParentNode & Node,
+        start: start as unknown as Comment,
+        owner: null as unknown as TemplateInstance,
+        instances: [rowInst],
+        synced: false,
+      }],
+    };
+    rootInst.repeats[0].owner = rootInst;
+    Object.defineProperty(host, '$root', { value: rootInst, writable: true });
+
+    // Outer `theme` changes while row scope is unknown -> gated at SSR value 'light'.
+    host.theme = 'dark';
+    host[REQUEST_UPDATE]('theme');
+    host[FLUSH_UPDATES]();
+    assert.equal(themeNode.data, 'light');
+
+    // Collection arrives -> full row pass catches up BOTH `row.name` AND gated `theme`!
+    host.rows = [Object.freeze({ name: 'Live Name' })];
+    host[REQUEST_UPDATE]('rows');
+    host[FLUSH_UPDATES]();
+    assert.equal(nameNode.data, 'Live Name');
+    assert.equal(themeNode.data, 'dark');
+
+    // 2. Native live-property row (`:value`, absent `fs`) resets user-edited input.value when same primitive is reassigned.
+    const fakeInput = { nodeType: 1, value: '123' };
+    const inputBlock: TemplateBlockMeta = {
+      h: '<input>',
+      a: [['value', 4, 1]],
+      ag: [[1, 0, 1]],
+    };
+    const inputMeta: TemplateMeta = {
+      v: 8,
+      h: '<div></div>',
+      r: [[0, 'item', 0, [1, 0]]],
+      dp: { items: [0] },
+      p: ['items', 'item'],
+      b: [inputBlock],
+    };
+    const inputHost = Object.assign(new TemplateElement(), { items: ['123'] });
+    Object.defineProperty(inputHost, '$observableNames', { value: () => new Set(['items']) });
+    Object.defineProperty(inputHost, '$meta', { value: inputMeta, writable: true });
+    Object.defineProperty(inputHost, '$ready', { value: true, writable: true });
+    Object.defineProperty(inputHost, '$hydrated', { value: true, writable: true });
+    const inputContainer = new FakeContainer();
+    const inputStart = fakeNode(8, 'wr', 'wr');
+    inputContainer.insertBefore(inputStart, null);
+    const inputRow: TemplateInstance = {
+      meta: inputBlock,
+      scope: { name: 'item', value: '123', known: true },
+      container: inputContainer as unknown as ParentNode & Node,
+      nodes: [fakeInput as unknown as Node],
+      targets: [fakeInput as unknown as Node],
+      conds: [],
+      repeats: [],
+    };
+    const inputRoot: TemplateInstance = {
+      meta: inputMeta,
+      container: inputContainer as unknown as ParentNode & Node,
+      nodes: [],
+      targets: [],
+      conds: [],
+      repeats: [{
+        collection: 'items',
+        itemVar: 'item',
+        blockIndex: 0,
+        container: inputContainer as unknown as ParentNode & Node,
+        start: inputStart as unknown as Comment,
+        owner: null as unknown as TemplateInstance,
+        instances: [inputRow],
+        synced: true,
+      }],
+    };
+    inputRoot.repeats[0].owner = inputRoot;
+    Object.defineProperty(inputHost, '$root', { value: inputRoot, writable: true });
+
+    // Simulate user typing invalid text and validation handler reassigning the same primitive array.
+    fakeInput.value = 'invalid';
+    inputHost.items = ['123'];
+    inputHost[REQUEST_UPDATE]('items');
+    inputHost[FLUSH_UPDATES]();
+    assert.equal(fakeInput.value, '123');
+  });
+
   test('empty-body flat conditional preserves its wc anchor across open/close/reopen cycles', () => {
     let show = false;
     const emptyBlock: TemplateBlockMeta = { h: '' };

@@ -49,41 +49,60 @@ export function seedHydratedRepeatKeys(
 }
 
 /**
- * Rebind and update a reused repeat row.
+ * Rebind a reused repeat row's scope before DOM mutations or callbacks run,
+ * recording whether its bindings must flush (`u = 1` scoped, `u = 2` full) or
+ * can skip (`u = 0`).
  *
- * On collection-only updates (`!full`), skips rows whose item identity and
- * scope state are unchanged when the item is a primitive or an `Object.freeze`
- * object on a compiler-proven shallow (`fs === 1`) repeat body. Frozen rows
- * are treated as immutable value snapshots with stable bound properties (no
- * stateful getters reading external mutable state); replace the frozen row
- * object or trigger an explicit full refresh when bound values change.
- * Non-frozen (mutable) objects always re-evaluate.
+ * On collection-only updates (`!full`), rows with `meta.fs` skip when identity
+ * and scope state are unchanged and the item is a primitive (`fs === 1 | 2`) or
+ * an `Object.freeze()` object on a compiler-proven shallow body (`fs === 1`).
+ * Frozen rows are treated as immutable value snapshots whose bound properties
+ * hold stable immutable values (primitives or frozen objects/arrays — not
+ * stateful getters or mutable nested objects/arrays mutated in place); replace
+ * the frozen row object or trigger an explicit full refresh when values change.
+ * Non-frozen objects, legacy v8 blocks lacking `dp[itemVar]`, unknown-to-known
+ * transitions, rows with native live-property item bindings (absent `fs`), and
+ * retries after a failed update always reconcile.
  */
-function patchRow(
-  host: RepeatHost,
+function rebindRow(
   instance: TemplateInstance,
   item: unknown,
   rep: RepeatBinding,
   full?: boolean,
 ): void {
   const scope = instance.scope;
+  if (!scope) return;
   const partial = rep.partial || undefined;
-  if (scope) {
-    if (
-      !full
-      && scope.known
-      && !scope.partial === !partial
-      && Object.is(scope.value, item)
-      && (!item || typeof item !== 'object' && typeof item !== 'function' || instance.meta.fs === 1 && Object.isFrozen(item))
-    ) return;
-    scope.value = item;
-    scope.known = true;
-    scope.partial = partial;
+  const { dp, fs } = instance.meta;
+  const mode: 1 | 2 = full || !scope.known || (dp && !Object.hasOwn(dp, rep.itemVar)) ? 2 : 1;
+  if (
+    mode > 1
+    || scope.u
+    || !fs
+    || !scope.partial !== !partial
+    || !Object.is(scope.value, item)
+    || (item && (typeof item === 'object' || typeof item === 'function') && (fs !== 1 || !Object.isFrozen(item)))
+  ) {
+    if (mode > (scope.u ?? 0)) scope.u = mode;
   }
-  const dp = full ? undefined : instance.meta.dp;
-  if (!dp || Object.hasOwn(dp, rep.itemVar)) {
-    host.$updateInstance(instance, partial, dp && rep.itemVar);
+  scope.value = item;
+  scope.known = true;
+  scope.partial = partial;
+}
+
+function flushRow(
+  host: RepeatHost,
+  instance: TemplateInstance,
+  rep: RepeatBinding,
+): void {
+  const scope = instance.scope;
+  const mode = scope ? scope.u : 2;
+  if (!mode) return;
+  const dp = mode < 2 ? instance.meta.dp : undefined;
+  if (!dp || dp[rep.itemVar].length) {
+    host.$updateInstance(instance, rep.partial || undefined, dp && rep.itemVar);
   }
+  if (scope) scope.u = 0;
 }
 
 function lastNonEmpty(
@@ -213,6 +232,9 @@ function syncPositional(
   const reuseCount = Math.min(oldLength, items.length);
   let nextCount = reuseCount;
 
+  for (let i = 0; i < reuseCount; i++) {
+    rebindRow(instances[i], items[i], rep, full);
+  }
   for (let i = reuseCount; i < items.length; i++) {
     const instance = host.$createBlockInstance(
       rep.blockIndex,
@@ -235,7 +257,7 @@ function syncPositional(
     }
   }
   for (let i = 0; i < reuseCount; i++) {
-    patchRow(host, instances[i], items[i], rep, full);
+    flushRow(host, instances[i], rep);
   }
   if (nextCount !== oldLength) host.$changeStructure();
 }
@@ -332,14 +354,16 @@ function reconcileByKey(
 
   // 1. Skip common prefix (identical keys already in order at the start).
   let start = 0;
-  while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) start++;
+  while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) {
+    rebindRow(instances[start], items[start], rep, full);
+    start++;
+  }
 
   // 2. Skip common suffix (identical keys already in order at the end).
   let oldEnd = oldLen;
   let newEnd = newLen;
   while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
-    oldEnd--;
-    newEnd--;
+    rebindRow(instances[--oldEnd], items[--newEnd], rep, full);
   }
 
   const suffixLen = oldLen - oldEnd;
@@ -347,7 +371,6 @@ function reconcileByKey(
   let changed = false;
   let midCount = 0;
   let midInstances: TemplateInstance[] | undefined;
-  let skipped: number[] | undefined;
   let sources: Int32Array | undefined;
   let moved = false;
   let ref: Node | null = null;
@@ -383,6 +406,7 @@ function reconcileByKey(
       if (oldIdx !== undefined) {
         map.delete(key);
         instance = instances[oldIdx];
+        rebindRow(instance, items[i], rep, full);
         if (oldIdx < maxOld) moved = true;
         else maxOld = oldIdx;
         sources[midCount] = oldIdx + 1;
@@ -393,10 +417,7 @@ function reconcileByKey(
           rep.owner,
           container,
         );
-        if (!instance) {
-          (skipped ??= []).push(i);
-          continue;
-        }
+        if (!instance) continue;
         changed = true;
       }
       midInstances[midCount] = instance;
@@ -438,10 +459,9 @@ function reconcileByKey(
   }
 
   // Update reused instances in forward document order.
-  for (let i = 0, s = 0; i < nextCount; i++) {
-    while (skipped && skipped[s] === i + s) s++;
+  for (let i = 0; i < nextCount; i++) {
     if (i < start || i >= start + midCount || sources![i - start] > 0) {
-      patchRow(host, instances[i], items[i + s], rep, full);
+      flushRow(host, instances[i], rep);
     }
   }
 

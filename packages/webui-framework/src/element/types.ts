@@ -62,6 +62,8 @@ export interface ScopeFrame {
   known?: boolean;
   /** True when hydrated from projected template-only state that may omit unread fields. */
   partial?: boolean;
+  /** Pending repeat-row update mode (`0` = settled, `1` = scoped, `2` = full). */
+  u?: 0 | 1 | 2;
 }
 
 export interface TemplateInstance {

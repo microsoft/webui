@@ -163,12 +163,14 @@ bindings (skipping unchanged outer-scope bindings inside each row):
   in-place mutations followed by reassigning the collection continue to update.
 - **Primitive items** (`string`, `number`, `boolean`, `null`, `undefined`) and
   **`Object.freeze()` row objects** whose template reads only direct item
-  properties are skipped in O(1) when the same value or reference remains at
-  that row.
+  properties (and has no native live-property bindings such as `:value` or
+  `:checked` referencing the item) are skipped in O(1) when the same value or
+  reference remains at that row.
 - **Frozen row stability contract:** `Object.freeze()` rows are treated as
-  immutable value snapshots whose bound properties return stable values (plain
-  data properties rather than getters reading external mutable state). Replace
-  the frozen row object with a new object—or trigger an explicit full refresh—if
+  immutable value snapshots whose bound properties hold stable immutable values
+  (primitives or frozen nested objects/arrays — not getters reading external
+  mutable state and not mutable arrays/objects mutated in place). Replace the
+  frozen row object with a new snapshot—or trigger an explicit full refresh—if
   its bound values change.
 
 ### Explicit keys

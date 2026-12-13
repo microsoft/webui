@@ -631,10 +631,10 @@ export class TemplateElement extends HTMLElement {
     bypassAncestor?: Element,
   ): ActivationOutcome {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
-      if (!this.$deferredSSR && this.hasAttribute(STREAMED_HOST_ATTR)) {
+      if (!this.$deferredSSR) {
+        if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
         this.$ssr = this.$deferredSSR = this.$ready = true;
       }
-      if (!this.$deferredSSR) return ACTIVATION_ACTIVATED;
       const meta = templateMeta(this);
       if (!meta) {
         blockRenderWork(this, MISSING_TEMPLATE);
@@ -1232,16 +1232,12 @@ export class TemplateElement extends HTMLElement {
           if (!pending) continue;
           if (entry[2] === 1) {
             const index = rawIndex++;
-            const start = ownerDocument.createComment(rawMarker(index));
             const end = ownerDocument.createComment(rawMarker(index, true));
-            targets[i] = start;
+            targets[i] = pending.n = ownerDocument.createComment(rawMarker(index));
             (instance.raws ??= bindingArray(texts.length))[i] = { end };
-            pending.n = start;
             pending.e = end;
           } else {
-            const textNode = ownerDocument.createTextNode('');
-            targets[i] = textNode;
-            pending.n = textNode;
+            targets[i] = pending.n = ownerDocument.createTextNode('');
           }
           pendingSlots[pendingSlotCount++] = pending;
         }
@@ -1366,11 +1362,12 @@ export class TemplateElement extends HTMLElement {
             const rawRange = rawRanges?.[rawIndex++];
             if (!rawRange) continue;
             targets[i] = rawRange[0];
-            const rawState: RawTextState = { end: rawRange[1] };
-            if ((!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)) {
-              rawState.value = resolveParts(this, parts, paths, scope);
-            }
-            (instance.raws ??= bindingArray(meta.tx.length))[i] = rawState;
+            (instance.raws ??= bindingArray(meta.tx.length))[i] = {
+              end: rawRange[1],
+              value: (!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)
+                ? resolveParts(this, parts, paths, scope)
+                : undefined,
+            };
           } else if (raw !== 1) {
             const rootStart = ssrParent === ssrRoot ? rangeStart : undefined;
             const slotEnd = rootStart ? rangeEnd : null;
@@ -1387,17 +1384,14 @@ export class TemplateElement extends HTMLElement {
             let previous = before ? before.previousSibling : ssrParent.lastChild;
             if (
               previous?.nodeType === 8
-              && (previous as Comment).data === ''
+              && !(previous as Comment).data
               && previous.previousSibling?.nodeType === 3
             ) {
               previous = previous.previousSibling;
             }
-            let textNode = previous?.nodeType === 3 ? previous as Text : null;
-            if (textNode === null) {
-              textNode = ownerDocument.createTextNode('');
-              ssrParent.insertBefore(textNode, before);
-            }
-            targets[i] = textNode;
+            targets[i] = previous?.nodeType === 3
+              ? previous as Text
+              : ssrParent.insertBefore(ownerDocument.createTextNode(''), before);
           }
         }
       }
@@ -1414,22 +1408,18 @@ export class TemplateElement extends HTMLElement {
             const condsMeta = meta.c;
             const condMarkers = ssrIndex.conds.length === condsMeta.length * 2 ? ssrIndex.conds : null;
             for (let i = 0; i < condsMeta.length; i++) {
-              const markerIndex = i * 2;
               const [, blockIndex, slotMeta] = condsMeta[i];
-              let blockMeta = this.$block(blockIndex, instance.fragment);
-              let condInst: TemplateInstance | undefined;
-
-              const marker = condMarkers?.[markerIndex];
+              const marker = condMarkers?.[i * 2];
               const condAnchor = marker ?? hydrateAnchor(ownerDocument, context, slotMeta);
+              let condInst: TemplateInstance | undefined;
               if (marker) {
-                const endMarker = condMarkers![markerIndex + 1];
-                const rendered = marker.nextSibling !== endMarker;
-                if (!blockMeta && rendered && typeof blockIndex === 'string') {
-                  blockMeta = requireLazyFragment(blockIndex, this.localName);
-                }
-                if (blockMeta && rendered) {
-                  condInst = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker);
-                  condInst.parent = instance;
+                const endMarker = condMarkers![i * 2 + 1];
+                if (marker.nextSibling !== endMarker) {
+                  const blockMeta = this.$block(blockIndex, instance.fragment)
+                    ?? (typeof blockIndex === 'string' ? requireLazyFragment(blockIndex, this.localName) : undefined);
+                  if (blockMeta) {
+                    (condInst = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker)).parent = instance;
+                  }
                 }
                 if (endMarker) staleMarkerStack.push(endMarker);
               }
@@ -1641,12 +1631,11 @@ export class TemplateElement extends HTMLElement {
         }
         this.$changeStructure();
       } else if (active) {
-        const first = active.nodes[0] ?? null;
-        const container = first?.parentNode as (ParentNode & Node) | null;
+        const first = active.nodes[0];
+        const container = first?.parentNode;
         let anchor = active.anchor;
         if (first && container) {
-          anchor = this.ownerDocument.createComment('');
-          container.insertBefore(anchor, first);
+          container.insertBefore(anchor = this.ownerDocument.createComment(''), first);
           swapOwnedRange(owner, active.nodes, anchor, lastInstanceNode(active));
         }
         this.$removeInstance(active);
@@ -1813,14 +1802,10 @@ function createStagingRoot(
   meta: TemplateBlockMeta,
   context?: Element,
 ): Element | DocumentFragment {
-  let staging: Element | DocumentFragment;
-  if ((!context || context instanceof HTMLElement) && !meta.c && !meta.r) {
-    staging = cloneTemplateContent(meta, owner);
-  } else {
-    const wrapper = createTemplateContainer(owner, context);
-    wrapper.appendChild(cloneTemplateContent(meta, owner, wrapper));
-    staging = wrapper;
-  }
+  const staging = (!context || context instanceof HTMLElement) && !meta.c && !meta.r
+    ? cloneTemplateContent(meta, owner)
+    : createTemplateContainer(owner, context);
+  if (staging.nodeType === 1) staging.appendChild(cloneTemplateContent(meta, owner, staging as Element));
   customElements.upgrade(staging);
   return staging;
 }
@@ -2023,11 +2008,13 @@ function installStyles(
     observedStyleRuntime = styles;
     styles.observeLinkGuard?.(handleStyleGuard);
   }
-  const styleTarget = root && root.nodeType === 11 && 'host' in root
-    ? root as ShadowRoot
-    : styleTargetFor(host);
-  const installation = styles.install(tag, styleTarget, host, freshShadow, meta);
-  if (installation) void installation.catch((error) => { console.error(error); });
+  void styles.install(
+    tag,
+    root?.nodeType === 11 && 'host' in root ? root as ShadowRoot : styleTargetFor(host),
+    host,
+    freshShadow,
+    meta,
+  )?.catch((error) => { console.error(error); });
 }
 
 function deliverHydration(this: TemplateElement): void {
