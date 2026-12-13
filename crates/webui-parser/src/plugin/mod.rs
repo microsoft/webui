@@ -296,12 +296,6 @@ pub trait ParserPlugin {
         false
     }
 
-    /// Whether the parser may compile-time inline eligible pure Light-DOM
-    /// scriptless leaf components into enclosing component templates.
-    fn inline_scriptless_light_dom(&self) -> bool {
-        false
-    }
-
     /// Optional static SSR markup before and after an outlet's route output.
     fn outlet_markers(&self) -> Option<(&'static str, &'static str)> {
         None

@@ -393,6 +393,34 @@ impl InlinePlan {
         )?;
         (!expanded.inlined_host_offsets.is_empty()).then_some(expanded)
     }
+
+    /// Evict `tag` (and any committed leaf that transitively inlined `tag`)
+    /// from the plan, returning every evicted leaf tag name so the parser can
+    /// rebuild affected cached parents cleanly.
+    pub(crate) fn evict_leaf(&mut self, tag: &str) -> Vec<String> {
+        let mut evicted = Vec::new();
+        let mut queue = vec![tag.to_string()];
+        while let Some(current) = queue.pop() {
+            let removed = self.leaves.remove(&current).is_some();
+            if removed || current == tag {
+                if !evicted.contains(&current) {
+                    evicted.push(current.clone());
+                }
+                let dependents: Vec<String> = self
+                    .leaves
+                    .iter()
+                    .filter(|(_, leaf)| leaf.inlined_tags.iter().any(|t| t == &current))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                queue.extend(dependents);
+            }
+        }
+        evicted
+    }
+}
+
+fn is_empty_leaf_body(html: &str) -> bool {
+    html.is_empty() || crate::is_formatting_whitespace(html)
 }
 
 fn within_leaf_size_budget(body_len: usize, call_sites: usize) -> bool {
@@ -446,6 +474,9 @@ fn analyze_candidate(
         && !policy_authored
         && !scan.leaf_disqualified
         && css_ok
+        // Keep components defining CSS custom properties (`--*`) materialized
+        // so `token_analysis()` preserves their token-definition ancestry scope.
+        && component.css_definitions.is_empty()
         && free_roots.is_some();
 
     (effective_body, leaf_ok, free_roots.unwrap_or_default())
@@ -646,13 +677,13 @@ fn is_forbidden_leaf_element(el: &Element<'_>) -> bool {
         return true;
     }
     if name == "if" {
-        if el.has_attr("lazy") {
+        if el.has_attr("lazy") || crate::lazy::if_attribute_error(&el.tag).is_some() {
             return true;
         }
         return el.attr("condition").is_none();
     }
     if name == "for" {
-        if el.has_attr("id") || el.has_attr("template") {
+        if el.has_attr("id") || el.has_attr("template") || el.has_attr("key") {
             return true;
         }
         if el.attrs().any(|a| a.name.starts_with("virtual-")) {
@@ -926,6 +957,9 @@ fn validate_all_call_sites(
     };
     let empty_shadowed = HashSet::new();
     let mut deltas = Vec::with_capacity(parent_tags.len());
+    let mut total_leaf_delta = 0usize;
+    let mut max_site_delta = 0usize;
+    let mut total_sites = 0usize;
 
     for parent_tag in parent_tags {
         let info = ctx.infos.get(parent_tag)?;
@@ -944,7 +978,7 @@ fn validate_all_call_sites(
             .parent_shadowed_roots
             .get(parent_tag)
             .unwrap_or(&empty_shadowed);
-        let delta = dry_run_parent_call_sites(
+        let (delta, parent_max_site, sites) = dry_run_parent_call_sites(
             source,
             &body,
             info.is_scripted,
@@ -955,7 +989,23 @@ fn validate_all_call_sites(
         if existing.saturating_add(delta) > MAX_PARENT_INLINE_GROWTH_BYTES {
             return None;
         }
+        total_leaf_delta = total_leaf_delta.saturating_add(delta);
+        max_site_delta = max_site_delta.max(parent_max_site);
+        total_sites = total_sites.saturating_add(sites);
         deltas.push((parent_tag.clone(), delta));
+    }
+
+    // Enforce per-leaf and aggregate growth budgets on actual post-substitution
+    // output so small templates expanded with large static props cannot bloat
+    // the protocol across parents.
+    if total_sites <= 1 {
+        if total_leaf_delta > MAX_INLINE_SINGLE_USE_BYTES {
+            return None;
+        }
+    } else if max_site_delta > MAX_INLINE_MULTI_USE_BODY_BYTES
+        || total_leaf_delta.saturating_sub(candidate.html.len()) > MAX_INLINE_TOTAL_GROWTH_BYTES
+    {
+        return None;
     }
 
     Some(deltas)
@@ -967,7 +1017,7 @@ fn dry_run_parent_call_sites(
     parent_is_scripted: bool,
     parent_shadowed_roots: &HashSet<String>,
     condition_parser: &ConditionParser,
-) -> Option<usize> {
+) -> Option<(usize, usize, usize)> {
     enum Op {
         Range(Range<usize>),
         PopLoop,
@@ -976,6 +1026,8 @@ fn dry_run_parent_call_sites(
     let mut loop_vars: Vec<String> = Vec::new();
     let mut in_boundary = false;
     let mut total_delta = 0usize;
+    let mut max_site_delta = 0usize;
+    let mut site_count = 0usize;
     let mut ops = vec![Op::Range(0..source.len())];
 
     while let Some(op) = ops.pop() {
@@ -1032,9 +1084,11 @@ fn dry_run_parent_call_sites(
                         let expanded =
                             expand_call_site(&el, &call_site, body, &scope, condition_parser)?;
                         let original_len = el.close_end().saturating_sub(el.start);
-                        total_delta = total_delta
-                            .saturating_add(expanded.html.len().saturating_sub(original_len));
-                        if body.html.trim().is_empty() && !el.self_closing() {
+                        let site_delta = expanded.html.len().saturating_sub(original_len);
+                        total_delta = total_delta.saturating_add(site_delta);
+                        max_site_delta = max_site_delta.max(site_delta);
+                        site_count = site_count.saturating_add(1);
+                        if is_empty_leaf_body(body.html) && !el.self_closing() {
                             let inner = el.inner();
                             if !inner.is_empty() {
                                 ops.push(Op::Range(inner));
@@ -1053,7 +1107,7 @@ fn dry_run_parent_call_sites(
             }
         }
     }
-    Some(total_delta)
+    Some((total_delta, max_site_delta, site_count))
 }
 
 /// Expand all committed leaf call sites in `source` iteratively in exact
@@ -1109,7 +1163,7 @@ fn expand_html_with_leaves(
                             if !in_boundary {
                                 if let Some(leaf) = leaves.get(el.name()) {
                                     let call_site = parse_call_site_attrs(&el, condition_parser)?;
-                                    if leaf.html.trim().is_empty() {
+                                    if is_empty_leaf_body(&leaf.html) {
                                         if call_site.has_complex_binding {
                                             return None;
                                         }

@@ -140,33 +140,34 @@ automatically when source scripts reference `createElement`.
 
 ### Compile-time inlining of pure Light-DOM scriptless leaves
 
-On one-shot `--plugin webui` builds where client class ownership is complete
-before template compilation (`webui build`, `webui serve`, or `webui::build()`
-without `--keep-client-templates` or a pending projection manifest), pure
-Light-DOM scriptless leaf components (effective Light DOM, no authored
-`.ts`/`.js` module, no `w-render`/`w-hydrate` policy, and no `<boundary>`,
-`<route>`, `<outlet>`, `<if lazy>`, or named `<for id>`) are automatically
-inlined into their enclosing component templates at build time within strict
-depth and size budgets. Split builds (`prepare_build` / `prepareBuild`, used by
-`webui app build` and `webui app dev`) and builds with a pending projection
-manifest disable this inlining pass separately from SSR-only template elision
-so standalone templates stay available when late class ownership arrives at
-`finish()`. Inlining is all-or-nothing per component tag:
+On one-shot `--plugin webui` builds (`webui build`, `webui serve`, or
+`webui::build()` without `--keep-client-templates` or a pending projection
+manifest), pure Light-DOM scriptless leaf components (effective Light DOM, no
+authored `.ts`/`.js` module, no `w-render`/`w-hydrate` policy, and no
+`<boundary>`, `<route>`, `<outlet>`, `<if lazy>`, or named `<for id>`) are
+automatically inlined into their enclosing component templates at build time
+within strict depth and size budgets. Split builds (`prepare_build` /
+`prepareBuild`, used by `webui app build` and `webui app dev`) and builds with
+a pending projection manifest skip this pass so standalone component
+definitions stay available for late bundler manifests. Inlining is
+all-or-nothing per component tag:
 
 - The outer `<my-leaf ...>` tag and all non-complex HTML attributes (`class`,
   `data-*`, `aria-*`, dynamic attributes) remain in SSR and client DOM, so CSS
   selectors and `@scope` rules match unchanged.
-- `:prop` complex bindings are substituted directly into the parent's compiled
-  flat slot table (`dp`/`p`/`tx`/`a`/`c`/`r`) and stripped from the host tag.
-- Paired `.css` stylesheets remain registered in the enclosing style closure in
-  exact cascade order across `Link`, `Style`, `Module`, and `--css-bundle`.
-- Fully inlined leaves emit no `TemplateMeta` entry and never register via
-  `customElements.define()`, eliminating per-instance custom-element upgrades,
-  `TemplateInstance` allocations, and SSR component scope switches.
-- `<for>`-owning leaves are never inlined directly into eagerly hydrating
-  scripted parents so dormant SSR boundaries stay `O(1)` at startup, and
-  `--keep-client-templates` opts out of inlining for imperative
-  `document.createElement()` hosts.
+- `:prop` bindings continue to flow reactively from the enclosing parent into
+  the inlined markup without emitting `:prop` attributes on the host tag.
+- Paired `.css` stylesheets remain delivered in exact cascade order across
+  `Link`, `Style`, `Module`, and `--css-bundle`.
+- Fully inlined leaves are not registered with `customElements.define()`,
+  avoiding per-instance custom-element upgrades in the browser while keeping
+  SSR and client DOM behavior identical.
+- If a leaf's class is registered from a shared script without a sibling
+  `.ts`/`.js` file, declare it via `--component-module`, pass a
+  `--projection-manifest`, or pass `--keep-client-templates` to keep its
+  standalone custom-element host.
+- `<for>`-owning leaves stay separate from eagerly hydrating scripted parents
+  so dormant SSR list boundaries keep fast startup.
 
 ## Project only the state hydration needs
 

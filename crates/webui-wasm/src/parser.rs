@@ -315,6 +315,7 @@ fn compile(
             ..ParserOptions::default()
         },
     );
+    parser.set_inline_scriptless_light_dom(true);
     let asset_base = options.asset_base;
     let mut external_client_owned = options.external_client_owned;
     for manifest in projection_manifests {

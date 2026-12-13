@@ -298,22 +298,27 @@ Static-position bindings (text, attributes, events) do not have this problem. Th
 
 When compiling a one-shot build with the WebUI plugin (unless
 `--keep-client-templates` is set or a pending projection manifest is
-configured), `webui-parser` runs a bounded, iterative, all-or-nothing
-build-time inlining pass for pure Light-DOM scriptless leaf components
-(effective Light DOM, no authored `.ts`/`.js` or projection-manifest class, no
-`w-render`/`w-hydrate` work policy, no
+configured), `webui` and `webui-wasm` opt in via
+`HtmlParser::set_inline_scriptless_light_dom(true)` (leaving the low-level
+`HtmlParser` opt-in by default so callers that do not forward style-only
+dependencies never lose leaf CSS). `webui-parser` then runs a bounded,
+iterative, all-or-nothing build-time inlining pass for pure Light-DOM
+scriptless leaf components (effective Light DOM, no authored `.ts`/`.js`,
+`component_modules`, or projection-manifest class, no CSS custom-property
+`--*` definitions, no `w-render`/`w-hydrate` work policy, no
 `<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/`<if lazy>`/
 named `<for id>`/virtual repeat/`@event`/`w-ref`). Split builds
 (`prepare_build` / `prepareBuild`, used by managed `webui app build` and
-`webui app dev`) and builds with `ProjectionManifestSource::Pending` disable
-compile-time inlining before template compilation — even when no late manifest
-arrives at `finish()` — so standalone fragments and `TemplateMeta` remain
-intact if late class ownership is discovered during bundling; this is separate
-from SSR-only template elision (`--keep-client-templates`). Eligible leaves
-expand directly inside their preserved outer `<leaf-tag ...>` host element in
-enclosing component templates while stripping `:prop` bindings from the host
-opening tag and substituting host inputs into the parent's scope (preserving
-shadowed-absent forwarding and preventing `<for>` variable alpha-capture).
+`webui app dev`) and builds with `ProjectionManifestSource::Pending` leave
+compile-time inlining disabled before template compilation — even when no late
+manifest arrives at `finish()` — so standalone fragments and `TemplateMeta`
+remain intact if late class ownership is discovered during bundling; this is
+separate from SSR-only template elision (`--keep-client-templates`). Eligible
+leaves expand directly inside their preserved outer `<leaf-tag ...>` host
+element in enclosing component templates while stripping `:prop` bindings from
+the host opening tag and substituting host inputs into the parent's scope
+(preserving shadowed-absent forwarding, missing-field dotted fallback,
+evaluated-boolean boundaries, and `<for>` variable alpha-capture safety).
 
 Because `window.customElements` is global per tag name, eligibility is
 all-or-nothing across the build: if any call site is top-level in the entry

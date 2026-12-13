@@ -202,7 +202,7 @@ pub(crate) fn expand_call_site(
     scope: &CallSiteScope<'_>,
     condition_parser: &ConditionParser,
 ) -> Option<ExpandedCallSite> {
-    let body_is_empty = body.html.trim().is_empty();
+    let body_is_empty = body.html.is_empty() || crate::is_formatting_whitespace(body.html);
     let call_children = &element.source()[element.inner()];
     let call_children_empty = is_whitespace_or_comments_only(call_children);
 
@@ -237,7 +237,7 @@ pub(crate) fn expand_call_site(
         });
     }
 
-    // Non-empty leaf body requires an explicit closing tag and no call-site children.
+    // Non-empty leaf body requires an explicit closing tag and no non-whitespace call-site children.
     if element.self_closing() || !call_children_empty {
         return None;
     }
@@ -248,7 +248,9 @@ pub(crate) fn expand_call_site(
         condition_parser,
         body,
         local_loop_vars: Vec::new(),
-        output: String::with_capacity(body.html.len() + call_site.host_attrs_html.len() + 32),
+        output: String::with_capacity(
+            body.html.len() + call_site.host_attrs_html.len() + call_children.len() + 32,
+        ),
         host_offsets: Vec::with_capacity(body.inlined_host_offsets.len() + 1),
         style_sites: Vec::with_capacity(body.inlined_style_sites.len() + usize::from(body.has_css)),
     };
@@ -263,6 +265,8 @@ pub(crate) fn expand_call_site(
     ctx.output.push('>');
 
     ctx.rewrite_range(0..body.html.len())?;
+    // Match `enter_component_directive`: call-site children follow the leaf body.
+    ctx.output.push_str(call_children);
 
     ctx.output.push_str("</");
     ctx.output.push_str(element.name());
@@ -556,6 +560,9 @@ impl<'a> RewriteCtx<'a> {
     }
 
     fn rewrite_if(&mut self, el: &Element<'a>, ops: &mut Vec<RewriteOp<'a>>) -> Option<()> {
+        if crate::lazy::if_attribute_error(&el.tag).is_some() {
+            return None;
+        }
         let cond_str = el.attr("condition")?;
         let cond = self
             .condition_parser
@@ -563,7 +570,17 @@ impl<'a> RewriteCtx<'a> {
             .ok()?;
         match self.rewrite_condition(&cond)? {
             RewrittenCond::Const(false) => {
-                // Dead branch: fold away completely at compile time.
+                // Keep a compiled `condition="false"` branch so child CSS
+                // dependencies, token analysis, and inner template validation
+                // match ordinary non-lazy `<if>` compilation.
+                self.output.push_str("<if condition=\"false\"");
+                if el.self_closing() {
+                    self.output.push_str("/>");
+                    return Some(());
+                }
+                self.output.push('>');
+                ops.push(RewriteOp::EmitClose("if"));
+                ops.push(RewriteOp::Range(el.inner()));
                 Some(())
             }
             RewrittenCond::Const(true) => {
@@ -575,7 +592,7 @@ impl<'a> RewriteCtx<'a> {
             RewrittenCond::Expr(expr) => {
                 let serialized = serialize_and_verify_condition(&expr, self.condition_parser)?;
                 self.output.push_str("<if condition=\"");
-                push_attr_escaped(&mut self.output, &serialized, '"');
+                self.output.push_str(&serialized);
                 self.output.push('"');
                 if el.self_closing() {
                     self.output.push_str("/>");
@@ -602,17 +619,28 @@ impl<'a> RewriteCtx<'a> {
                 let cond = self.condition_parser.parse(expr).ok()?;
                 match self.rewrite_condition(&cond)? {
                     RewrittenCond::Const(true) => {
+                        // Custom component boolean props carry explicit `Value::Bool`;
+                        // a bare attribute sets `""` instead of `true`.
+                        if is_custom {
+                            return None;
+                        }
                         self.output.push(' ');
                         self.output.push_str(bool_name);
                     }
-                    RewrittenCond::Const(false) => {}
+                    RewrittenCond::Const(false) => {
+                        // Dropping `?prop` on a custom component removes explicit
+                        // `false` shadowing and allows global state fallback.
+                        if is_custom {
+                            return None;
+                        }
+                    }
                     RewrittenCond::Expr(rewritten) => {
                         let serialized =
                             serialize_and_verify_condition(&rewritten, self.condition_parser)?;
                         self.output.push(' ');
                         self.output.push_str(name);
                         self.output.push_str("=\"{{");
-                        push_attr_escaped(&mut self.output, &serialized, '"');
+                        self.output.push_str(&serialized);
                         self.output.push_str("}}\"");
                     }
                 }
@@ -633,7 +661,7 @@ impl<'a> RewriteCtx<'a> {
                         self.output.push(' ');
                         self.output.push_str(name);
                         self.output.push_str("=\"{{");
-                        push_attr_escaped(&mut self.output, &serialized, '"');
+                        self.output.push_str(&serialized);
                         self.output.push_str("}}\"");
                         continue;
                     }
@@ -732,7 +760,7 @@ impl<'a> RewriteCtx<'a> {
         match self.bindings.get(root) {
             Some(PropBinding::Path(target)) => {
                 self.check_no_alpha_capture(target)?;
-                let rewritten = join_path(target, rest);
+                let rewritten = substitute_prop_path(root, target, rest)?;
                 push_handlebars(&mut self.output, &rewritten, raw);
                 Some(())
             }
@@ -742,7 +770,14 @@ impl<'a> RewriteCtx<'a> {
                 }
                 match attr_quote {
                     Some(q) => push_attr_escaped(&mut self.output, lit, q),
-                    None => push_text_escaped(&mut self.output, lit),
+                    None => {
+                        // A decoded newline folded into source text can be
+                        // stripped by `is_formatting_whitespace`.
+                        if lit.contains('\n') || lit.contains('\r') {
+                            return None;
+                        }
+                        push_text_escaped(&mut self.output, lit);
+                    }
                 }
                 Some(())
             }
@@ -787,7 +822,7 @@ impl<'a> RewriteCtx<'a> {
         match self.bindings.get(root) {
             Some(PropBinding::Path(target)) => {
                 self.check_no_alpha_capture(target)?;
-                Some(join_path(target, rest))
+                substitute_prop_path(root, target, rest)
             }
             Some(_) => None,
             None => {
@@ -866,7 +901,7 @@ impl<'a> RewriteCtx<'a> {
         match self.bindings.get(root) {
             Some(PropBinding::Path(target)) => {
                 self.check_no_alpha_capture(target)?;
-                let rewritten = join_path(target, rest);
+                let rewritten = substitute_prop_path(root, target, rest)?;
                 if !is_valid_condition_path(&rewritten) {
                     return None;
                 }
@@ -879,7 +914,10 @@ impl<'a> RewriteCtx<'a> {
                 Some(RewrittenCond::Const(!lit.is_empty()))
             }
             Some(PropBinding::BooleanCond(cond)) => {
-                if rest.is_some() {
+                // Only plain identifier boolean bindings preserve exact
+                // evaluated-boolean semantics across negation/missing values
+                // and cannot mix or exceed logical operator limits.
+                if rest.is_some() || !matches!(cond.expr.as_ref(), Some(Expr::Identifier(_))) {
                     return None;
                 }
                 self.check_condition_no_alpha_capture(cond)?;
@@ -1032,6 +1070,33 @@ enum RewrittenCond {
     Expr(ConditionExpr),
 }
 
+fn expr_cannot_fail(root: &ConditionExpr) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.expr.as_ref() {
+            Some(Expr::Identifier(_)) => {}
+            Some(Expr::Not(not)) => {
+                if let Some(inner) = not.condition.as_deref() {
+                    stack.push(inner);
+                } else {
+                    return false;
+                }
+            }
+            Some(Expr::Compound(comp)) => {
+                let (Some(l), Some(r)) = (comp.left.as_deref(), comp.right.as_deref()) else {
+                    return false;
+                };
+                stack.push(r);
+                stack.push(l);
+            }
+            // Comparison predicates can error with `MissingValue`/`TypeError`,
+            // which `webui-handler` converts to `false` for the whole condition.
+            Some(Expr::Predicate(_)) | None => return false,
+        }
+    }
+    true
+}
+
 fn fold_compound(
     left: RewrittenCond,
     op: LogicalOperator,
@@ -1039,12 +1104,30 @@ fn fold_compound(
 ) -> Option<RewrittenCond> {
     Some(match (op, left, right) {
         (LogicalOperator::Unspecified, _, _) => return None,
-        (LogicalOperator::And, RewrittenCond::Const(false), _)
-        | (LogicalOperator::And, _, RewrittenCond::Const(false)) => RewrittenCond::Const(false),
+        (LogicalOperator::And, RewrittenCond::Const(false), RewrittenCond::Const(_))
+        | (LogicalOperator::And, RewrittenCond::Const(_), RewrittenCond::Const(false)) => {
+            RewrittenCond::Const(false)
+        }
+        (LogicalOperator::And, RewrittenCond::Const(false), RewrittenCond::Expr(e))
+        | (LogicalOperator::And, RewrittenCond::Expr(e), RewrittenCond::Const(false)) => {
+            if !expr_cannot_fail(&e) {
+                return None;
+            }
+            RewrittenCond::Const(false)
+        }
         (LogicalOperator::And, RewrittenCond::Const(true), other)
         | (LogicalOperator::And, other, RewrittenCond::Const(true)) => other,
-        (LogicalOperator::Or, RewrittenCond::Const(true), _)
-        | (LogicalOperator::Or, _, RewrittenCond::Const(true)) => RewrittenCond::Const(true),
+        (LogicalOperator::Or, RewrittenCond::Const(true), RewrittenCond::Const(_))
+        | (LogicalOperator::Or, RewrittenCond::Const(_), RewrittenCond::Const(true)) => {
+            RewrittenCond::Const(true)
+        }
+        (LogicalOperator::Or, RewrittenCond::Const(true), RewrittenCond::Expr(e))
+        | (LogicalOperator::Or, RewrittenCond::Expr(e), RewrittenCond::Const(true)) => {
+            if !expr_cannot_fail(&e) {
+                return None;
+            }
+            RewrittenCond::Const(true)
+        }
         (LogicalOperator::Or, RewrittenCond::Const(false), other)
         | (LogicalOperator::Or, other, RewrittenCond::Const(false)) => other,
         (_, RewrittenCond::Expr(l), RewrittenCond::Expr(r)) => {
@@ -1103,6 +1186,14 @@ fn serialize_and_verify_condition(
         }
     }
 
+    // Condition attributes are emitted verbatim inside double-quoted attributes
+    // (and `{{...}}` for boolean/property bindings) without HTML entity escaping
+    // because downstream condition parsers read raw attribute text. Reject any
+    // serialization that would break those delimiters.
+    if out.contains('"') || out.contains("}}") || out.contains('\r') || out.contains('\n') {
+        return None;
+    }
+
     let reparsed = parser.parse(&out).ok()?;
     (reparsed == *expr).then_some(out)
 }
@@ -1116,16 +1207,19 @@ pub(crate) fn split_root(path: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn join_path(target: &str, rest: Option<&str>) -> String {
+fn substitute_prop_path(root: &str, target: &str, rest: Option<&str>) -> Option<String> {
     match rest {
         Some(rest) => {
+            if target != root {
+                return None;
+            }
             let mut out = String::with_capacity(target.len() + 1 + rest.len());
             out.push_str(target);
             out.push('.');
             out.push_str(rest);
-            out
+            Some(out)
         }
-        None => target.to_string(),
+        None => Some(target.to_string()),
     }
 }
 

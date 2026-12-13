@@ -167,7 +167,7 @@ fn preserves_shadowed_absent_host_attributes_parity() {
         ),
         (
             "mai-link/mai-link.html",
-            r#"<a href="{{href}}" data-payload="{{payload.text}}"><if condition="href">HasHref</if><if condition="payload">HasPayload</if>{{label}}</a>"#,
+            r#"<a href="{{href}}" data-payload="{{payload}}"><if condition="href">HasHref</if><if condition="payload">HasPayload</if>{{label}}</a>"#,
         ),
     ]);
 
@@ -480,9 +480,10 @@ fn all_or_nothing_guards_preserve_boundary_w_ref_route_alpha_capture_and_scripte
     // Alpha-capture test: `label` resolves to OuterName, `tag` resolves to t1/t2 (NOT captured!)
     assert!(html.contains("<em>OuterName:t1</em>"));
     assert!(html.contains("<em>OuterName:t2</em>"));
-    // Constant-folded safe-leaf emitted <b>Demo</b> with zero dead <i> branch!
+    // Constant-folded safe-leaf emitted <b>Demo</b> and kept the compiled false
+    // branch as an empty conditional marker (matching non-inlined `<if>`).
     assert!(html.contains(
-        r#"<safe-leaf label="Demo" variant="primary"><div><b>Demo</b></div></safe-leaf>"#
+        r#"<safe-leaf label="Demo" variant="primary"><div><b>Demo</b><!--wc--><!--/wc--></div></safe-leaf>"#
     ));
     assert!(!html.contains("<i>Demo</i>"));
 }
@@ -724,4 +725,483 @@ fn public_parser_options_and_component_processing_remain_exhaustively_constructi
     };
     assert_eq!(options.dom_strategy, DomStrategy::Light);
     assert!(!processing.inline_styles_after_content);
+}
+
+fn strip_webui_data(html: &str) -> String {
+    let marker = r#"<script type="application/json" id="webui-data">"#;
+    if let Some(start) = html.find(marker) {
+        if let Some(end_rel) = html[start..].find("</script>") {
+            let mut out = String::with_capacity(html.len());
+            out.push_str(&html[..start]);
+            out.push_str(&html[start + end_rel + "</script>".len()..]);
+            return out;
+        }
+    }
+    html.to_string()
+}
+
+#[test]
+fn boolean_binding_and_compound_condition_semantics_preserve_ssr_parity() {
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><cond-host></cond-host></body></html>",
+        ),
+        (
+            "cond-host/cond-host.html",
+            concat!(
+                "<main>",
+                r#"<bool-leaf ?active="{{count == 1}}"></bool-leaf>"#,
+                r#"<cmp-leaf :count="{{count}}" ?show="{{show}}"></cmp-leaf>"#,
+                r#"<or-leaf variant="yes"></or-leaf>"#,
+                r#"<quote-leaf status="a&quot;b" :expected="{{expected}}"></quote-leaf>"#,
+                "</main>",
+            ),
+        ),
+        (
+            "bool-leaf/bool-leaf.html",
+            r#"<if condition="!active"><span class="inactive">off</span></if>"#,
+        ),
+        (
+            "cmp-leaf/cmp-leaf.html",
+            r#"<if condition="count > 0 && show"><button ?disabled="{{count > 0}}">go</button></if>"#,
+        ),
+        (
+            "or-leaf/or-leaf.html",
+            r#"<if condition="missingX == 'a' || variant == 'yes'"><span class="or-hit">hit</span></if>"#,
+        ),
+        (
+            "quote-leaf/quote-leaf.html",
+            r#"<if condition="status == expected"><span class="q">ok</span></if>"#,
+        ),
+    ]);
+
+    let inlined = webui::build(light_webui_options(app.path())).unwrap();
+    let mut base_opts = light_webui_options(app.path());
+    base_opts.keep_client_templates = true;
+    let baseline = webui::build(base_opts).unwrap();
+
+    // `cmp-leaf` (with `>` and `&&`) inlines cleanly; `bool-leaf` (predicate
+    // boolean binding), `or-leaf` (predicate || true), and `quote-leaf` (literal
+    // containing `"` in condition) conservatively fall back.
+    assert!(
+        !inlined.protocol.fragments.contains_key("cmp-leaf"),
+        "cmp-leaf with `>` and `&&` must inline without breaking condition parsing"
+    );
+    assert!(
+        inlined.protocol.fragments.contains_key("bool-leaf"),
+        "predicate ?active binding must not inline across evaluation boundary"
+    );
+    assert!(
+        inlined.protocol.fragments.contains_key("or-leaf"),
+        "predicate || true fold must not drop missing-operand error semantics"
+    );
+    assert!(
+        inlined.protocol.fragments.contains_key("quote-leaf"),
+        "serialized condition containing '\"' must fall back cleanly"
+    );
+
+    for state in [
+        json!({ "show": true, "expected": "a\"b" }),
+        json!({ "count": 2, "show": true, "expected": "other" }),
+        json!({ "count": 1, "show": false, "expected": "a\"b" }),
+        json!({ "count": 0, "show": true, "missingX": "a", "expected": "other" }),
+    ] {
+        let html_inlined = render_ssr(&inlined.protocol_bytes, &state).unwrap();
+        let html_baseline = render_ssr(&baseline.protocol_bytes, &state).unwrap();
+        assert_eq!(
+            strip_webui_data(&html_inlined),
+            strip_webui_data(&html_baseline),
+            "SSR parity failed for state {state}"
+        );
+    }
+}
+
+#[test]
+fn whitespace_call_site_children_static_newlines_and_mixed_attr_entities_preserve_parity() {
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><ws-host></ws-host></body></html>",
+        ),
+        (
+            "ws-host/ws-host.html",
+            concat!(
+                "<main>",
+                "<space-leaf></space-leaf>",
+                "<sep-leaf> </sep-leaf>B",
+                r#"<nl-leaf label="&#10;"></nl-leaf>"#,
+                r#"<ent-leaf title="A &amp; {{name}}" label="X &amp; Y" who="{{name}}"></ent-leaf>"#,
+                "</main>",
+            ),
+        ),
+        ("space-leaf/space-leaf.html", "<template> </template>"),
+        (
+            "sep-leaf/sep-leaf.html",
+            "<template><span>A</span></template>",
+        ),
+        (
+            "nl-leaf/nl-leaf.html",
+            "<template><span>{{label}}</span></template>",
+        ),
+        (
+            "ent-leaf/ent-leaf.html",
+            r#"<template><span aria-label="{{label}} &amp; {{who}}">{{label}}</span></template>"#,
+        ),
+    ]);
+
+    let inlined = webui::build(light_webui_options(app.path())).unwrap();
+    let mut base_opts = light_webui_options(app.path());
+    base_opts.keep_client_templates = true;
+    let baseline = webui::build(base_opts).unwrap();
+
+    assert!(!inlined.protocol.fragments.contains_key("space-leaf"));
+    assert!(!inlined.protocol.fragments.contains_key("sep-leaf"));
+    assert!(!inlined.protocol.fragments.contains_key("ent-leaf"));
+    assert!(
+        inlined.protocol.fragments.contains_key("nl-leaf"),
+        "static prop newline in text position must not fold into formatting whitespace"
+    );
+
+    let state = json!({ "name": "Alice & Bob" });
+    let html_inlined = render_ssr(&inlined.protocol_bytes, &state).unwrap();
+    let html_baseline = render_ssr(&baseline.protocol_bytes, &state).unwrap();
+    assert_eq!(
+        strip_webui_data(&html_inlined),
+        strip_webui_data(&html_baseline)
+    );
+    assert!(html_inlined.contains("<space-leaf> </space-leaf>"));
+    assert!(html_inlined.contains("<sep-leaf><span>A</span> </sep-leaf>B"));
+    assert!(html_inlined.contains("<span>\n</span>"));
+    assert!(html_inlined.contains(r#"title="A &amp; Alice &amp; Bob""#));
+    assert!(html_inlined.contains(r#"aria-label="X &amp; Y &amp; Alice &amp; Bob""#));
+}
+
+#[test]
+fn if_validation_false_branch_css_custom_bool_shadowing_and_dotted_fallback_preserve_parity() {
+    // 1. Invalid `<if>` attribute inside an eligible leaf must still report error.
+    let bad_if_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><bad-if-host></bad-if-host></body></html>",
+        ),
+        (
+            "bad-if-host/bad-if-host.html",
+            "<bad-if-leaf></bad-if-leaf>",
+        ),
+        (
+            "bad-if-leaf/bad-if-leaf.html",
+            r#"<if condition="show" id="bad"><span>nope</span></if>"#,
+        ),
+    ]);
+    let err = webui::build(light_webui_options(bad_if_app.path()))
+        .unwrap_err()
+        .chain_message();
+    assert!(
+        err.contains("id"),
+        "expected invalid <if> attribute error: {err}"
+    );
+
+    // 2. False branch CSS preservation, custom `?active` shadowing, and dotted fallback.
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><sem-host></sem-host></body></html>",
+        ),
+        (
+            "sem-host/sem-host.html",
+            concat!(
+                "<main>",
+                r#"<false-branch-leaf variant="secondary"></false-branch-leaf>"#,
+                r#"<bool-wrap-leaf variant="secondary"></bool-wrap-leaf>"#,
+                r#"<dotted-leaf :item="{{record}}"></dotted-leaf>"#,
+                "</main>",
+            ),
+        ),
+        (
+            "false-branch-leaf/false-branch-leaf.html",
+            r#"<if condition="variant == 'primary'"><branch-styled></branch-styled></if>"#,
+        ),
+        ("branch-styled/branch-styled.html", "<p>styled</p>"),
+        (
+            "branch-styled/branch-styled.css",
+            "branch-styled { color: teal; }",
+        ),
+        (
+            "bool-wrap-leaf/bool-wrap-leaf.html",
+            r#"<scripted-child ?active="{{variant == 'primary'}}"></scripted-child>"#,
+        ),
+        (
+            "scripted-child/scripted-child.html",
+            r#"<if condition="active"><span class="is-active">ON</span></if>"#,
+        ),
+        ("scripted-child/scripted-child.ts", "export {};"),
+        (
+            "dotted-leaf/dotted-leaf.html",
+            r#"<span class="dotted">{{item.name}}</span>"#,
+        ),
+    ]);
+
+    let inlined = webui::build(light_webui_options(app.path())).unwrap();
+    let mut base_opts = light_webui_options(app.path());
+    base_opts.keep_client_templates = true;
+    let baseline = webui::build(base_opts).unwrap();
+
+    // Statically false branch retains `branch-styled`'s CSS in style closures.
+    assert!(
+        inlined
+            .protocol
+            .style_closures
+            .get("index.html")
+            .is_some_and(|c| c.component_tags.iter().any(|t| t == "branch-styled")),
+        "false <if> branch must still contribute child CSS to style_closures"
+    );
+    assert!(inlined.protocol.fragments.contains_key("bool-wrap-leaf"));
+    assert!(inlined.protocol.fragments.contains_key("dotted-leaf"));
+
+    let state = json!({
+        "active": true,
+        "record": {},
+        "item": { "name": "global" }
+    });
+    let html_inlined = render_ssr(&inlined.protocol_bytes, &state).unwrap();
+    let html_baseline = render_ssr(&baseline.protocol_bytes, &state).unwrap();
+    let body_inlined = strip_webui_data(&html_inlined);
+    let body_baseline = strip_webui_data(&html_baseline);
+    assert_eq!(body_inlined, body_baseline);
+    assert!(!body_inlined.contains("is-active"));
+    assert!(body_inlined.contains(r#"<span class="dotted">global</span>"#));
+}
+
+#[test]
+fn post_substitution_aggregate_budget_and_css_token_definition_scope_guards() {
+    // 1. Small leaf duplicated across 10 parents with 2 KiB static prop must be rejected.
+    let big_label = "x".repeat(2048);
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut entry_body = String::new();
+    for i in 0..10 {
+        let parent = format!("budget-parent-{i}");
+        entry_body.push_str(&format!("<{parent}></{parent}>"));
+        files.push((
+            format!("{parent}/{parent}.html"),
+            format!(r#"<div><dup-leaf label="{big_label}"></dup-leaf></div>"#),
+        ));
+    }
+    files.push((
+        "index.html".to_string(),
+        format!("<!doctype html><html><head></head><body>{entry_body}</body></html>"),
+    ));
+    files.push((
+        "dup-leaf/dup-leaf.html".to_string(),
+        "<span>{{label}}{{label}}</span>".to_string(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let budget_app = create_app(&refs);
+    let built_budget = webui::build(light_webui_options(budget_app.path())).unwrap();
+    assert!(
+        built_budget.protocol.fragments.contains_key("dup-leaf"),
+        "post-substitution aggregate growth budget must reject small leaf inflated by large static props"
+    );
+
+    // 2. Outer leaf defining `--brand` wrapping inner leaf using `var(--brand)` keeps
+    // outer leaf materialized so token-definition ancestry scope is preserved.
+    let token_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><tok-host></tok-host></body></html>",
+        ),
+        ("tok-host/tok-host.html", "<outer-tok></outer-tok>"),
+        ("outer-tok/outer-tok.html", "<inner-tok></inner-tok>"),
+        ("outer-tok/outer-tok.css", ":root { --brand: #005fb8; }"),
+        ("inner-tok/inner-tok.html", "<span>hi</span>"),
+        (
+            "inner-tok/inner-tok.css",
+            "inner-tok { color: var(--brand); }",
+        ),
+    ]);
+    let mut token_opts = light_webui_options(token_app.path());
+    token_opts.theme = Some(TokenFile {
+        themes: HashMap::from([("light".into(), HashMap::new())]),
+    });
+    let built_tok = webui::build(token_opts).unwrap();
+    assert!(
+        built_tok.protocol.fragments.contains_key("outer-tok"),
+        "component defining CSS custom properties must stay materialized"
+    );
+    assert!(
+        !built_tok.protocol.fragments.contains_key("inner-tok"),
+        "pure CSS consumer leaf without definitions can still inline"
+    );
+}
+
+#[test]
+fn low_level_parser_is_opt_in_multi_entry_dematerializes_and_diagnostics_keep_exact_locations() {
+    // 1. Low-level `HtmlParser::with_plugin_options(WebUIParserPlugin)` defaults to opt-in (false).
+    let mut default_parser = webui_parser::HtmlParser::with_plugin_options(
+        Box::new(webui_parser::plugin::webui::WebUIParserPlugin::new()),
+        webui_parser::ParserOptions {
+            css_strategy: CssStrategy::Style,
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        },
+    );
+    default_parser
+        .component_registry_mut()
+        .register_component(webui_parser::ComponentRegistration {
+            tag_name: "p-host",
+            html_content: r#"<p-leaf label="{{x}}"></p-leaf>"#,
+            css_content: None,
+            is_client_owned: false,
+            script_path: None,
+        })
+        .unwrap();
+    default_parser
+        .component_registry_mut()
+        .register_component(webui_parser::ComponentRegistration {
+            tag_name: "p-leaf",
+            html_content: "<span>{{label}}</span>",
+            css_content: Some("p-leaf { color: green; }"),
+            is_client_owned: false,
+            script_path: None,
+        })
+        .unwrap();
+    default_parser
+        .parse("index.html", "<p-host></p-host>")
+        .unwrap();
+    assert!(
+        default_parser.has_fragment("p-leaf"),
+        "low-level HtmlParser must leave Light-DOM inlining opt-in so callers do not drop leaf CSS"
+    );
+
+    // 2. Multi-entry parse on an opted-in parser dematerializes previously inlined leaves cleanly.
+    let mut multi = webui_parser::HtmlParser::with_plugin_options(
+        Box::new(webui_parser::plugin::webui::WebUIParserPlugin::new()),
+        webui_parser::ParserOptions {
+            css_strategy: CssStrategy::Style,
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        },
+    );
+    multi.set_inline_scriptless_light_dom(true);
+    multi
+        .component_registry_mut()
+        .register_component(webui_parser::ComponentRegistration {
+            tag_name: "parent-card",
+            html_content: r#"<div><tiny-leaf label="{{x}}"></tiny-leaf></div>"#,
+            css_content: None,
+            is_client_owned: false,
+            script_path: None,
+        })
+        .unwrap();
+    multi
+        .component_registry_mut()
+        .register_component(webui_parser::ComponentRegistration {
+            tag_name: "tiny-leaf",
+            html_content: "<span>{{label}}</span>",
+            css_content: Some("tiny-leaf { color: purple; }"),
+            is_client_owned: false,
+            script_path: None,
+        })
+        .unwrap();
+    multi
+        .parse("page1.html", "<parent-card></parent-card>")
+        .unwrap();
+    assert!(
+        !multi.has_fragment("tiny-leaf"),
+        "page1 alone inlines tiny-leaf into parent-card"
+    );
+    multi
+        .parse(
+            "page2.html",
+            r#"<parent-card></parent-card><tiny-leaf label="top"></tiny-leaf>"#,
+        )
+        .unwrap();
+    assert!(
+        multi.has_fragment("tiny-leaf"),
+        "page2 top-level use materializes tiny-leaf"
+    );
+    assert!(
+        !multi.is_inlined_style_component("tiny-leaf"),
+        "materialized tiny-leaf must no longer be marked style-only inlined"
+    );
+    let records = multi.into_fragment_records();
+    let parent_has_component_ref = records["parent-card"].fragments.iter().any(|f| {
+        matches!(
+            f.fragment.as_ref(),
+            Some(webui_protocol::web_ui_fragment::Fragment::Component(c))
+                if c.fragment_id == "tiny-leaf"
+        )
+    });
+    assert!(
+        parent_has_component_ref,
+        "cached parent-card must be rebuilt with a Component(tiny-leaf) directive when page2 materializes tiny-leaf"
+    );
+
+    // 3. Diagnostics retain exact authored component owner & line numbers despite inlining.
+    let parent_err_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><err-parent></err-parent></body></html>",
+        ),
+        (
+            "err-parent/err-parent.html",
+            "<ok-leaf></ok-leaf>\n<p>line2</p>\n<if><span>missing cond on line 3</span></if>",
+        ),
+        (
+            "ok-leaf/ok-leaf.html",
+            "<div>\n<span>a</span>\n<span>b</span>\n<span>c</span>\n</div>",
+        ),
+    ]);
+    let parent_err = webui::build(light_webui_options(parent_err_app.path()))
+        .unwrap_err()
+        .chain_message();
+    assert!(
+        parent_err.contains("err-parent:3:"),
+        "parent error after multi-line inlined leaf must keep exact line 3: {parent_err}"
+    );
+
+    let leaf_err_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><good-parent></good-parent></body></html>",
+        ),
+        ("good-parent/good-parent.html", "<typo-leaf></typo-leaf>"),
+        (
+            "typo-leaf/typo-leaf.html",
+            "<div><good-paren></good-paren></div>",
+        ),
+    ]);
+    let leaf_err = webui::build(light_webui_options(leaf_err_app.path()))
+        .unwrap_err()
+        .chain_message();
+    assert!(
+        leaf_err.contains("typo-leaf"),
+        "error inside inlined leaf must be attributed to typo-leaf, not good-parent: {leaf_err}"
+    );
+
+    let plugin_err_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><ref-parent></ref-parent></body></html>",
+        ),
+        (
+            "ref-parent/ref-parent.html",
+            "<ok-leaf></ok-leaf>\n<p>line2</p>\n<for each=\"x in items\" key=\"x.id\"><li>{{x}}</li></for>",
+        ),
+        ("ref-parent/ref-parent.ts", "export {};"),
+        (
+            "ok-leaf/ok-leaf.html",
+            "<div>\n<span>a</span>\n<span>b</span>\n<span>c</span>\n</div>",
+        ),
+    ]);
+    let plugin_err = webui::build(light_webui_options(plugin_err_app.path()))
+        .unwrap_err()
+        .chain_message();
+    assert!(
+        plugin_err.contains("ref-parent:3:"),
+        "plugin error after multi-line inlined leaf must keep exact line 3: {plugin_err}"
+    );
 }

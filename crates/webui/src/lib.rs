@@ -634,16 +634,19 @@ fn configure_inlining_and_preload_projection(
     options: &BuildOptions,
     allow_late_manifests: bool,
 ) -> Result<Option<projection::PreloadedProjection>, WebUIError> {
-    if options.keep_client_templates || allow_late_manifests {
+    if options.plugin != Some(Plugin::WebUI)
+        || options.keep_client_templates
+        || allow_late_manifests
+    {
         parser.set_inline_scriptless_light_dom(false);
         return Ok(None);
     }
-    let preloaded =
-        if options.plugin == Some(Plugin::WebUI) && !options.projection_manifests.is_empty() {
-            projection::load_and_merge_preloaded(&options.projection_manifests)?
-        } else {
-            None
-        };
+    parser.set_inline_scriptless_light_dom(true);
+    let preloaded = if !options.projection_manifests.is_empty() {
+        projection::load_and_merge_preloaded(&options.projection_manifests)?
+    } else {
+        None
+    };
     let mut external_client_owned: Vec<String> = preloaded
         .as_ref()
         .map(|loaded| loaded.snapshot.components.keys().cloned().collect())

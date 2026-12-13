@@ -1021,6 +1021,10 @@ pub struct HtmlParser {
     /// Leaf component tags whose authored native-control warnings were already
     /// collected.
     emitted_inlined_warnings: HashSet<String>,
+    /// Materialized parent component tags that have inlined each leaf tag.
+    /// Used to preserve all-or-nothing consistency if a subsequent root `parse`
+    /// materializes a previously inlined leaf.
+    inlined_parents_by_leaf: HashMap<String, Vec<String>>,
 }
 
 struct BuiltComponentTemplate {
@@ -2051,6 +2055,7 @@ impl HtmlParser {
             inlined_style_deps: HashMap::new(),
             inlined_style_components: HashSet::new(),
             emitted_inlined_warnings: HashSet::new(),
+            inlined_parents_by_leaf: HashMap::new(),
         }
     }
 
@@ -2072,7 +2077,6 @@ impl HtmlParser {
         p.component_registry
             .set_component_source_transform(component_processing.source_transform);
         p.component_processing = component_processing;
-        p.inline_scriptless_light_dom = plugin.inline_scriptless_light_dom();
         p.plugin = Some(plugin);
         p
     }
@@ -2174,6 +2178,181 @@ impl HtmlParser {
                     &component.html_content,
                     &mut self.warnings,
                 );
+            }
+        }
+    }
+
+    fn compile_and_parse_component(
+        &mut self,
+        tag_name: &str,
+        html_content: &str,
+        css_content: Option<&str>,
+        authored_html: Option<&str>,
+    ) -> Result<()> {
+        match self.compile_and_parse_component_once(
+            tag_name,
+            html_content,
+            css_content,
+            authored_html,
+        ) {
+            Ok(()) => Ok(()),
+            Err((err, true)) => {
+                // Cold path: re-parse without inlining so diagnostics keep exact
+                // authored component owner, line, column, and snippet.
+                self.remove_component_fragment_subtree(tag_name);
+                self.remove_parent_from_inlined_map(tag_name);
+                let saved_plan = self.inline_plan.take();
+                let retry = self.compile_and_parse_component_once(
+                    tag_name,
+                    html_content,
+                    css_content,
+                    authored_html,
+                );
+                self.inline_plan = saved_plan;
+                match retry {
+                    Err((exact, _)) => Err(exact),
+                    Ok(()) => Err(err),
+                }
+            }
+            Err((err, false)) => Err(err),
+        }
+    }
+
+    fn compile_and_parse_component_once(
+        &mut self,
+        tag_name: &str,
+        html_content: &str,
+        css_content: Option<&str>,
+        authored_html: Option<&str>,
+    ) -> std::result::Result<(), (ParserError, bool)> {
+        let artifact_html = self
+            .component_registry
+            .component_artifact_source(tag_name)
+            .map(str::to_string);
+        let built = self
+            .build_component_templates(ComponentTemplateInput {
+                tag_name,
+                html: html_content,
+                artifact_html: artifact_html.as_deref(),
+                authored_html,
+                css_content,
+                artifact_needed: self.plugin.is_some(),
+            })
+            .map_err(|e| (e, false))?;
+        let had_inlined = !built.inlined_host_offsets.is_empty();
+
+        if let Some(ref mut p) = self.plugin {
+            let component_data = self
+                .component_registry
+                .get(tag_name)
+                .ok_or_else(|| {
+                    (
+                        ParserError::NotFound(format!(
+                            "component <{tag_name}> disappeared during CSS compilation"
+                        )),
+                        had_inlined,
+                    )
+                })?
+                .clone();
+            p.component_built(built.plugin_context(&component_data))
+                .map_err(|e| (e, had_inlined))?;
+        }
+
+        for leaf_tag in &built.inlined_tags {
+            let parents = self
+                .inlined_parents_by_leaf
+                .entry(leaf_tag.clone())
+                .or_default();
+            if !parents.iter().any(|p| p == tag_name) {
+                parents.push(tag_name.to_string());
+            }
+        }
+        self.emit_inlined_native_control_warnings(&built.inlined_tags);
+        self.parse_component_ssr(
+            tag_name,
+            &built.ssr,
+            built.inlined_host_offsets,
+            built.inlined_style_sites,
+        )
+        .map_err(|e| (e, had_inlined))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dematerialize_inlined_leaf(&mut self, tag: &str) -> Result<()> {
+        if !self.inlined_parents_by_leaf.contains_key(tag) {
+            return Ok(());
+        }
+        let evicted = match self.inline_plan.as_mut() {
+            Some(plan) => plan.evict_leaf(tag),
+            None => vec![tag.to_string()],
+        };
+        let mut parents_to_rebuild = Vec::new();
+        for leaf in &evicted {
+            self.inlined_style_components.remove(leaf);
+            if let Some(parents) = self.inlined_parents_by_leaf.remove(leaf) {
+                for parent in parents {
+                    if !parents_to_rebuild.contains(&parent)
+                        && !self.in_progress_fragments.contains(&parent)
+                    {
+                        parents_to_rebuild.push(parent);
+                    }
+                }
+            }
+        }
+        for parent in parents_to_rebuild {
+            self.remove_component_fragment_subtree(&parent);
+            self.remove_parent_from_inlined_map(&parent);
+            let authored = self.component_registry.component_authored_source(&parent);
+            let Some((html, css)) = self
+                .component_registry
+                .get(&parent)
+                .map(|c| (c.html_content.clone(), c.css_content.clone()))
+            else {
+                continue;
+            };
+            self.compile_and_parse_component(&parent, &html, css.as_deref(), authored.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn remove_parent_from_inlined_map(&mut self, parent_tag: &str) {
+        self.inlined_parents_by_leaf.retain(|_, parents| {
+            parents.retain(|p| p != parent_tag);
+            !parents.is_empty()
+        });
+    }
+
+    fn remove_component_fragment_subtree(&mut self, root_tag: &str) {
+        let mut stack = vec![root_tag.to_string()];
+        let mut visited = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            self.inlined_style_deps.remove(&id);
+            let Some(list) = self.fragment_records.remove(&id) else {
+                continue;
+            };
+            for frag in &list.fragments {
+                let child_id = match frag.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::ForLoop(f)) => Some(f.fragment_id.as_str()),
+                    Some(web_ui_fragment::Fragment::IfCond(i)) => Some(i.fragment_id.as_str()),
+                    Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                        Some(a.template.as_str())
+                    }
+                    Some(web_ui_fragment::Fragment::Route(r))
+                        if !r.content_fragment_id.is_empty() =>
+                    {
+                        Some(r.content_fragment_id.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(sub) = child_id {
+                    if !self.component_registry.contains(sub) {
+                        stack.push(sub.to_string());
+                    }
+                }
             }
         }
     }
@@ -3127,7 +3306,11 @@ impl HtmlParser {
         if is_token_root {
             self.module_entry_srcs.clear();
             self.all_module_entry_srcs.clear();
-            if self.inline_scriptless_light_dom && !self.component_registry.is_empty() {
+            if self.inline_scriptless_light_dom
+                && !self.component_registry.is_empty()
+                && self.inline_plan.is_none()
+                && self.fragment_records.is_empty()
+            {
                 self.inline_plan = Some(inline_light_dom::InlinePlan::build(
                     inline_light_dom::InlinePlanInput {
                         registry: &self.component_registry,
@@ -3139,7 +3322,7 @@ impl HtmlParser {
                         already_materialized: &self.fragment_records,
                     },
                 ));
-            } else {
+            } else if !self.inline_scriptless_light_dom {
                 self.inline_plan = None;
             }
         }
@@ -4799,6 +4982,12 @@ impl HtmlParser {
         depth: usize,
         ops: &mut Vec<ParseOp<'a>>,
     ) -> Result<()> {
+        if !self.inlined_parents_by_leaf.is_empty() {
+            let saved_raw = std::mem::take(&mut self.raw_buffer);
+            let res = self.dematerialize_inlined_leaf(element.name());
+            self.raw_buffer = saved_raw;
+            res?;
+        }
         let needs_template_build = !self.fragment_records.contains_key(element.name());
         let cached_dom_analysis = self.component_dom_analyses.get(element.name()).copied();
         let has_plugin_artifact = self
@@ -4898,39 +5087,11 @@ impl HtmlParser {
         self.flush_raw_buffer(fragments);
 
         if let Some((html_content, css_content)) = template_source {
-            let artifact_html = self
-                .component_registry
-                .component_artifact_source(element.name())
-                .map(str::to_string);
-            let built = self.build_component_templates(ComponentTemplateInput {
-                tag_name: element.name(),
-                html: &html_content,
-                artifact_html: artifact_html.as_deref(),
-                authored_html: authored_html.as_deref(),
-                css_content: css_content.as_deref(),
-                artifact_needed: self.plugin.is_some(),
-            })?;
-
-            if let Some(ref mut p) = self.plugin {
-                let component_data = self
-                    .component_registry
-                    .get(element.name())
-                    .ok_or_else(|| {
-                        ParserError::NotFound(format!(
-                            "component <{}> disappeared during CSS compilation",
-                            element.name()
-                        ))
-                    })?
-                    .clone();
-                p.component_built(built.plugin_context(&component_data))?;
-            }
-
-            self.emit_inlined_native_control_warnings(&built.inlined_tags);
-            self.parse_component_ssr(
+            self.compile_and_parse_component(
                 element.name(),
-                &built.ssr,
-                built.inlined_host_offsets,
-                built.inlined_style_sites,
+                &html_content,
+                css_content.as_deref(),
+                authored_html.as_deref(),
             )?;
         }
 
@@ -5671,9 +5832,10 @@ impl HtmlParser {
             // Pure handlebars — simple attribute fragment
             self.add_fragment(WebUIFragment::attribute(name, signal_name), fragments);
         } else {
-            // Mixed static + dynamic — create a template sub-stream
+            // Mixed static + dynamic — decode HTML entities on literal segments
+            // so `webui-handler` does not double-escape them on render.
             let template_id = self.next_fragment_id("attr");
-            let parsed = self.handlebars_parser.parse(value)?;
+            let parsed = self.parse_attribute_template(value)?;
 
             self.fragment_records.insert(
                 template_id.clone(),
