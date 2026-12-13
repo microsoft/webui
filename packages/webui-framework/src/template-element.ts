@@ -201,7 +201,7 @@ function pendingSlot(elements: readonly (Node | undefined)[], slot: TemplateSlot
   const [index, before, order = 0] = slot;
   const parent = elements[index];
   if (parent && (parent.nodeType === 1 || parent.nodeType === 11)) {
-    return { p: parent, b: rangeChildAt(parent.firstChild, null, before), o: order, n: undefined };
+    return { p: parent, b: before ? parent.childNodes[before] ?? null : parent.firstChild, o: order, n: undefined };
   }
 }
 
@@ -779,12 +779,9 @@ export class TemplateElement extends HTMLElement {
     if (this.$root || guarded) {
       if (!this.$dq) {
         this.$dq = 1;
-        if (pendingDestroy.push(this) - destroyCursor > PENDING_DESTROY_LIMIT) {
-          destroyQueued = 3;
-          return drainDestroy();
-        }
+        pendingDestroy.push(this);
       }
-      const urgent = guarded || observingRender;
+      const urgent = guarded || observingRender || pendingDestroy.length - destroyCursor > PENDING_DESTROY_LIMIT;
       const prev = destroyQueued;
       if (!prev || (urgent && prev !== 3)) {
         destroyQueued = urgent ? 3 : 1;
@@ -1447,14 +1444,16 @@ export class TemplateElement extends HTMLElement {
             }
           }
           if (meta.r) this.$hydrateRepeats(instance, meta.r, context);
+          this.$finalize(instance, meta, ssrElements);
           for (let i = staleBase; i < staleMarkerStack.length; i++) {
             staleMarkerStack[i].parentNode?.removeChild(staleMarkerStack[i]);
           }
         } finally {
           staleMarkerStack.length = staleBase;
         }
+      } else {
+        this.$finalize(instance, meta, ssrElements);
       }
-      this.$finalize(instance, meta, ssrElements);
     } else {
       // Fast path: binding-free SSR templates skip the DOM index walk and marker array.
       this.$finalize(instance, meta, [ssrRoot]);

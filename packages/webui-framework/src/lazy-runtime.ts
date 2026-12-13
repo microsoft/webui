@@ -52,6 +52,7 @@ export interface LazyCondHandle {
 /** The element surface the runtime re-enters once a region's pack loads. */
 export interface LazyHost extends Element {
   $toggleCond(owner: TemplateInstance, index: number): void;
+  $destroy?(): void;
 }
 
 type Priority = 'high' | 'low' | 'auto';
@@ -115,9 +116,7 @@ export function findLazyHandle(owner: TemplateInstance, index: number): LazyCond
 
 /** Return (or lazily allocate) the activation handle for one `<if lazy>` slot. */
 export function getLazyHandle(owner: TemplateInstance, index: number, region: string): LazyCondHandle {
-  let list = lazyHandles.get(owner);
-  if (!list) lazyHandles.set(owner, list = []);
-  return list[index] ??= { owner, index, region };
+  return mapEntry(lazyHandles, owner, () => [])[index] ??= { owner, index, region };
 }
 
 interface Activation extends RenderTask {
@@ -136,6 +135,13 @@ const failed = createWeakElementRefs<LazyHost>();
 const queues = new Map<string | number, Map<string, Armed>>();
 let listening = false;
 let releasing = false;
+
+/** Ensure hosts with in-flight lazy activations settle at the microtask checkpoint on disconnect. */
+export function disconnectPending(host: LazyHost): void {
+  if (pending.has(host)) {
+    queueMicrotask(() => { if (!host.isConnected && pending.has(host)) host.$destroy?.(); });
+  }
+}
 
 function forEachBlock(template: TemplateMeta, visit: (block: TemplateBlockMeta) => void): void {
   visit(template);
@@ -403,7 +409,8 @@ export function retryFailed(root: Element): void {
 }
 
 /** A closed region no longer belongs to completions that captured its load. */
-export function cancelActivation(host: LazyHost, handle: LazyCondHandle): void {
+export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefined): void {
+  if (!handle) return;
   const entries = pending.get(host);
   const entry = entries?.get(handle);
   if (!entry) return;

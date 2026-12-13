@@ -17,6 +17,7 @@ import {
   activate,
   blockOwner,
   cancelActivation,
+  disconnectPending,
   disposeActivations,
   disposed,
   findLazyHandle,
@@ -80,6 +81,8 @@ interface Host extends HTMLElement {
   $meta?: TemplateMeta;
   $changeStructure(): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
+  $destroy(): void;
+  disconnectedCallback(): void;
   $mount(...args: unknown[]): void;
   $prefetch(path?: string): void;
 }
@@ -89,6 +92,7 @@ const {
   $toggleCond: toggle,
   $disposeInstance: dispose,
   $mount: mount,
+  disconnectedCallback: disconnect,
 } = element;
 /** The host whose template is hydrating or mounting. */
 let mounting: Host | undefined;
@@ -99,23 +103,20 @@ Object.assign(element, {
     if (!entry) return;
     const region = entry[1];
     const slot = owner.conds[index];
-    if (typeof region !== 'string' || (slot && 'meta' in slot)) return toggle.call(this, owner, index, rk, cs);
+    if (typeof region !== 'string' || (slot && (slot as TemplateInstance).meta)) return toggle.call(this, owner, index, rk, cs);
     const ownerMeta = owner.fragment ?? this.$meta;
     // A closed region needs its template only once its condition holds.
     if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, ownerMeta?.p)) {
-      const existing = findLazyHandle(owner, index);
-      if (existing) cancelActivation(this, existing);
-      return;
+      return cancelActivation(this, findLazyHandle(owner, index));
     }
     const handle = getLazyHandle(owner, index, region);
-    const container = slot?.parentNode ? ownerMeta : undefined;
+    const container = (slot as Comment | undefined)?.parentNode ? ownerMeta : undefined;
     if (activate(this, handle, container?.lp?.[region], container?.lc?.[region], meta => (
       requireComponentStyleRuntime(region, meta, this.ownerDocument)
         ?.installLazy?.(region, styleTargetFor(this), this, waitLazyLinks)
     ))) return;
     toggle.call(this, owner, index, rk, cs);
-    const next = owner.conds[index];
-    if (next && 'meta' in next) opened(region, handle);
+    if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle);
   },
   $mount(this: Host, ...args: unknown[]): void {
     const previous = mounting;
@@ -144,6 +145,10 @@ Object.assign(element, {
     disposeActivations(this, root);
     dispose.call(this, root, removeNodes, retainFragments);
     disposed();
+  },
+  disconnectedCallback(this: Host): void {
+    disconnectPending(this);
+    disconnect.call(this);
   },
   $prefetch(this: Host, path?: string): void {
     prefetchRegions(this.$meta, path);

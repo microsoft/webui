@@ -806,3 +806,98 @@ test('the element joins an installing pack instead of mounting before its resour
     resources.restore();
   }
 });
+
+test('disconnecting >32 hosts still cancels an in-flight lazy activation at the microtask checkpoint while preserving same-turn reconnect', async () => {
+  const { TemplateElement } = await import('./template-element.js');
+  const id = region('bulk-disconnect-lazy');
+  const url = '_webui/packs/bulk-disconnect-lazy.json';
+  const deferred = Promise.withResolvers<Response>();
+  responses.set(url, () => deferred.promise);
+
+  const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+  const bgTasks: VoidFunction[] = [];
+  Object.defineProperty(globalThis, 'scheduler', {
+    configurable: true,
+    writable: true,
+    value: { postTask(cb: VoidFunction) { bgTasks.push(cb); return Promise.resolve(); } },
+  });
+
+  const makeHost = (withLazy: boolean) => {
+    const owner: TemplateInstance = {
+      meta: { h: '', c: withLazy ? [[[() => true, []], id, [0, 0]]] : undefined },
+      container: null, nodes: [], targets: [],
+      conds: withLazy ? [{ parentNode: {} } as unknown as Comment] : [],
+      repeats: [],
+    };
+    const host = Object.assign(Object.create(TemplateElement.prototype) as object, {
+      localName: 'bulk-disconnect-lazy',
+      isConnected: true,
+      $root: owner,
+      $hydrated: true,
+      $ready: true,
+      $meta: { v: 8, h: '', lp: { [id]: url } } as TemplateMeta,
+    }) as unknown as import('./lazy-runtime.js').LazyHost & {
+      isConnected: boolean;
+      $root: TemplateInstance | null;
+      connectedCallback(): void;
+      disconnectedCallback(): void;
+    };
+    return { host, owner };
+  };
+
+  let errors = 0;
+  const { host: detachedLazy, owner: detachedOwner } = makeHost(true);
+  const { host: movedLazy, owner: movedOwner } = makeHost(true);
+  // EventTarget dispatchEvent stub so lazyerror would be observable if fired.
+  const attachErrorSpy = (h: object) => {
+    Object.assign(h, {
+      dispatchEvent(ev: Event) {
+        if (ev.type === 'lazyerror') errors++;
+        return false;
+      },
+    });
+  };
+  attachErrorSpy(detachedLazy);
+  attachErrorSpy(movedLazy);
+
+  try {
+    // Start in-flight lazy activations on both hosts.
+    detachedLazy.$toggleCond(detachedOwner, 0);
+    movedLazy.$toggleCond(movedOwner, 0);
+
+    // Disconnect 35 plain hosts first so both lazy hosts sit past the 32-element sync teardown batch.
+    for (let i = 0; i < 35; i++) {
+      const { host } = makeHost(false);
+      host.isConnected = false;
+      host.disconnectedCallback();
+    }
+    detachedLazy.isConnected = false;
+    detachedLazy.disconnectedCallback();
+
+    // Disconnect and immediately reconnect movedLazy in the same synchronous turn.
+    movedLazy.isConnected = false;
+    movedLazy.disconnectedCallback();
+    movedLazy.isConnected = true;
+    movedLazy.connectedCallback();
+
+    // Flush microtasks ONLY (do NOT run background postTask callbacks yet!).
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.ok(bgTasks.length > 0, 'bulk disconnect yielded remaining hosts to background postTask');
+    assert.equal(detachedLazy.$root, null, 'detached host with pending lazy activation must destroy at microtask checkpoint');
+    assert.notEqual(movedLazy.$root, null, 'same-turn reconnected lazy host must remain mounted');
+
+    // Reject the in-flight pack before background teardown runs: detachedLazy must not fire lazyerror,
+    // while movedLazy (still connected) reports it once.
+    deferred.reject(new Error('late pack failure'));
+    await tick();
+    assert.equal(errors, 1, 'only the still-connected host receives lazyerror; detached host was cancelled at microtask');
+  } finally {
+    // Drain background tasks so module queue stays empty for subsequent tests.
+    while (bgTasks.length) bgTasks.shift()!();
+    runtime.cancelActivation(movedLazy, runtime.findLazyHandle(movedOwner, 0));
+    responses.delete(url);
+    if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+    else Reflect.deleteProperty(globalThis, 'scheduler');
+  }
+});

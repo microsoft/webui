@@ -3181,6 +3181,132 @@ describe('TemplateElement — nested root structural block placement and movemen
     toggle.call(host, root, 0);
     assert.ok(root.conds[0] && 'meta' in root.conds[0]);
   });
+
+  test('$wire resolves many sibling offsets in O(N) without quadratic nextSibling scans and skips childNodes for before === 0', () => {
+    const count = 80;
+    const container = Object.assign(new FakeContainer(), { nodeType: 1 });
+    let nextSiblingReads = 0;
+    const rawChildren: FakeNode[] = [];
+    for (let i = 0; i < count; i++) {
+      const span = fakeNode(1, `S${i}`);
+      let next: FakeNode | null = null;
+      Object.defineProperty(span, 'nextSibling', {
+        configurable: true,
+        get() { nextSiblingReads++; return next; },
+        set(val: FakeNode | null) { next = val; },
+      });
+      container.insertBefore(span, null);
+      rawChildren.push(span);
+    }
+
+    // Track external reads of `parent.childNodes` when wiring a single `before === 0` slot.
+    let childNodesReads = 0;
+    const backing: FakeNode[] = [];
+    const onlyChild = fakeNode(1, 'ONLY');
+    const singleParent = {
+      nodeType: 1,
+      get firstChild(): FakeNode | null { return backing[0] ?? null; },
+      get childNodes(): FakeNode[] { childNodesReads++; return backing; },
+      insertBefore(node: FakeNode, ref: FakeNode | null): FakeNode {
+        const refIdx = ref ? backing.indexOf(ref) : -1;
+        if (refIdx >= 0) backing.splice(refIdx, 0, node);
+        else backing.push(node);
+        for (let i = 0; i < backing.length; i++) {
+          backing[i].parentNode = singleParent as unknown as FakeContainer;
+          backing[i].nextSibling = backing[i + 1] ?? null;
+        }
+        return node;
+      },
+    };
+    singleParent.insertBefore(onlyChild, null);
+
+    const ownerDoc = {
+      createTextNode(text: string) { return fakeNode(3, `T:${text}`, text); },
+      createComment(data: string) { return fakeNode(8, `C:${data}`, data); },
+    };
+    const host = new TemplateElement();
+    Object.defineProperty(host, 'ownerDocument', { value: ownerDoc, configurable: true });
+    const wire = host as unknown as {
+      $wire(root: Node, meta: TemplateBlockMeta): TemplateInstance;
+    };
+
+    // 1. Single before === 0 slot uses parent.firstChild without touching parent.childNodes.
+    const singleMeta: TemplateBlockMeta = { h: '', tx: [[[0, 0], [0]]] };
+    const singleInst = wire.$wire(singleParent as unknown as Node, singleMeta);
+    assert.equal(childNodesReads, 0, 'before === 0 must use parent.firstChild without reading parent.childNodes');
+    assert.equal(backing.length, 2);
+    assert.equal(backing[0], singleInst.targets[0] as unknown as FakeNode);
+    assert.equal(backing[1], onlyChild);
+
+    // 2. 80 sibling slots at offsets 0..79 resolve in O(N) without O(N^2) nextSibling hops.
+    const tx: NonNullable<TemplateBlockMeta['tx']> = [];
+    for (let i = 0; i < count; i++) tx.push([[0, i], [0]]);
+    const wideMeta: TemplateBlockMeta = { h: '', tx };
+    nextSiblingReads = 0;
+    const wideInst = wire.$wire(container as unknown as Node, wideMeta);
+    assert.equal(
+      nextSiblingReads,
+      count,
+      'sibling offset lookup must stay O(N) rather than rescanning from firstChild via nextSibling',
+    );
+    assert.equal(container.childNodes.length, count * 2);
+    for (let i = 0; i < count; i++) {
+      assert.equal(container.childNodes[i * 2], wideInst.targets[i] as unknown as FakeNode);
+      assert.equal(container.childNodes[i * 2 + 1], rawChildren[i]);
+    }
+  });
+
+  test('$hydrate preserves SSR markers when a w-ref setter throws in $finalize so retry succeeds', async () => {
+    const { WebUIElement } = await import('./element.js');
+    const container = new FakeContainer();
+    const condStart = fakeNode(8, 'wc', 'wc');
+    const condSpan = Object.assign(fakeNode(1, 'COND'), { localName: 'span', firstChild: null, childNodes: [] });
+    const condEnd = fakeNode(8, '/wc', '/wc');
+    const refBtn = Object.assign(fakeNode(1, 'BTN'), { localName: 'button', firstChild: null, childNodes: [] });
+    for (const n of [condStart, condSpan, condEnd, refBtn]) {
+      container.insertBefore(n, null);
+    }
+
+    const condBlock: TemplateBlockMeta = { h: '<span></span>', l: [2, 0] };
+    const rootBlock: TemplateBlockMeta = {
+      h: '<button></button>',
+      l: [2, 0],
+      c: [[[() => true, []], 0, [0, 0]]],
+      rf: [['btn', 1]],
+    };
+    const meta: TemplateMeta = { v: 8, h: rootBlock.h, l: rootBlock.l, c: rootBlock.c, rf: rootBlock.rf, b: [condBlock] };
+
+    let shouldThrow = true;
+    let assignedBtn: unknown = null;
+    const host = new WebUIElement();
+    Object.defineProperties(host, {
+      $meta: { value: meta, configurable: true },
+      btn: {
+        configurable: true,
+        get() { return assignedBtn; },
+        set(val: unknown) {
+          if (shouldThrow) throw new Error('ref setter failed');
+          assignedBtn = val;
+        },
+      },
+    });
+    const hydrate = host as unknown as {
+      $hydrate(ssrRoot: Node, blockMeta: TemplateBlockMeta): TemplateInstance;
+    };
+
+    // First hydration fails inside $finalize (w-ref setter throws): SSR markers must remain intact.
+    assert.throws(() => hydrate.$hydrate(container as unknown as Node, meta), /ref setter failed/);
+    assert.equal(condStart.parentNode, container, 'opening wc marker must remain in DOM when $finalize throws');
+    assert.equal(condEnd.parentNode, container, 'closing /wc marker must remain in DOM when $finalize throws');
+
+    // Retry once the setter stops throwing: markers are now stripped and the ref is wired cleanly.
+    shouldThrow = false;
+    const inst = hydrate.$hydrate(container as unknown as Node, meta);
+    assert.equal(assignedBtn, refBtn);
+    assert.equal(condStart.parentNode, null, 'opening wc marker is removed once hydration succeeds');
+    assert.equal(condEnd.parentNode, null, 'closing /wc marker is removed once hydration succeeds');
+    assert.ok(inst.conds[0] && 'meta' in inst.conds[0]);
+  });
 });
 
 describe('coalesced disconnectedCallback teardown and bounded background disposal', () => {
@@ -3305,19 +3431,43 @@ describe('coalesced disconnectedCallback teardown and bounded background disposa
     }
   });
 
-  test('flushes synchronously when pending disconnects exceed PENDING_DESTROY_LIMIT (2000)', () => {
+  test('exceeding PENDING_DESTROY_LIMIT (2000) preserves same-turn reconnects and flushes disconnected overflow synchronously in the microtask', () => {
     const origQueue = globalThis.queueMicrotask;
+    const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
     const microtasks: VoidFunction[] = [];
+    const bgTasks: VoidFunction[] = [];
     globalThis.queueMicrotask = (cb: VoidFunction) => { microtasks.push(cb); };
+    Object.defineProperty(globalThis, 'scheduler', {
+      configurable: true,
+      writable: true,
+      value: { postTask(cb: VoidFunction) { bgTasks.push(cb); return Promise.resolve(); } },
+    });
     try {
+      // 1. Moving > 2000 hosts within one synchronous turn must NOT destroy any reconnected host.
+      const movedDestroyed: number[] = [];
+      const moved = Array.from({ length: 2005 }, (_, i) => makeMountedHost(movedDestroyed, i));
+      for (const el of moved) el.disconnectedCallback();
+      assert.equal(movedDestroyed.length, 0, 'disconnect must never destroy synchronously before the microtask checkpoint');
+      for (const el of moved) {
+        (el as unknown as { isConnected: boolean }).isConnected = true;
+        el.connectedCallback();
+      }
+      while (microtasks.length) microtasks.shift()!();
+      assert.equal(movedDestroyed.length, 0, 'same-turn reconnected hosts > 2000 must stay mounted');
+      assert.equal(bgTasks.length, 0);
+
+      // 2. Leaving > 2000 hosts disconnected flushes all of them synchronously in the microtask without yielding.
       const destroyed: number[] = [];
       for (let i = 0; i < 2005; i++) makeMountedHost(destroyed, i).disconnectedCallback();
-      // Overflow at item #2001 flushed 0..2000 synchronously before any microtask ran!
-      assert.equal(destroyed.length, 2001, 'exceeding 2000 pending disconnects must flush synchronously');
-      while (microtasks.length) microtasks.shift()!();
-      assert.equal(destroyed.length, 2005, 'remaining tail drains on the microtask');
+      assert.equal(destroyed.length, 0, 'overflow waits for the connection-checked microtask');
+      assert.equal(microtasks.length, 1);
+      microtasks.shift()!();
+      assert.equal(destroyed.length, 2005, 'microtask drains overflow synchronously without yielding to background');
+      assert.equal(bgTasks.length, 0, 'no background task should be scheduled when urgent overflow drains');
     } finally {
       globalThis.queueMicrotask = origQueue;
+      if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+      else Reflect.deleteProperty(globalThis, 'scheduler');
     }
   });
 });
