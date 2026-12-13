@@ -31,6 +31,10 @@ const WAKE_EVENTS = [
   'focusin',
   'keydown',
 ] as const;
+const EDIT_EVENTS = [
+  'input',
+  'change',
+] as const;
 interface InstalledBoundary {
   readonly dispose: () => void;
   readonly wake: () => Promise<void>;
@@ -71,6 +75,7 @@ export function installInteractionHydration(
   let loading: Promise<void> | undefined;
   let listening = true;
   let disposed = false;
+  let queuedEdits: Map<EventTarget, number> | undefined;
   const disposal: DisposalSlot = {};
   const dispose = createDisposer(disposal);
 
@@ -79,6 +84,9 @@ export function installInteractionHydration(
     listening = false;
     for (let i = 0; i < WAKE_EVENTS.length; i++) {
       root.removeEventListener(WAKE_EVENTS[i], wake, true);
+    }
+    for (let i = 0; i < EDIT_EVENTS.length; i++) {
+      root.removeEventListener(EDIT_EVENTS[i], replayEdit, true);
     }
 
     root.removeEventListener('click', replay, true);
@@ -109,6 +117,28 @@ export function installInteractionHydration(
     void ensureLoaded().catch(() => {});
   };
 
+  const replayEdit = (event: Event): void => {
+    if (!listening || hasTraversed(event, root)) return;
+    const target = event.composedPath()[0] ?? event.target;
+    const type = event.type;
+    const bit = type === 'input' ? 1 : 2;
+    if (target && !((queuedEdits?.get(target) ?? 0) & bit)) {
+      (queuedEdits ??= new Map()).set(target, (queuedEdits.get(target) ?? 0) | bit);
+      const replayEvent = new Event(type, { bubbles: true, composed: bit === 1 });
+      interactionReplays.set(replayEvent, {
+        boundary: root,
+        previous: interactionReplays.get(event),
+      });
+      const clear = (): void => { queuedEdits?.delete(target); };
+      void ensureLoaded().then(() => {
+        clear();
+        if (!disposed) target.dispatchEvent(replayEvent);
+      }, clear);
+      return;
+    }
+    wake();
+  };
+
   const replay = (event: Event): void => {
     if (!listening || hasTraversed(event, root)) return;
     const target = event.composedPath()[0] ?? event.target;
@@ -128,6 +158,9 @@ export function installInteractionHydration(
   installedBoundaries.set(root, { dispose, wake: ensureLoaded });
   for (let i = 0; i < WAKE_EVENTS.length; i++) {
     root.addEventListener(WAKE_EVENTS[i], wake, true);
+  }
+  for (let i = 0; i < EDIT_EVENTS.length; i++) {
+    root.addEventListener(EDIT_EVENTS[i], replayEdit, true);
   }
   root.addEventListener('click', replay, true);
   return dispose;

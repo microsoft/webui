@@ -201,9 +201,10 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
     'form.js', 'route-links.js', 'router-core.js',
   ]);
   for (const [encoding, bytes, limit] of [
-    // Lean pure-ESM default: excludes all CSS engines, static-host.ts, and render-completion.ts
-    // with zero bundler defines.
-    ['raw', core.initialBytes, 55_000], ['gzip', core.initialGzip, 20_000],
+    // Lean pure-ESM default (all 6 built-in template features including form
+    // preservation, zero bundler defines; excludes all CSS engines, static-host,
+    // and render-completion).
+    ['raw', core.initialBytes, 56_000], ['gzip', core.initialGzip, 20_000],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -211,7 +212,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   // Composing all three CSS engines + staticHosts + renderCompletion together stays bounded
   // and keeps the native CSS module import intact.
   for (const [encoding, bytes, limit] of [
-    ['raw', full.initialBytes, 89_350], ['gzip', full.initialGzip, 31_600],
+    ['raw', full.initialBytes, 90_000], ['gzip', full.initialGzip, 32_100],
   ] as const) {
     assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -361,7 +362,7 @@ test('early progressive HTML remains separate from network partial decoding and 
   assert.ok(progressive.initialBytes <= 32 * 1024, `early bootstrap: ${progressive.initialBytes} bytes`);
 });
 
-test('pure-ESM strategy subpaths and 5-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {
+test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {
   const [
     core,
     lightLink,
@@ -405,25 +406,26 @@ test('pure-ESM strategy subpaths and 5-bit __WEBUI_FEATURES__ tree-shake unused 
   assert.equal(core.totalText.includes('FinalizationRegistry'), false);
   assert.equal(withCompletion.totalText.includes('FinalizationRegistry'), true);
 
-  // Gap 3: 5-bit __WEBUI_FEATURES__=0 eliminates diff.js / template-conditions.js / template-content.js
+  // Gap 3: 6-bit __WEBUI_FEATURES__=0 eliminates diff.js / template-conditions.js / template-content.js / form-preservation.js
   excludes(islandLight.inputs, [
     'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
     'element/diff.js', 'static-host.js', 'template-conditions.js', 'render-completion.js',
+    'form-preservation.js',
   ]);
   assert.ok(bytesOf(islandLight, 'template-content.js') <= 600);
   excludes(islandNoCss.inputs, [
     'element/styles.js', 'element/style-common.js', 'element/style-catalog.js',
     'element/link-styles.js', 'element/light-link-styles.js', 'element/inline-styles.js',
     'element/module-styles.js', 'element/diff.js', 'static-host.js',
-    'template-conditions.js', 'render-completion.js',
+    'template-conditions.js', 'render-completion.js', 'form-preservation.js',
   ]);
 
-  // Tight gzip ceilings protecting the pure-ESM and 5-bit DCE reductions
+  // Tight gzip ceilings protecting the pure-ESM and 6-bit DCE reductions
   assert.ok(core.initialGzip <= 20_000, `bare buffered gzip ${core.initialGzip} > 20000`);
-  assert.ok(lightLink.initialGzip <= 23_500, `lightLink gzip ${lightLink.initialGzip} > 23500`);
-  assert.ok(shadowLink.initialGzip <= 28_000, `shadowLink gzip ${shadowLink.initialGzip} > 28000`);
+  assert.ok(lightLink.initialGzip <= 24_100, `lightLink gzip ${lightLink.initialGzip} > 24100`);
+  assert.ok(shadowLink.initialGzip <= 28_200, `shadowLink gzip ${shadowLink.initialGzip} > 28200`);
   assert.ok(styleOnly.initialGzip <= 24_000, `styleOnly gzip ${styleOnly.initialGzip} > 24000`);
-  assert.ok(moduleOnly.initialGzip <= 24_000, `moduleOnly gzip ${moduleOnly.initialGzip} > 24000`);
+  assert.ok(moduleOnly.initialGzip <= 24_200, `moduleOnly gzip ${moduleOnly.initialGzip} > 24200`);
   assert.ok(islandLight.initialGzip <= 17_800, `islandLight gzip ${islandLight.initialGzip} > 17800`);
   assert.ok(islandNoCss.initialGzip <= 13_800, `islandNoCss gzip ${islandNoCss.initialGzip} > 13800`);
 

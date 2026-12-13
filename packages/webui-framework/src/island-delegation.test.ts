@@ -345,3 +345,72 @@ test('installIslandDelegation wakes nested islands ancestor-first before replayi
     else Reflect.deleteProperty(globalThis, 'IntersectionObserver');
   }
 });
+
+test('installIslandDelegation wakes on input/change without cancelling native edits and replays once after hydration', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  try {
+    const doc = new FakeNode('#document');
+    const island = new FakeNode('search-form');
+    const input = new FakeNode('input');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const received: Array<{ type: string; replayed: boolean; composed: boolean }> = [];
+
+    const handle = installIslandDelegation(
+      {
+        'search-form': async () => {
+          await gate;
+          defined.set('search-form', class {} as unknown as CustomElementConstructor);
+          input.addEventListener('input', (e) => {
+            received.push({ type: e.type, replayed: isIslandReplay(e), composed: e.composed });
+          });
+          input.addEventListener('change', (e) => {
+            received.push({ type: e.type, replayed: isIslandReplay(e), composed: e.composed });
+          });
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+
+    // Multiple early keystrokes fire input events while the island is still loading.
+    for (let i = 0; i < 3; i++) {
+      const ev = new Event('input', { bubbles: true, cancelable: true, composed: true });
+      Object.defineProperty(ev, 'composedPath', { value: () => [input, island, doc] });
+      doc.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, false, 'input must never be cancelled');
+    }
+    const ch = new Event('change', { bubbles: true, cancelable: true });
+    Object.defineProperty(ch, 'composedPath', { value: () => [input, island, doc] });
+    doc.dispatchEvent(ch);
+    assert.equal(ch.defaultPrevented, false, 'change must never be cancelled');
+
+    assert.equal(received.length, 0, 'listeners attach only after island loads');
+    release();
+    await settle();
+    await settle();
+
+    assert.deepEqual(received, [
+      { type: 'input', replayed: true, composed: true },
+      { type: 'change', replayed: true, composed: false },
+    ]);
+    handle.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});

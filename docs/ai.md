@@ -1140,10 +1140,11 @@ entry, opting into only the capabilities your app uses:
 Streaming and visibility coordinators remain explicit opt-ins.
 
 On top of pure-ESM capability selection, `webui app build` automatically injects
-a compiler-derived 5-bit `__WEBUI_FEATURES__` template-engine bitmask (`FOR`,
-`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`) so Rolldown
+a compiler-derived 6-bit `__WEBUI_FEATURES__` template-engine bitmask (`FOR`,
+`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`) so Rolldown
 dead-code-eliminates unused `TemplateElement` subsystems (`element/diff.ts`, raw
-HTML patching, `$wire` cloning, streaming hooks, `<if>` conditions) with zero
+HTML patching, `$wire` cloning, streaming hooks, `<if>` conditions, pre-hydration
+form preservation) with zero
 application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
 `<route>`, lazy fragments, or `--emit-component-assets`, and owning no
 `<if>`/`<for>` structural blocks) also elide their root `TemplateMeta.h` static
@@ -1154,10 +1155,11 @@ styleless Light DOM SSR-only scriptless components omit their
 on `webui build`/`webui serve`; `webui app build` preserves them automatically
 when source calls `createElement`).
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
-from `@microsoft/webui-framework/island-delegation.js` (~1.7 KB gzip) defers
+from `@microsoft/webui-framework/island-delegation.js` (~1.8 KB gzip) defers
 loading and hydrating each island until first interaction (with ancestor-first
-nested hydration, click replay, and optional `visible`/`idle` triggers). Custom
-Vite/Rollup/Rolldown/esbuild builds get the same 5-bit template pruning via
+nested hydration, click and coalesced `input`/`change` replay, and optional
+`visible`/`idle` triggers). Custom
+Vite/Rollup/Rolldown/esbuild builds get the same 6-bit template pruning via
 `createRuntimeDefines(prepared)` from `@microsoft/webui/build.js` (or
 `@microsoft/webui/chunks.js`).
 

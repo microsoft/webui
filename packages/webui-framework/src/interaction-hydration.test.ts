@@ -333,3 +333,41 @@ test('a throwing error callback cannot block fallback replay', async () => {
     console.error = previousConsoleError;
   }
 });
+
+test('coalesces pre-hydration input and change edits without cancelling native behavior', async () => {
+  const root = new FakeElement();
+  const input = new FakeElement();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const received: Array<{ type: string; replayed: boolean }> = [];
+
+  install(root, async () => {
+    await gate;
+    input.addEventListener('input', (e) => {
+      received.push({ type: e.type, replayed: isInteractionReplay(e) });
+    });
+    input.addEventListener('change', (e) => {
+      received.push({ type: e.type, replayed: isInteractionReplay(e) });
+    });
+  });
+
+  for (let i = 0; i < 3; i++) {
+    const ev = new Event('input', { bubbles: true, cancelable: true, composed: true });
+    Object.defineProperty(ev, 'composedPath', { value: () => [input, root] });
+    root.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, false);
+  }
+  const ch = new Event('change', { bubbles: true, cancelable: true });
+  Object.defineProperty(ch, 'composedPath', { value: () => [input, root] });
+  root.dispatchEvent(ch);
+  assert.equal(ch.defaultPrevented, false);
+
+  release();
+  await settle();
+  await settle();
+
+  assert.deepEqual(received, [
+    { type: 'input', replayed: true },
+    { type: 'change', replayed: true },
+  ]);
+});

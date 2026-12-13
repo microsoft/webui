@@ -1,0 +1,339 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import {
+  enterFormHydration,
+  isUserEditedControl,
+  leaveFormHydration,
+  shouldPreserveFormEdit,
+} from './form-preservation.js';
+
+interface FakeInput {
+  localName: string;
+  type?: string;
+  name?: string;
+  form?: unknown;
+  isConnected: boolean;
+  value: string;
+  defaultValue: string;
+  checked?: boolean;
+  defaultChecked?: boolean;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+  selectionDirection: 'forward' | 'backward' | 'none' | null;
+  focusCalls: Array<FocusOptions | undefined>;
+  selectionCalls: Array<[number, number, string | undefined]>;
+  focus(options?: FocusOptions): void;
+  setSelectionRange(start: number, end: number, dir?: 'forward' | 'backward' | 'none'): void;
+  getRootNode?: () => unknown;
+}
+
+function makeInput(overrides: Partial<FakeInput> = {}): FakeInput {
+  const input: FakeInput = {
+    localName: 'input',
+    type: 'text',
+    isConnected: true,
+    value: 'hello world',
+    defaultValue: 'hello world',
+    selectionStart: 5,
+    selectionEnd: 5,
+    selectionDirection: 'none',
+    focusCalls: [],
+    selectionCalls: [],
+    focus(options?: FocusOptions) {
+      this.focusCalls.push(options);
+    },
+    setSelectionRange(start: number, end: number, dir?: 'forward' | 'backward' | 'none') {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+      this.selectionDirection = dir ?? 'none';
+      this.selectionCalls.push([start, end, dir]);
+    },
+    ...overrides,
+  };
+  return input;
+}
+
+test('enterFormHydration and leaveFormHydration restore disturbed selection and direction in Shadow DOM', () => {
+  const input = makeInput({
+    selectionStart: 2,
+    selectionEnd: 7,
+    selectionDirection: 'backward',
+  });
+  const shadowRoot = { activeElement: input } as unknown as ShadowRoot;
+  const host = { ownerDocument: { activeElement: null } } as unknown as HTMLElement;
+
+  const state = enterFormHydration(shadowRoot, host, true);
+  assert.ok(Array.isArray(state), 'focused selectable control allocates a snapshot tuple');
+
+  // Simulate hydration mutation jumping caret to end and blurring.
+  input.selectionStart = 11;
+  input.selectionEnd = 11;
+  input.selectionDirection = 'none';
+  (shadowRoot as unknown as { activeElement: unknown }).activeElement = null;
+
+  leaveFormHydration(shadowRoot, host, state, true);
+  assert.deepEqual(input.focusCalls, [{ preventScroll: true }]);
+  assert.deepEqual(input.selectionCalls, [[2, 7, 'backward']]);
+  assert.equal(input.selectionStart, 2);
+  assert.equal(input.selectionEnd, 7);
+  assert.equal(input.selectionDirection, 'backward');
+});
+
+test('leaveFormHydration skips setSelectionRange when selection is undisturbed', () => {
+  const textarea = makeInput({
+    localName: 'textarea',
+    selectionStart: 3,
+    selectionEnd: 3,
+    selectionDirection: 'forward',
+  });
+  const doc = { activeElement: textarea };
+  const host = {
+    ownerDocument: doc,
+    getRootNode: () => doc,
+    contains: (node: unknown) => node === textarea,
+  } as unknown as HTMLElement;
+
+  const state = enterFormHydration(host, host, true);
+  leaveFormHydration(host, host, state, true);
+  assert.deepEqual(textarea.focusCalls, []);
+  assert.deepEqual(textarea.selectionCalls, []);
+});
+
+test('enterFormHydration avoids allocation when unfocused or on non-selectable input types', () => {
+  const host = {
+    ownerDocument: { activeElement: null },
+    getRootNode: () => ({ activeElement: null }),
+    contains: () => false,
+  } as unknown as HTMLElement;
+
+  const unfocused = enterFormHydration(host, host, true);
+  assert.equal(unfocused, null);
+  leaveFormHydration(host, host, unfocused, true);
+
+  // Input type="email" / "number" / "checkbox" can return null or throw on selectionStart.
+  const checkbox = makeInput({
+    type: 'checkbox',
+    selectionStart: null,
+    selectionEnd: null,
+  });
+  const throwingEmail = makeInput({ type: 'email' });
+  Object.defineProperty(throwingEmail, 'selectionStart', {
+    get() {
+      throw new DOMException('Selection not supported', 'InvalidStateError');
+    },
+  });
+
+  for (const active of [checkbox, throwingEmail]) {
+    const root = { activeElement: active } as unknown as ShadowRoot;
+    const state = enterFormHydration(root, host, true);
+    assert.equal(state, null, 'non-selectable input must not throw or allocate snapshot');
+    leaveFormHydration(root, host, state, true);
+  }
+});
+
+test('enterFormHydration ignores focused inputs outside the Light DOM host', () => {
+  const outsideInput = makeInput({ selectionStart: 1, selectionEnd: 4 });
+  const doc = { activeElement: outsideInput };
+  const host = {
+    ownerDocument: doc,
+    getRootNode: () => doc,
+    contains: () => false,
+  } as unknown as HTMLElement;
+
+  const state = enterFormHydration(host, host, true);
+  assert.equal(state, null);
+  leaveFormHydration(host, host, state, true);
+});
+
+test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio, and single/multi select', () => {
+  // Text input & textarea
+  const dirtyText = makeInput({ value: 'typed', defaultValue: 'initial' }) as unknown as Element;
+  const cleanText = makeInput({ value: 'initial', defaultValue: 'initial' }) as unknown as Element;
+  assert.equal(isUserEditedControl(dirtyText, 'value', 'initial'), true);
+  assert.equal(isUserEditedControl(cleanText, 'value', 'updated'), false);
+  assert.equal(isUserEditedControl(dirtyText, 'class', 'x'), false);
+
+  const dirtyArea = makeInput({
+    localName: 'textarea',
+    value: 'draft note',
+    defaultValue: 'ssr note',
+  }) as unknown as Element;
+  assert.equal(isUserEditedControl(dirtyArea, 'value', 'ssr note'), true);
+
+  // Checkbox & client-only indeterminate
+  const dirtyBox = makeInput({
+    type: 'checkbox',
+    checked: true,
+    defaultChecked: false,
+  }) as unknown as Element;
+  assert.equal(isUserEditedControl(dirtyBox, 'checked', false), true);
+  assert.equal(isUserEditedControl(dirtyBox, 'indeterminate', true), false);
+
+  // 3-way radio group: user switched from free -> pro; setting team=true must not clobber pro.
+  const radioFree = makeInput({ type: 'radio', name: 'plan', checked: false, defaultChecked: true });
+  const radioPro = makeInput({ type: 'radio', name: 'plan', checked: true, defaultChecked: false });
+  const radioTeam = makeInput({ type: 'radio', name: 'plan', checked: false, defaultChecked: false });
+  const scope = { querySelectorAll: () => [radioFree, radioPro, radioTeam] };
+  radioFree.getRootNode = () => scope;
+  radioPro.getRootNode = () => scope;
+  radioTeam.getRootNode = () => scope;
+  assert.equal(isUserEditedControl(radioFree as unknown as Element, 'checked', true), true);
+  assert.equal(isUserEditedControl(radioPro as unknown as Element, 'checked', false), true);
+  assert.equal(isUserEditedControl(radioTeam as unknown as Element, 'checked', true), true);
+
+  // Single-select with explicit defaultSelected
+  const makeOption = (selected: boolean, defaultSelected: boolean, disabled = false) => ({
+    localName: 'option',
+    selected,
+    defaultSelected,
+    disabled,
+    closest: () => select,
+  });
+  let select: { multiple: boolean; size: number; options: ReturnType<typeof makeOption>[] };
+  const optA = makeOption(false, true);
+  const optB = makeOption(true, false);
+  const optC = makeOption(false, false);
+  select = { multiple: false, size: 0, options: [optA, optB, optC] };
+  assert.equal(isUserEditedControl(optA as unknown as Element, 'selected', true), true);
+  assert.equal(isUserEditedControl(optB as unknown as Element, 'selected', false), true);
+  assert.equal(isUserEditedControl(optC as unknown as Element, 'selected', true), true);
+
+  // Single-select with NO defaultSelected: first non-disabled option is browser default (untouched).
+  const implA = makeOption(true, false);
+  const implB = makeOption(false, false);
+  select = { multiple: false, size: 0, options: [implA, implB] };
+  assert.equal(isUserEditedControl(implA as unknown as Element, 'selected', false), false);
+  assert.equal(isUserEditedControl(implB as unknown as Element, 'selected', true), false);
+
+  // Multi-select checks each option independently.
+  const mulA = makeOption(true, true);
+  const mulB = makeOption(true, false);
+  select = { multiple: true, size: 4, options: [mulA, mulB] };
+  assert.equal(isUserEditedControl(mulA as unknown as Element, 'selected', false), false);
+  assert.equal(isUserEditedControl(mulB as unknown as Element, 'selected', false), true);
+});
+
+test('shouldPreserveFormEdit scopes preservation to the active initial-hydration host only', () => {
+  const hostA = { ownerDocument: { activeElement: null } } as unknown as HTMLElement;
+  const hostB = { ownerDocument: { activeElement: null } } as unknown as HTMLElement;
+  const dirtyInput = makeInput({ value: 'user', defaultValue: 'ssr' }) as unknown as Element;
+
+  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value', 'ssr'), false);
+
+  const state = enterFormHydration(hostA, hostA, true);
+  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value', 'ssr'), true);
+  assert.equal(shouldPreserveFormEdit(hostB, dirtyInput, 'value', 'ssr'), false);
+
+  leaveFormHydration(hostA, hostA, state, true);
+  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value', 'ssr'), false);
+});
+
+test('TemplateElement skips activeElement inspection entirely when TemplateMeta.fc is absent', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const savedHtml = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+
+  let activeElementReads = 0;
+  const mockDoc = {
+    readyState: 'complete',
+    getElementById: () => null,
+    querySelector: () => null,
+    get activeElement() {
+      activeElementReads++;
+      return null;
+    },
+    createTextNode: (data: string) => ({ nodeType: 3, data, parentNode: null, previousSibling: null, nextSibling: null }),
+  };
+
+  class FakeBase {
+    localName = 'non-form-card';
+    isConnected = true;
+    ownerDocument = mockDoc;
+    shadowRoot: ShadowRoot | null = null;
+    firstChild: Node | null = null;
+    lastChild: Node | null = null;
+    childNodes: Node[] = [];
+    getRootNode() { return mockDoc; }
+    contains() { return false; }
+    hasAttribute() { return false; }
+    getAttribute() { return null; }
+  }
+
+  Object.defineProperties(globalThis, {
+    HTMLElement: { configurable: true, value: FakeBase },
+    window: {
+      configurable: true,
+      value: Object.assign(new EventTarget(), {
+        __webui: {
+          state: { title: 'Hello' },
+          templates: {
+            'non-form-card': {
+              v: 8,
+              h: '<h1></h1>',
+              l: [3, 1],
+              p: ['title'],
+              tx: [[[1, 0], [0]]],
+              dp: { title: [0] },
+            },
+            'form-card': {
+              v: 8,
+              h: '<input>',
+              l: [3, 1],
+              fc: 1,
+            },
+          },
+        },
+      }),
+    },
+    document: { configurable: true, value: mockDoc },
+    customElements: {
+      configurable: true,
+      value: { get: () => undefined, define() {}, upgrade() {} },
+    },
+  });
+
+  try {
+    const { TemplateElement } = await import('./template-element.js');
+    const el = new TemplateElement() as unknown as FakeBase & { connectedCallback(): void };
+    const text = { nodeType: 3, data: 'Hello', parentNode: null as unknown, previousSibling: null, nextSibling: null };
+    const h1 = {
+      nodeType: 1,
+      localName: 'h1',
+      firstChild: text,
+      lastChild: text,
+      nextSibling: null,
+      previousSibling: null,
+      parentNode: el,
+      insertBefore(node: Node) { return node; },
+    };
+    text.parentNode = h1;
+    el.firstChild = h1 as unknown as Node;
+    el.lastChild = h1 as unknown as Node;
+    el.connectedCallback();
+
+    assert.equal(activeElementReads, 0, 'non-form template without fc must never read activeElement');
+
+    // Contrast: flagged form template (`fc: 1`) inspects activeElement once at SSR mount.
+    const formEl = new TemplateElement() as unknown as FakeBase & { connectedCallback(): void };
+    formEl.localName = 'form-card';
+    const inp = { nodeType: 1, localName: 'input', firstChild: null, lastChild: null, nextSibling: null, previousSibling: null, parentNode: formEl };
+    formEl.firstChild = inp as unknown as Node;
+    formEl.lastChild = inp as unknown as Node;
+    formEl.connectedCallback();
+    assert.equal(activeElementReads, 1, 'flagged form template inspects activeElement once');
+  } finally {
+    for (const [name, desc] of [
+      ['window', savedWindow],
+      ['document', savedDocument],
+      ['HTMLElement', savedHtml],
+      ['customElements', savedCustom],
+    ] as const) {
+      if (desc) Object.defineProperty(globalThis, name, desc);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+});

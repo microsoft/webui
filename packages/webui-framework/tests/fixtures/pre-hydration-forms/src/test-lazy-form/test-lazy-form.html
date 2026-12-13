@@ -1,0 +1,26 @@
+<template w-hydrate="lazy">
+  <label>Lazy query
+    <input id="lz-query" type="text" :value="{{query}}" @input="{onQueryInput(e)}">
+  </label>
+  <label>Lazy note
+    <textarea id="lz-note" :value="{{note}}" @input="{onNoteInput(e)}"></textarea>
+  </label>
+  <label>Lazy agree
+    <input id="lz-agree" type="checkbox" :checked="{{agree}}" @change="{onAgreeChange(e)}">
+  </label>
+  <fieldset>
+    <legend>Plan</legend>
+    <for each="p in plans">
+      <label>{{p}} <input type="radio" name="lazy-plan" value="{{p}}" :checked="{{plan == p}}" @change="{onPlanChange(e)}"></label>
+    </for>
+  </fieldset>
+  <label>Role
+    <select id="lz-role" aria-label="Role" @change="{onRoleChange(e)}">
+      <for each="r in roles">
+        <option value="{{r.value}}" :selected="{{role == r.value}}">{{r.label}}</option>
+      </for>
+    </select>
+  </label>
+  <output id="lz-status">{{status}}</output>
+  <button id="lz-apply" type="button" @click="{applyReactive()}">Apply reactive update</button>
+</template>

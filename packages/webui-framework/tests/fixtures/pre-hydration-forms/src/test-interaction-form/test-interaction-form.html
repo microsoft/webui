@@ -1,0 +1,11 @@
+<template w-hydrate="interaction">
+  <label>Interaction query
+    <input id="ix-query" type="text" :value="{{query}}" @input="{onQueryInput(e)}">
+  </label>
+  <label>Interaction note
+    <textarea id="ix-note" :value="{{note}}" @input="{onNoteInput(e)}"></textarea>
+  </label>
+  <output id="ix-mirror">{{query}}</output>
+  <output id="ix-note-mirror">{{note}}</output>
+  <button id="ix-reset" type="button" @click="{resetAll()}">Reset interaction</button>
+</template>

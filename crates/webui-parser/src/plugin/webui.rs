@@ -899,6 +899,9 @@ struct TemplateSectionMeta {
     refs: Vec<(String, usize)>,
     child_uses: Vec<ChildElementUse>,
     ssr_layout: SsrLayout,
+    /// True when this section (or a nested conditional/repeat block) contains
+    /// a live form control or a binding on a form-control property.
+    has_form_controls: bool,
 }
 
 /// Build-time record of a custom-element instantiation inside one template
@@ -2110,6 +2113,9 @@ fn emit_json_template_section(
     }
 
     ctx.deps.emit(out);
+    if meta.has_form_controls {
+        out.push_str(",\"fc\":1");
+    }
 }
 
 /// Compile a template body into a [`TemplateMeta`] struct.
@@ -2149,6 +2155,7 @@ fn compile_to_metadata_with_dom(
     let source = input.source;
     let mut root = compile_section(component, input, &mut blocks, MarkupNamespace::Html)?;
     blocks.resolve(component, source, &mut root)?;
+    propagate_form_controls(&mut root, &mut blocks.blocks);
     let has_any_virtual =
         !root.virtual_plans.is_empty() || blocks.blocks.iter().any(|b| !b.virtual_plans.is_empty());
     let root_ctx = InheritedVirtualContext {
@@ -2227,6 +2234,7 @@ fn compile_section<'a>(
         refs: Vec::new(),
         child_uses: Vec::new(),
         ssr_layout: SsrLayout::default(),
+        has_form_controls: false,
     };
 
     let bytes = input.as_bytes();
@@ -2234,6 +2242,7 @@ fn compile_section<'a>(
     let mut i = 0;
     let mut last_markup_end = 0;
     let mut namespaces = ForeignNamespaceStack::new(initial_namespace);
+    let mut template_depth = 0usize;
 
     while i < len {
         if !input.is_char_boundary(i) {
@@ -2354,6 +2363,7 @@ fn compile_section<'a>(
                     .get(2)
                     .is_some_and(u8::is_ascii_alphabetic)
                 {
+                    exit_template_depth(end_tag.name, &mut template_depth);
                     namespaces.exit_tag(end_tag.name);
                     meta.html.push_str(&remaining[..=end_tag.close]);
                     i += end_tag.close + 1;
@@ -2364,9 +2374,17 @@ fn compile_section<'a>(
 
             validate_noscript_namespace(component, &source, i, opening_tag, &namespaces)?;
             let tag_abs_start = source.range.start + i;
+            let binding_start = meta.attr_bindings.len();
             if let Some((tag_html, consumed)) =
                 parse_regular_tag(component, remaining, &mut meta, &source, tag_abs_start)?
             {
+                record_live_form_control(
+                    &mut meta,
+                    opening_tag,
+                    namespaces.is_html_context(),
+                    binding_start,
+                    &mut template_depth,
+                );
                 meta.html.push_str(&tag_html);
                 let end = advance_compiled_tag(
                     remaining,
@@ -2409,6 +2427,111 @@ fn compile_section<'a>(
         meta.html.truncate(meta.html.len() - trailing);
     }
     Ok(meta)
+}
+
+#[inline]
+fn is_live_form_control_tag(tag_name: &str) -> bool {
+    match tag_name.len() {
+        5 => tag_name.eq_ignore_ascii_case("input"),
+        6 => tag_name.eq_ignore_ascii_case("select") || tag_name.eq_ignore_ascii_case("option"),
+        8 => tag_name.eq_ignore_ascii_case("textarea"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_form_control_property(name: &str) -> bool {
+    match name.len() {
+        5 => name.eq_ignore_ascii_case("value"),
+        7 => name.eq_ignore_ascii_case("checked"),
+        8 => name.eq_ignore_ascii_case("selected"),
+        13 => name.eq_ignore_ascii_case("indeterminate"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn has_form_control_prop_binding(bindings: &[CompiledAttrBinding]) -> bool {
+    bindings.iter().any(|binding| match binding {
+        CompiledAttrBinding::NativeStringProp { name, .. }
+        | CompiledAttrBinding::NativeBoolProp { name, .. } => is_form_control_property(name),
+        CompiledAttrBinding::Complex { name, .. } => is_form_control_property(name),
+        CompiledAttrBinding::Simple { .. }
+        | CompiledAttrBinding::Boolean { .. }
+        | CompiledAttrBinding::Template { .. } => false,
+    })
+}
+
+#[inline]
+fn record_live_form_control(
+    meta: &mut TemplateSectionMeta,
+    opening_tag: Option<&crate::html_parser::Tag<'_>>,
+    in_html: bool,
+    binding_start: usize,
+    template_depth: &mut usize,
+) {
+    let Some(tag) = opening_tag else {
+        return;
+    };
+    if *template_depth == 0
+        && !meta.has_form_controls
+        && ((in_html && is_live_form_control_tag(tag.name))
+            || has_form_control_prop_binding(&meta.attr_bindings[binding_start..]))
+    {
+        meta.has_form_controls = true;
+    }
+    if !tag.self_closing && tag.name.eq_ignore_ascii_case("template") {
+        *template_depth += 1;
+    }
+}
+
+#[inline]
+fn exit_template_depth(tag_name: &str, template_depth: &mut usize) {
+    if *template_depth > 0 && tag_name.eq_ignore_ascii_case("template") {
+        *template_depth -= 1;
+    }
+}
+
+/// Propagate `has_form_controls` bottom-up through conditional and repeat
+/// blocks iteratively so enclosing component roots know at mount time whether
+/// any live descendant section may hold a focused or user-edited control.
+fn propagate_form_controls(root: &mut TemplateSectionMeta, blocks: &mut [TemplateSectionMeta]) {
+    if !blocks.iter().any(|block| block.has_form_controls) {
+        return;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..blocks.len() {
+            if blocks[i].has_form_controls {
+                continue;
+            }
+            let child_has_fc = blocks[i]
+                .conditionals
+                .iter()
+                .any(|&(_, idx)| blocks.get(idx).is_some_and(|b| b.has_form_controls))
+                || blocks[i].repeats.iter().any(|r| {
+                    blocks
+                        .get(r.block_index)
+                        .is_some_and(|b| b.has_form_controls)
+                });
+            if child_has_fc {
+                blocks[i].has_form_controls = true;
+                changed = true;
+            }
+        }
+    }
+    if !root.has_form_controls {
+        root.has_form_controls = root
+            .conditionals
+            .iter()
+            .any(|&(_, idx)| blocks.get(idx).is_some_and(|b| b.has_form_controls))
+            || root.repeats.iter().any(|r| {
+                blocks
+                    .get(r.block_index)
+                    .is_some_and(|b| b.has_form_controls)
+            });
+    }
 }
 
 #[inline]
@@ -7009,5 +7132,102 @@ mod tests {
     #[test]
     fn test_parse_event_handler_empty_value() {
         assert!(matches!(parse_event_handler("{}"), EventHandler::Empty));
+    }
+
+    #[test]
+    fn test_form_control_flag_omitted_for_non_form_templates() {
+        for html in [
+            r#"<div class="card"><h1>{{title}}</h1><button @click="{go()}">Go</button></div>"#,
+            r#"<ul><li value="{{idx}}">{{label}}</li></ul><progress value="{{pct}}"></progress>"#,
+            r#"<my-card :config="{{cfg}}" :title="{{title}}"></my-card>"#,
+            r#"<div><template><input type="text"></template></div>"#,
+            r#"<div><noscript><input type="text"></noscript><span>ok</span></div>"#,
+            r#"<svg><input /></svg>"#,
+        ] {
+            let result = generate_compiled_template("non-form", html);
+            assert!(
+                !result.contains(r#""fc":"#),
+                "unexpected fc flag for non-form template `{html}`: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_form_control_flag_emitted_for_live_controls_and_prop_bindings() {
+        for html in [
+            r#"<input type="text" value="{{q}}">"#,
+            r#"<INPUT type="checkbox" :checked="{{done}}">"#,
+            r#"<textarea>{{note}}</textarea>"#,
+            r#"<select><option value="a">A</option></select>"#,
+            r#"<option :selected="{{active}}">A</option>"#,
+            r#"<svg><foreignObject><input type="text"></foreignObject></svg>"#,
+            r#"<my-field :value="{{v}}"></my-field>"#,
+            r#"<my-check :checked="{{c}}"></my-check>"#,
+            r#"<my-check :indeterminate="{{m}}"></my-check>"#,
+            r#"<my-opt :selected="{{s}}"></my-opt>"#,
+        ] {
+            let result = generate_compiled_template("form-comp", html);
+            assert!(
+                result.contains(r#","fc":1"#),
+                "expected fc:1 for `{html}`: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_form_control_flag_propagates_from_nested_blocks_without_flagging_siblings() {
+        let result = generate_compiled_template(
+            "nested-form",
+            r#"<div><if condition="showForm"><input type="text" :value="{{q}}"></if><if condition="showBadge"><span>{{badge}}</span></if></div>"#,
+        );
+        let (root_part, blocks_part) = result.split_once(r#","b":["#).expect("blocks array");
+        assert!(
+            root_part.contains(r#","fc":1"#),
+            "root must carry propagated fc:1: {result}"
+        );
+        let (first_block, rest) = blocks_part.split_once("},{").expect("two sibling blocks");
+        let second_block = rest.split_once("],").map_or(rest, |(b, _)| b);
+        assert!(
+            first_block.contains(r#","fc":1"#),
+            "form block must carry fc:1: {first_block}"
+        );
+        assert!(
+            !second_block.contains(r#""fc":"#),
+            "non-form sibling block must omit fc: {second_block}"
+        );
+    }
+
+    #[test]
+    fn test_form_control_flag_propagates_through_repeats_and_lazy_regions() {
+        let payload = generate_compiled_template_with_root_source(
+            r#"<div><if lazy condition="open"><for each="item in items"><input type="checkbox" :checked="{{item.done}}"></for></if></div>"#,
+            "",
+            TemplatePayloadOptions {
+                owner: "lazy-form",
+                shadow_dom: true,
+                emit_static_host: false,
+                compile_hydration_reads: false,
+            },
+        )
+        .expect("lazy form compiles");
+
+        assert!(
+            payload.template_json.contains(r#","fc":1"#),
+            "owner root must propagate fc:1 from lazy region: {}",
+            payload.template_json
+        );
+        assert_eq!(payload.lazy_templates.len(), 1);
+        let lazy_json = &payload.lazy_templates[0].data.template_json;
+        let (lazy_root, lazy_blocks) = lazy_json
+            .split_once(r#","b":["#)
+            .expect("lazy repeat block");
+        assert!(
+            lazy_root.contains(r#","fc":1"#),
+            "lazy region root must carry fc:1: {lazy_json}"
+        );
+        assert!(
+            lazy_blocks.contains(r#","fc":1"#),
+            "repeat block inside lazy region must carry fc:1: {lazy_blocks}"
+        );
     }
 }

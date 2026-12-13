@@ -1,0 +1,101 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { observable, WebUIElement } from '../../../src/index.js';
+import { startRuntime } from '../../../src/runtime.js';
+import '../../../src/lazy-hydration-entry.js';
+import { installInteractionHydration } from '../../../src/interaction-hydration.js';
+
+export class TestStaticCard extends WebUIElement {
+  @observable title = '';
+  pings = 0;
+  ping(): void {
+    this.pings++;
+  }
+}
+
+export class TestInteractionForm extends WebUIElement {
+  @observable query = '';
+  @observable note = '';
+
+  onQueryInput(e: Event): void {
+    this.query = (e.currentTarget as HTMLInputElement).value;
+  }
+
+  onNoteInput(e: Event): void {
+    this.note = (e.currentTarget as HTMLTextAreaElement).value;
+  }
+
+  resetAll(): void {
+    this.query = 'Reset query';
+    this.note = 'Reset note';
+  }
+}
+
+export class TestLazyForm extends WebUIElement {
+  @observable query = '';
+  @observable note = '';
+  @observable agree = false;
+  @observable plans: string[] = [];
+  @observable plan = '';
+  @observable roles: Array<{ value: string; label: string }> = [];
+  @observable role = '';
+  @observable status = '';
+
+  onQueryInput(e: Event): void {
+    this.query = (e.currentTarget as HTMLInputElement).value;
+  }
+
+  onNoteInput(e: Event): void {
+    this.note = (e.currentTarget as HTMLTextAreaElement).value;
+  }
+
+  onAgreeChange(e: Event): void {
+    this.agree = (e.currentTarget as HTMLInputElement).checked;
+  }
+
+  onPlanChange(e: Event): void {
+    this.plan = (e.currentTarget as HTMLInputElement).value;
+  }
+
+  onRoleChange(e: Event): void {
+    this.role = (e.currentTarget as HTMLSelectElement).value;
+  }
+
+  applyReactive(): void {
+    this.query = 'Updated query';
+    this.note = 'Updated note';
+    this.agree = true;
+    this.plan = 'free';
+    this.role = 'viewer';
+    this.status = 'reactive-applied';
+  }
+}
+
+let releaseInteraction!: () => void;
+const interactionGate = new Promise<void>((resolve) => {
+  releaseInteraction = resolve;
+});
+
+declare global {
+  interface Window {
+    releaseFormInteraction(): void;
+  }
+}
+
+window.releaseFormInteraction = releaseInteraction;
+
+TestStaticCard.define('test-static-card');
+TestLazyForm.define('test-lazy-form');
+startRuntime();
+
+const ixRoot = document.getElementById('interaction-form');
+if (!ixRoot) throw new Error('interaction-form root is missing');
+
+installInteractionHydration({
+  root: ixRoot,
+  load: async () => {
+    await interactionGate;
+    TestInteractionForm.define('test-interaction-form');
+  },
+});

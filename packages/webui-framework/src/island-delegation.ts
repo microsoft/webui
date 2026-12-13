@@ -53,7 +53,7 @@ export interface IslandDelegationHandle {
   readonly wake: (tag: string) => Promise<void>;
 }
 
-const WAKE = ['pointerdown', 'focusin', 'keydown'] as const;
+const WAKE = ['pointerdown', 'focusin', 'keydown', 'input', 'change', 'click'] as const;
 const replayed = new WeakSet<Event>();
 // Maps an exclusions Set to ref-counts per tag; key '' === 1 marks a delegator-created Set.
 const exclCounts = new WeakMap<Set<string>, Map<string, number>>();
@@ -115,6 +115,7 @@ export function installIslandDelegation(
   let io: IntersectionObserver | undefined;
   let idleId: number | undefined;
   let idleTimer = false;
+  let edits: Map<EventTarget, number> | undefined;
   const events: readonly string[] = options.events?.length ? [...WAKE, ...options.events] : WAKE;
 
   const release = (tag: string): void => {
@@ -136,8 +137,7 @@ export function installIslandDelegation(
   const teardown = (): void => {
     if (listening) {
       listening = false;
-      for (const type of events) root.removeEventListener(type, onWake, true);
-      root.removeEventListener('click', onClick, true);
+      for (const type of events) root.removeEventListener(type, onEvent, true);
     }
     io?.disconnect();
     io = undefined;
@@ -185,29 +185,39 @@ export function installIslandDelegation(
     return tags.length ? [tags.reverse(), path[0] ?? event.target] : undefined;
   };
 
-  const onWake = (event: Event): void => {
-    const hit = listening ? matchChain(event) : undefined;
-    if (hit) void loadChain(hit[0]).catch(() => {});
-  };
-
-  const onClick = (event: Event): void => {
+  const onEvent = (event: Event): void => {
     if (!listening || replayed.has(event)) return;
     const hit = matchChain(event);
     if (!hit) return;
     const [tags, target] = hit;
-    const clone = target ? cloneClick(event, target) : null;
-    if (!target || !clone) {
-      void loadChain(tags).catch(() => {});
-      return;
+    const type = event.type;
+    if (target) {
+      if (type === 'click') {
+        const clone = cloneClick(event, target);
+        if (clone) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          const replay = (): void => { if (!disposed) target.dispatchEvent(clone); };
+          void loadChain(tags).then(replay, replay);
+          return;
+        }
+      } else {
+        const bit = type === 'input' ? 1 : type === 'change' ? 2 : 0;
+        const prev = bit ? (edits?.get(target) ?? 0) : 1;
+        if (bit && !(prev & bit)) {
+          (edits ??= new Map()).set(target, prev | bit);
+          const ev = new Event(type, { bubbles: true, composed: bit < 2 });
+          replayed.add(ev);
+          const clear = (): void => { edits!.delete(target); };
+          void loadChain(tags).then(() => { clear(); if (!disposed) target.dispatchEvent(ev); }, clear);
+          return;
+        }
+      }
     }
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    const replay = (): void => { if (!disposed) target.dispatchEvent(clone); };
-    void loadChain(tags).then(replay, replay);
+    void loadChain(tags).catch(() => {});
   };
 
-  for (const type of events) root.addEventListener(type, onWake, true);
-  root.addEventListener('click', onClick, true);
+  for (const type of events) root.addEventListener(type, onEvent, true);
 
   const visible = new Set<string>();
   const idle: string[] = [];

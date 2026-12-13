@@ -103,6 +103,9 @@ function isShadowIncludingDescendant(host: HTMLElement, candidate: Node): boolea
 export class WebUIFormElement extends WebUIElement {
   static formAssociated = true;
 
+  /** Always preserve pre-hydration edits and caret selection even on hand-authored unflagged templates. */
+  protected override readonly $fc = 1 as const;
+
   protected readonly internals: ElementInternals = this.attachInternals();
 
   /** Authored boolean `disabled` attribute/property. */

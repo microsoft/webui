@@ -241,6 +241,8 @@ export interface TemplateBlockMeta {
   eg?: CompiledEventGroupMeta[];
   /** Per-section static multi-root dependency map (direct slots + child-block descent mask). */
   dp?: CompiledDepMap;
+  /** Present (`1`) when this section or a nested block contains live form controls or form-control property bindings. */
+  fc?: 1;
 }
 
 export const TEMPLATE_META_VERSION = 8;

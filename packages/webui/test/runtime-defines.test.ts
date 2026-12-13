@@ -11,6 +11,7 @@ import {
   RUNTIME_FEATURE_CLIENT_MOUNT,
   RUNTIME_FEATURE_CONDITIONS,
   RUNTIME_FEATURE_FOR,
+  RUNTIME_FEATURE_FORMS,
   RUNTIME_FEATURE_RAW_HTML,
   RUNTIME_FEATURE_STREAMING,
 } from "@microsoft/webui/chunks.js";
@@ -26,6 +27,7 @@ test("RUNTIME_FEATURE_* constants match @microsoft/webui-framework/features.js b
   assert.equal(RUNTIME_FEATURE_CLIENT_MOUNT, frameworkFeatures.FEATURE_CLIENT_MOUNT);
   assert.equal(RUNTIME_FEATURE_STREAMING, frameworkFeatures.FEATURE_STREAMING);
   assert.equal(RUNTIME_FEATURE_CONDITIONS, frameworkFeatures.FEATURE_CONDITIONS);
+  assert.equal(RUNTIME_FEATURE_FORMS, frameworkFeatures.FEATURE_FORMS);
   assert.equal(RUNTIME_FEATURE_ALL, frameworkFeatures.FEATURE_ALL);
 });
 
@@ -56,6 +58,7 @@ test("createRuntimeDefines derives defines from PreparedBuild/metafile or standa
     clientMount: false,
     streaming: false,
     conditions: false,
+    forms: false,
   });
   assert.deepEqual(standalone, {
     __WEBUI_DEV__: "false",

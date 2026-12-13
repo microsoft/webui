@@ -148,6 +148,12 @@ import type {
 // to the diagnostic module. That module's runtime code is reached solely through
 // the dynamic `import()` in `$checkHydrationMismatch`, which is what lets a
 // production bundler drop it (see the `__WEBUI_DEV__` note below).
+import {
+  enterFormHydration,
+  leaveFormHydration,
+  shouldPreserveFormEdit,
+  type FormHydrationState,
+} from './form-preservation.js';
 import type { MismatchContext } from './hydration-mismatch.js';
 
 // ── Development build flag ──────────────────────────────────────
@@ -545,6 +551,8 @@ export class TemplateElement extends HTMLElement {
   private $deferredSSR = false;
   declare private $ad: boolean | undefined;
   declare private $ssr: boolean | undefined;
+  /** Opt-in class-level form-preservation marker (set on `WebUIFormElement`). */
+  protected declare readonly $fc: 1 | undefined;
   /** True once a repeat produced an SSR item scope whose collection state is
    *  absent on the client. Only these instances need the per-binding
    *  scope-known walk; authored components never set this. */
@@ -2136,6 +2144,13 @@ function mountTemplate(
   }
 
   let deferredHydrationFinish = false;
+  let formState: FormHydrationState | undefined;
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) &&
+    isSSR && (meta.fc === 1 || host['$fc'] === 1)
+  ) {
+    formState = enterFormHydration(root, host, !reconnecting);
+  }
   hydrationStart();
   try {
     if (!reconnecting) {
@@ -2176,6 +2191,10 @@ function mountTemplate(
       invalidateRawValues(host['$root']);
       host.$updateInstance(host['$root'], true);
     }
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && formState !== undefined) {
+      leaveFormHydration(root, host, formState, true);
+      formState = undefined;
+    }
 
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       if (hasVirtualPlans(meta) && !(host as { $virtualInstalled?: 1 }).$virtualInstalled) {
@@ -2190,6 +2209,9 @@ function mountTemplate(
     }
     if (!deferredHydrationFinish) finishHydration(host);
   } finally {
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && formState !== undefined) {
+      leaveFormHydration(root, host, formState);
+    }
     hydrationEnd();
   }
 }
@@ -2499,7 +2521,12 @@ function patchAttrAt(
   if (kind >= ATTR_KIND_PROP_STRING) {
     const next = isCond ? value : String(value ?? '');
     const target = el as unknown as Record<string, unknown>;
-    if (target[name] !== next) target[name] = next;
+    if (target[name] !== next && !(
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) &&
+      shouldPreserveFormEdit(host, el, name, next)
+    )) {
+      target[name] = next;
+    }
     return;
   }
   const text = isCond ? value ? '' : null : value == null ? null : String(value);

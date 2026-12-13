@@ -59,3 +59,40 @@ test('installIslandDelegation keeps zero elements upgraded on load and hydrates 
   expect(afterBeta.betaDefined).toBe(true);
   expect(afterBeta.exclusions).toBeUndefined();
 });
+
+test('installIslandDelegation preserves early typing, mid-text caret, and replays input after form island loads', async ({
+  page,
+}) => {
+  await page.goto('/island-delegation/form.html');
+  const query = page.locator('#df-query');
+  const mirror = page.locator('#df-mirror');
+
+  await expect(query).toHaveValue('Hello world');
+  expect(await page.evaluate(() => customElements.get('island-form') !== undefined)).toBe(false);
+
+  // Focus input, position caret in the middle, and type while dynamic import is still gated.
+  await query.focus();
+  await query.evaluate((el: HTMLInputElement) => el.setSelectionRange(5, 5));
+  await page.keyboard.type(' fast');
+  await expect(query).toHaveValue('Hello fast world');
+
+  // Release dynamic import and wait for hydration.
+  await page.evaluate(() => (window as unknown as { __releaseFormIsland(): void }).__releaseFormIsland());
+  await expect(page.locator('island-form')).toHaveJSProperty('$ready', true);
+
+  // Zero lost characters, exact mid-text caret preserved, and replayed input updated reactive mirror.
+  await expect(query).toHaveValue('Hello fast world');
+  await expect(mirror).toHaveText('Hello fast world');
+  expect(await query.evaluate((el: HTMLInputElement) => ({
+    start: el.selectionStart,
+    end: el.selectionEnd,
+    focused: document.activeElement === el,
+  }))).toEqual({ start: 10, end: 10, focused: true });
+
+  // Post-hydration reactive updates still work normally.
+  await page.locator('island-form').evaluate((el) => {
+    (el as unknown as { resetQuery(): void }).resetQuery();
+  });
+  await expect(query).toHaveValue('Cleared');
+  await expect(mirror).toHaveText('Cleared');
+});
