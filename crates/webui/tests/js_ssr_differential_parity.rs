@@ -22,19 +22,28 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::BuildHasher;
 use std::path::Path;
 use std::process::Command;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use webui::{build, BuildOptions, CssStrategy, DomStrategy, Plugin};
-use webui_codegen_js::{emit_from_protobuf, JsSsrOptions, JsSsrPlugin};
+use webui::{
+    build, emit_js_ssr_from_protobuf as emit_from_protobuf, BuildOptions, CssStrategy, DomStrategy,
+    JsSsrOptions, JsSsrPlugin, Plugin,
+};
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
     BoundaryInstanceId, BoundaryMode, Protocol, RenderOptions, ResponseWriter, SessionOptions,
     StreamingSession, WebUIHandler,
 };
+
+fn test_nonce(suffix: &str) -> String {
+    let rand = RandomState::new().hash_one(std::process::id());
+    format!("{rand:016x}{suffix}")
+}
 
 #[derive(Default)]
 struct StringWriter(String);
@@ -557,9 +566,10 @@ fn parity_css_strategies_light_shadow_dedup_bundle_and_asset_base() {
                 asset_base,
             },
         );
+        let nonce = test_nonce("-a&b");
         let opts_plain = RenderOptions::new("index.html", "/");
         let opts_nonce = RenderOptions::new("index.html", "/")
-            .with_nonce("n0nc3-a&b")
+            .with_nonce(&nonce)
             .with_head_inject("<meta name=\"x\" content=\"1\">")
             .with_body_inject("<div id=\"tail\"></div>");
 
@@ -576,7 +586,7 @@ fn parity_css_strategies_light_shadow_dedup_bundle_and_asset_base() {
                     "name": "nonce",
                     "state": state_with_base,
                     "options": {
-                        "nonce": "n0nc3-a&b",
+                        "nonce": nonce,
                         "headInject": "<meta name=\"x\" content=\"1\">",
                         "bodyInject": "<div id=\"tail\"></div>"
                     }
@@ -798,8 +808,9 @@ fn parity_streaming_boundaries_spans_updates_and_nonces() {
     let patch_state = json!({ "heroTitle": "Patched Hero" });
 
     // Run Rust StreamingSession step-by-step.
+    let stream_nonce = test_nonce("-str");
     let mut sess_opts = SessionOptions::new("index.html", "/");
-    sess_opts.nonce = Some("str-nonce-1".to_owned());
+    sess_opts.nonce = Some(stream_nonce.clone());
     sess_opts.head_inject = Some("<meta name=\"s\" content=\"1\">".to_owned());
     sess_opts.body_inject = Some("<!--end-->".to_owned());
 
@@ -842,7 +853,7 @@ fn parity_streaming_boundaries_spans_updates_and_nonces() {
             "kind": "stream",
             "name": "streaming-full",
             "options": {
-                "nonce": "str-nonce-1",
+                "nonce": stream_nonce,
                 "headInject": "<meta name=\"s\" content=\"1\">",
                 "bodyInject": "<!--end-->"
             },
