@@ -289,6 +289,7 @@ impl<'a> AnalyzedProtocol<'a> {
 }
 
 fn validate_protocol(protocol: &WebUIProtocol) -> Result<(), CodegenError> {
+    protocol.validate()?;
     validate_supported_features(protocol)?;
     for (tag, component) in &protocol.components {
         if !component.template_json.is_empty() {
@@ -446,18 +447,22 @@ fn build_style_resource_index<'a>(protocol: &'a WebUIProtocol) -> BTreeMap<&'a s
     map
 }
 
+fn path_mentions_length(path: &str) -> bool {
+    path.split('.').any(|seg| seg == "length")
+}
+
 fn scan_condition_features(condition: &ConditionExpr, flags: &mut FeatureFlags) {
     let mut stack = vec![condition];
     while let Some(node) = stack.pop() {
         match node.expr.as_ref() {
             Some(condition_expr::Expr::Predicate(pred)) => {
                 flags.has_predicates = true;
-                if pred.left.ends_with(".length") || pred.right.ends_with(".length") {
+                if path_mentions_length(&pred.left) || path_mentions_length(&pred.right) {
                     flags.has_string_length = true;
                 }
             }
             Some(condition_expr::Expr::Identifier(id)) => {
-                if id.value.ends_with(".length") {
+                if path_mentions_length(&id.value) {
                     flags.has_string_length = true;
                 }
             }
@@ -494,12 +499,25 @@ fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
                 Some(Fragment::Route(_)) => flags.has_routes = true,
-                Some(Fragment::Boundary(_)) => flags.has_boundaries = true,
+                Some(Fragment::Boundary(b)) => {
+                    flags.has_boundaries = true;
+                    if let Some(raw_key) = b.key.as_deref() {
+                        let key_path = raw_key
+                            .trim()
+                            .strip_prefix("{{")
+                            .and_then(|s| s.strip_suffix("}}"))
+                            .unwrap_or(raw_key)
+                            .trim();
+                        if path_mentions_length(key_path) {
+                            flags.has_string_length = true;
+                        }
+                    }
+                }
                 Some(Fragment::ForLoop(for_loop)) => {
                     if for_loop.virtual_config.is_some() {
                         flags.has_virtual = true;
                     }
-                    if for_loop.collection.ends_with(".length") {
+                    if path_mentions_length(&for_loop.collection) {
                         flags.has_string_length = true;
                     }
                 }
@@ -515,11 +533,11 @@ fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
                     if let Some(cond) = attr.condition_tree.as_ref() {
                         scan_condition_features(cond, &mut flags);
                     }
-                    if !attr.raw_value && !attr.complex && attr.template.is_empty() {
-                        if attr.name == "value" {
+                    if !attr.raw_value && attr.template.is_empty() {
+                        if !attr.complex && attr.name == "value" {
                             flags.has_value_attr = true;
                         }
-                        if attr.value.ends_with(".length") {
+                        if path_mentions_length(&attr.value) {
                             flags.has_string_length = true;
                         }
                     }
@@ -528,7 +546,7 @@ fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
                     if sig.raw && !sig.raw_text_context {
                         flags.has_raw_bindings = true;
                     }
-                    if sig.value.ends_with(".length") {
+                    if path_mentions_length(&sig.value) {
                         flags.has_string_length = true;
                     }
                 }
@@ -788,6 +806,11 @@ fn compute_inline_fragments<'a>(
             || protocol.components.contains_key(id)
             || protocol.client_fragments.contains_key(id)
             || list.contains_boundary
+            || fragment_list_has_routes(&list.fragments)
+            || list
+                .fragments
+                .iter()
+                .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::Outlet(_))))
         {
             non_inlinable.insert(id.as_str());
         }

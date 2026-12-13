@@ -9,8 +9,8 @@
 //! - Missing predicate operands cause the entire enclosing condition evaluation
 //!   to resolve to `false` (even under `!` or `||` when reached), matching
 //!   `Err(ExpressionError::MissingValue(_)) => Ok(false)`.
-//! - Lexical scope lookup order: innermost visible loop var -> component locals
-//!   (respecting `_ABS` shadowing sentinel) -> outer visible loop vars -> global state.
+//! - Lexical scope lookup order: visible loop vars (innermost to outermost) ->
+//!   component locals (respecting `_ABS` shadowing sentinel) -> global state.
 
 use std::fmt::Write as _;
 
@@ -219,7 +219,8 @@ fn emit_local_then_global(first: &str, rest: &[&str]) -> String {
 }
 
 fn emit_general_lookup(first: &str, rest: &[&str], scope: &LexicalScope<'_>) -> String {
-    // Check if an outer inline loop matches `first`.
+    // Visible loop bindings always shadow component locals of the same name
+    // (native loop entry removes the shadowed local for the loop's lifetime).
     if scope.dynamic_loop_var.is_none() {
         if let Some((_, val_var, _)) = scope
             .inline_loops
@@ -227,19 +228,16 @@ fn emit_general_lookup(first: &str, rest: &[&str], scope: &LexicalScope<'_>) -> 
             .rev()
             .find(|(name, _, _)| *name == first)
         {
-            let mut out = String::with_capacity(96);
-            out.push_str("_rlo(");
-            if scope.has_locals {
-                out.push_str("loc");
-            } else {
-                out.push_str("null");
+            if rest.is_empty() {
+                return val_var.clone();
             }
-            out.push(',');
+            let mut out = String::with_capacity(64);
+            out.push_str("_gl(");
             out.push_str(val_var);
-            out.push_str(",s,");
-            push_js_string(&mut out, first);
             out.push(',');
             push_key_array(&mut out, rest);
+            out.push_str(",s,");
+            push_js_string(&mut out, first);
             out.push(')');
             return out;
         }

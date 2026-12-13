@@ -92,19 +92,37 @@ function _strRecordTag() {}
 export function streamResponse(options) {
   const entryId = (options && options.entry) || _DEF_ENTRY;
   if (!_FNS[entryId]) throw new Error("Missing fragment: " + entryId);
-  let started = false, done = false;
+  let started = false, done = false, failed = false;
   return {
     start(state) {
+      if (failed) throw new Error("the session is poisoned by a previous failure");
       if (started) throw new Error("the streaming response has already started");
       started = true;
-      const html = _renderInternal(state, options, true);
-      done = true;
-      return { bytes: _enc(html), done: true };
+      try {
+        const html = _renderInternal(state, options, true);
+        done = true;
+        return { bytes: _enc(html), done: true };
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
     },
-    resume() { throw new Error("resume called out of order: there is no pending boundary occurrence"); },
-    resumeCurrent() { throw new Error("resumeCurrent called out of order: there is no pending boundary occurrence"); },
-    advance() { throw new Error(done ? "the streaming response has already completed" : "advance called out of order"); },
-    update() { throw new Error("update called outside active streaming response"); },
+    resume() {
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      throw new Error("resume called out of order: there is no pending boundary occurrence");
+    },
+    resumeCurrent() {
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      throw new Error("resumeCurrent called out of order: there is no pending boundary occurrence");
+    },
+    advance() {
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      throw new Error(done ? "the streaming response has already completed" : "advance called out of order");
+    },
+    update() {
+      if (failed) throw new Error("the session is poisoned by a previous failure");
+      throw new Error("update called outside active streaming response");
+    },
   };
 }
 "#,
@@ -1442,18 +1460,25 @@ function* _strRenderOutlet(ctx) {
 function _cloneJson(root) {{
   if (root === null || typeof root !== "object") return root;
   const out = Array.isArray(root) ? new Array(root.length) : {{}};
-  const stack = [{{ src: root, dst: out }}];
+  const anc = new Set();
+  const stack = [{{ src: root, dst: out, exit: false }}];
   while (stack.length > 0) {{
-    const frame = stack.pop(), src = frame.src, dst = frame.dst;
+    const frame = stack.pop();
+    if (frame.exit) {{ anc.delete(frame.src); continue; }}
+    const src = frame.src, dst = frame.dst;
+    if (anc.has(src)) throw new TypeError("Converting circular structure to JSON");
+    anc.add(src);
+    stack.push({{ src, dst: null, exit: true }});
     if (Array.isArray(src)) {{
       for (let i = 0; i < src.length; i++) {{
         const v = src[i];
         if (v === null || typeof v !== "object") {{
           dst[i] = v === undefined ? null : v;
         }} else {{
+          if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
           const c = Array.isArray(v) ? new Array(v.length) : {{}};
           dst[i] = c;
-          stack.push({{ src: v, dst: c }});
+          stack.push({{ src: v, dst: c, exit: false }});
         }}
       }}
     }} else {{
@@ -1464,9 +1489,10 @@ function _cloneJson(root) {{
         if (v === null || typeof v !== "object") {{
           _setOwn(dst, k, v);
         }} else {{
+          if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
           const c = Array.isArray(v) ? new Array(v.length) : {{}};
           _setOwn(dst, k, c);
-          stack.push({{ src: v, dst: c }});
+          stack.push({{ src: v, dst: c, exit: false }});
         }}
       }}
     }}
@@ -1589,6 +1615,9 @@ export function streamResponse(options) {{
         if (!st.headMarker) throw new Error("streaming protocol is missing the required `head_start` signal before `terminal`");
         if (!st.bodyEnded) throw new Error("streaming render ended before `body_end`; no terminal boundary record was emitted");
         done = true;
+        gen = null;
+        ctx.s = null;
+        ctx._so = false;
         return {{ bytes, done: true }};
       }}
       if (res.value.type === "boundary") {{
@@ -1598,6 +1627,9 @@ export function streamResponse(options) {{
       return {{ bytes, done: false }};
     }} catch (err) {{
       failed = true;
+      gen = null;
+      ctx.s = null;
+      ctx._so = false;
       ctx.out = "";
       throw err;
     }}
@@ -1614,10 +1646,11 @@ export function streamResponse(options) {{
       const parsed = _parseState(state);
       const owned = (typeof state === "string" || state instanceof Uint8Array) ? parsed : _cloneJson(parsed);
       const inj = _resolveInject(owned);
+      const ab = _effBase(inj);
       ctx.s = owned;
       ctx._so = _isObj(ctx.s);
       ctx.inj = inj;
-      ctx.ab = _effBase(inj);
+      ctx.ab = ab;
       started = true;
       const entryGen = _SFNS[entryId];
       gen = entryGen ? entryGen(ctx, null, null) : (function*() {{ ctx.out += _FNS[entryId](ctx, ctx.s, ctx._so, null, null); }})();
@@ -1631,11 +1664,12 @@ export function streamResponse(options) {{
       if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
       const parsed = _parseState(state);
       const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array));
+      const inj = _resolveInject(ov.state);
+      const ab = _effBase(inj);
       ctx.s = ov.state;
       ctx._so = _isObj(ctx.s);
-      const inj = _resolveInject(ctx.s);
       ctx.inj = inj;
-      ctx.ab = _effBase(inj);
+      ctx.ab = ab;
       if (ov.changed) st.stateRev++;
       const p = st.pending;
       st.pending = null;

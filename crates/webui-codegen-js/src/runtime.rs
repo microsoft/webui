@@ -404,23 +404,13 @@ function _rlp(loc, s, k, rest) {
   }
   return _gp2(s, k, rest);
 }
-function _rlo(loc, loopVal, s, k, rest) {
-  if (loc !== null && _h(loc, k)) {
-    const v = loc[k];
-    if (v === _ABS) return undefined;
-    if (rest === null) return v;
-    const r = _gp(v, rest);
-    return r !== undefined ? r : _gp2(s, k, rest);
-  }
-  if (rest === null) return loopVal;
-  const r = _gp(loopVal, rest);
-  return r !== undefined ? r : _gp2(s, k, rest);
-}
 function _res(loc, lp, s, first, rest) {
-  if (lp !== null && lp.n === first) {
-    if (rest === null) return lp.v;
-    const r = _gp(lp.v, rest);
-    return r !== undefined ? r : _gp2(s, first, rest);
+  for (let cur = lp; cur !== null; cur = cur.p) {
+    if (cur.n === first) {
+      if (rest === null) return cur.v;
+      const r = _gp(cur.v, rest);
+      return r !== undefined ? r : _gp2(s, first, rest);
+    }
   }
   if (loc !== null && _h(loc, first)) {
     const v = loc[first];
@@ -428,13 +418,6 @@ function _res(loc, lp, s, first, rest) {
     if (rest === null) return v;
     const r = _gp(v, rest);
     return r !== undefined ? r : _gp2(s, first, rest);
-  }
-  for (let cur = lp; cur !== null; cur = cur.p) {
-    if (cur.n === first) {
-      if (rest === null) return cur.v;
-      const r = _gp(cur.v, rest);
-      return r !== undefined ? r : _gp2(s, first, rest);
-    }
   }
   return _gp2(s, first, rest);
 }
@@ -487,17 +470,44 @@ function _eq(a, b) {
   }
   return true;
 }
+function _parseF64(s) {
+  const n = s.length;
+  if (n === 0) throw new Error("Evaluation error: Cannot convert string to number: " + s);
+  let i = 0, neg = false;
+  const c0 = s.charCodeAt(0);
+  if (c0 === 43) i = 1;
+  else if (c0 === 45) { neg = true; i = 1; }
+  if (i >= n) throw new Error("Evaluation error: Cannot convert string to number: " + s);
+  const c1 = s.charCodeAt(i);
+  if ((c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122)) {
+    const low = s.slice(i).toLowerCase();
+    if (low === "inf" || low === "infinity") return neg ? -Infinity : Infinity;
+    if (low === "nan") return NaN;
+    throw new Error("Evaluation error: Cannot convert string to number: " + s);
+  }
+  let digits = 0;
+  while (i < n && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) { digits++; i++; }
+  if (i < n && s.charCodeAt(i) === 46) {
+    i++;
+    while (i < n && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) { digits++; i++; }
+  }
+  if (digits === 0) throw new Error("Evaluation error: Cannot convert string to number: " + s);
+  if (i < n && (s.charCodeAt(i) === 101 || s.charCodeAt(i) === 69)) {
+    i++;
+    if (i < n && (s.charCodeAt(i) === 43 || s.charCodeAt(i) === 45)) i++;
+    let ed = 0;
+    while (i < n && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) { ed++; i++; }
+    if (ed === 0) throw new Error("Evaluation error: Cannot convert string to number: " + s);
+  }
+  if (i !== n) throw new Error("Evaluation error: Cannot convert string to number: " + s);
+  return Number(s);
+}
 function _num(v) {
   const t = typeof v;
   if (t === "number") return v;
   if (t === "bigint") return Number(v);
   if (t === "boolean") return v ? 1 : 0;
-  if (t === "string") {
-    if (v.length === 0 || v.trim() !== v) throw new Error("Evaluation error: Cannot convert string to number: " + v);
-    const n = Number(v);
-    if (Number.isNaN(n)) throw new Error("Evaluation error: Cannot convert string to number: " + v);
-    return n;
-  }
+  if (t === "string") return _parseF64(v);
   throw new Error("Evaluation error: Cannot convert to number");
 }
 function _cmp(l, op, r) {
@@ -960,7 +970,7 @@ function _chainEntryJson(e) {
   const pkeys = Object.keys(e.params);
   if (pkeys.length > 0) {
     pkeys.sort();
-    const po = {};
+    const po = Object.create(null);
     for (let i = 0; i < pkeys.length; i++) po[pkeys[i]] = e.params[pkeys[i]];
     o.params = po;
   }
@@ -1049,7 +1059,10 @@ function _shapeReads(val, initReads, includeLazy, compactLen) {
     }
     kept.push(item);
   }
-  if (full) return _json(val);
+  if (full) {
+    const j = _json(val);
+    return j === undefined ? "null" : j;
+  }
   if (_isObj(val)) {
     const byKey = Object.create(null);
     for (let i = 0; i < kept.length; i++) {
@@ -1063,12 +1076,12 @@ function _shapeReads(val, initReads, includeLazy, compactLen) {
     let out = "{", first = true;
     for (let i = 0; i < ks.length; i++) {
       const k = ks[i];
-      if (!_h(val, k)) continue;
+      if (!_h(val, k) || val[k] === undefined) continue;
       if (!first) out += ",";
       first = false;
       out += JSON.stringify(k) + ":" + _shapeReads(val[k], byKey[k], includeLazy, compactLen);
     }
-    if (first && truthy && Object.keys(val).length > 0) {
+    if (first && truthy && Object.keys(val).some((k) => val[k] !== undefined)) {
       out += '"":null';
     }
     return out + "}";
@@ -1095,7 +1108,8 @@ function _shapeReads(val, initReads, includeLazy, compactLen) {
         continue;
       }
       const merged = !slotReads ? each : (each.length === 0 ? slotReads : each.concat(slotReads));
-      out += _shapeReads(val[i], merged, includeLazy, compactLen);
+      const el = val[i] === undefined ? null : val[i];
+      out += _shapeReads(el, merged, includeLazy, compactLen);
     }
     return out + "]";
   }
@@ -1106,7 +1120,11 @@ function _shapeReads(val, initReads, includeLazy, compactLen) {
     }
     return JSON.stringify(val);
   }
-  return truthy ? _json(val) : "null";
+  if (truthy && val !== undefined) {
+    const j = _json(val);
+    return j === undefined ? "null" : j;
+  }
+  return "null";
 }
 "#,
     );

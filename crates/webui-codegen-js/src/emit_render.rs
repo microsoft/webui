@@ -422,6 +422,9 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
 fn emit_route_render_helpers(out: &mut String, _analyzed: &AnalyzedProtocol<'_>) {
     out.push_str(
         r#"function _renderGeneratedComponent(ctx, s, _so, tag, allowBufferedStyleSource) {
+  if (ctx.zstr) {
+    throw new Error("component host has no boundary or generated component span that can activate it: " + tag);
+  }
   const c = _COMP[tag];
   if (ctx.str !== null) {
     _strConsumeGenRoot(ctx.str, tag);
@@ -1359,19 +1362,23 @@ impl RenderEmitter<'_> {
             self.out.push_str(", routed: [] });\n");
         }
 
-        let sbss_var = if suppress_bss {
+        let sbss_vars = if suppress_bss {
             self.chunks.flush(self.out);
-            let var = format!("_sb{}", self.next_id());
+            let bss_var = format!("_sb{}", self.next_id());
+            let sss_var = format!("_ss{}", self.next_id());
             push_indent(self.out, self.chunks.indent);
-            let _ = writeln!(self.out, "const {var} = ctx.bss; ctx.bss = false;");
-            Some(var)
+            let _ = writeln!(
+                self.out,
+                "const {bss_var} = ctx.bss; ctx.bss = false; const {sss_var} = ctx.str !== null ? ctx.str.styleSrcScope : false; if ({sss_var}) ctx.str.styleSrcScope = false;"
+            );
+            Some((bss_var, sss_var))
         } else {
             None
         };
 
         let props_expr = inline_props_var.unwrap_or("(ctx.col ? (ctx.col = false, ctx.ca) : null)");
 
-        if owns_css_tree || sbss_var.is_some() {
+        if owns_css_tree || sbss_vars.is_some() {
             push_indent(self.out, self.chunks.indent);
             let _ = writeln!(
                 self.out,
@@ -1384,10 +1391,13 @@ impl RenderEmitter<'_> {
             );
         }
 
-        if let Some(var) = sbss_var {
+        if let Some((bss_var, sss_var)) = sbss_vars {
             self.chunks.flush(self.out);
             push_indent(self.out, self.chunks.indent);
-            let _ = writeln!(self.out, "ctx.bss = {var};");
+            let _ = writeln!(
+                self.out,
+                "if ({sss_var}) ctx.str.styleSrcScope = true; ctx.bss = {bss_var};"
+            );
         }
         if owns_css_tree {
             self.chunks.flush(self.out);
@@ -1595,6 +1605,11 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     html = fn(ctx, s, _so, null, null);
   }
   if (zstr) {
+    for (let i = 0; i < ctx.rc.length; i++) {
+      if (ctx.rc[i] !== 0) {
+        throw new Error("component host has no boundary or generated component span that can activate it");
+      }
+    }
     if (!ctx.zhead) throw new Error("streaming protocol is missing the required `head_start` signal before `terminal`");
     if (!ctx.zbody) throw new Error("streaming render ended before `body_end`; no terminal boundary record was emitted");
   }

@@ -353,4 +353,25 @@ mod tests {
         let err = emit(&proto, &JsSsrOptions::default()).unwrap_err();
         assert!(matches!(err, CodegenError::UnsupportedFeature(_)));
     }
+
+    #[test]
+    fn emit_validates_protocol_invariants_directly() {
+        let bad_css = WebUIProtocol {
+            css_strategy: 99,
+            ..Default::default()
+        };
+        let err = emit(&bad_css, &JsSsrOptions::default()).unwrap_err();
+        assert!(matches!(err, CodegenError::Protocol(_)));
+
+        let mut bad_ref = WebUIProtocol::default();
+        bad_ref.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("missing-comp")],
+                contains_boundary: false,
+            },
+        );
+        let err = emit(&bad_ref, &JsSsrOptions::default()).unwrap_err();
+        assert!(matches!(err, CodegenError::Protocol(_)));
+    }
 }

@@ -2503,3 +2503,389 @@ fn parity_guard_only_hydration_reads_never_elect_keys() {
         }
     }
 }
+
+#[test]
+fn parity_routes_inside_single_use_if_and_proto_route_param() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>IfRoute</title></head><body>
+  <if condition="showRoute"><route path="/items/:__proto__" component="proto-item" exact></route></if>
+</body></html>"#,
+        ),
+        (
+            "proto-item.html",
+            r#"<template><section>{{title}}</section></template>"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let state = json!({ "showRoute": true, "title": "ProtoParam" });
+    let path = "/items/val123";
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", path));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(
+            &serde_json::to_string(&state).unwrap(),
+            "index.html",
+            path,
+            "",
+        )
+        .unwrap();
+    assert!(rust_partial.contains("\"__proto__\":\"val123\""));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "if-route-render", "state": state, "options": { "requestPath": path } },
+            { "kind": "partial", "name": "if-route-partial", "state": state, "entry": "index.html", "requestPath": path, "inventory": "" }
+        ]),
+    );
+    assert_route_html_parity(
+        "single-use if route + __proto__ param render",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_json_parity(
+        "single-use if route + __proto__ param partial",
+        res[1]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+}
+
+#[test]
+fn parity_nested_loop_shadows_same_named_component_prop() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>LoopShadow</title></head><body>
+  <grid-view :row="{{propRow}}"></grid-view>
+</body></html>"#,
+        ),
+        (
+            "grid-view.html",
+            r#"<template><div><for each="row in rows"><for each="cell in row.cells"><span>{{row.name}}:{{cell}}</span></for></for></div></template>"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let state = json!({
+        "propRow": { "name": "WRONG_PROP" },
+        "rows": [
+            { "cells": ["a", "b"], "name": "R1" },
+            { "cells": ["c"], "name": "R2" }
+        ]
+    });
+
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    assert!(rust_html.contains("R1:a"));
+    assert!(rust_html.contains("R2:c"));
+    assert!(!rust_html.contains("WRONG_PROP"));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{ "kind": "render", "name": "nested-loop-shadow", "state": state }]),
+    );
+    assert_html_eq(
+        "nested loop shadows same-named component prop",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+}
+
+#[test]
+fn parity_string_length_in_complex_prop_and_boundary_key() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Len</title></head><body>
+  <boundary name="k" key="{{label.length}}"><len-badge :n="{{label.length}}"></len-badge></boundary>
+</body></html>"#,
+        ),
+        ("len-badge.html", r#"<template><em>{{n}}</em></template>"#),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    // "🚀é" is 6 UTF-8 bytes (vs 3 UTF-16 code units).
+    let state = json!({ "label": "\u{1F680}\u{00E9}" });
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    assert!(rust_html.contains("<em>6</em>"));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "complex-prop-len", "state": state },
+            {
+                "kind": "stream",
+                "name": "boundary-key-len",
+                "options": {},
+                "ops": [{ "op": "start", "state": state }]
+            }
+        ]),
+    );
+    assert_html_eq(
+        "complex prop non-ASCII UTF-8 length",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_eq!(res[1]["steps"][0]["boundary"]["key"].as_u64(), Some(6));
+}
+
+#[test]
+fn parity_rust_f64_numeric_string_predicate_grammar() {
+    let files = [(
+        "index.html",
+        r#"<!DOCTYPE html><html><head><title>Num</title></head><body>
+  <if condition="a > 0"><span id="a">A</span></if>
+  <if condition="b > 10"><span id="b">B</span></if>
+  <if condition="c < 0"><span id="c">C</span></if>
+</body></html>"#,
+    )];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let ok_state = json!({ "a": "NaN", "b": "Infinity", "c": "-inf" });
+    let rust_html = fx.rust_render(&ok_state, &RenderOptions::new("index.html", "/"));
+    assert!(!rust_html.contains("id=\"a\""));
+    assert!(rust_html.contains("id=\"b\""));
+    assert!(rust_html.contains("id=\"c\""));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{ "kind": "render", "name": "nan-inf", "state": ok_state }]),
+    );
+    assert_html_eq(
+        "Rust f64 NaN/Infinity/-inf comparison parity",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+
+    // Hex string "0x10" must be rejected just like Rust's str::parse::<f64>().
+    let hex_state = json!({ "a": "0x10", "b": "20", "c": "-1" });
+    let mut w = StringWriter::default();
+    assert!(fx
+        .handler()
+        .render(
+            &fx.protocol,
+            &hex_state,
+            &RenderOptions::new("index.html", "/"),
+            &mut w
+        )
+        .is_err());
+
+    let probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+let threw = false;
+try { mod.render({ a: "0x10", b: "20", c: "-1" }); } catch { threw = true; }
+if (!threw) process.exit(1);
+"#;
+    let out = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(probe)
+        .arg(&fx.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out.status.success(),
+        "JS SSR must reject 0x10 numeric string like Rust: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn parity_live_undefined_narrow_event_read_and_streaming_guards() {
+    // 1. Live JS `undefined` inside a narrow hydration read must emit valid JSON (no `undefined`).
+    let files_narrow = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Undef</title></head><body><u-card></u-card></body></html>"#,
+        ),
+        (
+            "u-card.html",
+            r#"<template shadowrootmode="open"><button @click="{pick(profile.id, rows.0.id)}">Go</button></template>"#,
+        ),
+        (
+            "u-card.ts",
+            r#"import { WebUIElement } from "@microsoft/webui-framework";
+export class UCard extends WebUIElement { pick(_a: unknown, _b: unknown) {} }
+customElements.define("u-card", UCard);"#,
+        ),
+    ];
+    let fx_narrow = CompiledFixture::build(
+        &files_narrow,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let narrow_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const live = { profile: { id: undefined }, rows: [undefined, { id: "ok" }] };
+const html = mod.render(live);
+const m = html.match(/id="webui-data">([\s\S]*?)<\/script>/);
+if (!m) throw new Error("missing webui-data");
+const boot = JSON.parse(m[1]);
+if (JSON.stringify(boot.state) !== '{"profile":{},"rows":[null,null]}') {
+  throw new Error("unexpected shaped state: " + JSON.stringify(boot.state));
+}
+const partial = JSON.parse(mod.renderPartial(live, "index.html", "/", ""));
+if (JSON.stringify(partial.state) !== '{"profile":{},"rows":[null,null]}') {
+  throw new Error("unexpected partial state: " + JSON.stringify(partial.state));
+}
+"#;
+    let out1 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(narrow_probe)
+        .arg(&fx_narrow.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out1.status.success(),
+        "undefined narrow read probe failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. Zero-boundary protocol with a routed component host must reject streamResponse().start().
+    let files_zstr = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Plain</title></head><body><route path="/" component="plain-page"></route></body></html>"#,
+        ),
+        ("plain-page.html", r#"<template><p>plain</p></template>"#),
+    ];
+    let fx_zstr = CompiledFixture::build(
+        &files_zstr,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let zstr_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const s = mod.streamResponse({ requestPath: "/" });
+let errMsg = "";
+try { s.start({}); } catch (e) { errMsg = String(e.message || e); }
+if (!errMsg.includes("component host has no boundary or generated component span")) {
+  throw new Error("expected uncheckpointed host rejection, got: " + errMsg);
+}
+"#;
+    let out2 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(zstr_probe)
+        .arg(&fx_zstr.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out2.status.success(),
+        "zero-boundary rejection probe failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. Cyclic object rejected in start(), DAG allowed, and failed resume() does not corrupt ctx.s.
+    let files_stream = [(
+        "index.html",
+        r#"<!DOCTYPE html><html><head><title>S</title></head><body>
+  <boundary name="b0"><p>{{a.x}}|{{b.x}}</p></boundary>
+</body></html>"#,
+    )];
+    let fx_stream = CompiledFixture::build(
+        &files_stream,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let stream_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+// Cyclic live state must throw TypeError (not hang).
+const cyc = {};
+cyc.self = cyc;
+let cycErr = null;
+try { mod.streamResponse().start(cyc); } catch (e) { cycErr = e; }
+if (!(cycErr instanceof TypeError)) throw new Error("expected TypeError on cyclic state");
+
+// Shared DAG references must succeed, and invalid resume($webui.assetBase: 42) must leave ctx.s intact.
+const shared = { x: "good" };
+const sess = mod.streamResponse();
+const s0 = sess.start({ a: shared, b: shared });
+let badResume = false;
+try { sess.resume(s0.boundary.instanceId, { a: { x: "POISON" }, $webui: { assetBase: 42 } }); }
+catch { badResume = true; }
+if (!badResume) throw new Error("expected invalid $webui.assetBase resume to throw");
+const s1 = sess.resumeCurrent(s0.boundary.instanceId, "final");
+const html1 = Buffer.from(s1.bytes).toString("utf8");
+if (!html1.includes("good|good") || html1.includes("POISON")) {
+  throw new Error("failed resume corrupted retained state: " + html1);
+}
+const s2 = sess.advance();
+if (!s2.done) throw new Error("expected done");
+"#;
+    let out3 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(stream_probe)
+        .arg(&fx_stream.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out3.status.success(),
+        "streaming cycle/atomic-resume probe failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+}
