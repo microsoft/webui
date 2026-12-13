@@ -1955,6 +1955,60 @@ describe('streaming coordinator pipeline', () => {
     }
   });
 
+  test('nonempty queued componentStyles survive terminal for a late style installer', async () => {
+    const savedStyles = streamingHooks.styles;
+    const previousBridge = styleCatalogContract.styleCatalogBridge;
+    streamingHooks.styles = undefined;
+    styleCatalogContract.pendingCatalogStyles.delete(document);
+    styleCatalogContract.installStyleCatalogBridge(undefined as never, document);
+    const panel = element('late-link-card', { hook() {} });
+    predefine('late-link-card');
+    const nonEmptyCatalog = {
+      version: 1,
+      strategy: 'link',
+      resources: { 'late-link-card': { kind: 'link', href: '/late-link-card.css' } },
+      closures: { 'late-link-card': ['late-link-card'] },
+    };
+    const emptyCatalog = { version: 1, strategy: 'link', resources: {}, closures: {} };
+    try {
+      enqueue(buildBoundary(0, 0, [panel], {
+        inventory: '01',
+        componentStyles: nonEmptyCatalog,
+      }).sentinel);
+      enqueue(buildBoundary(1, 0, [], {
+        componentStyles: emptyCatalog,
+      }).sentinel);
+      enqueue(buildMarkerless(2, 1, {}).sentinel);
+      await flush();
+
+      assert.equal(__isHaltedForTests(), false);
+      assert.equal(__getLifecycleStateForTests().completed, true);
+      assert.equal(webuiGlobal().inventory, '01');
+
+      const queued = styleCatalogContract.pendingCatalogStyles.get(document);
+      assert.equal(queued?.length, 1, 'terminal must retain nonempty queued catalogs and filter empty deltas');
+      assert.deepEqual(queued?.[0], nonEmptyCatalog);
+
+      const registered: unknown[] = [];
+      styleCatalogContract.installStyleCatalogBridge([
+        (v) => v as never,
+        () => {},
+        () => {},
+        (v) => {
+          registered.push(v);
+          return v as never;
+        },
+        () => false,
+      ], document);
+      assert.equal(styleCatalogContract.pendingCatalogStyles.has(document), false);
+      assert.deepEqual(registered, [nonEmptyCatalog]);
+    } finally {
+      styleCatalogContract.pendingCatalogStyles.delete(document);
+      styleCatalogContract.installStyleCatalogBridge(previousBridge as never, document);
+      streamingHooks.styles = savedStyles;
+    }
+  });
+
   test('every commit is marked in the performance timeline without a listener', async () => {
     // No debug flag: marks must not be gated on it, because a consumer that
     // loads after hydration cannot have registered a listener in time.
@@ -3310,7 +3364,14 @@ describe('streaming coordinator pipeline', () => {
       }
 
       configureDpuFallback(null, false);
-      await new Promise((r) => setTimeout(r, 40));
+      const deadline = Date.now() + 2000;
+      while (
+        !__getLifecycleStateForTests().completed &&
+        !__isHaltedForTests() &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
       await flush();
 
       assert.equal(__isHaltedForTests(), false, `sliced replay must not falsely truncate: ${messages.join('; ')}`);

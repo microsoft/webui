@@ -223,7 +223,6 @@ export function sortInitialUpgradedQueue(): void {
 function fail(reason: string): void {
   halted = true;
   clearDpuFallback();
-  if (typeof document !== 'undefined') pendingCatalogStyles.delete(document);
   committedBoundaries.fill(0);
   console.error(`[WebUI] streaming hydration halted: ${reason}.`);
   // Abort before balancing waiters so malformed streams never dispatch the
@@ -284,7 +283,6 @@ function processSentinel(sentinel: Element): void {
       terminalCommitted = true;
       pendingTerminalSequence = sequence;
       clearRangeState();
-      if (typeof document !== 'undefined') pendingCatalogStyles.delete(document);
       clearUpdatableBoundaries(true);
       return scheduleTerminalValidation();
     }

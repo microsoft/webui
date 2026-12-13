@@ -118,6 +118,40 @@ const BENCH_STEP_MS = Object.freeze({
   burst: 0,
 });
 
+const gates = new Map();
+
+function waitGate(gateId, res) {
+  let entry = gates.get(gateId);
+  if (entry?.released) {
+    entry.resolve?.();
+    gates.delete(gateId);
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      gates.delete(gateId);
+      resolve();
+    };
+    const timer = setTimeout(finish, 15_000);
+    timer.unref?.();
+    entry = { released: false, resolve: finish };
+    gates.set(gateId, entry);
+    res.on('close', finish);
+  });
+}
+
+function releaseGate(gateId) {
+  const entry = gates.get(gateId);
+  if (entry?.resolve) {
+    entry.resolve();
+  } else {
+    const timer = setTimeout(() => gates.delete(gateId), 15_000);
+    timer.unref?.();
+    gates.set(gateId, { released: true, resolve: () => clearTimeout(timer) });
+  }
+}
+
 function sleep(ms) {
   return ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -131,6 +165,7 @@ function writeChunk(res, bytes) {
 }
 
 async function streamInteractive(url, res) {
+  const gateId = url.searchParams.get('gate');
   const { delays, updateDelay } = selectPreset(
     INTERACTIVE_PACES,
     url.searchParams.get('pace'),
@@ -201,9 +236,13 @@ async function streamInteractive(url, res) {
 
   let heroId = null;
   await Promise.all(
-    deferred.map(async (b) => {
+    deferred.map(async (b, idx) => {
       const cfg = payloads[b.name];
-      await sleep(cfg.delay);
+      if (gateId && idx === 0) {
+        await waitGate(gateId, res);
+      } else {
+        await sleep(gateId ? (deferred.length - 1 - idx) * 10 : cfg.delay);
+      }
       if (res.destroyed) return;
       const patch = session.resume(b.instanceId, cfg.state, cfg.mode);
       writeChunk(res, patch.bytes);
@@ -213,7 +252,7 @@ async function streamInteractive(url, res) {
 
   // Push a live reactive state update to the updatable Slot 0 without re-hydrating.
   if (heroId !== null && !res.destroyed) {
-    await sleep(updateDelay);
+    await sleep(gateId ? 20 : updateDelay);
     if (!res.destroyed) {
       writeChunk(
         res,
@@ -233,6 +272,7 @@ async function streamInteractive(url, res) {
 }
 
 async function streamPureHtml(url, res) {
+  const gateId = url.searchParams.get('gate');
   const delays = selectPreset(PURE_HTML_PACES, url.searchParams.get('pace'), 'default');
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
@@ -253,7 +293,11 @@ async function streamPureHtml(url, res) {
 
   await Promise.all(
     deferred.map(async (b, idx) => {
-      await sleep(delays[idx]);
+      if (gateId && idx === 0) {
+        await waitGate(gateId, res);
+      } else {
+        await sleep(gateId ? (deferred.length - 1 - idx) * 10 : delays[idx]);
+      }
       if (res.destroyed) return;
       const patch = session.resume(
         b.instanceId,
@@ -333,6 +377,13 @@ function serveStatic(pathname, res) {
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
   if (req.method === 'GET' && url.pathname === '/health') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/release') {
+    const id = url.searchParams.get('id');
+    if (id) releaseGate(id);
     res.writeHead(204);
     res.end();
     return;

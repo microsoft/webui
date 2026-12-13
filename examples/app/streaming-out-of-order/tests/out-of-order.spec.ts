@@ -114,25 +114,28 @@ async function countLeftoverScaffolding(page: Page): Promise<{
   });
 }
 
-test('interactive hybrid out-of-order streaming hydrates fast slots before slow slots arrive', async ({ page, browserName }) => {
+test('interactive hybrid out-of-order streaming hydrates fast slots before slow slots arrive', async ({ page, request, browserName }) => {
   const errors: string[] = [];
   page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
   page.on('pageerror', (err) => errors.push(err.message));
   const js = trackJsResponses(page);
-  await page.goto('/?pace=test', { waitUntil: 'commit' });
+  const gateId = `interactive-${browserName}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    await page.goto(`/?pace=test&gate=${encodeURIComponent(gateId)}`, { waitUntil: 'commit' });
 
-  // Slot 3 (fastest) must appear and become interactive WHILE Slot 0 is still showing its fallback.
-  await expect(page.getByTestId('metric-card-3')).toBeVisible({ timeout: 5_000 });
-  await expect(page.getByTestId('fallback-0')).toBeVisible();
-  await page.waitForFunction(
-    () => !!customElements.get('metric-card') && performance.getEntriesByName('webui:boundary:3').length === 1,
-  );
-  await expect(page.getByTestId('fallback-0')).toBeVisible();
+    // Slot 3 (fastest) must appear and become interactive WHILE Slot 0 is deterministically held on its fallback.
+    await expect(page.getByTestId('metric-card-3')).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByTestId('fallback-0')).toBeVisible();
+    await page.waitForFunction(
+      () => !!customElements.get('metric-card') && performance.getEntriesByName('webui:boundary:3').length === 1,
+    );
+    await expect(page.getByTestId('fallback-0')).toBeVisible();
 
-  await page.getByTestId('ack-btn-3').click();
-  await expect(page.getByTestId('ack-btn-3')).toHaveText('Acknowledge (1)');
-
-  // Wait for the stream to finish and verify final DOM order, scriptless slot, and live push.
+    await page.getByTestId('ack-btn-3').click();
+    await expect(page.getByTestId('ack-btn-3')).toHaveText('Acknowledge (1)');
+  } finally {
+    await request.post(`/release?id=${encodeURIComponent(gateId)}`).catch(() => {});
+  }
   await page.waitForFunction(() => performance.getEntriesByName('webui:streaming:terminal').length === 1);
   expect(errors).toEqual([]);
   await expect(page.getByTestId('fallback-0')).toHaveCount(0);
@@ -182,15 +185,18 @@ test('interactive hybrid out-of-order streaming hydrates fast slots before slow 
   }
 });
 
-test('zero-JS pure-HTML out-of-order streaming downloads 0 B JS on Chromium and ~1.5 KB brotli on Firefox', async ({ page, browserName }) => {
+test('zero-JS pure-HTML out-of-order streaming downloads 0 B JS on Chromium and ~1.5 KB brotli on Firefox', async ({ page, request, browserName }) => {
   const js = trackJsResponses(page);
-  await page.goto('/pure-html?pace=test', { waitUntil: 'commit' });
+  const gateId = `pure-${browserName}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    await page.goto(`/pure-html?pace=test&gate=${encodeURIComponent(gateId)}`, { waitUntil: 'commit' });
 
-  // Fast slot 3 arrives while slow slot 0 is still showing its fallback.
-  await expect(page.getByTestId('pure-card-3')).toBeVisible({ timeout: 5_000 });
-  await expect(page.getByTestId('pure-fallback-0')).toBeVisible();
-
-  // All 4 slots eventually resolve into DOM order [0, 1, 2, 3].
+    // Fast slot 3 arrives while slow slot 0 is deterministically held on its fallback.
+    await expect(page.getByTestId('pure-card-3')).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByTestId('pure-fallback-0')).toBeVisible();
+  } finally {
+    await request.post(`/release?id=${encodeURIComponent(gateId)}`).catch(() => {});
+  }
   await expect(page.getByTestId('pure-card-0')).toBeVisible({ timeout: 5_000 });
   await expect(page.getByTestId('pure-card-1')).toBeVisible();
   await expect(page.getByTestId('pure-card-2')).toBeVisible();
