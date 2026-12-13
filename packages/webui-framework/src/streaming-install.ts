@@ -26,19 +26,21 @@ function watchNonDpuPatches(): void {
   let obs: MutationObserver | null = null;
   let onBody = false;
   const stop = (): void => { obs?.disconnect(); obs = null; };
+  const observe = (t: Node): void => {
+    (obs ??= new MutationObserver(check)).disconnect();
+    obs.observe(t, { childList: true });
+  };
+  const sel = 'template[for^="wb"]';
   const check = (recs?: MutationRecord[]): void => {
     const b = document.body;
     if (!b) return;
     let hit = false;
     if (onBody) {
       for (const r of recs ?? obs?.takeRecords() ?? []) {
-        for (const n of r.addedNodes) {
-          if ((n as Element).tagName === 'TEMPLATE' && (n as Element).getAttribute('for')?.startsWith('wb')) hit = true;
-        }
+        for (const n of r.addedNodes) if ((n as Element).matches?.(sel)) hit = true;
       }
-    } else if ((onBody = true), !(hit = !!b.querySelector('template[for^="wb"]'))) {
-      (obs ??= new MutationObserver(check)).disconnect();
-      obs.observe(b, { childList: true });
+    } else if ((onBody = true), !(hit = !!b.querySelector(sel))) {
+      observe(b);
     }
     if (!hit) return;
     stop();
@@ -49,7 +51,7 @@ function watchNonDpuPatches(): void {
     );
   };
   check();
-  if (!onBody && document.documentElement) (obs = new MutationObserver(check)).observe(document.documentElement, { childList: true });
+  if (!onBody && document.documentElement) observe(document.documentElement);
   if (obs) configureDpuFallback([stop, check]);
 }
 
@@ -70,8 +72,7 @@ export function installStreamingCoordinator(): void {
   if (
     typeof HTMLTemplateElement < 'u' &&
     !('htmlFor' in HTMLTemplateElement.prototype) &&
-    typeof MutationObserver < 'u' &&
-    typeof document < 'u'
+    typeof MutationObserver < 'u'
   ) {
     watchNonDpuPatches();
   }

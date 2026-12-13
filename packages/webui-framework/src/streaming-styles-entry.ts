@@ -28,9 +28,8 @@ function resolveInlineStyles(
   const root = range?.start?.parentNode;
   const end = range?.end ?? null;
   if (root) {
-    let visited = 0;
     for (
-      let node: Node | null = range!.start!.nextSibling;
+      let visited = 0, node: Node | null = range!.start!.nextSibling;
       pending > 0 && node && node !== end;
       node = nextWithinRoot(node, root)
     ) {

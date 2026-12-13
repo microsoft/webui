@@ -81,11 +81,6 @@ function retainsBoundaryUpdates(el: Element, outcome: number): boolean {
     );
 }
 
-interface PendingTagWaiter {
-  readonly generation: number;
-  readonly roots: Set<Element>;
-}
-
 /**
  * Everything one deferred root must replay when it finally activates.
  *
@@ -98,7 +93,7 @@ interface PendingRootRecord {
   readonly bypass: SpanBypass | undefined;
 }
 
-const pendingTagWaiters = new Map<string, PendingTagWaiter>();
+const pendingTagWaiters = new Map<string, Set<Element>>();
 const pendingBarrierRoots = new Set<Element>();
 let pendingUndefinedRoots = 0;
 let activationGeneration = 0;
@@ -113,7 +108,7 @@ let failureHandler: ((reason: string) => void) | null = null;
  */
 let invalidActivationOutcome: unknown;
 
-let pendingRootRecords: WeakMap<Element, PendingRootRecord> | undefined;
+const pendingRootRecords = new WeakMap<Element, PendingRootRecord>();
 registerStreamingRootResume(resumeRetainedElement);
 
 /** One boundary-owned shallow patch shared by every deferred root. */
@@ -193,11 +188,10 @@ function activateMarkedElement(
   const tag = tagOf(el);
   if (!tag.includes('-')) return ELEMENT_IGNORED;
 
-  if (pendingRootRecords?.has(el)) {
-    if (customElements.get(tag)) {
-      return pendingBarrierRoots.has(el) ? activatePendingBarrierRoot(el) : ELEMENT_DEFERRED;
-    }
-  } else if (customElements.get(tag)) {
+  const defined = customElements.get(tag);
+  if (pendingRootRecords.has(el)) {
+    if (defined) return pendingBarrierRoots.has(el) ? activatePendingBarrierRoot(el) : ELEMENT_DEFERRED;
+  } else if (defined) {
     const outcome = invokeActivationHook(el, state, bypass);
     if (outcome !== ACTIVATION_ANCESTOR_BARRIER) return outcome;
     if (pendingBarrierRoots.size >= MAX_PENDING_BARRIER_ROOTS) return ELEMENT_BARRIER_LIMIT_FAILURE;
@@ -208,10 +202,9 @@ function activateMarkedElement(
     if (pendingUndefinedRoots >= MAX_PENDING_UNDEFINED_ROOTS) return ELEMENT_LIMIT_FAILURE;
     stashPendingRecord(el, state, updates, bypass);
   }
-  let waiter = pendingTagWaiters.get(tag);
-  if (!waiter) {
-    waiter = { generation: activationGeneration, roots: new Set() };
-    pendingTagWaiters.set(tag, waiter);
+  let roots = pendingTagWaiters.get(tag);
+  if (!roots) {
+    pendingTagWaiters.set(tag, (roots = new Set()));
     markLateActivationPending();
     const generation = activationGeneration;
     customElements.whenDefined(tag).then(() => onTagDefined(tag, generation));
@@ -223,15 +216,15 @@ function activateMarkedElement(
       });
     }
   }
-  if (!waiter.roots.has(el)) {
-    waiter.roots.add(el);
+  if (!roots.has(el)) {
+    roots.add(el);
     pendingUndefinedRoots++;
   }
   return ELEMENT_DEFERRED;
 }
 
 function resumeRetainedElement(el: Element): boolean {
-  if (!pendingRootRecords?.has(el)) return false;
+  if (!pendingRootRecords.has(el)) return false;
   const tag = tagOf(el);
   if (pendingBarrierRoots.has(el)) {
     try {
@@ -245,10 +238,8 @@ function resumeRetainedElement(el: Element): boolean {
       reportActivationFailure(tag, error);
     }
   } else {
-    const waiter = pendingTagWaiters.get(tag);
-    if (waiter?.generation === activationGeneration && waiter.roots.has(el)) {
-      activatePendingRoot(tag, waiter, el);
-    }
+    const roots = pendingTagWaiters.get(tag);
+    if (roots?.has(el)) activatePendingRoot(tag, roots, el);
   }
   return true;
 }
@@ -285,10 +276,10 @@ function resumeRetainedRoot(
 
 function onTagDefined(tag: string, generation: number): void {
   if (generation !== activationGeneration) return;
-  const waiter = pendingTagWaiters.get(tag);
-  if (!waiter || waiter.generation !== generation) return;
+  const roots = pendingTagWaiters.get(tag);
+  if (!roots) return;
 
-  for (const el of waiter.roots) {
+  for (const el of roots) {
     if (!el.isConnected) {
       try {
         customElements.upgrade(el);
@@ -299,33 +290,32 @@ function onTagDefined(tag: string, generation: number): void {
         return fail(`detached <${tag}> missing activation hook`);
       }
     }
-    activatePendingRoot(tag, waiter, el);
+    activatePendingRoot(tag, roots, el);
   }
 }
 
 function activatePendingRoot(
   tag: string,
-  waiter: PendingTagWaiter,
+  roots: Set<Element>,
   el: Element,
 ): void {
-  if (!waiter.roots.delete(el)) return;
+  if (!roots.delete(el)) return;
   pendingUndefinedRoots--;
   const record = takePendingRecord(el);
   const updates = releaseUpdates(record);
   try {
     const outcome = resumeRetainedRoot(el, record, updates);
-    const err = outcomeFailure(tag, outcome);
+    const err = outcomeFailure(
+      tag,
+      outcome === ACTIVATION_ANCESTOR_BARRIER && pendingBarrierRoots.size > MAX_PENDING_BARRIER_ROOTS
+        ? ELEMENT_BARRIER_LIMIT_FAILURE
+        : outcome,
+    );
     if (err) {
       abandonDeferredTree(el);
       return fail(err);
     }
-    if (outcome === ACTIVATION_ANCESTOR_BARRIER) {
-      if (pendingBarrierRoots.size > MAX_PENDING_BARRIER_ROOTS) {
-        abandonDeferredTree(el);
-        fail(outcomeFailure(tag, ELEMENT_BARRIER_LIMIT_FAILURE)!);
-      }
-      return;
-    }
+    if (outcome === ACTIVATION_ANCESTOR_BARRIER) return;
     const failure = activateDeferredTree(
       firstNodeWithin(el),
       el,
@@ -340,7 +330,7 @@ function activatePendingRoot(
     reportActivationFailure(tag, error);
   } finally {
     if (updates?.pendingRoots === 0) updates.patch = undefined;
-    if (waiter.roots.size === 0 && pendingTagWaiters.get(tag) === waiter) {
+    if (roots.size === 0 && pendingTagWaiters.get(tag) === roots) {
       pendingTagWaiters.delete(tag);
       settleLateActivation();
     }
@@ -457,13 +447,12 @@ export function abandonPendingWaiters(): void {
   };
   for (const el of pendingBarrierRoots) clear(el);
   pendingBarrierRoots.clear();
-  for (const waiter of pendingTagWaiters.values()) {
-    for (const el of waiter.roots) clear(el);
+  for (const roots of pendingTagWaiters.values()) {
+    for (const el of roots) clear(el);
     settleLateActivation();
   }
   pendingTagWaiters.clear();
   pendingUndefinedRoots = 0;
-  pendingRootRecords = undefined;
 }
 
 function stashPendingRecord(
@@ -472,16 +461,13 @@ function stashPendingRecord(
   updates: PendingBoundaryUpdates | undefined,
   bypass: SpanBypass | undefined,
 ): void {
-  (pendingRootRecords ??= new WeakMap()).set(el, { state, updates, bypass });
+  pendingRootRecords.set(el, { state, updates, bypass });
   if (updates) updates.pendingRoots++;
 }
 
 function takePendingRecord(el: Element): PendingRootRecord | undefined {
-  const record = pendingRootRecords?.get(el);
-  pendingRootRecords?.delete(el);
-  if (pendingUndefinedRoots === 0 && pendingBarrierRoots.size === 0) {
-    pendingRootRecords = undefined;
-  }
+  const record = pendingRootRecords.get(el);
+  pendingRootRecords.delete(el);
   return record;
 }
 
@@ -542,5 +528,5 @@ export function pendingBarrierRootCountForTests(): number {
 }
 
 export function elementHasPendingStateForTests(el: Element): boolean {
-  return pendingRootRecords?.has(el) ?? false;
+  return pendingRootRecords.has(el);
 }

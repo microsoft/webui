@@ -5,7 +5,6 @@ import {
   BOUNDARY_SCRIPT_ATTR,
   BOUNDARY_START_PREFIX,
   firstNodeWithin,
-  isRangeEndMarker,
   MAX_MARKER_SCAN_NODES,
   nextAfterSubtreeWithin,
   nextWithinRoot,
@@ -111,9 +110,8 @@ function abandonWalk(
       next = nextWithinRoot(node, root);
       if (stripScaffold && node.nodeType === 8) {
         const data = (node as Comment).data;
-        if (data.startsWith(BOUNDARY_START_PREFIX) || data.startsWith(SPAN_START_PREFIX) || isRangeEndMarker(data)) {
-          safeRemove(node);
-        }
+        const d = data[0] === '/' ? data.slice(1) : data;
+        if (d.startsWith(BOUNDARY_START_PREFIX) || d.startsWith(SPAN_START_PREFIX)) safeRemove(node);
       }
     }
     node = next;

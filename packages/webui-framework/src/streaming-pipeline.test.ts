@@ -3214,6 +3214,85 @@ describe('streaming coordinator pipeline', () => {
     assertScaffoldCleaned(overflow);
   });
 
+  test('paused fallback replay admits 512 checkpoints plus terminal incrementally within the unread-queue bound', async () => {
+    const hydrated: number[] = [];
+    predefine('replay-cell');
+
+    configureDpuFallback(null, true);
+    // Terminal arrives first while fallback import is pending.
+    enqueue(buildMarkerless(512, 1, {}).sentinel);
+    // Fallback connects all 512 buffered checkpoints in reverse order before unpausing.
+    for (let i = 511; i >= 0; i--) {
+      const cell = element('replay-cell', { hook() { hydrated.push(i); } });
+      enqueue(buildBoundary(i, 0, [cell], { state: { i } }).sentinel);
+    }
+
+    configureDpuFallback(null, false);
+    await flush();
+
+    assert.equal(__isHaltedForTests(), false, '512 deferred checkpoints + terminal must not overflow unread queue');
+    assert.equal(hydrated.length, 512);
+    assert.equal(hydrated[0], 0);
+    assert.equal(hydrated[511], 511);
+    assert.equal(__getLifecycleStateForTests().completed, true);
+  });
+
+  test('latched DOMContentLoaded waits for sliced fallback replay drain before checking truncation', async () => {
+    const win = window as unknown as { __WEBUI_STREAMING_SLICE_MS__?: number };
+    const savedSlice = win.__WEBUI_STREAMING_SLICE_MS__;
+    const savedReadyState = (document as unknown as { readyState?: string }).readyState;
+    const { messages, restore } = captureErrors();
+    try {
+      // 1) Valid stream: DOMContentLoaded fires while paused, sliced drain yields between checkpoints.
+      win.__WEBUI_STREAMING_SLICE_MS__ = 0.0001;
+      (document as unknown as { readyState: string }).readyState = 'complete';
+      predefine('slice-cell');
+      const seen: number[] = [];
+
+      configureDpuFallback(null, true);
+      __installTruncationGuardForTests();
+      await flush();
+
+      enqueue(buildMarkerless(3, 1, {}).sentinel);
+      for (let i = 0; i < 3; i++) {
+        const cell = element('slice-cell', {
+          hook() {
+            // Busy-wait ~1ms so sliced drain yields between checkpoints.
+            const t0 = performance.now();
+            while (performance.now() - t0 < 1) { /* spin */ }
+            seen.push(i);
+          },
+        });
+        enqueue(buildBoundary(i, 0, [cell], { state: {} }).sentinel);
+      }
+
+      configureDpuFallback(null, false);
+      await new Promise((r) => setTimeout(r, 40));
+      await flush();
+
+      assert.equal(__isHaltedForTests(), false, `sliced replay must not falsely truncate: ${messages.join('; ')}`);
+      assert.deepEqual(seen, [0, 1, 2]);
+      assert.equal(__getLifecycleStateForTests().completed, true);
+
+      // 2) Truncated stream with 0 buffered records still fails once unpaused.
+      __resetStreamingCoordinatorForTests();
+      configureDpuFallback(null, true);
+      __installTruncationGuardForTests();
+      await flush();
+      assert.equal(__isHaltedForTests(), false, 'must stay paused while fallback loads');
+      configureDpuFallback(null, false);
+      await flush();
+      assert.equal(__isHaltedForTests(), true, 'empty truncated stream must fail after unpause');
+      assertLogged(messages, 'truncated stream before terminal');
+    } finally {
+      restore();
+      win.__WEBUI_STREAMING_SLICE_MS__ = savedSlice;
+      if (savedReadyState !== undefined) {
+        (document as unknown as { readyState: string }).readyState = savedReadyState;
+      }
+    }
+  });
+
   test('an element-cap breach aborts instead of partially committing', async () => {
     const roots: FakeElement[] = [];
     for (let i = 0; i < 10_001; i++) {

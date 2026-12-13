@@ -14,7 +14,7 @@ let lastRangeSequence: number | undefined;
 let lastRangeState: StreamedState;
 
 function cloneState(s: Record<string, unknown>): Record<string, unknown> {
-  for (const k of Object.keys(s)) if (typeof s[k] === 'object' && s[k] !== null) return structuredClone(s);
+  for (const k in s) if (Object.hasOwn(s, k) && typeof s[k] === 'object' && s[k] !== null) return structuredClone(s);
   return { ...s };
 }
 

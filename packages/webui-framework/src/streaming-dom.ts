@@ -36,16 +36,6 @@ export function streamingErrorMessage(error: unknown): string {
 export const BOUNDARY_START_PREFIX = 'wb:';
 export const SPAN_START_PREFIX = 'ws:';
 
-/**
- * Whether one comment closes a boundary or span range.
- *
- * Every end marker is its start marker prefixed with `/`, which is also what
- * lets `findRangeStartMarkerByPrefix` pair the two with a single slice.
- */
-export function isRangeEndMarker(data: string): boolean {
-  return data.startsWith('/wb:') || data.startsWith('/ws:');
-}
-
 /** The DOM span one committed boundary activates. */
 export interface HydrationRange {
   readonly start: Comment | null;
@@ -89,7 +79,8 @@ export function findBoundaryScript(sentinel: Element): Element | null {
 /** Find a rejected record's end marker without a valid parsed target. */
 export function findRangeEndMarkerByPrefix(scriptEl: Element): Comment | null {
   const prev = scriptEl.previousSibling;
-  return prev?.nodeType === 8 && isRangeEndMarker((prev as Comment).data) ? (prev as Comment) : null;
+  const data = prev?.nodeType === 8 ? (prev as Comment).data : '';
+  return data.startsWith('/wb:') || data.startsWith('/ws:') ? (prev as Comment) : null;
 }
 export function findCommentBefore(nodeBefore: Node, target: string): Comment | null {
   let node: Node | null = nodeBefore.previousSibling;

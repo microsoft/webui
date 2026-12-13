@@ -54,10 +54,10 @@ export function applyBoundaryBootstrap(
     } else if (key === 'virtualSeeds' && Array.isArray(val) && val.length) {
       if (Array.isArray(cur)) {
         for (const s of val as Array<{ id?: unknown } | undefined>) {
-          const l = (cur[cur.length - 1] as { id?: unknown } | undefined)?.id;
-          const i = typeof s?.id === 'number' && typeof l === 'number' && s.id > l
-            ? -1
-            : cur.findIndex((x: { id?: unknown } | undefined) => x?.id === s?.id);
+          const sid = s?.id;
+          const lid = (cur.at(-1) as { id?: unknown } | undefined)?.id;
+          const i = typeof sid === 'number' && typeof lid === 'number' && sid > lid
+            ? -1 : cur.findIndex((x: { id?: unknown } | undefined) => x?.id === sid);
           if (i >= 0) cur[i] = s;
           else cur.push(s);
         }

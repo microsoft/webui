@@ -215,7 +215,7 @@ public sealed class StreamingSession : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(stateJson);
 
-        if (!NativeBindings.webui_streaming_session_start(_handle, stateJson, out var view))
+        if (!NativeBindings.StartStreamingSession(_handle, stateJson, out var view))
         {
             throw NativeFailure(nameof(Start));
         }
@@ -248,7 +248,7 @@ public sealed class StreamingSession : IDisposable
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        if (!NativeBindings.webui_streaming_session_resume(
+        if (!NativeBindings.ResumeStreamingSession(
                 _handle,
                 instanceId,
                 stateJson,
@@ -274,7 +274,7 @@ public sealed class StreamingSession : IDisposable
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        if (!NativeBindings.webui_streaming_session_resume_current(
+        if (!NativeBindings.ResumeCurrentStreamingSession(
                 _handle,
                 instanceId,
                 (uint)mode,
@@ -294,7 +294,7 @@ public sealed class StreamingSession : IDisposable
         get
         {
             ThrowIfDisposed();
-            return checked((int)NativeBindings.webui_streaming_session_deferred_count(_handle));
+            return checked((int)NativeBindings.GetStreamingSessionDeferredCount(_handle));
         }
     }
 
@@ -310,7 +310,7 @@ public sealed class StreamingSession : IDisposable
     public StreamingStep Advance()
     {
         ThrowIfDisposed();
-        if (!NativeBindings.webui_streaming_session_advance(_handle, out var view))
+        if (!NativeBindings.AdvanceStreamingSession(_handle, out var view))
         {
             throw NativeFailure(nameof(Advance));
         }
@@ -333,7 +333,7 @@ public sealed class StreamingSession : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(patchJson);
 
-        if (!NativeBindings.webui_streaming_session_update(
+        if (!NativeBindings.UpdateStreamingSession(
                 _handle,
                 instanceId,
                 patchJson,

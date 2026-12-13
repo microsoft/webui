@@ -31,10 +31,10 @@ const idScratch: number[] = [];
 let nextExpectedSpanInstanceId = 0;
 
 function spanIdOf(element: Element): number {
-  const raw = element.getAttribute?.(STREAMING_SPAN_HOST_ATTR) ?? null;
-  if (raw === null) return NOT_A_SPAN_HOST;
+  const raw = element.getAttribute?.(STREAMING_SPAN_HOST_ATTR);
+  if (raw == null) return NOT_A_SPAN_HOST;
   const value = Number(raw);
-  return raw.length > 0 && Number.isSafeInteger(value) && value >= 0 && String(value) === raw
+  return raw && Number.isSafeInteger(value) && value >= 0 && String(value) === raw
     ? value
     : INVALID_SPAN_ID;
 }
@@ -46,7 +46,6 @@ function registerEnclosingSpans(
   try {
     let current: Node | null = renderRoot;
     let hops = 0;
-    let firstSpan = true;
 
     while (current && hops < MAX_MARKER_SCAN_NODES) {
       hops++;
@@ -54,19 +53,16 @@ function registerEnclosingSpans(
       if (id !== NOT_A_SPAN_HOST) {
         if (hostScratch.length >= MAX_SPAN_NESTING) return `span nesting exceeds ${MAX_SPAN_NESTING}`;
         if (id === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
-        if (firstSpan && id !== enclosingSpanInstanceId) {
+        if (!hostScratch.length && id !== enclosingSpanInstanceId) {
           return `enclosing span ${enclosingSpanInstanceId} mismatch (${id})`;
         }
-        firstSpan = false;
         hostScratch.push(current as Element);
         idScratch.push(id);
       }
-      current = current.nodeType === 11
-        ? (current as ShadowRoot).host ?? null
-        : (current.nodeType === 1 && (current as Element).assignedSlot) || current.parentNode;
+      current = (current as ShadowRoot).host || (current as Element).assignedSlot || current.parentNode;
     }
 
-    if (firstSpan) return `missing enclosing span ${enclosingSpanInstanceId}`;
+    if (!hostScratch.length) return `missing enclosing span ${enclosingSpanInstanceId}`;
     if (current) return `span ancestor walk exceeds ${MAX_MARKER_SCAN_NODES}`;
 
     for (let i = hostScratch.length - 1; i >= 0; i--) {
@@ -134,7 +130,7 @@ function prepareSpanCompletion(
     span = openSpans.get(id);
   }
   if (!span) return `span ${id} is not open`;
-  if (span.openChildren !== 0) return `span ${id} has open children`;
+  if (span.openChildren) return `span ${id} has open children`;
   return span.host === host && span.start === start && host.parentNode === start.parentNode
     ? null
     : `mismatched markers for span ${id}`;
