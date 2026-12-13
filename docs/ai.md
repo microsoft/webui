@@ -355,8 +355,12 @@ this.settingsDialog.showModal();
   `@microsoft/webui/chunks.js` with `chunkGroups` to coalesce co-loaded route
   and lazy-pack components without crossing `<if lazy>` boundaries.
 - State remains application-owned; lazy regions never fetch it. Await
-  `$whenRendered()` only before using body DOM. Handle activation failures through
-  its rejection or the owner's `lazyerror` event; do not silently ignore them.
+  `$whenRendered()` only before using body DOM; it is a pure completion observer
+  and never retries failed regions. Handle activation failures through its
+  rejection or the owner's `lazyerror` event; reset and re-enable the condition
+  to retry transient failures. Terminal failures (HTTP `404`/`410` packs, pack
+  mismatches, missing script declarations, and rejected native `import()` calls)
+  are reported at most once and are not retried.
 - Where `AbortSignal.timeout` is supported, pack fetches time out after
   10 seconds. That deadline does not bound component script imports or
   stylesheet readiness; stylesheet waits have no deadline.

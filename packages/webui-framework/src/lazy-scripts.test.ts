@@ -271,7 +271,7 @@ test('a mount waits for its pack even when its scripts arrive first', async () =
   assert.equal(mounts.length, 1);
 });
 
-test('a failed script rejects $whenRendered, raises lazyerror, and a retry loads only the scripts', async () => {
+test('a failed script rejects $whenRendered, raises lazyerror, does not retry on $whenRendered, and explicit reactivation loads only the scripts', async () => {
   const id = region(2);
   const url = '_webui/packs/test-shell.0002.json';
   const chart = deferredLoader('shell-chart');
@@ -286,7 +286,8 @@ test('a failed script rejects $whenRendered, raises lazyerror, and a retry loads
     requests.length = 0;
     mounts.length = 0;
     reported.length = 0;
-    host.$toggleCond(binding(id), 0);
+    const c = binding(id);
+    host.$toggleCond(c, 0);
     serve(id, url);
     const failure = new Error('chunk failed');
     chart.fail(failure);
@@ -298,15 +299,23 @@ test('a failed script rejects $whenRendered, raises lazyerror, and a retry loads
     assert.deepEqual([events[0].bubbles, events[0].composed, events[0].cancelable], [true, true, true]);
     assert.deepEqual(reported, [failure], 'an unhandled lazyerror is reported');
 
-    // A component that presents the error itself cancels the report.
+    // Observing completion never implicitly retries failed scripts.
+    await host.$whenRendered();
+    assert.equal(chart.calls, 1, '$whenRendered() must not implicitly retry failed scripts');
+    assert.equal(events.length, 1);
+    assert.equal(reported.length, 1);
+
+    // A component that presents the error itself cancels the report; explicit reactivation retries.
     host.addEventListener('lazyerror', event => event.preventDefault());
+    host.$toggleCond(c, 0);
+    assert.equal(chart.calls, 2, 'explicit reactivation retries the transient script failure');
     const retry = host.$whenRendered();
-    assert.equal(chart.calls, 2, '$whenRendered() retries the scripts');
     chart.fail(new Error('chunk failed again'));
     await assert.rejects(retry, /chunk failed again/);
     assert.equal(events.length, 2);
     assert.equal(reported.length, 1, 'a cancelled lazyerror is not reported');
 
+    host.$toggleCond(c, 0);
     const retried = host.$whenRendered();
     assert.equal(chart.calls, 3);
     chart.release();
@@ -373,29 +382,39 @@ test('a body that hydrates open loads its scripts at once, even while prerenderi
   assert.equal(menu.calls, 1);
 });
 
-test('hydrated body script failures raise lazyerror and $whenRendered() retries them', async () => {
+test('hydrated body script failures raise lazyerror once and are not retried by $whenRendered()', async () => {
   const id = region(5);
   browser.__webui.templates![id] = template(id);
   const toast = deferredLoader('shell-toast');
   registerGeneratedLazyScripts({ [id]: { 'shell-toast': toast.load } });
   const host = shell({ [id]: '_webui/packs/test-shell.0005.json' });
+  const ancestor = ownerHost('page-shell');
+  Object.defineProperty(ancestor, 'contains', { value: (other: unknown) => other === ancestor || other === host });
+  Object.defineProperty(host, 'parentNode', { value: ancestor });
   const errors: unknown[] = [];
   host.addEventListener('lazyerror', event => {
     errors.push((event as CustomEvent<{ error: unknown }>).detail.error);
-    event.preventDefault();
   });
+  reported.length = 0;
   host.$mount(template(id));
   const failure = new Error('toast chunk failed');
   toast.fail(failure);
   await tick();
   assert.deepEqual(errors, [failure]);
-  const retry = host.$whenRendered();
-  assert.equal(toast.calls, 2, '$whenRendered() retries the failed scripts');
-  toast.fail(new Error('toast chunk failed again'));
-  await assert.rejects(retry, /toast chunk failed again/);
-  assert.equal(errors.length, 2);
+  assert.deepEqual(reported, [failure]);
+
+  // Neither the host nor an ancestor $whenRendered() retries or re-reports the failed SSR hydration load.
+  await host.$whenRendered();
+  await ancestor.$whenRendered();
+  await ancestor.$whenRendered();
+  assert.equal(toast.calls, 1, 'failed hydrated body must not stay wedged in a retryable failure state');
+  assert.equal(errors.length, 1);
+  assert.equal(reported.length, 1);
+
+  // Explicit reactivation after a transient failure still retries and succeeds.
+  host.$toggleCond(binding(id), 0);
   const retried = host.$whenRendered();
-  assert.equal(toast.calls, 3);
+  assert.equal(toast.calls, 2);
   toast.release();
   await retried;
   assert.ok(defined.has('shell-toast'));
@@ -769,7 +788,7 @@ test('incomplete generated mappings reject explicitly when their region is neede
   assert.equal(calls, 0, 'unrelated loaders stay cold');
 });
 
-test('synchronous generated import errors reject $whenRendered and use the normal lazyerror path', async () => {
+test('synchronous generated import errors reject $whenRendered and recover on explicit reactivation', async () => {
   const id = region(104);
   const url = '_webui/packs/test-shell.0104.json';
   const failure = new Error('application loader failed synchronously');
@@ -787,16 +806,20 @@ test('synchronous generated import errors reject $whenRendered and use the norma
     event.preventDefault();
     errors.push((event as CustomEvent<{ error: unknown }>).detail.error);
   });
-  assert.doesNotThrow(() => host.$toggleCond(binding(id), 0));
+  const c = binding(id);
+  assert.doesNotThrow(() => host.$toggleCond(c, 0));
   serve(id, url);
   await assert.rejects(host.$whenRendered(), error => error === failure);
   assert.deepEqual(errors, [failure]);
   fail = false;
   await host.$whenRendered();
+  assert.equal(defined.has('sync-card'), false, '$whenRendered() must not implicitly retry');
+  host.$toggleCond(c, 0);
+  await host.$whenRendered();
   assert.ok(defined.has('sync-card'));
 });
 
-test('a fulfilled loader without a declaration is not cached as ready', async () => {
+test('a fulfilled loader without a declaration is cached as a terminal failure, never as ready', async () => {
   const id = region(105);
   let calls = 0;
   registerLazyScripts({ [id]: ['unfulfilled-card'] }, {
@@ -808,7 +831,91 @@ test('a fulfilled loader without a declaration is not cached as ready', async ()
   const retry = scripts.loadScripts(id);
   assert.ok(retry);
   await assert.rejects(retry, /Lazy module did not declare <unfulfilled-card>/);
-  assert.equal(calls, 2, 'failure does not become a permanent successful load');
+  assert.equal(calls, 1, 'terminal missing declaration does not re-invoke the loader');
+});
+
+test('rejected native ES module imports are terminal and reported at most once', async () => {
+  const cases: [ordinal: number, tag: string, error: Error][] = [
+    [107, 'native-chrome-card', new TypeError('Failed to fetch dynamically imported module: https://example.test/chunk.js')],
+    [108, 'native-firefox-card', new TypeError('error loading dynamically imported module: https://example.test/chunk.js')],
+    [109, 'native-safari-card', new TypeError('Importing a module script failed.')],
+    [110, 'native-syntax-card', new SyntaxError('Unexpected token <')],
+  ];
+  for (const [ordinal, tag, failure] of cases) {
+    const id = region(ordinal);
+    const url = `_webui/packs/test-shell.0${ordinal}.json`;
+    let calls = 0;
+    registerLazyScripts({ [id]: [tag] }, {
+      [tag]: () => {
+        calls++;
+        return Promise.reject(failure);
+      },
+    });
+    const host = shell({ [id]: url });
+    let lazyErrors = 0;
+    host.addEventListener('lazyerror', () => { lazyErrors++; });
+    reported.length = 0;
+    const c = binding(id);
+    host.$toggleCond(c, 0);
+    serve(id, url);
+    await assert.rejects(host.$whenRendered(), error => error === failure);
+    assert.equal(calls, 1);
+    assert.equal(lazyErrors, 1);
+    assert.equal(reported.length, 1);
+
+    // Subsequent $whenRendered() and explicit reopen must not re-invoke import() or re-report.
+    await host.$whenRendered();
+    const closed = binding(id, false);
+    c.meta = closed.meta;
+    host.$toggleCond(c, 0);
+    c.meta = binding(id, true).meta;
+    host.$toggleCond(c, 0);
+    await assert.rejects(host.$whenRendered(), error => error === failure);
+    assert.equal(calls, 1, `${tag} must not re-invoke rejected native import()`);
+    assert.equal(lazyErrors, 1, `${tag} must report lazyerror at most once`);
+    assert.equal(reported.length, 1, `${tag} must call reportError at most once`);
+  }
+});
+
+test('a module evaluation error rejecting with the same cached exception becomes terminal without re-reporting', async () => {
+  const id = region(111);
+  const url = '_webui/packs/test-shell.0111.json';
+  const cachedEvalError = new Error('top-level module evaluation failed');
+  let calls = 0;
+  registerLazyScripts({ [id]: ['eval-error-card'] }, {
+    'eval-error-card': () => {
+      calls++;
+      return Promise.reject(cachedEvalError);
+    },
+  });
+  const host = shell({ [id]: url });
+  let lazyErrors = 0;
+  host.addEventListener('lazyerror', () => { lazyErrors++; });
+  reported.length = 0;
+  const c = binding(id);
+  host.$toggleCond(c, 0);
+  serve(id, url);
+  await assert.rejects(host.$whenRendered(), error => error === cachedEvalError);
+  assert.equal(calls, 1);
+  assert.equal(lazyErrors, 1);
+  assert.equal(reported.length, 1);
+
+  // Explicit retry sees the identical cached rejection and promotes it to terminal without re-reporting.
+  host.$toggleCond(c, 0);
+  await assert.rejects(host.$whenRendered(), error => error === cachedEvalError);
+  assert.equal(calls, 2);
+  assert.equal(lazyErrors, 1, 'identical cached rejection must not re-dispatch lazyerror');
+  assert.equal(reported.length, 1, 'identical cached rejection must not re-invoke reportError');
+
+  // Further retries never call the loader again.
+  c.meta = binding(id, false).meta;
+  host.$toggleCond(c, 0);
+  c.meta = binding(id, true).meta;
+  host.$toggleCond(c, 0);
+  await assert.rejects(host.$whenRendered(), error => error === cachedEvalError);
+  assert.equal(calls, 2, 'promoted terminal error must not invoke loader again');
+  assert.equal(lazyErrors, 1);
+  assert.equal(reported.length, 1);
 });
 
 test('a failed application resource preparation retries even after declaring its tag', async () => {

@@ -352,7 +352,7 @@ test('a later independent lazy activation does not extend an existing ancestor c
   }
 });
 
-test('ancestor completion retries a failed lazy region of an affected descendant', async ({ page }) => {
+test('ancestor completion does not retry a failed lazy region, while explicit condition toggle recovers transient failures', async ({ page }) => {
   const { graph } = await setup(page);
   const preview = pack(graph, 'preview-page', 0);
   let attempts = 0;
@@ -369,9 +369,14 @@ test('ancestor completion retries a failed lazy region of an affected descendant
       failed = error instanceof Error && error.message.includes('HTTP 503');
     }
     await parent.$whenRendered();
-    return { failed, mounted: !!owner.previewNode };
+    const mountedAfterObserve = !!owner.previewNode;
+    owner.help = '';
+    await parent.$whenRendered();
+    owner.help = 'hello';
+    await parent.$whenRendered();
+    return { failed, mountedAfterObserve, mountedAfterToggle: !!owner.previewNode };
   });
-  expect(result).toEqual({ failed: true, mounted: true });
+  expect(result).toEqual({ failed: true, mountedAfterObserve: false, mountedAfterToggle: true });
   expect(attempts).toBe(2);
   await expect(page.locator('help-panel p')).toHaveText('Page-owned value');
 });

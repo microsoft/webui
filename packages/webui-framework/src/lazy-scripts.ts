@@ -12,7 +12,6 @@
 
 import type { TemplateMeta } from './template-types.js';
 import { hasPendingTemplateDefinition } from './template-registry.js';
-import { fail } from './fail.js';
 import { afterLoad } from './speculation.js';
 
 // Development tracking is removed from production bundles.
@@ -27,14 +26,33 @@ type LazyRegions = Readonly<Record<string, readonly string[]>>;
 type LazyScriptLoaders = Readonly<Record<string, LazyScriptLoader>>;
 
 type RegionScripts = readonly [tags: readonly string[], scripts: LazyScriptLoaders];
-
 const loaders = new Map<string, RegionScripts>();
-/** Settled successes are removed; `false` keeps a failed loader retryable even if it declared its tag. */
-const loads = new Map<string, Promise<void> | false>();
+/** Settled successes are removed; transient failures store `[error]` and terminal failures stay as their rejected promise. */
+const loads = new Map<string, Promise<void> | [unknown]>();
+/** Terminal (non-transient) lazy load failures across packs and scripts. */
+export const terminal = new Set<unknown>();
+export const noop = (): void => {};
 /** Development only: tags a region asked for, and tags already reported. */
 let requested: Set<string> | undefined;
 let warned: Set<string> | undefined;
 let warnedUnscripted = false;
+
+/** Throw a prefixed lazy-runtime error, optionally marking it as terminal. */
+export function failLazy(message: string, permanent?: boolean): never {
+  const error = new Error(`[WebUI] ${message}`);
+  if (permanent) terminal.add(error);
+  throw error;
+}
+
+/**
+ * Detect native ES module `import()` failures whose rejection is cached or
+ * permanent for the document lifetime (browser module map rejections and parse
+ * errors).
+ */
+function isNativeImportError(error: unknown): boolean {
+  return error instanceof SyntaxError
+    || (error instanceof TypeError && error.message.includes('module'));
+}
 
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
@@ -55,11 +73,21 @@ export function loadScripts(region: string): Promise<unknown> | undefined {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
     let loading = loads.get(tag);
     if (loading === undefined && declared(tag)) continue;
-    if (!loading) {
-      loads.set(tag, loading = startScript(tag, entry[1][tag]).then(
+    if (!loading || Array.isArray(loading)) {
+      const prev = loading;
+      loading = startScript(tag, entry[1][tag]).then(
         () => { loads.delete(tag); },
-        (error: unknown) => { loads.set(tag, false); throw error; },
-      ));
+        (error: unknown) => {
+          if (terminal.has(error) || isNativeImportError(error) || (prev && prev[0] === error)) {
+            terminal.add(error);
+          } else {
+            loads.set(tag, [error]);
+          }
+          throw error;
+        },
+      );
+      loading.catch(noop);
+      loads.set(tag, loading);
     }
     (waits ??= []).push(loading);
   }
@@ -69,11 +97,12 @@ export function loadScripts(region: string): Promise<unknown> | undefined {
 async function startScript(tag: string, loader: LazyScriptLoader | undefined): Promise<void> {
   await loader?.();
   if (!declared(tag)) {
-    fail(
+    failLazy(
       `Lazy module did not declare <${tag}>.` +
         (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
           ? ' Rebuild matching lazy.webui.js and component modules.'
           : ''),
+      true,
     );
   }
 }

@@ -15,24 +15,25 @@ import {
   installTemplateRegistry,
 } from './template-registry.js';
 import { TEMPLATES_REGISTERED_EVENT } from './template-events.js';
-import { fail } from './fail.js';
 import { resolveAsset } from './asset-base.js';
 import { mergeInventoryBits } from './inventory-bits.js';
-import { loadScripts, warnUnscriptedComponents } from './lazy-scripts.js';
+import {
+  failLazy,
+  loadScripts,
+  noop,
+  terminal,
+  warnUnscriptedComponents,
+} from './lazy-scripts.js';
 import { afterLoad, idle, speculativeTemplates, waitForLoad } from './speculation.js';
 import {
   associateRenderTask,
   cancelRenderTask,
-  createWeakElementRefs,
   enterRenderTask,
   finishRenderTask,
-  forEachWeakElement,
   inScope,
   leaveRenderTask,
   observingRender,
   queueRenderTask,
-  trackWeakElement,
-  untrackWeakElement,
   type RenderTask,
 } from './render-completion.js';
 import type { TemplateInstance } from './element/types.js';
@@ -47,6 +48,8 @@ export interface LazyCondHandle {
   readonly owner: TemplateInstance;
   readonly index: number;
   readonly region: string;
+  /** Set when the current active attempt ended in a terminal failure. */
+  failed?: boolean;
 }
 
 /** The element surface the runtime re-enters once a region's pack loads. */
@@ -87,7 +90,6 @@ const INTENT_EVENTS = ['pointerover', 'focusin', 'touchstart', 'pointerdown'];
 const LISTEN = { capture: true, passive: true };
 /** Matches the delivery request deadline. */
 const PACK_TIMEOUT_MS = 10_000;
-const noop = (): void => {};
 function mapEntry<K extends object, V>(map: WeakMap<K, V>, key: K, create: () => V): V;
 function mapEntry<K, V>(map: Map<K, V>, key: K, create: () => V): V;
 function mapEntry(map: Map<unknown, unknown> | WeakMap<object, unknown>, key: unknown, create: () => unknown): unknown {
@@ -121,16 +123,15 @@ export function getLazyHandle(owner: TemplateInstance, index: number, region: st
 
 interface Activation extends RenderTask {
   readonly element: LazyHost;
-  l?: Promise<void>;
   i?: Set<TemplateInstance>;
 }
 
-/** In-flight or retryable work, keyed by the particular active region. */
+/** In-flight lazy activations, keyed by the particular active region. */
 const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
-/** Failed hosts are weakly held so an ancestor can retry affected descendants. */
-const failed = createWeakElementRefs<LazyHost>();
+/** Object errors already surfaced through `lazyerror` / `reportError()`. */
+const reported = new WeakSet<object>();
 /** Intent, idle, and eager prefetch queues, keyed by owner tag (intent) or trigger code. */
 const queues = new Map<string | number, Map<string, Armed>>();
 let listening = false;
@@ -156,7 +157,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
-    fail(
+    failLazy(
       `Template fragment "${id}" does not belong to <${owner}>.` +
         (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
           ? ' Reload matching resources.'
@@ -205,17 +206,25 @@ export function load(
   priority: Priority = 'auto',
   styles?: readonly string[],
 ): Promise<unknown> {
+  let pack = loads.get(url);
+  if (terminal.has(pack)) return pack!;
+  if (!pack && (unready.has(url) || !resolve(region, undefined, true))) {
+    // Transient failures drop from `loads` so the next activation can retry;
+    // terminal failures stay cached as their rejected promise to avoid refetches.
+    pack = install(region, url, priority).then(
+      () => { loads.delete(url); },
+      (error: unknown) => {
+        if (terminal.has(error)) terminal.add(pack);
+        else loads.delete(url);
+        throw error;
+      },
+    );
+    pack.catch(noop);
+    loads.set(url, pack);
+  }
   let scripts: Promise<unknown> | undefined;
   if (priority !== 'low' || !waitForLoad(() => { loadScripts(region)?.catch(noop); })) {
     scripts = loadScripts(region);
-  }
-  // An installing pack has published its templates before their definitions
-  // and resources are ready, so every caller joins the in-flight load. A
-  // failed install may have published templates whose resources never became ready.
-  let pack = loads.get(url);
-  if (!pack && (unready.has(url) || !resolve(region, undefined, true))) {
-    // A stalled request must settle so the next activation can retry it.
-    loads.set(url, pack = install(region, url, priority).finally(() => { loads.delete(url); }));
   }
   if (styles && (pack || priority !== 'low')) window.__webuiPreloadStyles?.(styles, priority);
   return Promise.all([pack, scripts]);
@@ -232,7 +241,10 @@ async function install(region: string, url: string, priority: Priority): Promise
     priority, signal: AbortSignal.timeout?.(PACK_TIMEOUT_MS),
   } as RequestInit);
   if (!response.ok) {
-    fail(`Lazy region pack ${url} failed with HTTP ${response.status}.`);
+    failLazy(
+      `Lazy region pack ${url} failed with HTTP ${response.status}.`,
+      response.status === 404 || response.status === 410,
+    );
   }
   const pack = await response.json() as TemplatePack;
   if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) mismatch(url, region);
@@ -285,11 +297,13 @@ async function install(region: string, url: string, priority: Priority): Promise
 }
 
 function mismatch(url: string, region: string): never {
-  fail(
+  unready.delete(url);
+  failLazy(
     `${url} is not the template pack for lazy region "${region}".` +
       (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? ' Serve packs from the same build as the page.'
         : ''),
+    true,
   );
 }
 
@@ -301,6 +315,7 @@ export function activate(
   styles?: readonly string[],
   prepare?: (meta: TemplateMeta) => Promise<unknown> | undefined,
 ): boolean {
+  if (handle.failed) return true;
   return !!track(host, handle, () => {
     const region = handle.region;
     if (prepare) {
@@ -322,7 +337,8 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
 /**
  * Record work that an active region waits for: a binding's activation, which
  * re-enters its host once loaded, or the scripts of a body that hydrated open.
- * A failure is reported unless a `lazyerror` listener handles it.
+ * A failure is reported unless a `lazyerror` listener handles it; terminal
+ * failures are reported at most once and never left in a retryable state.
  */
 function track(
   host: LazyHost,
@@ -330,93 +346,63 @@ function track(
   start: () => Promise<unknown> | undefined,
 ): Activation | undefined {
   const existing = pending.get(host)?.get(key);
-  if (existing?.l) {
+  if (existing) {
     queueRenderTask(existing);
     return existing;
   }
   const work = start();
   if (!work) return;
   const entries = mapEntry(pending, host, () => new Map<ActivationKey, Activation>());
-  const entry: Activation = { element: host, i: existing?.i };
+  const entry: Activation = { element: host };
   entries.set(key, entry);
   queueRenderTask(entry);
-  const settle = (body: () => void, failure?: { readonly value: unknown }): void => {
+  const done = (error?: { readonly value: unknown }): void => {
+    if (entries.get(key) !== entry) {
+      finishRenderTask(entry);
+      return;
+    }
+    entries.delete(key);
+    hydrating.delete(entry);
     const before = enterRenderTask(entry);
     try {
-      body();
+      if (error) {
+        const value = error.value;
+        const permanent = terminal.has(value);
+        if (permanent && typeof key !== 'string') key.failed = true;
+        if (!permanent || !reported.has(value as object)) {
+          if (value && typeof value === 'object') reported.add(value);
+          if (host.dispatchEvent(new CustomEvent('lazyerror', {
+            bubbles: true, composed: true, cancelable: true, detail: { error: value },
+          }))) {
+            (globalThis.reportError ?? console.error)(value);
+          }
+        }
+      } else if (typeof key !== 'string' && attached(key)) {
+        host.$toggleCond(key.owner, key.index);
+      }
     } catch (thrown) {
-      failure ??= { value: thrown };
+      error ??= { value: thrown };
       throw thrown;
     } finally {
       leaveRenderTask(before);
-      finishRenderTask(entry, failure);
-      forgetFailureIfRetried(host, entries);
+      finishRenderTask(entry, error);
+      if (!entries.size && pending.get(host) === entries) pending.delete(host);
     }
   };
-  entry.l = work.then(() => {
-    settle(() => {
-      if (entries.get(key) === entry) {
-        entries.delete(key);
-        hydrating.delete(entry);
-        if (typeof key !== 'string' && attached(key)) host.$toggleCond(key.owner, key.index);
-      }
-    });
-  }, (error: unknown) => {
-    if (entries.get(key) !== entry) {
-      finishRenderTask(entry);
-      throw error;
-    }
-    entry.l = undefined;
-    hydrating.delete(entry);
-    if (!failed[1].has(host)) trackWeakElement(failed, host, new WeakRef(host));
-    settle(() => {
-      if (host.dispatchEvent(new CustomEvent('lazyerror', {
-        bubbles: true, composed: true, cancelable: true, detail: { error },
-      }))) {
-        (globalThis.reportError ?? console.error)(error);
-      }
-    }, { value: error });
-    throw error;
-  });
-  entry.l.catch(noop);
-  forgetFailureIfRetried(host, entries);
+  work.then(() => done(), (value: unknown) => done({ value })).catch(noop);
   return entry;
-}
-
-function forgetFailureIfRetried(host: LazyHost, entries: Map<ActivationKey, Activation>): void {
-  if (pending.get(host) !== entries) return;
-  if (failed[1].has(host)) {
-    for (const entry of entries.values()) if (!entry.l) return;
-    untrackWeakElement(failed, host);
-  }
-  if (!entries.size) pending.delete(host);
-}
-
-/** Retry previously failed active work within a requested completion scope. */
-export function retryFailed(root: Element): void {
-  forEachWeakElement(failed, host => {
-    if (!host.isConnected || !inScope(host, root)) return;
-    const entries = pending.get(host);
-    if (!entries) return;
-    for (const [key, entry] of entries) {
-      if (entry.l) continue;
-      if (typeof key === 'string') hydrated(host, key);
-      else if (attached(key)) host.$toggleCond(key.owner, key.index);
-      if (!entries.get(key)?.l) entries.delete(key);
-    }
-    forgetFailureIfRetried(host, entries);
-  });
 }
 
 /** A closed region no longer belongs to completions that captured its load. */
 export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefined): void {
   if (!handle) return;
+  handle.failed = false;
   const entries = pending.get(host);
   const entry = entries?.get(handle);
   if (!entry) return;
   entries!.delete(handle);
+  if (!entries!.size) pending.delete(host);
   cancelRenderTask(entry);
-  forgetFailureIfRetried(host, entries!);
 }
 
 function within(instance: TemplateInstance | undefined, root: TemplateInstance): boolean {
@@ -443,7 +429,7 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
     entries.delete(key);
     cancelRenderTask(entry);
   }
-  forgetFailureIfRetried(host, entries);
+  if (!entries.size) pending.delete(host);
 }
 
 /** Join upgrades inside an SSR-open fragment to its existing lazy work. */
@@ -545,7 +531,7 @@ export function warmTemplatePack(
 function arm(list: readonly Armed[]): void {
   for (const armed of list) {
     const [region, url, trigger] = armed;
-    if (resolve(region)) continue;
+    if (resolve(region) || loads.has(url)) continue;
     const isIntent = trigger === INTENT;
     if (!isIntent && backgroundBlocked(region)) continue;
     if (isIntent && !listening) {
