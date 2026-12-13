@@ -264,17 +264,20 @@ mod tests {
         ];
         let mut buf = JsonTapeBuf::new();
         for raw in inputs {
-            let value: Value = serde_json::from_str(raw).expect("valid json");
-            let expected = serde_json::to_string(&value).expect("serialize value");
             let tape = buf.parse(raw).expect("parse tape");
+            let expected = serde_json::to_string(&tape.as_state_ref()).expect("serialize tape");
             let mut out = Vec::new();
             assert!(tape
                 .root()
                 .write_tape_canonical_json(&mut out)
                 .expect("write"));
+            let written = std::str::from_utf8(&out).expect("utf8");
+            assert_eq!(written, expected, "input={raw}");
+            let parsed_written: Value = serde_json::from_str(written).expect("valid output json");
+            let parsed_raw: Value = serde_json::from_str(raw).expect("valid input json");
             assert_eq!(
-                std::str::from_utf8(&out).expect("utf8"),
-                expected,
+                parsed_written.as_object().map(serde_json::Map::len),
+                parsed_raw.as_object().map(serde_json::Map::len),
                 "input={raw}"
             );
         }

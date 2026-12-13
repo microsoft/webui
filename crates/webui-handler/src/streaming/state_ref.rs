@@ -345,9 +345,9 @@ fn plan_from_full_to_projected(
     }
 
     let mut saved_bytes = 0usize;
-    let mut extra_bytes = 0usize;
+    let mut extra_bytes: Option<usize> = Some(0);
     state_obj.for_each_entry(&mut |key, value| {
-        if key == STATE_INJECT_KEY {
+        if key == STATE_INJECT_KEY || extra_bytes.is_none() {
             return;
         }
         let in_current = input
@@ -357,12 +357,15 @@ fn plan_from_full_to_projected(
         if in_current {
             if !history.changed_keys.contains(key) {
                 saved_bytes =
-                    saved_bytes.saturating_add(estimate_entry_bytes(state_obj, key, value));
+                    saved_bytes.saturating_add(estimate_saved_entry_bytes(state_obj, key, value));
             }
         } else {
-            extra_bytes = extra_bytes.saturating_add(estimate_entry_bytes(state_obj, key, value));
+            extra_bytes = extra_bytes.and_then(|acc| {
+                bound_extra_entry_bytes(state_obj, key, value).map(|b| acc.saturating_add(b))
+            });
         }
     });
+    let extra_bytes = extra_bytes?;
     if saved_bytes < NON_SUBSET_MIN_SAVED_BYTES || saved_bytes < extra_bytes {
         return None;
     }
@@ -502,8 +505,8 @@ fn partition_whole_keys(
             history.next_whole_keys.push(id);
             if let Some(value) = state_obj.get(key) {
                 has_extra = true;
-                extra_bytes =
-                    extra_bytes.saturating_add(estimate_entry_bytes(state_obj, key, value));
+                let bounded = bound_extra_entry_bytes(state_obj, key, value)?;
+                extra_bytes = extra_bytes.saturating_add(bounded);
             }
         } else if take_cur {
             let id = cur[ci];
@@ -521,7 +524,7 @@ fn partition_whole_keys(
             } else if let Some(value) = state_obj.get(key) {
                 reused_present += 1;
                 saved_bytes =
-                    saved_bytes.saturating_add(estimate_entry_bytes(state_obj, key, value));
+                    saved_bytes.saturating_add(estimate_saved_entry_bytes(state_obj, key, value));
             }
         }
     }
@@ -636,72 +639,89 @@ fn active_lazy_entries_match(
         .eq(cur_tags.iter().copied().filter(|&id| is_lazy(id)))
 }
 
-/// Fast, bounded iterative JSON byte-size estimate for one root entry.
+/// Lower-bound JSON byte size for a shared (saved) root entry.
 ///
-/// Uses O(1) exact raw-JSON byte length on `JsonTape` and a bounded non-recursive
-/// sampling walk on `serde_json::Value` / `StateObject`.
-fn estimate_entry_bytes(obj: StateObjectRef<'_>, key: &str, value: StateRef<'_>) -> usize {
+/// Exact in O(1) on `JsonTape`; on `serde_json::Value` / `StateObject`, counts
+/// only actually visited nodes without extrapolation so savings are never
+/// overestimated.
+fn estimate_saved_entry_bytes(obj: StateObjectRef<'_>, key: &str, value: StateRef<'_>) -> usize {
     let overhead = key.len().saturating_add(4);
     if let Some(raw) = obj.get_raw_json(key) {
         return overhead.saturating_add(raw.len());
     }
-    overhead.saturating_add(estimate_value_bytes(value))
+    overhead.saturating_add(walk_value_bytes(value, 4_096, false).unwrap_or(0))
+}
+
+/// Conservative upper-bound JSON byte size for an unrequested retained root entry.
+///
+/// Exact in O(1) on `JsonTape`. On `serde_json::Value` / `StateObject`, walks
+/// every array element and object member completely up to a bounded node budget
+/// (no prefix sampling); returns `None` when the traversal exceeds the budget so
+/// callers fall back conservatively to emitting a fresh projection.
+fn bound_extra_entry_bytes(
+    obj: StateObjectRef<'_>,
+    key: &str,
+    value: StateRef<'_>,
+) -> Option<usize> {
+    let overhead = key.len().saturating_add(4);
+    if let Some(raw) = obj.get_raw_json(key) {
+        return Some(overhead.saturating_add(raw.len()));
+    }
+    walk_value_bytes(value, 1_024, true).map(|bytes| overhead.saturating_add(bytes))
 }
 
 #[cold]
 #[inline(never)]
-fn estimate_value_bytes(root: StateRef<'_>) -> usize {
-    const MAX_VISITS: usize = 256;
-    const ARRAY_SAMPLE_ITEMS: usize = 4;
-
+fn walk_value_bytes(
+    root: StateRef<'_>,
+    max_visits: usize,
+    require_complete: bool,
+) -> Option<usize> {
     let mut total = 0usize;
     let mut visits = 0usize;
-    let mut stack: Vec<(StateRef<'_>, usize)> = Vec::with_capacity(16);
-    stack.push((root, 1));
+    let mut stack: Vec<StateRef<'_>> = Vec::with_capacity(16);
+    stack.push(root);
 
-    while let Some((value, weight)) = stack.pop() {
+    while let Some(value) = stack.pop() {
         visits += 1;
-        if visits > MAX_VISITS {
-            break;
+        if visits > max_visits {
+            return if require_complete { None } else { Some(total) };
         }
         match value.kind() {
-            StateKind::Null => total = total.saturating_add(4usize.saturating_mul(weight)),
-            StateKind::Bool(b) => {
-                let len: usize = if b { 4 } else { 5 };
-                total = total.saturating_add(len.saturating_mul(weight));
-            }
+            StateKind::Null => total = total.saturating_add(4),
+            StateKind::Bool(b) => total = total.saturating_add(if b { 4 } else { 5 }),
             StateKind::Int(_) | StateKind::Uint(_) | StateKind::Float(_) => {
-                total = total.saturating_add(8usize.saturating_mul(weight));
+                // Conservative upper bound for `require_complete`, conservative
+                // lower bound (1 digit) for saved-bytes estimation.
+                total = total.saturating_add(if require_complete { 24 } else { 1 });
             }
             StateKind::Str(text) => {
-                total = total.saturating_add((text.len() + 2).saturating_mul(weight));
+                total = total.saturating_add(text.len().saturating_add(2));
             }
             StateKind::Array(arr) => {
                 let len = arr.len();
-                total = total.saturating_add((len + 2).saturating_mul(weight));
-                if len <= ARRAY_SAMPLE_ITEMS * 2 {
-                    for item in arr.iter() {
-                        stack.push((item, weight));
-                    }
-                } else {
-                    let per_sample = (len / ARRAY_SAMPLE_ITEMS).max(1);
-                    for index in 0..ARRAY_SAMPLE_ITEMS {
-                        if let Some(item) = arr.get(index) {
-                            stack.push((item, weight.saturating_mul(per_sample)));
-                        }
-                    }
+                total = total.saturating_add(len.saturating_add(2));
+                if require_complete && visits.saturating_add(len) > max_visits {
+                    return None;
+                }
+                for item in arr.iter() {
+                    stack.push(item);
                 }
             }
             StateKind::Object(map) => {
-                total = total.saturating_add(2usize.saturating_mul(weight));
-                for index in 0..map.len().min(64) {
+                let len = map.len();
+                total = total.saturating_add(2);
+                if require_complete && visits.saturating_add(len) > max_visits {
+                    return None;
+                }
+                for index in 0..len {
                     if let Some((k, v)) = map.entry_at(index) {
-                        total = total.saturating_add((k.len() + 4).saturating_mul(weight));
-                        stack.push((v, weight));
+                        total = total.saturating_add(k.len().saturating_add(4));
+                        stack.push(v);
                     }
                 }
             }
         }
     }
-    total
+    Some(total)
 }

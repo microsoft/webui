@@ -2636,7 +2636,7 @@ fn streaming_overlapping_sibling_boundaries_dedup_large_shared_keys_and_respect_
         "footer": "Bottom Footer",
         "todos": "tiny",
     });
-    let mut session2 = new_session(protocol, "/");
+    let mut session2 = new_session(Arc::clone(&protocol), "/");
     let b0 = session2.start(&large_extra).unwrap().boundary.unwrap();
     let _c0 = session2
         .resume_current(b0.instance_id, BoundaryMode::Final)
@@ -2652,6 +2652,61 @@ fn streaming_overlapping_sibling_boundaries_dedup_large_shared_keys_and_respect_
         "cost gate must emit fresh state rather than pinning an 80 KB unused key: {second_html}"
     );
     assert!(second_html.contains(r#""state":{"footer":"Bottom Footer","todos":"tiny"}"#));
+
+    // Case 3: Value-backed extra key whose large payload appears AFTER index 4 in an array
+    // must not be underpriced by prefix sampling — must fall back to fresh state.
+    let mut tail_heavy = vec![
+        test_json!(1),
+        test_json!(2),
+        test_json!(3),
+        test_json!(4),
+        test_json!("h".repeat(16 * 1024)),
+    ];
+    tail_heavy.push(test_json!(6));
+    let tail_heavy_state = test_json!({
+        "header": tail_heavy,
+        "footer": "Bottom Footer",
+        "todos": "t".repeat(1024),
+    });
+    let mut session3 = new_session(Arc::clone(&protocol), "/");
+    let b0 = session3.start(&tail_heavy_state).unwrap().boundary.unwrap();
+    let _c0 = session3
+        .resume_current(b0.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let b1 = session3.advance().unwrap().boundary.unwrap();
+    let c1 = session3
+        .resume_current(b1.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(session3.advance().unwrap().done);
+    let third_html = String::from_utf8(c1.bytes).unwrap();
+    assert!(
+        !third_html.contains("stateRef"),
+        "tail-heavy array in extra key must not be underpriced on Value path: {third_html}"
+    );
+
+    // Case 4: Value-backed extra key exceeding the traversal visit cap conservatively
+    // falls back to fresh state rather than assuming incomplete retained cost is small.
+    let wide_extra: Vec<serde_json::Value> = (0..1_500).map(|i| test_json!(i)).collect();
+    let wide_extra_state = test_json!({
+        "header": wide_extra,
+        "footer": "Bottom Footer",
+        "todos": "t".repeat(20 * 1024),
+    });
+    let mut session4 = new_session(protocol, "/");
+    let b0 = session4.start(&wide_extra_state).unwrap().boundary.unwrap();
+    let _c0 = session4
+        .resume_current(b0.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let b1 = session4.advance().unwrap().boundary.unwrap();
+    let c1 = session4
+        .resume_current(b1.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(session4.advance().unwrap().done);
+    let fourth_html = String::from_utf8(c1.bytes).unwrap();
+    assert!(
+        !fourth_html.contains("stateRef"),
+        "incomplete extra-key traversal on Value path must conservatively fall back to fresh state: {fourth_html}"
+    );
 }
 
 #[test]
