@@ -160,12 +160,11 @@ pub fn parse_html_tag(html: &str, start: usize) -> Option<HtmlTag<'_>> {
     }
     let name = &html[name_start..cursor];
     let close = find_tag_close(bytes, cursor)?;
-    let trimmed_end = html[cursor..close].trim_end().len() + cursor;
-    let self_closing = !closing && trimmed_end > cursor && bytes[trimmed_end - 1] == b'/';
+    let self_closing = !closing && has_self_closing_slash(bytes, cursor, close);
     let attrs = if closing {
         ""
     } else if self_closing {
-        &html[cursor..trimmed_end - 1]
+        &html[cursor..close - 1]
     } else {
         &html[cursor..close]
     };
@@ -177,6 +176,84 @@ pub fn parse_html_tag(html: &str, start: usize) -> Option<HtmlTag<'_>> {
         close,
         end: close + 1,
     })
+}
+
+/// Return true only when `bytes[close - 1] == b'/'` is a real HTML5 self-closing
+/// solidus immediately before `>` and outside any quoted or unquoted attribute
+/// value (so `href=styles/theme/>` and `href=styles/theme/ >` keep their `/`).
+#[inline]
+fn has_self_closing_slash(bytes: &[u8], attr_start: usize, close: usize) -> bool {
+    if close <= attr_start || bytes[close - 1] != b'/' {
+        return false;
+    }
+    #[derive(Clone, Copy)]
+    enum State {
+        BeforeName,
+        Name,
+        AfterName,
+        BeforeVal,
+        Quoted(u8),
+        UnquotedVal,
+    }
+    let mut state = State::BeforeName;
+    for &b in &bytes[attr_start..close - 1] {
+        state = match state {
+            State::BeforeName => {
+                if b.is_ascii_whitespace() || b == b'/' {
+                    State::BeforeName
+                } else {
+                    State::Name
+                }
+            }
+            State::Name => {
+                if b == b'=' {
+                    State::BeforeVal
+                } else if b.is_ascii_whitespace() {
+                    State::AfterName
+                } else if b == b'/' {
+                    State::BeforeName
+                } else {
+                    State::Name
+                }
+            }
+            State::AfterName => {
+                if b == b'=' {
+                    State::BeforeVal
+                } else if b.is_ascii_whitespace() || b == b'/' {
+                    State::BeforeName
+                } else {
+                    State::Name
+                }
+            }
+            State::BeforeVal => {
+                if b.is_ascii_whitespace() {
+                    State::BeforeVal
+                } else if b == b'"' || b == b'\'' {
+                    State::Quoted(b)
+                } else {
+                    State::UnquotedVal
+                }
+            }
+            State::Quoted(q) => {
+                if b == q {
+                    State::BeforeName
+                } else {
+                    State::Quoted(q)
+                }
+            }
+            State::UnquotedVal => {
+                if b.is_ascii_whitespace() {
+                    State::BeforeName
+                } else {
+                    State::UnquotedVal
+                }
+            }
+        };
+    }
+    !matches!(
+        state,
+        State::BeforeVal | State::Quoted(_) | State::UnquotedVal
+    )
 }
 
 /// Find the byte index immediately after `-->` starting at `after_open`.
@@ -226,6 +303,13 @@ pub fn is_void_element(tag_name: &str) -> bool {
             | b"track"
             | b"wbr"
     )
+}
+
+/// Return true for HTML5 foreign-content root elements (`svg`, `math`).
+#[inline]
+#[must_use]
+pub fn is_foreign_root(tag_name: &str) -> bool {
+    tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math")
 }
 
 /// Return true for HTML5 raw-text, RCDATA, and opaque elements whose bodies
@@ -349,5 +433,32 @@ mod tests {
 
         let comment = "<!-- a -- b -->tail";
         assert_eq!(&comment[find_comment_end(comment.as_bytes(), 4)..], "tail");
+    }
+
+    #[test]
+    fn preserves_trailing_slash_in_unquoted_attribute_values() {
+        for html in [
+            "<link rel=stylesheet href=styles/theme/ >",
+            "<link rel=stylesheet href=styles/theme/>",
+        ] {
+            let tag = parse_html_tag(html, 0).expect("valid link tag");
+            assert_eq!(tag.name, "link");
+            assert!(
+                !tag.self_closing,
+                "unquoted attribute trailing slash must not be treated as self-closing: {html}"
+            );
+            let href = HtmlAttrs::new(tag.attrs)
+                .find(|a| a.name == "href")
+                .and_then(|a| a.value);
+            assert_eq!(href, Some("styles/theme/"), "tag: {html}");
+        }
+
+        let self_closing = parse_html_tag(r#"<link rel="stylesheet" href="styles/theme/"/>"#, 0)
+            .expect("quoted self-closing link");
+        assert!(self_closing.self_closing);
+        let href = HtmlAttrs::new(self_closing.attrs)
+            .find(|a| a.name == "href")
+            .and_then(|a| a.value);
+        assert_eq!(href, Some("styles/theme/"));
     }
 }

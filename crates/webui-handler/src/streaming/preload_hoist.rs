@@ -163,6 +163,7 @@ pub(super) fn extract_hoisted_links(
     let mut template_stack = TemplateStack::new();
     let mut shadow_depth = 0usize;
     let mut inert_depth = 0usize;
+    let mut foreign_depth = 0usize;
     let mut preloaded_styles = StylePreloadSet::new();
 
     while index < bytes.len() {
@@ -187,7 +188,9 @@ pub(super) fn extract_hoisted_links(
         };
 
         if tag.closing {
-            if tag.name.eq_ignore_ascii_case("template") {
+            if webui_protocol::html_scan::is_foreign_root(tag.name) {
+                foreign_depth = foreign_depth.saturating_sub(1);
+            } else if tag.name.eq_ignore_ascii_case("template") {
                 if let Some(is_shadow) = template_stack.pop() {
                     if is_shadow {
                         shadow_depth = shadow_depth.saturating_sub(1);
@@ -200,8 +203,18 @@ pub(super) fn extract_hoisted_links(
             continue;
         }
 
-        // HTML5 raw-text/RCDATA/opaque elements never self-close on `/>`.
-        if is_raw_text_element(tag.name) {
+        if webui_protocol::html_scan::is_foreign_root(tag.name) {
+            if !tag.self_closing {
+                foreign_depth += 1;
+            }
+            index = tag.end;
+            continue;
+        }
+
+        // HTML5 raw-text/RCDATA/opaque elements never self-close on `/>`,
+        // except inside foreign content (`<svg>`/`<math>`) where tags parse
+        // normally and self-closing `<title/>` / `<style/>` close immediately.
+        if foreign_depth == 0 && is_raw_text_element(tag.name) {
             index = find_raw_text_close(bytes, tag.end, tag.name);
             continue;
         }
@@ -547,5 +560,25 @@ mod tests {
             omitted.is_empty(),
             "inert/raw-text bytes inside <textarea />/<script />/<template /> must never be omitted"
         );
+    }
+
+    #[test]
+    fn preserves_unquoted_trailing_slash_and_scans_past_self_closing_svg_title() {
+        let html = concat!(
+            r#"<svg><title/></svg>"#,
+            r#"<link rel=stylesheet href=styles/theme/ >"#,
+            r#"<link rel=stylesheet href=styles/dir/>"#,
+        );
+        let mut hoisted = String::new();
+        let mut omitted = Vec::new();
+        extract_hoisted_links(html, None, &mut hoisted, &mut omitted);
+        assert_eq!(
+            hoisted,
+            concat!(
+                r#"<link rel="preload" as="style" href="styles/theme/">"#,
+                r#"<link rel="preload" as="style" href="styles/dir/">"#,
+            )
+        );
+        assert!(omitted.is_empty());
     }
 }

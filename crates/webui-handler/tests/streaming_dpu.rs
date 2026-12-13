@@ -8,7 +8,10 @@
 use std::sync::Arc;
 
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
-use webui_handler::{BoundaryMode, Protocol, SessionOptions, StreamingSession, WebUIHandler};
+use webui_handler::{
+    BoundaryInstanceId, BoundaryMode, HandlerError, Protocol, SessionOptions, StreamingSession,
+    WebUIHandler,
+};
 use webui_parser::plugin::webui::WebUIParserPlugin;
 use webui_parser::{ComponentRegistration, CssStrategy, DomStrategy, HtmlParser, ParserOptions};
 use webui_protocol::{ComponentData, InitialStateStrategy, StateProjectionMode, WebUIProtocol};
@@ -504,5 +507,163 @@ fn light_dom_component_inside_entry_boundary_defers_and_patches_out_of_order() {
         "{p0_html}"
     );
     assert!(!p0_html.contains("enclosingSpanInstanceId"), "{p0_html}");
+    assert!(session.advance().unwrap().done);
+}
+
+#[test]
+fn update_rejects_out_of_range_instance_ids_without_panicking() {
+    let protocol = build_protocol(
+        &document(r#"<boundary name="slot"><p>{{msg}}</p></boundary>"#),
+        &[],
+        ParserOptions::default(),
+    );
+    let mut session = new_session(protocol, None);
+    let s0 = session.start(&test_json!({ "msg": "hi" })).unwrap();
+    let b0 = s0.boundary.unwrap();
+    session
+        .resume(
+            b0.instance_id,
+            &test_json!({ "msg": "hi" }),
+            BoundaryMode::Updatable,
+        )
+        .unwrap();
+
+    for bad_id in [512u32, 999, u32::MAX] {
+        let err = session
+            .update(
+                BoundaryInstanceId::from_raw(bad_id),
+                &test_json!({ "msg": "next" }),
+            )
+            .expect_err("out-of-range instance ID must fail fallibly");
+        assert!(
+            matches!(err, HandlerError::StreamingBoundary(_)),
+            "expected StreamingBoundary error for {bad_id}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn sparse_declaration_id_and_braced_boundary_key_stream_cleanly() {
+    use std::collections::HashMap;
+    use webui_protocol::{FragmentList, WebUIFragment};
+
+    let sparse_decl_0 = 1_000_000u32;
+    let sparse_decl_1 = 1_000_001u32;
+    let mut b0_frag = WebUIFragment::boundary(
+        sparse_decl_0,
+        "index.html",
+        "sparse-first",
+        Some("{{ first_key.id }}".to_string()),
+    );
+    let mut b1_frag = WebUIFragment::boundary(
+        sparse_decl_1,
+        "index.html",
+        "sparse-second",
+        Some("{{ second_key.id }}".to_string()),
+    );
+    if let Some(webui_protocol::web_ui_fragment::Fragment::Boundary(ref mut b)) = b0_frag.fragment {
+        b.deferrable = true;
+    }
+    if let Some(webui_protocol::web_ui_fragment::Fragment::Boundary(ref mut b)) = b1_frag.fragment {
+        b.deferrable = true;
+    }
+    let structural = |name: &str| WebUIFragment::signal(format!("}}}}}}webui:{name}"), true);
+    let fragments = HashMap::from([(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![
+                WebUIFragment::raw("<!doctype html><html><head>"),
+                structural("head_start"),
+                structural("head_end"),
+                WebUIFragment::raw("</head><body>"),
+                structural("body_start"),
+                b0_frag,
+                WebUIFragment::raw("<p>first</p>"),
+                WebUIFragment::boundary_end(sparse_decl_0),
+                b1_frag,
+                WebUIFragment::raw("<p>second</p>"),
+                WebUIFragment::boundary_end(sparse_decl_1),
+                structural("body_end"),
+                WebUIFragment::raw("</body></html>"),
+            ],
+            contains_boundary: true,
+        },
+    )]);
+    let mut proto = WebUIProtocol::new(fragments);
+    proto.build_id = "sparse-test".into();
+    let encoded = proto.to_protobuf().expect("sparse protocol encodes");
+    let protocol = Arc::new(Protocol::from_protobuf(&encoded).expect("sparse protocol validates"));
+
+    let mut session = new_session(protocol, None);
+    let s0 = session
+        .start(&test_json!({
+            "first_key": { "id": "row-42" },
+            "second_key": { "id": "row-99" },
+            "unused": "dropped"
+        }))
+        .unwrap();
+    let b0 = s0.boundary.expect("first boundary discovered");
+    assert_eq!(b0.declaration_id, sparse_decl_0);
+    assert_eq!(
+        b0.key,
+        Some(webui_handler::BoundaryKey::String("row-42".into()))
+    );
+
+    // Deferring b0 advances into b1 using ONLY the projected state snapshot;
+    // `second_key` is retained exclusively because ContinuationStatePlan
+    // normalized `{{ second_key.id }}` to top-level key `second_key`.
+    let s1 = session.advance().unwrap();
+    assert!(utf8(&s1.bytes).contains(r#"<?marker name="wb0">"#));
+    let b1 = s1.boundary.expect("second boundary discovered");
+    assert_eq!(b1.declaration_id, sparse_decl_1);
+    assert_eq!(
+        b1.key,
+        Some(webui_handler::BoundaryKey::String("row-99".into()))
+    );
+
+    let s2 = session.advance().unwrap();
+    assert!(utf8(&s2.bytes).contains(r#"<?marker name="wb1">"#));
+    let p1 = session
+        .resume_current(b1.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(utf8(&p1.bytes).contains("<p>second</p>"));
+    let p0 = session
+        .resume_current(b0.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(utf8(&p0.bytes).contains("<p>first</p>"));
+    assert!(session.advance().unwrap().done);
+}
+
+#[test]
+fn late_deferred_boundary_after_many_inline_commits_works_cleanly() {
+    let mut body = String::new();
+    for i in 0..32 {
+        body.push_str(&format!(r#"<boundary name="b{i}"><p>{i}</p></boundary>"#));
+    }
+    let protocol = build_protocol(&document(&body), &[], ParserOptions::default());
+    let mut session = new_session(protocol, None);
+
+    let mut step = session.start(&test_json!({})).unwrap();
+    for _ in 0..31 {
+        let b = step.boundary.expect("inline boundary");
+        session
+            .resume_current(b.instance_id, BoundaryMode::Final)
+            .unwrap();
+        step = session.advance().unwrap();
+    }
+    let late = step.boundary.expect("late boundary 31");
+    assert_eq!(late.instance_id.raw(), 31);
+    let shell_end = session.advance().unwrap();
+    assert!(utf8(&shell_end.bytes).contains(r#"<?marker name="wb31">"#));
+    assert_eq!(session.deferred_count(), 1);
+    let patch = session
+        .resume_current(late.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(
+        utf8(&patch.bytes).contains(r#"<template for="wb31"><p>31</p></template>"#),
+        "{}",
+        utf8(&patch.bytes)
+    );
+    assert_eq!(session.deferred_count(), 0);
     assert!(session.advance().unwrap().done);
 }

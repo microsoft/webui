@@ -83,7 +83,7 @@ pub struct Protocol {
     fragment_ids: Vec<Arc<str>>,
     fragment_slots: HashMap<Arc<str>, u32>,
     route_index: CompiledRouteIndex,
-    boundary_declarations: OnceLock<Box<[Option<BoundaryDeclaration>]>>,
+    boundary_declarations: OnceLock<BoundaryDeclarationIndex>,
     continuation_state_plans: OnceLock<Box<[OnceLock<PreparedContinuationStatePlan>]>>,
     mpa_route_patterns: OnceLock<Box<[OnceLock<crate::mpa::MpaRoutePatterns>]>>,
     // Validate static opening placement once, only when this artifact streams.
@@ -360,10 +360,10 @@ impl Protocol {
     /// owner or name.
     #[inline]
     pub(crate) fn boundary_declaration(&self, declaration_id: u32) -> Option<&BoundaryDeclaration> {
-        let table = self
+        let index = self
             .boundary_declarations
             .get_or_init(|| build_boundary_declarations(&self.protocol, self.css_strategy));
-        table.get(declaration_id as usize)?.as_ref()
+        index.get(declaration_id)
     }
 
     /// Borrow the memoized continuation projection surface for one entry.
@@ -1326,25 +1326,55 @@ struct RequestProtocolIndex<'a> {
 
 // ── Component Inventory ─────────────────────────────────────────────────
 
+enum BoundaryDeclarationIndex {
+    Dense(Box<[Option<BoundaryDeclaration>]>),
+    Sparse(HashMap<u32, BoundaryDeclaration>),
+}
+
+impl BoundaryDeclarationIndex {
+    #[inline]
+    fn get(&self, declaration_id: u32) -> Option<&BoundaryDeclaration> {
+        match self {
+            Self::Dense(table) => table.get(declaration_id as usize)?.as_ref(),
+            Self::Sparse(map) => map.get(&declaration_id),
+        }
+    }
+}
+
 /// Intern the owner, authored name, and static DPU streaming fast-path flags
-/// of every boundary declaration into a dense declaration-ID table.
+/// of every boundary declaration into a declaration-ID index.
+///
+/// Compiler-emitted dense IDs (`0..N`) use a flat slice for zero-hash lookup;
+/// sparse hand-crafted IDs fall back to a map sized by entry count so loading
+/// a sparse declaration never reserves space proportional to the largest ID.
 fn build_boundary_declarations(
     protocol: &WebUIProtocol,
     css_strategy: webui_protocol::CssStrategy,
-) -> Box<[Option<BoundaryDeclaration>]> {
-    let mut max_id: Option<usize> = None;
+) -> BoundaryDeclarationIndex {
+    let mut entry_count = 0usize;
+    let mut max_id = 0usize;
     for list in protocol.fragments.values() {
         for fragment in &list.fragments {
             if let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_ref() {
-                let id = boundary.declaration_id as usize;
-                max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+                entry_count += 1;
+                max_id = max_id.max(boundary.declaration_id as usize);
             }
         }
     }
-    let Some(max_id) = max_id else {
-        return Box::new([]);
+    if entry_count == 0 {
+        return BoundaryDeclarationIndex::Dense(Box::new([]));
+    }
+    let use_dense = max_id < entry_count.saturating_mul(2).max(16);
+    let mut dense = if use_dense {
+        (0..=max_id).map(|_| None).collect::<Vec<_>>()
+    } else {
+        Vec::new()
     };
-    let mut table: Vec<Option<BoundaryDeclaration>> = (0..=max_id).map(|_| None).collect();
+    let mut sparse = if use_dense {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(entry_count)
+    };
     for list in protocol.fragments.values() {
         let frags = &list.fragments;
         for (start_idx, fragment) in frags.iter().enumerate() {
@@ -1362,15 +1392,24 @@ fn build_boundary_declarations(
                 .map_or(frags.len(), |off| start_idx + 1 + off);
             let (may_emit_link, hydration_class) =
                 analyze_boundary_body(protocol, css_strategy, &frags[start_idx + 1..end_idx]);
-            table[boundary.declaration_id as usize] = Some(BoundaryDeclaration {
+            let entry = BoundaryDeclaration {
                 owner: Arc::from(boundary.owner_fragment_id.as_str()),
                 name: Arc::from(boundary.name.as_str()),
                 may_emit_link,
                 hydration_class,
-            });
+            };
+            if use_dense {
+                dense[boundary.declaration_id as usize] = Some(entry);
+            } else {
+                sparse.insert(boundary.declaration_id, entry);
+            }
         }
     }
-    table.into_boxed_slice()
+    if use_dense {
+        BoundaryDeclarationIndex::Dense(dense.into_boxed_slice())
+    } else {
+        BoundaryDeclarationIndex::Sparse(sparse)
+    }
 }
 
 fn analyze_boundary_body(

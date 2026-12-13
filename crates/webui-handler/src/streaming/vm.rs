@@ -97,7 +97,13 @@ pub(crate) struct ContinuationVm {
     frames: Vec<Frame>,
     pending: Option<PendingBoundary>,
     active: Option<ActiveBoundary>,
-    deferred: Vec<Option<DeferredBoundary>>,
+    /// Compact `instance_id -> deferred_entries` index (`u16::MAX` = not deferred).
+    ///
+    /// Keeps empty slots for earlier inline commits at 2 bytes instead of
+    /// `size_of::<Option<DeferredBoundary>>()`, while storing occupied
+    /// descriptors densely without per-boundary `Box` allocations.
+    deferred_index: Vec<u16>,
+    deferred_entries: Vec<Option<DeferredBoundary>>,
     deferred_count: usize,
     at_body_end: bool,
     open_spans: Vec<OpenSpan>,
@@ -345,7 +351,8 @@ impl ContinuationVm {
             frames,
             pending: None,
             active: None,
-            deferred: Vec::new(),
+            deferred_index: Vec::new(),
+            deferred_entries: Vec::new(),
             deferred_count: 0,
             at_body_end: false,
             open_spans: Vec::new(),
@@ -398,7 +405,14 @@ impl ContinuationVm {
             }
         }
         let index = instance_id.index()?;
-        if self.deferred.get(index).is_some_and(Option::is_some) {
+        let is_deferred = self
+            .deferred_index
+            .get(index)
+            .copied()
+            .filter(|&slot| slot != u16::MAX)
+            .and_then(|slot| self.deferred_entries.get(slot as usize))
+            .is_some_and(Option::is_some);
+        if is_deferred {
             if self.at_body_end {
                 return Ok(ResumeKind::Deferred);
             }
@@ -433,7 +447,13 @@ impl ContinuationVm {
         let index = instance_id.index()?;
         let word = index >> 6;
         let bit = 1u64 << (index & 63);
-        if self.committed_bits[word] & bit == 0 {
+        let Some(&committed) = self.committed_bits.get(word) else {
+            return Err(boundary_order_error(
+                "update",
+                "the target boundary occurrence has not committed",
+            ));
+        };
+        if committed & bit == 0 {
             return Err(boundary_order_error(
                 "update",
                 "the target boundary occurrence has not committed",
@@ -495,7 +515,15 @@ impl ContinuationVm {
         instance_id: BoundaryInstanceId,
     ) -> Result<DeferredBoundary> {
         let index = instance_id.index()?;
-        let Some(deferred) = self.deferred.get_mut(index).and_then(Option::take) else {
+        let slot = self
+            .deferred_index
+            .get_mut(index)
+            .map(|entry| std::mem::replace(entry, u16::MAX))
+            .filter(|&slot| slot != u16::MAX);
+        let Some(deferred) = slot
+            .and_then(|slot| self.deferred_entries.get_mut(slot as usize))
+            .and_then(Option::take)
+        else {
             return Err(boundary_order_error(
                 "resume",
                 "the supplied deferred boundary occurrence is missing or already committed",
@@ -503,7 +531,8 @@ impl ContinuationVm {
         };
         self.deferred_count = self.deferred_count.saturating_sub(1);
         if self.deferred_count == 0 {
-            self.deferred.clear();
+            self.deferred_index.clear();
+            self.deferred_entries.clear();
         }
         Ok(deferred)
     }
@@ -548,10 +577,13 @@ impl ContinuationVm {
         let index = instance_id.index()?;
         let word = index >> 6;
         let bit = 1u64 << (index & 63);
-        if self.committed_bits[word] & bit != 0 {
+        let Some(committed) = self.committed_bits.get_mut(word) else {
+            return Err(boundary_limit_error(MAX_BOUNDARY_OCCURRENCES));
+        };
+        if *committed & bit != 0 {
             return Err(duplicate_boundary_commit_error(instance_id.raw()));
         }
-        self.committed_bits[word] |= bit;
+        *committed |= bit;
         // Counted only when a checkpoint reaches the client so refused commits
         // never consume the browser's updatable retention budget.
         if mode == BoundaryMode::Updatable {
@@ -628,9 +660,6 @@ impl ContinuationVm {
         }
 
         let index = pending.instance_id.index()?;
-        if self.deferred.len() <= index {
-            self.deferred.resize_with(index + 1, || None);
-        }
         let route_base = if context.route_base == "/" {
             None
         } else {
@@ -647,7 +676,14 @@ impl ContinuationVm {
             context.local_vars.clone()
         };
         let style_source_scope = streaming_state(context)?.style_source_scope();
-        self.deferred[index] = Some(DeferredBoundary {
+        let entry_slot = u16::try_from(self.deferred_entries.len())
+            .ok()
+            .filter(|&slot| slot != u16::MAX)
+            .ok_or_else(|| boundary_limit_error(MAX_BOUNDARY_OCCURRENCES))?;
+        if self.deferred_index.len() <= index {
+            self.deferred_index.resize(index + 1, u16::MAX);
+        }
+        self.deferred_entries.push(Some(DeferredBoundary {
             target: DeferredBodyTarget {
                 instance_id: pending.instance_id,
                 declaration_id: pending.declaration_id,
@@ -659,7 +695,8 @@ impl ContinuationVm {
             route_base,
             route_children,
             style_source_scope,
-        });
+        }));
+        self.deferred_index[index] = entry_slot;
         self.deferred_count = self.deferred_count.saturating_add(1);
         frame.index = end_index + 1;
         self.push(Frame::Fragment(frame))
@@ -1393,9 +1430,10 @@ impl ContinuationVm {
         handler: &WebUIHandler,
         context: &WebUIProcessContext<'_, '_, '_>,
     ) -> Result<Option<BoundaryKey>> {
-        let Some(path) = boundary.key.as_deref() else {
+        let Some(raw) = boundary.key.as_deref() else {
             return Ok(None);
         };
+        let path = boundary_key_path(raw);
         let Some(value) = handler.resolve_value_owned(path, context) else {
             return Err(invalid_boundary_key_error(
                 boundary.declaration_id,
@@ -1876,7 +1914,7 @@ impl ContinuationVm {
             }
             Some(Fragment::Boundary(boundary)) => {
                 if let Some(key) = boundary.key.as_deref() {
-                    insert_top_level_key(keys, key);
+                    insert_top_level_key(keys, boundary_key_path(key));
                 }
                 if !boundary.fallback_fragment_id.is_empty() {
                     pending.push(&boundary.fallback_fragment_id);
@@ -1979,6 +2017,15 @@ fn collect_condition_keys(condition: &ConditionExpr, keys: &mut HashSet<String>)
             _ => {}
         }
     }
+}
+
+#[inline]
+fn boundary_key_path(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("{{")
+        .and_then(|value| value.strip_suffix("}}"))
+        .map_or(trimmed, str::trim)
 }
 
 fn insert_top_level_key(keys: &mut HashSet<String>, path: &str) {

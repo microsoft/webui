@@ -306,6 +306,7 @@ impl WebUIParserPlugin {
         let mut output: Option<String> = None;
         let mut copied_until = 0usize;
         let mut index = 0usize;
+        let mut namespaces = ForeignNamespaceStack::new(MarkupNamespace::Html);
         while index < template.len() {
             let Some(relative) = template[index..].find('<') else {
                 break;
@@ -344,13 +345,21 @@ impl WebUIParserPlugin {
                 continue;
             }
 
-            if !tag.closing && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+            if tag.closing {
+                namespaces.exit_tag(tag.name);
+                index = tag_end;
+                continue;
+            }
+
+            let in_html = namespaces.is_html_context();
+            if in_html && webui_protocol::html_scan::is_raw_text_element(tag.name) {
                 index = webui_protocol::html_scan::find_raw_text_close(
                     template.as_bytes(),
                     tag_end,
                     tag.name,
                 );
             } else {
+                namespaces.enter_tag(&tag);
                 index = tag_end;
             }
         }
@@ -5233,6 +5242,22 @@ mod tests {
         assert_eq!(metadata.matches("<boundary>").count(), 3);
         assert_eq!(metadata.matches("</boundary>").count(), 3);
         assert!(!metadata.contains("ready"));
+    }
+
+    #[test]
+    fn component_metadata_strips_boundary_after_self_closing_svg_title() {
+        let source = concat!(
+            r#"<svg><title/></svg>"#,
+            r#"<boundary name="panel"><p>body</p></boundary>"#,
+            r#"<svg><foreignObject><textarea><boundary name="literal"></textarea></foreignObject></svg>"#,
+        );
+        let expected = concat!(
+            r#"<svg><title/></svg>"#,
+            r#"<p>body</p>"#,
+            r#"<svg><foreignObject><textarea><boundary name="literal"></textarea></foreignObject></svg>"#,
+        );
+        let stripped = WebUIParserPlugin::strip_boundary_directive_tags(source);
+        assert_eq!(stripped, expected);
     }
 
     /// Test helper: compile a template and unwrap. The vast majority of tests

@@ -215,12 +215,19 @@ public sealed class StreamingSession : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(stateJson);
 
-        if (!NativeBindings.StartStreamingSession(_handle, stateJson, out var view))
+        try
         {
-            throw NativeFailure(nameof(Start));
-        }
+            if (!NativeBindings.StartStreamingSession(_handle, stateJson, out var view))
+            {
+                throw NativeFailure(nameof(Start));
+            }
 
-        return ReadStepView(in view, nameof(Start));
+            return ReadStepView(in view, nameof(Start));
+        }
+        finally
+        {
+            GC.KeepAlive(_handle);
+        }
     }
 
     /// <summary>
@@ -248,17 +255,24 @@ public sealed class StreamingSession : IDisposable
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        if (!NativeBindings.ResumeStreamingSession(
-                _handle,
-                instanceId,
-                stateJson,
-                (uint)mode,
-                out var view))
+        try
         {
-            throw NativeFailure(nameof(Resume));
-        }
+            if (!NativeBindings.ResumeStreamingSession(
+                    _handle,
+                    instanceId,
+                    stateJson,
+                    (uint)mode,
+                    out var view))
+            {
+                throw NativeFailure(nameof(Resume));
+            }
 
-        return ReadStepView(in view, nameof(Resume));
+            return ReadStepView(in view, nameof(Resume));
+        }
+        finally
+        {
+            GC.KeepAlive(_handle);
+        }
     }
 
     /// <summary>
@@ -274,16 +288,23 @@ public sealed class StreamingSession : IDisposable
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
-        if (!NativeBindings.ResumeCurrentStreamingSession(
-                _handle,
-                instanceId,
-                (uint)mode,
-                out var view))
+        try
         {
-            throw NativeFailure(nameof(ResumeCurrent));
-        }
+            if (!NativeBindings.ResumeCurrentStreamingSession(
+                    _handle,
+                    instanceId,
+                    (uint)mode,
+                    out var view))
+            {
+                throw NativeFailure(nameof(ResumeCurrent));
+            }
 
-        return ReadStepView(in view, nameof(ResumeCurrent));
+            return ReadStepView(in view, nameof(ResumeCurrent));
+        }
+        finally
+        {
+            GC.KeepAlive(_handle);
+        }
     }
 
     /// <summary>
@@ -310,12 +331,19 @@ public sealed class StreamingSession : IDisposable
     public StreamingStep Advance()
     {
         ThrowIfDisposed();
-        if (!NativeBindings.AdvanceStreamingSession(_handle, out var view))
+        try
         {
-            throw NativeFailure(nameof(Advance));
-        }
+            if (!NativeBindings.AdvanceStreamingSession(_handle, out var view))
+            {
+                throw NativeFailure(nameof(Advance));
+            }
 
-        return ReadStepView(in view, nameof(Advance));
+            return ReadStepView(in view, nameof(Advance));
+        }
+        finally
+        {
+            GC.KeepAlive(_handle);
+        }
     }
 
     /// <summary>
@@ -333,20 +361,27 @@ public sealed class StreamingSession : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(patchJson);
 
-        if (!NativeBindings.UpdateStreamingSession(
-                _handle,
-                instanceId,
-                patchJson,
-                out IntPtr bytesPtr,
-                out nuint length))
+        try
         {
-            throw NativeFailure(nameof(Update));
-        }
+            if (!NativeBindings.UpdateStreamingSession(
+                    _handle,
+                    instanceId,
+                    patchJson,
+                    out IntPtr bytesPtr,
+                    out nuint length))
+            {
+                throw NativeFailure(nameof(Update));
+            }
 
-        return length == 0
-            ? Array.Empty<byte>()
-            : NativeBindings.ReadBorrowedBytes(bytesPtr, length)
-                ?? throw NativeFailure($"{nameof(Update)} byte copy");
+            return length == 0
+                ? Array.Empty<byte>()
+                : NativeBindings.ReadBorrowedBytes(bytesPtr, length)
+                    ?? throw NativeFailure($"{nameof(Update)} byte copy");
+        }
+        finally
+        {
+            GC.KeepAlive(_handle);
+        }
     }
 
     /// <summary>

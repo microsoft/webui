@@ -332,8 +332,17 @@ import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/stati
 startStreaming({
   spans: streamingSpans,
   styles: streamingStyles,
-  staticHosts: streamingStaticHosts,
+  staticHosts: streamingStaticHosts(async () => {
+    await import('./streaming-hosts.js');
+  }),
 });
+```
+
+```typescript
+// src/streaming-hosts.ts - lazy host chunk loaded only when a streamed boundary needs static hosts
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+
+staticHosts();
 ```
 
 Register this file as a normal entry in your bundler, alongside the application

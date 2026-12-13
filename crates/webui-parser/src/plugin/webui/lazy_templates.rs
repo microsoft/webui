@@ -289,6 +289,7 @@ fn push_ordinary(section: &TemplateSectionMeta, pending: &mut Vec<usize>) {
 
 fn collect_elements(html: &str, components: &mut HashSet<String>) {
     let mut cursor = 0;
+    let mut namespaces = super::ForeignNamespaceStack::new(super::MarkupNamespace::Html);
     while let Some(offset) = html[cursor..].find('<') {
         cursor += offset;
         let remaining = &html[cursor..];
@@ -296,17 +297,24 @@ fn collect_elements(html: &str, components: &mut HashSet<String>) {
             cursor += 1;
             continue;
         };
-        if !tag.closing && tag.name.contains('-') {
+        if tag.closing {
+            namespaces.exit_tag(tag.name);
+            cursor += tag.close + 1;
+            continue;
+        }
+        if tag.name.contains('-') {
             components.insert(tag.name.to_owned());
         }
 
-        if !tag.closing && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+        if namespaces.is_html_context() && webui_protocol::html_scan::is_raw_text_element(tag.name)
+        {
             cursor += webui_protocol::html_scan::find_raw_text_close(
                 remaining.as_bytes(),
                 tag.close + 1,
                 tag.name,
             );
         } else {
+            namespaces.enter_tag(&tag);
             cursor += tag.close + 1;
         }
     }
@@ -367,5 +375,24 @@ mod tests {
             assert!(json.contains(r#"[0,"option",-1,"#), "{json}");
             assert!(json.contains(r#"[1,"option",-1,"#), "{json}");
         }
+    }
+
+    #[test]
+    fn lazy_dependencies_include_custom_elements_after_self_closing_svg_title() {
+        let source = r#"<if condition="open" lazy><svg><title/></svg><my-widget></my-widget></if>"#;
+        let meta = compile_to_metadata("test-svg-lazy", source.into(), Vec::new()).unwrap();
+        let dep_plan = DepPlan::build(&meta);
+        let plan = Plan::new("test-svg-lazy", &meta, &dep_plan).unwrap();
+        let fragments = plan.emit("test-svg-lazy", &meta, &dep_plan);
+        assert_eq!(fragments.len(), 1);
+        assert!(
+            fragments[0]
+                .data
+                .dependencies
+                .iter()
+                .any(|dep| dep == "my-widget"),
+            "expected my-widget dependency, got {:?}",
+            fragments[0].data.dependencies
+        );
     }
 }
