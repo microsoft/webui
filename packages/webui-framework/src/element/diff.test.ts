@@ -400,6 +400,40 @@ describe('syncRepeat', () => {
       syncRepeat(host, repeat);
       assert.deepEqual(repeat.instances, [oldInstances[1], oldInstances[0]]);
       assert.equal(warningCount, 1);
+
+      // A throwing row update during a same-length duplicate-key fallback must
+      // still have cleared key identity so the next valid update (even with the
+      // previous valid keys reversed) reuses rows by position instead of moving
+      // them by stale keys.
+      const baseUpdate = host.$updateInstance;
+      let throwOnce = true;
+      host.$updateInstance = (instance, requireKnown, root) => {
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('row update failed');
+        }
+        baseUpdate(instance, requireKnown, root);
+      };
+      currentItems = [{ id: 6 }, { id: 6 }];
+      assert.throws(() => syncRepeat(host, repeat), /row update failed/);
+      assert.deepEqual(repeat.keyState?.keys, []);
+      assert.equal(repeat.instances[0].scope?.u, 1);
+
+      inserted.length = 0;
+      updated.length = 0;
+      currentItems = [{ id: 4 }, { id: 5 }];
+      syncRepeat(host, repeat);
+      assert.deepEqual(repeat.instances, [oldInstances[1], oldInstances[0]]);
+      assert.deepEqual(inserted, []);
+      assert.deepEqual(updated, [oldInstances[1], oldInstances[0]]);
+      assert.deepEqual(repeat.keyState?.keys, [4, 5]);
+      assert.equal(repeat.instances[0].scope?.u, 0);
+      assert.equal(repeat.instances[1].scope?.u, 0);
+
+      currentItems = [{ id: 5 }, { id: 4 }];
+      syncRepeat(host, repeat);
+      assert.deepEqual(repeat.instances, [oldInstances[0], oldInstances[1]]);
+      assert.deepEqual(repeat.keyState?.keys, [5, 4]);
     } finally {
       console.warn = originalWarn;
     }

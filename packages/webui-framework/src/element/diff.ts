@@ -506,12 +506,15 @@ export function syncRepeat(
     reconcileByKey(host, rep, items, container, state!, full);
     return;
   }
-  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && state && !order && items.length) {
-    warnKeyFallback(rep, state);
+  if (state && !order) {
+    if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && items.length) {
+      warnKeyFallback(rep, state);
+    }
+    clearRepeatKeyState(state);
   }
   syncPositional(host, rep, items, container, full);
-  if (state) {
-    if (order && rep.instances.length === items.length) commitKeyIdentity(state);
+  if (state && order) {
+    if (rep.instances.length === items.length) commitKeyIdentity(state);
     else clearRepeatKeyState(state);
   }
 }
