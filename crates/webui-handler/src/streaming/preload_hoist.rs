@@ -27,7 +27,8 @@
 use std::ops::Range;
 
 use webui_protocol::html_scan::{
-    find_comment_end, find_raw_text_close, is_raw_text_element, parse_html_tag, HtmlAttrs,
+    find_comment_end, find_raw_text_close, is_raw_text_element, parse_html_tag,
+    ForeignNamespaceStack, HtmlAttrs,
 };
 
 use crate::{ResponseWriter, Result};
@@ -163,7 +164,7 @@ pub(super) fn extract_hoisted_links(
     let mut template_stack = TemplateStack::new();
     let mut shadow_depth = 0usize;
     let mut inert_depth = 0usize;
-    let mut foreign_depth = 0usize;
+    let mut namespaces = ForeignNamespaceStack::new();
     let mut preloaded_styles = StylePreloadSet::new();
 
     while index < bytes.len() {
@@ -188,9 +189,7 @@ pub(super) fn extract_hoisted_links(
         };
 
         if tag.closing {
-            if webui_protocol::html_scan::is_foreign_root(tag.name) {
-                foreign_depth = foreign_depth.saturating_sub(1);
-            } else if tag.name.eq_ignore_ascii_case("template") {
+            if namespaces.is_html_context() && tag.name.eq_ignore_ascii_case("template") {
                 if let Some(is_shadow) = template_stack.pop() {
                     if is_shadow {
                         shadow_depth = shadow_depth.saturating_sub(1);
@@ -199,28 +198,24 @@ pub(super) fn extract_hoisted_links(
                     }
                 }
             }
+            namespaces.exit_tag(tag.name);
             index = tag.end;
             continue;
         }
 
-        if webui_protocol::html_scan::is_foreign_root(tag.name) {
-            if !tag.self_closing {
-                foreign_depth += 1;
-            }
-            index = tag.end;
-            continue;
-        }
+        let in_html = namespaces.is_html_context();
 
-        // HTML5 raw-text/RCDATA/opaque elements never self-close on `/>`,
-        // except inside foreign content (`<svg>`/`<math>`) where tags parse
-        // normally and self-closing `<title/>` / `<style/>` close immediately.
-        if foreign_depth == 0 && is_raw_text_element(tag.name) {
+        // HTML5 raw-text/RCDATA/opaque elements never self-close on `/>` in
+        // HTML context (including SVG `<foreignObject>` / MathML HTML
+        // integration points), whereas foreign tags like `<svg><title/>` parse
+        // normally and close immediately on `/>`.
+        if in_html && is_raw_text_element(tag.name) {
             index = find_raw_text_close(bytes, tag.end, tag.name);
             continue;
         }
 
         // HTML5 `<template>` never self-closes on `/>`.
-        if tag.name.eq_ignore_ascii_case("template") {
+        if in_html && tag.name.eq_ignore_ascii_case("template") {
             let is_shadow = has_attr_ignore_case(tag.attrs, "shadowrootmode");
             template_stack.push(is_shadow);
             if is_shadow {
@@ -228,11 +223,12 @@ pub(super) fn extract_hoisted_links(
             } else {
                 inert_depth += 1;
             }
+            namespaces.enter_tag(tag.name, tag.attrs, false);
             index = tag.end;
             continue;
         }
 
-        if inert_depth == 0 && tag.name.eq_ignore_ascii_case("link") {
+        if in_html && inert_depth == 0 && tag.name.eq_ignore_ascii_case("link") {
             let info = inspect_link_attrs(tag.attrs);
             if info.is_stylesheet && !info.is_alternate && !info.disabled {
                 if let Some(href) = info.href.filter(|h| !h.is_empty()) {
@@ -251,6 +247,7 @@ pub(super) fn extract_hoisted_links(
             }
         }
 
+        namespaces.enter_tag(tag.name, tag.attrs, tag.self_closing);
         index = tag.end;
     }
 }
@@ -566,6 +563,7 @@ mod tests {
     fn preserves_unquoted_trailing_slash_and_scans_past_self_closing_svg_title() {
         let html = concat!(
             r#"<svg><title/></svg>"#,
+            r#"<svg><foreignObject><textarea><link rel="preload" as="script" href="/inside-fo-textarea.js"></textarea></foreignObject></svg>"#,
             r#"<link rel=stylesheet href=styles/theme/ >"#,
             r#"<link rel=stylesheet href=styles/dir/>"#,
         );
@@ -579,6 +577,9 @@ mod tests {
                 r#"<link rel="preload" as="style" href="styles/dir/">"#,
             )
         );
-        assert!(omitted.is_empty());
+        assert!(
+            omitted.is_empty(),
+            "literal <link rel=\"preload\"> inside <svg><foreignObject><textarea> must stay intact"
+        );
     }
 }

@@ -305,11 +305,140 @@ pub fn is_void_element(tag_name: &str) -> bool {
     )
 }
 
-/// Return true for HTML5 foreign-content root elements (`svg`, `math`).
-#[inline]
-#[must_use]
-pub fn is_foreign_root(tag_name: &str) -> bool {
-    tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math")
+/// HTML5 markup namespace for foreign-content-aware tag scanning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HtmlNamespace {
+    Html,
+    Svg,
+    MathMl,
+    MathMlTextIntegration,
+}
+
+impl HtmlNamespace {
+    /// Return true when tags in this namespace use HTML element semantics
+    /// (including MathML text integration points).
+    #[inline]
+    #[must_use]
+    pub fn is_html_context(self) -> bool {
+        matches!(self, Self::Html | Self::MathMlTextIntegration)
+    }
+}
+
+/// Lightweight HTML5 foreign-content namespace stack for single-pass scanners.
+///
+/// Performs zero heap allocations when scanning ordinary HTML documents without
+/// `<svg>` or `<math>` elements.
+#[derive(Default)]
+pub struct ForeignNamespaceStack<'a> {
+    frames: Vec<(&'a str, HtmlNamespace)>,
+}
+
+impl<'a> ForeignNamespaceStack<'a> {
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self { frames: Vec::new() }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn current(&self) -> HtmlNamespace {
+        self.frames
+            .last()
+            .map_or(HtmlNamespace::Html, |&(_, ns)| ns)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_html_context(&self) -> bool {
+        self.current().is_html_context()
+    }
+
+    #[inline]
+    pub fn enter_tag(&mut self, tag_name: &'a str, attrs: &str, self_closing: bool) {
+        let current = self.current();
+        if self_closing || (current.is_html_context() && is_void_element(tag_name)) {
+            return;
+        }
+        let next = match current {
+            HtmlNamespace::Html => {
+                if tag_name.eq_ignore_ascii_case("svg") {
+                    HtmlNamespace::Svg
+                } else if tag_name.eq_ignore_ascii_case("math") {
+                    HtmlNamespace::MathMl
+                } else {
+                    HtmlNamespace::Html
+                }
+            }
+            HtmlNamespace::Svg => {
+                if tag_name.eq_ignore_ascii_case("foreignobject")
+                    || tag_name.eq_ignore_ascii_case("desc")
+                    || tag_name.eq_ignore_ascii_case("title")
+                {
+                    HtmlNamespace::Html
+                } else {
+                    HtmlNamespace::Svg
+                }
+            }
+            HtmlNamespace::MathMl => {
+                if tag_name.eq_ignore_ascii_case("mi")
+                    || tag_name.eq_ignore_ascii_case("mo")
+                    || tag_name.eq_ignore_ascii_case("mn")
+                    || tag_name.eq_ignore_ascii_case("ms")
+                    || tag_name.eq_ignore_ascii_case("mtext")
+                {
+                    HtmlNamespace::MathMlTextIntegration
+                } else if tag_name.eq_ignore_ascii_case("annotation-xml")
+                    && is_html_annotation_xml(attrs)
+                {
+                    HtmlNamespace::Html
+                } else {
+                    HtmlNamespace::MathMl
+                }
+            }
+            HtmlNamespace::MathMlTextIntegration => {
+                if tag_name.eq_ignore_ascii_case("mglyph")
+                    || tag_name.eq_ignore_ascii_case("malignmark")
+                {
+                    HtmlNamespace::MathMl
+                } else if tag_name.eq_ignore_ascii_case("svg") {
+                    HtmlNamespace::Svg
+                } else if tag_name.eq_ignore_ascii_case("math") {
+                    HtmlNamespace::MathMl
+                } else {
+                    HtmlNamespace::Html
+                }
+            }
+        };
+        if self.frames.is_empty() && next == HtmlNamespace::Html {
+            return;
+        }
+        self.frames.push((tag_name, next));
+    }
+
+    #[inline]
+    pub fn exit_tag(&mut self, tag_name: &str) {
+        if self.frames.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .frames
+            .iter()
+            .rposition(|&(open, _)| open.eq_ignore_ascii_case(tag_name))
+        {
+            self.frames.truncate(pos);
+        }
+    }
+}
+
+fn is_html_annotation_xml(attrs: &str) -> bool {
+    HtmlAttrs::new(attrs).any(|attr| {
+        attr.name.eq_ignore_ascii_case("encoding")
+            && attr.value.is_some_and(|v| {
+                v.eq_ignore_ascii_case("text/html")
+                    || v.eq_ignore_ascii_case("application/xhtml+xml")
+            })
+    })
 }
 
 /// Return true for HTML5 raw-text, RCDATA, and opaque elements whose bodies
