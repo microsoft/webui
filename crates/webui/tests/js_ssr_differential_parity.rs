@@ -195,12 +195,12 @@ for (const c of cases) {
     const saved = Object.create(null);
     for (const op of c.ops) {
       if (op.op === "start") {
-        const st = op.state;
+        const st = op.stateBytes ? new TextEncoder().encode(op.stateBytes) : op.state;
         if (op.saveAs) saved[op.saveAs] = st;
         const s = session.start(st);
         steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
       } else if (op.op === "resume") {
-        const st = op.state;
+        const st = op.stateBytes ? new TextEncoder().encode(op.stateBytes) : op.state;
         if (op.saveAs) saved[op.saveAs] = st;
         const s = session.resume(op.id, st, op.mode);
         steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
@@ -2021,4 +2021,147 @@ customElements.define("indexed-panel", IndexedPanel);"#,
         res[1]["json"].as_str().unwrap(),
         &rust_partial,
     );
+}
+
+#[test]
+fn parity_streaming_preserves_own_proto_key_in_object_and_bytes() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Proto</title></head><body>
+  <boundary name="b0"><proto-view></proto-view></boundary>
+  <boundary name="b1"><proto-view></proto-view></boundary>
+  <boundary name="b2"><proto-view></proto-view></boundary>
+</body></html>"#,
+        ),
+        (
+            "proto-view.html",
+            r#"<template shadowrootmode="open"><p>{{payload.__proto__.tag}}|{{extra.__proto__}}</p></template>"#,
+        ),
+        (
+            "proto-view.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class ProtoView extends WebUIElement {
+  @observable payload: Record<string, unknown> = {};
+  @observable extra: Record<string, unknown> = {};
+}
+customElements.define("proto-view", ProtoView);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let initial: Value = serde_json::from_str(
+        r#"{"extra":{"__proto__":"prim-init"},"payload":{"__proto__":{"tag":"nested-init"},"label":"ok"}}"#,
+    )
+    .unwrap();
+    let patch: Value = serde_json::from_str(
+        r#"{"extra":{"__proto__":"prim-updated"},"payload":{"__proto__":{"tag":"nested-updated"}}}"#,
+    )
+    .unwrap();
+
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess = StreamingSession::new(
+        handler_arc,
+        protocol_arc,
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("new session");
+
+    let s0 = rust_sess.start(&initial).unwrap();
+    let s1 = rust_sess
+        .resume_current(
+            s0.boundary.as_ref().unwrap().instance_id,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s2 = rust_sess.advance().unwrap();
+    let s3 = rust_sess
+        .resume(
+            s2.boundary.as_ref().unwrap().instance_id,
+            &patch,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s4 = rust_sess.advance().unwrap();
+    let s5 = rust_sess
+        .resume_current(
+            s4.boundary.as_ref().unwrap().instance_id,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s6 = rust_sess.advance().unwrap();
+    assert!(s6.done);
+
+    let rust_steps: Vec<String> = [s0, s1, s2, s3, s4, s5, s6]
+        .into_iter()
+        .map(|s| String::from_utf8(s.bytes).unwrap())
+        .collect();
+    assert!(rust_steps[1].contains("nested-init|prim-init"));
+    assert!(rust_steps[1].contains("\"__proto__\":{\"tag\":\"nested-init\"}"));
+    assert!(rust_steps[3].contains("nested-updated|prim-updated"));
+    assert!(rust_steps[3].contains("\"__proto__\":{\"tag\":\"nested-updated\"}"));
+
+    let initial_raw = serde_json::to_string(&initial).unwrap();
+    let patch_raw = serde_json::to_string(&patch).unwrap();
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            {
+                "kind": "stream",
+                "name": "proto-object-owned",
+                "options": {},
+                "ops": [
+                    { "op": "start", "state": initial, "saveAs": "initObj" },
+                    { "op": "mutateSaved", "target": "initObj", "path": ["payload", "__proto__", "tag"], "value": "MUTATED" },
+                    { "op": "resumeCurrent", "id": 0, "mode": "final" },
+                    { "op": "advance" },
+                    { "op": "resume", "id": 1, "state": patch, "mode": "final", "saveAs": "patchObj" },
+                    { "op": "mutateSaved", "target": "patchObj", "path": ["extra", "__proto__"], "value": "MUTATED2" },
+                    { "op": "advance" },
+                    { "op": "resumeCurrent", "id": 2, "mode": "final" },
+                    { "op": "advance" }
+                ]
+            },
+            {
+                "kind": "stream",
+                "name": "proto-bytes",
+                "options": {},
+                "ops": [
+                    { "op": "start", "stateBytes": initial_raw },
+                    { "op": "resumeCurrent", "id": 0, "mode": "final" },
+                    { "op": "advance" },
+                    { "op": "resume", "id": 1, "stateBytes": patch_raw, "mode": "final" },
+                    { "op": "advance" },
+                    { "op": "resumeCurrent", "id": 2, "mode": "final" },
+                    { "op": "advance" }
+                ]
+            }
+        ]),
+    );
+
+    for (case_idx, label) in [(0, "object"), (1, "bytes")] {
+        let js_steps = res[case_idx]["steps"].as_array().unwrap();
+        assert_eq!(js_steps.len(), rust_steps.len());
+        for (i, rust_chunk) in rust_steps.iter().enumerate() {
+            let js_chunk = js_steps[i]["bytes"].as_str().unwrap();
+            assert!(!js_chunk.contains("MUTATED"));
+            assert_html_eq(
+                &format!("proto streaming ({label}) step {i}"),
+                js_chunk,
+                rust_chunk,
+            );
+        }
+    }
 }

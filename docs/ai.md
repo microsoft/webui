@@ -1722,6 +1722,7 @@ webui serve ./src --state ./data/state.json --servedir ./dist --plugin=webui --w
 webui build ./src --out ./dist --plugin=webui --minify
 
 # Optional: also emit a zero-addon AOT ESM SSR module (protocol.ssr.mjs + .d.ts)
+# Note: rejects protocols with <if lazy> or virtualized <for> repeats; omit and use native SSR for those (see CLI reference).
 webui build ./src --out ./dist --plugin=webui --emit-js-ssr
 
 # Inspect the compiled protocol

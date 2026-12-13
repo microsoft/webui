@@ -1427,7 +1427,16 @@ function* _strRenderOutlet(ctx) {
         "false"
     };
     out.push_str(&format!(
-        r#"function _cloneJson(root) {{
+        r#"function _setOwn(dst, k, v) {{
+  if (k === "__proto__") Object.defineProperty(dst, k, {{ value: v, writable: true, enumerable: true, configurable: true }});
+  else dst[k] = v;
+}}
+function _copyOwnObj(obj) {{
+  const out = {{}}, ks = Object.keys(obj);
+  for (let i = 0; i < ks.length; i++) _setOwn(out, ks[i], obj[ks[i]]);
+  return out;
+}}
+function _cloneJson(root) {{
   if (root === null || typeof root !== "object") return root;
   const out = Array.isArray(root) ? new Array(root.length) : {{}};
   const stack = [{{ src: root, dst: out }}];
@@ -1450,10 +1459,10 @@ function* _strRenderOutlet(ctx) {
         const k = ks[i], v = src[k];
         if (v === undefined) continue;
         if (v === null || typeof v !== "object") {{
-          dst[k] = v;
+          _setOwn(dst, k, v);
         }} else {{
           const c = Array.isArray(v) ? new Array(v.length) : {{}};
-          dst[k] = c;
+          _setOwn(dst, k, c);
           stack.push({{ src: v, dst: c }});
         }}
       }}
@@ -1496,16 +1505,16 @@ function _jeq(a, b) {{
 }}
 function _overlayState(cur, next, clone) {{
   if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, changed: true }};
-  if (!_isObj(cur)) return {{ state: clone ? _cloneJson(next) : Object.assign({{}}, next), changed: true }};
+  if (!_isObj(cur)) return {{ state: clone ? _cloneJson(next) : _copyOwnObj(next), changed: true }};
   const keys = Object.keys(next);
   let changed = false;
-  const merged = Object.assign({{}}, cur);
+  const merged = _copyOwnObj(cur);
   for (let i = 0; i < keys.length; i++) {{
     const k = keys[i], nv = next[k];
     if (nv === undefined) continue;
     if (!_h(cur, k) || !_jeq(cur[k], nv)) {{
       changed = true;
-      merged[k] = clone ? _cloneJson(nv) : nv;
+      _setOwn(merged, k, clone ? _cloneJson(nv) : nv);
     }}
   }}
   return {{ state: merged, changed }};
@@ -1600,7 +1609,7 @@ export function streamResponse(options) {{
       if (failed) throw new Error("the session is poisoned by a previous failure");
       if (started) throw new Error("the streaming response has already started");
       const parsed = _parseState(state);
-      const owned = typeof state === "string" ? parsed : _cloneJson(parsed);
+      const owned = (typeof state === "string" || state instanceof Uint8Array) ? parsed : _cloneJson(parsed);
       const inj = _resolveInject(owned);
       ctx.s = owned;
       ctx._so = _isObj(ctx.s);
@@ -1618,7 +1627,7 @@ export function streamResponse(options) {{
       const m = parseMode(mode);
       if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
       const parsed = _parseState(state);
-      const ov = _overlayState(ctx.s, parsed, typeof state !== "string");
+      const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array));
       ctx.s = ov.state;
       ctx._so = _isObj(ctx.s);
       const inj = _resolveInject(ctx.s);
