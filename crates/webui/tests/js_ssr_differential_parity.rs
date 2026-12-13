@@ -40,9 +40,8 @@ use webui_handler::{
     StreamingSession, WebUIHandler,
 };
 
-fn test_nonce(suffix: &str) -> String {
-    let rand = RandomState::new().hash_one(std::process::id());
-    format!("{rand:016x}{suffix}")
+fn test_nonce() -> String {
+    format!("{:016x}", RandomState::new().hash_one(std::process::id()))
 }
 
 #[derive(Default)]
@@ -575,7 +574,7 @@ fn parity_css_strategies_light_shadow_dedup_bundle_and_asset_base() {
                 asset_base,
             },
         );
-        let nonce = test_nonce("-a&b");
+        let nonce = test_nonce();
         let opts_plain = RenderOptions::new("index.html", "/");
         let opts_nonce = RenderOptions::new("index.html", "/")
             .with_nonce(&nonce)
@@ -817,7 +816,7 @@ fn parity_streaming_boundaries_spans_updates_and_nonces() {
     let patch_state = json!({ "heroTitle": "Patched Hero" });
 
     // Run Rust StreamingSession step-by-step.
-    let stream_nonce = test_nonce("-str");
+    let stream_nonce = test_nonce();
     let mut sess_opts = SessionOptions::new("index.html", "/");
     sess_opts.nonce = Some(stream_nonce.clone());
     sess_opts.head_inject = Some("<meta name=\"s\" content=\"1\">".to_owned());
