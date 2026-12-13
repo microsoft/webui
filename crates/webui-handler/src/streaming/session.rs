@@ -412,6 +412,7 @@ pub(crate) struct SessionCore {
     component_attrs: crate::ScopeMap,
     route_base: Option<String>,
     rendered_components: HashSet<String>,
+    rendered_component_bits: [u64; 2],
     document_style_resources: HashSet<String>,
     shadow_style_roots: Vec<crate::ShadowStyleRoot>,
     plugin: Option<Box<dyn HandlerPlugin>>,
@@ -456,6 +457,7 @@ impl SessionCore {
             component_attrs: crate::ScopeMap::default(),
             route_base: None,
             rendered_components: HashSet::new(),
+            rendered_component_bits: [0u64; 2],
             document_style_resources: HashSet::new(),
             shadow_style_roots: Vec::new(),
             plugin: handler.plugin_factory.map(|factory| factory()),
@@ -529,9 +531,18 @@ impl SessionCore {
         self.require_resumable()?;
         self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
-        let changed = self
-            .frozen_state
-            .overlay(state, &self.state_plan, self.route_callback)?;
+        let changed_keys = &mut self
+            .streaming
+            .as_mut()
+            .ok_or_else(missing_progress_error)?
+            .range_state
+            .changed_keys;
+        let changed = self.frozen_state.overlay_tracking(
+            state,
+            &self.state_plan,
+            self.route_callback,
+            changed_keys,
+        )?;
         self.record_state_change(changed)?;
         self.run_step(call, StepGoal::CommitBoundary, Some((instance_id, mode)))
     }
@@ -729,6 +740,8 @@ impl SessionCore {
         let progress = self.streaming.take().ok_or_else(missing_progress_error)?;
         let mut streaming =
             StreamingRenderState::from_progress(progress, protocol.component_reachability());
+        let plugin = self.plugin.take();
+        let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
             protocol: protocol.protocol(),
             render_fragments: protocol.render_fragments().resolve(protocol.protocol()),
@@ -753,7 +766,9 @@ impl SessionCore {
                 .take()
                 .map_or(Cow::Borrowed("/"), Cow::Owned),
             rendered_components: std::mem::take(&mut self.rendered_components),
-            plugin: self.plugin.take(),
+            rendered_component_bits: self.rendered_component_bits,
+            plugin,
+            plugin_hooks,
             route_children: std::mem::take(&mut self.route_children),
             entry_id: options.entry_id,
             nonce: options.nonce.filter(|nonce| !nonce.is_empty()),
@@ -799,6 +814,7 @@ impl SessionCore {
             Cow::Borrowed(_) => None,
         };
         self.rendered_components = std::mem::take(&mut context.rendered_components);
+        self.rendered_component_bits = context.rendered_component_bits;
         self.plugin = context.plugin.take();
         self.route_children = Cow::Owned(std::mem::take(&mut context.route_children).into_owned());
         self.head_end_emitted = context.head_end_emitted;
