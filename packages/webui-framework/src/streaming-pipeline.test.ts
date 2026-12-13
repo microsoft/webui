@@ -2331,6 +2331,49 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__getLifecycleStateForTests().completed, true);
   });
 
+  test('walks past an anchor ancestor with a string host property to find its enclosing span', async () => {
+    const order: string[] = [];
+    let parentActive = false;
+    let parent!: FakeElement;
+    const child = element('anchor-child', {
+      hook(_state, bypassAncestor) {
+        if (!parentActive && bypassAncestor !== parent) return ACTIVATION_ANCESTOR_BARRIER;
+        order.push('child');
+        return ACTIVATION_ACTIVATED;
+      },
+    });
+    parent = element('anchor-parent', {
+      hook() {
+        parentActive = true;
+        order.push('parent');
+      },
+    });
+    const scenario = buildSpanScenario(parent, child, { enclosingMarker: 0 });
+    // Real HTMLAnchorElement / HTMLAreaElement expose a non-empty string `.host`.
+    const linkEl = element('a', { attrs: { href: 'https://example.com/item' } });
+    (linkEl as unknown as { host: string }).host = 'example.com';
+    link(linkEl, [
+      scenario.boundaryStart,
+      child,
+      scenario.boundaryEnd,
+      scenario.boundaryScript,
+      scenario.boundarySentinel,
+    ]);
+    link(parent, [linkEl]);
+    predefine('anchor-child', 'anchor-parent');
+
+    enqueue(scenario.boundarySentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+    assert.deepEqual(order, ['child']);
+    assert.equal(__openSpanCountForTests(), 1);
+
+    enqueue(scenario.spanSentinel);
+    await flush();
+    assert.deepEqual(order, ['child', 'parent']);
+    assert.equal(__openSpanCountForTests(), 0);
+  });
+
   test('keeps an unmarked or mismatched early child behind the ancestor barrier', async () => {
     const order: string[] = [];
     let parentActive = false;

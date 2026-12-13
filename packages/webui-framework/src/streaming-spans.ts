@@ -34,7 +34,7 @@ function spanIdOf(element: Element): number {
   const raw = element.getAttribute?.(STREAMING_SPAN_HOST_ATTR);
   if (raw == null) return NOT_A_SPAN_HOST;
   const value = Number(raw);
-  return raw && Number.isSafeInteger(value) && value >= 0 && String(value) === raw
+  return Number.isSafeInteger(value) && value >= 0 && String(value) === raw
     ? value
     : INVALID_SPAN_ID;
 }
@@ -47,19 +47,23 @@ function registerEnclosingSpans(
     let current: Node | null = renderRoot;
     let hops = 0;
 
-    while (current && hops < MAX_MARKER_SCAN_NODES) {
-      hops++;
-      const id = current.nodeType === 1 ? spanIdOf(current as Element) : NOT_A_SPAN_HOST;
-      if (id !== NOT_A_SPAN_HOST) {
-        if (hostScratch.length >= MAX_SPAN_NESTING) return `span nesting exceeds ${MAX_SPAN_NESTING}`;
-        if (id === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
-        if (!hostScratch.length && id !== enclosingSpanInstanceId) {
-          return `enclosing span ${enclosingSpanInstanceId} mismatch (${id})`;
+    while (current && hops++ < MAX_MARKER_SCAN_NODES) {
+      const t: number = current.nodeType;
+      if (t === 1) {
+        const id = spanIdOf(current as Element);
+        if (id !== NOT_A_SPAN_HOST) {
+          if (hostScratch.length >= MAX_SPAN_NESTING) return `span nesting exceeds ${MAX_SPAN_NESTING}`;
+          if (id === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
+          if (!hostScratch.length && id !== enclosingSpanInstanceId) {
+            return `enclosing span ${enclosingSpanInstanceId} mismatch (${id})`;
+          }
+          hostScratch.push(current as Element);
+          idScratch.push(id);
         }
-        hostScratch.push(current as Element);
-        idScratch.push(id);
       }
-      current = (current as ShadowRoot).host || (current as Element).assignedSlot || current.parentNode;
+      current = t === 11
+        ? (current as ShadowRoot).host
+        : (current as Element).assignedSlot || current.parentNode;
     }
 
     if (!hostScratch.length) return `missing enclosing span ${enclosingSpanInstanceId}`;
@@ -107,9 +111,8 @@ function prepareSpanCompletion(
   if (!start || !end) return `span ${id} completion is markerless`;
 
   let host: Element | undefined;
-  let node = start.nextSibling;
-  for (let hops = 0; node && node !== end; hops++) {
-    if (hops >= MAX_MARKER_SCAN_NODES) return `span ${id} scan exceeds ${MAX_MARKER_SCAN_NODES}`;
+  for (let hops = 0, node = start.nextSibling; node && node !== end; node = node.nextSibling) {
+    if (hops++ >= MAX_MARKER_SCAN_NODES) return `span ${id} scan exceeds ${MAX_MARKER_SCAN_NODES}`;
     if (node.nodeType === 1) {
       const hostId = spanIdOf(node as Element);
       if (hostId === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
@@ -119,7 +122,6 @@ function prepareSpanCompletion(
         break;
       }
     }
-    node = node.nextSibling;
   }
   if (!host) return `missing host for span ${id}`;
 
@@ -143,7 +145,7 @@ function completeSpan(id: number): void {
   openSpans.delete(id);
   safeRemoveAttribute(span.host, STREAMING_SPAN_HOST_ATTR);
   const parent = openSpans.get(span.parentId!);
-  if (parent && parent.openChildren > 0) parent.openChildren--;
+  if (parent?.openChildren) parent.openChildren--;
 }
 
 function abandonOpenSpans(): void {

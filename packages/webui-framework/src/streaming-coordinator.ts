@@ -157,12 +157,8 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
   if ((buffered ? replay.length : queue.length - queueHead) >= cap) {
     return failBoundary(sentinel, `queued boundaries exceed ${cap}`);
   }
-  if (buffered) {
-    if (dpuPaused) replay.push(sentinel);
-    else replay.unshift(sentinel);
-  } else {
-    queue.push(sentinel);
-  }
+  if (buffered && !dpuPaused) replay.unshift(sentinel);
+  else (buffered ? replay : queue).push(sentinel);
   scheduleDrain();
 }
 
