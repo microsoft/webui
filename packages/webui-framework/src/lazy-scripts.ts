@@ -12,6 +12,7 @@
 
 import type { TemplateMeta } from './template-types.js';
 import { hasPendingTemplateDefinition } from './template-registry.js';
+import { fail } from './fail.js';
 import { afterLoad } from './speculation.js';
 
 // Development tracking is removed from production bundles.
@@ -27,23 +28,14 @@ type LazyScriptLoaders = Readonly<Record<string, LazyScriptLoader>>;
 
 type RegionScripts = readonly [tags: readonly string[], scripts: LazyScriptLoaders];
 /** `[error]` for a transient failure, `[error, rejectedPromise]` once terminal. */
-type ScriptFailure = [error: unknown, rejected?: Promise<void>];
+export type ScriptFailure = [error: unknown, rejected?: Promise<void>];
 const loaders = new Map<string, RegionScripts>();
 /** Settled successes are removed; failures store `[error]` (transient) or `[error, rejected]` (terminal). */
 const loads = new Map<string, Promise<void> | ScriptFailure>();
-/** Terminal (non-transient) object errors, script failure boxes, dead pack promises, and failed handles. */
-export const terminal = new WeakSet<object>();
 /** Development only: tags a region asked for, and tags already reported. */
 let requested: Set<string> | undefined;
 let warned: Set<string> | undefined;
 let warnedUnscripted = false;
-
-/** Throw a prefixed lazy-runtime error, optionally marking it as terminal. */
-export function failLazy(message: string, permanent?: boolean): never {
-  const error = new Error(`[WebUI] ${message}`);
-  if (permanent) terminal.add(error);
-  throw error;
-}
 
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
@@ -58,7 +50,7 @@ export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): vo
 /**
  * Load a region's custom elements; `undefined` when every one is already available.
  * With `failure`, returns the stable failure box matching `failure.value` without
- * starting new loads so primitive and object rejections deduplicate identically.
+ * starting new loads so primitive and object rejections classify and deduplicate cleanly.
  */
 export function loadScripts(
   region: string,
@@ -71,23 +63,35 @@ export function loadScripts(
     const cur = loads.get(tag);
     const prev = Array.isArray(cur) ? cur : undefined;
     if (failure) {
-      if (prev && prev[0] === failure.value) return prev as unknown as Promise<unknown>;
+      if (prev && Object.is(prev[0], failure.value)) return prev as unknown as Promise<unknown>;
       continue;
     }
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
     if (!cur && declared(tag)) continue;
     let loading = prev ? prev[1] : cur as Promise<void> | undefined;
     if (!loading) {
-      loads.set(tag, loading = startScript(tag, entry[1][tag]).catch((error: unknown) => {
-        const box: ScriptFailure = prev && prev[0] === error ? prev : [error];
+      let missing = false;
+      loads.set(tag, loading = (async () => {
+        await entry[1][tag]?.();
+        if (!declared(tag)) {
+          missing = true;
+          fail(
+            `Lazy module did not declare <${tag}>.` +
+              (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+                ? ' Rebuild matching lazy.webui.js and component modules.'
+                : ''),
+          );
+        }
+        loads.delete(tag);
+      })().catch((error: unknown) => {
+        const box: ScriptFailure = prev && Object.is(prev[0], error) ? prev : [error];
         if (
-          box === prev
-          || terminal.has(error as object)
+          missing
+          || box === prev
           || error instanceof SyntaxError
           || (error instanceof TypeError && error.message.includes('module'))
         ) {
           box[1] = loading;
-          terminal.add(box);
         }
         loads.set(tag, box);
         throw error;
@@ -96,20 +100,6 @@ export function loadScripts(
     (waits ??= []).push(loading);
   }
   return waits && Promise.all(waits);
-}
-
-async function startScript(tag: string, loader: LazyScriptLoader | undefined): Promise<void> {
-  await loader?.();
-  if (!declared(tag)) {
-    failLazy(
-      `Lazy module did not declare <${tag}>.` +
-        (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-          ? ' Rebuild matching lazy.webui.js and component modules.'
-          : ''),
-      true,
-    );
-  }
-  loads.delete(tag);
 }
 
 function declared(tag: string): boolean {

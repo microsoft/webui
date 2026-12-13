@@ -15,13 +15,13 @@ import {
   installTemplateRegistry,
 } from './template-registry.js';
 import { TEMPLATES_REGISTERED_EVENT } from './template-events.js';
+import { fail } from './fail.js';
 import { resolveAsset } from './asset-base.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import {
-  failLazy,
   loadScripts,
-  terminal,
   warnUnscriptedComponents,
+  type ScriptFailure,
 } from './lazy-scripts.js';
 import { afterLoad, idle, speculativeTemplates, waitForLoad } from './speculation.js';
 import {
@@ -128,7 +128,9 @@ interface Activation extends RenderTask {
 const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
-/** Owners already notified for a failure identity (`host` for `lazyerror`, `notified` for global `reportError`). */
+/** Terminal pack promises, pack errors, and failed activation handles. */
+const terminal = new WeakSet<object>();
+/** Owners already notified for a failure key (`host` for `lazyerror`, `notified` for global `reportError`). */
 const notified = new WeakMap<object, WeakSet<object>>();
 /** Intent, idle, and eager prefetch queues, keyed by owner tag (intent) or trigger code. */
 const queues = new Map<string | number, Map<string, Armed>>();
@@ -155,7 +157,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
-    failLazy(
+    fail(
       `Template fragment "${id}" does not belong to <${owner}>.` +
         (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
           ? ' Reload matching resources.'
@@ -205,12 +207,12 @@ export function load(
   styles?: readonly string[],
 ): Promise<unknown> {
   let pack = loads.get(url);
-  if (pack && terminal.has(pack)) return pack;
+  if (terminal.has(pack as object)) return pack!;
   if (!pack && (unready.has(url) || !resolve(region, undefined, true))) {
     // Transient failures drop from `loads` so the next activation can retry;
     // terminal failures stay cached as their rejected promise to avoid refetches.
     loads.set(url, pack = install(region, url, priority).catch((error: unknown) => {
-      if (terminal.has(error as object)) terminal.add(pack!);
+      if (terminal.has(pack!)) terminal.add(error as object);
       else loads.delete(url);
       throw error;
     }));
@@ -234,10 +236,9 @@ async function install(region: string, url: string, priority: Priority): Promise
     priority, signal: AbortSignal.timeout?.(PACK_TIMEOUT_MS),
   } as RequestInit);
   if (!response.ok) {
-    failLazy(
-      `Lazy region pack ${url} failed with HTTP ${response.status}.`,
-      response.status === 404 || response.status === 410,
-    );
+    const status = response.status;
+    if (status === 404 || status === 410) terminal.add(loads.get(url)!);
+    fail(`Lazy region pack ${url} failed with HTTP ${status}.`);
   }
   const pack = await response.json() as TemplatePack;
   if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) mismatch(url, region);
@@ -292,12 +293,12 @@ async function install(region: string, url: string, priority: Priority): Promise
 
 function mismatch(url: string, region: string): never {
   unready.delete(url);
-  failLazy(
+  terminal.add(loads.get(url)!);
+  fail(
     `${url} is not the template pack for lazy region "${region}".` +
       (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? ' Serve packs from the same build as the page.'
         : ''),
-    true,
   );
 }
 
@@ -354,38 +355,39 @@ function track(
   const done = (error?: { readonly value: unknown }): void => {
     if (entries.get(key) !== entry) return;
     entries.delete(key);
+    if (!entries.size) pending.delete(host);
     hydrating.delete(entry);
     const before = enterRenderTask(entry);
     try {
+      const handle = typeof key === 'string' ? undefined : key;
       if (error) {
         const value = error.value;
-        const id = loadScripts(typeof key === 'string' ? key : key.region, error) ?? value;
-        const permanent = terminal.has(id as object);
-        if (permanent && typeof key !== 'string') terminal.add(key);
-        const seen = id && typeof id === 'object'
-          ? mapEntry(notified, id, () => new WeakSet<object>())
-          : undefined;
-        if (!permanent || !seen?.has(host)) {
-          seen?.add(host);
-          if (
-            host.dispatchEvent(new CustomEvent('lazyerror', {
-              bubbles: true, composed: true, cancelable: true, detail: { error: value },
-            }))
-            && (!permanent || !seen?.has(notified))
-          ) {
-            seen?.add(notified);
-            (globalThis.reportError ?? console.error)(value);
-          }
+        const box = loadScripts(handle ? handle.region : key as string, error) as ScriptFailure | undefined;
+        const permanent = box ? !!box[1] : terminal.has(value as object);
+        if (permanent && handle) terminal.add(handle);
+        const seen = mapEntry(
+          notified,
+          (Object(value) === value ? value as object : box) ?? error,
+          () => new WeakSet<object>(),
+        );
+        const once = (owner: object): boolean => !(permanent && seen.has(owner)) && !!seen.add(owner);
+        if (
+          once(host)
+          && host.dispatchEvent(new CustomEvent('lazyerror', {
+            bubbles: true, composed: true, cancelable: true, detail: { error: value },
+          }))
+          && once(notified)
+        ) {
+          (globalThis.reportError ?? console.error)(value);
         }
-      } else if (typeof key !== 'string' && attached(key)) {
-        host.$toggleCond(key.owner, key.index);
+      } else if (handle && handle.owner.conds[handle.index] !== undefined) {
+        host.$toggleCond(handle.owner, handle.index);
       }
     } catch (thrown) {
       error ??= { value: thrown };
     } finally {
       leaveRenderTask(before);
       finishRenderTask(entry, error);
-      if (!entries.size && pending.get(host) === entries) pending.delete(host);
     }
   };
   work.then(() => done(), (value: unknown) => done({ value }));
@@ -451,11 +453,6 @@ export function joinHydratedMount(
     }
   }
   return associated;
-}
-
-/** Disposing an instance empties its slots, so a pack arriving later never mounts into it. */
-function attached(handle: LazyCondHandle): boolean {
-  return handle.owner.conds[handle.index] !== undefined;
 }
 
 /**
