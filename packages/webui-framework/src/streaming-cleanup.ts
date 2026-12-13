@@ -107,22 +107,22 @@ function abandonWalk(
 ): void {
   let node = first;
   for (let visited = 0; node && node !== end && visited < MAX_MARKER_SCAN_NODES; visited++) {
-    if (stripScaffold && node.nodeType === 8) {
-      const next = nextWithinRoot(node, root);
-      const data = (node as Comment).data;
-      if (data.startsWith(BOUNDARY_START_PREFIX) || data.startsWith(SPAN_START_PREFIX) || isRangeEndMarker(data)) {
-        safeRemove(node);
-      }
-      node = next;
-    } else if (node.nodeType === 1) {
+    let next: Node | null;
+    if (node.nodeType === 1) {
       const el = node as Element;
       const scaffold = stripScaffold && (el.tagName === 'WEBUI-HYDRATE' || el.hasAttribute(BOUNDARY_SCRIPT_ATTR));
-      const next = scaffold ? nextAfterSubtreeWithin(node, root) : nextWithinRoot(node, root);
+      next = scaffold ? nextAfterSubtreeWithin(node, root) : nextWithinRoot(node, root);
       abandonDeferredElement(el);
       if (scaffold) safeRemove(el);
-      node = next;
     } else {
-      node = nextWithinRoot(node, root);
+      next = nextWithinRoot(node, root);
+      if (stripScaffold && node.nodeType === 8) {
+        const data = (node as Comment).data;
+        if (data.startsWith(BOUNDARY_START_PREFIX) || data.startsWith(SPAN_START_PREFIX) || isRangeEndMarker(data)) {
+          safeRemove(node);
+        }
+      }
     }
+    node = next;
   }
 }

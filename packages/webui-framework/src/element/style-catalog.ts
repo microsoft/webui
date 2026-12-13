@@ -4,6 +4,8 @@
 import { fail } from '../fail.js';
 import {
   installStyleCatalogBridge,
+  isPlainObject as isObject,
+  isStyleCatalogStrategy,
   type StyleCatalogBridge,
 } from './style-catalog-contract.js';
 export { fail };
@@ -91,10 +93,6 @@ export function resolveInlineStyle(catalog: DocumentCatalog, id: string, css: st
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value !== '';
 }
@@ -155,7 +153,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   if (value === undefined) return undefined;
   if (!isObject(value) || value.version !== 1) fail('componentStyles must use version 1.');
   const { strategy, resources: rawResources, closures: rawClosures } = value;
-  if (strategy !== 'link' && strategy !== 'style' && strategy !== 'module') {
+  if (!isStyleCatalogStrategy(strategy)) {
     fail('componentStyles strategy must be "link", "style", or "module".');
   }
   if (!isObject(rawResources) || !isObject(rawClosures)) {

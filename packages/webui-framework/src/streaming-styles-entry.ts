@@ -16,9 +16,8 @@ function resolveInlineStyles(
   resources: Record<string, { kind: string; css?: string | null }>,
   range?: HydrationRange,
 ): void {
-  const keys = Object.keys(resources);
   let pending = 0;
-  for (const id of keys) if (isPendingInline(resources[id])) pending++;
+  for (const id in resources) if (isPendingInline(resources[id])) pending++;
   if (!pending) return;
 
   let cursor: Node | null = range?.start?.nextSibling ?? null;
@@ -59,7 +58,7 @@ function resolveInlineStyles(
   if (pending > 0) {
     fail(
       `Missing inline component stylesheet in streaming checkpoint: ${
-        keys.filter((id) => isPendingInline(resources[id])).join(', ')
+        Object.keys(resources).filter((id) => isPendingInline(resources[id])).join(', ')
       }`,
     );
   }

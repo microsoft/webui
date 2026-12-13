@@ -52,14 +52,14 @@ export function applyBoundaryBootstrap(
       }
     } else if (key === 'virtualSeeds') {
       if (Array.isArray(val) && val.length > 0) {
-        const cur = runtime[key];
-        if (Array.isArray(cur)) {
-          for (const seed of val as Array<{ id?: unknown } | undefined>) {
-            const idx = cur.findIndex((s: { id?: unknown } | undefined) => s?.id === seed?.id);
-            if (idx >= 0) cur[idx] = seed;
-            else cur.push(seed);
-          }
-        } else runtime[key] = val.slice();
+        const cur = Array.isArray(runtime[key])
+          ? (runtime[key] as Array<{ id?: unknown } | undefined>)
+          : (runtime[key] = []);
+        for (const seed of val as Array<{ id?: unknown } | undefined>) {
+          const idx = cur.findIndex((s) => s?.id === seed?.id);
+          if (idx >= 0) cur[idx] = seed;
+          else cur.push(seed);
+        }
       }
     } else {
       runtime[key] = val;

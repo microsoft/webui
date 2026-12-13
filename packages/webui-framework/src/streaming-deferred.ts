@@ -226,8 +226,8 @@ function activateMarkedElement(
 
 function resumeRetainedElement(el: Element): boolean {
   if (!pendingRootRecords?.has(el)) return false;
-  if (pendingBarrierRoots.has(el)) resumeBarrierRoot.call(el);
-  else resumePendingRoot.call(el);
+  if (pendingBarrierRoots.has(el)) resumeBarrierRoot(el);
+  else resumePendingRoot(el);
   return true;
 }
 
@@ -270,17 +270,19 @@ function resumeRetainedRoot(
   return outcome;
 }
 
+function failDeferredTree(el: Element, reason: string): void {
+  abandonDeferredTree(el);
+  fail(reason);
+}
+
 /** Resume coordinator-owned activation when a component barrier releases. */
-function resumeBarrierRoot(this: Element): void {
+function resumeBarrierRoot(el: Element): void {
   try {
-    const err = outcomeFailure(tagOf(this), activatePendingBarrierRoot(this));
-    if (err) {
-      abandonDeferredTree(this);
-      fail(err);
-    }
+    const err = outcomeFailure(tagOf(el), activatePendingBarrierRoot(el));
+    if (err) failDeferredTree(el, err);
   } catch (error) {
-    abandonDeferredDescendants(this);
-    reportActivationFailure(tagOf(this), error);
+    abandonDeferredDescendants(el);
+    reportActivationFailure(tagOf(el), error);
   }
 }
 
@@ -294,13 +296,10 @@ function onTagDefined(tag: string, generation: number): void {
       try {
         customElements.upgrade(el);
       } catch (error) {
-        fail(`detached <${tag}> upgrade: ${streamingErrorMessage(error)}`);
-        return;
+        return fail(`detached <${tag}> upgrade: ${streamingErrorMessage(error)}`);
       }
-      const hook = (el as BoundaryActivatable)[STREAMING_BOUNDARY_ACTIVATE];
-      if (el.hasAttribute(STREAMED_HOST_ATTR) && typeof hook !== 'function') {
-        fail(`detached <${tag}> missing activation hook`);
-        return;
+      if (el.hasAttribute(STREAMED_HOST_ATTR) && typeof (el as BoundaryActivatable)[STREAMING_BOUNDARY_ACTIVATE] !== 'function') {
+        return fail(`detached <${tag}> missing activation hook`);
       }
     }
     activatePendingRoot(tag, waiter, el);
@@ -308,17 +307,12 @@ function onTagDefined(tag: string, generation: number): void {
 }
 
 /** Shared reconnect seam for roots that were undefined at checkpoint time. */
-function resumePendingRoot(this: Element): void {
-  const tag = tagOf(this);
+function resumePendingRoot(el: Element): void {
+  const tag = tagOf(el);
   const waiter = pendingTagWaiters.get(tag);
-  if (
-    !waiter ||
-    waiter.generation !== activationGeneration ||
-    !waiter.roots.has(this)
-  ) {
-    return;
+  if (waiter?.generation === activationGeneration && waiter.roots.has(el)) {
+    activatePendingRoot(tag, waiter, el);
   }
-  activatePendingRoot(tag, waiter, this);
 }
 
 function activatePendingRoot(
@@ -330,21 +324,13 @@ function activatePendingRoot(
   pendingUndefinedRoots--;
   const record = takePendingRecord(el);
   const updates = releaseUpdates(record);
-  const state = record?.state;
-  const bypass = record?.bypass;
   try {
     const outcome = resumeRetainedRoot(el, record, updates);
     const err = outcomeFailure(tag, outcome);
-    if (err) {
-      abandonDeferredTree(el);
-      fail(err);
-      return;
-    }
+    if (err) return failDeferredTree(el, err);
     if (outcome === ACTIVATION_ANCESTOR_BARRIER) {
-      // Re-retained by `resumeRetainedRoot`; only the budget is enforced here.
       if (pendingBarrierRoots.size > MAX_PENDING_BARRIER_ROOTS) {
-        abandonDeferredTree(el);
-        fail(`barrier roots exceed ${MAX_PENDING_BARRIER_ROOTS}`);
+        failDeferredTree(el, outcomeFailure(tag, ELEMENT_BARRIER_LIMIT_FAILURE)!);
       }
       return;
     }
@@ -352,9 +338,9 @@ function activatePendingRoot(
       firstNodeWithin(el),
       el,
       null,
-      state,
+      record?.state,
       updates,
-      bypass,
+      record?.bypass,
     );
     if (failure) fail(failure);
   } catch (error) {
@@ -362,10 +348,7 @@ function activatePendingRoot(
     reportActivationFailure(tag, error);
   } finally {
     if (updates?.pendingRoots === 0) updates.patch = undefined;
-    if (
-      waiter.roots.size === 0 &&
-      pendingTagWaiters.get(tag) === waiter
-    ) {
+    if (waiter.roots.size === 0 && pendingTagWaiters.get(tag) === waiter) {
       pendingTagWaiters.delete(tag);
       settleLateActivation();
     }

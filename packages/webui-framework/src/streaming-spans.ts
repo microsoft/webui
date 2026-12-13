@@ -151,8 +151,7 @@ function completeSpan(id: number): void {
   if (!span) return;
   openSpans.delete(id);
   safeRemoveAttribute(span.host, STREAMING_SPAN_HOST_ATTR);
-  if (span.parentId === undefined) return;
-  const parent = openSpans.get(span.parentId);
+  const parent = span.parentId === undefined ? undefined : openSpans.get(span.parentId);
   if (parent && parent.openChildren > 0) parent.openChildren--;
 }
 

@@ -99,36 +99,14 @@ export type ParseBoundaryEnvelopeResult =
   | { readonly ok: true; readonly envelope: BoundaryEnvelope }
   | { readonly ok: false; readonly reason: string };
 
-function invalid(reason: string): ParseBoundaryEnvelopeResult {
-  return { ok: false, reason };
-}
-
-/**
- * Parse one boundary envelope written by the Rust checkpoint serializer.
- *
- * Only two failure modes are real, so only two are checked. A response cut off
- * mid-record leaves a proper prefix of a JSON array, and every proper prefix of
- * a JSON array is invalid JSON, which makes `JSON.parse` a complete truncation
- * detector. A complete record must then have the one supported tuple shape.
- *
- * Past those checks the tuple was written by our own serializer and is not
- * re-validated. Sequence, kind, and target ordering are document state and are
- * checked by the coordinator, which fails the stream closed on a mismatch.
- */
 export function parseBoundaryEnvelope(text: string): ParseBoundaryEnvelopeResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return invalid('boundary payload is not valid JSON');
+    return { ok: false, reason: 'boundary payload is not valid JSON' };
   }
-
-  if (!Array.isArray(parsed) || parsed.length !== 4) {
-    return invalid('boundary envelope must be a 4-element array');
-  }
-
-  return {
-    ok: true,
-    envelope: parsed as unknown as BoundaryEnvelope,
-  };
+  return Array.isArray(parsed) && parsed.length === 4
+    ? { ok: true, envelope: parsed as unknown as BoundaryEnvelope }
+    : { ok: false, reason: 'boundary envelope must be a 4-element array' };
 }

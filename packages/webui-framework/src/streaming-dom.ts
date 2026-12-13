@@ -96,24 +96,13 @@ export function findRangeEndMarkerByPrefix(scriptEl: Element): Comment | null {
   return marker && isRangeEndMarker(marker.data) ? marker : null;
 }
 
-/**
- * Find the start marker paired with a structurally discovered end marker.
- *
- * `/wb:7` pairs with `wb:7` and `/ws:7` with `ws:7`, so dropping the leading
- * `/` is the pairing for both range kinds.
- */
-export function findRangeStartMarkerByPrefix(endMarker: Comment): Comment | null {
-  return findCommentBefore(endMarker, endMarker.data.slice(1));
-}
-
 function previousComment(node: Node): Comment | null {
   const previous = node.previousSibling;
   return previous?.nodeType === 8 /* COMMENT_NODE */
     ? (previous as Comment)
     : null;
 }
-
-function findCommentBefore(nodeBefore: Node, target: string): Comment | null {
+export function findCommentBefore(nodeBefore: Node, target: string): Comment | null {
   let node: Node | null = nodeBefore.previousSibling;
   for (let hops = 0; node && hops < MAX_MARKER_SCAN_NODES; hops++) {
     if (

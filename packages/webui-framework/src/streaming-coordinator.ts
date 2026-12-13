@@ -32,8 +32,8 @@ import {
 import type { PendingBoundaryUpdates, SpanBypass } from './streaming-deferred.js';
 import {
   findBoundaryScript,
+  findCommentBefore,
   findRangeEndMarkerByPrefix,
-  findRangeStartMarkerByPrefix,
   removeBoundaryScaffolding,
   resolveMarkerRange,
   streamingErrorMessage,
@@ -164,6 +164,10 @@ function drainQueue(): void {
     pumpScheduled = false;
     return;
   }
+  const step = (): void => {
+    const sentinel = queue[queueHead++];
+    if (!halted) processSentinel(sentinel);
+  };
   const raw = (window as unknown as { __WEBUI_STREAMING_SLICE_MS__?: unknown })
     .__WEBUI_STREAMING_SLICE_MS__;
   if (typeof raw === 'number' && raw > 0) {
@@ -173,8 +177,7 @@ function drainQueue(): void {
     void (async () => {
       let deadline = now() + raw;
       while (queueHead < queue.length && !dpuPaused) {
-        const sentinel = queue[queueHead++];
-        if (!halted) processSentinel(sentinel);
+        step();
         if (now() >= deadline) {
           const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
           await (sched?.yield ? sched.yield() : new Promise<void>((r) => setTimeout(r, 0)));
@@ -191,10 +194,7 @@ function drainQueue(): void {
     return;
   }
   pumpScheduled = false;
-  while (queueHead < queue.length && !dpuPaused) {
-    const sentinel = queue[queueHead++];
-    if (!halted) processSentinel(sentinel);
-  }
+  while (queueHead < queue.length && !dpuPaused) step();
   finishDrain();
 }
 
@@ -239,7 +239,7 @@ function failBoundary(sentinel: Element, reason: string): void {
 function discardRejectedBoundary(sentinel: Element): void {
   const scriptEl = findBoundaryScript(sentinel);
   const endMarker = scriptEl ? findRangeEndMarkerByPrefix(scriptEl) : null;
-  const startMarker = endMarker ? findRangeStartMarkerByPrefix(endMarker) : null;
+  const startMarker = endMarker ? findCommentBefore(endMarker, endMarker.data.slice(1)) : null;
   if (startMarker && endMarker) abandonDeferredRange(startMarker, endMarker);
   removeBoundaryScaffolding(sentinel, scriptEl, startMarker, endMarker);
 }

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { isPlainObject as isObj } from './element/style-catalog-contract.js';
 import type {
   BoundaryBootstrap,
   SpanCompletionPayload,
@@ -20,8 +21,6 @@ export function resolveRangeState(
   payload: RangePayload,
   sequence: number,
 ): StreamedState {
-  const isObj = (v: unknown): v is Record<string, unknown> =>
-    typeof v === 'object' && v !== null && !Array.isArray(v);
   const reference = payload.stateRef;
   if (reference === undefined) {
     if (payload.stateDelta !== undefined) {

@@ -31,9 +31,25 @@ export function installStyleCatalogBridge(next: StyleCatalogBridge): void {
   for (let i = 0; i < queued.length; i++) next[3](queued[i][0], queued[i][1]);
 }
 
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function isStyleCatalogStrategy(value: unknown): value is 'link' | 'style' | 'module' {
+  return value === 'link' || value === 'style' || value === 'module';
+}
+
+const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
+
 export function queueCatalogStyles(
   value: unknown,
   document: Document | undefined = globalThis.document,
 ): void {
+  if (
+    isPlainObject(value) && value.version === 1 && isStyleCatalogStrategy(value.strategy)
+    && isEmptyObj(value.resources) && isEmptyObj(value.closures)
+  ) {
+    return;
+  }
   (pendingCatalogStyles ??= []).push([value, document]);
 }

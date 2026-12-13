@@ -26,6 +26,10 @@ function watchNonDpuPatches(): void {
   let obs: MutationObserver | null = null;
   let onBody = false;
   const stop = (): void => { obs?.disconnect(); obs = null; };
+  const observe = (target: Node): void => {
+    stop();
+    (obs = new MutationObserver(check)).observe(target, { childList: true });
+  };
   const hasPatch = (nodes: Iterable<Node>): boolean => {
     for (const n of nodes) {
       if ((n as Element).tagName === 'TEMPLATE' && (n as Element).getAttribute('for')?.startsWith('wb')) return true;
@@ -42,7 +46,7 @@ function watchNonDpuPatches(): void {
       onBody = true;
       stop();
       hit = hasPatch(b.children);
-      if (!hit) (obs = new MutationObserver(check)).observe(b, { childList: true });
+      if (!hit) observe(b);
     }
     if (!hit) return;
     stop();
@@ -53,9 +57,7 @@ function watchNonDpuPatches(): void {
     );
   };
   check();
-  if (!onBody && document.documentElement) {
-    (obs = new MutationObserver(() => check())).observe(document.documentElement, { childList: true });
-  }
+  if (!onBody && document.documentElement) observe(document.documentElement);
   if (obs) configureDpuFallback([stop, () => check()]);
 }
 

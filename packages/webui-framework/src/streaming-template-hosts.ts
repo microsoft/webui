@@ -26,26 +26,34 @@ function loadTemplateHostRuntime(): Promise<void> | undefined {
   return pending;
 }
 
+function needsStaticHost(meta: TemplateMeta | undefined, tag: string): boolean {
+  return !!meta && templateNeedsStaticHost(meta) && !window.__webui?.templateHostExclusions?.has(tag);
+}
+
 function prepareTemplateDefinitions(
   templates: Record<string, TemplateMeta>,
   names: readonly string[],
 ): Promise<void> | undefined {
-  const exclusions = window.__webui?.templateHostExclusions;
   for (const tag of names) {
-    if (templateNeedsStaticHost(templates[tag]) && !exclusions?.has(tag) && !customElements.get(tag)) {
+    if (needsStaticHost(templates[tag], tag) && !customElements.get(tag)) {
       return loadTemplateHostRuntime();
     }
   }
 }
 
+/**
+ * Opt-in installer for on-demand dormant custom-element host loading during
+ * streaming hydration.
+ *
+ * Pass to `startStreaming({ staticHosts: streamingStaticHosts })` when
+ * streamed boundaries contain scriptless components that need compiler-owned
+ * dormant hosts.
+ */
 export function streamingStaticHosts(): void {
   installTemplateDefinitionPreparation(prepareTemplateDefinitions);
   streamingHooks.staticHosts = [
     (tag, onFailure) => {
-      const meta = window.__webui?.templates?.[tag];
-      if (!meta || !templateNeedsStaticHost(meta) || window.__webui?.templateHostExclusions?.has(tag)) {
-        return false;
-      }
+      if (!needsStaticHost(window.__webui?.templates?.[tag], tag)) return false;
       void loadTemplateHostRuntime()?.catch(onFailure);
       return true;
     },

@@ -58,10 +58,13 @@ pure-HTML scriptless out-of-order pages can use only a conditional
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { startStreaming } from '@microsoft/webui-framework/streaming/runtime.js';
+import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
 import './ntp-page.js';
 import './search-box.js';
 
-startStreaming();
+// `streamingSpans` is required when <boundary> is declared inside a component
+// like <ntp-page>; omit it for entry-document-only boundaries.
+startStreaming({ spans: streamingSpans });
 startRuntime();
 ```
 
