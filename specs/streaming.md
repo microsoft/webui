@@ -216,12 +216,17 @@ non-null registration. Standalone partial and component-asset payloads
 continue to carry full definitions.
 
 A range payload may use `stateRef` pointing to the **exact preceding range
-record** plus a top-level `stateDelta`, instead of a full `state`, only when
-the prior projection is a proven subset under the same server-state revision.
-Records with shaped template event state can reuse a prior range only when
-their compiled resource selection and state revision match exactly. Other
-selections send complete projected state: top-level deltas cannot merge
-partially selected objects.
+record** plus a top-level `stateDelta`, instead of a full `state`, whenever the
+reference reuses unchanged keys from the prior record without leaking partial
+narrow shapes or stale values. Whole keys present in the prior record are
+inherited directly; newly required whole keys, top-level keys modified since
+the prior record, and narrow event-read keys whose shape changed or was not
+inherited are written in `stateDelta` (replacing any prior value at that top-level
+key). Non-subset whole-key reuse (including `Full` followed by projected keys)
+is gated so prior unrequested keys are retained only when the saved shared bytes
+exceed the retained extra bytes; unrequested partial narrow keys are never
+carried forward. When no unchanged key is inherited, the record emits complete
+projected `state`.
 The browser resolves a new state object before activation; missing, forward,
 stale, or malformed references fail the stream. Updates are independent patches
 and never become the next range-state reference base. The update surface

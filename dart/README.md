@@ -101,9 +101,10 @@ Future<void> main() async {
       request.response
         ..statusCode = HttpStatus.ok
         ..headers.contentType = ContentType.html
-        ..contentLength = htmlBytes.length
-        ..add(htmlBytes);
-    } on WebUIException catch (error) {
+        ..contentLength = htmlBytes.length;
+      responseCommitted = true;
+      request.response.add(htmlBytes);
+    } catch (error) {
       stderr.writeln(error);
       if (!responseCommitted) {
         try {
@@ -114,8 +115,6 @@ Future<void> main() async {
           // Headers were already committed or the client disconnected.
         }
       }
-    } catch (error) {
-      stderr.writeln(error);
     } finally {
       try {
         await request.response.close();

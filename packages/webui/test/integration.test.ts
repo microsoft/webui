@@ -903,6 +903,55 @@ describe('streamResponse', () => {
     assert.throws(() => protocol.renderPrepared('{"firstLabel":"ok"}' as unknown as typeof prepared));
     assert.throws(() => protocol.renderPrepared(protocol as unknown as typeof prepared));
     assert.throws(() => protocol.renderPrepared(session as unknown as typeof prepared));
+    assert.throws(() =>
+      protocol.renderPreparedWithPatch({} as unknown as typeof prepared, { firstLabel: 'x' }),
+    );
+  });
+
+  test('renderPreparedWithPatch overlays top-level keys with byte-identical parity to render', () => {
+    const protocol = new Protocol(
+      build({ appDir, plugin: 'webui' }).protocol,
+      { plugin: 'webui' },
+    );
+    const baseState = {
+      title: 'Base Title',
+      greeting: 'Hello',
+      items: [
+        { id: 1, name: 'Alpha', done: true },
+        { id: 2, name: 'Beta', done: false },
+      ],
+    };
+    const patchObj = { title: 'Patched Title', extraKey: 'added' };
+    const mergedState = { ...baseState, ...patchObj };
+    const expected = protocol.render(mergedState).toString('utf8');
+    const prepared = protocol.prepareState(baseState);
+
+    assert.equal(protocol.renderPreparedWithPatch(prepared, patchObj).toString('utf8'), expected);
+    assert.equal(
+      protocol.renderPreparedWithPatch(prepared, JSON.stringify(patchObj)).toString('utf8'),
+      expected,
+    );
+    assert.equal(
+      protocol
+        .renderPreparedWithPatch(prepared, Buffer.from(JSON.stringify(patchObj), 'utf8'))
+        .toString('utf8'),
+      expected,
+    );
+    // Empty patch matches renderPrepared byte-for-byte.
+    assert.equal(
+      protocol.renderPreparedWithPatch(prepared, {}).toString('utf8'),
+      protocol.renderPrepared(prepared).toString('utf8'),
+    );
+    // Base snapshot stays immutable across patched renders.
+    assert.equal(
+      protocol.renderPrepared(prepared).toString('utf8'),
+      protocol.render(baseState).toString('utf8'),
+    );
+    // Non-object patches are rejected explicitly.
+    assert.throws(
+      () => protocol.renderPreparedWithPatch(prepared, '[1,2,3]'),
+      /patch must be a JSON object/i,
+    );
   });
 
   test('renders top-level numeric 1 -> 1.0 and 1.0 -> 1 updates during streaming resume', () => {

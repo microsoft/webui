@@ -647,6 +647,7 @@ impl ContinuationVm {
         } else {
             super::write_id_wrapped(context.writer, "<?start name=\"wb", raw_id, "\">")?;
             let saved_plugin = context.plugin.take();
+            let saved_plugin_hooks = std::mem::replace(&mut context.plugin_hooks, 0);
             let render_result = self.render_boundary_free(context, |ctx| {
                 handler.process_fragment_target(
                     fallback_slot,
@@ -655,6 +656,7 @@ impl ContinuationVm {
                 )
             });
             context.plugin = saved_plugin;
+            context.plugin_hooks = saved_plugin_hooks;
             render_result?;
             context.writer.write("<?end>")?;
         }

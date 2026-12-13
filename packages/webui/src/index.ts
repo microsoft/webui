@@ -136,6 +136,12 @@ interface NativeProtocol {
   render(stateJson: NativeStateJson, entry: string, requestPath: string): Buffer;
   prepareState(stateJson: NativeStateJson): PreparedState;
   renderPrepared(state: PreparedState, entry: string, requestPath: string): Buffer;
+  renderPreparedWithPatch(
+    state: PreparedState,
+    patchJson: NativeStateJson,
+    entry: string,
+    requestPath: string,
+  ): Buffer;
   renderStream(
     stateJson: NativeStateJson,
     entry: string,
@@ -298,6 +304,26 @@ export class Protocol {
   renderPrepared(state: PreparedState, options?: RenderOptions): Buffer {
     return this.#native.renderPrepared(
       state,
+      options?.entry ?? "index.html",
+      options?.requestPath ?? "/",
+    );
+  }
+
+  /**
+   * Render a prepared state snapshot overlaid with a small per-request top-level
+   * patch object without re-serializing or re-parsing the base snapshot.
+   *
+   * Keys in `patch` override matching top-level keys in `state` and new keys
+   * are merged deterministically; the base `PreparedState` remains immutable.
+   */
+  renderPreparedWithPatch(
+    state: PreparedState,
+    patch: object | string | Uint8Array,
+    options?: RenderOptions,
+  ): Buffer {
+    return this.#native.renderPreparedWithPatch(
+      state,
+      encodeStateInput(patch),
       options?.entry ?? "index.html",
       options?.requestPath ?? "/",
     );

@@ -1834,6 +1834,9 @@ fn intern_hydration_projections(
     for fragment in protocol.client_fragments.values() {
         distinct.extend(fragment.state_keys.iter().map(String::as_str));
     }
+    for plan in protocol.hydration_reads.values() {
+        distinct.extend(plan.roots.iter().map(|root| root.key.as_str()));
+    }
     distinct.sort_unstable();
     distinct.dedup();
     let keys: Vec<Box<str>> = distinct.iter().map(|key| Box::from(*key)).collect();
@@ -2322,7 +2325,9 @@ pub(crate) fn select_raw_state<'de>(
         // Key-ID projections are produced only by the streaming continuation,
         // which serializes through `write_selected_state` and never reaches
         // partial navigation's raw-JSON projection.
-        StateSelection::KeyIds(_) | StateSelection::FullExceptKeyIds(_) => {
+        StateSelection::KeyBoxed(_)
+        | StateSelection::KeyIds(_)
+        | StateSelection::FullExceptKeyIds(_) => {
             return Err(unexpected_key_id_selection());
         }
     };
@@ -3903,7 +3908,9 @@ fn select_owned_state(
         }
         StateSelection::Keys(keys) => keys.as_slice(),
         // Streaming's key-ID projection never reaches partial navigation.
-        StateSelection::KeyIds(_) | StateSelection::FullExceptKeyIds(_) => {
+        StateSelection::KeyBoxed(_)
+        | StateSelection::KeyIds(_)
+        | StateSelection::FullExceptKeyIds(_) => {
             return Err(unexpected_key_id_selection());
         }
     };

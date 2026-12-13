@@ -414,6 +414,7 @@ struct PersistentRenderState {
     component_attrs: crate::ScopeMap,
     route_base: Option<String>,
     rendered_components: HashSet<String>,
+    rendered_component_bits: [u64; 2],
     document_style_resources: HashSet<String>,
     shadow_style_roots: Vec<crate::ShadowStyleRoot>,
     plugin: Option<Box<dyn HandlerPlugin>>,
@@ -438,6 +439,7 @@ impl PersistentRenderState {
             component_attrs: crate::ScopeMap::default(),
             route_base: None,
             rendered_components: HashSet::new(),
+            rendered_component_bits: [0u64; 2],
             document_style_resources: HashSet::new(),
             shadow_style_roots: Vec::new(),
             plugin,
@@ -585,9 +587,12 @@ impl SessionCore {
         let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
         if let Some(state) = state {
-            let changed =
-                self.frozen_state
-                    .overlay(state, &self.state_plan, self.route_callback)?;
+            let changed = self.frozen_state.overlay_tracking(
+                state,
+                &self.state_plan,
+                self.route_callback,
+                &mut self.streaming.range_state.changed_keys,
+            )?;
             self.record_state_change(changed)?;
         }
         match kind {
@@ -983,6 +988,8 @@ impl SessionCore {
         let render = &mut self.render;
         let mut streaming =
             StreamingRenderState::new(&mut self.streaming, protocol.component_reachability());
+        let plugin = render.plugin.take();
+        let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
             protocol: protocol.protocol(),
             render_fragments: protocol.render_fragments().resolve(protocol.protocol()),
@@ -1007,7 +1014,9 @@ impl SessionCore {
                 .take()
                 .map_or(Cow::Borrowed("/"), Cow::Owned),
             rendered_components: std::mem::take(&mut render.rendered_components),
-            plugin: render.plugin.take(),
+            rendered_component_bits: render.rendered_component_bits,
+            plugin,
+            plugin_hooks,
             route_children: std::mem::take(&mut render.route_children),
             entry_id: options.entry_id,
             nonce: options.nonce.filter(|nonce| !nonce.is_empty()),
@@ -1053,6 +1062,7 @@ impl SessionCore {
             Cow::Borrowed(_) => None,
         };
         render.rendered_components = std::mem::take(&mut context.rendered_components);
+        render.rendered_component_bits = context.rendered_component_bits;
         render.plugin = context.plugin.take();
         render.route_children =
             Cow::Owned(std::mem::take(&mut context.route_children).into_owned());

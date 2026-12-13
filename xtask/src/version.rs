@@ -1008,6 +1008,14 @@ pub(crate) fn update_workspace(root: &Path, version: &str) -> Result<Vec<PathBuf
     })?;
     let versions = VersionValues::new(release);
     let targets = discover_targets(root);
+
+    // Preflight every target in `RunMode::Check` before modifying any file on
+    // disk so a malformed manifest or missing required version anchor aborts
+    // without leaving the workspace partially updated.
+    for target in &targets {
+        apply_update(execute_update(target, &versions, RunMode::Check), target)?;
+    }
+
     let mut updated = Vec::with_capacity(targets.len());
 
     for target in &targets {
@@ -1712,5 +1720,54 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
         // Hotfix bump synchronizes every ecosystem format (+hotfix.N, .postN, -post.N, hotfix-X.Y.Z).
         update_workspace(root, "3.5.1-hotfix.2").unwrap();
         assert_eq!(check_workspace(root), Ok("3.5.1-hotfix.2".to_string()));
+    }
+
+    #[test]
+    fn update_workspace_aborts_without_partial_writes_when_later_target_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("dart/lib/src")).unwrap();
+        fs::create_dir_all(root.join("packages/broken")).unwrap();
+
+        let initial_cargo_toml =
+            "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"3.5.1\"\n";
+        let initial_cargo_lock = "[[package]]\nname = \"microsoft-webui\"\nversion = \"3.5.1\"\n";
+        let initial_pubspec = "name: microsoft_webui\nversion: 3.5.1\n";
+        let initial_dart_version = "const String webuiSdkVersion = '3.5.1';\n";
+        let malformed_package_json = "{ malformed json";
+
+        fs::write(root.join("Cargo.toml"), initial_cargo_toml).unwrap();
+        fs::write(root.join("Cargo.lock"), initial_cargo_lock).unwrap();
+        fs::write(root.join("dart/pubspec.yaml"), initial_pubspec).unwrap();
+        fs::write(root.join("dart/lib/src/version.dart"), initial_dart_version).unwrap();
+        fs::write(
+            root.join("packages/broken/package.json"),
+            malformed_package_json,
+        )
+        .unwrap();
+
+        let err = update_workspace(root, "3.6.0").unwrap_err();
+        assert!(
+            err.contains("package.json"),
+            "expected failure on malformed package.json, got: {err}"
+        );
+
+        // Earlier targets discovered before packages/**/package.json must remain untouched.
+        assert_eq!(
+            fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+            initial_cargo_toml
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+            initial_cargo_lock
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dart/pubspec.yaml")).unwrap(),
+            initial_pubspec
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dart/lib/src/version.dart")).unwrap(),
+            initial_dart_version
+        );
     }
 }

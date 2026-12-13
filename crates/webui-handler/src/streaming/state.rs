@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use webui_protocol::WebUIProtocol;
 
 use super::root::{ComponentHostOrigin, PendingStreamingRoot};
+use super::state_ref::{ChangedStateKeys, RangeStateHistory};
 use super::streaming_boundary_error;
 use crate::{route_handler, HandlerError, Result, WebUIProcessContext};
 
@@ -87,12 +88,7 @@ pub(crate) struct StreamingProgress {
     pub(super) generated_root_ready: bool,
     pub(super) next_record_sequence: usize,
     pub(super) state_revision: usize,
-    pub(super) last_state_record_sequence: Option<usize>,
-    pub(super) last_state_revision: usize,
-    pub(super) last_state_full: bool,
-    pub(super) last_state_narrow: bool,
-    pub(super) last_state_key_ids: Vec<u32>,
-    pub(super) state_delta_key_ids: Vec<u32>,
+    pub(super) range_state: RangeStateHistory,
     pub(super) bootstrap_sent: bool,
     pub(super) body_inject_emitted: bool,
     pub(super) body_ended: bool,
@@ -133,12 +129,7 @@ impl StreamingProgress {
             generated_root_ready: false,
             next_record_sequence: 0,
             state_revision: 0,
-            last_state_record_sequence: None,
-            last_state_revision: 0,
-            last_state_full: false,
-            last_state_narrow: false,
-            last_state_key_ids: Vec::new(),
-            state_delta_key_ids: Vec::new(),
+            range_state: RangeStateHistory::default(),
             bootstrap_sent: false,
             body_inject_emitted: false,
             body_ended: false,
@@ -315,11 +306,15 @@ pub(super) fn overlay_selected_state(
     mut input: SnapshotInput<'_>,
     plan: &super::vm::ContinuationStatePlan,
     route_callback: bool,
+    changed_keys: &mut ChangedStateKeys,
 ) -> bool {
     let mut changed = false;
     for key in &plan.keys {
         if let Some(value) = input.reborrow().child(key.as_ref()) {
-            changed |= value.overlay(target, key);
+            if value.overlay(target, key) {
+                changed_keys.record(key);
+                changed = true;
+            }
         }
     }
     for root in &plan.events {
@@ -327,12 +322,16 @@ pub(super) fn overlay_selected_state(
             continue;
         };
         if route_callback || root.is_whole() {
-            changed |= value.overlay(target, &root.key);
+            if value.overlay(target, &root.key) {
+                changed_keys.record(&root.key);
+                changed = true;
+            }
         } else if !target
             .get(root.key.as_ref())
             .is_some_and(|frozen| root.unchanged(value.value(), frozen))
         {
             target.insert(root.key.to_string(), root.snapshot(value));
+            changed_keys.record(&root.key);
             changed = true;
         }
     }
@@ -347,6 +346,7 @@ pub(super) fn overlay_selected_state(
 pub(crate) fn overlay_full_state(
     frozen: &mut serde_json::Value,
     state: &serde_json::Value,
+    changed_keys: &mut ChangedStateKeys,
 ) -> bool {
     let serde_json::Value::Object(source) = state else {
         return false;
@@ -354,6 +354,7 @@ pub(crate) fn overlay_full_state(
     let mut changed = false;
     if !frozen.is_object() {
         *frozen = serde_json::Value::Object(serde_json::Map::new());
+        changed_keys.mark_all();
         changed = true;
     }
     let serde_json::Value::Object(target) = frozen else {
@@ -364,11 +365,13 @@ pub(crate) fn overlay_full_state(
             Some(slot) => {
                 if slot != value {
                     slot.clone_from(value);
+                    changed_keys.record(key);
                     changed = true;
                 }
             }
             None => {
                 target.insert(key.clone(), value.clone());
+                changed_keys.record(key);
                 changed = true;
             }
         }
@@ -380,12 +383,14 @@ pub(crate) fn overlay_full_state(
 pub(crate) fn overlay_full_state_owned(
     frozen: &mut serde_json::Value,
     state: serde_json::Value,
+    changed_keys: &mut ChangedStateKeys,
 ) -> bool {
     let serde_json::Value::Object(source) = state else {
         return false;
     };
     if !frozen.is_object() {
         *frozen = serde_json::Value::Object(serde_json::Map::new());
+        changed_keys.mark_all();
     }
     let serde_json::Value::Object(target) = frozen else {
         return false;
@@ -396,10 +401,12 @@ pub(crate) fn overlay_full_state_owned(
             Some(slot) => {
                 if slot != &value {
                     *slot = value;
+                    changed_keys.record(&key);
                     changed = true;
                 }
             }
             None => {
+                changed_keys.record(&key);
                 target.insert(key, value);
                 changed = true;
             }

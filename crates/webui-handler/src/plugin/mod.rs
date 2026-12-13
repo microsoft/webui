@@ -40,6 +40,20 @@ pub struct BootstrapExtensionContext<'a> {
     pub nonce: Option<&'a str>,
 }
 
+/// Bitmask of optional hot-path hooks a [`HandlerPlugin`] actively implements.
+///
+/// The handler queries [`HandlerPlugin::active_hooks`] once per render and
+/// skips virtual calls for hooks the plugin leaves as no-ops (for example
+/// non-raw text binding hooks and scope hooks on [`webui::WebUIHydrationPlugin`]).
+pub const PLUGIN_HOOK_NON_RAW_BINDING: u8 = 1 << 0;
+pub const PLUGIN_HOOK_SCOPE: u8 = 1 << 1;
+pub const PLUGIN_HOOK_REPEAT_ITEM_END: u8 = 1 << 2;
+pub const PLUGIN_HOOK_ELEMENT_DATA: u8 = 1 << 3;
+pub const PLUGIN_HOOK_ALL: u8 = PLUGIN_HOOK_NON_RAW_BINDING
+    | PLUGIN_HOOK_SCOPE
+    | PLUGIN_HOOK_REPEAT_ITEM_END
+    | PLUGIN_HOOK_ELEMENT_DATA;
+
 /// A handler plugin that can inject additional content during rendering.
 ///
 /// Plugins receive callbacks at key points in the rendering lifecycle:
@@ -69,6 +83,12 @@ pub struct BootstrapExtensionContext<'a> {
 /// as [`Rc`](std::rc::Rc) must be replaced with owned data, [`Arc`](std::sync::Arc),
 /// or another sendable handle.
 pub trait HandlerPlugin: Send {
+    /// Bitmask of optional hot-path hooks this plugin uses (defaults to [`PLUGIN_HOOK_ALL`]).
+    #[inline]
+    fn active_hooks(&self) -> u8 {
+        PLUGIN_HOOK_ALL
+    }
+
     /// Enter a new scope (component or for-loop item boundary).
     /// Typically resets per-scope counters.
     fn push_scope(&mut self);

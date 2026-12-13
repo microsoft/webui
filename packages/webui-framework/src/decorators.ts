@@ -90,20 +90,20 @@ function parentConstructor(ctor: Function): Function | null {
   return typeof parent === 'function' && parent !== Function.prototype ? parent : null;
 }
 
-/** Walk a constructor prototype chain for the nearest registered metadata entry. */
+/** Walk a constructor prototype chain once and memoize the result on the leaf constructor. */
 function lookupRegistry<T>(
-  registry: WeakMap<Function, T>,
+  registry: WeakMap<Function, T | null>,
   ctor: Function | null,
 ): T | undefined {
-  for (let current = ctor; current; current = parentConstructor(current)) {
-    const entry = registry.get(current);
-    if (entry) return entry;
-  }
-  return undefined;
+  let cur = ctor;
+  let entry: T | null | undefined;
+  while (cur && (entry = registry.get(cur)) === undefined) cur = parentConstructor(cur);
+  if (ctor && cur !== ctor) registry.set(ctor, entry ?? null);
+  return entry ?? undefined;
 }
 
 /** Per-class registry of @observable property names. */
-const observableRegistry = new WeakMap<Function, Set<string>>();
+const observableRegistry = new WeakMap<Function, Set<string> | null>();
 
 /** Get the set of @observable property names registered for a class. */
 export function getObservableNames(ctor: Function): Set<string> {
@@ -112,8 +112,9 @@ export function getObservableNames(ctor: Function): Set<string> {
 
 function registerObservableProperty(ctor: Function, name: string): void {
   let names = observableRegistry.get(ctor);
-  if (!names) {
-    names = new Set(lookupRegistry(observableRegistry, parentConstructor(ctor)));
+  const inherited = lookupRegistry(observableRegistry, parentConstructor(ctor));
+  if (!names || names === inherited) {
+    names = new Set(inherited);
     observableRegistry.set(ctor, names);
   }
   names.add(name);
@@ -121,20 +122,21 @@ function registerObservableProperty(ctor: Function, name: string): void {
 
 /** Registry of attribute-name → property-name mappings per constructor.
  *  Used by `attributeChangedCallback` to route attribute changes to properties. */
-const attrByAttribute = new WeakMap<Function, Map<string, AttrDefinition>>();
+const attrByAttribute = new WeakMap<Function, Map<string, AttrDefinition> | null>();
 
 /** Registry of property-name → attribute metadata, used for mount-time sync. */
-const attrByProperty = new WeakMap<Function, Map<string, AttrDefinition>>();
+const attrByProperty = new WeakMap<Function, Map<string, AttrDefinition> | null>();
 
 function setAttrEntry(
-  registry: WeakMap<Function, Map<string, AttrDefinition>>,
+  registry: WeakMap<Function, Map<string, AttrDefinition> | null>,
   ctor: Function,
   key: string,
   definition: AttrDefinition,
 ): void {
   let map = registry.get(ctor);
-  if (!map) {
-    map = new Map(lookupRegistry(registry, parentConstructor(ctor)));
+  const inherited = lookupRegistry(registry, parentConstructor(ctor));
+  if (!map || map === inherited) {
+    map = new Map(inherited);
     registry.set(ctor, map);
   }
   map.set(key, definition);
