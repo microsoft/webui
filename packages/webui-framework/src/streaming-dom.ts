@@ -43,14 +43,8 @@ export interface HydrationRange {
 }
 
 export type RangeResolution =
-  | { readonly ok: true; readonly range: HydrationRange }
-  | { readonly ok: false; readonly reason: string; readonly truncated: false }
-  | {
-      readonly ok: false;
-      readonly reason: string;
-      readonly truncated: true;
-      readonly start: Comment | null;
-    };
+  | HydrationRange
+  | [reason: string, truncatedStart: Comment | null | false];
 
 /** Resolve the root-local marker range for one boundary or span occurrence. */
 export function resolveMarkerRange(
@@ -62,9 +56,8 @@ export function resolveMarkerRange(
   const prev = scriptEl.previousSibling;
   const end = prev?.nodeType === 8 && (prev as Comment).data === `/${prefix}${instanceId}` ? (prev as Comment) : null;
   const start = findCommentBefore(end ?? scriptEl, `${prefix}${instanceId}`);
-  if (end && start) return { ok: true, range: { start, end } };
-  const reason = `missing ${isSpan ? 'span' : 'boundary'} ${instanceId} ${end ? 'start' : 'end'}`;
-  return end ? { ok: false, reason, truncated: false } : { ok: false, reason, truncated: true, start };
+  if (end && start) return { start, end };
+  return [`missing ${isSpan ? 'span' : 'boundary'} ${instanceId} ${end ? 'start' : 'end'}`, end ? false : start];
 }
 
 export function findBoundaryScript(sentinel: Element): Element | null {
@@ -118,8 +111,8 @@ export function safeRemoveAttribute(el: Element, name: string): void {
 export function removeBoundaryScaffolding(
   sentinel: Element,
   scriptEl: Element | null,
-  startMarker: Comment | null,
-  endMarker: Comment | null,
+  startMarker?: Comment | null,
+  endMarker?: Comment | null,
 ): void {
   let node: Element | null = scriptEl ? sentinel.previousElementSibling : null;
   safeRemove(sentinel);

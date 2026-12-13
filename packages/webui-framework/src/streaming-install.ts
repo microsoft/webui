@@ -25,7 +25,9 @@ class WebUiHydrateSentinel extends HTMLElement {
 function watchNonDpuPatches(): void {
   let obs: MutationObserver | null = null;
   let onBody = false;
-  const stop = (): void => { obs?.disconnect(); obs = null; };
+  let active = true;
+  const off = (): void => { obs?.disconnect(); obs = null; };
+  const stop = (): void => { active = false; off(); };
   const observe = (t: Node): void => {
     (obs ??= new MutationObserver(check)).disconnect();
     obs.observe(t, { childList: true });
@@ -33,7 +35,7 @@ function watchNonDpuPatches(): void {
   const sel = 'template[for^="wb"]';
   const check = (recs?: MutationRecord[]): void => {
     const b = document.body;
-    if (!b) return;
+    if (!b || !active) return;
     let hit = false;
     if (onBody) {
       for (const r of recs ?? obs?.takeRecords() ?? []) {
@@ -43,11 +45,14 @@ function watchNonDpuPatches(): void {
       observe(b);
     }
     if (!hit) return;
-    stop();
-    configureDpuFallback(null, true);
+    off();
+    if (!configureDpuFallback([stop], true)) return;
     void import('./streaming-dpu-fallback.js').then(
-      (m) => installed && configureDpuFallback(m.installDpuFallback(setImportMapJson), false),
-      (e) => installed && failStreamingCoordinator(e),
+      (m) => active && installed && configureDpuFallback(
+        m.installDpuFallback(setImportMapJson, (d) => configureDpuFallback([d], true)),
+        false,
+      ),
+      (e) => active && installed && failStreamingCoordinator(e),
     );
   };
   check();

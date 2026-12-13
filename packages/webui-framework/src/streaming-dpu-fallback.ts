@@ -103,7 +103,7 @@ function isInteractiveTemplate(content: DocumentFragment): boolean {
 }
 
 function onTailMutation(): void {
-  if (flushing || applying || !openTpl) return;
+  if (flushing || applying || !openTpl || !observer) return;
   flushing = true;
   try {
     applyTemplate(openTpl);
@@ -114,6 +114,7 @@ function onTailMutation(): void {
 
 function watchOpenTail(tpl: HTMLTemplateElement, observeContent: boolean): void {
   if (openTpl && openTpl !== tpl) applyTemplate(openTpl, true);
+  if (!observer) return;
   openTpl = tpl;
   if (observeContent) {
     tailObs?.disconnect();
@@ -197,20 +198,20 @@ function flushOpen(force = false): void {
 
 function drainRecords(records: MutationRecord[]): void {
   flushOpen();
-  for (let i = 0; i < records.length; i++) {
-    for (let j = 0, a = records[i].addedNodes; j < a.length; j++) {
+  for (let i = 0; i < records.length && observer; i++) {
+    for (let j = 0, a = records[i].addedNodes; j < a.length && observer; j++) {
       if (a[j].nodeType === 1) applyTemplate(a[j] as Element);
     }
   }
-  flushOpen();
+  if (observer) flushOpen();
 }
 
 function flushPending(force = false): void {
-  if (flushing || applying) return;
+  if (flushing || applying || !observer) return;
   flushing = true;
   try {
-    if (observer) drainRecords(observer.takeRecords());
-    flushOpen(force);
+    drainRecords(observer.takeRecords());
+    if (observer) flushOpen(force);
   } finally {
     flushing = false;
   }
@@ -224,7 +225,7 @@ function onDomContentLoaded(): void {
 function observeBody(body: HTMLElement): void {
   observer?.disconnect();
   observer = new MutationObserver((records) => {
-    if (flushing || applying) return;
+    if (flushing || applying || !observer) return;
     flushing = true;
     try {
       drainRecords(records);
@@ -240,11 +241,11 @@ function observeBody(body: HTMLElement): void {
   flushing = true;
   try {
     flushOpen();
-    for (let el = body.firstElementChild, n: Element | null; el; el = n) {
+    for (let el = body.firstElementChild, n: Element | null; el && observer; el = n) {
       n = el.nextElementSibling;
       applyTemplate(el);
     }
-    flushOpen();
+    if (observer) flushOpen();
   } finally {
     flushing = false;
   }
@@ -253,36 +254,42 @@ function observeBody(body: HTMLElement): void {
 /** Install the automatic `<template for>` fallback and return `[disconnect, flush]`. */
 export function installDpuFallback(
   setImportMap?: ImportMapSetter,
-): readonly [() => void, () => void] {
+  onRegister?: (disconnect: (flush?: boolean) => void) => boolean | void,
+): readonly [(flush?: boolean) => void, () => void] {
   importMapSetter = setImportMap ?? null;
+  const hooks: readonly [(flush?: boolean) => void, () => void] = [
+    disconnectDpuFallback,
+    () => flushPending(),
+  ];
   if (
     typeof HTMLTemplateElement !== 'undefined' &&
     !('htmlFor' in HTMLTemplateElement.prototype) &&
     typeof document !== 'undefined' &&
     typeof MutationObserver !== 'undefined' &&
-    !observer
+    !observer &&
+    onRegister?.(disconnectDpuFallback) !== false
   ) {
     if (document.body) {
       observeBody(document.body);
     } else if (document.documentElement) {
       observer = new MutationObserver(() => {
-        if (document.body) observeBody(document.body);
+        if (observer && document.body) observeBody(document.body);
       });
       observer.observe(document.documentElement, { childList: true });
     }
   }
-  return [disconnectDpuFallback, () => flushPending()];
+  return hooks;
 }
 
 /** Disconnect the fallback observer and release indexed comment markers. */
-export function disconnectDpuFallback(): void {
+export function disconnectDpuFallback(flush = false): void {
   if (domReadyBound && typeof document !== 'undefined') {
     domReadyBound = false;
     document.removeEventListener('DOMContentLoaded', onDomContentLoaded);
   }
   observer?.disconnect();
   observer = null;
-  flushOpen(true);
+  if (flush && !applying) flushOpen(true);
   tailObs?.disconnect();
   tailObs = null;
   openTpl = null;

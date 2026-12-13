@@ -88,12 +88,12 @@ let pendingTerminalSequence: number | null = null;
 let terminalValidationScheduled = false;
 let coordinatorGeneration = 0;
 let retainedUpdateRoots = 0;
-let dpuFallback: readonly [() => void, () => void] | null = null;
+let dpuFallback: readonly [(flush?: boolean) => void, (() => void)?] | null = null;
 let dpuPaused = false;
 let parserCompleted = false;
 
-function clearDpuFallback(): void {
-  dpuFallback?.[0]();
+function clearDpuFallback(flush?: boolean): void {
+  dpuFallback?.[0](flush);
   dpuFallback = null;
   dpuPaused = false;
 }
@@ -120,14 +120,20 @@ function finishDrain(): void {
 
 /** Configure teardown/flush hooks and optional pause state for the lazy non-DPU fallback. */
 export function configureDpuFallback(
-  hooks: readonly [() => void, () => void] | null,
+  hooks: readonly [(flush?: boolean) => void, (() => void)?] | null,
   paused?: boolean,
-): void {
+): boolean {
+  if (halted || terminalCommitted) {
+    hooks?.[0]();
+    return false;
+  }
   dpuFallback = hooks;
-  if (paused === undefined || (dpuPaused = paused) || halted) return;
-  if (queueHead < queue.length) replay.push(...queue.slice(queueHead)), queue.length = queueHead = 0;
-  if (replay.length) sortSentinels(replay, true), admitReplay();
-  if (queueHead < queue.length || parserCompleted) scheduleDrain();
+  if (paused !== undefined && !(dpuPaused = paused)) {
+    if (queueHead < queue.length) replay.push(...queue.slice(queueHead)), queue.length = queueHead = 0;
+    if (replay.length) sortSentinels(replay, true), admitReplay();
+    if (queueHead < queue.length || parserCompleted) scheduleDrain();
+  }
+  return true;
 }
 
 /** Halt streaming from an asynchronous fallback load failure. */
@@ -150,7 +156,7 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
   }
   // Flush any parsed `<template for>` patches ahead of a following top-level
   // sentinel (`update()` or `terminal`) that arrived in the same chunk.
-  dpuFallback?.[1]();
+  dpuFallback?.[1]?.();
   if (halted) return;
   const buffered = dpuPaused || replay.length > 0;
   const cap = buffered ? MAX_REPLAY_RECORDS : MAX_QUEUED_RECORDS;
@@ -278,8 +284,8 @@ function processSentinel(sentinel: Element): void {
       if (streamingHooks.spans?.[4]()) return failBoundary(sentinel, 'terminal with open spans');
       nextExpectedRecordSequence++;
       markBoundaryPending();
-      clearDpuFallback();
-      removeBoundaryScaffolding(sentinel, scriptEl, null, null);
+      clearDpuFallback(true);
+      removeBoundaryScaffolding(sentinel, scriptEl);
       terminalCommitted = true;
       pendingTerminalSequence = sequence;
       clearRangeState();
@@ -305,7 +311,7 @@ function processSentinel(sentinel: Element): void {
     } catch (error) {
       fail(`update ${target}: ${streamingErrorMessage(error)}`);
     } finally {
-      removeBoundaryScaffolding(sentinel, scriptEl, null, null);
+      removeBoundaryScaffolding(sentinel, scriptEl);
     }
     return;
   }
@@ -314,40 +320,43 @@ function processSentinel(sentinel: Element): void {
   if (!isSpan && kind !== RECORD_KIND_FINAL_CHECKPOINT && kind !== RECORD_KIND_UPDATABLE_CHECKPOINT) {
     return failBoundary(sentinel, `unsupported streaming record kind ${kind}`);
   }
+  const word = target >>> 5;
+  const bit = 1 << (target & 31);
   if (!isSpan) {
     if ((target >>> 0) !== target || target >= MAX_BOUNDARY_OCCURRENCES) {
       return failBoundary(sentinel, `invalid boundary instance ${target}`);
     }
-    if (committedBoundaries[target >>> 5] & (1 << (target & 31))) {
+    if (committedBoundaries[word] & bit) {
       return failBoundary(sentinel, `duplicate boundary instance ${target}`);
     }
   }
-  const resolved = resolveMarkerRange(scriptEl, target, isSpan);
-  if (!resolved.ok) {
-    if (!resolved.truncated) return failBoundary(sentinel, resolved.reason);
-    if (resolved.start) abandonDeferredRange(resolved.start, scriptEl);
-    removeBoundaryScaffolding(sentinel, scriptEl, resolved.start, null);
-    return fail(resolved.reason);
+  const range = resolveMarkerRange(scriptEl, target, isSpan);
+  if (Array.isArray(range)) {
+    const [reason, truncatedStart] = range;
+    if (truncatedStart === false) return failBoundary(sentinel, reason);
+    if (truncatedStart) abandonDeferredRange(truncatedStart, scriptEl);
+    removeBoundaryScaffolding(sentinel, scriptEl, truncatedStart);
+    return fail(reason);
   }
 
   nextExpectedRecordSequence++;
-  if (!isSpan) committedBoundaries[target >>> 5] |= 1 << (target & 31);
-  const range = resolved.range;
+  if (!isSpan) committedBoundaries[word] |= bit;
   const updatable = kind === RECORD_KIND_UPDATABLE_CHECKPOINT;
   markBoundaryPending();
   let committed = false;
   try {
     const state = resolveRangeState(payload as BoundaryBootstrap | SpanCompletionPayload, sequence);
     const spans = streamingHooks.spans;
+    const noSpans = 'spans disabled';
     let bypass: SpanBypass | undefined;
     let boundary: UpdatableBoundary | undefined;
     if (isSpan) {
-      const invalid = spans ? spans[1](target, range) : 'spans disabled';
+      const invalid = spans ? spans[1](target, range) : noSpans;
       if (invalid) throw new Error(invalid);
     } else {
       const enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
       if (enclosing !== undefined && range.start?.parentNode) {
-        const res = spans ? spans[0](range.start.parentNode, enclosing) : 'spans disabled';
+        const res = spans ? spans[0](range.start.parentNode, enclosing) : noSpans;
         if (typeof res === 'string') throw new Error(res);
         bypass = res;
       }

@@ -3397,6 +3397,39 @@ describe('streaming coordinator pipeline', () => {
     }
   });
 
+  test('halt cancels pending fallback without flushing and disconnects late fallback registration', async () => {
+    const { messages, restore } = captureErrors();
+    try {
+      const calls: Array<boolean | undefined> = [];
+      configureDpuFallback([(flushFlag) => calls.push(flushFlag)], true);
+      // Overflow the paused replay buffer (MAX_REPLAY_RECORDS = 4096) to trigger a halt.
+      for (let i = 0; i < 4097; i++) {
+        enqueue(buildStateUpdate(i, 0, { n: i }).sentinel);
+      }
+      assert.equal(__isHaltedForTests(), true);
+      assert.deepEqual(calls, [undefined], 'halt must cancel fallback without forcing open-template flush');
+      assertLogged(messages, 'queued boundaries exceed 4096');
+
+      // A late fallback registration after halt must disconnect immediately instead of installing.
+      let lateDisconnected = 0;
+      let lateFlushed = 0;
+      configureDpuFallback([() => { lateDisconnected++; }, () => { lateFlushed++; }], false);
+      assert.equal(lateDisconnected, 1);
+      assert.equal(lateFlushed, 0);
+
+      // Contrast: normal terminal completion passes flush=true so trailing open templates settle.
+      __resetStreamingCoordinatorForTests();
+      const terminalCalls: Array<boolean | undefined> = [];
+      configureDpuFallback([(flushFlag) => terminalCalls.push(flushFlag), () => {}], false);
+      enqueue(buildMarkerless(0, 1, {}).sentinel);
+      await flush();
+      assert.equal(__isHaltedForTests(), false);
+      assert.deepEqual(terminalCalls, [true]);
+    } finally {
+      restore();
+    }
+  });
+
   test('an element-cap breach aborts instead of partially committing', async () => {
     const roots: FakeElement[] = [];
     for (let i = 0; i < 10_001; i++) {

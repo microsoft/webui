@@ -394,3 +394,155 @@ test('non-DPU fallback holds mid-element scriptless chunk splits until </templat
     await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=finish`);
   }
 });
+
+test('non-DPU fallback stays stopped on halt during chunk load and during initial adoption scan', async ({
+  page,
+  request,
+  browserName,
+}) => {
+  if (browserName === 'webkit') test.skip();
+  const isSimulatedFallback = browserName === 'chromium';
+
+  const setupPage = async () => {
+    await page.addInitScript((simulate: boolean) => {
+      if (simulate) {
+        delete (HTMLTemplateElement.prototype as unknown as Record<string, unknown>).htmlFor;
+      }
+      const NativeMO = window.MutationObserver;
+      let activeObservers = 0;
+      let createdObservers = 0;
+      const tracked = new WeakSet<MutationObserver>();
+      const live = new Set<MutationObserver>();
+      (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats = () => ({
+        created: createdObservers,
+        active: activeObservers,
+      });
+      window.MutationObserver = class TrackedMO extends NativeMO {
+        constructor(cb: MutationCallback) {
+          super(cb);
+          const stack = new Error().stack ?? '';
+          if (!stack.includes('InjectedScript')) {
+            tracked.add(this);
+            createdObservers++;
+          }
+        }
+        override observe(target: Node, options?: MutationObserverInit): void {
+          if (tracked.has(this) && !live.has(this)) {
+            live.add(this);
+            activeObservers++;
+          }
+          super.observe(target, options);
+        }
+        override disconnect(): void {
+          if (tracked.has(this) && live.delete(this)) activeObservers--;
+          super.disconnect();
+        }
+      } as typeof MutationObserver;
+    }, isSimulatedFallback);
+  };
+
+  // Case 1: stream halts while streaming-dpu-fallback.js import is in flight.
+  await setupPage();
+  const gate1 = Promise.withResolvers<void>();
+  let fallbackRequested1 = false;
+  await page.route('**/streaming-dpu-fallback*.js', async (route) => {
+    fallbackRequested1 = true;
+    await gate1.promise;
+    await route.continue().catch(() => {});
+  });
+  const id1 = randomUUID();
+  const query1 = new URLSearchParams({ id: id1 });
+  if (isSimulatedFallback) query1.set('simulateNonDpu', '1');
+  try {
+    await page.goto(`/streaming-bootstrap/dpu.html?${query1.toString()}`, { waitUntil: 'commit' });
+    await expect(page.getByTestId('shell-footer')).toHaveText('Shell painted immediately');
+    await page.waitForFunction(() => !!customElements.get('webui-hydrate'));
+
+    // Trigger lazy fallback import with wb2 while the fallback chunk is gated.
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id1}&action=fast-counter`);
+    await expect.poll(() => fallbackRequested1).toBe(true);
+
+    // Overflow MAX_REPLAY_RECORDS (4096) while paused so the coordinator halts before import resolves.
+    const beforeHaltStats = await page.evaluate(() => {
+      for (let i = 0; i < 4097; i++) {
+        const s = document.createElement('script');
+        s.setAttribute('data-webui-boundary', '');
+        s.textContent = `[${i + 10},2,0,{"count":${i}}]`;
+        const h = document.createElement('webui-hydrate');
+        document.body.append(s, h);
+      }
+      return (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats();
+    });
+    expect(beforeHaltStats.active).toBe(0);
+
+    // Release the fallback chunk; stale import completion must not touch the DOM or create observers.
+    gate1.resolve();
+    await page.waitForTimeout(80);
+    const afterReleaseStats = await page.evaluate(() =>
+      (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats(),
+    );
+    expect(afterReleaseStats.created).toBe(beforeHaltStats.created);
+    expect(afterReleaseStats.active).toBe(0);
+    await expect(page.locator('template[for="wb2"]')).toHaveCount(1);
+    await expect(page.locator('[data-testid="slot-2"] test-stream-counter')).toHaveCount(0);
+  } finally {
+    gate1.resolve();
+    await page.unroute('**/streaming-dpu-fallback*.js');
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id1}&action=finish`);
+  }
+
+  // Case 2: stream is live when import resolves, then initial adoption hits MAX_REPLAY_RECORDS synchronously.
+  const gate2 = Promise.withResolvers<void>();
+  let fallbackRequested2 = false;
+  await page.route('**/streaming-dpu-fallback*.js', async (route) => {
+    fallbackRequested2 = true;
+    await gate2.promise;
+    await route.continue().catch(() => {});
+  });
+  const id2 = randomUUID();
+  const query2 = new URLSearchParams({ id: id2 });
+  if (isSimulatedFallback) query2.set('simulateNonDpu', '1');
+  try {
+    await page.goto(`/streaming-bootstrap/dpu.html?${query2.toString()}`, { waitUntil: 'commit' });
+    await expect(page.getByTestId('shell-footer')).toHaveText('Shell painted immediately');
+    await page.waitForFunction(() => !!customElements.get('webui-hydrate'));
+
+    // Queue wb2 (interactive) followed by wb1 (scriptless) while fallback import is gated.
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=fast-counter`);
+    await expect.poll(() => fallbackRequested2).toBe(true);
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=scriptless-note`);
+    await expect(page.locator('template[for="wb1"]')).toHaveCount(1);
+
+    // Fill the replay buffer to exact capacity (4096) so adopting wb2's <webui-hydrate> is #4097 and halts.
+    await page.evaluate(() => {
+      for (let i = 0; i < 4096; i++) {
+        const s = document.createElement('script');
+        s.setAttribute('data-webui-boundary', '');
+        s.textContent = `[${i + 10},2,0,{"count":${i}}]`;
+        const h = document.createElement('webui-hydrate');
+        document.body.append(s, h);
+      }
+    });
+
+    gate2.resolve();
+    await page.waitForTimeout(80);
+
+    // Halt during wb2 adoption must stop the initial scan before wb1 and leave 0 active MutationObservers.
+    const stats = await page.evaluate(() =>
+      (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats(),
+    );
+    expect(stats.active).toBe(0);
+    await expect(page.getByTestId('fb-1')).toBeVisible();
+    await expect(page.locator('template[for="wb1"]')).toHaveCount(1);
+    await expect(page.getByTestId('note-body')).toHaveCount(0);
+
+    // Appending another template after the halt must not be adopted either.
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=slow-parent`);
+    await page.waitForTimeout(50);
+    await expect(page.getByTestId('fb-0')).toBeVisible();
+  } finally {
+    gate2.resolve();
+    await page.unroute('**/streaming-dpu-fallback*.js');
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=finish`);
+  }
+});
