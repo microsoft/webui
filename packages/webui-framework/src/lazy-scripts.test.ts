@@ -4,7 +4,7 @@
 import { strict as assert } from 'node:assert';
 import { getEventListeners } from 'node:events';
 import { after, test } from 'node:test';
-import type { CondBinding, TemplateInstance } from './element/types.js';
+import type { CondSlot, TemplateInstance } from './element/types.js';
 import type { TemplateBlockMeta, TemplateMeta } from './template-types.js';
 
 const restore: [string, PropertyDescriptor | undefined][] = [];
@@ -108,9 +108,9 @@ const { TemplateElement } = await import('./template-element.js');
 // nested mounts.
 const mounts: { region: unknown; defined: string[] }[] = [];
 const core = TemplateElement.prototype as unknown as Record<string, unknown>;
-core.$toggleCond = function (c: CondBinding): void {
-  mounts.push({ region: c.blockIndex, defined: [...defined.keys()] });
-  c.instance = {} as TemplateInstance;
+core.$toggleCond = function (owner: TemplateInstance, index: number): void {
+  mounts.push({ region: owner.meta.c?.[index]?.[1], defined: [...defined.keys()] });
+  owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
 };
 core.$mount = function (...steps: (TemplateMeta | (() => void))[]): void {
   for (const step of steps) {
@@ -129,7 +129,7 @@ function registerGeneratedLazyScripts(regions: Readonly<Record<string, Readonly<
 
 interface Shell extends EventTarget {
   $meta?: TemplateMeta;
-  $toggleCond(binding: CondBinding): void;
+  $toggleCond(owner: TemplateInstance, index: number): void;
   $mount(...steps: (TemplateMeta | (() => void))[]): void;
   $changeStructure(): void;
   $whenRendered(): Promise<void>;
@@ -162,18 +162,16 @@ function ownerHost(tag: string): Shell {
   return host;
 }
 
-/** A closed region binding in a live owner instance. */
-function binding(id: string, open = true): CondBinding {
-  const owner = { conds: [] as CondBinding[] } as unknown as TemplateInstance;
-  const c = {
-    blockIndex: id,
-    owner,
-    instance: null,
-    condition: [() => open],
-    anchor: { parentNode: {}, getRootNode: () => undefined },
-  } as unknown as CondBinding;
-  owner.conds.push(c);
-  return c;
+/** A closed region owner instance whose conditional slot 0 targets `id`. */
+function binding(id: string, open = true): TemplateInstance {
+  return {
+    meta: { h: '', c: [[[() => open, []], id, [0, 0]]] },
+    container: null,
+    nodes: [],
+    targets: [],
+    conds: [{ parentNode: {}, getRootNode: () => undefined } as unknown as Comment] as CondSlot[],
+    repeats: [],
+  };
 }
 
 test('a declaration does not bypass an application loader that is still preparing resources', async () => {
@@ -241,7 +239,7 @@ test('activation loads the pack and scripts in parallel and mounts only after bo
   const c = binding(id);
   requests.length = 0;
   mounts.length = 0;
-  host.$toggleCond(c);
+  host.$toggleCond(c, 0);
   assert.deepEqual(requests, [{ url, priority: 'high' }]);
   assert.equal(panel.calls, 1, 'scripts start with the pack request');
   let settled = false;
@@ -264,7 +262,7 @@ test('a mount waits for its pack even when its scripts arrive first', async () =
   registerGeneratedLazyScripts({ [id]: { 'shell-card': card.load } });
   const host = shell({ [id]: url });
   mounts.length = 0;
-  host.$toggleCond(binding(id));
+  host.$toggleCond(binding(id), 0);
   card.release();
   await tick();
   assert.equal(mounts.length, 0, 'scripts alone do not mount the body');
@@ -288,7 +286,7 @@ test('a failed script rejects $whenRendered, raises lazyerror, and a retry loads
     requests.length = 0;
     mounts.length = 0;
     reported.length = 0;
-    host.$toggleCond(binding(id));
+    host.$toggleCond(binding(id), 0);
     serve(id, url);
     const failure = new Error('chunk failed');
     chart.fail(failure);
@@ -331,7 +329,7 @@ test('reportError falls back to console.error', async () => {
   setGlobal('reportError', undefined);
   console.error = (...args: unknown[]) => { logged.push(args[0]); };
   try {
-    host.$toggleCond(binding(id));
+    host.$toggleCond(binding(id), 0);
     response(url).resolve(new Response('unavailable', { status: 503 }));
     await tick();
     assert.equal(logged.length, 1);
@@ -360,7 +358,7 @@ test('a body that hydrates open loads its scripts at once, even while prerenderi
   // Reopening before the scripts arrive must not insert undefined elements.
   requests.length = 0;
   mounts.length = 0;
-  host.$toggleCond(binding(id));
+  host.$toggleCond(binding(id), 0);
   await tick();
   assert.equal(mounts.length, 0);
   assert.deepEqual(requests, [], 'the body templates are already present');
@@ -546,7 +544,7 @@ test('a speculative load before the window loads defers scripts that an activati
     await tick();
     assert.ok(browser.__webui.templates?.[id], 'the pack installed');
 
-    host.$toggleCond(binding(id));
+    host.$toggleCond(binding(id), 0);
     assert.equal(panel.calls, 1, 'activation imports the scripts at once');
     let settled = false;
     const done = host.$whenRendered().then(() => { settled = true; });
@@ -608,7 +606,7 @@ test('a speculative load hands its stylesheets to styles.js at low priority and 
     serve(id, url);
     await tick();
     assert.deepEqual(styles.calls.at(-1), ['prepare', [id], 'low']);
-    host.$toggleCond(binding(id));
+    host.$toggleCond(binding(id), 0);
     assert.equal(mounts.length, 1, 'the region mounts without waiting for its stylesheets');
   } finally {
     page.readyState = 'complete';
@@ -625,7 +623,7 @@ test('an activation starts its stylesheets at once, also when it joins a specula
   try {
     mounts.length = 0;
     host.$prefetch();
-    host.$toggleCond(binding(id));
+    host.$toggleCond(binding(id), 0);
     assert.deepEqual(styles.calls, [
       ['preload', ['region.css'], 'low'],
       ['preload', ['region.css'], 'high'],
@@ -647,7 +645,7 @@ test('an install waits for the stylesheets that styles.js prepares', async () =>
   const host = styledShell(id, url);
   try {
     mounts.length = 0;
-    host.$toggleCond(binding(id));
+    host.$toggleCond(binding(id), 0);
     serve(id, url);
     await tick();
     assert.deepEqual(styles.calls.at(-1), ['prepare', [id], 'high']);
@@ -679,7 +677,7 @@ test('an activation after a speculative install starts its stylesheets with its 
     const preloads = (): number => styles.calls.filter(([hook]) => hook === 'preload').length;
     assert.equal(preloads(), 1, 'another speculative load starts nothing for an installed pack');
 
-    host.$toggleCond(binding(id));
+    host.$toggleCond(binding(id), 0);
     assert.equal(card.calls, 1);
     assert.deepEqual(styles.calls.at(-1), ['preload', ['region.css'], 'high'], 'the stylesheets start with the scripts');
     assert.equal(mounts.length, 0, 'the body waits for its scripts');
@@ -704,7 +702,7 @@ test('development warns once when a pack registers scripted components nothing l
     const component = (extra: Partial<TemplateMeta> = {}): TemplateMeta => ({ v: 8, h: '<p></p>', ...extra });
     const install = async (id: string, url: string, templates: Record<string, TemplateMeta>): Promise<void> => {
       const host = shell({ [id]: url });
-      host.$toggleCond(binding(id));
+      host.$toggleCond(binding(id), 0);
       response(url).resolve(new Response(JSON.stringify({
         type: 'webui-pack',
         version: 1,
@@ -789,7 +787,7 @@ test('synchronous generated import errors reject $whenRendered and use the norma
     event.preventDefault();
     errors.push((event as CustomEvent<{ error: unknown }>).detail.error);
   });
-  assert.doesNotThrow(() => host.$toggleCond(binding(id)));
+  assert.doesNotThrow(() => host.$toggleCond(binding(id), 0));
   serve(id, url);
   await assert.rejects(host.$whenRendered(), error => error === failure);
   assert.deepEqual(errors, [failure]);

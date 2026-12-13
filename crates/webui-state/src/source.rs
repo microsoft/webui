@@ -457,6 +457,27 @@ impl<'a> StateRef<'a> {
         }
     }
 
+    /// Append canonical `serde_json`-compatible JSON bytes for a tape-backed
+    /// array or object directly into `out`, copying validated raw slices for
+    /// every canonical leaf/subtree. Returns `Ok(true)` if handled by the tape
+    /// fast path, or `Ok(false)` if this value is not tape-backed.
+    pub fn write_tape_canonical_json(
+        self,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<bool, serde_json::Error> {
+        match self.0 {
+            StateRefRepr::TapeArray(seq) => {
+                seq.write_canonical_json_into(out)?;
+                Ok(true)
+            }
+            StateRefRepr::TapeObject(obj) => {
+                obj.write_canonical_json_into(out)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Returns a compact, validated raw JSON span when backed directly by a
     /// [`crate::JsonTape`] container with no duplicate keys or formatting whitespace.
     #[must_use]

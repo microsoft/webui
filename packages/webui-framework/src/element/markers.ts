@@ -29,9 +29,21 @@ export const MARKER_COND_START = 'wc';
 export const MARKER_RAW_START = 'w';
 export const MARKER_RAW_END = '/w';
 
+/** 3-bit marker collection flags for `buildSSRIndex`. */
+export const MARKER_NEED_COND = 1;
+export const MARKER_NEED_REPEAT = 2;
+export const MARKER_NEED_RAW = 4;
+
 const MARKER_REPEAT_ITEM = 'wi';
 const MARKER_OUTLET_START = 'wo';
 const EMPTY: never[] = [];
+
+// Reusable parallel scratch stacks for iterative `buildSSRIndex` traversal.
+// Only the root frame carries `rangeEnd`, so two stacks suffice; re-entrant
+// calls unwind to `base` in `finally` and null out DOM references.
+const ssrStackRem: number[] = [];
+const ssrStackCur: Array<ChildNode | null> = [];
+let ssrStackTop = 0;
 
 export interface SSRRepeatRange {
   start: Comment;
@@ -164,11 +176,7 @@ export interface SSRIndex {
 }
 
 function isOrdinaryElement(node: Node | null): boolean {
-  if (!node || node.nodeType !== 1) return false;
-  const element = node as Element;
-  const tag = element.localName;
-  return (tag !== 'style' && tag !== 'link' && tag !== 'script') ||
-    !isComponentStyleResourceMarker(element);
+  return !!node && node.nodeType === 1 && !isComponentStyleResourceMarker(node as Element);
 }
 
 /**
@@ -231,7 +239,7 @@ function indexFlatWrapper(
 export function buildSSRIndex(
   shape: readonly number[],
   ssrRoot: Node,
-  needMarkers: boolean,
+  needMarkers: number,
   first: ChildNode | null = ssrRoot.firstChild,
   rangeEnd: Node | null = null,
 ): SSRIndex {
@@ -240,87 +248,98 @@ export function buildSSRIndex(
     if (flat) return { elements: flat, conds: EMPTY, repeats: EMPTY, raws: EMPTY };
   }
   const elements: Array<Node | undefined> = [ssrRoot];
-  const conds: Array<Comment | null> = [];
-  const repeats: SSRRepeatRange[] = [];
-  const raws: Array<[Comment, Comment]> = [];
+  const conds: Array<Comment | null> = needMarkers & MARKER_NEED_COND ? [] : EMPTY;
+  const repeats: SSRRepeatRange[] = needMarkers & MARKER_NEED_REPEAT ? [] : EMPTY;
+  const raws: Array<[Comment, Comment]> = needMarkers & MARKER_NEED_RAW ? [] : EMPTY;
   // Only the root frame is bounded.  A block range shares its parent with the
   // following item or block, so an unbounded frame would run past the range's
   // closing marker once the template ran out and adopt a following sibling
   // block's marker as its own.
-  const stack: Array<{ remaining: number; s: ChildNode | null; end: Node | null }> = [
-    { remaining: shape[0] >> 1, s: first, end: rangeEnd },
-  ];
+  const base = ssrStackTop;
+  ssrStackRem[ssrStackTop] = shape[0] >> 1;
+  ssrStackCur[ssrStackTop++] = first;
   let index = 0;
 
-  while (stack.length > 0) {
-    const frame = stack[stack.length - 1];
-    const frameEnd = frame.end;
+  try {
+    while (ssrStackTop > base) {
+      const frame = ssrStackTop - 1;
+      const frameEnd = frame === base ? rangeEnd : null;
 
-    // Advance the SSR cursor to the next element, recording block markers in
-    // document order and stepping over their ranges.
-    let s = frame.s;
-    let outletEnd: Comment | null = null;
-    while (s && s !== frameEnd) {
-      const type = s.nodeType;
-      if (type === 8 /* COMMENT_NODE */) {
-        const data = (s as Comment).data;
-        if (isRangeStart(data)) {
-          const items: Comment[] | undefined = data === MARKER_REPEAT_START ? [] : undefined;
-          const end = findBlockEnd(s as Comment, data, items);
-          if (data === MARKER_OUTLET_START) {
-            outletEnd = end;
-            if (!end) s = null;
-            break;
+      // Advance the SSR cursor to the next element, recording block markers in
+      // document order and stepping over their ranges.
+      let s = ssrStackCur[frame];
+      let outletEnd: Comment | null = null;
+      while (s && s !== frameEnd) {
+        const type = s.nodeType;
+        if (type === 8 /* COMMENT_NODE */) {
+          const data = (s as Comment).data;
+          if (isRangeStart(data)) {
+            const isRepeat = data === MARKER_REPEAT_START;
+            const items = isRepeat && (needMarkers & MARKER_NEED_REPEAT) ? [] : undefined;
+            const end = findBlockEnd(s as Comment, data, items);
+            if (data === MARKER_OUTLET_START) {
+              outletEnd = end;
+              if (!end) s = null;
+              break;
+            }
+            if (isRepeat) {
+              if (items) repeats.push({ start: s as Comment, items, end });
+            } else if (data === MARKER_COND_START) {
+              if (needMarkers & MARKER_NEED_COND) conds.push(s as Comment, end);
+            } else if (end && (needMarkers & MARKER_NEED_RAW)) {
+              raws.push([s as Comment, end]);
+            }
+            s = end ? end.nextSibling : null;
+            continue;
           }
-          if (items) repeats.push({ start: s as Comment, items, end });
-          else if (data === MARKER_COND_START) conds.push(s as Comment, end);
-          else if (end) raws.push([s as Comment, end]);
-          s = end ? end.nextSibling : null;
-          continue;
+        } else if (type === 1 /* ELEMENT_NODE */) {
+          // A compiler-emitted style fallback is server-only: `meta.h` never
+          // contains it, so counting it would pair every following template
+          // element with its predecessor's node. `findByOrdinal` skips it for
+          // the same reason.
+          if (!isComponentStyleResourceMarker(s as Element)) break;
         }
-      } else if (type === 1 /* ELEMENT_NODE */) {
-        // A compiler-emitted style fallback is server-only: `meta.h` never
-        // contains it, so counting it would pair every following template
-        // element with its predecessor's node. `findByOrdinal` skips it for
-        // the same reason.
-        if (!isComponentStyleResourceMarker(s as Element)) break;
+        s = s.nextSibling;
       }
-      s = s.nextSibling;
-    }
-    if (s === frameEnd) s = null;
+      if (s === frameEnd) s = null;
 
-    if (frame.remaining === 0) {
-      stack.pop();
-      continue;
-    }
+      if (ssrStackRem[frame] === 0) {
+        ssrStackCur[frame] = null;
+        ssrStackTop = frame;
+        continue;
+      }
 
-    // The counter follows the template, never the server output, so a run of
-    // missing SSR elements leaves holes rather than shifting every index after
-    // it onto the wrong node.
-    index++;
-    if (outletEnd) {
-      // One compiled <outlet> slot, but no live element belongs to this template.
-      // Skip the child routes, which hydrate independently.
-      frame.s = outletEnd.nextSibling;
-      s = null;
-    } else if (s) {
-      elements[index] = s;
-      frame.s = s.nextSibling;
-    }
-    frame.remaining--;
+      // The counter follows the template, never the server output, so a run of
+      // missing SSR elements leaves holes rather than shifting every index after
+      // it onto the wrong node.
+      index++;
+      if (outletEnd) {
+        // One compiled <outlet> slot, but no live element belongs to this template.
+        // Skip the child routes, which hydrate independently.
+        ssrStackCur[frame] = outletEnd.nextSibling;
+        s = null;
+      } else if (s) {
+        elements[index] = s;
+        ssrStackCur[frame] = s.nextSibling;
+      }
+      ssrStackRem[frame]--;
 
-    // Descend where the static topology owns children. An empty element can
-    // still hold block markers -
-    // `<ul><for ...></ul>` compiles to an empty `<ul>` - so it is worth walking
-    // too, but only when this section actually has blocks to place.  A custom
-    // element is the exception either way: with no template children it
-    // contributes no projected content, and whatever the server rendered inside
-    // belongs to that component, not to this one.
-    const childShape = shape[index];
-    const childCount = childShape >> 1;
-    if (childCount > 0 || (needMarkers && (childShape & 1) && s?.firstChild)) {
-      stack.push({ remaining: childCount, s: s ? s.firstChild : null, end: null });
+      // Descend where the static topology owns children. An empty element can
+      // still hold block markers -
+      // `<ul><for ...></ul>` compiles to an empty `<ul>` - so it is worth walking
+      // too, but only when this section actually has blocks to place.  A custom
+      // element is the exception either way: with no template children it
+      // contributes no projected content, and whatever the server rendered inside
+      // belongs to that component, not to this one.
+      const childShape = shape[index];
+      const childCount = childShape >> 1;
+      if (childCount > 0 || (needMarkers && (childShape & 1) && s?.firstChild)) {
+        ssrStackRem[ssrStackTop] = childCount;
+        ssrStackCur[ssrStackTop++] = s ? s.firstChild : null;
+      }
     }
+  } finally {
+    while (ssrStackTop > base) ssrStackCur[--ssrStackTop] = null;
   }
 
   return { elements, conds, repeats, raws };

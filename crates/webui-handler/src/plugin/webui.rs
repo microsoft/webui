@@ -85,6 +85,14 @@ impl Default for WebUIHydrationPlugin {
 }
 
 impl HandlerPlugin for WebUIHydrationPlugin {
+    #[inline]
+    fn active_hooks(&self) -> u8 {
+        // WebUIHydrationPlugin only emits markers for raw HTML bindings and
+        // structural blocks (<for>, <if>, repeat item start); non-raw bindings,
+        // scope push/pop, repeat item end, and element data are all no-ops.
+        0
+    }
+
     fn reads_route_component_state(&self) -> bool {
         false
     }

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use webui_protocol::WebUIProtocol;
 
 use super::root::{ComponentHostOrigin, PendingStreamingRoot};
+use super::state_ref::{ChangedStateKeys, RangeStateHistory};
 use super::streaming_boundary_error;
 use crate::{route_handler, HandlerError, Result, WebUIProcessContext};
 
@@ -58,15 +59,8 @@ pub(crate) struct StreamingRenderState<'data> {
     pub(super) next_record_sequence: usize,
     /// Changes only when a host overlay changes the retained render snapshot.
     pub(super) state_revision: usize,
-    /// Exact prior range record eligible as a browser state base.
-    pub(super) last_state_record_sequence: Option<usize>,
-    pub(super) last_state_revision: usize,
-    pub(super) last_state_full: bool,
-    pub(super) last_state_narrow: bool,
-    // Holds the prior resource IDs instead of key IDs when last_state_narrow.
-    pub(super) last_state_key_ids: Vec<u32>,
-    /// Reusable `current - prior` projection scratch.
-    pub(super) state_delta_key_ids: Vec<u32>,
+    /// Previous range record state keys and per-key dirty tracker for `stateRef`.
+    pub(super) range_state: RangeStateHistory,
     pub(super) bootstrap_sent: bool,
     pub(super) body_ended: bool,
     pub(super) inventory: Vec<u8>,
@@ -130,12 +124,7 @@ pub(crate) struct StreamingProgress {
     pub(super) generated_root_ready: bool,
     pub(super) next_record_sequence: usize,
     pub(super) state_revision: usize,
-    pub(super) last_state_record_sequence: Option<usize>,
-    pub(super) last_state_revision: usize,
-    pub(super) last_state_full: bool,
-    pub(super) last_state_narrow: bool,
-    pub(super) last_state_key_ids: Vec<u32>,
-    pub(super) state_delta_key_ids: Vec<u32>,
+    pub(super) range_state: RangeStateHistory,
     pub(super) bootstrap_sent: bool,
     pub(super) body_ended: bool,
     pub(super) inventory: Vec<u8>,
@@ -173,12 +162,7 @@ impl StreamingProgress {
             generated_root_ready: false,
             next_record_sequence: 0,
             state_revision: 0,
-            last_state_record_sequence: None,
-            last_state_revision: 0,
-            last_state_full: false,
-            last_state_narrow: false,
-            last_state_key_ids: Vec::new(),
-            state_delta_key_ids: Vec::new(),
+            range_state: RangeStateHistory::default(),
             bootstrap_sent: false,
             body_ended: false,
             inventory: vec![0; inventory_bytes],
@@ -222,12 +206,7 @@ impl<'data> StreamingRenderState<'data> {
             generated_root_ready: progress.generated_root_ready,
             next_record_sequence: progress.next_record_sequence,
             state_revision: progress.state_revision,
-            last_state_record_sequence: progress.last_state_record_sequence,
-            last_state_revision: progress.last_state_revision,
-            last_state_full: progress.last_state_full,
-            last_state_narrow: progress.last_state_narrow,
-            last_state_key_ids: progress.last_state_key_ids,
-            state_delta_key_ids: progress.state_delta_key_ids,
+            range_state: progress.range_state,
             bootstrap_sent: progress.bootstrap_sent,
             body_ended: progress.body_ended,
             inventory: progress.inventory,
@@ -258,12 +237,7 @@ impl<'data> StreamingRenderState<'data> {
             generated_root_ready: self.generated_root_ready,
             next_record_sequence: self.next_record_sequence,
             state_revision: self.state_revision,
-            last_state_record_sequence: self.last_state_record_sequence,
-            last_state_revision: self.last_state_revision,
-            last_state_full: self.last_state_full,
-            last_state_narrow: self.last_state_narrow,
-            last_state_key_ids: self.last_state_key_ids,
-            state_delta_key_ids: self.state_delta_key_ids,
+            range_state: self.range_state,
             bootstrap_sent: self.bootstrap_sent,
             body_ended: self.body_ended,
             inventory: self.inventory,
@@ -416,11 +390,15 @@ pub(super) fn overlay_selected_state(
     mut input: SnapshotInput<'_>,
     plan: &super::vm::ContinuationStatePlan,
     route_callback: bool,
+    changed_keys: &mut ChangedStateKeys,
 ) -> bool {
     let mut changed = false;
     for key in &plan.keys {
         if let Some(value) = input.reborrow().child(key.as_ref()) {
-            changed |= value.overlay(target, key);
+            if value.overlay(target, key) {
+                changed_keys.record(key);
+                changed = true;
+            }
         }
     }
     for root in &plan.events {
@@ -428,12 +406,16 @@ pub(super) fn overlay_selected_state(
             continue;
         };
         if route_callback || root.is_whole() {
-            changed |= value.overlay(target, &root.key);
+            if value.overlay(target, &root.key) {
+                changed_keys.record(&root.key);
+                changed = true;
+            }
         } else if !target
             .get(root.key.as_ref())
             .is_some_and(|frozen| root.unchanged(value.value(), frozen))
         {
             target.insert(root.key.to_string(), root.snapshot(value));
+            changed_keys.record(&root.key);
             changed = true;
         }
     }
@@ -448,6 +430,7 @@ pub(super) fn overlay_selected_state(
 pub(crate) fn overlay_full_state(
     frozen: &mut serde_json::Value,
     state: &serde_json::Value,
+    changed_keys: &mut ChangedStateKeys,
 ) -> bool {
     let serde_json::Value::Object(source) = state else {
         return false;
@@ -455,6 +438,7 @@ pub(crate) fn overlay_full_state(
     let mut changed = false;
     if !frozen.is_object() {
         *frozen = serde_json::Value::Object(serde_json::Map::new());
+        changed_keys.mark_all();
         changed = true;
     }
     let serde_json::Value::Object(target) = frozen else {
@@ -465,11 +449,13 @@ pub(crate) fn overlay_full_state(
             Some(slot) => {
                 if slot != value {
                     slot.clone_from(value);
+                    changed_keys.record(key);
                     changed = true;
                 }
             }
             None => {
                 target.insert(key.clone(), value.clone());
+                changed_keys.record(key);
                 changed = true;
             }
         }
@@ -481,12 +467,14 @@ pub(crate) fn overlay_full_state(
 pub(crate) fn overlay_full_state_owned(
     frozen: &mut serde_json::Value,
     state: serde_json::Value,
+    changed_keys: &mut ChangedStateKeys,
 ) -> bool {
     let serde_json::Value::Object(source) = state else {
         return false;
     };
     if !frozen.is_object() {
         *frozen = serde_json::Value::Object(serde_json::Map::new());
+        changed_keys.mark_all();
     }
     let serde_json::Value::Object(target) = frozen else {
         return false;
@@ -497,10 +485,12 @@ pub(crate) fn overlay_full_state_owned(
             Some(slot) => {
                 if slot != &value {
                     *slot = value;
+                    changed_keys.record(&key);
                     changed = true;
                 }
             }
             None => {
+                changed_keys.record(&key);
                 target.insert(key, value);
                 changed = true;
             }

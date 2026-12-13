@@ -845,9 +845,7 @@ describe('syncRepeat nested root <for> reconciliation', () => {
     };
     condChild.repeats.push(repDeep);
     const bItem = mkInst([wrDeep]);
-    bItem.conds.push({
-      condition: [() => true, []], blockIndex: 3, anchor: null, owner: bItem, instance: condChild,
-    });
+    bItem.conds.push(condChild);
     // Also add a wrapped non-root <if> with another container to confirm findRootRepeat skips it.
     const wrappedComment = makeLinkedNode(8, 'wrWrapped');
     const wrappedCond = mkInst([wrappedComment], otherContainer);
@@ -855,9 +853,7 @@ describe('syncRepeat nested root <for> reconciliation', () => {
       collection: 'w', itemVar: 'w', blockIndex: 4, container: otherContainer,
       start: wrappedComment as unknown as Comment, owner: wrappedCond, instances: [],
     });
-    bItem.conds.push({
-      condition: [() => true, []], blockIndex: 5, anchor: null, owner: bItem, instance: wrappedCond,
-    });
+    bItem.conds.push(wrappedCond);
     repB.instances.push(bItem, mkInst([]));
 
     assert.equal(findRootRepeat(bItem, wrappedComment as unknown as Node), undefined);

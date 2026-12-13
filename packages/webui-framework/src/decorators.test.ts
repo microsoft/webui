@@ -235,4 +235,41 @@ describe('observable decorators', () => {
     assert.equal(element.getAttribute('base-label'), 'Updated Base');
     assert.equal(element.getAttribute('label'), 'Updated Child');
   });
+
+  test('lookupRegistry memoizes negative and inherited lookups on leaf constructors without mutating parents', () => {
+    class PlainBase extends FakeElement {}
+    class PlainLeaf extends PlainBase {}
+
+    class DecoratedBase extends FakeElement {}
+    observable(DecoratedBase.prototype, 'count');
+    class InheritedLeaf extends DecoratedBase {}
+
+    // First calls warm the leaf cache (negative and inherited).
+    assert.equal(getObservableNames(PlainLeaf).size, 0);
+    assert.equal(isAttributeProperty(PlainLeaf, 'count'), false);
+    assert.equal(getObservableNames(InheritedLeaf).has('count'), true);
+
+    // Subsequent calls must hit the leaf WeakMap directly without walking prototypes.
+    const origGetProto = Object.getPrototypeOf;
+    let protoWalks = 0;
+    Object.getPrototypeOf = ((obj: unknown) => {
+      if (obj === PlainLeaf || obj === InheritedLeaf) protoWalks++;
+      return origGetProto(obj);
+    }) as typeof Object.getPrototypeOf;
+    try {
+      for (let i = 0; i < 5; i++) {
+        assert.equal(getObservableNames(PlainLeaf).size, 0);
+        assert.equal(isAttributeProperty(PlainLeaf, 'count'), false);
+        assert.equal(getObservableNames(InheritedLeaf).has('count'), true);
+      }
+    } finally {
+      Object.getPrototypeOf = origGetProto;
+    }
+    assert.equal(protoWalks, 0, 'cached leaf lookups must not walk the prototype chain');
+
+    // Late decorator registration on a subclass whose leaf cached the parent's Set must copy-on-write.
+    observable(InheritedLeaf.prototype, 'extra');
+    assert.equal(getObservableNames(InheritedLeaf).has('extra'), true);
+    assert.equal(getObservableNames(DecoratedBase).has('extra'), false, 'parent metadata must remain unmodified');
+  });
 });
