@@ -98,7 +98,8 @@ enum ApiStreamCommand {
         boundary: ApiBoundaryTarget,
         #[serde(default)]
         mode: ApiBoundaryMode,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_present_value")]
+        #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
         state: Option<Value>,
     },
     Update {
@@ -169,6 +170,13 @@ impl ApiBoundaryTarget {
 enum ApiBoundaryKey {
     String(String),
     Number(serde_json::Number),
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_boundary_key<'de, D>(deserializer: D) -> Result<Option<ApiBoundaryKey>, D::Error>
@@ -1334,6 +1342,53 @@ mod tests {
                 command: ApiStreamCommand::Update { .. },
                 index: 2
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn resume_distinguishes_omitted_object_and_explicit_null_state() {
+        let chunks = tokio_stream::iter([Ok(Bytes::from_static(
+            br#"{"type":"start","version":2,"state":{"base":1}}
+{"type":"resume","boundary":{"owner":"index.html","name":"a"}}
+{"type":"resume","boundary":{"owner":"index.html","name":"b"},"state":{"count":2}}
+{"type":"resume","boundary":{"owner":"index.html","name":"c"},"state":null}
+"#,
+        ))]);
+        let (sender, mut receiver) = mpsc::channel(4);
+        ingest(chunks, sender).await.unwrap();
+        let mut decoder = CommandDecoder::new(defaults());
+
+        assert!(matches!(
+            decoder
+                .decode(receiver.recv().await.unwrap())
+                .unwrap()
+                .command,
+            ApiStreamCommand::Start { .. }
+        ));
+        assert!(matches!(
+            decoder
+                .decode(receiver.recv().await.unwrap())
+                .unwrap()
+                .command,
+            ApiStreamCommand::Resume { state: None, .. }
+        ));
+        assert!(matches!(
+            decoder
+                .decode(receiver.recv().await.unwrap())
+                .unwrap()
+                .command,
+            ApiStreamCommand::Resume {
+                state: Some(Value::Object(_)),
+                ..
+            }
+        ));
+        let err = decoder
+            .decode(receiver.recv().await.unwrap())
+            .err()
+            .unwrap_or_else(|| panic!("explicit null resume state was accepted"));
+        assert!(matches!(
+            err,
+            ApiStreamError::StateMustBeObject { record: 3 }
         ));
     }
 

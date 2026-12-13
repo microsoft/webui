@@ -1795,6 +1795,7 @@ dependencies = [
 name = "microsoft-webui-protocol"
 version = "3.5.1"
 dependencies = [
+ "memchr",
  "prost",
  "serde",
  "serde_json",
