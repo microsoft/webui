@@ -518,7 +518,7 @@ test('binding arrays reserve their compiled size instead of push-grown capacity'
     });
     assert.deepEqual(allocations.get(instance.conds), [1]);
     assert.equal(instance.conds.length, 1);
-    assert.equal(instance.conds[0].owner, instance);
+    assert.equal((instance.conds[0] as Comment).nodeType, 8);
     assert.equal(instance.targets.length, 0);
     assert.equal(instance.repeats.length, 0);
   } finally {
@@ -594,6 +594,7 @@ test('body-only writes can reach a text-only conditional with an empty SSR range
   const meta: TemplateMeta = {
     v: 8,
     h: '',
+    l: [1],
     c: [
       [[() => true, [4]], 0, [0, 0]],
       [[() => false, [5]], 1, [0, 0]],
@@ -616,28 +617,43 @@ test('body-only writes can reach a text-only conditional with an empty SSR range
       { h: '<span></span>', tx: [[[1, 0], [3]]], dp: { staticBody: [0] } },
     ],
   };
-  const root: TemplateInstance = {
-    meta, container: null, nodes: [], targets: [], conds: [], repeats: [],
+  const ssrChildren: Array<{ nodeType: number; data: string; parentNode: unknown; nextSibling: unknown }> = [];
+  const ssrRoot = {
+    nodeType: 11,
+    firstChild: null as unknown,
+    removeChild(node: typeof ssrChildren[number]) {
+      const idx = ssrChildren.indexOf(node);
+      if (idx >= 0) ssrChildren.splice(idx, 1);
+      ssrRoot.firstChild = ssrChildren[0] ?? null;
+      for (let i = 0; i < ssrChildren.length; i++) ssrChildren[i].nextSibling = ssrChildren[i + 1] ?? null;
+    },
   };
-  root.conds.push({
-    condition: meta.c![0][0], blockIndex: 0, anchor: null, owner: root, instance: undefined,
-  }, {
-    condition: meta.c![1][0], blockIndex: 1, anchor: null, owner: root, instance: null,
-  }, {
-    condition: meta.c![2][0], blockIndex: 2, anchor: null, owner: root, instance: undefined,
-  }, {
-    condition: meta.c![3][0], blockIndex: 3, anchor: null, owner: root, instance: undefined,
-  });
+  for (let i = 0; i < 4; i++) {
+    ssrChildren.push(
+      { nodeType: 8, data: 'wc', parentNode: ssrRoot, nextSibling: null },
+      { nodeType: 8, data: '/wc', parentNode: ssrRoot, nextSibling: null },
+    );
+  }
+  ssrRoot.firstChild = ssrChildren[0];
+  for (let i = 0; i < ssrChildren.length; i++) ssrChildren[i].nextSibling = ssrChildren[i + 1] ?? null;
+
   const host = new TemplateElement();
   const origToggle = TemplateElement.prototype['$toggleCond'];
   Object.defineProperties(host, {
+    $meta: { value: meta },
+    $observableNames: { value: () => new Set(['show', 'details', 'hidden', 'unmounted', 'probe', 'staticBody']) },
+  });
+  const root = (host as unknown as { $hydrate(r: Node, m: TemplateMeta): TemplateInstance })
+    .$hydrate(ssrRoot as unknown as Node, meta);
+  // Simulate cond 1 already reconciled to known-false before testing body writes.
+  origToggle.call(host, root, 1, false, false);
+  Object.defineProperties(host, {
     $root: { value: root },
     $ready: { value: true },
-    $observableNames: { value: () => new Set(['show', 'details', 'hidden', 'unmounted', 'probe', 'staticBody']) },
-    $meta: { value: meta },
-    $toggleCond: { value(c: TemplateInstance['conds'][number], rk?: boolean, cs?: boolean) {
-      toggled.push(c.blockIndex as number);
-      origToggle.call(host, c, rk, cs);
+    $toggleCond: { value(owner: TemplateInstance, index: number, rk?: boolean, cs?: boolean) {
+      toggled.push(owner.meta.c![index][1] as number);
+      // Skip DOM creation when cond 0 evaluates true in this mock environment.
+      if (index !== 0) origToggle.call(host, owner, index, rk, cs);
     } },
   });
 
@@ -654,7 +670,7 @@ test('body-only writes can reach a text-only conditional with an empty SSR range
   host[REQUEST_UPDATE]('probe');
   host[FLUSH_UPDATES]();
   assert.deepEqual(toggled, [2]);
-  assert.equal(root.conds[2].instance, null);
+  assert.equal(root.conds[2] && 'meta' in root.conds[2], false);
 
   toggled.length = 0;
   host[REQUEST_UPDATE]('probe');
@@ -678,20 +694,17 @@ test('provisional body paths do not imply a conditional presence mismatch', asyn
       { h: '<span></span>' },
     ],
   };
+  const anchor0 = { nodeType: 8, data: 'wc' } as unknown as Comment;
+  const anchor1 = { nodeType: 8, data: 'wc' } as unknown as Comment;
   const root: TemplateInstance = {
-    meta, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    meta, container: null, nodes: [], targets: [], conds: [anchor0, anchor1], repeats: [],
   };
-  root.conds.push({
-    condition: meta.c![0][0], blockIndex: 0, anchor: null, owner: root, instance: undefined,
-  }, {
-    condition: meta.c![1][0], blockIndex: 1, anchor: null, owner: root, instance: undefined,
-  });
   const warnings: string[] = [];
   t.mock.method(console, 'warn', (message: string) => { warnings.push(message); });
   const ctx = { resolveValue: () => '', resolveParts: () => '', ownerMeta: meta };
   reportHydrationMismatch('test-empty-ssr-body', new Set(['details']), root, ctx);
   assert.deepEqual(warnings, [], 'an empty body write cannot prove a presence mismatch');
-  assert.equal(root.conds[0].instance, undefined, 'diagnostics must not reconcile the view');
+  assert.equal(root.conds[0], anchor0, 'diagnostics must not reconcile the view');
 
   reportHydrationMismatch('test-ssr-presence', new Set(['show']), root, ctx);
   assert.equal(warnings.length, 1, 'writes to condition dependencies must still report missing content');
@@ -2442,10 +2455,7 @@ describe('TemplateElement — WeakMap member cache and wide/nested dp descent', 
       const childInst: TemplateInstance = {
         meta: childBlocks[i], container: null, nodes: [node], targets: [node], conds: [], repeats: [],
       };
-      root.conds.push({
-        condition: condSpecs[i][0], blockIndex: i, anchor: null, owner: root,
-        instance: i === 35 ? null : childInst,
-      });
+      root.conds.push(i === 35 ? ({ nodeType: 8, data: '' } as unknown as Comment) : childInst);
     }
 
     const host = Object.assign(new TemplateElement(), { theme: 'dark' });
@@ -2502,23 +2512,14 @@ describe('TemplateElement — WeakMap member cache and wide/nested dp descent', 
       meta: leafBlock, container: null, nodes: [leafNode], targets: [leafNode], conds: [], repeats: [],
     };
     const c2Inst: TemplateInstance = {
-      meta: c2Block, container: null, nodes: [], targets: [], conds: [], repeats: [],
+      meta: c2Block, container: null, nodes: [], targets: [], conds: [leafInst], repeats: [],
     };
-    c2Inst.conds.push({
-      condition: c2Block.c![0][0], blockIndex: 0, anchor: null, owner: c2Inst, instance: leafInst,
-    });
     const c1Inst: TemplateInstance = {
-      meta: c1Block, container: null, nodes: [], targets: [], conds: [], repeats: [],
+      meta: c1Block, container: null, nodes: [], targets: [], conds: [c2Inst], repeats: [],
     };
-    c1Inst.conds.push({
-      condition: c1Block.c![0][0], blockIndex: 1, anchor: null, owner: c1Inst, instance: c2Inst,
-    });
     const root: TemplateInstance = {
-      meta, container: null, nodes: [], targets: [], conds: [], repeats: [],
+      meta, container: null, nodes: [], targets: [], conds: [c1Inst], repeats: [],
     };
-    root.conds.push({
-      condition: meta.c![0][0], blockIndex: 2, anchor: null, owner: root, instance: c1Inst,
-    });
 
     class TwoWildcards extends TemplateElement {
       a = 'A';
@@ -2777,9 +2778,7 @@ describe('TemplateElement — nested root structural block placement and movemen
       start: r0ForA as unknown as Comment,
       owner: row0, instances: [mk(a0), mk(a1)], synced: true,
     });
-    row0.conds.push({
-      condition: [() => true, []], blockIndex: 3, anchor: null, owner: row0, instance: condInst,
-    });
+    row0.conds.push(condInst);
     const row1 = mk(r1Head);
 
     host.$insertInstanceBefore(
@@ -2859,7 +2858,8 @@ describe('TemplateElement — nested root structural block placement and movemen
     );
 
     // owner.nodes and condInst.nodes must hold ONLY their own root nodes (not X0/X1).
-    const condInst = rowInst.conds[0].instance!;
+    const slot0 = rowInst.conds[0];
+    const condInst = slot0 && 'meta' in slot0 ? slot0 : undefined;
     assert.ok(condInst);
     assert.deepEqual(condInst.nodes, [innerWr as unknown as Node]);
     assert.deepEqual(rowInst.nodes, [r0Span as unknown as Node, innerWr as unknown as Node]);
@@ -3119,5 +3119,205 @@ describe('TemplateElement — nested root structural block placement and movemen
     assert.deepEqual(two.inst.nodes, [spanEl as unknown as Node, emEl as unknown as Node]);
     assert.equal(two.inst.repeats.length, 1);
     assert.equal(two.pushCalls, 0, 'two-node row with non-comment first node must use exact [first, second] literal');
+  });
+
+  test('empty-body flat conditional preserves its wc anchor across open/close/reopen cycles', () => {
+    let show = false;
+    const emptyBlock: TemplateBlockMeta = { h: '' };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      c: [[[() => show, []], 0, [0, 0]]],
+      b: [emptyBlock],
+    };
+    const container = new FakeContainer();
+    const anchor = fakeNode(8, 'wc', 'wc');
+    container.insertBefore(anchor, null);
+
+    const root: TemplateInstance = {
+      meta,
+      container: container as unknown as ParentNode & Node,
+      nodes: [anchor as unknown as Node],
+      targets: [],
+      conds: [anchor as unknown as Comment],
+      repeats: [],
+    };
+    const host = new TemplateElement();
+    Object.defineProperties(host, {
+      $meta: { value: meta },
+      $root: { value: root },
+      $ready: { value: true },
+      $createBlockInstance: {
+        value: (): TemplateInstance => ({
+          meta: emptyBlock,
+          container: container as unknown as ParentNode & Node,
+          parent: root,
+          nodes: [],
+          targets: [],
+          conds: [],
+          repeats: [],
+        }),
+      },
+    });
+    const toggle = (host as unknown as { $toggleCond(o: TemplateInstance, idx: number): void }).$toggleCond;
+
+    // Open empty body: slot becomes active TemplateInstance retaining the original wc anchor.
+    show = true;
+    toggle.call(host, root, 0);
+    const active = root.conds[0];
+    assert.ok(active && 'meta' in active, 'active empty conditional must store TemplateInstance directly in flat slot');
+    assert.equal(active.anchor, anchor as unknown as Comment);
+    assert.equal(anchor.data, 'wc');
+
+    // Close empty body: slot restores the exact original anchor with data === 'wc'.
+    show = false;
+    toggle.call(host, root, 0);
+    assert.equal(root.conds[0], anchor as unknown as Comment);
+    assert.equal(anchor.data, 'wc');
+    assert.equal(anchor.parentNode, container);
+
+    // Reopen works cleanly using the preserved anchor.
+    show = true;
+    toggle.call(host, root, 0);
+    assert.ok(root.conds[0] && 'meta' in root.conds[0]);
+  });
+});
+
+describe('coalesced disconnectedCallback teardown and bounded background disposal', () => {
+  function makeMountedHost(destroyed: number[], id: number) {
+    const el = new TemplateElement();
+    const root: TemplateInstance = {
+      meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    Object.defineProperties(el, {
+      isConnected: { value: false, writable: true, configurable: true },
+      $root: { value: root, writable: true, configurable: true },
+      $hydrated: { value: true, writable: true, configurable: true },
+      $ready: { value: true, writable: true, configurable: true },
+    });
+    const origDestroy = el.$destroy.bind(el);
+    el.$destroy = () => {
+      destroyed.push(id);
+      origDestroy();
+    };
+    return el;
+  }
+
+  test('coalesces multiple disconnects into a single microtask and cancels on reconnect', () => {
+    const origQueue = globalThis.queueMicrotask;
+    const microtasks: VoidFunction[] = [];
+    globalThis.queueMicrotask = (cb: VoidFunction) => { microtasks.push(cb); };
+    try {
+      const destroyed: number[] = [];
+      const a = makeMountedHost(destroyed, 0);
+      const b = makeMountedHost(destroyed, 1);
+      const c = makeMountedHost(destroyed, 2);
+
+      a.disconnectedCallback();
+      a.disconnectedCallback(); // duplicate disconnect deduplicates
+      b.disconnectedCallback();
+      c.disconnectedCallback();
+      assert.equal(microtasks.length, 1, 'multiple disconnects must schedule exactly one shared microtask');
+
+      // Reconnect `b` before microtask runs: connectedCallback cancels its teardown.
+      (b as unknown as { isConnected: boolean }).isConnected = true;
+      b.connectedCallback();
+
+      while (microtasks.length) microtasks.shift()!();
+      assert.deepEqual(destroyed, [0, 2], 'only disconnected elements are destroyed; reconnected element stays live');
+      assert.ok((b as unknown as { $root: unknown }).$root !== null);
+    } finally {
+      globalThis.queueMicrotask = origQueue;
+    }
+  });
+
+  test('yields bursts > 32 via scheduler.postTask background priority and supports mid-drain reconnect cancellation', () => {
+    const origQueue = globalThis.queueMicrotask;
+    const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+    const microtasks: VoidFunction[] = [];
+    const bgTasks: Array<{ cb: VoidFunction; priority?: string }> = [];
+    globalThis.queueMicrotask = (cb: VoidFunction) => { microtasks.push(cb); };
+    Object.defineProperty(globalThis, 'scheduler', {
+      configurable: true,
+      writable: true,
+      value: {
+        postTask(cb: VoidFunction, opts?: { priority?: string }) {
+          bgTasks.push({ cb, priority: opts?.priority });
+          return Promise.resolve();
+        },
+      },
+    });
+    try {
+      const destroyed: number[] = [];
+      const elements = Array.from({ length: 70 }, (_, i) => makeMountedHost(destroyed, i));
+      for (const el of elements) el.disconnectedCallback();
+      assert.equal(microtasks.length, 1);
+
+      // Microtask drains first 32 and yields remaining 38 to background postTask.
+      microtasks.shift()!();
+      assert.equal(destroyed.length, 32);
+      assert.equal(bgTasks.length, 1);
+      assert.equal(bgTasks[0].priority, 'background');
+
+      // Reconnect element #50 while waiting in background queue.
+      (elements[50] as unknown as { isConnected: boolean }).isConnected = true;
+      elements[50].connectedCallback();
+
+      // Drain remaining background chunks.
+      let chunks = 0;
+      while (bgTasks.length) {
+        chunks++;
+        bgTasks.shift()!.cb();
+      }
+      assert.equal(chunks, 2, '37 remaining disconnected elements drain in 2 background chunks (32 + 5)');
+      assert.equal(destroyed.length, 69);
+      assert.equal(destroyed.includes(50), false, 'reconnected element must not be destroyed');
+      assert.ok((elements[50] as unknown as { $root: unknown }).$root !== null);
+    } finally {
+      globalThis.queueMicrotask = origQueue;
+      if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+      else Reflect.deleteProperty(globalThis, 'scheduler');
+    }
+  });
+
+  test('falls back cleanly to setTimeout when scheduler.postTask is unavailable', () => {
+    const origQueue = globalThis.queueMicrotask;
+    const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+    const origSetTimeout = globalThis.setTimeout;
+    const microtasks: VoidFunction[] = [];
+    const timers: VoidFunction[] = [];
+    globalThis.queueMicrotask = (cb: VoidFunction) => { microtasks.push(cb); };
+    Object.defineProperty(globalThis, 'scheduler', { configurable: true, writable: true, value: undefined });
+    globalThis.setTimeout = ((cb: VoidFunction) => { timers.push(cb); return 0; }) as unknown as typeof setTimeout;
+    try {
+      const destroyed: number[] = [];
+      for (let i = 0; i < 40; i++) makeMountedHost(destroyed, i).disconnectedCallback();
+      microtasks.shift()!();
+      assert.equal(destroyed.length, 32);
+      assert.equal(timers.length, 1);
+      timers.shift()!();
+      assert.equal(destroyed.length, 40);
+    } finally {
+      globalThis.queueMicrotask = origQueue;
+      globalThis.setTimeout = origSetTimeout;
+      if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+      else Reflect.deleteProperty(globalThis, 'scheduler');
+    }
+  });
+
+  test('flushes synchronously when pending disconnects exceed PENDING_DESTROY_LIMIT (2000)', () => {
+    const origQueue = globalThis.queueMicrotask;
+    const microtasks: VoidFunction[] = [];
+    globalThis.queueMicrotask = (cb: VoidFunction) => { microtasks.push(cb); };
+    try {
+      const destroyed: number[] = [];
+      for (let i = 0; i < 2005; i++) makeMountedHost(destroyed, i).disconnectedCallback();
+      // Overflow at item #2001 flushed 0..2000 synchronously before any microtask ran!
+      assert.equal(destroyed.length, 2001, 'exceeding 2000 pending disconnects must flush synchronously');
+      while (microtasks.length) microtasks.shift()!();
+      assert.equal(destroyed.length, 2005, 'remaining tail drains on the microtask');
+    } finally {
+      globalThis.queueMicrotask = origQueue;
+    }
   });
 });

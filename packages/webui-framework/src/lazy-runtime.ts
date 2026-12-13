@@ -35,16 +35,23 @@ import {
   untrackWeakElement,
   type RenderTask,
 } from './render-completion.js';
-import type { CondBinding, TemplateInstance } from './element/types.js';
+import type { TemplateInstance } from './element/types.js';
 import type { CompiledConditionalMeta, TemplateBlockMeta, TemplateMeta } from './template-types.js';
 
 // A compile-time constant (see `lazy-entry.ts`): checks use the define
 // expression itself so production builds drop development-only code.
 declare const __WEBUI_DEV__: boolean;
 
+/** Tiny activation handle allocated only for `<if lazy>` regions; ordinary `<if>` allocates none. */
+export interface LazyCondHandle {
+  readonly owner: TemplateInstance;
+  readonly index: number;
+  readonly region: string;
+}
+
 /** The element surface the runtime re-enters once a region's pack loads. */
 export interface LazyHost extends Element {
-  $toggleCond(binding: CondBinding): void;
+  $toggleCond(owner: TemplateInstance, index: number): void;
 }
 
 type Priority = 'high' | 'low' | 'auto';
@@ -95,9 +102,23 @@ const loads = new Map<string, Promise<void>>();
 const unready = new Map<string, ReadonlySet<string>>();
 const registered = new Map<string, Registration>();
 const released = new Map<string, Released>();
-/** Bindings that mounted each region this runtime registered. */
-const views = new Map<string, Set<WeakRef<CondBinding>>>();
-type ActivationKey = CondBinding | string;
+/** Lazy-only activation handles cached per owner instance, indexed by conditional slot. */
+const lazyHandles = new WeakMap<TemplateInstance, (LazyCondHandle | undefined)[]>();
+/** Handles that mounted each region this runtime registered. */
+const views = new Map<string, Set<WeakRef<LazyCondHandle>>>();
+type ActivationKey = LazyCondHandle | string;
+
+/** Return an existing lazy activation handle for `(owner, index)`, if one was allocated. */
+export function findLazyHandle(owner: TemplateInstance, index: number): LazyCondHandle | undefined {
+  return lazyHandles.get(owner)?.[index];
+}
+
+/** Return (or lazily allocate) the activation handle for one `<if lazy>` slot. */
+export function getLazyHandle(owner: TemplateInstance, index: number, region: string): LazyCondHandle {
+  let list = lazyHandles.get(owner);
+  if (!list) lazyHandles.set(owner, list = []);
+  return list[index] ??= { owner, index, region };
+}
 
 interface Activation extends RenderTask {
   readonly element: LazyHost;
@@ -269,13 +290,13 @@ function mismatch(url: string, region: string): never {
 /** Load an active region or wait for `prepare` once its template is ready; returns whether mounting waits. */
 export function activate(
   host: LazyHost,
-  binding: CondBinding,
+  handle: LazyCondHandle,
   url: string | undefined,
   styles?: readonly string[],
   prepare?: (meta: TemplateMeta) => Promise<unknown> | undefined,
 ): boolean {
-  return !!track(host, binding, () => {
-    const region = binding.blockIndex as string;
+  return !!track(host, handle, () => {
+    const region = handle.region;
     if (prepare) {
       const meta = url && installing(url) ? undefined : resolve(region, host.localName, !!url);
       if (meta && (!url || !loadScripts(region)?.catch(noop))) return prepare(meta);
@@ -331,7 +352,7 @@ function track(
       if (entries.get(key) === entry) {
         entries.delete(key);
         hydrating.delete(entry);
-        if (typeof key !== 'string' && attached(key)) host.$toggleCond(key);
+        if (typeof key !== 'string' && attached(key)) host.$toggleCond(key.owner, key.index);
       }
     });
   }, (error: unknown) => {
@@ -374,7 +395,7 @@ export function retryFailed(root: Element): void {
     for (const [key, entry] of entries) {
       if (entry.l) continue;
       if (typeof key === 'string') hydrated(host, key);
-      else if (attached(key)) host.$toggleCond(key);
+      else if (attached(key)) host.$toggleCond(key.owner, key.index);
       if (!entries.get(key)?.l) entries.delete(key);
     }
     forgetFailureIfRetried(host, entries);
@@ -382,11 +403,11 @@ export function retryFailed(root: Element): void {
 }
 
 /** A closed region no longer belongs to completions that captured its load. */
-export function cancelActivation(host: LazyHost, binding: CondBinding): void {
+export function cancelActivation(host: LazyHost, handle: LazyCondHandle): void {
   const entries = pending.get(host);
-  const entry = entries?.get(binding);
+  const entry = entries?.get(handle);
   if (!entry) return;
-  entries!.delete(binding);
+  entries!.delete(handle);
   cancelRenderTask(entry);
   forgetFailureIfRetried(host, entries!);
 }
@@ -440,9 +461,9 @@ export function joinHydratedMount(
   return associated;
 }
 
-/** Disposing an instance empties its bindings, so a pack arriving later never mounts into it. */
-function attached(binding: CondBinding): boolean {
-  return binding.owner.conds.includes(binding);
+/** Disposing an instance empties its slots, so a pack arriving later never mounts into it. */
+function attached(handle: LazyCondHandle): boolean {
+  return handle.owner.conds[handle.index] !== undefined;
 }
 
 /**
@@ -598,14 +619,14 @@ function prefetch(region: string, url: string, styles?: readonly string[], backg
   }
 }
 
-/** Remember a binding that mounted a region this runtime registered. */
-export function opened(region: string, binding: CondBinding): void {
+/** Remember a lazy handle that mounted a region this runtime registered. */
+export function opened(region: string, handle: LazyCondHandle): void {
   if (!registered.has(region)) return;
-  // A reopened binding may appear twice until the next idle check prunes closed ones.
-  mapEntry(views, region, () => new Set<WeakRef<CondBinding>>()).add(new WeakRef(binding));
+  // A reopened handle may appear twice until the next idle check prunes closed ones.
+  mapEntry(views, region, () => new Set<WeakRef<LazyCondHandle>>()).add(new WeakRef(handle));
 }
 
-/** After instances are removed, check at idle for regions no binding still shows. */
+/** After instances are removed, check at idle for regions no handle still shows. */
 export function disposed(): void {
   if (releasing || !views.size) return;
   releasing = true;
@@ -616,10 +637,14 @@ export function disposed(): void {
 function releaseInactive(): void {
   releasing = false;
   const runtime = window.__webui;
-  for (const [region, bindings] of views) {
-    // Closing or disposing a view clears its binding's instance.
-    for (const ref of bindings) if (!ref.deref()?.instance) bindings.delete(ref);
-    if (bindings.size) continue;
+  for (const [region, handles] of views) {
+    // Closing or disposing a view clears its slot from an active TemplateInstance.
+    for (const ref of handles) {
+      const h = ref.deref();
+      const s = h?.owner.conds[h.index];
+      if (!s || !('meta' in s)) handles.delete(ref);
+    }
+    if (handles.size) continue;
     views.delete(region);
     const record = registered.get(region);
     if (!record) continue;

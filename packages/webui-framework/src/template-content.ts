@@ -24,11 +24,6 @@ export interface TemplateStylesheetDescriptor {
   readonly typ: string;
 }
 
-type TemplateContent = readonly [
-  fragment: DocumentFragment,
-  stylesheets: readonly TemplateStylesheetDescriptor[] | undefined,
-];
-
 type ForeignTemplateContent = readonly [
   namespace: string,
   localName: string,
@@ -41,7 +36,7 @@ const MATH_NAMESPACE = 'http://www.w3.org/1998/Math/MathML';
 const HTML_ENCODING = 'text/html';
 const XHTML_ENCODING = 'application/xhtml+xml';
 const EMPTY_STYLESHEETS: readonly TemplateStylesheetDescriptor[] = Object.freeze([]);
-const templateContentCache = new WeakMap<TemplateBlockMeta, TemplateContent>();
+const templateFragmentCache = new WeakMap<TemplateBlockMeta, DocumentFragment>();
 let foreignTemplateContentCache: WeakMap<TemplateBlockMeta, ForeignTemplateContent[]> | undefined;
 
 /** Import cached template DOM into the document that will own the live instance. */
@@ -70,14 +65,21 @@ export function createTemplateContainer(ownerDocument: Document, context?: Eleme
 
 /** Materialize cached compiler HTML for client creation or stylesheet discovery. */
 export function getTemplateFragment(meta: TemplateBlockMeta): DocumentFragment {
-  return getTemplateContent(meta)[0];
+  let fragment = templateFragmentCache.get(meta);
+  if (!fragment) {
+    const template = document.createElement('template');
+    setTemplateContent(template, meta);
+    fragment = template.content;
+    templateFragmentCache.set(meta, fragment);
+  }
+  return fragment;
 }
 
-/** Return external stylesheet descriptors discovered during the template's single parse. */
+/** Return external stylesheet descriptors discovered from the cached template fragment. */
 export function getTemplateStylesheets(
   meta: TemplateBlockMeta,
 ): readonly TemplateStylesheetDescriptor[] | undefined {
-  return getTemplateContent(meta, true)[1];
+  return collectStylesheetDescriptors(getTemplateFragment(meta));
 }
 
 /** Return whether template HTML may contain a `<link>` start tag. */
@@ -87,16 +89,13 @@ export function templateHtmlMayContainLink(html: string): boolean {
 
 /** Return whether template HTML may contain a `<link>` or `<style>` start tag. */
 export function templateHtmlMayContainStyles(html: string): boolean {
-  return htmlMayContainStartTag(html, 'link') || htmlMayContainStartTag(html, 'style');
+  return templateHtmlMayContainLink(html) || htmlMayContainStartTag(html, 'style');
 }
 
 /** Test the root and its local blocks without materializing their DOM. */
 export function templateHasMarkup(meta: TemplateMeta, check: (html: string) => boolean): boolean {
   if (check(meta.h)) return true;
-  const blocks = meta.b;
-  if (blocks) for (let i = 0; i < blocks.length; i++) {
-    if (check(blocks[i].h)) return true;
-  }
+  if (meta.b) for (const block of meta.b) if (check(block.h)) return true;
   return false;
 }
 
@@ -131,24 +130,6 @@ function htmlMayContainStartTag(html: string, name: string): boolean {
     }
   }
   return false;
-}
-
-function getTemplateContent(
-  meta: TemplateBlockMeta,
-  mayContainLink?: boolean,
-): TemplateContent {
-  let cached = templateContentCache.get(meta);
-  if (cached) return cached;
-
-  const template = document.createElement('template');
-  setTemplateContent(template, meta);
-  const fragment = template.content;
-  const stylesheets = (mayContainLink ?? templateHtmlMayContainLink(meta.h))
-    ? collectStylesheetDescriptors(fragment)
-    : undefined;
-  cached = [fragment, stylesheets];
-  templateContentCache.set(meta, cached);
-  return cached;
 }
 
 function foreignNamespace(context?: Element): string | undefined {
@@ -227,23 +208,14 @@ function collectStylesheetDescriptors(
   return stylesheets ?? (hasLink ? EMPTY_STYLESHEETS : undefined);
 }
 
+const SUPPORTED_LINK_ATTRS = new Set([
+  'crossorigin', 'disabled', 'href', 'integrity',
+  'media', 'referrerpolicy', 'rel', 'title', 'type',
+]);
+
 function containsUnsupportedAttributes(link: HTMLLinkElement): boolean {
-  const attributes = link.attributes;
-  for (let i = 0; i < attributes.length; i++) {
-    switch (attributes[i].name) {
-      case 'crossorigin':
-      case 'disabled':
-      case 'href':
-      case 'integrity':
-      case 'media':
-      case 'referrerpolicy':
-      case 'rel':
-      case 'title':
-      case 'type':
-        break;
-      default:
-        return true;
-    }
+  for (const attr of link.attributes) {
+    if (!SUPPORTED_LINK_ATTRS.has(attr.name)) return true;
   }
   return false;
 }

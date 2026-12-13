@@ -5,7 +5,8 @@ import { strict as assert } from 'node:assert';
 import { after, test } from 'node:test';
 import { whenRendered } from './render-completion.js';
 import { evaluateCondition } from './template-conditions.js';
-import type { CondBinding, TemplateInstance } from './element/types.js';
+import type { CondSlot, TemplateInstance } from './element/types.js';
+import type { LazyCondHandle } from './lazy-runtime.js';
 import type { CompiledCondition, CompiledConditionalMeta, TemplateMeta } from './template-types.js';
 
 interface FakeScript {
@@ -113,12 +114,18 @@ function lazyCondition(id: string, trigger: 1 | 2 | 3 | 4): CompiledConditionalM
   return [[[0], [0]], id, [0, 0], trigger];
 }
 
-/** A binding in a live owner instance unless `detached`. */
-function bindingFor(id: string, detached = false): CondBinding {
-  const owner = { conds: [] as CondBinding[] } as unknown as TemplateInstance;
-  const binding = { blockIndex: id, owner, instance: null } as unknown as CondBinding;
-  if (!detached) owner.conds.push(binding);
-  return binding;
+/** A lazy handle in a live owner instance unless `detached`. */
+function bindingFor(id: string, detached = false): LazyCondHandle {
+  const anchor = { parentNode: {} } as unknown as Comment;
+  const owner = {
+    meta: { h: '', c: [[[() => true, []], id, [0, 0]]] },
+    container: null,
+    nodes: [],
+    targets: [],
+    conds: (detached ? [] : [anchor]) as CondSlot[],
+    repeats: [],
+  } as TemplateInstance;
+  return runtime.getLazyHandle(owner, 0, id);
 }
 
 const registry = (): Record<string, TemplateMeta> => browser.__webui.templates ?? {};
@@ -216,22 +223,24 @@ test('templates only the template cache holds are registered again before their 
 test('regions no binding shows are released at idle and revived while their metadata lives', () => {
   const id = region('pack-owner');
   const template = registry()[id];
-  const binding = bindingFor(id);
-  binding.instance = {} as TemplateInstance;
-  runtime.opened(id, binding);
-  runtime.opened(id, binding);
+  const handle = bindingFor(id);
+  const active = { meta: { h: '' } } as TemplateInstance;
+  const anchor = {} as Comment;
+  handle.owner.conds[0] = active;
+  runtime.opened(id, handle);
+  runtime.opened(id, handle);
   runtime.disposed();
   runIdle();
   assert.equal(registry()[id], template, 'a shown region is kept');
 
-  binding.instance = null;
+  handle.owner.conds[0] = anchor;
   runtime.disposed();
-  binding.instance = {} as TemplateInstance;
+  handle.owner.conds[0] = active;
   runIdle();
   assert.equal(registry()[id], template, 'a region reopened before idle is kept');
 
-  // Disposing an owner clears the instance of every binding it contains.
-  binding.instance = null;
+  // Disposing an owner clears the slot of every conditional it contains.
+  handle.owner.conds[0] = anchor;
   runtime.disposed();
   runIdle();
   assert.equal(registry()[id], undefined);
@@ -245,10 +254,10 @@ test('regions no binding shows are released at idle and revived while their meta
 
 test('regions the page or a prefetch registered are never tracked or released', () => {
   const id = region('app-shell');
-  const binding = bindingFor(id);
-  binding.instance = {} as TemplateInstance;
-  runtime.opened(id, binding);
-  binding.instance = null;
+  const handle = bindingFor(id);
+  handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+  runtime.opened(id, handle);
+  handle.owner.conds[0] = {} as Comment;
   const before = idleCallbacks.length;
   runtime.disposed();
   assert.equal(idleCallbacks.length, before, 'nothing to check');
@@ -273,10 +282,10 @@ test('never-opened packs stay warm; closing releases only the root, not ordinary
     runtime.disposed();
     runIdle();
     assert.equal(registry()[id], root, 'never-opened warming is intentional');
-    const binding = bindingFor(id);
-    binding.instance = {} as TemplateInstance;
-    runtime.opened(id, binding);
-    binding.instance = null;
+    const handle = bindingFor(id);
+    handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+    runtime.opened(id, handle);
+    handle.owner.conds[0] = {} as Comment;
     runtime.disposed();
     runIdle();
     assert.equal(registry()[id], undefined);
@@ -338,10 +347,10 @@ test('idle and eager triggers prefetch at low priority after startup unless the 
   await new Promise(resolve => setTimeout(resolve, 0));
 
   // Show, close, and release the eager region; rendering its block again must not re-pin it.
-  const binding = bindingFor(eagerId);
-  binding.instance = {} as TemplateInstance;
-  runtime.opened(eagerId, binding);
-  binding.instance = null;
+  const handle = bindingFor(eagerId);
+  handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+  runtime.opened(eagerId, handle);
+  handle.owner.conds[0] = {} as Comment;
   runtime.disposed();
   runIdle();
   assert.equal(registry()[eagerId], undefined);
@@ -379,26 +388,27 @@ test('idle and eager triggers prefetch at low priority after startup unless the 
 test('activation loads at high priority, re-enters its host, and completion retries failures', async () => {
   const id = region('active-owner');
   const url = '_webui/packs/active-owner.0011.json';
-  const binding = bindingFor(id);
-  const mounted: CondBinding[] = [];
+  const handle = bindingFor(id);
+  const mounted: LazyCondHandle[] = [];
   const host = Object.assign(new EventTarget(), {
     isConnected: true,
     localName: 'active-owner',
-    $toggleCond(c: CondBinding): void {
-      if (runtime.resolve(id, 'active-owner', true)) mounted.push(c);
-      else runtime.activate(host, c, url);
+    $toggleCond(owner: TemplateInstance, index: number): void {
+      const h = runtime.getLazyHandle(owner, index, id);
+      if (runtime.resolve(id, 'active-owner', true)) mounted.push(h);
+      else runtime.activate(host, h, url);
     },
   }) as unknown as import('./lazy-runtime.js').LazyHost;
   requests.length = 0;
-  host.$toggleCond(binding);
-  host.$toggleCond(binding);
+  host.$toggleCond(handle.owner, handle.index);
+  host.$toggleCond(handle.owner, handle.index);
   await assert.rejects(whenRendered(host), /failed with HTTP 404/);
   assert.deepEqual(mounted, []);
   assert.equal(reported.length, 1, 'the failed activation is reported once');
   assert.match(String(reported[0]), /failed with HTTP 404/);
   serve(url, pack('active-owner'));
   await whenRendered(host);
-  assert.deepEqual(mounted, [binding]);
+  assert.deepEqual(mounted, [handle]);
   assert.deepEqual(requests, [{ url, priority: 'high' }, { url, priority: 'high' }]);
   await whenRendered(host);
   assert.equal(mounted.length, 1, 'settled hosts have nothing left to render');
@@ -408,11 +418,13 @@ test('concurrent activations skip retry scans until a failure exists', async () 
   const id = region('many-active');
   const url = '_webui/packs/many-active.json';
   const bindings = Array.from({ length: 32 }, () => bindingFor(id));
-  const mounted: CondBinding[] = [];
+  const mounted: LazyCondHandle[] = [];
   const host = Object.assign(new EventTarget(), {
     isConnected: true,
     localName: 'many-active',
-    $toggleCond(binding: CondBinding): void { mounted.push(binding); },
+    $toggleCond(owner: TemplateInstance, index: number): void {
+      mounted.push(runtime.getLazyHandle(owner, index, id));
+    },
   }) as unknown as import('./lazy-runtime.js').LazyHost;
   const resources = holdResources();
   const values = Map.prototype.values;
@@ -454,13 +466,14 @@ test('cancelling one failed region keeps another on the same host retryable', as
   const url = '_webui/packs/retry-siblings.json';
   const first = bindingFor(id);
   const second = bindingFor(id);
-  const mounted: CondBinding[] = [];
+  const mounted: LazyCondHandle[] = [];
   const host = Object.assign(new EventTarget(), {
     isConnected: true,
     localName: 'retry-siblings',
-    $toggleCond(binding: CondBinding): void {
-      if (runtime.resolve(id, 'retry-siblings', true)) mounted.push(binding);
-      else runtime.activate(host, binding, url);
+    $toggleCond(owner: TemplateInstance, index: number): void {
+      const h = runtime.getLazyHandle(owner, index, id);
+      if (runtime.resolve(id, 'retry-siblings', true)) mounted.push(h);
+      else runtime.activate(host, h, url);
     },
   }) as unknown as import('./lazy-runtime.js').LazyHost;
   host.addEventListener('lazyerror', event => { event.preventDefault(); });
@@ -743,16 +756,18 @@ test('the element waits for a closed region condition and never mounts into a di
     $meta?: TemplateMeta;
     $whenRendered(): Promise<void>;
   };
-  const binding = bindingFor(id, true);
-  Object.assign(binding, { condition: [() => open], anchor: { parentNode: {} } });
+  const handle = bindingFor(id);
+  handle.owner.meta.c = [[[() => open, []], id, [0, 0]]];
   requests.length = 0;
-  host.$toggleCond(binding);
+  host.$toggleCond(handle.owner, 0);
   assert.equal(requests.length, 0, 'a false condition loads nothing');
   open = true;
-  host.$toggleCond(binding);
+  host.$toggleCond(handle.owner, 0);
+  // Dispose owner slots while pack is in flight.
+  handle.owner.conds.length = 0;
   await whenRendered(host);
   assert.deepEqual(requests, [{ url, priority: 'high' }]);
-  assert.equal(binding.instance, null, 'the detached binding stays unmounted');
+  assert.equal(handle.owner.conds[0], undefined, 'the disposed owner stays unmounted');
   assert.ok(registry()[id], 'the pack stays available for the next activation');
   assert.equal(typeof host.$whenRendered, 'function');
   assert.equal(typeof (host as { $prefetch?: unknown }).$prefetch, 'function');
@@ -770,14 +785,15 @@ test('the element joins an installing pack instead of mounting before its resour
       isConnected: true,
       $meta: { v: 8, h: '', lp: { [id]: url } } as TemplateMeta,
     }) as unknown as import('./lazy-runtime.js').LazyHost;
-    // Detached bindings never mount, so the core needs no DOM here.
-    const first = bindingFor(id, true);
-    const second = bindingFor(id, true);
-    for (const binding of [first, second]) Object.assign(binding, { condition: [() => true], anchor: { parentNode: {} } });
+    // Dispose owners after activation starts so they never mount once resources settle.
+    const first = bindingFor(id);
+    const second = bindingFor(id);
     requests.length = 0;
-    host.$toggleCond(first);
+    host.$toggleCond(first.owner, 0);
+    first.owner.conds.length = 0;
     await until(() => registry()[id]);
-    host.$toggleCond(second);
+    host.$toggleCond(second.owner, 0);
+    second.owner.conds.length = 0;
     let settled = false;
     const done = whenRendered(host).then(() => { settled = true; });
     await tick();
@@ -785,7 +801,7 @@ test('the element joins an installing pack instead of mounting before its resour
     resources.release();
     await done;
     assert.deepEqual(requests, [{ url, priority: 'high' }]);
-    assert.equal(second.instance, null);
+    assert.equal(second.owner.conds[0], undefined);
   } finally {
     resources.restore();
   }

@@ -19,6 +19,8 @@ import {
   cancelActivation,
   disposeActivations,
   disposed,
+  findLazyHandle,
+  getLazyHandle,
   hydrated,
   joinHydratedMount,
   opened,
@@ -40,7 +42,7 @@ import {
   requireComponentStyleRuntime,
   styleTargetFor,
 } from './element/style-runtime.js';
-import type { CondBinding, TemplateInstance } from './element/types.js';
+import type { TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
 
 requestLazyComponentStyles();
@@ -74,7 +76,7 @@ declare global {
 
 /** Element internals this runtime extends. */
 interface Host extends HTMLElement {
-  $toggleCond(binding: CondBinding, requireKnown?: boolean, cascade?: boolean): void;
+  $toggleCond(owner: TemplateInstance, index: number, requireKnown?: boolean, cascade?: boolean): void;
   $meta?: TemplateMeta;
   $changeStructure(): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
@@ -92,21 +94,28 @@ const {
 let mounting: Host | undefined;
 
 Object.assign(element, {
-  $toggleCond(this: Host, c: CondBinding, rk?: boolean, cs?: boolean): void {
-    const region = c.blockIndex;
-    if (typeof region !== 'string' || c.instance) return toggle.call(this, c, rk, cs);
-    const owner = c.owner.fragment ?? this.$meta;
+  $toggleCond(this: Host, owner: TemplateInstance, index: number, rk?: boolean, cs?: boolean): void {
+    const entry = owner.meta.c?.[index];
+    if (!entry) return;
+    const region = entry[1];
+    const slot = owner.conds[index];
+    if (typeof region !== 'string' || (slot && 'meta' in slot)) return toggle.call(this, owner, index, rk, cs);
+    const ownerMeta = owner.fragment ?? this.$meta;
     // A closed region needs its template only once its condition holds.
-    if (!evalCondition(this as unknown as TemplateElement, c.condition, c.owner.scope, owner?.p)) {
-      return cancelActivation(this, c);
+    if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, ownerMeta?.p)) {
+      const existing = findLazyHandle(owner, index);
+      if (existing) cancelActivation(this, existing);
+      return;
     }
-    const container = c.anchor?.parentNode ? owner : undefined;
-    if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
+    const handle = getLazyHandle(owner, index, region);
+    const container = slot?.parentNode ? ownerMeta : undefined;
+    if (activate(this, handle, container?.lp?.[region], container?.lc?.[region], meta => (
       requireComponentStyleRuntime(region, meta, this.ownerDocument)
         ?.installLazy?.(region, styleTargetFor(this), this, waitLazyLinks)
     ))) return;
-    toggle.call(this, c, rk, cs);
-    if (c.instance) opened(region, c);
+    toggle.call(this, owner, index, rk, cs);
+    const next = owner.conds[index];
+    if (next && 'meta' in next) opened(region, handle);
   },
   $mount(this: Host, ...args: unknown[]): void {
     const previous = mounting;
