@@ -152,16 +152,16 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   // Text input & textarea
   const dirtyText = makeInput({ value: 'typed', defaultValue: 'initial' }) as unknown as Element;
   const cleanText = makeInput({ value: 'initial', defaultValue: 'initial' }) as unknown as Element;
-  assert.equal(isUserEditedControl(dirtyText, 'value', 'initial'), true);
-  assert.equal(isUserEditedControl(cleanText, 'value', 'updated'), false);
-  assert.equal(isUserEditedControl(dirtyText, 'class', 'x'), false);
+  assert.equal(isUserEditedControl(dirtyText, 'value'), true);
+  assert.equal(isUserEditedControl(cleanText, 'value'), false);
+  assert.equal(isUserEditedControl(dirtyText, 'class'), false);
 
   const dirtyArea = makeInput({
     localName: 'textarea',
     value: 'draft note',
     defaultValue: 'ssr note',
   }) as unknown as Element;
-  assert.equal(isUserEditedControl(dirtyArea, 'value', 'ssr note'), true);
+  assert.equal(isUserEditedControl(dirtyArea, 'value'), true);
 
   // Checkbox & client-only indeterminate
   const dirtyBox = makeInput({
@@ -169,8 +169,8 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
     checked: true,
     defaultChecked: false,
   }) as unknown as Element;
-  assert.equal(isUserEditedControl(dirtyBox, 'checked', false), true);
-  assert.equal(isUserEditedControl(dirtyBox, 'indeterminate', true), false);
+  assert.equal(isUserEditedControl(dirtyBox, 'checked'), true);
+  assert.equal(isUserEditedControl(dirtyBox, 'indeterminate'), false);
 
   // 3-way radio group without a form owner: user switched from free -> pro; setting team=true must not clobber pro.
   const radioFree = makeInput({ type: 'radio', name: 'plan', form: null, checked: false, defaultChecked: true });
@@ -180,9 +180,9 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   radioFree.getRootNode = () => scope;
   radioPro.getRootNode = () => scope;
   radioTeam.getRootNode = () => scope;
-  assert.equal(isUserEditedControl(radioFree as unknown as Element, 'checked', true), true);
-  assert.equal(isUserEditedControl(radioPro as unknown as Element, 'checked', false), true);
-  assert.equal(isUserEditedControl(radioTeam as unknown as Element, 'checked', true), true);
+  assert.equal(isUserEditedControl(radioFree as unknown as Element, 'checked'), true);
+  assert.equal(isUserEditedControl(radioPro as unknown as Element, 'checked'), true);
+  assert.equal(isUserEditedControl(radioTeam as unknown as Element, 'checked'), true);
 
   // Form-owned radio group with an external `form="id"` radio outside the <form> subtree:
   // form.querySelectorAll misses the external radio, so form.elements must be scanned.
@@ -195,11 +195,11 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   const extRadioPro = makeInput({ type: 'radio', name: 'ext-plan', form: extForm, checked: true, defaultChecked: false });
   const unrelatedText = makeInput({ type: 'text', name: 'ext-plan', form: extForm, value: 'x', defaultValue: 'y' });
   extForm.elements = [formRadioFree, formRadioTeam, unrelatedText, extRadioPro];
-  assert.equal(isUserEditedControl(formRadioTeam as unknown as Element, 'checked', true), true);
+  assert.equal(isUserEditedControl(formRadioTeam as unknown as Element, 'checked'), true);
   // Untouched form-owned group returns false.
   extRadioPro.checked = false;
   formRadioFree.checked = true;
-  assert.equal(isUserEditedControl(formRadioTeam as unknown as Element, 'checked', true), false);
+  assert.equal(isUserEditedControl(formRadioTeam as unknown as Element, 'checked'), false);
 
   // Single-select with explicit defaultSelected
   type FakeParent = { localName: string; disabled?: boolean; parentElement?: FakeParent | null };
@@ -221,16 +221,16 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   const optB = makeOption(true, false);
   const optC = makeOption(false, false);
   select = { localName: 'select', multiple: false, size: 0, options: [optA, optB, optC] };
-  assert.equal(isUserEditedControl(optA as unknown as Element, 'selected', true), true);
-  assert.equal(isUserEditedControl(optB as unknown as Element, 'selected', false), true);
-  assert.equal(isUserEditedControl(optC as unknown as Element, 'selected', true), true);
+  assert.equal(isUserEditedControl(optA as unknown as Element, 'selected'), true);
+  assert.equal(isUserEditedControl(optB as unknown as Element, 'selected'), true);
+  assert.equal(isUserEditedControl(optC as unknown as Element, 'selected'), true);
 
   // Single-select with NO defaultSelected: first non-disabled option is browser default (untouched).
   const implA = makeOption(true, false);
   const implB = makeOption(false, false);
   select = { localName: 'select', multiple: false, size: 0, options: [implA, implB] };
-  assert.equal(isUserEditedControl(implA as unknown as Element, 'selected', false), false);
-  assert.equal(isUserEditedControl(implB as unknown as Element, 'selected', true), false);
+  assert.equal(isUserEditedControl(implA as unknown as Element, 'selected'), false);
+  assert.equal(isUserEditedControl(implB as unknown as Element, 'selected'), false);
 
   // Disabled <optgroup> makes its descendant options effectively disabled for implicit default,
   // even when wrapped in an intermediate container, while explicit defaultSelected still wins.
@@ -244,49 +244,76 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   const grpOptTarget = makeOption(false, false, false, enabledGroup);
   select.options = [grpOptDisabled, grpOptWrapped, grpOptFirstEnabled, grpOptTarget];
   assert.equal(
-    isUserEditedControl(grpOptTarget as unknown as Element, 'selected', true),
+    isUserEditedControl(grpOptTarget as unknown as Element, 'selected'),
     false,
     'untouched select with disabled first optgroup must not suppress queued selection update',
   );
   // Once user selects another enabled option, it is detected as edited.
   grpOptFirstEnabled.selected = false;
   grpOptTarget.selected = true;
-  assert.equal(isUserEditedControl(grpOptFirstEnabled as unknown as Element, 'selected', true), true);
+  assert.equal(isUserEditedControl(grpOptFirstEnabled as unknown as Element, 'selected'), true);
 
   // Explicit defaultSelected inside disabled <optgroup> remains the default (untouched).
   const grpExplicit = makeOption(true, true, false, disabledGroup);
   const grpOther = makeOption(false, false, false, enabledGroup);
   select.options = [grpExplicit, grpOther];
-  assert.equal(isUserEditedControl(grpOther as unknown as Element, 'selected', true), false);
+  assert.equal(isUserEditedControl(grpOther as unknown as Element, 'selected'), false);
 
   // Disabled <select> itself still implicitly selects its first non-disabled option (untouched).
   select = { localName: 'select', multiple: false, size: 0, disabled: true, options: [] };
   const disSelA = makeOption(true, false, false, select);
   const disSelB = makeOption(false, false, false, select);
   select.options = [disSelA, disSelB];
-  assert.equal(isUserEditedControl(disSelB as unknown as Element, 'selected', true), false);
+  assert.equal(isUserEditedControl(disSelB as unknown as Element, 'selected'), false);
 
   // Multi-select checks each option independently.
   const mulA = makeOption(true, true);
   const mulB = makeOption(true, false);
   select = { localName: 'select', multiple: true, size: 4, options: [mulA, mulB] };
-  assert.equal(isUserEditedControl(mulA as unknown as Element, 'selected', false), false);
-  assert.equal(isUserEditedControl(mulB as unknown as Element, 'selected', false), true);
+  assert.equal(isUserEditedControl(mulA as unknown as Element, 'selected'), false);
+  assert.equal(isUserEditedControl(mulB as unknown as Element, 'selected'), true);
 });
 
-test('shouldPreserveFormEdit scopes preservation to the active initial-hydration host only', () => {
+test('shouldPreserveFormEdit scopes preservation and caches radio/select untouched status across clearing writes', () => {
   const hostA = { ownerDocument: { activeElement: null } } as unknown as HTMLElement;
   const hostB = { ownerDocument: { activeElement: null } } as unknown as HTMLElement;
   const dirtyInput = makeInput({ value: 'user', defaultValue: 'ssr' }) as unknown as Element;
 
-  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value', 'ssr'), false);
+  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value'), false);
 
   const state = enterFormHydration(hostA, hostA, true);
-  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value', 'ssr'), true);
-  assert.equal(shouldPreserveFormEdit(hostB, dirtyInput, 'value', 'ssr'), false);
+  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value'), true);
+  assert.equal(shouldPreserveFormEdit(hostB, dirtyInput, 'value'), false);
+
+  // Untouched radio group: clearing SSR-checked radio A before checking radio B must not treat B as user-edited.
+  const rA = makeInput({ type: 'radio', name: 'tier', form: null, checked: true, defaultChecked: true });
+  const rB = makeInput({ type: 'radio', name: 'tier', form: null, checked: false, defaultChecked: false });
+  const rScope = { querySelectorAll: () => [rA, rB] };
+  rA.getRootNode = () => rScope;
+  rB.getRootNode = () => rScope;
+  assert.equal(shouldPreserveFormEdit(hostA, rA as unknown as Element, 'checked'), false);
+  rA.checked = false; // hydration clears SSR default first
+  assert.equal(
+    shouldPreserveFormEdit(hostA, rB as unknown as Element, 'checked'),
+    false,
+    'follow-up write to untouched radio group must reuse cached untouched status',
+  );
+
+  // Untouched size="2" select: clearing SSR-selected option A before selecting option B must not suppress B.
+  const selSize2 = { localName: 'select', multiple: false, size: 2, options: [] as Array<{ localName: string; selected: boolean; defaultSelected: boolean; disabled: boolean; parentElement: unknown; closest: () => unknown }> };
+  const sOptA = { localName: 'option', selected: true, defaultSelected: true, disabled: false, parentElement: selSize2, closest: () => selSize2 };
+  const sOptB = { localName: 'option', selected: false, defaultSelected: false, disabled: false, parentElement: selSize2, closest: () => selSize2 };
+  selSize2.options = [sOptA, sOptB];
+  assert.equal(shouldPreserveFormEdit(hostA, sOptA as unknown as Element, 'selected'), false);
+  sOptA.selected = false; // hydration clears SSR default first
+  assert.equal(
+    shouldPreserveFormEdit(hostA, sOptB as unknown as Element, 'selected'),
+    false,
+    'follow-up write to untouched select must reuse cached untouched status',
+  );
 
   leaveFormHydration(hostA, hostA, state, true);
-  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value', 'ssr'), false);
+  assert.equal(shouldPreserveFormEdit(hostA, dirtyInput, 'value'), false);
 });
 
 test('TemplateElement skips activeElement inspection entirely when TemplateMeta.fc is absent', async () => {

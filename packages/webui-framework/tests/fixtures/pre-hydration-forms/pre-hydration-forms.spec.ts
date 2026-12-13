@@ -44,9 +44,17 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
     await page.evaluate(() => window.releaseFormInteraction());
     await expect(page.locator('test-interaction-form')).toHaveJSProperty('$ready', true);
 
-    // Value, exact caret position, and reactive mirror (via replayed input) are all intact.
+    // Value, exact caret position, InputEvent payload, and reactive mirror (via replayed input) are all intact.
     await expect(query).toHaveValue('Hello dear world');
     await expect(page.locator('#ix-mirror')).toHaveText('Hello dear world');
+    expect(await page.locator('test-interaction-form').evaluate(
+      (el) => (el as unknown as { lastQueryInput: unknown }).lastQueryInput,
+    )).toEqual({
+      isInputEvent: true,
+      data: 'r',
+      inputType: 'insertText',
+      isComposing: false,
+    });
     expect(await query.evaluate((el: HTMLInputElement) => ({
       start: el.selectionStart,
       end: el.selectionEnd,
@@ -134,8 +142,10 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
         note: 'Stale SSR note',
         agree: false,
         plan: 'team',
+        untouchedPlan: 'pro',
         extPlan: 'team',
         role: 'admin',
+        sizeTwoRole: 'admin',
         groupedRole: 'admin',
         disabledRole: 'admin',
         status: 'deferred-status-applied',
@@ -157,9 +167,12 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
       const agree = root.querySelector<HTMLInputElement>('#lz-agree')!;
       const radioPro = root.querySelector<HTMLInputElement>('input[type="radio"][name="lazy-plan"][value="pro"]')!;
       const radioTeam = root.querySelector<HTMLInputElement>('input[type="radio"][name="lazy-plan"][value="team"]')!;
+      const untouchedFree = root.querySelector<HTMLInputElement>('#lz-untouched-free')!;
+      const untouchedPro = root.querySelector<HTMLInputElement>('#lz-untouched-pro')!;
       const extRadioPro = root.querySelector<HTMLInputElement>('#lz-ext-pro')!;
       const extRadioTeam = root.querySelector<HTMLInputElement>('#lz-ext-team')!;
       const role = root.querySelector<HTMLSelectElement>('#lz-role')!;
+      const sizeTwoRole = root.querySelector<HTMLSelectElement>('#lz-size2-role')!;
       const groupedRole = root.querySelector<HTMLSelectElement>('#lz-grouped-role')!;
       const disabledRole = root.querySelector<HTMLSelectElement>('#lz-disabled-role')!;
       const status = root.querySelector<HTMLOutputElement>('#lz-status')!;
@@ -169,9 +182,12 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
         agree: agree.checked,
         radioPro: radioPro.checked,
         radioTeam: radioTeam.checked,
+        untouchedFree: untouchedFree.checked,
+        untouchedPro: untouchedPro.checked,
         extRadioPro: extRadioPro.checked,
         extRadioTeam: extRadioTeam.checked,
         role: role.value,
+        sizeTwoRole: sizeTwoRole.value,
         groupedRole: groupedRole.value,
         disabledRole: disabledRole.value,
         status: status.textContent,
@@ -183,9 +199,12 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
       agree: true,
       radioPro: true,
       radioTeam: false,
+      untouchedFree: false,
+      untouchedPro: true,
       extRadioPro: true,
       extRadioTeam: false,
       role: 'editor',
+      sizeTwoRole: 'admin',
       groupedRole: 'admin',
       disabledRole: 'admin',
       status: 'deferred-status-applied',

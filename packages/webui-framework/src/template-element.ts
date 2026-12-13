@@ -2523,7 +2523,7 @@ function patchAttrAt(
     const target = el as unknown as Record<string, unknown>;
     if (target[name] !== next && !(
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) &&
-      shouldPreserveFormEdit(host, el, name, next)
+      shouldPreserveFormEdit(host, el, name)
     )) {
       target[name] = next;
     }

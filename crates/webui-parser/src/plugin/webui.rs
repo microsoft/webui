@@ -902,6 +902,8 @@ struct TemplateSectionMeta {
     /// True when this section (or a nested conditional/repeat block) contains
     /// a live form control or a binding on a form-control property.
     has_form_controls: bool,
+    /// Indices into `conditionals` authored inside an inert `<template>`.
+    inert_conditionals: Vec<usize>,
 }
 
 /// Build-time record of a custom-element instantiation inside one template
@@ -941,6 +943,7 @@ struct CompiledRepeat {
     key_path: Option<String>,
     named_id: Option<usize>,
     callsite_namespace: MarkupNamespace,
+    inert: bool,
 }
 
 /// Borrowed authoring text; skipping a structural key never shifts source offsets.
@@ -2153,7 +2156,7 @@ fn compile_to_metadata_with_dom(
 ) -> Result<TemplateMeta> {
     let mut blocks = CompileBlocks::default();
     let source = input.source;
-    let mut root = compile_section(component, input, &mut blocks, MarkupNamespace::Html)?;
+    let mut root = compile_section(component, input, &mut blocks, MarkupNamespace::Html, false)?;
     blocks.resolve(component, source, &mut root)?;
     propagate_form_controls(&mut root, &mut blocks.blocks);
     let has_any_virtual =
@@ -2213,6 +2216,7 @@ fn compile_section<'a>(
     source: TemplateSource<'a>,
     blocks: &mut CompileBlocks<'a>,
     initial_namespace: MarkupNamespace,
+    in_inert_template: bool,
 ) -> Result<TemplateSectionMeta> {
     let input = source.html();
     let mut meta = TemplateSectionMeta {
@@ -2235,6 +2239,7 @@ fn compile_section<'a>(
         child_uses: Vec::new(),
         ssr_layout: SsrLayout::default(),
         has_form_controls: false,
+        inert_conditionals: Vec::new(),
     };
 
     let bytes = input.as_bytes();
@@ -2270,6 +2275,7 @@ fn compile_section<'a>(
             let tag = parse_tag(remaining);
             let opening_tag = tag.as_ref().filter(|tag| !tag.closing);
             let opening_name = opening_tag.map(|tag| tag.name);
+            let is_inert = in_inert_template || template_depth > 0;
             if opening_name == Some("if") {
                 if let Some(error) = opening_tag.and_then(crate::lazy::if_attribute_error) {
                     return Err(source
@@ -2288,11 +2294,15 @@ fn compile_section<'a>(
                             id: crate::lazy::fragment_id(component, blocks.lazy.len()),
                         });
                     }
-                    let block = compile_section(component, body, blocks, namespaces.current())?;
+                    let block =
+                        compile_section(component, body, blocks, namespaces.current(), is_inert)?;
                     blocks.blocks[block_index] = block;
                     let idx = meta.conditionals.len();
                     if let Some(trigger) = trigger {
                         meta.lazy_conditions.push((idx, trigger));
+                    }
+                    if is_inert {
+                        meta.inert_conditionals.push(idx);
                     }
                     meta.conditionals.push((cond, block_index));
                     meta.html.push_str(&format!("<!--c:{idx}-->"));
@@ -2311,8 +2321,20 @@ fn compile_section<'a>(
                     let callsite_namespace = namespaces.current();
                     let site = blocks.repeat_site(component, &repeat, callsite_namespace)?;
                     if site.compile_body {
-                        let block =
-                            compile_section(component, repeat.body, blocks, callsite_namespace)?;
+                        // Named repeat bodies may be shared across inert and live callsites;
+                        // compile them as live and let live-edge propagation exclude inert-only uses.
+                        let body_inert = if site.named_id.is_some() {
+                            false
+                        } else {
+                            is_inert
+                        };
+                        let block = compile_section(
+                            component,
+                            repeat.body,
+                            blocks,
+                            callsite_namespace,
+                            body_inert,
+                        )?;
                         blocks.blocks[site.block_index] = block;
                     }
                     let idx = meta.repeats.len();
@@ -2323,6 +2345,7 @@ fn compile_section<'a>(
                         key_path: repeat.key_path,
                         named_id: site.named_id,
                         callsite_namespace,
+                        inert: is_inert,
                     });
                     if let Some(mut vplan) = repeat.virtual_plan {
                         vplan.repeat_index = idx;
@@ -2381,10 +2404,15 @@ fn compile_section<'a>(
                 record_live_form_control(
                     &mut meta,
                     opening_tag,
-                    namespaces.is_html_context(),
+                    !is_inert && namespaces.is_html_context(),
+                    !is_inert,
                     binding_start,
-                    &mut template_depth,
                 );
+                if let Some(tag) = opening_tag {
+                    if !tag.self_closing && tag.name.eq_ignore_ascii_case("template") {
+                        template_depth += 1;
+                    }
+                }
                 meta.html.push_str(&tag_html);
                 let end = advance_compiled_tag(
                     remaining,
@@ -2466,22 +2494,19 @@ fn has_form_control_prop_binding(bindings: &[CompiledAttrBinding]) -> bool {
 fn record_live_form_control(
     meta: &mut TemplateSectionMeta,
     opening_tag: Option<&crate::html_parser::Tag<'_>>,
-    in_html: bool,
+    live_html: bool,
+    live_element: bool,
     binding_start: usize,
-    template_depth: &mut usize,
 ) {
     let Some(tag) = opening_tag else {
         return;
     };
-    if *template_depth == 0
+    if live_element
         && !meta.has_form_controls
-        && ((in_html && is_live_form_control_tag(tag.name))
+        && ((live_html && is_live_form_control_tag(tag.name))
             || has_form_control_prop_binding(&meta.attr_bindings[binding_start..]))
     {
         meta.has_form_controls = true;
-    }
-    if !tag.self_closing && tag.name.eq_ignore_ascii_case("template") {
-        *template_depth += 1;
     }
 }
 
@@ -2492,45 +2517,77 @@ fn exit_template_depth(tag_name: &str, template_depth: &mut usize) {
     }
 }
 
-/// Propagate `has_form_controls` bottom-up through conditional and repeat
-/// blocks iteratively so enclosing component roots know at mount time whether
-/// any live descendant section may hold a focused or user-edited control.
+fn visit_live_child_blocks(section: &TemplateSectionMeta, mut visit: impl FnMut(usize)) {
+    let inert_conds = &section.inert_conditionals;
+    for (pos, &(_, idx)) in section.conditionals.iter().enumerate() {
+        if inert_conds.is_empty() || inert_conds.binary_search(&pos).is_err() {
+            visit(idx);
+        }
+    }
+    for repeat in &section.repeats {
+        if !repeat.inert {
+            visit(repeat.block_index);
+        }
+    }
+}
+
+/// Propagate `has_form_controls` bottom-up across live conditional and repeat
+/// edges in O(V + E) time using an explicit worklist, excluding blocks that are
+/// only reachable inside inert `<template>` elements.
 fn propagate_form_controls(root: &mut TemplateSectionMeta, blocks: &mut [TemplateSectionMeta]) {
     if !blocks.iter().any(|block| block.has_form_controls) {
         return;
     }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in 0..blocks.len() {
-            if blocks[i].has_form_controls {
-                continue;
-            }
-            let child_has_fc = blocks[i]
-                .conditionals
-                .iter()
-                .any(|&(_, idx)| blocks.get(idx).is_some_and(|b| b.has_form_controls))
-                || blocks[i].repeats.iter().any(|r| {
-                    blocks
-                        .get(r.block_index)
-                        .is_some_and(|b| b.has_form_controls)
-                });
-            if child_has_fc {
-                blocks[i].has_form_controls = true;
-                changed = true;
+
+    let len = blocks.len();
+    let mut live = vec![false; len];
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); len];
+    let mut stack = Vec::with_capacity(len);
+
+    visit_live_child_blocks(root, |child| {
+        if child < len {
+            parents[child].push(0);
+            if !live[child] {
+                live[child] = true;
+                stack.push(child);
             }
         }
+    });
+
+    while let Some(idx) = stack.pop() {
+        let parent_id = idx + 1;
+        visit_live_child_blocks(&blocks[idx], |child| {
+            if child < len {
+                parents[child].push(parent_id);
+                if !live[child] {
+                    live[child] = true;
+                    stack.push(child);
+                }
+            }
+        });
     }
-    if !root.has_form_controls {
-        root.has_form_controls = root
-            .conditionals
-            .iter()
-            .any(|&(_, idx)| blocks.get(idx).is_some_and(|b| b.has_form_controls))
-            || root.repeats.iter().any(|r| {
-                blocks
-                    .get(r.block_index)
-                    .is_some_and(|b| b.has_form_controls)
-            });
+
+    let mut worklist = Vec::new();
+    for (idx, block) in blocks.iter_mut().enumerate() {
+        if !live[idx] {
+            block.has_form_controls = false;
+        } else if block.has_form_controls {
+            worklist.push(idx);
+        }
+    }
+
+    while let Some(child) = worklist.pop() {
+        for &parent_id in &parents[child] {
+            if parent_id == 0 {
+                root.has_form_controls = true;
+            } else {
+                let p = parent_id - 1;
+                if !blocks[p].has_form_controls {
+                    blocks[p].has_form_controls = true;
+                    worklist.push(p);
+                }
+            }
+        }
     }
 }
 
@@ -7141,6 +7198,9 @@ mod tests {
             r#"<ul><li value="{{idx}}">{{label}}</li></ul><progress value="{{pct}}"></progress>"#,
             r#"<my-card :config="{{cfg}}" :title="{{title}}"></my-card>"#,
             r#"<div><template><input type="text"></template></div>"#,
+            r#"<div><template><if condition="show"><input type="text"></if></template></div>"#,
+            r#"<div><template><for each="item in items"><input type="text"></for></template></div>"#,
+            r#"<div><template><for id="row" each="item in items"><input type="text"></for><for id="row" each="item in others" /></template></div>"#,
             r#"<div><noscript><input type="text"></noscript><span>ok</span></div>"#,
             r#"<svg><input /></svg>"#,
         ] {
@@ -7228,6 +7288,37 @@ mod tests {
         assert!(
             lazy_blocks.contains(r#","fc":1"#),
             "repeat block inside lazy region must carry fc:1: {lazy_blocks}"
+        );
+    }
+
+    #[test]
+    fn test_form_control_flag_propagates_for_shared_named_repeat_used_live() {
+        let result = generate_compiled_template(
+            "shared-named",
+            r#"<div><template><for id="row" each="item in items"><input type="text" :value="{{item.name}}"></for></template><for id="row" each="item in liveItems" /></div>"#,
+        );
+        assert!(
+            result.contains(r#","fc":1"#),
+            "named repeat used outside inert <template> must propagate fc:1: {result}"
+        );
+    }
+
+    #[test]
+    fn test_form_control_flag_propagates_linearly_through_deep_chain() {
+        let depth = 128usize;
+        let mut html = String::with_capacity(depth * 32 + 32);
+        for _ in 0..depth {
+            html.push_str(r#"<if condition="show">"#);
+        }
+        html.push_str(r#"<input type="text">"#);
+        for _ in 0..depth {
+            html.push_str("</if>");
+        }
+        let result = generate_compiled_template("deep-form", &html);
+        let (root_part, _) = result.split_once(r#","b":["#).expect("blocks array");
+        assert!(
+            root_part.contains(r#","fc":1"#),
+            "root must receive fc:1 from deep leaf block"
         );
     }
 }

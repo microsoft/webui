@@ -21,6 +21,7 @@ export type FormHydrationState =
     ];
 
 let preservingHost: HTMLElement | null = null;
+let editCache: Map<Element, boolean> | undefined;
 
 function isTextControl(el: Element): boolean {
   return el.localName === 'input' || el.localName === 'textarea';
@@ -42,9 +43,7 @@ function activeControlInRoot(root: ShadowRoot | HTMLElement, host: HTMLElement):
 /**
  * Begin pre-hydration form preservation for one SSR component mount.
  *
- * Zero-allocation when no text-selectable control inside `root` is focused;
- * only allocates a 5-tuple when an `<input>` or `<textarea>` holds a live
- * selection range.
+ * Zero-allocation when no text-selectable control inside `root` is focused.
  */
 export function enterFormHydration(
   root: ShadowRoot | HTMLElement,
@@ -73,13 +72,13 @@ export function leaveFormHydration(
   state: FormHydrationState,
   restore?: boolean,
 ): void {
-  if (!Array.isArray(state)) {
-    preservingHost = state as HTMLElement | null;
-    return;
-  }
-  const [prev, c, s, e, d] = state;
+  const arr = Array.isArray(state);
+  const prev = arr ? state[0] : (state as HTMLElement | null);
   preservingHost = prev;
-  if (restore && c.isConnected) {
+  if (!prev) editCache = undefined;
+  if (!arr || !restore) return;
+  const [, c, s, e, d] = state;
+  if (c.isConnected) {
     try {
       if (activeControlInRoot(root, host) !== c) c.focus?.({ preventScroll: true });
       if (c.selectionStart !== s || c.selectionEnd !== e || (d && c.selectionDirection !== d)) {
@@ -97,52 +96,61 @@ export function shouldPreserveFormEdit(
   host: HTMLElement,
   el: Element,
   name: string,
-  next: unknown,
 ): boolean {
-  return preservingHost === host && isUserEditedControl(el, name, next);
+  return preservingHost === host && isUserEditedControl(el, name);
 }
 
 /**
  * Return true when a native form control already carries a user edit that
  * differs from its SSR HTML default.
+ *
+ * Inside an active hydration scope, per-radio-group and per-select edited
+ * status is snapshotted once before the first write to that group/select so
+ * clearing an untouched SSR default before applying the next option never
+ * misclassifies the follow-up write as a user edit.
  */
-export function isUserEditedControl(el: Element, name: string, next: unknown): boolean {
+export function isUserEditedControl(el: Element, name: string): boolean {
   const tag = el.localName;
   if (name === 'value' && isTextControl(el)) {
     return (el as HTMLInputElement).value !== (el as HTMLInputElement).defaultValue;
   }
   if (tag === 'input' && name === 'checked') {
     const inp = el as HTMLInputElement;
-    if (inp.checked !== inp.defaultChecked) return true;
-    if (inp.type === 'radio' && next && inp.name) {
-      const form = inp.form;
-      const list = form
-        ? form.elements
-        : (inp.getRootNode?.() as ParentNode | undefined)?.querySelectorAll?.('input[type=radio]');
-      if (list) {
-        for (const ri of list as unknown as Iterable<HTMLInputElement>) {
-          if (
-            ri.localName === 'input' &&
-            ri.type === 'radio' &&
-            ri.name === inp.name &&
-            ri.form === form &&
-            ri.checked !== ri.defaultChecked
-          ) return true;
+    let edited = inp.checked !== inp.defaultChecked;
+    if (inp.type !== 'radio' || !inp.name) return edited;
+    const hit = editCache?.get(inp);
+    if (hit !== undefined) return hit;
+    const form = inp.form;
+    const list = form
+      ? form.elements
+      : (inp.getRootNode?.() as ParentNode | undefined)?.querySelectorAll?.('input[type=radio]');
+    const group: HTMLInputElement[] = [inp];
+    if (list) {
+      for (const ri of list as unknown as Iterable<HTMLInputElement>) {
+        if (ri.localName === 'input' && ri.type === 'radio' && ri.name === inp.name && ri.form === form) {
+          group.push(ri);
+          edited ||= ri.checked !== ri.defaultChecked;
         }
       }
     }
+    if (preservingHost) for (const ri of group) (editCache ??= new Map()).set(ri, edited);
+    return edited;
   }
   if (tag === 'option' && name === 'selected') {
     const opt = el as HTMLOptionElement;
     const sel = opt.closest?.('select') as HTMLSelectElement | null | undefined;
     if (!sel || sel.multiple) return opt.selected !== opt.defaultSelected;
+    const cached = editCache?.get(sel);
+    if (cached !== undefined) return cached as boolean;
     let def: HTMLOptionElement | undefined;
     let cur: HTMLOptionElement | undefined;
     for (const o of sel.options) {
       if (o.defaultSelected || (!def && sel.size <= 1 && !isOptionDisabled(o, sel))) def = o;
       if (o.selected) cur = o;
     }
-    return cur !== def;
+    const edited = cur !== def;
+    if (preservingHost) (editCache ??= new Map()).set(sel, edited);
+    return edited;
   }
   return false;
 }

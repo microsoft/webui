@@ -302,7 +302,7 @@ impl<'a> CompileBlocks<'a> {
         };
         let block_index = self.reserve();
         self.named[named_id].variants[namespace.index()] = Some(block_index);
-        let block = super::compile_section(component, body, self, namespace)?;
+        let block = super::compile_section(component, body, self, namespace, false)?;
         self.blocks[block_index] = block;
         Ok(block_index)
     }

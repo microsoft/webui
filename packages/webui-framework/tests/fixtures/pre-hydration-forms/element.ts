@@ -18,9 +18,17 @@ export class TestInteractionForm extends WebUIElement {
   @observable query = '';
   @observable note = '';
   @observable commitText = '';
+  lastQueryInput: { isInputEvent: boolean; data: string | null; inputType: string; isComposing: boolean } | null = null;
 
   onQueryInput(e: Event): void {
     this.query = (e.currentTarget as HTMLInputElement).value;
+    const isInputEvent = typeof InputEvent !== 'undefined' && e instanceof InputEvent;
+    this.lastQueryInput = {
+      isInputEvent,
+      data: isInputEvent ? e.data : null,
+      inputType: isInputEvent ? e.inputType : '',
+      isComposing: isInputEvent ? e.isComposing : false,
+    };
   }
 
   onNoteInput(e: Event): void {
@@ -43,9 +51,11 @@ export class TestLazyForm extends WebUIElement {
   @observable agree = false;
   @observable plans: string[] = [];
   @observable plan = '';
+  @observable untouchedPlan = '';
   @observable extPlan = '';
   @observable roles: Array<{ value: string; label: string }> = [];
   @observable role = '';
+  @observable sizeTwoRole = '';
   @observable groupedRole = '';
   @observable disabledRole = '';
   @observable status = '';

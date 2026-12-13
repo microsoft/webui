@@ -26,6 +26,17 @@
       </for>
     </select>
   </label>
+  <fieldset>
+    <legend>Untouched plan</legend>
+    <label>free <input id="lz-untouched-free" type="radio" name="untouched-plan" value="free" :checked="{{untouchedPlan == 'free'}}"></label>
+    <label>pro <input id="lz-untouched-pro" type="radio" name="untouched-plan" value="pro" :checked="{{untouchedPlan == 'pro'}}"></label>
+  </fieldset>
+  <label>Size-2 role
+    <select id="lz-size2-role" aria-label="Size-2 role" size="2">
+      <option value="viewer" :selected="{{sizeTwoRole == 'viewer'}}">Viewer</option>
+      <option value="admin" :selected="{{sizeTwoRole == 'admin'}}">Admin</option>
+    </select>
+  </label>
   <label>Grouped role
     <select id="lz-grouped-role" aria-label="Grouped role">
       <optgroup label="Deprecated" disabled>

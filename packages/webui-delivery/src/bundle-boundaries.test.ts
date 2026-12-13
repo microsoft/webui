@@ -204,7 +204,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
     // Lean pure-ESM default (all 6 built-in template features including form
     // preservation, zero bundler defines; excludes all CSS engines, static-host,
     // and render-completion).
-    ['raw', core.initialBytes, 56_000], ['gzip', core.initialGzip, 20_000],
+    ['raw', core.initialBytes, 56_500], ['gzip', core.initialGzip, 20_000],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -424,7 +424,7 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   assert.ok(core.initialGzip <= 20_000, `bare buffered gzip ${core.initialGzip} > 20000`);
   assert.ok(lightLink.initialGzip <= 24_100, `lightLink gzip ${lightLink.initialGzip} > 24100`);
   assert.ok(shadowLink.initialGzip <= 28_200, `shadowLink gzip ${shadowLink.initialGzip} > 28200`);
-  assert.ok(styleOnly.initialGzip <= 24_000, `styleOnly gzip ${styleOnly.initialGzip} > 24000`);
+  assert.ok(styleOnly.initialGzip <= 24_100, `styleOnly gzip ${styleOnly.initialGzip} > 24100`);
   assert.ok(moduleOnly.initialGzip <= 24_200, `moduleOnly gzip ${moduleOnly.initialGzip} > 24200`);
   assert.ok(islandLight.initialGzip <= 17_800, `islandLight gzip ${islandLight.initialGzip} > 17800`);
   assert.ok(islandNoCss.initialGzip <= 13_800, `islandNoCss gzip ${islandNoCss.initialGzip} > 13800`);

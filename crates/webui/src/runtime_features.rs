@@ -126,9 +126,10 @@ pub fn source_may_create_client_elements(source_dir: &Path) -> bool {
 /// Narrow a protocol-derived bitmask using bounded static inspection of authored
 /// browser scripts in `source_dir` (for example `web/` in `webui app build`).
 ///
-/// Conservatively enables [`FEATURE_CLIENT_MOUNT`] on I/O errors, oversized
-/// projects, imperative `createElement` / `defineComponentAsset` calls, router
-/// imports, or lazy/virtual imports.
+/// Conservatively enables [`FEATURE_CLIENT_MOUNT`] and [`FEATURE_FORMS`] on
+/// I/O errors or oversized projects, and enables feature bits for imperative
+/// `createElement` / `defineComponentAsset` calls, router, streaming, form, or
+/// lazy/virtual imports.
 #[must_use]
 pub fn refine_runtime_features_for_source(
     _protocol: &WebUIProtocol,
@@ -137,7 +138,7 @@ pub fn refine_runtime_features_for_source(
 ) -> u32 {
     let mut mask = features;
     let Some(summary) = scan_source_scripts(source_dir) else {
-        return mask | FEATURE_CLIENT_MOUNT;
+        return mask | FEATURE_CLIENT_MOUNT | FEATURE_FORMS;
     };
 
     if summary.has_streaming_import {
@@ -390,6 +391,14 @@ mod tests {
             derive_runtime_features(&protocol, &[], false),
             FEATURE_FORMS
         );
+    }
+
+    #[test]
+    fn source_refinement_retains_forms_when_source_scan_cannot_complete() {
+        let protocol = WebUIProtocol::default();
+        let missing = Path::new("definitely-missing-source-dir-for-runtime-features-test");
+        let refined = refine_runtime_features_for_source(&protocol, 0, missing);
+        assert_eq!(refined, FEATURE_CLIENT_MOUNT | FEATURE_FORMS);
     }
 
     #[test]

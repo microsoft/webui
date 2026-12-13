@@ -54,6 +54,54 @@ interface ReplayTrail {
 
 const interactionReplays = new WeakMap<Event, ReplayTrail>();
 
+interface PendingInteractionEdit {
+  readonly target: EventTarget;
+  readonly type: string;
+  event: Event;
+  trail: ReplayTrail;
+  pending: number;
+  ok: boolean;
+}
+
+const pendingInteractionEdits: PendingInteractionEdit[] = [];
+let drainingInteractionEdits = false;
+
+function drainInteractionEdits(): void {
+  drainingInteractionEdits = false;
+  try {
+    for (let i = 0; i < pendingInteractionEdits.length; ) {
+      const item = pendingInteractionEdits[i];
+      if (item.pending > 0) {
+        i++;
+        continue;
+      }
+      pendingInteractionEdits.splice(i, 1);
+      if (item.ok) {
+        interactionReplays.set(item.event, item.trail);
+        item.target.dispatchEvent(item.event);
+      }
+    }
+  } finally {
+    if (!drainingInteractionEdits && pendingInteractionEdits.some((x) => x.pending === 0)) {
+      drainingInteractionEdits = true;
+      queueMicrotask(drainInteractionEdits);
+    }
+  }
+}
+
+function cloneEditEvent(event: Event, target: EventTarget): Event {
+  const type = event.type;
+  const ownerDocument = 'ownerDocument' in target
+    ? (target as EventTarget & { readonly ownerDocument?: Document | null }).ownerDocument
+    : undefined;
+  const view = ownerDocument?.defaultView as (Window & { readonly InputEvent?: typeof InputEvent }) | null | undefined;
+  const InputEventConstructor = view?.InputEvent
+    ?? (typeof InputEvent === 'function' ? InputEvent : undefined);
+  return InputEventConstructor && event instanceof InputEventConstructor
+    ? new InputEventConstructor(type, event)
+    : new Event(type, event);
+}
+
 /** Return whether an event was replayed by an interaction hydration boundary. */
 export function isInteractionReplay(event: Event): boolean {
   return interactionReplays.has(event);
@@ -75,7 +123,6 @@ export function installInteractionHydration(
   let loading: Promise<void> | undefined;
   let listening = true;
   let disposed = false;
-  let queuedEdits: Map<EventTarget, number> | undefined;
   let shadowChangeRoots: Set<EventTarget> | undefined;
   const disposal: DisposalSlot = {};
   const dispose = createDisposer(disposal);
@@ -152,19 +199,38 @@ export function installInteractionHydration(
     watchEventShadow(event);
     const target = event.composedPath()[0] ?? event.target;
     const type = event.type;
-    const bit = type === 'input' ? 1 : 2;
-    if (target && !((queuedEdits?.get(target) ?? 0) & bit)) {
-      (queuedEdits ??= new Map()).set(target, (queuedEdits.get(target) ?? 0) | bit);
-      const replayEvent = new Event(type, { bubbles: true, composed: bit === 1 });
-      interactionReplays.set(replayEvent, {
-        boundary: root,
-        previous: interactionReplays.get(event),
-      });
-      const clear = (): void => { queuedEdits?.delete(target); };
-      void ensureLoaded().then(() => {
-        clear();
-        if (!disposed) target.dispatchEvent(replayEvent);
-      }, clear);
+    if (target) {
+      const replayEvent = cloneEditEvent(event, target);
+      const idx = pendingInteractionEdits.findIndex(
+        (x) => x.target === target && x.type === type,
+      );
+      let item: PendingInteractionEdit;
+      if (idx >= 0) {
+        item = pendingInteractionEdits.splice(idx, 1)[0];
+        item.event = replayEvent;
+        if (!trailContains(item.trail, root)) {
+          item.trail = { boundary: root, previous: item.trail };
+        }
+      } else {
+        item = {
+          target,
+          type,
+          event: replayEvent,
+          trail: { boundary: root, previous: interactionReplays.get(event) },
+          pending: 0,
+          ok: false,
+        };
+      }
+      item.pending++;
+      pendingInteractionEdits.push(item);
+      const finish = (ok: boolean): void => {
+        if (ok && !disposed) item.ok = true;
+        if (--item.pending === 0 && !drainingInteractionEdits) {
+          drainingInteractionEdits = true;
+          queueMicrotask(drainInteractionEdits);
+        }
+      };
+      void ensureLoaded().then(() => finish(true), () => finish(false));
       return;
     }
     void ensureLoaded().catch(() => {});
@@ -289,13 +355,16 @@ function cloneClick(
   return replayEvent;
 }
 
-function hasTraversed(event: Event, boundary: Element): boolean {
-  let trail = interactionReplays.get(event);
+function trailContains(trail: ReplayTrail | undefined, boundary: Element): boolean {
   while (trail) {
     if (trail.boundary === boundary) return true;
     trail = trail.previous;
   }
   return false;
+}
+
+function hasTraversed(event: Event, boundary: Element): boolean {
+  return trailContains(interactionReplays.get(event), boundary);
 }
 
 function reportFailure(

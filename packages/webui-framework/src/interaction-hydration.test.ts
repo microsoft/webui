@@ -417,3 +417,83 @@ test('captures and replays non-composed change from open shadowRoot and cleans u
   assert.deepEqual(changes, [true]);
   assert.equal(shadowListeners, 0, 'shadowRoot change listener removed after load completes');
 });
+
+test('replays edits in last-edit order, preserves InputEvent payload, and deduplicates nested boundaries', async () => {
+  class FakeInputEvent extends Event {
+    readonly data: string | null;
+    readonly inputType: string;
+    readonly isComposing: boolean;
+
+    constructor(
+      type: string,
+      init: EventInit & { data?: string | null; inputType?: string; isComposing?: boolean } = {},
+    ) {
+      super(type, init);
+      this.data = init.data ?? null;
+      this.inputType = init.inputType ?? '';
+      this.isComposing = init.isComposing ?? false;
+    }
+  }
+
+  const outer = new FakeElement();
+  const inner = new FakeElement();
+  const inputA = Object.assign(new FakeElement(), {
+    ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+  });
+  const inputB = Object.assign(new FakeElement(), {
+    ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+  });
+
+  let releaseOuter!: () => void;
+  let releaseInner!: () => void;
+  const gateOuter = new Promise<void>((r) => { releaseOuter = r; });
+  const gateInner = new Promise<void>((r) => { releaseInner = r; });
+  let outerLoads = 0;
+  let innerLoads = 0;
+  const log: Array<{ target: string; data: string | null; inputType: string; isComposing: boolean; replayed: boolean }> = [];
+
+  install(outer, async () => {
+    outerLoads++;
+    await gateOuter;
+  });
+  install(inner, async () => {
+    innerLoads++;
+    await gateInner;
+    inputA.addEventListener('input', (e) => {
+      const ie = e as FakeInputEvent;
+      log.push({ target: 'A', data: ie.data, inputType: ie.inputType, isComposing: ie.isComposing, replayed: isInteractionReplay(e) });
+    });
+    inputB.addEventListener('input', (e) => {
+      const ie = e as FakeInputEvent;
+      log.push({ target: 'B', data: ie.data, inputType: ie.inputType, isComposing: ie.isComposing, replayed: isInteractionReplay(e) });
+    });
+  });
+
+  // Simulate nested capture: same native event passes through outer then inner without being cancelled.
+  const dispatchNested = (target: FakeElement, data: string, inputType: string, isComposing = false): void => {
+    const ev = new FakeInputEvent('input', { bubbles: true, cancelable: true, composed: true, data, inputType, isComposing });
+    Object.defineProperty(ev, 'composedPath', { value: () => [target, inner, outer] });
+    outer.dispatchEvent(ev);
+    inner.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, false);
+  };
+
+  dispatchNested(inputA, 'x', 'insertText');
+  dispatchNested(inputB, 'y', 'insertText');
+  dispatchNested(inputA, 'z', 'insertCompositionText', true);
+
+  releaseOuter();
+  await settle();
+  assert.equal(log.length, 0, 'must wait until both outer and inner boundaries finish loading');
+
+  releaseInner();
+  await settle();
+  await settle();
+
+  assert.equal(outerLoads, 1);
+  assert.equal(innerLoads, 1);
+  assert.deepEqual(log, [
+    { target: 'B', data: 'y', inputType: 'insertText', isComposing: false, replayed: true },
+    { target: 'A', data: 'z', inputType: 'insertCompositionText', isComposing: true, replayed: true },
+  ]);
+});

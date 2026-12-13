@@ -595,3 +595,111 @@ test('installIslandDelegation keeps a single shadowRoot change listener until ov
     else Reflect.deleteProperty(globalThis, 'customElements');
   }
 });
+
+test('installIslandDelegation replays edits in last-edit order, deduplicates overlapping delegators, and preserves InputEvent payload', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  class FakeInputEvent extends Event {
+    readonly data: string | null;
+    readonly inputType: string;
+    readonly isComposing: boolean;
+
+    constructor(
+      type: string,
+      init: EventInit & { data?: string | null; inputType?: string; isComposing?: boolean } = {},
+    ) {
+      super(type, init);
+      this.data = init.data ?? null;
+      this.inputType = init.inputType ?? '';
+      this.isComposing = init.isComposing ?? false;
+    }
+  }
+
+  try {
+    const doc = new FakeNode('#document');
+    const island = new FakeNode('synced-inputs');
+    const inputA = Object.assign(new FakeNode('input'), {
+      ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+    });
+    const inputB = Object.assign(new FakeNode('input'), {
+      ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+    });
+
+    let release1!: () => void;
+    let release2!: () => void;
+    const gate1 = new Promise<void>((r) => { release1 = r; });
+    const gate2 = new Promise<void>((r) => { release2 = r; });
+    let loads1 = 0;
+    let loads2 = 0;
+    const log: Array<{ target: string; data: string | null; inputType: string; isComposing: boolean; replayed: boolean }> = [];
+
+    const attach = (): void => {
+      if (defined.has('synced-inputs')) return;
+      defined.set('synced-inputs', class {} as unknown as CustomElementConstructor);
+      inputA.addEventListener('input', (e) => {
+        const ie = e as FakeInputEvent;
+        log.push({ target: 'A', data: ie.data, inputType: ie.inputType, isComposing: ie.isComposing, replayed: isIslandReplay(e) });
+      });
+      inputB.addEventListener('input', (e) => {
+        const ie = e as FakeInputEvent;
+        log.push({ target: 'B', data: ie.data, inputType: ie.inputType, isComposing: ie.isComposing, replayed: isIslandReplay(e) });
+      });
+    };
+
+    // Two overlapping delegators on the same root watching the same island tag.
+    const h1 = installIslandDelegation(
+      { 'synced-inputs': async () => { loads1++; await gate1; attach(); } },
+      { root: doc as unknown as Document },
+    );
+    const h2 = installIslandDelegation(
+      { 'synced-inputs': async () => { loads2++; await gate2; attach(); } },
+      { root: doc as unknown as Document },
+    );
+
+    const fire = (target: FakeNode, data: string, inputType: string, isComposing = false): void => {
+      const ev = new FakeInputEvent('input', { bubbles: true, composed: true, data, inputType, isComposing });
+      Object.defineProperty(ev, 'composedPath', { value: () => [target, island, doc] });
+      doc.dispatchEvent(ev);
+    };
+
+    // Sequence A -> B -> A must replay as B then A (last-edit order), once each despite 2 delegators.
+    fire(inputA, '1', 'insertText');
+    fire(inputB, '2', 'insertText');
+    fire(inputA, '3', 'insertCompositionText', true);
+
+    release1();
+    await settle();
+    assert.equal(log.length, 0, 'waits until both overlapping delegators finish loading');
+
+    release2();
+    await settle();
+    await settle();
+
+    assert.equal(loads1, 1);
+    assert.equal(loads2, 1);
+    assert.deepEqual(log, [
+      { target: 'B', data: '2', inputType: 'insertText', isComposing: false, replayed: true },
+      { target: 'A', data: '3', inputType: 'insertCompositionText', isComposing: true, replayed: true },
+    ]);
+
+    h1.dispose();
+    h2.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});
