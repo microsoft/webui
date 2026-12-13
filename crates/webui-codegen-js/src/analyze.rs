@@ -289,6 +289,7 @@ impl<'a> AnalyzedProtocol<'a> {
 }
 
 fn validate_protocol(protocol: &WebUIProtocol) -> Result<(), CodegenError> {
+    validate_supported_features(protocol)?;
     for (tag, component) in &protocol.components {
         if !component.template_json.is_empty() {
             serde_json::from_str::<serde_json::Value>(&component.template_json).map_err(|err| {
@@ -374,6 +375,33 @@ fn validate_protocol(protocol: &WebUIProtocol) -> Result<(), CodegenError> {
         }
     }
 
+    Ok(())
+}
+
+fn validate_supported_features(protocol: &WebUIProtocol) -> Result<(), CodegenError> {
+    for list in protocol.fragments.values() {
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::IfCond(if_cond)) if if_cond.lazy => {
+                    return Err(CodegenError::UnsupportedFeature(format!(
+                        "lazy conditional `<if lazy>` (fragment `{}`) is not yet supported by the \
+                         AOT JS SSR backend; use the native `webui-handler` / `@microsoft/webui` \
+                         runtime for protocols with lazy regions",
+                        if_cond.fragment_id
+                    )));
+                }
+                Some(Fragment::ForLoop(for_loop)) if for_loop.virtual_config.is_some() => {
+                    return Err(CodegenError::UnsupportedFeature(format!(
+                        "virtualized `<for>` repeat (fragment `{}`) is not yet supported by the \
+                         AOT JS SSR backend; use the native `webui-handler` / `@microsoft/webui` \
+                         runtime for protocols with virtual repeats",
+                        for_loop.fragment_id
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(())
 }
 

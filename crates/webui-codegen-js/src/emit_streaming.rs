@@ -7,6 +7,7 @@
 //! fragment records while delegating boundary-free subtrees straight to the
 //! fast non-generator AOT render functions (`_fN`).
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use webui_protocol::{
@@ -18,18 +19,28 @@ use webui_protocol::{
 use crate::analyze::{
     component_prop_name, fragment_list_has_routes, structural_signal_value, AnalyzedProtocol,
 };
+use crate::emit_render::{build_dynamic_loop_arg, MAX_INLINE_DEPTH};
 use crate::expr::{emit_condition_expr, emit_resolve_expr, LexicalScope};
 use crate::js_str::{html_escape, push_js_string};
 use crate::CodegenError;
+
+/// Shared mutable state while emitting a streaming generator function.
+struct StreamGen<'a, 'b> {
+    out: &'b mut String,
+    analyzed: &'b AnalyzedProtocol<'a>,
+    needed: &'b mut BTreeSet<&'a str>,
+    temp_id: usize,
+}
 
 /// Emit the streaming runtime, per-fragment generators, and public `streamResponse`.
 ///
 /// Protocols without any `<boundary>` declarations emit a compact 0-boundary
 /// `streamResponse` wrapper (~30 lines) instead of the full continuation/span
 /// engine, cutting generated ESM bundle size significantly.
-pub(crate) fn emit_streaming(
+pub(crate) fn emit_streaming<'a>(
     out: &mut String,
-    analyzed: &AnalyzedProtocol<'_>,
+    analyzed: &AnalyzedProtocol<'a>,
+    needed: &mut BTreeSet<&'a str>,
 ) -> Result<(), CodegenError> {
     if !analyzed.flags.has_boundaries {
         emit_zero_boundary_streaming(out);
@@ -55,7 +66,7 @@ pub(crate) fn emit_streaming(
             || fragment_list_has_routes(&list.fragments)
             || has_outlet(&list.fragments);
         if needs_gen {
-            emit_streaming_generator(out, analyzed, frag_id, slot, &list.fragments)?;
+            emit_streaming_generator(out, analyzed, frag_id, slot, needed)?;
             streamed_slots.push((frag_id, slot));
         }
     }
@@ -421,13 +432,17 @@ function _strEmitTerminal(ctx) {
     );
 }
 
-fn emit_streaming_generator(
+fn emit_streaming_generator<'a>(
     out: &mut String,
-    analyzed: &AnalyzedProtocol<'_>,
-    frag_id: &str,
+    analyzed: &AnalyzedProtocol<'a>,
+    frag_id: &'a str,
     slot: usize,
-    fragments: &[WebUIFragment],
+    needed: &mut BTreeSet<&'a str>,
 ) -> Result<(), CodegenError> {
+    let Some(list) = analyzed.protocol.fragments.get(frag_id) else {
+        return Ok(());
+    };
+    let fragments = list.fragments.as_slice();
     let is_component = analyzed.components.contains_key(frag_id);
     let is_entry = frag_id == analyzed.default_entry;
     let has_routes = fragment_list_has_routes(fragments);
@@ -451,44 +466,49 @@ fn emit_streaming_generator(
         out.push_str("].r, ctx.reqPath, ctx.routeBase);\n");
     }
 
-    let mut temp_id = 0usize;
+    let mut g = StreamGen {
+        out,
+        analyzed,
+        needed,
+        temp_id: 0,
+    };
     let mut route_counter = 0usize;
 
     for item in fragments {
         match item.fragment.as_ref() {
             Some(Fragment::Raw(raw)) => {
-                out.push_str("  _strWrite(ctx, ");
-                push_js_string(out, &raw.value);
-                out.push_str(");\n");
+                g.out.push_str("  _strWrite(ctx, ");
+                push_js_string(g.out, &raw.value);
+                g.out.push_str(");\n");
             }
             Some(Fragment::Signal(sig)) => {
-                emit_streaming_signal(out, analyzed, sig, &scope, &mut temp_id);
+                emit_streaming_signal(g.out, g.analyzed, sig, &scope, &mut g.temp_id);
             }
             Some(Fragment::Attribute(attr)) => {
-                emit_streaming_attribute(out, analyzed, attr, &scope, &mut temp_id)?;
+                emit_streaming_attribute(g.out, g.analyzed, attr, &scope, &mut g.temp_id)?;
             }
             Some(Fragment::Component(comp)) => {
-                emit_streaming_component(out, analyzed, comp, &mut temp_id)?;
+                emit_streaming_component(g.out, g.analyzed, comp, &mut g.temp_id)?;
             }
             Some(Fragment::IfCond(if_cond)) => {
-                emit_streaming_if(out, analyzed, if_cond, &scope, &mut temp_id)?;
+                emit_streaming_if(&mut g, if_cond, &scope)?;
             }
             Some(Fragment::ForLoop(for_loop)) => {
-                emit_streaming_for(out, analyzed, for_loop, &scope, &mut temp_id)?;
+                emit_streaming_for(&mut g, for_loop, &scope)?;
             }
             Some(Fragment::Boundary(boundary)) => {
-                emit_streaming_boundary(out, boundary, &scope, &mut temp_id)?;
+                emit_streaming_boundary(g.out, boundary, &scope, &mut g.temp_id)?;
             }
             Some(Fragment::Route(_)) => {
                 let ri = route_counter;
                 route_counter += 1;
-                out.push_str("  yield* _strRenderRoute(ctx, _FGRAPH[");
-                push_js_string(out, frag_id);
-                let _ = writeln!(out, "].r[{ri}], _br); s = ctx.s; _so = ctx._so;");
+                g.out.push_str("  yield* _strRenderRoute(ctx, _FGRAPH[");
+                push_js_string(g.out, frag_id);
+                let _ = writeln!(g.out, "].r[{ri}], _br); s = ctx.s; _so = ctx._so;");
             }
             Some(Fragment::Outlet(outlet)) => {
                 let _ = writeln!(
-                    out,
+                    g.out,
                     "  yield* _strRenderOutlet(ctx, {}); s = ctx.s; _so = ctx._so;",
                     outlet.streaming_style_source
                 );
@@ -497,7 +517,7 @@ fn emit_streaming_generator(
         }
     }
 
-    out.push_str("}\n");
+    g.out.push_str("}\n");
     Ok(())
 }
 
@@ -806,13 +826,12 @@ fn emit_streaming_component(
     Ok(())
 }
 
-fn emit_streaming_if(
-    out: &mut String,
-    analyzed: &AnalyzedProtocol<'_>,
-    if_cond: &WebUIFragmentIf,
-    scope: &LexicalScope<'_>,
-    _temp_id: &mut usize,
+fn emit_streaming_if<'a>(
+    g: &mut StreamGen<'a, '_>,
+    if_cond: &'a WebUIFragmentIf,
+    scope: &LexicalScope<'a>,
 ) -> Result<(), CodegenError> {
+    let analyzed = g.analyzed;
     let cond = if_cond.condition.as_ref().ok_or_else(|| {
         CodegenError::InvalidProtocol(format!(
             "if fragment `{}` missing condition",
@@ -829,15 +848,16 @@ fn emit_streaming_if(
         })?;
 
     if analyzed.hydration {
-        out.push_str("  _strWrite(ctx, \"<!--wc-->\");\n");
+        g.out.push_str("  _strWrite(ctx, \"<!--wc-->\");\n");
     }
-    let _ = writeln!(out, "  if ({cond_expr}) {{");
+    let _ = writeln!(g.out, "  if ({cond_expr}) {{");
     if if_cond.lazy {
-        out.push_str("    _strRecordTag(ctx.str, ");
-        push_js_string(out, &if_cond.fragment_id);
-        out.push_str(");\n    _strWrite(ctx, _emitStyleClosure(ctx, ");
-        push_js_string(out, &if_cond.fragment_id);
-        out.push_str(", 2));\n");
+        g.out.push_str("    _strRecordTag(ctx.str, ");
+        push_js_string(g.out, &if_cond.fragment_id);
+        g.out
+            .push_str(");\n    _strWrite(ctx, _emitStyleClosure(ctx, ");
+        push_js_string(g.out, &if_cond.fragment_id);
+        g.out.push_str(", 2));\n");
     }
     if target_list.contains_boundary {
         let slot = analyzed
@@ -850,7 +870,7 @@ fn emit_streaming_if(
         let loc_arg = if scope.has_locals { "loc" } else { "null" };
         let lp_arg = scope.dynamic_loop_var.unwrap_or("null");
         let _ = writeln!(
-            out,
+            g.out,
             "    yield* _sf{slot}(ctx, {loc_arg}, {lp_arg}); s = ctx.s; _so = ctx._so;"
         );
     } else if analyzed
@@ -859,10 +879,10 @@ fn emit_streaming_if(
     {
         // Inline non-boundary sub-fragment inside streaming generator.
         let inner_slot_body =
-            emit_inline_streaming_non_boundary(analyzed, &target_list.fragments, scope)?;
-        out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
-        out.push_str(&inner_slot_body);
-        out.push_str("    });\n");
+            emit_inline_streaming_non_boundary(analyzed, &target_list.fragments, scope, g.needed)?;
+        g.out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
+        g.out.push_str(&inner_slot_body);
+        g.out.push_str("    });\n");
     } else {
         let slot = analyzed
             .fragment_slots
@@ -871,27 +891,27 @@ fn emit_streaming_if(
             .ok_or_else(|| {
                 CodegenError::InvalidProtocol(format!("missing slot `{}`", if_cond.fragment_id))
             })?;
+        g.needed.insert(if_cond.fragment_id.as_str());
         let loc_arg = if scope.has_locals { "loc" } else { "null" };
         let lp_arg = scope.dynamic_loop_var.unwrap_or("null");
         let _ = writeln!(
-            out,
-            "    _strRunBoundaryFree(ctx, () => {{ ctx.out += _f{slot}(ctx, s, _so, {loc_arg}, {lp_arg}); }});"
+            g.out,
+            "    _strRunBoundaryFree(ctx, () => {{ _strWrite(ctx, _f{slot}(ctx, s, _so, {loc_arg}, {lp_arg})); }});"
         );
     }
-    out.push_str("  }\n");
+    g.out.push_str("  }\n");
     if analyzed.hydration {
-        out.push_str("  _strWrite(ctx, \"<!--/wc-->\");\n");
+        g.out.push_str("  _strWrite(ctx, \"<!--/wc-->\");\n");
     }
     Ok(())
 }
 
-fn emit_streaming_for(
-    out: &mut String,
-    analyzed: &AnalyzedProtocol<'_>,
-    for_loop: &WebUIFragmentFor,
-    scope: &LexicalScope<'_>,
-    temp_id: &mut usize,
+fn emit_streaming_for<'a>(
+    g: &mut StreamGen<'a, '_>,
+    for_loop: &'a WebUIFragmentFor,
+    scope: &LexicalScope<'a>,
 ) -> Result<(), CodegenError> {
+    let analyzed = g.analyzed;
     let collection_expr = emit_resolve_expr(&for_loop.collection, scope);
     let target_list = analyzed
         .protocol
@@ -900,24 +920,24 @@ fn emit_streaming_for(
         .ok_or_else(|| {
             CodegenError::InvalidProtocol(format!("missing for target `{}`", for_loop.fragment_id))
         })?;
-    let arr_var = format!("_sa{}", *temp_id);
-    let idx_var = format!("_si{}", *temp_id);
-    let val_var = format!("_sl{}", *temp_id);
-    *temp_id += 1;
+    let arr_var = format!("_sa{}", g.temp_id);
+    let idx_var = format!("_si{}", g.temp_id);
+    let val_var = format!("_sl{}", g.temp_id);
+    g.temp_id += 1;
 
     if analyzed.hydration {
-        out.push_str("  _strWrite(ctx, \"<!--wr-->\");\n");
+        g.out.push_str("  _strWrite(ctx, \"<!--wr-->\");\n");
     }
-    out.push_str(&format!("  const {arr_var} = _arr({collection_expr}, "));
-    push_js_string(out, &for_loop.collection);
-    out.push_str(");\n");
+    let _ = write!(g.out, "  const {arr_var} = _arr({collection_expr}, ");
+    push_js_string(g.out, &for_loop.collection);
+    g.out.push_str(");\n");
     let _ = writeln!(
-        out,
+        g.out,
         "  if ({arr_var} !== null) {{ ctx.str.openRepeats++; try {{ for (let {idx_var} = 0; {idx_var} < {arr_var}.length; {idx_var}++) {{"
     );
-    let _ = writeln!(out, "    const {val_var} = {arr_var}[{idx_var}];");
+    let _ = writeln!(g.out, "    const {val_var} = {arr_var}[{idx_var}];");
     if analyzed.hydration {
-        out.push_str("    _strWrite(ctx, \"<!--wi-->\");\n");
+        g.out.push_str("    _strWrite(ctx, \"<!--wi-->\");\n");
     }
     let loc_arg = if scope.has_locals { "loc" } else { "null" };
     let lp_outer = scope.dynamic_loop_var.unwrap_or("null");
@@ -931,18 +951,22 @@ fn emit_streaming_for(
         .contains(for_loop.fragment_id.as_str())
     {
         let mut inner_scope = scope.clone();
-        let obj_var = format!("_slo{}", *temp_id);
-        *temp_id += 1;
+        let obj_var = format!("_slo{}", g.temp_id);
+        g.temp_id += 1;
         let _ = writeln!(
-            out,
+            g.out,
             "    const {obj_var} = {val_var} !== null && typeof {val_var} === \"object\" && !Array.isArray({val_var});"
         );
         inner_scope.push_loop(&for_loop.item, val_var, obj_var);
-        let body =
-            emit_inline_streaming_non_boundary(analyzed, &target_list.fragments, &inner_scope)?;
-        out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
-        out.push_str(&body);
-        out.push_str("    });\n");
+        let body = emit_inline_streaming_non_boundary(
+            analyzed,
+            &target_list.fragments,
+            &inner_scope,
+            g.needed,
+        )?;
+        g.out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
+        g.out.push_str(&body);
+        g.out.push_str("    });\n");
     } else {
         let slot = analyzed
             .fragment_slots
@@ -951,33 +975,38 @@ fn emit_streaming_for(
             .ok_or_else(|| {
                 CodegenError::InvalidProtocol(format!("missing slot `{}`", for_loop.fragment_id))
             })?;
-        out.push_str("    _strRunBoundaryFree(ctx, () => { ctx.out += _f");
-        let _ = write!(out, "{slot}(ctx, s, _so, {loc_arg}, {{n:");
-        push_js_string(out, &for_loop.item);
-        let _ = writeln!(out, ",v:{val_var},p:{lp_outer}}}); }});");
+        g.needed.insert(for_loop.fragment_id.as_str());
+        g.out
+            .push_str("    _strRunBoundaryFree(ctx, () => { _strWrite(ctx, _f");
+        let _ = write!(g.out, "{slot}(ctx, s, _so, {loc_arg}, {{n:");
+        push_js_string(g.out, &for_loop.item);
+        let _ = writeln!(g.out, ",v:{val_var},p:{lp_outer}}})); }});");
     }
-    out.push_str("  } } finally { ctx.str.openRepeats--; } }\n");
+    g.out
+        .push_str("  } } finally { ctx.str.openRepeats--; } }\n");
     if analyzed.hydration {
-        out.push_str("  _strWrite(ctx, \"<!--/wr-->\");\n");
+        g.out.push_str("  _strWrite(ctx, \"<!--/wr-->\");\n");
     }
     Ok(())
 }
 
 /// Emit an inline non-boundary fragment body inside a streaming generator
-/// iteratively (handles arbitrary nested inlined `<if>`/`<for>` without recursion).
-fn emit_inline_streaming_non_boundary(
-    analyzed: &AnalyzedProtocol<'_>,
-    fragments: &[WebUIFragment],
-    scope: &LexicalScope<'_>,
+/// iteratively (handles arbitrary nested inlined `<if>`/`<for>` without recursion,
+/// stopping inlining at cyclic, shared, or depth-capped edges).
+fn emit_inline_streaming_non_boundary<'a>(
+    analyzed: &AnalyzedProtocol<'a>,
+    fragments: &'a [WebUIFragment],
+    scope: &LexicalScope<'a>,
+    needed: &mut BTreeSet<&'a str>,
 ) -> Result<String, CodegenError> {
     let mut buf = String::new();
     let mut temp_id = 1000usize;
     enum Step<'a> {
-        Slice(&'a [WebUIFragment], usize, LexicalScope<'a>),
+        Slice(&'a [WebUIFragment], usize, LexicalScope<'a>, usize),
         CloseIf,
         CloseFor,
     }
-    let mut stack = vec![Step::Slice(fragments, 0, scope.clone())];
+    let mut stack = vec![Step::Slice(fragments, 0, scope.clone(), 1)];
     while let Some(step) = stack.pop() {
         match step {
             Step::CloseIf => {
@@ -992,7 +1021,7 @@ fn emit_inline_streaming_non_boundary(
                     buf.push_str("    _strWrite(ctx, \"<!--/wr-->\");\n");
                 }
             }
-            Step::Slice(frags, idx, cur_scope) => {
+            Step::Slice(frags, idx, cur_scope, depth) => {
                 let mut i = idx;
                 while i < frags.len() {
                     match frags[i].fragment.as_ref() {
@@ -1029,12 +1058,36 @@ fn emit_inline_streaming_non_boundary(
                                 buf.push_str("      _strWrite(ctx, \"<!--wc-->\");\n");
                             }
                             let _ = writeln!(buf, "      if ({ce}) {{");
-                            if let Some(body) = analyzed.protocol.fragments.get(&ic.fragment_id) {
-                                stack.push(Step::Slice(frags, i + 1, cur_scope.clone()));
+                            let inline_body = if depth < MAX_INLINE_DEPTH
+                                && analyzed.inline_fragments.contains(ic.fragment_id.as_str())
+                            {
+                                analyzed.protocol.fragments.get(&ic.fragment_id)
+                            } else {
+                                None
+                            };
+                            if let Some(body) = inline_body {
+                                stack.push(Step::Slice(frags, i + 1, cur_scope.clone(), depth));
                                 stack.push(Step::CloseIf);
-                                stack.push(Step::Slice(&body.fragments, 0, cur_scope));
+                                stack.push(Step::Slice(&body.fragments, 0, cur_scope, depth + 1));
                                 break;
                             }
+                            let slot = analyzed
+                                .fragment_slots
+                                .get(ic.fragment_id.as_str())
+                                .copied()
+                                .ok_or_else(|| {
+                                    CodegenError::InvalidProtocol(format!(
+                                        "missing if target `{}`",
+                                        ic.fragment_id
+                                    ))
+                                })?;
+                            needed.insert(ic.fragment_id.as_str());
+                            let loc_arg = if cur_scope.has_locals { "loc" } else { "null" };
+                            let lp_arg = build_dynamic_loop_arg(&cur_scope);
+                            let _ = writeln!(
+                                buf,
+                                "        _strWrite(ctx, _f{slot}(ctx, s, _so, {loc_arg}, {lp_arg}));"
+                            );
                             buf.push_str("      }\n");
                             if analyzed.hydration {
                                 buf.push_str("      _strWrite(ctx, \"<!--/wc-->\");\n");
@@ -1057,21 +1110,48 @@ fn emit_inline_streaming_non_boundary(
                                 buf,
                                 ");\n      if ({av} !== null) for (let {iv} = 0; {iv} < {av}.length; {iv}++) {{"
                             );
-                            let _ = writeln!(
-                                buf,
-                                "        const {vv} = {av}[{iv}], {ov} = {vv} !== null && typeof {vv} === \"object\" && !Array.isArray({vv});"
-                            );
+                            let _ = writeln!(buf, "        const {vv} = {av}[{iv}];");
                             if analyzed.hydration {
                                 buf.push_str("        _strWrite(ctx, \"<!--wi-->\");\n");
                             }
-                            if let Some(body) = analyzed.protocol.fragments.get(&fl.fragment_id) {
+                            let inline_body = if depth < MAX_INLINE_DEPTH
+                                && analyzed.inline_fragments.contains(fl.fragment_id.as_str())
+                            {
+                                analyzed.protocol.fragments.get(&fl.fragment_id)
+                            } else {
+                                None
+                            };
+                            if let Some(body) = inline_body {
+                                let _ = writeln!(
+                                    buf,
+                                    "        const {ov} = {vv} !== null && typeof {vv} === \"object\" && !Array.isArray({vv});"
+                                );
                                 let mut next_scope = cur_scope.clone();
                                 next_scope.push_loop(&fl.item, vv, ov);
-                                stack.push(Step::Slice(frags, i + 1, cur_scope));
+                                stack.push(Step::Slice(frags, i + 1, cur_scope, depth));
                                 stack.push(Step::CloseFor);
-                                stack.push(Step::Slice(&body.fragments, 0, next_scope));
+                                stack.push(Step::Slice(&body.fragments, 0, next_scope, depth + 1));
                                 break;
                             }
+                            let slot = analyzed
+                                .fragment_slots
+                                .get(fl.fragment_id.as_str())
+                                .copied()
+                                .ok_or_else(|| {
+                                    CodegenError::InvalidProtocol(format!(
+                                        "missing for target `{}`",
+                                        fl.fragment_id
+                                    ))
+                                })?;
+                            needed.insert(fl.fragment_id.as_str());
+                            let loc_arg = if cur_scope.has_locals { "loc" } else { "null" };
+                            let lp_outer = build_dynamic_loop_arg(&cur_scope);
+                            let _ = write!(
+                                buf,
+                                "        _strWrite(ctx, _f{slot}(ctx, s, _so, {loc_arg}, {{n:"
+                            );
+                            push_js_string(&mut buf, &fl.item);
+                            let _ = writeln!(buf, ",v:{vv},p:{lp_outer}}}));");
                             buf.push_str("      }\n");
                             if analyzed.hydration {
                                 buf.push_str("      _strWrite(ctx, \"<!--/wr-->\");\n");
@@ -1346,24 +1426,87 @@ function* _strRenderOutlet(ctx) {
     } else {
         "false"
     };
-    let eq_check = if analyzed.flags.has_predicates {
-        "_eq(cur[k], nv)"
-    } else {
-        "cur[k] === nv"
-    };
-
     out.push_str(&format!(
-        r#"function _overlayState(cur, next) {{
-  if (!_isObj(next)) return {{ state: next, changed: true }};
-  if (!_isObj(cur)) return {{ state: Object.assign({{}}, next), changed: true }};
+        r#"function _cloneJson(root) {{
+  if (root === null || typeof root !== "object") return root;
+  const out = Array.isArray(root) ? new Array(root.length) : {{}};
+  const stack = [{{ src: root, dst: out }}];
+  while (stack.length > 0) {{
+    const frame = stack.pop(), src = frame.src, dst = frame.dst;
+    if (Array.isArray(src)) {{
+      for (let i = 0; i < src.length; i++) {{
+        const v = src[i];
+        if (v === null || typeof v !== "object") {{
+          dst[i] = v === undefined ? null : v;
+        }} else {{
+          const c = Array.isArray(v) ? new Array(v.length) : {{}};
+          dst[i] = c;
+          stack.push({{ src: v, dst: c }});
+        }}
+      }}
+    }} else {{
+      const ks = Object.keys(src);
+      for (let i = 0; i < ks.length; i++) {{
+        const k = ks[i], v = src[k];
+        if (v === undefined) continue;
+        if (v === null || typeof v !== "object") {{
+          dst[k] = v;
+        }} else {{
+          const c = Array.isArray(v) ? new Array(v.length) : {{}};
+          dst[k] = c;
+          stack.push({{ src: v, dst: c }});
+        }}
+      }}
+    }}
+  }}
+  return out;
+}}
+function _jeq(a, b) {{
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  const stack = [[a, b]];
+  while (stack.length > 0) {{
+    const pair = stack.pop(), x = pair[0], y = pair[1];
+    if (x === y) continue;
+    if (x === null || y === null || typeof x !== "object" || typeof y !== "object") return false;
+    const xa = Array.isArray(x);
+    if (xa !== Array.isArray(y)) return false;
+    if (xa) {{
+      if (x.length !== y.length) return false;
+      for (let i = 0; i < x.length; i++) {{
+        const xv = x[i] === undefined ? null : x[i];
+        const yv = y[i] === undefined ? null : y[i];
+        if (xv !== yv) stack.push([xv, yv]);
+      }}
+    }} else {{
+      const xk = Object.keys(x), yk = Object.keys(y);
+      let xc = 0, yc = 0;
+      for (let i = 0; i < yk.length; i++) if (y[yk[i]] !== undefined) yc++;
+      for (let i = 0; i < xk.length; i++) {{
+        const k = xk[i], xv = x[k];
+        if (xv === undefined) continue;
+        xc++;
+        if (!_h(y, k) || y[k] === undefined) return false;
+        if (xv !== y[k]) stack.push([xv, y[k]]);
+      }}
+      if (xc !== yc) return false;
+    }}
+  }}
+  return true;
+}}
+function _overlayState(cur, next, clone) {{
+  if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, changed: true }};
+  if (!_isObj(cur)) return {{ state: clone ? _cloneJson(next) : Object.assign({{}}, next), changed: true }};
   const keys = Object.keys(next);
   let changed = false;
   const merged = Object.assign({{}}, cur);
   for (let i = 0; i < keys.length; i++) {{
     const k = keys[i], nv = next[k];
     if (nv === undefined) continue;
-    if (!_h(cur, k) || !({eq_check})) changed = true;
-    merged[k] = nv;
+    if (!_h(cur, k) || !_jeq(cur[k], nv)) {{
+      changed = true;
+      merged[k] = clone ? _cloneJson(nv) : nv;
+    }}
   }}
   return {{ state: merged, changed }};
 }}
@@ -1457,8 +1600,9 @@ export function streamResponse(options) {{
       if (failed) throw new Error("the session is poisoned by a previous failure");
       if (started) throw new Error("the streaming response has already started");
       const parsed = _parseState(state);
-      const inj = _resolveInject(parsed);
-      ctx.s = _isObj(parsed) ? Object.assign({{}}, parsed) : parsed;
+      const owned = typeof state === "string" ? parsed : _cloneJson(parsed);
+      const inj = _resolveInject(owned);
+      ctx.s = owned;
       ctx._so = _isObj(ctx.s);
       ctx.inj = inj;
       ctx.ab = _effBase(inj);
@@ -1474,7 +1618,7 @@ export function streamResponse(options) {{
       const m = parseMode(mode);
       if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
       const parsed = _parseState(state);
-      const ov = _overlayState(ctx.s, parsed);
+      const ov = _overlayState(ctx.s, parsed, typeof state !== "string");
       ctx.s = ov.state;
       ctx._so = _isObj(ctx.s);
       const inj = _resolveInject(ctx.s);

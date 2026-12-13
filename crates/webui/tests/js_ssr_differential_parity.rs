@@ -193,13 +193,22 @@ for (const c of cases) {
   } else if (c.kind === "stream") {
     const session = mod.streamResponse(c.options);
     const steps = [];
+    const saved = Object.create(null);
     for (const op of c.ops) {
       if (op.op === "start") {
-        const s = session.start(op.state);
+        const st = op.state;
+        if (op.saveAs) saved[op.saveAs] = st;
+        const s = session.start(st);
         steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
       } else if (op.op === "resume") {
-        const s = session.resume(op.id, op.state, op.mode);
+        const st = op.state;
+        if (op.saveAs) saved[op.saveAs] = st;
+        const s = session.resume(op.id, st, op.mode);
         steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+      } else if (op.op === "mutateSaved") {
+        let cur = saved[op.target];
+        for (let i = 0; i < op.path.length - 1; i++) cur = cur[op.path[i]];
+        cur[op.path[op.path.length - 1]] = op.value;
       } else if (op.op === "resumeCurrent") {
         const s = session.resumeCurrent(op.id, op.mode);
         steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
@@ -1538,4 +1547,479 @@ fn parity_ir_negated_predicate_missing_value_and_bun_runtime() {
             &rust_html,
         );
     }
+}
+
+#[test]
+fn parity_deep_nested_ifs_exceeding_inline_depth() {
+    let mut html = String::from("<!DOCTYPE html><html><head><title>Deep</title></head><body>");
+    for _ in 0..14 {
+        html.push_str("<if condition=\"open\"><div>");
+    }
+    html.push_str("<span>{{leaf}}</span>");
+    for _ in 0..14 {
+        html.push_str("</div></if>");
+    }
+    html.push_str("</body></html>");
+
+    let files = [("index.html", html.as_str())];
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let open_state = json!({ "leaf": "depth-14-ok", "open": true });
+    let closed_state = json!({ "leaf": "hidden", "open": false });
+    let r_open = fx.rust_render(&open_state, &RenderOptions::new("index.html", "/"));
+    let r_closed = fx.rust_render(&closed_state, &RenderOptions::new("index.html", "/"));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "deep-open", "state": open_state },
+            { "kind": "render", "name": "deep-closed", "state": closed_state }
+        ]),
+    );
+    assert_html_eq(
+        "14 nested <if> open",
+        res[0]["html"].as_str().unwrap(),
+        &r_open,
+    );
+    assert_html_eq(
+        "14 nested <if> closed",
+        res[1]["html"].as_str().unwrap(),
+        &r_closed,
+    );
+}
+
+#[test]
+fn parity_streaming_boundary_with_conditional_recursive_repeat() {
+    let files = [(
+        "index.html",
+        r#"<!DOCTYPE html><html><head><title>Tree Stream</title></head><body>
+  <boundary name="tree"><if condition="showTree"><ul><for each="node in nodes" name="branch"><li>{{node.name}}<if condition="node.children"><ul><for each="node in node.children" use="branch"></for></ul></if></li></for></ul></if></boundary>
+</body></html>"#,
+    )];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let state = json!({
+        "nodes": [
+            {
+                "children": [
+                    { "children": [], "name": "Leaf-1" },
+                    { "children": [{ "children": [], "name": "Deep-2" }], "name": "Mid-1" }
+                ],
+                "name": "Root"
+            }
+        ],
+        "showTree": true
+    });
+
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess = StreamingSession::new(
+        handler_arc,
+        protocol_arc,
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("new session");
+    let s0 = rust_sess.start(&state).expect("start");
+    let b0 = s0.boundary.as_ref().expect("tree boundary");
+    let s1 = rust_sess
+        .resume_current(b0.instance_id, BoundaryMode::Final)
+        .expect("resumeCurrent");
+    let s2 = rust_sess.advance().expect("advance");
+    assert!(s2.done);
+
+    let rust_steps: Vec<String> = [s0, s1, s2]
+        .into_iter()
+        .map(|s| String::from_utf8(s.bytes).unwrap())
+        .collect();
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{
+            "kind": "stream",
+            "name": "cond-recursive-repeat",
+            "options": {},
+            "ops": [
+                { "op": "start", "state": state },
+                { "op": "resumeCurrent", "id": 0, "mode": "final" },
+                { "op": "advance" }
+            ]
+        }]),
+    );
+    let js_steps = res[0]["steps"].as_array().unwrap();
+    assert_eq!(js_steps.len(), rust_steps.len());
+    for (i, rust_chunk) in rust_steps.iter().enumerate() {
+        assert_html_eq(
+            &format!("streaming conditional recursive repeat step {i}"),
+            js_steps[i]["bytes"].as_str().unwrap(),
+            rust_chunk,
+        );
+    }
+}
+
+#[test]
+fn parity_style_variant_cache_bounded_across_many_shadow_combinations() {
+    let mut owned_files: Vec<(String, String)> = Vec::new();
+    let mut body = String::from("<!DOCTYPE html><html><head><title>Styles</title></head><body>");
+    for i in 0..7 {
+        let tag = format!("s-box-{i}");
+        body.push_str(&format!("<if condition=\"f{i}\"><{tag}></{tag}></if>"));
+        owned_files.push((
+            format!("{tag}.html"),
+            format!("<template shadowrootmode=\"open\"><div class=\"c{i}\">{i}</div></template>"),
+        ));
+        owned_files.push((
+            format!("{tag}.css"),
+            format!(".c{i} {{ z-index: {}; }}", i + 1),
+        ));
+    }
+    body.push_str("</body></html>");
+    owned_files.insert(0, ("index.html".to_owned(), body));
+    let refs: Vec<(&str, &str)> = owned_files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let fx = CompiledFixture::build(
+        &refs,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let js_src = fs::read_to_string(&fx.js_path).expect("read ssr.mjs");
+    assert!(
+        js_src.contains("stylesByBisCount < 64"),
+        "Style variant cache must enforce a fixed upper bound"
+    );
+
+    // Exercise 72 distinct Shadow style combinations (> 64 cap) in one Node module lifetime.
+    let mut cases = Vec::with_capacity(72);
+    let mut expected = Vec::with_capacity(72);
+    for mask in 0u32..72 {
+        let mut obj = serde_json::Map::new();
+        for bit in 0..7 {
+            obj.insert(format!("f{bit}"), Value::Bool(((mask >> bit) & 1) != 0));
+        }
+        let state = Value::Object(obj);
+        if !(4..63).contains(&mask) {
+            expected.push((
+                mask as usize,
+                fx.rust_render(&state, &RenderOptions::new("index.html", "/")),
+            ));
+        }
+        cases.push(json!({ "kind": "render", "name": format!("mask-{mask}"), "state": state }));
+    }
+
+    let res = run_node_cases(&fx.js_path, &Value::Array(cases));
+    for (idx, rust_html) in expected {
+        assert_html_eq(
+            &format!("bounded style cache mask-{idx}"),
+            res[idx]["html"].as_str().unwrap(),
+            &rust_html,
+        );
+    }
+}
+
+#[test]
+fn parity_streaming_owns_retained_state_across_caller_mutations() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{meta.title}}</title></head><body>
+  <boundary name="b0"><st-card></st-card></boundary>
+  <boundary name="b1"><st-card></st-card></boundary>
+  <boundary name="b2"><st-card></st-card></boundary>
+</body></html>"#,
+        ),
+        (
+            "st-card.html",
+            r#"<template shadowrootmode="open"><p>{{user.name}}:{{detail.label}}</p></template>"#,
+        ),
+        (
+            "st-card.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class StCard extends WebUIElement {
+  @observable user = { name: "" };
+  @observable detail = { label: "" };
+}
+customElements.define("st-card", StCard);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let initial = json!({
+        "detail": { "label": "Init" },
+        "meta": { "title": "Owned" },
+        "user": { "name": "Alice" }
+    });
+    let resume_patch = json!({
+        "detail": { "label": "Updated" }
+    });
+
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess = StreamingSession::new(
+        handler_arc,
+        protocol_arc,
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("new session");
+
+    let s0 = rust_sess.start(&initial).unwrap();
+    let s1 = rust_sess
+        .resume_current(
+            s0.boundary.as_ref().unwrap().instance_id,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s2 = rust_sess.advance().unwrap();
+    let s3 = rust_sess
+        .resume(
+            s2.boundary.as_ref().unwrap().instance_id,
+            &resume_patch,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s4 = rust_sess.advance().unwrap();
+    let s5 = rust_sess
+        .resume_current(
+            s4.boundary.as_ref().unwrap().instance_id,
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let s6 = rust_sess.advance().unwrap();
+    assert!(s6.done);
+
+    let rust_steps: Vec<String> = [s0, s1, s2, s3, s4, s5, s6]
+        .into_iter()
+        .map(|s| String::from_utf8(s.bytes).unwrap())
+        .collect();
+
+    // Mutate BOTH the start() state object AND the resume() patch object right after
+    // handing them to streamResponse; the session must retain owned snapshots.
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{
+            "kind": "stream",
+            "name": "owned-snapshots",
+            "options": {},
+            "ops": [
+                { "op": "start", "state": initial, "saveAs": "initObj" },
+                { "op": "mutateSaved", "target": "initObj", "path": ["user", "name"], "value": "MUTATED_USER" },
+                { "op": "mutateSaved", "target": "initObj", "path": ["detail", "label"], "value": "MUTATED_INIT" },
+                { "op": "resumeCurrent", "id": 0, "mode": "final" },
+                { "op": "advance" },
+                { "op": "resume", "id": 1, "state": resume_patch, "mode": "final", "saveAs": "patchObj" },
+                { "op": "mutateSaved", "target": "patchObj", "path": ["detail", "label"], "value": "MUTATED_PATCH" },
+                { "op": "advance" },
+                { "op": "resumeCurrent", "id": 2, "mode": "final" },
+                { "op": "advance" }
+            ]
+        }]),
+    );
+
+    let js_steps = res[0]["steps"].as_array().unwrap();
+    assert_eq!(js_steps.len(), rust_steps.len());
+    for (i, rust_chunk) in rust_steps.iter().enumerate() {
+        let js_chunk = js_steps[i]["bytes"].as_str().unwrap();
+        assert!(!js_chunk.contains("MUTATED_"));
+        assert_html_eq(
+            &format!("owned stream state step {i}"),
+            js_chunk,
+            rust_chunk,
+        );
+    }
+}
+
+#[test]
+fn parity_render_partial_supplementary_unicode_with_percent_escape() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Unicode Route</title></head><body>
+  <route path="/items/:slug" component="item-view" exact></route>
+</body></html>"#,
+        ),
+        (
+            "item-view.html",
+            r#"<template><article>{{title}}</article></template>"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let state = json!({ "title": "Rocket" });
+    let path = "/items/\u{1F680}%20launch%20%C3%A9";
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", path));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(
+            &serde_json::to_string(&state).unwrap(),
+            "index.html",
+            path,
+            "",
+        )
+        .expect("rust partial");
+    assert!(
+        rust_partial.contains("\u{1F680} launch \u{00E9}"),
+        "canonical partial should preserve literal supplementary Unicode + percent escapes: {rust_partial}"
+    );
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "unicode-route", "state": state, "options": { "requestPath": path } },
+            { "kind": "partial", "name": "unicode-partial", "state": state, "entry": "index.html", "requestPath": path, "inventory": "" }
+        ]),
+    );
+    assert_html_eq(
+        "unicode route render",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_json_parity(
+        "unicode route renderPartial",
+        res[1]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+}
+
+#[test]
+fn parity_indexed_array_hydration_reads_root_and_nested() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Indexed</title></head><body>
+  <indexed-panel></indexed-panel>
+</body></html>"#,
+        ),
+        (
+            "indexed-panel.html",
+            r#"<template shadowrootmode="open">
+  <button @click="{pickRoot(rows.0.id)}">Root</button>
+  <button @click="{pickNested(groups.1.items.0.code)}">Nested</button>
+  <button @click="{pickMerged(mixed.1.extra)}">Merged</button>
+  <ul><for each="item in mixed"><li>{{item.name}}</li></for></ul>
+</template>"#,
+        ),
+        (
+            "indexed-panel.ts",
+            r#"import { WebUIElement } from "@microsoft/webui-framework";
+export class IndexedPanel extends WebUIElement {
+  pickRoot(_id: string) {}
+  pickNested(_code: string) {}
+  pickMerged(_extra: string) {}
+}
+customElements.define("indexed-panel", IndexedPanel);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let state = json!({
+        "groups": [
+            { "items": [{ "code": "skip-0", "secret": "s0" }], "other": "drop" },
+            { "items": [{ "code": "G1-I0", "secret": "s1" }, { "code": "skip-1" }], "other": "drop" }
+        ],
+        "mixed": [
+            { "extra": "drop-m0", "name": "Zero" },
+            { "extra": "keep-m1", "name": "One", "secret": "drop-m1" },
+            { "extra": "drop-m2", "name": "Two" }
+        ],
+        "rows": [
+            { "id": "R0", "secret": "drop-r0" },
+            { "id": "R1", "secret": "drop-r1" },
+            { "id": "R2", "secret": "drop-r2" }
+        ]
+    });
+
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(
+            &serde_json::to_string(&state).unwrap(),
+            "index.html",
+            "/",
+            "",
+        )
+        .expect("rust partial");
+
+    assert!(rust_html.contains("R0"));
+    assert!(!rust_html.contains("drop-r0"));
+    assert!(!rust_html.contains("R1"));
+    assert!(rust_html.contains("G1-I0"));
+    assert!(!rust_html.contains("skip-0"));
+    assert!(rust_html.contains("keep-m1"));
+    assert!(!rust_html.contains("drop-m0"));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "indexed-render", "state": state },
+            { "kind": "partial", "name": "indexed-partial", "state": state, "entry": "index.html", "requestPath": "/", "inventory": "" }
+        ]),
+    );
+    assert_html_eq(
+        "indexed array hydration reads render",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_json_parity(
+        "indexed array hydration reads partial",
+        res[1]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
 }

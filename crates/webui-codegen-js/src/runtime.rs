@@ -646,12 +646,17 @@ function _pctDecode(seg) {
       bytes.push((hi << 4) | lo);
       i += 3;
     } else {
-      const ch = seg.charCodeAt(i);
-      if (ch < 128) { bytes.push(ch); i++; }
-      else {
-        const sub = _enc(seg[i]);
-        for (let j = 0; j < sub.length; j++) bytes.push(sub[j]);
+      const start = i;
+      let ascii = true;
+      while (i < seg.length && seg.charCodeAt(i) !== 37) {
+        if (seg.charCodeAt(i) >= 128) ascii = false;
         i++;
+      }
+      if (ascii) {
+        for (let j = start; j < i; j++) bytes.push(seg.charCodeAt(j));
+      } else {
+        const sub = _enc(seg.slice(start, i));
+        for (let j = 0; j < sub.length; j++) bytes.push(sub[j]);
       }
     }
   }
@@ -806,9 +811,16 @@ fn emit_hydration_read_helpers(out: &mut String) {
   if (keys.length === 0) return null;
   return { keys, roots, eventRoots, includeLazy };
 }
+function _isLenRead(r) {
+  return r.p.length === 1 && r.p[0].k === "length" && (r.a === 0 || r.a === 1);
+}
 function _shapeValue(val, sels, includeLazy, compactLen) {
-  const todo = [];
-  for (let i = 0; i < sels.length; i++) todo.push({ p: [], a: 2, s: sels[i] });
+  const init = new Array(sels.length);
+  for (let i = 0; i < sels.length; i++) init[i] = { p: [], a: 2, s: sels[i] };
+  return _shapeReads(val, init, includeLazy, compactLen);
+}
+function _shapeReads(val, initReads, includeLazy, compactLen) {
+  const todo = initReads.slice();
   const seen = new Set();
   let full = false, truthy = false;
   const kept = [];
@@ -850,64 +862,45 @@ function _shapeValue(val, sels, includeLazy, compactLen) {
       if (!_h(val, k)) continue;
       if (!first) out += ",";
       first = false;
-      out += JSON.stringify(k) + ":" + _shapeSub(val[k], byKey[k], includeLazy, compactLen);
+      out += JSON.stringify(k) + ":" + _shapeReads(val[k], byKey[k], includeLazy, compactLen);
     }
     if (first && truthy && Object.keys(val).length > 0) {
-      const fk = Object.keys(val)[0];
-      out += JSON.stringify(fk) + ":null";
+      out += '"":null';
     }
     return out + "}";
   }
   if (Array.isArray(val)) {
     const each = [];
-    for (let i = 0; i < kept.length; i++) if (kept[i].p.length === 0 && kept[i].a === 3) each.push(kept[i].s);
-    if (each.length > 0) {
-      let out = "[";
-      for (let i = 0; i < val.length; i++) {
-        if (i > 0) out += ",";
-        out += _shapeValue(val[i], each, includeLazy, compactLen);
+    const byIdx = Object.create(null);
+    for (let i = 0; i < kept.length; i++) {
+      const r = kept[i];
+      if (r.p.length === 0) {
+        if (r.a === 3) each.push({ p: [], a: 2, s: r.s });
+      } else if (r.p[0].i !== undefined) {
+        const idx = r.p[0].i;
+        if (!byIdx[idx]) byIdx[idx] = [];
+        byIdx[idx].push({ p: r.p.slice(1), a: r.a, s: r.s });
       }
-      return out + "]";
+    }
+    let out = "[";
+    for (let i = 0; i < val.length; i++) {
+      if (i > 0) out += ",";
+      const slotReads = byIdx[i];
+      if (each.length === 0 && !slotReads) {
+        out += "null";
+        continue;
+      }
+      const merged = !slotReads ? each : (each.length === 0 ? slotReads : each.concat(slotReads));
+      out += _shapeReads(val[i], merged, includeLazy, compactLen);
+    }
+    return out + "]";
+  }
+  if (typeof val === "string" && !truthy && kept.some(_isLenRead)) {
+    const bl = _enc(val).length;
+    if (compactLen && bl >= 1024 && kept.every(_isLenRead)) {
+      return '{"length":' + bl + "}";
     }
     return JSON.stringify(val);
-  }
-  if (typeof val === "string" && !truthy && kept.some((r) => r.p.length === 1 && r.p[0].k === "length")) {
-    return JSON.stringify(val);
-  }
-  return truthy ? JSON.stringify(val) : "null";
-}
-function _shapeSub(val, reads, includeLazy, compactLen) {
-  let full = false, truthy = false;
-  const sels = [];
-  for (let i = 0; i < reads.length; i++) {
-    const r = reads[i];
-    if (r.p.length === 0) {
-      if (r.a === 0) { full = true; break; }
-      if (r.a === 1) truthy = true;
-      else if (r.a === 2) sels.push(r.s);
-    }
-  }
-  if (full) return JSON.stringify(val);
-  if (sels.length > 0) return _shapeValue(val, sels, includeLazy, compactLen);
-  if (_isObj(val)) {
-    const byKey = Object.create(null);
-    for (let i = 0; i < reads.length; i++) {
-      const r = reads[i];
-      if (r.p.length === 0) continue;
-      const k = r.p[0].k;
-      if (!byKey[k]) byKey[k] = [];
-      byKey[k].push({ p: r.p.slice(1), a: r.a, s: r.s });
-    }
-    const ks = Object.keys(byKey).sort();
-    let out = "{", first = true;
-    for (let i = 0; i < ks.length; i++) {
-      const k = ks[i];
-      if (!_h(val, k)) continue;
-      if (!first) out += ",";
-      first = false;
-      out += JSON.stringify(k) + ":" + _shapeSub(val[k], byKey[k], includeLazy, compactLen);
-    }
-    return out + "}";
   }
   return truthy ? JSON.stringify(val) : "null";
 }

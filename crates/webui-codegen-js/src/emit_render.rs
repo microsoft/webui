@@ -11,6 +11,7 @@
 //! - Monomorphic object-literal prop passing for component callsites
 //! - Dense `Uint8Array` bitsets for component inventory and inline style tracking
 
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use webui_protocol::{
@@ -27,7 +28,7 @@ use crate::js_str::{html_escape, is_js_ident, push_js_string};
 use crate::CodegenError;
 
 /// Maximum inline depth for nested `<if>`/`<for>` sub-fragments.
-const MAX_INLINE_DEPTH: usize = 12;
+pub(crate) const MAX_INLINE_DEPTH: usize = 12;
 
 /// Maximum concatenated terms in a single `out += ...;` statement.
 const MAX_CONCAT_TERMS: usize = 16;
@@ -96,12 +97,16 @@ fn push_indent(out: &mut String, level: usize) {
 }
 
 /// Emit all AOT fragment render functions, structural hook helpers, and the
-/// public `render` / `renderToBytes` exports.
-pub(crate) fn emit_renderers(
+/// public `render` / `renderToBytes` exports. Returns the set of fragment IDs
+/// emitted as standalone `_fN` functions.
+pub(crate) fn emit_renderers<'a>(
     out: &mut String,
-    analyzed: &AnalyzedProtocol<'_>,
-) -> Result<(), CodegenError> {
+    analyzed: &AnalyzedProtocol<'a>,
+) -> Result<HashSet<&'a str>, CodegenError> {
     emit_shared_render_helpers(out, analyzed);
+
+    let mut emitted: HashSet<&'a str> = HashSet::with_capacity(analyzed.fragment_ids.len());
+    let mut needed: BTreeSet<&'a str> = BTreeSet::new();
 
     // Emit one JS function per non-inlined, non-template-attr-only fragment list.
     for (slot, &frag_id) in analyzed.fragment_ids.iter().enumerate() {
@@ -110,19 +115,21 @@ pub(crate) fn emit_renderers(
         {
             continue;
         }
-        let Some(list) = analyzed.protocol.fragments.get(frag_id) else {
+        if !analyzed.protocol.fragments.contains_key(frag_id) {
             continue;
-        };
-        emit_fragment_function(out, analyzed, frag_id, slot, &list.fragments)?;
+        }
+        emitted.insert(frag_id);
+        emit_fragment_function(out, analyzed, frag_id, slot, &mut needed)?;
     }
+
+    // Drain any single-use targets reached through a non-inlined depth-cap edge.
+    emit_extra_standalone_fragments(out, analyzed, &mut emitted, &mut needed)?;
 
     // Emit fragment dispatch map and entry metadata.
     out.push_str("const _FNS = Object.assign(Object.create(null), {");
     let mut first = true;
     for (slot, &frag_id) in analyzed.fragment_ids.iter().enumerate() {
-        if analyzed.inline_fragments.contains(frag_id)
-            || analyzed.template_attr_fragments.contains(frag_id)
-        {
+        if !emitted.contains(frag_id) {
             continue;
         }
         if !first {
@@ -136,6 +143,32 @@ pub(crate) fn emit_renderers(
 
     emit_entry_doctype_table(out, analyzed);
     emit_public_render(out, analyzed);
+    Ok(emitted)
+}
+
+/// Emit standalone `_fN` functions for any fragments referenced by non-inlined
+/// fallback edges (from buffered rendering or streaming) that were initially
+/// skipped as single-use inline candidates.
+pub(crate) fn emit_extra_standalone_fragments<'a>(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'a>,
+    emitted: &mut HashSet<&'a str>,
+    needed: &mut BTreeSet<&'a str>,
+) -> Result<(), CodegenError> {
+    while let Some(frag_id) = needed.pop_first() {
+        if emitted.contains(frag_id) {
+            continue;
+        }
+        let slot = analyzed
+            .fragment_slots
+            .get(frag_id)
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::InvalidProtocol(format!("missing fragment `{frag_id}`"))
+            })?;
+        emitted.insert(frag_id);
+        emit_fragment_function(out, analyzed, frag_id, slot, needed)?;
+    }
     Ok(())
 }
 
@@ -266,7 +299,10 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   if (cachedStyles === undefined) {
     const delta = _collectStyleDelta(plan.styleRoots, null, _CSS_STRAT === 1 ? ctx.bis : null, true);
     cachedStyles = { json: delta.json, styleInv: _styleInvHex(delta.resNames) };
-    plan.stylesByBis[bisKey] = cachedStyles;
+    if (plan.stylesByBisCount < 64) {
+      plan.stylesByBis[bisKey] = cachedStyles;
+      plan.stylesByBisCount++;
+    }
   }
   const stateJson = _writeSelectedState(s, plan.surf.mode, plan.surf.keys, plan.reads);
   res += '<script type="application/json" id="webui-data"';
@@ -530,13 +566,17 @@ impl<'a> RenderEmitter<'a> {
     }
 }
 
-fn emit_fragment_function(
+fn emit_fragment_function<'a>(
     out: &mut String,
-    analyzed: &AnalyzedProtocol<'_>,
-    frag_id: &str,
+    analyzed: &AnalyzedProtocol<'a>,
+    frag_id: &'a str,
     slot: usize,
-    fragments: &[WebUIFragment],
+    needed: &mut BTreeSet<&'a str>,
 ) -> Result<(), CodegenError> {
+    let Some(list) = analyzed.protocol.fragments.get(frag_id) else {
+        return Ok(());
+    };
+    let fragments = list.fragments.as_slice();
     let is_component = analyzed.components.contains_key(frag_id);
     let is_entry = frag_id == analyzed.default_entry;
     let has_routes = fragment_list_has_routes(fragments);
@@ -696,6 +736,7 @@ fn emit_fragment_function(
                                         if_cond.fragment_id
                                     ))
                                 })?;
+                            needed.insert(if_cond.fragment_id.as_str());
                             let lp_arg = build_dynamic_loop_arg(&scope);
                             push_indent(em.out, em.chunks.indent);
                             let loc_arg = if scope.has_locals { "loc" } else { "null" };
@@ -788,6 +829,7 @@ fn emit_fragment_function(
                                         for_loop.fragment_id
                                     ))
                                 })?;
+                            needed.insert(for_loop.fragment_id.as_str());
                             let outer_lp = build_dynamic_loop_arg(&scope);
                             let loc_arg = if scope.has_locals { "loc" } else { "null" };
                             em.chunks.flush(em.out);
@@ -1432,7 +1474,7 @@ fn emit_if_condition(
     emit_condition_expr(cond, scope)
 }
 
-fn build_dynamic_loop_arg(scope: &LexicalScope<'_>) -> String {
+pub(crate) fn build_dynamic_loop_arg(scope: &LexicalScope<'_>) -> String {
     if scope.inline_loops.is_empty() {
         return scope.dynamic_loop_var.unwrap_or("null").to_owned();
     }

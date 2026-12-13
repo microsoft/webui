@@ -656,7 +656,7 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
   const templatesJson = _buildBootstrapTemplatesJson(reach);
-  plan = { reach, surf, reads, cssHrefs, styleSpecs, styleRoots, templatesJson, stylesByBis: Object.create(null) };
+  plan = { reach, surf, reads, cssHrefs, styleSpecs, styleRoots, templatesJson, stylesByBis: Object.create(null), stylesByBisCount: 0 };
   _STATIC_CACHE[entryId] = plan;
   return plan;
 }
@@ -677,15 +677,8 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
   const s = _parseState(state);
   const clientInv = _parseInv(inventoryHex);
   const updatedInv = clientInv.slice();
-"#,
-    );
-    if analyzed.flags.has_lazy_if {
-        out.push_str("  const activeLazy = _selectActiveLazy(entryId, requestPath, s);\n");
-    } else {
-        out.push_str("  const activeLazy = null;\n");
-    }
-    out.push_str(
-        r#"  const ic = _collectInvAndChain(entryId, requestPath, activeLazy);
+  const activeLazy = null;
+  const ic = _collectInvAndChain(entryId, requestPath, activeLazy);
   const comps = ic.comps, chain = ic.chain;
   const surf = _collectStateSurface(comps, false);
 "#,

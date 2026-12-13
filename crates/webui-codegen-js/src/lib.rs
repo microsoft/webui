@@ -65,6 +65,10 @@ pub enum CodegenError {
     #[error("unsupported JS SSR plugin: {0}")]
     UnsupportedPlugin(String),
 
+    /// The protocol uses a compiled feature not yet supported by the AOT JS SSR backend.
+    #[error("unsupported protocol feature for JS SSR backend: {0}")]
+    UnsupportedFeature(String),
+
     /// A protocol payload could not be serialized into generated JavaScript.
     #[error("serialization error: {0}")]
     Serialization(String),
@@ -79,7 +83,8 @@ pub enum CodegenError {
 ///
 /// # Errors
 ///
-/// Returns [`CodegenError`] if protocol style/template metadata is invalid.
+/// Returns [`CodegenError`] if protocol style/template metadata is invalid
+/// or uses a feature not yet supported by the AOT JS SSR backend.
 #[must_use = "the generated ESM source must be written or evaluated"]
 pub fn emit(protocol: &WebUIProtocol, options: &JsSsrOptions) -> Result<String, CodegenError> {
     let analyzed = analyze::AnalyzedProtocol::build(protocol, options)?;
@@ -95,8 +100,15 @@ pub fn emit(protocol: &WebUIProtocol, options: &JsSsrOptions) -> Result<String, 
 
     runtime::emit_runtime(&mut out, &analyzed);
     emit_metadata::emit_metadata(&mut out, &analyzed)?;
-    emit_render::emit_renderers(&mut out, &analyzed)?;
-    emit_streaming::emit_streaming(&mut out, &analyzed)?;
+    let mut emitted_frags = emit_render::emit_renderers(&mut out, &analyzed)?;
+    let mut extra_needed = std::collections::BTreeSet::new();
+    emit_streaming::emit_streaming(&mut out, &analyzed, &mut extra_needed)?;
+    emit_render::emit_extra_standalone_fragments(
+        &mut out,
+        &analyzed,
+        &mut emitted_frags,
+        &mut extra_needed,
+    )?;
     emit_metadata::emit_exports(&mut out, &analyzed);
 
     Ok(out)
@@ -286,5 +298,59 @@ mod tests {
         assert!(!out.contains("</script>"));
         assert!(out.contains("<\\/script>"));
         assert!(out.contains("\\u2028\\u2029\\u0000\\n\\\"\\\\"));
+    }
+
+    #[test]
+    fn emit_rejects_lazy_if_protocol() {
+        let mut proto = WebUIProtocol::default();
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::lazy_if(
+                    webui_protocol::ConditionExpr::identifier("open"),
+                    "lazy_0",
+                )],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "lazy_0".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<p>lazy</p>")],
+                contains_boundary: false,
+            },
+        );
+        let err = emit(&proto, &JsSsrOptions::default()).unwrap_err();
+        assert!(matches!(err, CodegenError::UnsupportedFeature(_)));
+    }
+
+    #[test]
+    fn emit_rejects_virtual_repeat_protocol() {
+        let mut proto = WebUIProtocol::default();
+        let mut repeat = webui_protocol::WebUIFragmentFor {
+            item: "row".to_owned(),
+            collection: "rows".to_owned(),
+            fragment_id: "for_0".to_owned(),
+            virtual_config: Some(Box::default()),
+        };
+        repeat.virtual_config.as_mut().unwrap().row_size = 40.0;
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::ForLoop(repeat)),
+                }],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "for_0".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<li>item</li>")],
+                contains_boundary: false,
+            },
+        );
+        let err = emit(&proto, &JsSsrOptions::default()).unwrap_err();
+        assert!(matches!(err, CodegenError::UnsupportedFeature(_)));
     }
 }
