@@ -2437,6 +2437,345 @@ fn streaming_boundary_free_missing_host_binding_parity() {
 }
 
 #[test]
+fn streaming_boundary_and_span_with_narrow_event_reads_dedup_shared_state() {
+    use webui_parser::plugin::{webui::WebUIParserPlugin, ParserPluginArtifacts};
+
+    let mut parser = HtmlParser::with_plugin(Box::new(WebUIParserPlugin::new()));
+    let components = [
+        (
+            "todo-app",
+            concat!(
+                "<header><h1>{{title}}</h1></header>",
+                r#"<boundary name="list"><todo-list></todo-list></boundary>"#,
+                r#"<footer><button @click="{clearCompleted(meta.actionId)}">Clear</button></footer>"#,
+            ),
+        ),
+        (
+            "todo-list",
+            r#"<ul><for each="todo in todos"><li @click="{toggle(todo.id)}">{{todo.title}}</li></for></ul>"#,
+        ),
+    ];
+    for (tag, template) in components {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(tag, template, None, true))
+            .unwrap();
+    }
+    parser
+        .parse("index.html", &document("<todo-app></todo-app>"))
+        .unwrap();
+    let ParserPluginArtifacts::ComponentTemplates(templates) =
+        parser.take_plugin_artifacts().unwrap()
+    else {
+        panic!("expected WebUI component templates");
+    };
+    let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for artifact in templates {
+        let hydration_keys = match artifact.tag_name.as_str() {
+            "todo-app" => vec!["todos".to_string(), "title".to_string()],
+            "todo-list" => vec!["todos".to_string()],
+            _ => Vec::new(),
+        };
+        if let Some(reads) = artifact.hydration_reads {
+            protocol
+                .hydration_reads
+                .insert(artifact.tag_name.clone(), reads);
+        }
+        protocol.components.insert(
+            artifact.tag_name,
+            ComponentData {
+                uses_shadow_dom: artifact.uses_shadow_dom,
+                template_json: artifact.template_json,
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys,
+                ..Default::default()
+            },
+        );
+    }
+    protocol.populate_style_closures(&["index.html"]);
+    let protocol = Arc::new(Protocol::new(protocol));
+
+    let todos: Vec<serde_json::Value> = (0..100)
+        .map(|i| {
+            test_json!({
+                "id": i,
+                "title": format!("Task #{i}: {}", "x".repeat(780)),
+                "completed": i % 3 == 0
+            })
+        })
+        .collect();
+    let state = test_json!({
+        "todos": todos,
+        "title": "Todo Benchmark",
+        "meta": { "actionId": "clear-all", "unused": "y".repeat(4096) }
+    });
+
+    let run = |use_tape: bool| {
+        let handler = Arc::new(WebUIHandler::with_plugin(|| {
+            Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+        }));
+        let mut session = StreamingSession::new(
+            handler,
+            Arc::clone(&protocol),
+            SessionOptions::new("index.html", "/"),
+        )
+        .unwrap();
+        let mut out = String::new();
+        let start = if use_tape {
+            let tape =
+                Arc::new(webui_handler::OwnedJsonTape::from_string(state.to_string()).unwrap());
+            session.start_tape(tape).unwrap()
+        } else {
+            session.start(&state).unwrap()
+        };
+        out.push_str(&String::from_utf8(start.bytes).unwrap());
+        let b = start.boundary.unwrap();
+        let committed = session
+            .resume_current(b.instance_id, BoundaryMode::Final)
+            .unwrap();
+        out.push_str(&String::from_utf8(committed.bytes).unwrap());
+        let tail = session.advance().unwrap();
+        assert!(tail.done);
+        out.push_str(&String::from_utf8(tail.bytes).unwrap());
+        out
+    };
+
+    let html_value = run(false);
+    let html_tape = run(true);
+    assert_eq!(
+        html_value, html_tape,
+        "Value and OwnedJsonTape must emit identical bytes"
+    );
+
+    let records: Vec<serde_json::Value> = html_value
+        .split(" data-webui-boundary>")
+        .skip(1)
+        .map(|part| {
+            let (json, _) = part.split_once("</script>").unwrap();
+            serde_json::from_str(json).unwrap()
+        })
+        .collect();
+    assert_eq!(records.len(), 3, "boundary + span + terminal");
+    assert_eq!(
+        html_value.matches("Task #0: ").count(),
+        2,
+        "1 SSR DOM copy + 1 JSON state copy (never duplicated in span)"
+    );
+    assert_eq!(records[1][3]["stateRef"], 0);
+    assert!(records[1][3].get("state").is_none());
+    assert_eq!(
+        records[1][3]["stateDelta"],
+        test_json!({
+            "meta": { "actionId": "clear-all" },
+            "title": "Todo Benchmark"
+        })
+    );
+}
+
+#[test]
+fn streaming_overlapping_sibling_boundaries_dedup_large_shared_keys_and_respect_cost_gate() {
+    let mut protocol = parsed_protocol_data(
+        &document(concat!(
+            r#"<boundary name="above"><header-list></header-list></boundary>"#,
+            r#"<boundary name="below"><footer-list></footer-list></boundary>"#,
+        )),
+        &[
+            ("header-list", "<div>{{header}}</div>"),
+            ("footer-list", "<div>{{footer}}</div>"),
+        ],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    protocol.components.insert(
+        "header-list".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["header".to_string(), "todos".to_string()],
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    protocol.components.insert(
+        "footer-list".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["footer".to_string(), "todos".to_string()],
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    let protocol = Arc::new(Protocol::new(protocol));
+
+    // Case 1: large shared key (todos ~80 KB) + tiny extra key (header ~16 B) -> reuses stateRef.
+    let large_shared = test_json!({
+        "header": "Top Header",
+        "footer": "Bottom Footer",
+        "todos": "t".repeat(80 * 1024),
+    });
+    let mut session = new_session(Arc::clone(&protocol), "/");
+    let b0 = session.start(&large_shared).unwrap().boundary.unwrap();
+    let c0 = session
+        .resume_current(b0.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let b1 = session.advance().unwrap().boundary.unwrap();
+    let c1 = session
+        .resume_current(b1.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(session.advance().unwrap().done);
+    let html_shared = String::from_utf8([c0.bytes, c1.bytes].concat()).unwrap();
+    assert_eq!(
+        html_shared.matches(&"t".repeat(1024)).count(),
+        80,
+        "80 KB shared key must be serialized only once across overlapping sibling boundaries"
+    );
+    assert!(html_shared.contains(r#""stateRef":0,"stateDelta":{"footer":"Bottom Footer"}"#));
+
+    // Case 2: huge unused extra key (header ~80 KB) + tiny shared key (todos ~10 B) -> does NOT retain 80 KB unused key.
+    let large_extra = test_json!({
+        "header": "h".repeat(80 * 1024),
+        "footer": "Bottom Footer",
+        "todos": "tiny",
+    });
+    let mut session2 = new_session(protocol, "/");
+    let b0 = session2.start(&large_extra).unwrap().boundary.unwrap();
+    let _c0 = session2
+        .resume_current(b0.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let b1 = session2.advance().unwrap().boundary.unwrap();
+    let c1 = session2
+        .resume_current(b1.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(session2.advance().unwrap().done);
+    let second_html = String::from_utf8(c1.bytes).unwrap();
+    assert!(
+        !second_html.contains("stateRef"),
+        "cost gate must emit fresh state rather than pinning an 80 KB unused key: {second_html}"
+    );
+    assert!(second_html.contains(r#""state":{"footer":"Bottom Footer","todos":"tiny"}"#));
+}
+
+#[test]
+fn streaming_partial_resume_emits_only_changed_key_delta_and_reuses_unchanged_state() {
+    for strategy in [InitialStateStrategy::Full, InitialStateStrategy::Components] {
+        let mut protocol = parsed_protocol_data(
+            &document(concat!(
+                r#"<boundary name="first"><list-view></list-view></boundary>"#,
+                r#"<boundary name="second"><list-view></list-view></boundary>"#,
+            )),
+            &[("list-view", "<span>{{phase}}</span>")],
+        );
+        protocol.initial_state_strategy = strategy as i32;
+        protocol.components.insert(
+            "list-view".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys: vec!["phase".to_string(), "todos".to_string()],
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        let protocol = Arc::new(Protocol::new(protocol));
+        let initial = test_json!({
+            "phase": "above",
+            "todos": "payload-".repeat(10_000),
+        });
+        let patch = test_json!({ "phase": "below" });
+
+        let run = |use_tape: bool| {
+            let mut session = new_session(Arc::clone(&protocol), "/");
+            let b0 = if use_tape {
+                let tape = Arc::new(
+                    webui_handler::OwnedJsonTape::from_string(initial.to_string()).unwrap(),
+                );
+                session.start_tape(tape).unwrap().boundary.unwrap()
+            } else {
+                session.start(&initial).unwrap().boundary.unwrap()
+            };
+            let c0 = session
+                .resume_current(b0.instance_id, BoundaryMode::Final)
+                .unwrap();
+            let b1 = session.advance().unwrap().boundary.unwrap();
+            let c1 = if use_tape {
+                let tape =
+                    Arc::new(webui_handler::OwnedJsonTape::from_string(patch.to_string()).unwrap());
+                session
+                    .resume_tape(b1.instance_id, tape, BoundaryMode::Final)
+                    .unwrap()
+            } else {
+                session
+                    .resume(b1.instance_id, &patch, BoundaryMode::Final)
+                    .unwrap()
+            };
+            assert!(session.advance().unwrap().done);
+            String::from_utf8([c0.bytes, c1.bytes].concat()).unwrap()
+        };
+
+        let html_val = run(false);
+        let html_tape = run(true);
+        assert_eq!(html_val, html_tape);
+        assert_eq!(
+            html_val.matches("payload-").count(),
+            10_000,
+            "unchanged 80 KB todos key must be serialized only once across partial resume"
+        );
+        assert!(
+            html_val.contains(r#""stateRef":0,"stateDelta":{"phase":"below"}"#),
+            "second boundary must emit stateRef with only the changed key delta: {html_val}"
+        );
+    }
+}
+
+#[test]
+fn streaming_full_to_projected_reuses_state_ref_when_shared_dominates() {
+    let mut protocol = parsed_protocol_data(
+        &document(concat!(
+            r#"<boundary name="first"><full-card></full-card></boundary>"#,
+            r#"<boundary name="second"><narrow-card></narrow-card></boundary>"#,
+        )),
+        &[
+            ("full-card", "<div>full</div>"),
+            ("narrow-card", "<div>narrow</div>"),
+        ],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    protocol.components.insert(
+        "full-card".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::All as i32,
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    protocol.components.insert(
+        "narrow-card".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["todos".to_string()],
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    let protocol = Arc::new(Protocol::new(protocol));
+    let state = test_json!({
+        "todos": "z".repeat(4096),
+        "title": "App"
+    });
+    let mut session = new_session(protocol, "/");
+    let b0 = session.start(&state).unwrap().boundary.unwrap();
+    let c0 = session
+        .resume_current(b0.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let b1 = session.advance().unwrap().boundary.unwrap();
+    let c1 = session
+        .resume_current(b1.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(session.advance().unwrap().done);
+    let html = String::from_utf8([c0.bytes, c1.bytes].concat()).unwrap();
+    assert_eq!(html.matches(&"z".repeat(1024)).count(), 4);
+    assert!(html.contains(r#""stateRef":0}"#));
+}
+
+#[test]
 fn fixed_entry_plan_and_name_table_are_absent() {
     let route_handler = include_str!("../src/route_handler.rs");
     let streaming_module = include_str!("../src/streaming/mod.rs");

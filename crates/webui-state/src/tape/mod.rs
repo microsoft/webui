@@ -679,6 +679,14 @@ impl<'a> TapeSeq<'a> {
         let (_, _, node_index) = self.parts();
         self.node_compact_raw(node_index)
     }
+
+    pub(crate) fn write_canonical_json_into(
+        self,
+        out: &mut Vec<u8>,
+    ) -> Result<(), serde_json::Error> {
+        let (input, arena, node_index) = self.parts();
+        write_tape_node_canonical_json(input, arena, node_index, out)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -783,6 +791,18 @@ impl<'a> TapeObj<'a> {
         self.node_compact_raw(header.node_index)
     }
 
+    pub(crate) fn write_canonical_json_into(
+        self,
+        out: &mut Vec<u8>,
+    ) -> Result<(), serde_json::Error> {
+        let (input, arena, header_index) = self.parts();
+        let Some(header) = arena.objects.get(header_index as usize).copied() else {
+            out.extend_from_slice(b"{}");
+            return Ok(());
+        };
+        write_tape_node_canonical_json(input, arena, header.node_index, out)
+    }
+
     #[inline]
     pub(crate) fn find_value_node(self, key: &str) -> Option<u32> {
         let (input, arena, header_index) = self.parts();
@@ -802,7 +822,10 @@ impl<'a> TapeObj<'a> {
             }
             return None;
         }
-        find_value_node_indexed(input, arena, header, members, key)
+        if (flags & (OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS)) != 0 {
+            return find_value_node_binary_search(input, arena, header, members, key);
+        }
+        find_value_node_hashed(input, arena, header, members, key)
     }
 
     #[inline]
@@ -896,7 +919,7 @@ impl<'a> TapeObj<'a> {
 }
 
 #[inline(never)]
-fn find_value_node_indexed(
+fn find_value_node_hashed(
     input: &str,
     arena: &TapeArena,
     header: TapeObjectHeader,
@@ -904,30 +927,7 @@ fn find_value_node_indexed(
     key: &str,
 ) -> Option<u32> {
     let unescaped = arena.unescaped.as_str();
-    let flags = header.index_mask_and_flags;
-    if (flags & OBJ_BINARY_SEARCH_MEMBERS) != 0 {
-        let idx = members
-            .binary_search_by(|m| m.key_str(input, unescaped).cmp(key))
-            .ok()?;
-        return Some(members[idx].value_node);
-    }
-    if (flags & OBJ_BINARY_SEARCH_SLOTS) != 0 {
-        let index_start = header.index_start as usize;
-        let slots = arena
-            .index_slots
-            .get(index_start..index_start + members.len())?;
-        let pos = slots
-            .binary_search_by(|&member_idx| {
-                members
-                    .get(member_idx as usize)
-                    .map_or("", |m| m.key_str(input, unescaped))
-                    .cmp(key)
-            })
-            .ok()?;
-        return members.get(slots[pos] as usize).map(|m| m.value_node);
-    }
-
-    let mask = (flags & OBJ_INDEX_MASK) as usize;
+    let mask = (header.index_mask_and_flags & OBJ_INDEX_MASK) as usize;
     let index_start = header.index_start as usize;
     let slots = arena.index_slots.get(index_start..index_start + mask + 1)?;
     let mut slot = (hash_key_bytes(key.as_bytes()) as usize) & mask;
@@ -946,18 +946,237 @@ fn find_value_node_indexed(
     None
 }
 
-/// Per-process randomized collision-resistant SipHash-1-3 key for large JSON objects.
-static OBJECT_HASH_STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+#[cold]
+#[inline(never)]
+fn find_value_node_binary_search(
+    input: &str,
+    arena: &TapeArena,
+    header: TapeObjectHeader,
+    members: &[TapeMember],
+    key: &str,
+) -> Option<u32> {
+    let unescaped = arena.unescaped.as_str();
+    let flags = header.index_mask_and_flags;
+    if (flags & OBJ_BINARY_SEARCH_MEMBERS) != 0 {
+        let idx = members
+            .binary_search_by(|m| m.key_str(input, unescaped).cmp(key))
+            .ok()?;
+        return Some(members[idx].value_node);
+    }
+    let index_start = header.index_start as usize;
+    let slots = arena
+        .index_slots
+        .get(index_start..index_start + members.len())?;
+    let pos = slots
+        .binary_search_by(|&member_idx| {
+            members
+                .get(member_idx as usize)
+                .map_or("", |m| m.key_str(input, unescaped))
+                .cmp(key)
+        })
+        .ok()?;
+    members.get(slots[pos] as usize).map(|m| m.value_node)
+}
 
-/// Collision-resistant keyed hash for JSON object keys exceeding [`LINEAR_OBJECT_MAX`].
+/// Per-process randomly-seeded secret for fast hash-table indexing of large JSON objects.
+///
+/// Worst-case adversarial collision flooding is bounded to O(log N) by
+/// [`MAX_HASH_PROBES`] rolling back to sorted binary search during parse.
+static OBJECT_HASH_SEED: LazyLock<u64> =
+    LazyLock::new(|| RandomState::new().hash_one(0x517c_c1b7_2722_0a95u64) | 1);
+
+/// Fast per-process seeded hash for JSON object keys exceeding [`LINEAR_OBJECT_MAX`].
 #[inline]
 pub(crate) fn hash_key_bytes(bytes: &[u8]) -> u32 {
-    let hash = OBJECT_HASH_STATE.hash_one(bytes);
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = *OBJECT_HASH_SEED ^ (bytes.len() as u64);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(K);
+    }
+    if !tail.is_empty() {
+        let mut word = [0u8; 8];
+        word[..tail.len()].copy_from_slice(tail);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "folding 64-bit SipHash into 32 bits for power-of-two table indexing"
+        reason = "folding 64-bit hash into 32 bits for power-of-two table indexing"
     )]
     {
-        (hash ^ (hash >> 32)) as u32
+        h as u32
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TapeWriteFrame {
+    Array { start: u32, end: u32, cur: u32 },
+    Object { start: u32, end: u32, cur: u32 },
+}
+
+struct TapeWriteCtx<'a> {
+    input: &'a str,
+    input_bytes: &'a [u8],
+    unescaped: &'a str,
+    arena: &'a TapeArena,
+}
+
+/// Iteratively serialize any `TapeArena` node to exact canonical `serde_json`
+/// JSON bytes into `out`, copying validated raw slices directly for every
+/// canonical node (strings, integers, canonical floats, bools, null, sorted
+/// objects, and primitive arrays) and using zero-scan key copies for unescaped keys.
+pub(crate) fn write_tape_node_canonical_json(
+    input: &str,
+    arena: &TapeArena,
+    root_index: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), serde_json::Error> {
+    let ctx = TapeWriteCtx {
+        input,
+        input_bytes: input.as_bytes(),
+        unescaped: arena.unescaped.as_str(),
+        arena,
+    };
+    let mut stack: Vec<TapeWriteFrame> = Vec::with_capacity(8);
+
+    push_tape_node(&ctx, root_index, out, &mut stack)?;
+
+    while let Some(top) = stack.last_mut() {
+        match *top {
+            TapeWriteFrame::Array { start, end, cur } => {
+                if cur < end {
+                    if cur > start {
+                        out.push(b',');
+                    }
+                    *top = TapeWriteFrame::Array {
+                        start,
+                        end,
+                        cur: cur + 1,
+                    };
+                    if let Some(&child_idx) = ctx.arena.children.get(cur as usize) {
+                        push_tape_node(&ctx, child_idx, out, &mut stack)?;
+                    }
+                } else {
+                    out.push(b']');
+                    stack.pop();
+                }
+            }
+            TapeWriteFrame::Object { start, end, cur } => {
+                if cur < end {
+                    if cur > start {
+                        out.push(b',');
+                    }
+                    *top = TapeWriteFrame::Object {
+                        start,
+                        end,
+                        cur: cur + 1,
+                    };
+                    if let Some(&member) = ctx.arena.members.get(cur as usize) {
+                        if (member.key_len_and_flag & KEY_ESCAPED_FLAG) == 0 {
+                            let ks = member.key_start as usize;
+                            let ke = ks + member.key_len();
+                            if let Some(kb) = ctx.input_bytes.get(ks..ke) {
+                                out.push(b'"');
+                                out.extend_from_slice(kb);
+                                out.extend_from_slice(b"\":");
+                            }
+                        } else {
+                            let key = member.key_str(ctx.input, ctx.unescaped);
+                            serde_json::to_writer(&mut *out, key)?;
+                            out.push(b':');
+                        }
+                        push_tape_node(&ctx, member.value_node, out, &mut stack)?;
+                    }
+                } else {
+                    out.push(b'}');
+                    stack.pop();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn push_tape_node(
+    ctx: &TapeWriteCtx<'_>,
+    node_index: u32,
+    out: &mut Vec<u8>,
+    stack: &mut Vec<TapeWriteFrame>,
+) -> Result<(), serde_json::Error> {
+    let Some(node) = ctx.arena.nodes.get(node_index as usize).copied() else {
+        out.extend_from_slice(b"null");
+        return Ok(());
+    };
+    if (node.raw_end_and_flags & NODE_NON_COMPACT) == 0 {
+        let start = node.raw_start as usize;
+        let end = (node.raw_end_and_flags & NODE_RAW_END_MASK) as usize;
+        if let Some(raw) = ctx.input_bytes.get(start..end) {
+            out.extend_from_slice(raw);
+            return Ok(());
+        }
+    }
+    match node.kind {
+        TapeKind::Array { start, len } => {
+            if len == 0 {
+                out.extend_from_slice(b"[]");
+            } else {
+                out.push(b'[');
+                stack.push(TapeWriteFrame::Array {
+                    start,
+                    end: start + len,
+                    cur: start,
+                });
+            }
+            Ok(())
+        }
+        TapeKind::Object(header_index) => {
+            let Some(header) = ctx.arena.objects.get(header_index as usize).copied() else {
+                out.extend_from_slice(b"{}");
+                return Ok(());
+            };
+            if header.len == 0 {
+                out.extend_from_slice(b"{}");
+            } else {
+                out.push(b'{');
+                stack.push(TapeWriteFrame::Object {
+                    start: header.members_start,
+                    end: header.members_start + header.len,
+                    cur: header.members_start,
+                });
+            }
+            Ok(())
+        }
+        TapeKind::Null => {
+            out.extend_from_slice(b"null");
+            Ok(())
+        }
+        TapeKind::Bool(b) => {
+            out.extend_from_slice(if b { b"true" } else { b"false" });
+            Ok(())
+        }
+        TapeKind::Int(i) => serde_json::to_writer(&mut *out, &i),
+        TapeKind::Uint(u) => serde_json::to_writer(&mut *out, &u),
+        TapeKind::Float(f) => serde_json::to_writer(&mut *out, &f),
+        TapeKind::BorrowedStr => {
+            let s = ctx
+                .input
+                .get(
+                    node.raw_start as usize + 1
+                        ..((node.raw_end_and_flags & NODE_RAW_END_MASK) as usize).saturating_sub(1),
+                )
+                .unwrap_or("");
+            serde_json::to_writer(&mut *out, s)
+        }
+        TapeKind::EscapedStr { start, len } => {
+            let s = ctx
+                .unescaped
+                .get(start as usize..start as usize + len as usize)
+                .unwrap_or("");
+            serde_json::to_writer(&mut *out, s)
+        }
     }
 }

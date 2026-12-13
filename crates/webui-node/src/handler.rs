@@ -27,6 +27,8 @@
 //! protocol.renderStream(state, 'index.html', '/', (chunk) => process.stdout.write(chunk));
 //! ```
 
+use std::cell::RefCell;
+use std::ffi::c_char;
 use std::ptr;
 use std::sync::Arc;
 
@@ -41,21 +43,85 @@ use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
     with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
-    HandlerError, OwnedJsonTape, Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions,
-    ResponseWriter, SessionOptions, StateSource, StreamStep as HandlerStreamStep,
-    StreamingSession as HandlerStreamingSession, WebUIHandler,
+    HandlerError, OwnedJsonTape, PatchedStateObject, Protocol as HandlerProtocol,
+    RenderCapacityHints, RenderOptions, ResponseWriter, SessionOptions, StateSource,
+    StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession, WebUIHandler,
+    MAX_RETAINED_TAPE_BYTES,
 };
 use webui_protocol::WebUIProtocol;
 
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
+/// Initial capacity for the thread-local N-API UTF-8 string scratch buffer.
+/// Sized for single-pass copying of small/medium JSON payloads without a length pre-scan.
+const INITIAL_JSON_SCRATCH_CAP: usize = 4096;
 
-/// Borrowed or owned UTF-8 JSON input across N-API.
+thread_local! {
+    static THREAD_JSON_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Re-entrancy-safe guard owning a reusable UTF-8 scratch buffer for JS strings
+/// crossing N-API. Shrinks back to empty on drop if an outlier payload exceeded
+/// [`MAX_RETAINED_TAPE_BYTES`].
+pub struct ThreadJsonGuard {
+    buf: String,
+}
+
+impl ThreadJsonGuard {
+    fn take_buffer() -> Vec<u8> {
+        THREAD_JSON_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.buf.as_bytes()
+    }
+
+    fn as_str(&self) -> &str {
+        self.buf.as_str()
+    }
+
+    fn into_string(mut self) -> String {
+        // Copy into an exact-sized String so the thread-local scratch retains
+        // its warmed capacity for the next call.
+        let text = self.buf.clone();
+        self.buf.clear();
+        text
+    }
+}
+
+impl Drop for ThreadJsonGuard {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf).into_bytes();
+        if buf.capacity() > MAX_RETAINED_TAPE_BYTES {
+            return;
+        }
+        buf.clear();
+        if buf.capacity() == 0 {
+            return;
+        }
+        THREAD_JSON_SCRATCH.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if buf.capacity() > slot.capacity() {
+                    *slot = buf;
+                }
+            }
+        });
+    }
+}
+
+/// Borrowed or scratch-backed UTF-8 JSON input across N-API.
 ///
 /// Unlike `napi::bindgen_prelude::BufferSlice`, this extractor verifies that a
 /// byte view is backed by an unshared `ArrayBuffer` (rejecting
 /// `SharedArrayBuffer`) *before* constructing any Rust `&[u8]` slice.
+/// JavaScript strings copy in a single N-API pass into a reusable thread-local
+/// buffer once warmed, eliminating per-request length pre-scans and heap churn.
 pub enum StateJsonInput<'env> {
     Owned(String),
+    Scratch(ThreadJsonGuard),
     Borrowed(&'env [u8]),
 }
 
@@ -63,6 +129,7 @@ impl StateJsonInput<'_> {
     fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Owned(text) => text.as_bytes(),
+            Self::Scratch(guard) => guard.as_bytes(),
             Self::Borrowed(bytes) => bytes,
         }
     }
@@ -70,22 +137,18 @@ impl StateJsonInput<'_> {
     fn as_utf8_str(&self) -> napi::Result<&str> {
         match self {
             Self::Owned(text) => Ok(text.as_str()),
-            Self::Borrowed(bytes) => std::str::from_utf8(bytes).map_err(|error| {
-                NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
-            }),
+            Self::Scratch(guard) => Ok(guard.as_str()),
+            Self::Borrowed(bytes) => std::str::from_utf8(bytes).map_err(invalid_utf8_error),
         }
     }
 
     fn into_owned_utf8(self) -> napi::Result<String> {
         match self {
             Self::Owned(text) => Ok(text),
-            Self::Borrowed(bytes) => {
-                std::str::from_utf8(bytes)
-                    .map(str::to_owned)
-                    .map_err(|error| {
-                        NapiError::from_reason(format!("State JSON error: invalid UTF-8: {error}"))
-                    })
-            }
+            Self::Scratch(guard) => Ok(guard.into_string()),
+            Self::Borrowed(bytes) => std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(invalid_utf8_error),
         }
     }
 }
@@ -160,8 +223,8 @@ impl<'env> FromNapiValue for StateJsonInput<'env> {
         }
         if value_type == napi::sys::ValueType::napi_string {
             // SAFETY: `napi_val` was just verified to be a JavaScript string.
-            let text = unsafe { String::from_napi_value(env, napi_val) }?;
-            return Ok(Self::Owned(text));
+            let guard = unsafe { read_napi_string_into_scratch(env, napi_val) }?;
+            return Ok(Self::Scratch(guard));
         }
 
         let mut is_typedarray = false;
@@ -254,6 +317,94 @@ fn with_parsed_tape<R>(
 ) -> napi::Result<R> {
     with_thread_local_tape(state_json, f)
         .map_err(|error| NapiError::from_reason(format!("State JSON error: {error}")))?
+}
+
+/// Copy a JS string into the reusable thread-local scratch buffer in a single
+/// N-API call when the warmed buffer has sufficient capacity (leaving >= 5 bytes
+/// of headroom so multi-byte UTF-8 codepoints cannot truncate silently).
+#[expect(
+    unsafe_code,
+    reason = "Single-pass napi_get_value_string_utf8 copy requires raw N-API sys call"
+)]
+unsafe fn read_napi_string_into_scratch(
+    env: napi::sys::napi_env,
+    napi_val: napi::sys::napi_value,
+) -> napi::Result<ThreadJsonGuard> {
+    let mut buf = ThreadJsonGuard::take_buffer();
+    buf.clear();
+    if buf.capacity() < INITIAL_JSON_SCRATCH_CAP {
+        buf.reserve(INITIAL_JSON_SCRATCH_CAP);
+    }
+    let cap = buf.capacity();
+    let mut written = 0usize;
+    // SAFETY: `buf` has capacity `cap >= INITIAL_JSON_SCRATCH_CAP` (> 5) and
+    // `napi_val` was verified to be a JS string. `napi_get_value_string_utf8`
+    // writes at most `cap - 1` UTF-8 bytes plus a NUL byte.
+    let status = unsafe {
+        napi::sys::napi_get_value_string_utf8(
+            env,
+            napi_val,
+            buf.as_mut_ptr().cast::<c_char>(),
+            cap,
+            &mut written,
+        )
+    };
+    if status != napi::sys::Status::napi_ok {
+        return Err(NapiError::new(
+            napi::Status::from(status),
+            "Failed to read state JSON string",
+        ));
+    }
+    // A single UTF-8 scalar value is at most 4 bytes; requiring `written + 4 < cap`
+    // (at least 5 bytes remaining including NUL) proves the entire JS string fit
+    // without truncation on a codepoint boundary.
+    if written.saturating_add(4) < cap {
+        // SAFETY: `napi_get_value_string_utf8` initialized `buf[..written]` with valid UTF-8
+        // per the N-API specification (replacing unpaired surrogates with U+FFFD).
+        unsafe { buf.set_len(written) };
+        let text = unsafe { String::from_utf8_unchecked(buf) };
+        return Ok(ThreadJsonGuard { buf: text });
+    }
+
+    // Slow path: string exceeded current scratch capacity; query exact length and grow.
+    let mut exact_len = 0usize;
+    // SAFETY: Null buffer queries exact UTF-8 byte length per N-API spec.
+    let status = unsafe {
+        napi::sys::napi_get_value_string_utf8(env, napi_val, ptr::null_mut(), 0, &mut exact_len)
+    };
+    if status != napi::sys::Status::napi_ok {
+        return Err(NapiError::new(
+            napi::Status::from(status),
+            "Failed to measure state JSON string length",
+        ));
+    }
+    // Reserve `exact_len + 5` so the next request of the same size hits the single-pass fast path.
+    let needed = exact_len.saturating_add(5);
+    if buf.capacity() < needed {
+        buf.reserve(needed - buf.len());
+    }
+    let mut actual = 0usize;
+    // SAFETY: `buf` has capacity >= `exact_len + 5` (room for all bytes + NUL).
+    let status = unsafe {
+        napi::sys::napi_get_value_string_utf8(
+            env,
+            napi_val,
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.capacity(),
+            &mut actual,
+        )
+    };
+    if status != napi::sys::Status::napi_ok {
+        return Err(NapiError::new(
+            napi::Status::from(status),
+            "Failed to copy state JSON string",
+        ));
+    }
+    // SAFETY: `napi_get_value_string_utf8` initialized `buf[..actual]` with valid UTF-8
+    // per the N-API specification.
+    unsafe { buf.set_len(actual) };
+    let text = unsafe { String::from_utf8_unchecked(buf) };
+    Ok(ThreadJsonGuard { buf: text })
 }
 
 /// Inspect protocol bytes and return a JSON representation.
@@ -363,6 +514,38 @@ impl Protocol {
         self.render_buffer(state.tape.as_ref(), &options)
     }
 
+    /// Render a prepared state snapshot overlaid with a small per-request JSON patch.
+    #[napi]
+    pub fn render_prepared_with_patch(
+        &self,
+        state: &PreparedState,
+        patch_json: StateJsonInput<'_>,
+        entry: String,
+        request_path: String,
+    ) -> napi::Result<Buffer> {
+        let patch_str = patch_json.as_utf8_str()?;
+        let options = RenderOptions::new(&entry, &request_path);
+        let base_obj = state.tape.root().as_object().ok_or_else(|| {
+            NapiError::new(
+                napi::Status::InvalidArg,
+                "State JSON error: PreparedState root must be a JSON object to apply a patch",
+            )
+        })?;
+        with_parsed_tape(patch_str, |patch_tape| {
+            let patch_obj = patch_tape.root().as_object().ok_or_else(|| {
+                NapiError::new(
+                    napi::Status::InvalidArg,
+                    "State JSON error: patch must be a JSON object",
+                )
+            })?;
+            if patch_obj.is_empty() {
+                return self.render_buffer(state.tape.as_ref(), &options);
+            }
+            let patched = PatchedStateObject::new(base_obj, patch_obj);
+            self.render_buffer(&patched, &options)
+        })
+    }
+
     /// Stream an existing JSON string or UTF-8 Buffer/Uint8Array in bounded chunks.
     #[napi]
     pub fn render_stream(
@@ -449,9 +632,9 @@ impl Protocol {
 }
 
 impl Protocol {
-    fn render_buffer<S: StateSource + ?Sized>(
+    fn render_buffer(
         &self,
-        state: &S,
+        state: &dyn StateSource,
         options: &RenderOptions<'_>,
     ) -> napi::Result<Buffer> {
         let capacity = self
@@ -712,6 +895,7 @@ fn state_tape_error(error: impl std::fmt::Display) -> NapiError {
 fn parse_state_tape(state_json: StateJsonInput<'_>) -> napi::Result<Arc<OwnedJsonTape>> {
     let tape = match state_json {
         StateJsonInput::Owned(text) => OwnedJsonTape::from_string(text),
+        StateJsonInput::Scratch(guard) => OwnedJsonTape::parse_str(guard.as_str()),
         StateJsonInput::Borrowed(bytes) => {
             let text = std::str::from_utf8(bytes).map_err(invalid_utf8_error)?;
             OwnedJsonTape::parse_str(text)
@@ -745,10 +929,10 @@ fn unknown_plugin(plugin: &str) -> NapiError {
 
 webui_handler::define_string_response_writer!(BufferedWriter, output);
 
-fn render_to_string<S: StateSource + ?Sized>(
+fn render_to_string(
     handler: &WebUIHandler,
     protocol: &HandlerProtocol,
-    state: &S,
+    state: &dyn StateSource,
     options: &RenderOptions<'_>,
     capacity: usize,
 ) -> napi::Result<String> {
@@ -941,6 +1125,57 @@ mod tests {
             "borrowed tape patch should render updated weather"
         );
         assert!(session.advance()?.done);
+        Ok(())
+    }
+
+    #[test]
+    fn render_prepared_with_patch_matches_full_render_and_rejects_non_object_patch(
+    ) -> napi::Result<()> {
+        let bytes = build_protocol(
+            "<section><h1>{{title}}</h1><p>{{subtitle}}</p><span>{{extra}}</span></section>",
+        );
+        let protocol = Protocol::new(Buffer::from(bytes), Some("webui".to_string()))?;
+        let base_json = r#"{"subtitle":"Keep","title":"Original"}"#;
+        let patch_json = r#"{"title":"Updated","extra":"Added"}"#;
+        let full_json = r#"{"extra":"Added","subtitle":"Keep","title":"Updated"}"#;
+
+        let prepared =
+            PreparedState::from_json_input(StateJsonInput::Borrowed(base_json.as_bytes()))?;
+        let patched_html = protocol.render_prepared_with_patch(
+            &prepared,
+            StateJsonInput::Borrowed(patch_json.as_bytes()),
+            "index.html".to_string(),
+            "/".to_string(),
+        )?;
+        let full_html = protocol.render(
+            StateJsonInput::Borrowed(full_json.as_bytes()),
+            "index.html".to_string(),
+            "/".to_string(),
+        )?;
+        assert_eq!(patched_html.as_ref(), full_html.as_ref());
+
+        // Empty patch matches render_prepared identically.
+        let empty_patched = protocol.render_prepared_with_patch(
+            &prepared,
+            StateJsonInput::Borrowed(b"{}"),
+            "index.html".to_string(),
+            "/".to_string(),
+        )?;
+        let unpatched =
+            protocol.render_prepared(&prepared, "index.html".to_string(), "/".to_string())?;
+        assert_eq!(empty_patched.as_ref(), unpatched.as_ref());
+
+        // Non-object patch must return InvalidArg.
+        let err = protocol
+            .render_prepared_with_patch(
+                &prepared,
+                StateJsonInput::Borrowed(b"[1,2]"),
+                "index.html".to_string(),
+                "/".to_string(),
+            )
+            .err()
+            .expect("array patch should fail");
+        assert_eq!(err.status, napi::Status::InvalidArg);
         Ok(())
     }
 

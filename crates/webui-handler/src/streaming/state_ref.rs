@@ -1,0 +1,707 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Range-record state deduplication (`stateRef` / `stateDelta`) planning.
+//!
+//! Tracks the exact top-level keys retained in the browser coordinator's
+//! `lastRangeState` across consecutive range records (checkpoints and spans)
+//! along with per-key mutations since the previous range record. Emits strict
+//! backward references whenever unchanged keys can be inherited cleanly
+//! without leaking partial narrow shapes or stale values.
+
+use webui_protocol::WebUIProtocol;
+use webui_state::{StateKind, StateObjectRef, StateRef};
+
+use crate::hydration_reads::ReadSelection;
+use crate::route_handler::ComponentReachabilityIndex;
+use crate::STATE_INJECT_KEY;
+
+/// Maximum individual changed keys tracked before falling back to full-dirty.
+const MAX_TRACKED_CHANGED_KEYS: usize = 32;
+
+/// Minimum byte savings required before reusing a non-subset prior whole-key
+/// record (which retains unrequested prior keys in browser `lastRangeState`).
+const NON_SUBSET_MIN_SAVED_BYTES: usize = 256;
+
+/// Bounded per-key dirty tracker for top-level mutations between range records.
+#[derive(Default)]
+pub(crate) struct ChangedStateKeys {
+    all: bool,
+    keys: Vec<Box<str>>,
+}
+
+impl ChangedStateKeys {
+    pub(crate) fn clear(&mut self) {
+        self.all = false;
+        self.keys.clear();
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.all && self.keys.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_all(&self) -> bool {
+        self.all
+    }
+
+    #[inline]
+    pub(crate) fn mark_all(&mut self) {
+        self.all = true;
+        self.keys.clear();
+    }
+
+    #[inline]
+    pub(crate) fn record(&mut self, key: &str) {
+        if self.all {
+            return;
+        }
+        if self.keys.iter().any(|existing| existing.as_ref() == key) {
+            return;
+        }
+        if self.keys.len() >= MAX_TRACKED_CHANGED_KEYS {
+            self.mark_all();
+            return;
+        }
+        self.keys.push(Box::from(key));
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.all || self.keys.iter().any(|existing| existing.as_ref() == key)
+    }
+
+    pub(crate) fn sort_keys(&mut self) {
+        if self.keys.len() > 1 {
+            self.keys.sort_unstable();
+        }
+    }
+
+    pub(crate) fn keys(&self) -> &[Box<str>] {
+        &self.keys
+    }
+}
+
+/// Reusable state history for the immediately preceding range record.
+///
+/// Invariant: when `full` is `true`, `whole_keys`, `narrow_keys`, and
+/// `narrow_tags` are empty. Otherwise `whole_keys` and `narrow_keys` are
+/// sorted, deduplicated, and strictly disjoint interned key IDs matching the
+/// exact browser `lastRangeState` object.
+#[derive(Default)]
+pub(crate) struct RangeStateHistory {
+    pub(super) record_sequence: Option<usize>,
+    pub(super) full: bool,
+    pub(super) whole_keys: Vec<u32>,
+    pub(super) narrow_keys: Vec<u32>,
+    pub(super) narrow_tags: Vec<u32>,
+    pub(crate) changed_keys: ChangedStateKeys,
+    pub(super) delta_key_ids: Vec<u32>,
+    pub(super) retained_key_ids: Vec<u32>,
+    pub(super) cur_narrow_tags: Vec<u32>,
+    pub(super) cur_narrow_keys: Vec<u32>,
+    pub(super) next_whole_keys: Vec<u32>,
+}
+
+/// Read-only inputs describing the range record being serialized.
+pub(super) struct RangeStateInput<'a> {
+    pub(super) protocol: &'a WebUIProtocol,
+    pub(super) reachability: &'a ComponentReachabilityIndex,
+    pub(super) state: StateRef<'a>,
+    pub(super) checkpoint_tags: &'a [u32],
+    pub(super) state_key_ids: &'a [u32],
+    pub(super) requires_full_state: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StateRefDelta {
+    Empty,
+    KeyIds,
+    ChangedKeyNames,
+    FullExceptRetained,
+    KeyIdsAndReads,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PlannedStateRef {
+    pub(super) record_sequence: usize,
+    pub(super) delta: StateRefDelta,
+    pub(super) result_full: bool,
+}
+
+/// Plan whether the current range record can reference the immediately
+/// preceding range record via `stateRef` + `stateDelta`.
+///
+/// Mutates `hydration_reads` in place to strip narrow keys whose exact shape is
+/// already present and unchanged in the prior record.
+pub(super) fn plan_range_state_ref(
+    history: &mut RangeStateHistory,
+    input: &RangeStateInput<'_>,
+    hydration_reads: &mut Option<ReadSelection<'_>>,
+) -> Option<PlannedStateRef> {
+    history.delta_key_ids.clear();
+    history.retained_key_ids.clear();
+    history.next_whole_keys.clear();
+    let narrow_interned = collect_current_narrow_meta(history, input, hydration_reads.as_ref());
+
+    let sequence = history.record_sequence?;
+    let state_obj = input.state.as_object()?;
+    if state_obj.is_empty() || history.changed_keys.is_all() {
+        return None;
+    }
+    if !history.full && history.whole_keys.is_empty() && history.narrow_keys.is_empty() {
+        return None;
+    }
+
+    if input.requires_full_state {
+        return plan_to_full(history, input, state_obj, sequence);
+    }
+    if !narrow_interned {
+        return None;
+    }
+    if history.full {
+        return plan_from_full_to_projected(
+            history,
+            input,
+            state_obj,
+            sequence,
+            hydration_reads.is_some(),
+        );
+    }
+    plan_projected_to_projected(history, input, state_obj, sequence, hydration_reads)
+}
+
+/// Record the committed browser `lastRangeState` after writing the record.
+pub(super) fn commit_range_state(
+    history: &mut RangeStateHistory,
+    record_sequence: usize,
+    input: &RangeStateInput<'_>,
+    planned: Option<PlannedStateRef>,
+    has_narrow_state: bool,
+) {
+    history.record_sequence = Some(record_sequence);
+    history.changed_keys.clear();
+    history.delta_key_ids.clear();
+    history.retained_key_ids.clear();
+
+    match planned {
+        Some(plan) if plan.result_full => {
+            history.full = true;
+            history.whole_keys.clear();
+            history.narrow_keys.clear();
+            history.narrow_tags.clear();
+        }
+        Some(_) => {
+            history.full = false;
+            std::mem::swap(&mut history.whole_keys, &mut history.next_whole_keys);
+            history.next_whole_keys.clear();
+            history.narrow_keys.clear();
+            history.narrow_tags.clear();
+            if has_narrow_state {
+                history
+                    .narrow_keys
+                    .extend_from_slice(&history.cur_narrow_keys);
+                history
+                    .narrow_tags
+                    .extend_from_slice(&history.cur_narrow_tags);
+            }
+        }
+        None => {
+            history.full = input.requires_full_state;
+            history.whole_keys.clear();
+            history.narrow_keys.clear();
+            history.narrow_tags.clear();
+            if !input.requires_full_state {
+                history.whole_keys.extend_from_slice(input.state_key_ids);
+                if has_narrow_state {
+                    history
+                        .narrow_keys
+                        .extend_from_slice(&history.cur_narrow_keys);
+                    history
+                        .narrow_tags
+                        .extend_from_slice(&history.cur_narrow_tags);
+                }
+            }
+        }
+    }
+}
+
+fn collect_current_narrow_meta(
+    history: &mut RangeStateHistory,
+    input: &RangeStateInput<'_>,
+    reads: Option<&ReadSelection<'_>>,
+) -> bool {
+    history.cur_narrow_keys.clear();
+    history.cur_narrow_tags.clear();
+    let Some(reads) = reads else {
+        return true;
+    };
+    for key in reads.root_keys() {
+        let Some(id) = input.reachability.state_key_id(key) else {
+            history.cur_narrow_keys.clear();
+            return false;
+        };
+        history.cur_narrow_keys.push(id);
+    }
+    history.cur_narrow_keys.sort_unstable();
+    history.cur_narrow_keys.dedup();
+
+    for &tag_id in input.checkpoint_tags {
+        let Some(name) = input.reachability.name(tag_id) else {
+            continue;
+        };
+        let relevant = match input.protocol.client_fragments.get(name) {
+            Some(frag) => {
+                frag.entry
+                    || input
+                        .protocol
+                        .hydration_reads
+                        .contains_key(frag.owner.as_str())
+            }
+            None => input.protocol.hydration_reads.contains_key(name),
+        };
+        if relevant {
+            history.cur_narrow_tags.push(tag_id);
+        }
+    }
+    history.cur_narrow_tags.sort_unstable();
+    history.cur_narrow_tags.dedup();
+    true
+}
+
+fn plan_to_full(
+    history: &mut RangeStateHistory,
+    input: &RangeStateInput<'_>,
+    state_obj: StateObjectRef<'_>,
+    sequence: usize,
+) -> Option<PlannedStateRef> {
+    if history.full {
+        if history.changed_keys.is_empty() {
+            return Some(PlannedStateRef {
+                record_sequence: sequence,
+                delta: StateRefDelta::Empty,
+                result_full: true,
+            });
+        }
+        let mut has_unchanged = false;
+        state_obj.for_each_entry(&mut |key, _| {
+            if !has_unchanged && key != STATE_INJECT_KEY && !history.changed_keys.contains(key) {
+                has_unchanged = true;
+            }
+        });
+        if !has_unchanged {
+            return None;
+        }
+        history.changed_keys.sort_keys();
+        return Some(PlannedStateRef {
+            record_sequence: sequence,
+            delta: StateRefDelta::ChangedKeyNames,
+            result_full: true,
+        });
+    }
+
+    // Prior record was projected (whole + optional narrow). Inherit every
+    // unchanged whole key present in `state_obj`; emit everything else whole
+    // (which overwrites any prior partial narrow keys and dirty whole keys).
+    for &id in &history.whole_keys {
+        let Some(key) = input.reachability.hydration_key(id) else {
+            continue;
+        };
+        if key != STATE_INJECT_KEY
+            && !history.changed_keys.contains(key)
+            && state_obj.contains_key(key)
+        {
+            history.retained_key_ids.push(id);
+        }
+    }
+    if history.retained_key_ids.is_empty() {
+        return None;
+    }
+    Some(PlannedStateRef {
+        record_sequence: sequence,
+        delta: StateRefDelta::FullExceptRetained,
+        result_full: true,
+    })
+}
+
+fn plan_from_full_to_projected(
+    history: &mut RangeStateHistory,
+    input: &RangeStateInput<'_>,
+    state_obj: StateObjectRef<'_>,
+    sequence: usize,
+    has_narrow_state: bool,
+) -> Option<PlannedStateRef> {
+    if has_narrow_state {
+        return None;
+    }
+    // Every key that changed since the previous full record must be covered by
+    // `state_key_ids` so `lastRangeState` never retains a stale value.
+    for changed in history.changed_keys.keys() {
+        let id = input.reachability.state_key_id(changed.as_ref())?;
+        if input.state_key_ids.binary_search(&id).is_err() {
+            return None;
+        }
+    }
+
+    let mut saved_bytes = 0usize;
+    let mut extra_bytes = 0usize;
+    state_obj.for_each_entry(&mut |key, value| {
+        if key == STATE_INJECT_KEY {
+            return;
+        }
+        let in_current = input
+            .reachability
+            .state_key_id(key)
+            .is_some_and(|id| input.state_key_ids.binary_search(&id).is_ok());
+        if in_current {
+            if !history.changed_keys.contains(key) {
+                saved_bytes =
+                    saved_bytes.saturating_add(estimate_entry_bytes(state_obj, key, value));
+            }
+        } else {
+            extra_bytes = extra_bytes.saturating_add(estimate_entry_bytes(state_obj, key, value));
+        }
+    });
+    if saved_bytes < NON_SUBSET_MIN_SAVED_BYTES || saved_bytes < extra_bytes {
+        return None;
+    }
+
+    for &id in input.state_key_ids {
+        if let Some(key) = input.reachability.hydration_key(id) {
+            if history.changed_keys.contains(key) {
+                history.delta_key_ids.push(id);
+            }
+        }
+    }
+    let delta = if history.delta_key_ids.is_empty() {
+        StateRefDelta::Empty
+    } else {
+        StateRefDelta::KeyIds
+    };
+    Some(PlannedStateRef {
+        record_sequence: sequence,
+        delta,
+        result_full: true,
+    })
+}
+
+fn plan_projected_to_projected(
+    history: &mut RangeStateHistory,
+    input: &RangeStateInput<'_>,
+    state_obj: StateObjectRef<'_>,
+    sequence: usize,
+    hydration_reads: &mut Option<ReadSelection<'_>>,
+) -> Option<PlannedStateRef> {
+    // Never leak an unrequested partial narrow key from the prior record.
+    for &nk in &history.narrow_keys {
+        if input.state_key_ids.binary_search(&nk).is_err()
+            && history.cur_narrow_keys.binary_search(&nk).is_err()
+        {
+            return None;
+        }
+    }
+
+    let (reused_whole_count, saved_bytes, extra_bytes, has_extra_whole) =
+        partition_whole_keys(history, input, state_obj)?;
+
+    // Check which narrow keys from `hydration_reads` are already present with
+    // the exact same shape and unchanged value in the prior record.
+    let mut reused_narrow_count = 0usize;
+    let mut remaining_narrow_count = 0usize;
+    for &nk in &history.cur_narrow_keys {
+        let key = input.reachability.hydration_key(nk)?;
+        if can_reuse_narrow_key(history, input, nk, key) {
+            if state_obj.contains_key(key) {
+                reused_narrow_count += 1;
+            }
+        } else {
+            remaining_narrow_count += 1;
+        }
+    }
+
+    if reused_whole_count == 0 && reused_narrow_count == 0 {
+        return None;
+    }
+    if has_extra_whole && (saved_bytes < NON_SUBSET_MIN_SAVED_BYTES || saved_bytes < extra_bytes) {
+        return None;
+    }
+
+    // Strip reused narrow keys from `hydration_reads` now that the reference is
+    // committed; remaining narrow keys overwrite prior partial keys cleanly.
+    if let Some(reads) = hydration_reads.as_mut() {
+        if reused_narrow_count > 0 {
+            let prev_narrow = &history.narrow_keys;
+            let prev_tags = &history.narrow_tags;
+            let cur_tags = &history.cur_narrow_tags;
+            let changed = &history.changed_keys;
+            reads.retain_roots(|key| {
+                let Some(nk) = input.reachability.state_key_id(key) else {
+                    return true;
+                };
+                !(prev_narrow.binary_search(&nk).is_ok()
+                    && !changed.contains(key)
+                    && narrow_shape_matches(
+                        input.protocol,
+                        input.reachability,
+                        prev_tags,
+                        cur_tags,
+                        key,
+                    ))
+            });
+        }
+    }
+
+    let has_narrow_delta =
+        remaining_narrow_count > 0 && hydration_reads.as_ref().is_some_and(|r| !r.is_empty());
+    let delta = match (history.delta_key_ids.is_empty(), has_narrow_delta) {
+        (true, false) => StateRefDelta::Empty,
+        (false, false) => StateRefDelta::KeyIds,
+        (_, true) => StateRefDelta::KeyIdsAndReads,
+    };
+
+    Some(PlannedStateRef {
+        record_sequence: sequence,
+        delta,
+        result_full: false,
+    })
+}
+
+/// Partition `history.whole_keys` and `input.state_key_ids` in one sorted merge.
+///
+/// Populates `history.delta_key_ids` (whole keys to emit in `stateDelta`) and
+/// `history.next_whole_keys` (`history.whole_keys ∪ input.state_key_ids`).
+/// Returns `None` if an extra prior whole key is dirty or overlaps `cur_narrow_keys`.
+fn partition_whole_keys(
+    history: &mut RangeStateHistory,
+    input: &RangeStateInput<'_>,
+    state_obj: StateObjectRef<'_>,
+) -> Option<(usize, usize, usize, bool)> {
+    let prev = &history.whole_keys;
+    let cur = input.state_key_ids;
+    let mut pi = 0usize;
+    let mut ci = 0usize;
+    let mut reused_present = 0usize;
+    let mut saved_bytes = 0usize;
+    let mut extra_bytes = 0usize;
+    let mut has_extra = false;
+
+    while pi < prev.len() || ci < cur.len() {
+        let take_prev = pi < prev.len() && (ci == cur.len() || prev[pi] < cur[ci]);
+        let take_cur = ci < cur.len() && (pi == prev.len() || cur[ci] < prev[pi]);
+        if take_prev {
+            let id = prev[pi];
+            pi += 1;
+            let key = input.reachability.hydration_key(id)?;
+            // Do not retain an unrequested prior key that changed or became narrow.
+            if history.changed_keys.contains(key)
+                || history.cur_narrow_keys.binary_search(&id).is_ok()
+            {
+                return None;
+            }
+            history.next_whole_keys.push(id);
+            if let Some(value) = state_obj.get(key) {
+                has_extra = true;
+                extra_bytes =
+                    extra_bytes.saturating_add(estimate_entry_bytes(state_obj, key, value));
+            }
+        } else if take_cur {
+            let id = cur[ci];
+            ci += 1;
+            history.delta_key_ids.push(id);
+            history.next_whole_keys.push(id);
+        } else {
+            let id = cur[ci];
+            pi += 1;
+            ci += 1;
+            history.next_whole_keys.push(id);
+            let key = input.reachability.hydration_key(id)?;
+            if history.changed_keys.contains(key) {
+                history.delta_key_ids.push(id);
+            } else if let Some(value) = state_obj.get(key) {
+                reused_present += 1;
+                saved_bytes =
+                    saved_bytes.saturating_add(estimate_entry_bytes(state_obj, key, value));
+            }
+        }
+    }
+
+    Some((reused_present, saved_bytes, extra_bytes, has_extra))
+}
+
+fn can_reuse_narrow_key(
+    history: &RangeStateHistory,
+    input: &RangeStateInput<'_>,
+    key_id: u32,
+    key: &str,
+) -> bool {
+    history.narrow_keys.binary_search(&key_id).is_ok()
+        && !history.changed_keys.contains(key)
+        && narrow_shape_matches(
+            input.protocol,
+            input.reachability,
+            &history.narrow_tags,
+            &history.cur_narrow_tags,
+            key,
+        )
+}
+
+/// Prove that `prev_tags` and `cur_tags` select the exact same narrow read
+/// shape for `key`, with zero heap allocations.
+fn narrow_shape_matches(
+    protocol: &WebUIProtocol,
+    reachability: &ComponentReachabilityIndex,
+    prev_tags: &[u32],
+    cur_tags: &[u32],
+    key: &str,
+) -> bool {
+    if prev_tags == cur_tags {
+        return true;
+    }
+    let Some(lazy_prev) =
+        owners_reading_key_subset(protocol, reachability, prev_tags, cur_tags, key)
+    else {
+        return false;
+    };
+    let Some(lazy_cur) =
+        owners_reading_key_subset(protocol, reachability, cur_tags, prev_tags, key)
+    else {
+        return false;
+    };
+    !(lazy_prev || lazy_cur)
+        || active_lazy_entries_match(protocol, reachability, prev_tags, cur_tags)
+}
+
+fn owner_for_tag<'a>(
+    protocol: &'a WebUIProtocol,
+    reachability: &'a ComponentReachabilityIndex,
+    tag_id: u32,
+) -> Option<&'a str> {
+    let name = reachability.name(tag_id)?;
+    Some(
+        protocol
+            .client_fragments
+            .get(name)
+            .map_or(name, |frag| frag.owner.as_str()),
+    )
+}
+
+/// Returns `Some(has_lazy_edges)` if every owner in `lhs_tags` reading `key`
+/// also appears in `rhs_tags`, or `None` if an owner is missing.
+fn owners_reading_key_subset(
+    protocol: &WebUIProtocol,
+    reachability: &ComponentReachabilityIndex,
+    lhs_tags: &[u32],
+    rhs_tags: &[u32],
+    key: &str,
+) -> Option<bool> {
+    let mut needs_lazy = false;
+    for &tag_id in lhs_tags {
+        let Some(owner) = owner_for_tag(protocol, reachability, tag_id) else {
+            continue;
+        };
+        let Some(plan) = protocol.hydration_reads.get(owner) else {
+            continue;
+        };
+        if !plan.roots.iter().any(|root| root.key == key) {
+            continue;
+        }
+        needs_lazy |= plan.has_lazy_edges;
+        let in_rhs = rhs_tags
+            .iter()
+            .any(|&other_id| owner_for_tag(protocol, reachability, other_id) == Some(owner));
+        if !in_rhs {
+            return None;
+        }
+    }
+    Some(needs_lazy)
+}
+
+fn active_lazy_entries_match(
+    protocol: &WebUIProtocol,
+    reachability: &ComponentReachabilityIndex,
+    prev_tags: &[u32],
+    cur_tags: &[u32],
+) -> bool {
+    let is_lazy = |tag_id: u32| {
+        reachability
+            .name(tag_id)
+            .and_then(|name| protocol.client_fragments.get(name))
+            .is_some_and(|frag| frag.entry)
+    };
+    prev_tags
+        .iter()
+        .copied()
+        .filter(|&id| is_lazy(id))
+        .eq(cur_tags.iter().copied().filter(|&id| is_lazy(id)))
+}
+
+/// Fast, bounded iterative JSON byte-size estimate for one root entry.
+///
+/// Uses O(1) exact raw-JSON byte length on `JsonTape` and a bounded non-recursive
+/// sampling walk on `serde_json::Value` / `StateObject`.
+fn estimate_entry_bytes(obj: StateObjectRef<'_>, key: &str, value: StateRef<'_>) -> usize {
+    let overhead = key.len().saturating_add(4);
+    if let Some(raw) = obj.get_raw_json(key) {
+        return overhead.saturating_add(raw.len());
+    }
+    overhead.saturating_add(estimate_value_bytes(value))
+}
+
+#[cold]
+#[inline(never)]
+fn estimate_value_bytes(root: StateRef<'_>) -> usize {
+    const MAX_VISITS: usize = 256;
+    const ARRAY_SAMPLE_ITEMS: usize = 4;
+
+    let mut total = 0usize;
+    let mut visits = 0usize;
+    let mut stack: Vec<(StateRef<'_>, usize)> = Vec::with_capacity(16);
+    stack.push((root, 1));
+
+    while let Some((value, weight)) = stack.pop() {
+        visits += 1;
+        if visits > MAX_VISITS {
+            break;
+        }
+        match value.kind() {
+            StateKind::Null => total = total.saturating_add(4usize.saturating_mul(weight)),
+            StateKind::Bool(b) => {
+                let len: usize = if b { 4 } else { 5 };
+                total = total.saturating_add(len.saturating_mul(weight));
+            }
+            StateKind::Int(_) | StateKind::Uint(_) | StateKind::Float(_) => {
+                total = total.saturating_add(8usize.saturating_mul(weight));
+            }
+            StateKind::Str(text) => {
+                total = total.saturating_add((text.len() + 2).saturating_mul(weight));
+            }
+            StateKind::Array(arr) => {
+                let len = arr.len();
+                total = total.saturating_add((len + 2).saturating_mul(weight));
+                if len <= ARRAY_SAMPLE_ITEMS * 2 {
+                    for item in arr.iter() {
+                        stack.push((item, weight));
+                    }
+                } else {
+                    let per_sample = (len / ARRAY_SAMPLE_ITEMS).max(1);
+                    for index in 0..ARRAY_SAMPLE_ITEMS {
+                        if let Some(item) = arr.get(index) {
+                            stack.push((item, weight.saturating_mul(per_sample)));
+                        }
+                    }
+                }
+            }
+            StateKind::Object(map) => {
+                total = total.saturating_add(2usize.saturating_mul(weight));
+                for index in 0..map.len().min(64) {
+                    if let Some((k, v)) = map.entry_at(index) {
+                        total = total.saturating_add((k.len() + 4).saturating_mul(weight));
+                        stack.push((v, weight));
+                    }
+                }
+            }
+        }
+    }
+    total
+}

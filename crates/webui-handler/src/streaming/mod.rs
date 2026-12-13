@@ -11,6 +11,7 @@ mod root;
 mod session;
 mod snapshot;
 mod state;
+mod state_ref;
 mod vm;
 
 use serde_json::Value;

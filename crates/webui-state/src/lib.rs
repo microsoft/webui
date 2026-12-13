@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+mod patched;
 mod source;
 mod tape;
 
@@ -9,6 +10,7 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
+pub use patched::PatchedStateObject;
 pub use source::{
     float_equals_i64, float_equals_u64, StateArrayIter, StateArrayRef, StateKind, StateObject,
     StateObjectRef, StateRef, StateSeq, StateSource,
@@ -250,6 +252,32 @@ mod tests {
         let data = test_json!({ "key": "value" });
         let value = find_value_by_dotted_path("", &data);
         assert_eq!(value, None);
+    }
+
+    #[test]
+    fn write_tape_canonical_json_matches_serde_json_on_unsorted_escaped_and_nested_inputs() {
+        let inputs = [
+            r#"{"z":1,"a":"hello","m":[true,false,null,-42,3.5]}"#,
+            r#"{"items":[{"id":1,"title":"line\n\"quote\"","tags":["b","a"]},{"z":1e2,"a":"\u0041","k\"ey":"v/slash"}]}"#,
+            r#"{"nested":{"emptyObj":{},"emptyArr":[],"wide":{"k20":20,"k01":1,"k15":15,"k02":2,"k19":19,"k03":3,"k18":18,"k04":4,"k17":17,"k05":5,"k16":16,"k06":6,"k14":14,"k07":7,"k13":13,"k08":8,"k12":12,"k09":9,"k11":11,"k10":10}}}"#,
+            r#"[{"b":2,"a":1},{"d":"🦀","c":"é"}]"#,
+        ];
+        let mut buf = JsonTapeBuf::new();
+        for raw in inputs {
+            let value: Value = serde_json::from_str(raw).expect("valid json");
+            let expected = serde_json::to_string(&value).expect("serialize value");
+            let tape = buf.parse(raw).expect("parse tape");
+            let mut out = Vec::new();
+            assert!(tape
+                .root()
+                .write_tape_canonical_json(&mut out)
+                .expect("write"));
+            assert_eq!(
+                std::str::from_utf8(&out).expect("utf8"),
+                expected,
+                "input={raw}"
+            );
+        }
     }
 
     #[test]
