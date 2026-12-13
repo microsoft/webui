@@ -18,12 +18,12 @@ export const MAX_SPAN_NESTING = 32;
 const INVALID_SPAN_ID = -1;
 const NOT_A_SPAN_HOST = -2;
 
-interface OpenSpan {
-  readonly host: Element;
-  readonly start: Comment;
-  readonly parentId: number | undefined;
-  openChildren: number;
-}
+type OpenSpan = [
+  host: Element,
+  start: Comment,
+  parentId: number | undefined,
+  openChildren: number,
+];
 
 const openSpans = new Map<number, OpenSpan>();
 const hostScratch: Element[] = [];
@@ -75,7 +75,7 @@ function registerEnclosingSpans(
       const parentId = idScratch[i + 1];
       const existing = openSpans.get(id);
       if (existing) {
-        if (existing.host !== host || existing.parentId !== parentId) return `span ${id} ancestry mismatch`;
+        if (existing[0] !== host || existing[2] !== parentId) return `span ${id} ancestry mismatch`;
         continue;
       }
       if (id !== nextExpectedSpanInstanceId) return `expected span ${nextExpectedSpanInstanceId}, got ${id}`;
@@ -85,11 +85,11 @@ function registerEnclosingSpans(
       }
       const parent = openSpans.get(parentId!);
       if (parentId !== undefined && !parent) return `parent span ${parentId} not open`;
-      openSpans.set(id, { host, start: marker as Comment, parentId, openChildren: 0 });
-      if (parent) parent.openChildren++;
+      openSpans.set(id, [host, marker as Comment, parentId, 0]);
+      if (parent) parent[3]++;
       nextExpectedSpanInstanceId++;
     }
-    return { id: String(enclosingSpanInstanceId), host: hostScratch[0] };
+    return [String(enclosingSpanInstanceId), hostScratch[0]];
   } finally {
     hostScratch.length = idScratch.length = 0;
   }
@@ -107,7 +107,7 @@ function prepareSpanCompletion(
   id: number,
   range: HydrationRange,
 ): string | null {
-  const { start, end } = range;
+  const [start, end] = range;
   if (!start || !end) return `span ${id} completion is markerless`;
 
   let host: Element | undefined;
@@ -132,8 +132,8 @@ function prepareSpanCompletion(
     span = openSpans.get(id);
   }
   if (!span) return `span ${id} is not open`;
-  if (span.openChildren) return `span ${id} has open children`;
-  return span.host === host && span.start === start && host.parentNode === start.parentNode
+  if (span[3]) return `span ${id} has open children`;
+  return span[0] === host && span[1] === start && host.parentNode === start.parentNode
     ? null
     : `mismatched markers for span ${id}`;
 }
@@ -143,15 +143,15 @@ function completeSpan(id: number): void {
   const span = openSpans.get(id);
   if (!span) return;
   openSpans.delete(id);
-  safeRemoveAttribute(span.host, STREAMING_SPAN_HOST_ATTR);
-  const parent = openSpans.get(span.parentId!);
-  if (parent?.openChildren) parent.openChildren--;
+  safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
+  const parent = openSpans.get(span[2]!);
+  if (parent?.[3]) parent[3]--;
 }
 
 function abandonOpenSpans(): void {
   for (const span of openSpans.values()) {
-    safeRemoveAttribute(span.host, STREAMING_SPAN_HOST_ATTR);
-    safeRemove(span.start);
+    safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
+    safeRemove(span[1]);
   }
   openSpans.clear();
   hostScratch.length = idScratch.length = nextExpectedSpanInstanceId = 0;

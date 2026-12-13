@@ -56,7 +56,7 @@ import {
   resolveRangeState,
 } from './streaming-record-state.js';
 import { streamingHooks } from './streaming-hooks.js';
-import { pendingCatalogStyles } from './element/style-catalog-contract.js';
+import { isPlainObject, pendingCatalogStyles } from './element/style-catalog-contract.js';
 
 const MAX_BOUNDARY_OCCURRENCES = 512;
 const MAX_QUEUED_RECORDS = 512;
@@ -105,7 +105,7 @@ function admitReplay(): void {
 }
 
 function scheduleDrain(): void {
-  if (!pumpScheduled && !dpuPaused) {
+  if (!pumpScheduled) {
     pumpScheduled = true;
     queueMicrotask(drainQueue);
   }
@@ -161,7 +161,8 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
   const buffered = dpuPaused || replay.length > 0;
   const cap = buffered ? MAX_REPLAY_RECORDS : MAX_QUEUED_RECORDS;
   if ((buffered ? replay.length : queue.length - queueHead) >= cap) {
-    return failBoundary(sentinel, `queued boundaries exceed ${cap}`);
+    failBoundary(sentinel, `queued boundaries exceed ${cap}`);
+    return;
   }
   if (buffered && !dpuPaused) replay.unshift(sentinel);
   else (buffered ? replay : queue).push(sentinel);
@@ -169,39 +170,57 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
 }
 
 function drainQueue(): void {
-  if (dpuPaused) {
-    pumpScheduled = false;
-    return;
-  }
-  const step = (): void => {
-    const sentinel = queue[queueHead++];
-    admitReplay();
-    if (!halted) processSentinel(sentinel);
-  };
   const raw = (window as unknown as { __WEBUI_STREAMING_SLICE_MS__?: unknown })
     .__WEBUI_STREAMING_SLICE_MS__;
+  let pausedIdx = 0;
+  const compactReplay = (): void => {
+    if (pausedIdx && !halted) replay.splice(0, pausedIdx);
+    pausedIdx = 0;
+  };
+  const step = (): boolean => {
+    if (halted) return false;
+    const inReplay = dpuPaused && queueHead >= queue.length;
+    const list = inReplay ? replay : queue;
+    const head = inReplay ? pausedIdx : queueHead;
+    if (head >= list.length) return false;
+    const sentinel = list[head];
+    if (!dpuPaused) {
+      queueHead++;
+      admitReplay();
+    }
+    if (!processSentinel(sentinel, dpuPaused)) return false;
+    if (dpuPaused && !halted) {
+      if (inReplay) pausedIdx++;
+      else if (++queueHead === queue.length) queue.length = queueHead = 0;
+    }
+    return true;
+  };
   if (typeof raw === 'number' && raw > 0) {
     const generation = coordinatorGeneration;
     const now = (): number => perf?.now() ?? Date.now();
-    slicedDrainActive = true;
-    void (async () => {
-      let deadline = now() + raw;
-      while (queueHead < queue.length && !dpuPaused) {
-        step();
-        if (now() >= deadline) {
-          await ((globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler?.yield?.()
-            ?? new Promise<void>((r) => setTimeout(r, 0)));
-          if (generation !== coordinatorGeneration) return void (slicedDrainActive = false);
-          deadline = now() + raw;
-        }
-      }
-      slicedDrainActive = pumpScheduled = false;
-      finishDrain();
-    })();
-    return;
+    let deadline = now() + raw;
+    if (step()) {
+      slicedDrainActive = true;
+      void (async () => {
+        do {
+          if (now() >= deadline) {
+            compactReplay();
+            await ((globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler?.yield?.()
+              ?? new Promise<void>((r) => setTimeout(r, 0)));
+            if (generation !== coordinatorGeneration) return void (slicedDrainActive = false);
+            deadline = now() + raw;
+          }
+        } while (step());
+        compactReplay();
+        slicedDrainActive = pumpScheduled = false;
+        finishDrain();
+      })();
+      return;
+    }
   }
   pumpScheduled = false;
-  while (queueHead < queue.length && !dpuPaused) step();
+  while (step());
+  compactReplay();
   finishDrain();
 }
 
@@ -248,37 +267,39 @@ function fail(reason: string): void {
   abandonDeferredDocumentRoots();
 }
 
-function failBoundary(sentinel: Element, reason: string): void {
+function failBoundary(sentinel: Element, reason: string, pausedOnly?: boolean): boolean {
+  if (pausedOnly) return false;
   discardRejectedBoundary(sentinel);
   fail(reason);
+  return true;
 }
 
 function discardRejectedBoundary(sentinel: Element): void {
   const scriptEl = findBoundaryScript(sentinel);
   const endMarker = scriptEl ? findRangeEndMarkerByPrefix(scriptEl) : null;
   const startMarker = endMarker ? findCommentBefore(endMarker, endMarker.data.slice(1)) : null;
-  if (startMarker && endMarker) abandonDeferredRange(startMarker, endMarker);
+  if (startMarker) abandonDeferredRange(startMarker, endMarker!);
   removeBoundaryScaffolding(sentinel, scriptEl, startMarker, endMarker);
 }
 
-function processSentinel(sentinel: Element): void {
-  if (terminalCommitted) return failBoundary(sentinel, 'record after terminal');
+function processSentinel(sentinel: Element, pausedOnly: boolean): boolean {
+  if (terminalCommitted) return failBoundary(sentinel, 'record after terminal', pausedOnly);
 
   const scriptEl = findBoundaryScript(sentinel);
-  if (!scriptEl) return failBoundary(sentinel, 'missing boundary script');
+  if (!scriptEl) return failBoundary(sentinel, 'missing boundary script', pausedOnly);
 
   const parsed = parseBoundaryEnvelope(scriptEl.textContent ?? '');
-  if (!parsed.ok) return failBoundary(sentinel, parsed.reason);
+  if (!parsed.ok) return failBoundary(sentinel, parsed.reason, pausedOnly);
 
   const [sequence, kind, target, payload] = parsed.envelope;
   if (sequence !== nextExpectedRecordSequence) {
-    return failBoundary(sentinel, `expected sequence ${nextExpectedRecordSequence}, got ${sequence}`);
+    return failBoundary(sentinel, `expected sequence ${nextExpectedRecordSequence}, got ${sequence}`, pausedOnly);
   }
 
-  if (kind === RECORD_KIND_STATE_UPDATE || kind === RECORD_KIND_TERMINAL) {
+  if (kind === RECORD_KIND_STATE_UPDATE || (!pausedOnly && kind === RECORD_KIND_TERMINAL)) {
     const terminal = kind === RECORD_KIND_TERMINAL;
     if (findRangeEndMarkerByPrefix(scriptEl)) {
-      return failBoundary(sentinel, `${terminal ? 'terminal' : 'state update'} must be markerless`);
+      return failBoundary(sentinel, `${terminal ? 'terminal' : 'state update'} must be markerless`, pausedOnly);
     }
     if (terminal) {
       if (streamingHooks.spans?.[4]()) return failBoundary(sentinel, 'terminal with open spans');
@@ -290,19 +311,21 @@ function processSentinel(sentinel: Element): void {
       pendingTerminalSequence = sequence;
       clearRangeState();
       clearUpdatableBoundaries(true);
-      return scheduleTerminalValidation();
+      scheduleTerminalValidation();
+      return true;
     }
     const boundary = updatableBoundaries.get(target);
-    if (!boundary) return failBoundary(sentinel, `boundary ${target} is not updatable`);
+    if (!boundary) return failBoundary(sentinel, `boundary ${target} is not updatable`, pausedOnly);
+    if (pausedOnly && !isPlainObject(payload)) return false;
     nextExpectedRecordSequence++;
     try {
-      if (boundary.pendingRoots > 0) {
+      if (boundary[3]) {
         Object.assign(
-          boundary.patch ??= Object.create(null) as Record<string, unknown>,
+          boundary[4] ??= Object.create(null) as Record<string, unknown>,
           payload as Record<string, unknown>,
         );
       }
-      for (const root of boundary.roots) {
+      for (const root of boundary[0]) {
         if (!applyStateUpdate(root, payload as Record<string, unknown>)) {
           throw new Error(`<${root.tagName.toLowerCase()}> lacks setState()`);
         }
@@ -313,8 +336,9 @@ function processSentinel(sentinel: Element): void {
     } finally {
       removeBoundaryScaffolding(sentinel, scriptEl);
     }
-    return;
+    return true;
   }
+  if (pausedOnly) return false;
 
   const isSpan = kind === RECORD_KIND_SPAN_COMPLETION;
   if (!isSpan && kind !== RECORD_KIND_FINAL_CHECKPOINT && kind !== RECORD_KIND_UPDATABLE_CHECKPOINT) {
@@ -331,14 +355,16 @@ function processSentinel(sentinel: Element): void {
     }
   }
   const range = resolveMarkerRange(scriptEl, target, isSpan);
-  if (Array.isArray(range)) {
-    const [reason, truncatedStart] = range;
+  if (typeof range[0] === 'string') {
+    const [reason, truncatedStart] = range as readonly [string, Comment | null | false];
     if (truncatedStart === false) return failBoundary(sentinel, reason);
     if (truncatedStart) abandonDeferredRange(truncatedStart, scriptEl);
     removeBoundaryScaffolding(sentinel, scriptEl, truncatedStart);
-    return fail(reason);
+    fail(reason);
+    return true;
   }
 
+  const [rangeStart, rangeEnd] = range as readonly [Comment | null, Comment | null];
   nextExpectedRecordSequence++;
   if (!isSpan) committedBoundaries[word] |= bit;
   const updatable = kind === RECORD_KIND_UPDATABLE_CHECKPOINT;
@@ -351,20 +377,20 @@ function processSentinel(sentinel: Element): void {
     let bypass: SpanBypass | undefined;
     let boundary: UpdatableBoundary | undefined;
     if (isSpan) {
-      const invalid = spans ? spans[1](target, range) : noSpans;
+      const invalid = spans ? spans[1](target, range as readonly [Comment | null, Comment | null]) : noSpans;
       if (invalid) throw new Error(invalid);
     } else {
       const enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
-      if (enclosing !== undefined && range.start?.parentNode) {
-        const res = spans ? spans[0](range.start.parentNode, enclosing) : noSpans;
+      if (enclosing !== undefined && rangeStart?.parentNode) {
+        const res = spans ? spans[0](rangeStart.parentNode, enclosing) : noSpans;
         if (typeof res === 'string') throw new Error(res);
         bypass = res;
       }
-      if (updatable) boundary = { roots: [], active: true, retained: 0, pendingRoots: 0 };
+      if (updatable) boundary = [[], true, 0, 0];
     }
-    applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range);
-    if (range.start && range.end) {
-      activateRootsBetween(range.start, range.end, state, boundary, bypass);
+    applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range as readonly [Comment | null, Comment | null]);
+    if (rangeStart && rangeEnd) {
+      activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
     }
     if (isSpan) {
       spans![2](target);
@@ -372,10 +398,10 @@ function processSentinel(sentinel: Element): void {
       if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
         throw new Error(`updatable boundaries exceed ${MAX_UPDATABLE_BOUNDARIES}`);
       }
-      if (retainedUpdateRoots + boundary.retained > MAX_RETAINED_UPDATE_ROOTS) {
+      if (retainedUpdateRoots + boundary[2] > MAX_RETAINED_UPDATE_ROOTS) {
         throw new Error(`retained roots exceed ${MAX_RETAINED_UPDATE_ROOTS}`);
       }
-      retainedUpdateRoots += boundary.retained;
+      retainedUpdateRoots += boundary[2];
       updatableBoundaries.set(target, boundary);
     }
     committed = true;
@@ -384,7 +410,7 @@ function processSentinel(sentinel: Element): void {
       `${isSpan ? 'span' : 'boundary'} ${isSpan ? target : sequence}: ${streamingErrorMessage(error)}`,
     );
   } finally {
-    removeBoundaryScaffolding(sentinel, scriptEl, range.start, range.end);
+    removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
     if (committed) {
       notifyCommit(
         `${isSpan ? SPAN_MARK_PREFIX : BOUNDARY_MARK_PREFIX}${target}`,
@@ -394,14 +420,15 @@ function processSentinel(sentinel: Element): void {
     }
     markBoundaryCommitted(false);
   }
+  return true;
 }
 
 function clearUpdatableBoundaries(preservePendingPatches = false): void {
   for (const boundary of updatableBoundaries.values()) {
-    boundary.active = false;
-    boundary.roots.length = 0;
-    if (!preservePendingPatches || boundary.pendingRoots === 0) {
-      boundary.patch = undefined;
+    boundary[1] = false;
+    boundary[0].length = 0;
+    if (!preservePendingPatches || boundary[3] === 0) {
+      boundary[4] = undefined;
     }
   }
   updatableBoundaries.clear();
@@ -424,17 +451,13 @@ function clearUpdatableBoundaries(preservePendingPatches = false): void {
  */
 function notifyCommit(mark: string, sequence: number, kind: string): void {
   perf?.mark(mark);
-  if (
-    (window as unknown as { __WEBUI_STREAMING_DEBUG__?: boolean })
-      .__WEBUI_STREAMING_DEBUG__ !== true
-  ) {
-    return;
+  if ((window as unknown as { __WEBUI_STREAMING_DEBUG__?: boolean }).__WEBUI_STREAMING_DEBUG__ === true) {
+    window.dispatchEvent(
+      new CustomEvent(BOUNDARY_HYDRATED_EVENT, {
+        detail: { sequence, terminal: kind === 'terminal', kind },
+      }),
+    );
   }
-  window.dispatchEvent(
-    new CustomEvent(BOUNDARY_HYDRATED_EVENT, {
-      detail: { sequence, terminal: kind === 'terminal', kind },
-    }),
-  );
 }
 
 function scheduleTerminalValidation(): void {

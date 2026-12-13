@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { fail } from './fail.js';
 import { streamingHooks } from './streaming-hooks.js';
 import { installTemplateDefinitionPreparation } from './template-registry.js';
 import { templateNeedsStaticHost } from './template-roots.js';
@@ -24,15 +25,12 @@ export function streamingStaticHosts(
   return () => {
     const load = (): Promise<void> | undefined => {
       if (installed) return;
-      if (!pending) {
-        const current = generation;
-        pending = Promise.resolve().then(loadHostRuntime).then(() => {
-          if (current !== generation) throw new Error('[WebUI] Template-host activation was abandoned.');
-          installed = true;
-          pending = undefined;
-        });
-      }
-      return pending;
+      const current = generation;
+      return (pending ??= Promise.resolve().then(loadHostRuntime).then(() => {
+        if (current !== generation) fail('Template-host activation was abandoned.');
+        installed = true;
+        pending = undefined;
+      }));
     };
     installTemplateDefinitionPreparation((templates, names) => {
       for (const tag of names) {

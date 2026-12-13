@@ -14,8 +14,12 @@ let lastRangeSequence: number | undefined;
 let lastRangeState: StreamedState;
 
 function cloneState(s: Record<string, unknown>): Record<string, unknown> {
-  for (const k in s) if (Object.hasOwn(s, k) && typeof s[k] === 'object' && s[k] !== null) return structuredClone(s);
+  for (const k in s) if (Object.hasOwn(s, k) && s[k] && typeof s[k] === 'object') return structuredClone(s);
   return { ...s };
+}
+
+function bad(msg: string): never {
+  throw new Error(msg);
 }
 
 /**
@@ -28,42 +32,32 @@ export function resolveRangeState(
 ): StreamedState {
   const reference = payload.stateRef;
   if (reference === undefined) {
-    if (payload.stateDelta !== undefined) {
-      throw new Error('streaming state delta is missing its stateRef');
-    }
+    if (payload.stateDelta !== undefined) bad('streaming state delta is missing its stateRef');
     const state = payload.state;
-    if (state !== undefined && !isObj(state)) {
-      throw new Error('streaming range state must be an object');
-    }
+    if (state !== undefined && !isObj(state)) bad('streaming range state must be an object');
     lastRangeSequence = sequence;
-    lastRangeState = state === undefined ? undefined : cloneState(state);
+    lastRangeState = state && cloneState(state);
     return state;
   }
 
   if (!Number.isSafeInteger(reference) || reference < 0 || reference >= sequence) {
-    throw new Error(`invalid streaming state reference ${String(reference)}`);
+    bad(`invalid streaming state reference ${String(reference)}`);
   }
-  if (payload.state !== undefined) {
-    throw new Error('referenced streaming state must not include complete state');
-  }
+  if (payload.state !== undefined) bad('referenced streaming state must not include complete state');
   if (lastRangeSequence === undefined || reference !== lastRangeSequence) {
-    throw new Error(
-      `streaming state reference ${reference} does not match prior range record ${lastRangeSequence ?? 'none'}`,
-    );
+    bad(`streaming state reference ${reference} does not match prior range record ${lastRangeSequence ?? 'none'}`);
   }
 
   const delta = payload.stateDelta;
-  if (delta !== undefined && !isObj(delta)) {
-    throw new Error('streaming state delta must be an object');
-  }
+  if (delta !== undefined && !isObj(delta)) bad('streaming state delta must be an object');
   let state = lastRangeState;
   if (delta !== undefined && Object.keys(delta).length > 0) {
-    if (state === undefined) throw new Error('streaming state delta references missing base state');
+    if (state === undefined) bad('streaming state delta references missing base state');
     state = { ...state, ...delta };
   }
   lastRangeSequence = sequence;
   lastRangeState = state;
-  return state === undefined ? undefined : cloneState(state);
+  return state && cloneState(state);
 }
 
 export function clearRangeState(): void {

@@ -5,7 +5,6 @@ import { fail } from '../fail.js';
 import {
   installStyleCatalogBridge,
   isPlainObject as isObject,
-  isStyleCatalogStrategy,
   type StyleCatalogBridge,
 } from './style-catalog-contract.js';
 export { fail };
@@ -42,12 +41,11 @@ const catalogs = new WeakMap<Document, DocumentCatalog>();
 export function catalogFor(document: Document): DocumentCatalog {
   let catalog = catalogs.get(document);
   if (!catalog) {
-    catalog = {
+    catalogs.set(document, (catalog = {
       resources: new Map(),
       closures: new Map(),
       pendingInline: 0,
-    };
-    catalogs.set(document, catalog);
+    }));
   }
   return catalog;
 }
@@ -94,7 +92,7 @@ export function resolveInlineStyle(catalog: DocumentCatalog, id: string, css: st
 }
 
 function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value !== '';
+  return !!value && typeof value === 'string';
 }
 
 /** Compare prepared resources without allocating serialized copies. */
@@ -153,7 +151,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   if (value === undefined) return undefined;
   if (!isObject(value) || value.version !== 1) fail('componentStyles must use version 1.');
   const { strategy, resources: rawResources, closures: rawClosures } = value;
-  if (!isStyleCatalogStrategy(strategy)) {
+  if (strategy !== 'link' && strategy !== 'style' && strategy !== 'module') {
     fail('componentStyles strategy must be "link", "style", or "module".');
   }
   if (!isObject(rawResources) || !isObject(rawClosures)) {
@@ -268,7 +266,7 @@ export function registerPreparedComponentStyles(
 /** Publish validated definitions and return the detached catalog for resource preparation. */
 export function registerComponentStyleCatalog(
   value: ComponentStyles | unknown,
-  document: Document = globalThis.document,
+  document?: Document,
 ): ComponentStyles {
   const styles = requireComponentStyles(value);
   validateComponentStylesRegistration(styles, document);
@@ -277,16 +275,17 @@ export function registerComponentStyleCatalog(
 }
 
 /** Validate and publish definitions and ordered closures for one owning Document. */
-export function registerComponentStyles(value: unknown, document?: Document): void {
-  registerComponentStyleCatalog(value, document);
-}
+export const registerComponentStyles = registerComponentStyleCatalog as (
+  value: unknown,
+  document?: Document,
+) => void;
 
 /** Return whether one owning Document already knows an exact resource ID. */
 export function hasRegisteredComponentStyleResource(
   id: string,
   document: Document = globalThis.document,
 ): boolean {
-  return existingCatalogFor(document)?.resources.has(id) === true;
+  return !!existingCatalogFor(document)?.resources.has(id);
 }
 
 /** Whether one component has registered style resources to install. */
@@ -297,10 +296,6 @@ export function hasComponentStyleWork(
 ): boolean {
   const catalog = existingCatalogFor(document);
   const closure = catalog?.closures.get(rootId);
-  if (!closure || closure.length === 0) return false;
-  if (!onlyModule) return true;
-  for (let i = 0; i < closure.length; i++) {
-    if (catalog!.resources.get(closure[i])?.kind === 'module') return true;
-  }
-  return false;
+  if (!closure?.length) return false;
+  return !onlyModule || closure.some((id) => catalog!.resources.get(id)?.kind === 'module');
 }

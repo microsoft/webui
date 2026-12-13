@@ -20,16 +20,16 @@ function resolveInlineStyles(
   range?: HydrationRange,
 ): void {
   let pending = 0;
-  for (const id in resources) {
-    if (Object.hasOwn(resources, id) && isPendingInline(resources[id])) pending++;
+  for (const id of Object.keys(resources)) {
+    if (isPendingInline(resources[id])) pending++;
   }
   if (!pending) return;
 
-  const root = range?.start?.parentNode;
-  const end = range?.end ?? null;
+  const root = range?.[0]?.parentNode;
+  const end = range?.[1] ?? null;
   if (root) {
     for (
-      let visited = 0, node: Node | null = range!.start!.nextSibling;
+      let visited = 0, node: Node | null = range![0]!.nextSibling;
       pending > 0 && node && node !== end;
       node = nextWithinRoot(node, root)
     ) {

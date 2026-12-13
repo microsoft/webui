@@ -3,6 +3,7 @@
 
 import { registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
+import { isPlainObject, styleCatalogBridge } from './element/style-catalog-contract.js';
 import { streamingHooks } from './streaming-hooks.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
@@ -21,6 +22,8 @@ const SKIP_BOOTSTRAP_KEYS = new Set([
   'enclosingSpanInstanceId',
 ]);
 
+const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
+
 /** Register template data and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
   bootstrap: BoundaryBootstrap | SpanCompletionPayload,
@@ -37,7 +40,17 @@ export function applyBoundaryBootstrap(
   const styles = bootstrap.componentStyles;
   if (styles === undefined) fail('componentStyles is required.');
   streamingHooks.styles?.(styles, range);
-  registerTemplateData(bootstrap.templates ?? {}, styles);
+  registerTemplateData(
+    bootstrap.templates ?? {},
+    !styleCatalogBridge
+      && isPlainObject(styles)
+      && styles.version === 1
+      && (styles.strategy === 'link' || styles.strategy === 'style' || styles.strategy === 'module')
+      && isEmptyObj(styles.resources)
+      && isEmptyObj(styles.closures)
+      ? undefined
+      : styles,
+  );
 
   const runtime = window.__webui ??= {};
   for (const key of Object.keys(bootstrap)) {

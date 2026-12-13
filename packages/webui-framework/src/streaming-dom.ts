@@ -36,15 +36,12 @@ export function streamingErrorMessage(error: unknown): string {
 export const BOUNDARY_START_PREFIX = 'wb:';
 export const SPAN_START_PREFIX = 'ws:';
 
-/** The DOM span one committed boundary activates. */
-export interface HydrationRange {
-  readonly start: Comment | null;
-  readonly end: Comment | null;
-}
+/** The DOM span one committed boundary activates: `[start, end]`. */
+export type HydrationRange = readonly [start: Comment | null, end: Comment | null];
 
 export type RangeResolution =
   | HydrationRange
-  | [reason: string, truncatedStart: Comment | null | false];
+  | readonly [reason: string, truncatedStart: Comment | null | false];
 
 /** Resolve the root-local marker range for one boundary or span occurrence. */
 export function resolveMarkerRange(
@@ -56,15 +53,17 @@ export function resolveMarkerRange(
   const prev = scriptEl.previousSibling;
   const end = prev?.nodeType === 8 && (prev as Comment).data === `/${prefix}${instanceId}` ? (prev as Comment) : null;
   const start = findCommentBefore(end ?? scriptEl, `${prefix}${instanceId}`);
-  if (end && start) return { start, end };
+  if (end && start) return [start, end];
   return [`missing ${isSpan ? 'span' : 'boundary'} ${instanceId} ${end ? 'start' : 'end'}`, end ? false : start];
 }
 
 export function findBoundaryScript(sentinel: Element): Element | null {
-  let node = sentinel.previousElementSibling;
-  for (let hops = 0; node && hops < MAX_BOUNDARY_SCRIPT_SCAN; hops++) {
+  for (
+    let hops = 0, node = sentinel.previousElementSibling;
+    node && hops < MAX_BOUNDARY_SCRIPT_SCAN;
+    hops++, node = node.previousElementSibling
+  ) {
     if (node.tagName === 'SCRIPT' && node.hasAttribute(BOUNDARY_SCRIPT_ATTR)) return node;
-    node = node.previousElementSibling;
   }
   return null;
 }
@@ -75,16 +74,14 @@ export function findRangeEndMarkerByPrefix(scriptEl: Element): Comment | null {
   const data = prev?.nodeType === 8 ? (prev as Comment).data : '';
   return data.startsWith('/wb:') || data.startsWith('/ws:') ? (prev as Comment) : null;
 }
+
 export function findCommentBefore(nodeBefore: Node, target: string): Comment | null {
-  let node: Node | null = nodeBefore.previousSibling;
-  for (let hops = 0; node && hops < MAX_MARKER_SCAN_NODES; hops++) {
-    if (
-      node.nodeType === 8 /* COMMENT_NODE */ &&
-      (node as Comment).data === target
-    ) {
-      return node as Comment;
-    }
-    node = node.previousSibling;
+  for (
+    let hops = 0, node = nodeBefore.previousSibling;
+    node && hops < MAX_MARKER_SCAN_NODES;
+    hops++, node = node.previousSibling
+  ) {
+    if (node.nodeType === 8 && (node as Comment).data === target) return node as Comment;
   }
   return null;
 }
@@ -118,9 +115,8 @@ export function removeBoundaryScaffolding(
   safeRemove(sentinel);
   for (let hops = 0; node && hops <= MAX_BOUNDARY_SCRIPT_SCAN; hops++) {
     const previous = node.previousElementSibling;
-    const done = node === scriptEl;
     safeRemove(node);
-    if (done) break;
+    if (node === scriptEl) break;
     node = previous;
   }
   safeRemove(endMarker);

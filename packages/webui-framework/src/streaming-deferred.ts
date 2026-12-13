@@ -66,10 +66,7 @@ type BoundaryActivatable = Element & {
  * handing the element itself to the activation hook is what keeps every span
  * attribute name out of the always-shipped bundle.
  */
-export interface SpanBypass {
-  readonly id: string;
-  readonly host: Element;
-}
+export type SpanBypass = readonly [id: string, host: Element];
 
 // Both host kinds opt out for marker cleanup, but only the full dormant host
 // exposes setState and can accept later boundary patches.
@@ -87,11 +84,11 @@ function retainsBoundaryUpdates(el: Element, outcome: number): boolean {
  * Kept off the element: deleting temporary own properties after custom-element
  * upgrade leaves every instance with persistent dictionary-mode storage.
  */
-interface PendingRootRecord {
-  readonly state: Record<string, unknown> | undefined;
-  readonly updates: PendingBoundaryUpdates | undefined;
-  readonly bypass: SpanBypass | undefined;
-}
+type PendingRootRecord = readonly [
+  state: Record<string, unknown> | undefined,
+  updates: PendingBoundaryUpdates | undefined,
+  bypass: SpanBypass | undefined,
+];
 
 const pendingTagWaiters = new Map<string, Set<Element>>();
 const pendingBarrierRoots = new Set<Element>();
@@ -111,30 +108,17 @@ let invalidActivationOutcome: unknown;
 const pendingRootRecords = new WeakMap<Element, PendingRootRecord>();
 registerStreamingRootResume(resumeRetainedElement);
 
-/** One boundary-owned shallow patch shared by every deferred root. */
-export interface PendingBoundaryUpdates {
-  /**
-   * Live roots only — a root joins on successful activation and never joins
-   * otherwise. `data-ws` cannot answer this: it is a work marker the
-   * coordinator strips on success, on hook throw, and on abandon alike, so its
-   * absence means "finished with", not "activated".
-   */
-  readonly roots: Element[];
-  /**
-   * True while the response can still address this target. A successful
-   * terminal clears it but may leave `patch` alive until already-pending roots
-   * replay that last committed state. Fatal cleanup clears both.
-   */
-  active: boolean;
-  /**
-   * Marked roots seen by the checkpoint scan, including ones still deferred or
-   * destined to fail. Bounds retention pessimistically so a boundary cannot
-   * grow past its budget by activating roots after it was retained.
-   */
-  retained: number;
-  pendingRoots: number;
-  patch?: Record<string, unknown>;
-}
+/**
+ * One boundary-owned shallow patch shared by every deferred root:
+ * `[roots, active, retained, pendingRoots, patch?]`.
+ */
+export type PendingBoundaryUpdates = [
+  roots: Element[],
+  active: boolean,
+  retained: number,
+  pendingRoots: number,
+  patch?: Record<string, unknown>,
+];
 
 /** Install the coordinator's fatal-error callback once for this document. */
 export function configureStreamingFailureHandler(
@@ -153,21 +137,23 @@ function tagOf(el: Element): string {
 }
 
 function outcomeFailure(tag: string, outcome: number): string | null {
-  if (outcome === ACTIVATION_MISSING_TEMPLATE) return `missing template for <${tag}>`;
-  if (outcome === ELEMENT_INVALID_OUTCOME) {
-    return `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`;
-  }
-  if (outcome === ELEMENT_LIMIT_FAILURE) return `pending roots exceed ${MAX_PENDING_UNDEFINED_ROOTS}`;
-  if (outcome === ELEMENT_BARRIER_LIMIT_FAILURE) return `barrier roots exceed ${MAX_PENDING_BARRIER_ROOTS}`;
-  return null;
+  return outcome === ACTIVATION_MISSING_TEMPLATE
+    ? `missing template for <${tag}>`
+    : outcome === ELEMENT_INVALID_OUTCOME
+      ? `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`
+      : outcome === ELEMENT_LIMIT_FAILURE
+        ? `pending roots exceed ${MAX_PENDING_UNDEFINED_ROOTS}`
+        : outcome === ELEMENT_BARRIER_LIMIT_FAILURE
+          ? `barrier roots exceed ${MAX_PENDING_BARRIER_ROOTS}`
+          : null;
 }
 
 function joinBoundaryUpdates(
   el: Element,
   updates: PendingBoundaryUpdates,
 ): void {
-  if (updates.active) updates.roots.push(el);
-  if (updates.patch && !applyStateUpdate(el, updates.patch)) {
+  if (updates[1]) updates[0].push(el);
+  if (updates[4] && !applyStateUpdate(el, updates[4])) {
     fail(`<${tagOf(el)}> lacks setState()`);
   }
 }
@@ -246,16 +232,16 @@ function resumeRetainedElement(el: Element): boolean {
 
 function activatePendingBarrierRoot(el: Element): number {
   if (!pendingBarrierRoots.delete(el)) return ELEMENT_IGNORED;
-  const record = takePendingRecord(el);
-  const updates = releaseUpdates(record);
+  const [record, updates] = takePending(el);
   try {
     const outcome = resumeRetainedRoot(el, record, updates);
-    if (outcome === ACTIVATION_ANCESTOR_BARRIER) return ELEMENT_DEFERRED;
-    return outcome === ACTIVATION_MISSING_TEMPLATE || outcome === ELEMENT_INVALID_OUTCOME
-      ? outcome
-      : ELEMENT_ACTIVATED_FROM_PENDING;
+    return outcome === ACTIVATION_ANCESTOR_BARRIER
+      ? ELEMENT_DEFERRED
+      : outcome === ACTIVATION_MISSING_TEMPLATE || outcome === ELEMENT_INVALID_OUTCOME
+        ? outcome
+        : ELEMENT_ACTIVATED_FROM_PENDING;
   } finally {
-    if (updates?.pendingRoots === 0) updates.patch = undefined;
+    if (updates?.[3] === 0) updates[4] = undefined;
   }
 }
 
@@ -264,9 +250,9 @@ function resumeRetainedRoot(
   record: PendingRootRecord | undefined,
   updates: PendingBoundaryUpdates | undefined,
 ): number {
-  const outcome = invokeActivationHook(el, record?.state, record?.bypass);
+  const outcome = invokeActivationHook(el, record?.[0], record?.[2]);
   if (outcome === ACTIVATION_ANCESTOR_BARRIER) {
-    stashPendingRecord(el, record?.state, updates, record?.bypass);
+    stashPendingRecord(el, record?.[0], updates, record?.[2]);
     pendingBarrierRoots.add(el);
   } else if (updates && retainsBoundaryUpdates(el, outcome)) {
     joinBoundaryUpdates(el, updates);
@@ -301,8 +287,7 @@ function activatePendingRoot(
 ): void {
   if (!roots.delete(el)) return;
   pendingUndefinedRoots--;
-  const record = takePendingRecord(el);
-  const updates = releaseUpdates(record);
+  const [record, updates] = takePending(el);
   try {
     const outcome = resumeRetainedRoot(el, record, updates);
     const err = outcomeFailure(
@@ -320,16 +305,16 @@ function activatePendingRoot(
       firstNodeWithin(el),
       el,
       null,
-      record?.state,
+      record?.[0],
       updates,
-      record?.bypass,
+      record?.[2],
     );
     if (failure) fail(failure);
   } catch (error) {
     abandonDeferredDescendants(el);
     reportActivationFailure(tag, error);
   } finally {
-    if (updates?.pendingRoots === 0) updates.patch = undefined;
+    if (updates?.[3] === 0) updates[4] = undefined;
     if (roots.size === 0 && pendingTagWaiters.get(tag) === roots) {
       pendingTagWaiters.delete(tag);
       settleLateActivation();
@@ -387,10 +372,10 @@ export function activateDeferredTree(
     const isElement = node.nodeType === 1;
     const marked = isElement && (node as Element).hasAttribute(STREAMED_HOST_ATTR);
     if (count && marked) {
-      if (updates.retained >= MAX_ELEMENTS_PER_BOUNDARY) {
+      if (updates[2] >= MAX_ELEMENTS_PER_BOUNDARY) {
         return `boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
       }
-      updates.retained++;
+      updates[2]++;
     }
     if (skipping && node !== resumeAfterDeferred) {
       node = nextWithinRoot(node, root);
@@ -442,7 +427,7 @@ export function abandonPendingWaiters(): void {
   activationGeneration++;
   streamingHooks.staticHosts?.[1]();
   const clear = (el: Element): void => {
-    releaseUpdates(takePendingRecord(el));
+    takePending(el);
     abandonDeferredTree(el);
   };
   for (const el of pendingBarrierRoots) clear(el);
@@ -461,23 +446,19 @@ function stashPendingRecord(
   updates: PendingBoundaryUpdates | undefined,
   bypass: SpanBypass | undefined,
 ): void {
-  pendingRootRecords.set(el, { state, updates, bypass });
-  if (updates) updates.pendingRoots++;
+  pendingRootRecords.set(el, [state, updates, bypass]);
+  if (updates) updates[3]++;
 }
 
-function takePendingRecord(el: Element): PendingRootRecord | undefined {
+function takePending(
+  el: Element,
+): readonly [PendingRootRecord | undefined, PendingBoundaryUpdates | undefined] {
   const record = pendingRootRecords.get(el);
   pendingRootRecords.delete(el);
-  return record;
-}
-
-function releaseUpdates(
-  record: PendingRootRecord | undefined,
-): PendingBoundaryUpdates | undefined {
-  const updates = record?.updates;
-  if (!updates) return undefined;
-  updates.pendingRoots--;
-  return updates.active || updates.patch !== undefined ? updates : undefined;
+  const updates = record?.[1];
+  if (!updates) return [record, undefined];
+  updates[3]--;
+  return [record, updates[1] || updates[4] !== undefined ? updates : undefined];
 }
 
 function invokeActivationHook(
@@ -487,12 +468,13 @@ function invokeActivationHook(
 ): number {
   const hook = (el as BoundaryActivatable)[STREAMING_BOUNDARY_ACTIVATE];
   if (typeof hook !== 'function') return ACTIVATION_MISSING_TEMPLATE;
-  const bypassAncestor = bypass && el.getAttribute(STREAMING_ENCLOSING_SPAN_ATTR) === bypass.id
-    ? bypass.host
-    : undefined;
   let outcome: number;
   try {
-    outcome = hook.call(el, state, bypassAncestor);
+    outcome = hook.call(
+      el,
+      state,
+      bypass && el.getAttribute(STREAMING_ENCLOSING_SPAN_ATTR) === bypass[0] ? bypass[1] : undefined,
+    );
   } catch (error) {
     removeStreamingAttributes(el);
     throw error;
@@ -501,11 +483,9 @@ function invokeActivationHook(
     removeStreamingAttributes(el);
     return outcome;
   }
-  if (outcome === ACTIVATION_ANCESTOR_BARRIER || outcome === ACTIVATION_MISSING_TEMPLATE) {
-    return outcome;
-  }
-  invalidActivationOutcome = outcome;
-  return ELEMENT_INVALID_OUTCOME;
+  return outcome === ACTIVATION_ANCESTOR_BARRIER || outcome === ACTIVATION_MISSING_TEMPLATE
+    ? outcome
+    : ((invalidActivationOutcome = outcome), ELEMENT_INVALID_OUTCOME);
 }
 
 /** Reset retained activation state and invalidate uncancellable waiters. */

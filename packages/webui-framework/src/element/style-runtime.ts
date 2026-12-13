@@ -78,8 +78,8 @@ export function hasCatalogStyleWork(
   if (rawHasStyleWork(bag?.componentStyles, rootId, onlyModule)) return true;
   const queued = document && pendingCatalogStyles.get(document);
   if (queued) {
-    for (let i = 0; i < queued.length; i++) {
-      if (rawHasStyleWork(queued[i] as ComponentStyles | undefined, rootId, onlyModule)) {
+    for (const item of queued) {
+      if (rawHasStyleWork(item as ComponentStyles | undefined, rootId, onlyModule)) {
         return true;
       }
     }

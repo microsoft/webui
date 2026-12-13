@@ -1935,23 +1935,33 @@ describe('streaming coordinator pipeline', () => {
     }
   });
 
-  test('queueCatalogStyles skips well-formed empty deltas while preserving non-empty and malformed payloads', () => {
-    const doc = {} as Document;
+  test('streaming bootstrap skips well-formed empty style deltas while preserving non-empty and malformed payloads', async () => {
+    const { applyBoundaryBootstrap } = await import('./streaming-bootstrap.js');
+    const savedStyles = streamingHooks.styles;
+    const previousBridge = styleCatalogContract.styleCatalogBridge;
+    streamingHooks.styles = undefined;
+    styleCatalogContract.pendingCatalogStyles.delete(document);
+    styleCatalogContract.installStyleCatalogBridge(undefined as never, document);
     try {
       for (const strategy of ['link', 'style', 'module'] as const) {
-        styleCatalogContract.queueCatalogStyles({ version: 1, strategy, resources: {}, closures: {} }, doc);
+        applyBoundaryBootstrap({
+          declarationId: 0,
+          componentStyles: { version: 1, strategy, resources: {}, closures: {} },
+        });
       }
-      assert.equal(styleCatalogContract.pendingCatalogStyles.get(doc)?.length ?? 0, 0);
+      assert.equal(styleCatalogContract.pendingCatalogStyles.get(document)?.length ?? 0, 0);
 
       const nonEmpty = { version: 1, strategy: 'link', resources: { a: { kind: 'link', href: 'a.css' } }, closures: {} };
       const malformed = { version: 2, strategy: 'link', resources: {}, closures: {} };
       const badStrategy = { version: 1, strategy: 'invalid', resources: {}, closures: {} };
-      styleCatalogContract.queueCatalogStyles(nonEmpty, doc);
-      styleCatalogContract.queueCatalogStyles(malformed, doc);
-      styleCatalogContract.queueCatalogStyles(badStrategy, doc);
-      assert.equal(styleCatalogContract.pendingCatalogStyles.get(doc)?.length, 3);
+      for (const componentStyles of [nonEmpty, malformed, badStrategy]) {
+        applyBoundaryBootstrap({ declarationId: 0, componentStyles: componentStyles as never });
+      }
+      assert.equal(styleCatalogContract.pendingCatalogStyles.get(document)?.length, 3);
     } finally {
-      styleCatalogContract.pendingCatalogStyles.delete(doc);
+      styleCatalogContract.pendingCatalogStyles.delete(document);
+      styleCatalogContract.installStyleCatalogBridge(previousBridge as never, document);
+      streamingHooks.styles = savedStyles;
     }
   });
 
@@ -3428,6 +3438,86 @@ describe('streaming coordinator pipeline', () => {
     } finally {
       restore();
     }
+  });
+
+  test('drains gap-free updates for committed updatable boundaries while fallback is paused without completing early', async () => {
+    let lastCount = -1;
+    let updateCalls = 0;
+    const ticker = element('live-ticker', {
+      hook() {},
+      setState(state) {
+        updateCalls++;
+        lastCount = state.count as number;
+      },
+    });
+    predefine('live-ticker');
+
+    // Commit boundary 0 as Updatable (seq 0).
+    enqueue(buildUpdatableBoundary(0, 0, [ticker], { state: { count: 0 } }).sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+
+    // Pause for a scriptless deferred Final patch (emits no numbered record).
+    configureDpuFallback([() => {}], true);
+
+    // Stream 4,200 gap-free updates across parser turns (> MAX_REPLAY_RECORDS = 4,096).
+    const total = 4200;
+    for (let batch = 0; batch < total; batch += 64) {
+      const end = Math.min(batch + 64, total);
+      for (let i = batch; i < end; i++) {
+        enqueue(buildStateUpdate(i + 1, 0, { count: i + 1 }).sentinel);
+      }
+      await flush();
+    }
+    assert.equal(__isHaltedForTests(), false, 'sustained gap-free updates must not hit replay cap');
+    assert.equal(updateCalls, total);
+    assert.equal(lastCount, total);
+
+    // An update with a sequence gap (missing checkpoint seq total+1) MUST stay buffered until unpause.
+    const latePanel = element('late-panel', { hook() {} });
+    predefine('late-panel');
+    enqueue(buildStateUpdate(total + 2, 0, { count: total + 2 }).sentinel);
+    await flush();
+    assert.equal(lastCount, total, 'gapped update must wait for missing checkpoint');
+
+    // Terminal MUST also wait until fallback finishes adopting outstanding patches and unpauses.
+    enqueue(buildMarkerless(total + 3, 1, {}).sentinel);
+    await flush();
+    assert.equal(__getLifecycleStateForTests().completed, false, 'terminal must wait while paused');
+
+    // Fallback adopts the missing checkpoint (seq total+1, boundaryId 1) and unpauses.
+    enqueue(buildUpdatableBoundary(total + 1, 1, [latePanel], { state: {} }).sentinel);
+    configureDpuFallback(null, false);
+    await flush();
+
+    assert.equal(__isHaltedForTests(), false);
+    assert.equal(lastCount, total + 2);
+    assert.equal(__getLifecycleStateForTests().completed, true);
+
+    // Gap-free terminal right after a scriptless deferred patch must ALSO wait until unpause.
+    __resetStreamingCoordinatorForTests();
+    __resetLifecycleForTests();
+    beginStreamingGate();
+    let count2 = 0;
+    const ticker2 = element('live-ticker-2', {
+      hook() {},
+      setState(state) {
+        count2 = state.count as number;
+      },
+    });
+    predefine('live-ticker-2');
+    enqueue(buildUpdatableBoundary(0, 0, [ticker2], { state: { count: 0 } }).sentinel);
+    await flush();
+    configureDpuFallback([() => {}], true);
+    enqueue(buildStateUpdate(1, 0, { count: 7 }).sentinel);
+    enqueue(buildMarkerless(2, 1, {}).sentinel);
+    await flush();
+    assert.equal(count2, 7, 'gap-free update ahead of terminal drains immediately');
+    assert.equal(__getLifecycleStateForTests().completed, false, 'gap-free terminal must still wait for unpause');
+    configureDpuFallback(null, false);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+    assert.equal(__getLifecycleStateForTests().completed, true);
   });
 
   test('an element-cap breach aborts instead of partially committing', async () => {

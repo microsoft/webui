@@ -32,31 +32,19 @@ export function installStyleCatalogBridge(
   const queued = doc && pendingCatalogStyles.get(doc);
   if (!queued) return;
   pendingCatalogStyles.delete(doc);
-  for (let i = 0; i < queued.length; i++) next[3](queued[i], doc);
+  for (const item of queued) next[3](item, doc);
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
-
-export function isStyleCatalogStrategy(value: unknown): value is 'link' | 'style' | 'module' {
-  return value === 'link' || value === 'style' || value === 'module';
-}
-
-const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
 
 export function queueCatalogStyles(
   value: unknown,
   doc: Document | undefined = globalThis.document,
 ): void {
-  if (
-    !doc ||
-    (isPlainObject(value) && value.version === 1 && isStyleCatalogStrategy(value.strategy)
-      && isEmptyObj(value.resources) && isEmptyObj(value.closures))
-  ) {
-    return;
-  }
-  let list = pendingCatalogStyles.get(doc);
-  if (!list) pendingCatalogStyles.set(doc, (list = []));
-  list.push(value);
+  if (!doc) return;
+  const list = pendingCatalogStyles.get(doc);
+  if (list) list.push(value);
+  else pendingCatalogStyles.set(doc, [value]);
 }
