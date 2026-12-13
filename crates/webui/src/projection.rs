@@ -94,25 +94,6 @@ pub(crate) struct ProjectionSnapshot {
     artifacts: BTreeMap<ArtifactIdentity, String>,
 }
 
-/// Best-effort collection of component tags declared in already-available
-/// projection manifests (skipping `Pending` barriers and deferring validation
-/// errors to `load_and_merge` at finalization).
-pub(crate) fn collect_declared_tags(sources: &[ProjectionManifestSource]) -> Vec<String> {
-    let mut tags = Vec::new();
-    for source in sources {
-        let Ok(snapshot) = (match source {
-            ProjectionManifestSource::Pending(_) => continue,
-            other => load_source(other),
-        }) else {
-            continue;
-        };
-        tags.extend(snapshot.components.keys().cloned());
-    }
-    tags.sort_unstable();
-    tags.dedup();
-    tags
-}
-
 /// Load, validate, and merge all disk manifest fragments.
 pub(crate) fn load_and_merge(
     sources: &[ProjectionManifestSource],

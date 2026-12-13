@@ -190,6 +190,9 @@ impl PreparedBuild {
         projection_manifests: Vec<ProjectionManifestSource>,
     ) -> Result<BuildResult, WebUIError> {
         let started = Instant::now();
+        if !projection_manifests.is_empty() {
+            self.raw.preloaded_projection = None;
+        }
         self.options
             .projection_manifests
             .extend(projection_manifests);
@@ -262,7 +265,11 @@ fn apply_projection(
         };
     }
     raw.protocol.initial_state_strategy = webui_protocol::InitialStateStrategy::Components as i32;
-    let Some(merged) = projection::load_and_merge(&options.projection_manifests)? else {
+    let merged = match raw.preloaded_projection.take() {
+        Some(snapshot) => Some(snapshot),
+        None => projection::load_and_merge(&options.projection_manifests)?,
+    };
+    let Some(merged) = merged else {
         let attr_properties = source_projection::apply(raw, options);
         return Ok(attr_properties);
     };
@@ -328,5 +335,118 @@ fn inherit_fragment_state(raw: &mut RawBuildOutput) {
                 data.inherit_owner_state(component);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build, CssStrategy, DomStrategy};
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn create_shared_leaf_app() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let files = [
+            ("index.html", "<host-shell></host-shell>"),
+            (
+                "host-shell.html",
+                r#"<template><shared-leaf text="{{label}}"></shared-leaf></template>"#,
+            ),
+            ("host-shell.ts", "export {};"),
+            (
+                "shared-leaf.html",
+                "<template><span>{{text}}</span></template>",
+            ),
+            ("shared-leaf.css", "shared-leaf { color: blue; }"),
+        ];
+        for (name, content) in files {
+            fs::write(dir.path().join(name), content).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn one_shot_path_manifest_reuses_same_snapshot_for_inlining_and_finalization() {
+        let app = create_shared_leaf_app();
+        let v1_json = projection::test_support::build_valid_manifest_json(
+            app.path(),
+            &[("host-shell.ts", "export {};")],
+            &[("app.js", "bundle-v1")],
+            &[(
+                "host-shell",
+                "host-shell.ts",
+                &["app.js"],
+                &["label"],
+                &["label"],
+            )],
+        );
+        let manifest_path =
+            projection::test_support::write_manifest(app.path(), "webui-projection.json", &v1_json);
+
+        let options = BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            projection_manifests: vec![ProjectionManifestSource::Path(manifest_path.clone())],
+            ..BuildOptions::default()
+        };
+
+        // Parse phase observes v1 (shared-leaf undeclared -> inlined).
+        let prepared = prepare_build_for_build(options.clone()).unwrap();
+
+        // Publish a new valid manifest v2 on disk before finish() that now
+        // declares shared-leaf from a shared module and changes host-shell keys.
+        let v2_json = projection::test_support::build_valid_manifest_json(
+            app.path(),
+            &[("host-shell.ts", "export {};"), ("shared.ts", "export {};")],
+            &[("app.js", "bundle-v2")],
+            &[
+                (
+                    "host-shell",
+                    "host-shell.ts",
+                    &["app.js"],
+                    &["fromV2"],
+                    &["fromV2"],
+                ),
+                ("shared-leaf", "shared.ts", &["app.js"], &[], &[]),
+            ],
+        );
+        projection::test_support::write_manifest(app.path(), "webui-projection.json", &v2_json);
+
+        // Finalization must reuse the v1 snapshot rather than re-reading v2.
+        let v1_result = prepared.finish(Vec::new()).unwrap();
+        assert!(
+            !v1_result.protocol.fragments.contains_key("shared-leaf"),
+            "v1 snapshot omitted shared-leaf so it was inlined"
+        );
+        assert_eq!(
+            v1_result.protocol.components["host-shell"].hydration_keys,
+            ["label"],
+            "finalization must reuse the v1 snapshot that drove inlining"
+        );
+
+        // A fresh one-shot build seeing v2 retains shared-leaf's standalone metadata.
+        let v2_result = build(options.clone()).unwrap();
+        assert!(
+            v2_result.protocol.fragments.contains_key("shared-leaf"),
+            "v2 manifest declaring shared-leaf must prevent inlining"
+        );
+        assert!(
+            !v2_result.protocol.components["shared-leaf"]
+                .template_json
+                .is_empty(),
+            "v2 manifest declaring shared-leaf must retain TemplateMeta"
+        );
+        assert_eq!(
+            v2_result.protocol.components["host-shell"].hydration_keys,
+            ["fromV2"]
+        );
+
+        // Artifact-byte validation remains enforced on one-shot Path builds.
+        fs::write(app.path().join("app.js"), "mutated-after-manifest").unwrap();
+        let err = build(options).unwrap_err().chain_message();
+        assert!(err.contains(projection::codes::STALE_OUTPUT), "{err}");
     }
 }

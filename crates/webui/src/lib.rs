@@ -622,6 +622,38 @@ struct RawBuildOutput {
     token_count: usize,
     module_entry_srcs: Vec<String>,
     all_module_entry_srcs: Vec<String>,
+    /// Validated projection snapshot loaded before template parsing so
+    /// compile-time inlining and finalization always observe one consistent
+    /// ownership and artifact-hash snapshot.
+    preloaded_projection: Option<std::sync::Arc<projection::ProjectionSnapshot>>,
+}
+
+fn configure_inlining_and_preload_projection(
+    parser: &mut HtmlParser,
+    options: &BuildOptions,
+    allow_late_manifests: bool,
+) -> Result<Option<std::sync::Arc<projection::ProjectionSnapshot>>, WebUIError> {
+    if options.keep_client_templates || allow_late_manifests {
+        parser.set_inline_scriptless_light_dom(false);
+        return Ok(None);
+    }
+    let preloaded =
+        if options.plugin == Some(Plugin::WebUI) && !options.projection_manifests.is_empty() {
+            projection::load_and_merge(&options.projection_manifests)?
+        } else {
+            None
+        };
+    let mut external_client_owned: Vec<String> = preloaded
+        .as_ref()
+        .map(|snapshot| snapshot.components.keys().cloned().collect())
+        .unwrap_or_default();
+    external_client_owned.extend(options.component_modules.keys().cloned());
+    if !external_client_owned.is_empty() {
+        external_client_owned.sort_unstable();
+        external_client_owned.dedup();
+        parser.set_external_client_owned_tags(external_client_owned);
+    }
+    Ok(preloaded)
 }
 
 /// Internal build logic shared by `build()` and `prepare_build()`.
@@ -664,18 +696,11 @@ fn build_protocol_inner(
         }
         None => HtmlParser::with_options(parser_options),
     };
-    if options.keep_client_templates || allow_late_manifests {
-        parser.set_inline_scriptless_light_dom(false);
-    }
     if !options.component_asset_roots.is_empty() {
         parser.set_component_asset_roots(&options.component_asset_roots);
     }
-    let mut external_client_owned =
-        projection::collect_declared_tags(&options.projection_manifests);
-    external_client_owned.extend(options.component_modules.keys().cloned());
-    if !external_client_owned.is_empty() {
-        parser.set_external_client_owned_tags(external_client_owned);
-    }
+    let preloaded_projection =
+        configure_inlining_and_preload_projection(&mut parser, options, allow_late_manifests)?;
     let discovery_plugin: Box<dyn DiscoveryPlugin> = match options.plugin {
         Some(Plugin::Fast | Plugin::FastV2 | Plugin::FastV3) => {
             Box::new(FastDiscoveryPlugin::new())
@@ -1043,6 +1068,7 @@ fn build_protocol_inner(
         token_count,
         module_entry_srcs,
         all_module_entry_srcs,
+        preloaded_projection,
     })
 }
 
