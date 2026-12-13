@@ -918,6 +918,45 @@ test('a module evaluation error rejecting with the same cached exception becomes
   assert.equal(reported.length, 1);
 });
 
+test('a terminal undefined script rejection does not disable unrelated pack loads', async () => {
+  const brokenId = region(112);
+  const brokenUrl = '_webui/packs/test-shell.0112.json';
+  const healthyId = region(113);
+  const healthyUrl = '_webui/packs/test-shell.0113.json';
+  let calls = 0;
+  registerLazyScripts({ [brokenId]: ['undef-error-card'] }, {
+    'undef-error-card': () => {
+      calls++;
+      return Promise.reject(undefined);
+    },
+  });
+  const host = shell({ [brokenId]: brokenUrl, [healthyId]: healthyUrl });
+  host.$meta!.c = [[[[0], [0]], healthyId, [0, 0], 4]];
+  host.$meta!.p = ['open'];
+  host.addEventListener('lazyerror', event => { event.preventDefault(); });
+
+  const c = binding(brokenId);
+  host.$toggleCond(c, 0);
+  serve(brokenId, brokenUrl);
+  await assert.rejects(host.$whenRendered(), error => error === undefined);
+
+  // Close and reopen so the second identical `undefined` rejection marks `undefined` terminal.
+  c.meta = binding(brokenId, false).meta;
+  host.$toggleCond(c, 0);
+  c.meta = binding(brokenId, true).meta;
+  host.$toggleCond(c, 0);
+  await assert.rejects(host.$whenRendered(), error => error === undefined);
+  assert.equal(calls, 2);
+
+  // Speculative prefetch and activation for an unrelated pack must still fetch and install normally.
+  requests.length = 0;
+  assert.doesNotThrow(() => host.$prefetch('open'));
+  assert.deepEqual(requests, [{ url: healthyUrl, priority: 'high' }]);
+  serve(healthyId, healthyUrl);
+  await tick();
+  assert.ok(browser.__webui.templates?.[healthyId], 'unrelated pack still loads and installs');
+});
+
 test('a failed application resource preparation retries even after declaring its tag', async () => {
   const id = region(106);
   const failure = new Error('stylesheet failed');

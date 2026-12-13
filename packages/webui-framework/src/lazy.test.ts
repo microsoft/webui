@@ -1034,3 +1034,64 @@ test('silent terminal prefetch caches the error and first activation reports it 
     responses.delete(url);
   }
 });
+
+test('two owners sharing a terminal pack failure each receive lazyerror once while global reportError fires at most once', async () => {
+  const id = region('shared-terminal');
+  const url = '_webui/packs/shared-terminal.404.json';
+  const makeHost = () => {
+    const host = Object.assign(new EventTarget(), {
+      isConnected: true,
+      localName: 'shared-terminal',
+      contains(other: unknown) { return other === host; },
+      getRootNode() { return host; },
+      $toggleCond(): void {},
+    }) as unknown as import('./lazy-runtime.js').LazyHost;
+    return host;
+  };
+
+  // Case 1: two owners both handle and cancel lazyerror so each can reset its own state.
+  const first = makeHost();
+  const second = makeHost();
+  const firstHandle = bindingFor(id);
+  const secondHandle = bindingFor(id);
+  const handled = { first: 0, second: 0 };
+  first.addEventListener('lazyerror', event => { event.preventDefault(); handled.first++; });
+  second.addEventListener('lazyerror', event => { event.preventDefault(); handled.second++; });
+
+  requests.length = 0;
+  reported.length = 0;
+  runtime.activate(first, firstHandle, url);
+  runtime.activate(second, secondHandle, url);
+  await Promise.all([
+    assert.rejects(whenRendered(first), /failed with HTTP 404/),
+    assert.rejects(whenRendered(second), /failed with HTTP 404/),
+  ]);
+  assert.equal(requests.length, 1, 'shared terminal failure fetches once');
+  assert.deepEqual(handled, { first: 1, second: 1 }, 'each active owner receives lazyerror once');
+  assert.equal(reported.length, 0, 'canceled lazyerror listeners suppress global reportError');
+
+  // Reopening an already-notified owner does not re-dispatch lazyerror or refetch.
+  runtime.cancelActivation(first, firstHandle);
+  runtime.activate(first, firstHandle, url);
+  await assert.rejects(whenRendered(first), /failed with HTTP 404/);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(handled, { first: 1, second: 1 });
+  assert.equal(reported.length, 0);
+
+  // Case 2: two uncanceled owners sharing the same terminal failure still each observe lazyerror,
+  // while global reportError() fires only once across the document.
+  const uncanceledA = makeHost();
+  const uncanceledB = makeHost();
+  const seen = { a: 0, b: 0 };
+  uncanceledA.addEventListener('lazyerror', () => { seen.a++; });
+  uncanceledB.addEventListener('lazyerror', () => { seen.b++; });
+  runtime.activate(uncanceledA, bindingFor(id), url);
+  runtime.activate(uncanceledB, bindingFor(id), url);
+  await Promise.all([
+    assert.rejects(whenRendered(uncanceledA), /failed with HTTP 404/),
+    assert.rejects(whenRendered(uncanceledB), /failed with HTTP 404/),
+  ]);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(seen, { a: 1, b: 1 }, 'each uncanceled owner receives lazyerror once');
+  assert.equal(reported.length, 1, 'global reportError fires at most once across owners');
+});

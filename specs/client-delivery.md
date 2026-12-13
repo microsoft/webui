@@ -427,9 +427,10 @@ and rejected native `import()` calls) are cached, never retried, and reported
 at most once.
 
 While a region remains active, an activation failure dispatches `lazyerror` on
-the owner: bubbling, composed, cancelable, with `detail.error` (at most once for
-terminal failures). If no listener cancels it, the error goes to `reportError`
-(or `console.error`). Internal promises never become unhandled rejections.
+the owner: bubbling, composed, cancelable, with `detail.error` (at most once
+per owner for terminal failures). If no listener cancels it, the error goes to
+`reportError` (or `console.error`), at most once globally for terminal failures.
+Internal promises never become unhandled rejections.
 Failed activations, including SSR-open `hydrated()` script loads, are removed
 from active tracking on settlement so they never remain wedged in a retryable
 failure state. Closing or disposing a region retires its activation; a late

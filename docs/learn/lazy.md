@@ -321,7 +321,8 @@ network error). Awaiting `$whenRendered()` never retries failed regions.
 
 Terminal failures - HTTP `404` or `410` pack responses, pack mismatches, missing
 script declarations, and rejected native ES module `import()` calls - are not
-retried and are reported at most once through `lazyerror` / `reportError()`.
+retried and are reported at most once per owner through `lazyerror` (and at most
+once globally through `reportError()` when uncanceled).
 Recovery from a terminal failure (such as stale assets after a deploy or a
 cached module failure) requires a page reload or an application-owned recovery
 policy.

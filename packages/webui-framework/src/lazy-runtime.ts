@@ -130,8 +130,8 @@ interface Activation extends RenderTask {
 const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
-/** Object errors already surfaced through `lazyerror` / `reportError()`. */
-const reported = new WeakSet<object>();
+/** Errors already surfaced per owner (`host`) or globally (`notified`). */
+const notified = new WeakMap<object, WeakSet<object>>();
 /** Intent, idle, and eager prefetch queues, keyed by owner tag (intent) or trigger code. */
 const queues = new Map<string | number, Map<string, Armed>>();
 let listening = false;
@@ -207,7 +207,7 @@ export function load(
   styles?: readonly string[],
 ): Promise<unknown> {
   let pack = loads.get(url);
-  if (terminal.has(pack)) return pack!;
+  if (pack && terminal.has(pack)) return pack;
   if (!pack && (unready.has(url) || !resolve(region, undefined, true))) {
     // Transient failures drop from `loads` so the next activation can retry;
     // terminal failures stay cached as their rejected promise to avoid refetches.
@@ -334,11 +334,19 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
   hydrating.add(active);
 }
 
+function shouldNotify(owner: object, value: unknown, permanent: boolean): boolean {
+  const seen = mapEntry(notified, owner, () => new WeakSet<object>());
+  if (permanent && seen.has(value as object)) return false;
+  if (value && typeof value === 'object') seen.add(value);
+  return true;
+}
+
 /**
  * Record work that an active region waits for: a binding's activation, which
  * re-enters its host once loaded, or the scripts of a body that hydrated open.
  * A failure is reported unless a `lazyerror` listener handles it; terminal
- * failures are reported at most once and never left in a retryable state.
+ * failures are reported at most once per owner (and globally for uncanceled
+ * fallback reporting) and never left in a retryable state.
  */
 function track(
   host: LazyHost,
@@ -369,13 +377,14 @@ function track(
         const value = error.value;
         const permanent = terminal.has(value);
         if (permanent && typeof key !== 'string') key.failed = true;
-        if (!permanent || !reported.has(value as object)) {
-          if (value && typeof value === 'object') reported.add(value);
-          if (host.dispatchEvent(new CustomEvent('lazyerror', {
+        if (
+          shouldNotify(host, value, permanent)
+          && host.dispatchEvent(new CustomEvent('lazyerror', {
             bubbles: true, composed: true, cancelable: true, detail: { error: value },
-          }))) {
-            (globalThis.reportError ?? console.error)(value);
-          }
+          }))
+          && shouldNotify(notified, value, permanent)
+        ) {
+          (globalThis.reportError ?? console.error)(value);
         }
       } else if (typeof key !== 'string' && attached(key)) {
         host.$toggleCond(key.owner, key.index);
