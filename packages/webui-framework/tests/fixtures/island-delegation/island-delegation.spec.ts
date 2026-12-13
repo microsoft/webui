@@ -96,3 +96,28 @@ test('installIslandDelegation preserves early typing, mid-text caret, and replay
   await expect(query).toHaveValue('Cleared');
   await expect(mirror).toHaveText('Cleared');
 });
+
+test('installIslandDelegation replays non-composed change after edit and blur inside open Shadow DOM', async ({
+  page,
+}) => {
+  await page.goto('/island-delegation/shadow-form.html');
+  const input = page.locator('#sf-input');
+  const mirror = page.locator('#sf-mirror');
+
+  await expect(input).toHaveValue('initial');
+  expect(await page.evaluate(() => customElements.get('island-shadow-form') !== undefined)).toBe(false);
+
+  // Edit an @change-only text input inside an open ShadowRoot, then blur BEFORE module release.
+  await input.focus();
+  await input.fill('committed draft');
+  await page.locator('#sf-outside').focus();
+  await expect(input).toHaveValue('committed draft');
+  expect(await page.evaluate(() => customElements.get('island-shadow-form') !== undefined)).toBe(false);
+
+  // Release dynamic import: island hydrates and replayed shadow change delivers commit to @change.
+  await page.evaluate(() => (window as unknown as { __releaseShadowForm(): void }).__releaseShadowForm());
+  await expect(page.locator('island-shadow-form')).toHaveJSProperty('$ready', true);
+
+  await expect(input).toHaveValue('committed draft');
+  await expect(mirror).toHaveText('committed draft');
+});

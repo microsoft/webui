@@ -54,16 +54,23 @@ export interface IslandDelegationHandle {
 }
 
 const WAKE = ['pointerdown', 'focusin', 'keydown', 'input', 'change', 'click'] as const;
+const OK = Promise.resolve();
 const replayed = new WeakSet<Event>();
 // Maps an exclusions Set to ref-counts per tag; key '' === 1 marks a delegator-created Set.
 const exclCounts = new WeakMap<Set<string>, Map<string, number>>();
 
 type GlobalBag = { templateHostExclusions?: Set<string>; _rb?: () => void };
 
-function pushTag(tags: string[], pending: Map<string, IslandSpec>, node: unknown): void {
-  const tag = (node as Element | null)?.localName;
-  if (tag && pending.has(tag) && !tags.includes(tag)) tags.push(tag);
-}
+const g = globalThis as unknown as {
+  document?: Document;
+  window?: { __webui?: GlobalBag };
+  customElements?: CustomElementRegistry;
+  IntersectionObserver?: typeof IntersectionObserver;
+  requestIdleCallback?: typeof requestIdleCallback;
+  cancelIdleCallback?: typeof cancelIdleCallback;
+  MouseEvent?: typeof MouseEvent;
+  PointerEvent?: typeof PointerEvent;
+};
 
 /** Return whether an event was replayed after per-island delegation hydrated its target. */
 export function isIslandReplay(event: Event): boolean {
@@ -78,21 +85,20 @@ export function installIslandDelegation(
   islands: IslandMap,
   options: IslandDelegationOptions = {},
 ): IslandDelegationHandle {
-  const root: Document | Element | undefined =
-    options.root ?? (typeof document < 'u' ? document : undefined);
+  const root: Document | Element | undefined = options.root ?? g.document;
   const pending = new Map<string, IslandSpec>();
   const inflight = new Map<string, Promise<void>>();
   const reserved = new Set<string>();
-  const ce = typeof customElements < 'u' ? customElements : undefined;
+  const ce = g.customElements;
 
   for (const [raw, entry] of Object.entries(islands)) {
     const tag = raw.toLowerCase();
     if (!ce?.get(tag)) pending.set(tag, typeof entry === 'function' ? { load: entry } : entry);
   }
-  if (!root || !pending.size) return { dispose() {}, wake: () => Promise.resolve() };
+  if (!root || !pending.size) return { dispose() {}, wake: () => OK };
 
   // Ref-count exclusions so overlapping delegators or external owners (e.g. router) stay intact.
-  const win = typeof window < 'u' ? (window as unknown as { __webui?: GlobalBag }) : undefined;
+  const win = g.window;
   let excl: Set<string> | undefined;
   let counts: Map<string, number> | undefined;
   if (win) {
@@ -115,8 +121,18 @@ export function installIslandDelegation(
   let io: IntersectionObserver | undefined;
   let idleId: number | undefined;
   let idleTimer = false;
-  let edits: Map<EventTarget, number> | undefined;
+  const edits = new Map<EventTarget, number>();
+  const shadows = new Set<EventTarget>();
   const events: readonly string[] = options.events?.length ? [...WAKE, ...options.events] : WAKE;
+
+  const pushTag = (tags: string[], node: unknown): void => {
+    const tag = (node as Element | null)?.localName;
+    if (tag && pending.has(tag) && !tags.includes(tag)) tags.push(tag);
+  };
+
+  const unwatch = (shadow: EventTarget): void => {
+    if (shadows.delete(shadow)) shadow.removeEventListener('change', onEvent, true);
+  };
 
   const release = (tag: string): void => {
     if (!reserved.delete(tag) || !excl || !counts) return;
@@ -139,11 +155,11 @@ export function installIslandDelegation(
       listening = false;
       for (const type of events) root.removeEventListener(type, onEvent, true);
     }
+    for (const s of shadows) unwatch(s);
     io?.disconnect();
     io = undefined;
     if (idleId !== undefined) {
-      if (idleTimer) clearTimeout(idleId);
-      else if (typeof cancelIdleCallback === 'function') cancelIdleCallback(idleId);
+      (idleTimer ? clearTimeout : g.cancelIdleCallback)?.(idleId);
       idleId = undefined;
     }
   };
@@ -153,10 +169,10 @@ export function installIslandDelegation(
     const hit = inflight.get(key);
     if (hit) return hit;
     const spec = pending.get(key);
-    if (!spec) return Promise.resolve();
-    const p = Promise.resolve()
+    if (!spec) return OK;
+    const p = OK
       .then(spec.load)
-      .then(() => (ce && !ce.get(key) ? ce.whenDefined(key).then(() => {}) : undefined))
+      .then(() => (ce && !ce.get(key) ? ce.whenDefined(key) : undefined))
       .then(
         () => {
           pending.delete(key);
@@ -176,20 +192,37 @@ export function installIslandDelegation(
   };
 
   const loadChain = (tags: readonly string[]): Promise<void> =>
-    tags.reduce((p, t) => p.then(() => loadTag(t)), Promise.resolve());
+    tags.reduce((p, t) => p.then(() => loadTag(t)), OK);
 
-  const matchChain = (event: Event): [string[], EventTarget | null] | undefined => {
-    const path = event.composedPath ? event.composedPath() : [event.target];
-    const tags: string[] = [];
-    for (let i = 0; i < path.length; i++) pushTag(tags, pending, path[i]);
-    return tags.length ? [tags.reverse(), path[0] ?? event.target] : undefined;
+  const walkAncestors = (tags: string[], start: Node | null): void => {
+    for (
+      let n = start;
+      n;
+      n = (n as Element).assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host ?? null : null)
+    ) {
+      pushTag(tags, n);
+    }
   };
 
   const onEvent = (event: Event): void => {
     if (!listening || replayed.has(event)) return;
-    const hit = matchChain(event);
-    if (!hit) return;
-    const [tags, target] = hit;
+    const path = event.composedPath ? event.composedPath() : [event.target];
+    const tags: string[] = [];
+    let shadow: EventTarget | undefined;
+    for (const node of path) {
+      if (!shadow && node && node !== root && (node as Node).nodeType === 11) shadow = node;
+      pushTag(tags, node);
+    }
+    if (shadow && path[path.length - 1] === shadow) walkAncestors(tags, (shadow as ShadowRoot).host ?? null);
+    if (!tags.length) return;
+    const target = path[0] ?? event.target;
+    const load = loadChain(tags.reverse());
+    if (shadow && !shadows.has(shadow)) {
+      shadows.add(shadow);
+      shadow.addEventListener('change', onEvent, true);
+      const drop = (): void => unwatch(shadow);
+      void load.then(drop, drop);
+    }
     const type = event.type;
     if (target) {
       if (type === 'click') {
@@ -198,23 +231,23 @@ export function installIslandDelegation(
           event.preventDefault();
           event.stopImmediatePropagation();
           const replay = (): void => { if (!disposed) target.dispatchEvent(clone); };
-          void loadChain(tags).then(replay, replay);
+          void load.then(replay, replay);
           return;
         }
       } else {
         const bit = type === 'input' ? 1 : type === 'change' ? 2 : 0;
-        const prev = bit ? (edits?.get(target) ?? 0) : 1;
+        const prev = edits.get(target) ?? 0;
         if (bit && !(prev & bit)) {
-          (edits ??= new Map()).set(target, prev | bit);
+          edits.set(target, prev | bit);
           const ev = new Event(type, { bubbles: true, composed: bit < 2 });
           replayed.add(ev);
-          const clear = (): void => { edits!.delete(target); };
-          void loadChain(tags).then(() => { clear(); if (!disposed) target.dispatchEvent(ev); }, clear);
+          const clear = (): void => { edits.delete(target); };
+          void load.then(() => { clear(); if (!disposed) target.dispatchEvent(ev); }, clear);
           return;
         }
       }
     }
-    void loadChain(tags).catch(() => {});
+    void load.catch(() => {});
   };
 
   for (const type of events) root.addEventListener(type, onEvent, true);
@@ -226,33 +259,29 @@ export function installIslandDelegation(
     else if (spec.on === 'idle') idle.push(tag);
   }
 
-  if (visible.size && typeof IntersectionObserver === 'function' && 'querySelectorAll' in root) {
+  if (visible.size && g.IntersectionObserver && 'querySelectorAll' in root) {
     const nodes: Element[] = [];
     const stack: ParentNode[] = [root];
     while (stack.length) {
-      const all = stack.pop()!.querySelectorAll('*');
-      for (let i = 0; i < all.length; i++) {
-        const el = all[i];
+      for (const el of stack.pop()!.querySelectorAll('*')) {
         if (visible.has(el.localName)) nodes.push(el);
         if (el.shadowRoot) stack.push(el.shadowRoot);
       }
     }
     if (nodes.length) {
-      io = new IntersectionObserver(
+      io = new g.IntersectionObserver(
         (entries) => {
           for (const e of entries) {
             if (!e.isIntersecting) continue;
             io?.unobserve(e.target);
             const tags: string[] = [];
-            for (let n: Node | null = e.target; n; n = (n as Element).assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host ?? null : null)) {
-              pushTag(tags, pending, n);
-            }
-            void loadChain(tags.length ? tags.reverse() : [e.target.localName]).catch(() => {});
+            walkAncestors(tags, e.target);
+            if (tags.length) void loadChain(tags.reverse()).catch(() => {});
           }
         },
         { rootMargin: options.rootMargin ?? '200px' },
       );
-      for (let i = 0; i < nodes.length; i++) io.observe(nodes[i]);
+      for (const node of nodes) io.observe(node);
     }
   }
 
@@ -261,7 +290,7 @@ export function installIslandDelegation(
       idleId = undefined;
       for (const tag of idle) void loadTag(tag).catch(() => {});
     };
-    if (typeof requestIdleCallback === 'function') idleId = requestIdleCallback(run, { timeout: 5000 });
+    if (g.requestIdleCallback) idleId = g.requestIdleCallback(run, { timeout: 5000 });
     else {
       idleTimer = true;
       idleId = setTimeout(run, 1) as unknown as number;
@@ -272,7 +301,7 @@ export function installIslandDelegation(
     dispose() {
       disposed = true;
       teardown();
-      for (const tag of [...reserved]) release(tag);
+      for (const tag of reserved) release(tag);
     },
     wake: loadTag,
   };
@@ -283,14 +312,14 @@ function cloneClick(event: Event, target: EventTarget): MouseEvent | null {
     | (Window & { MouseEvent?: typeof MouseEvent; PointerEvent?: typeof PointerEvent })
     | null
     | undefined;
-  const MC = view?.MouseEvent ?? (typeof MouseEvent === 'function' ? MouseEvent : undefined);
+  const MC = view?.MouseEvent ?? g.MouseEvent;
   if (
     !MC || !(event instanceof MC) || !event.cancelable || event.defaultPrevented ||
     event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
   ) {
     return null;
   }
-  const PC = view?.PointerEvent ?? (typeof PointerEvent === 'function' ? PointerEvent : undefined);
+  const PC = view?.PointerEvent ?? g.PointerEvent;
   const clone = PC && event instanceof PC ? new PC('click', event) : new MC('click', event);
   replayed.add(clone);
   return clone;

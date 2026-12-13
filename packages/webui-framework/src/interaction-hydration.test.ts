@@ -371,3 +371,49 @@ test('coalesces pre-hydration input and change edits without cancelling native b
     { type: 'change', replayed: true },
   ]);
 });
+
+test('captures and replays non-composed change from open shadowRoot and cleans up listener on completion', async () => {
+  const root = new FakeElement();
+  const input = new FakeElement();
+  let shadowListeners = 0;
+  const shadowRoot = Object.assign(new EventTarget(), {
+    nodeType: 11,
+    host: root,
+    querySelectorAll: () => [],
+  });
+  const origAdd = shadowRoot.addEventListener.bind(shadowRoot);
+  const origRemove = shadowRoot.removeEventListener.bind(shadowRoot);
+  shadowRoot.addEventListener = (...args: Parameters<EventTarget['addEventListener']>) => {
+    if (args[0] === 'change') shadowListeners++;
+    origAdd(...args);
+  };
+  shadowRoot.removeEventListener = (...args: Parameters<EventTarget['removeEventListener']>) => {
+    if (args[0] === 'change') shadowListeners--;
+    origRemove(...args);
+  };
+  root.shadowRoot = shadowRoot;
+
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const changes: boolean[] = [];
+
+  install(root, async () => {
+    await gate;
+    input.addEventListener('change', (e) => {
+      changes.push(isInteractionReplay(e));
+    });
+  });
+  assert.equal(shadowListeners, 1, 'root.shadowRoot change listener attached while boundary is active');
+
+  // Non-composed change stops at shadowRoot (never reaches host root).
+  const ch = new Event('change', { bubbles: true, composed: false });
+  Object.defineProperty(ch, 'composedPath', { value: () => [input, shadowRoot] });
+  shadowRoot.dispatchEvent(ch);
+
+  release();
+  await settle();
+  await settle();
+
+  assert.deepEqual(changes, [true]);
+  assert.equal(shadowListeners, 0, 'shadowRoot change listener removed after load completes');
+});

@@ -14,6 +14,11 @@
       <label>{{p}} <input type="radio" name="lazy-plan" value="{{p}}" :checked="{{plan == p}}" @change="{onPlanChange(e)}"></label>
     </for>
   </fieldset>
+  <form id="lz-ext-form">
+    <label>ext free <input id="lz-ext-free" type="radio" name="ext-plan" value="free" :checked="{{extPlan == 'free'}}"></label>
+    <label>ext team <input id="lz-ext-team" type="radio" name="ext-plan" value="team" :checked="{{extPlan == 'team'}}"></label>
+  </form>
+  <label>ext pro <input id="lz-ext-pro" type="radio" form="lz-ext-form" name="ext-plan" value="pro" :checked="{{extPlan == 'pro'}}"></label>
   <label>Role
     <select id="lz-role" aria-label="Role" @change="{onRoleChange(e)}">
       <for each="r in roles">

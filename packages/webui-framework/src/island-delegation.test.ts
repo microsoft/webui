@@ -414,3 +414,82 @@ test('installIslandDelegation wakes on input/change without cancelling native ed
     else Reflect.deleteProperty(globalThis, 'customElements');
   }
 });
+
+test('installIslandDelegation captures and replays non-composed change from open ShadowRoot and removes shadow listener on settlement', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  try {
+    const doc = new FakeNode('#document');
+    const island = Object.assign(new FakeNode('shadow-form'), { parentNode: doc });
+    let shadowListeners = 0;
+    const shadowRoot = Object.assign(new EventTarget(), {
+      nodeType: 11,
+      host: island,
+    });
+    const origAdd = shadowRoot.addEventListener.bind(shadowRoot);
+    const origRemove = shadowRoot.removeEventListener.bind(shadowRoot);
+    shadowRoot.addEventListener = (...args: Parameters<EventTarget['addEventListener']>) => {
+      if (args[0] === 'change') shadowListeners++;
+      origAdd(...args);
+    };
+    shadowRoot.removeEventListener = (...args: Parameters<EventTarget['removeEventListener']>) => {
+      if (args[0] === 'change') shadowListeners--;
+      origRemove(...args);
+    };
+    const input = new FakeNode('input');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const changes: boolean[] = [];
+
+    const handle = installIslandDelegation(
+      {
+        'shadow-form': async () => {
+          await gate;
+          defined.set('shadow-form', class {} as unknown as CustomElementConstructor);
+          input.addEventListener('change', (e) => {
+            changes.push(isIslandReplay(e));
+          });
+        },
+        // Keep a second pending island so teardown() does NOT fire on shadow-form completion.
+        'other-island': async () => {},
+      },
+      { root: doc as unknown as Document },
+    );
+
+    // 1. Composed input wakes shadow-form and attaches a shadow-root change listener.
+    const inpEv = new Event('input', { bubbles: true, composed: true });
+    Object.defineProperty(inpEv, 'composedPath', { value: () => [input, shadowRoot, island, doc] });
+    doc.dispatchEvent(inpEv);
+    assert.equal(shadowListeners, 1, 'shadowRoot change capture listener must attach while loading');
+
+    // 2. Blur emits non-composed change that stops at shadowRoot (never reaches doc).
+    const chEv = new Event('change', { bubbles: true, composed: false });
+    Object.defineProperty(chEv, 'composedPath', { value: () => [input, shadowRoot] });
+    shadowRoot.dispatchEvent(chEv);
+
+    release();
+    await settle();
+    await settle();
+
+    assert.deepEqual(changes, [true], 'non-composed shadow change must replay once after hydration');
+    assert.equal(shadowListeners, 0, 'shadowRoot change listener must be removed once island settles');
+    handle.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});

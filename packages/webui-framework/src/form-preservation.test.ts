@@ -172,10 +172,10 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   assert.equal(isUserEditedControl(dirtyBox, 'checked', false), true);
   assert.equal(isUserEditedControl(dirtyBox, 'indeterminate', true), false);
 
-  // 3-way radio group: user switched from free -> pro; setting team=true must not clobber pro.
-  const radioFree = makeInput({ type: 'radio', name: 'plan', checked: false, defaultChecked: true });
-  const radioPro = makeInput({ type: 'radio', name: 'plan', checked: true, defaultChecked: false });
-  const radioTeam = makeInput({ type: 'radio', name: 'plan', checked: false, defaultChecked: false });
+  // 3-way radio group without a form owner: user switched from free -> pro; setting team=true must not clobber pro.
+  const radioFree = makeInput({ type: 'radio', name: 'plan', form: null, checked: false, defaultChecked: true });
+  const radioPro = makeInput({ type: 'radio', name: 'plan', form: null, checked: true, defaultChecked: false });
+  const radioTeam = makeInput({ type: 'radio', name: 'plan', form: null, checked: false, defaultChecked: false });
   const scope = { querySelectorAll: () => [radioFree, radioPro, radioTeam] };
   radioFree.getRootNode = () => scope;
   radioPro.getRootNode = () => scope;
@@ -183,6 +183,23 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   assert.equal(isUserEditedControl(radioFree as unknown as Element, 'checked', true), true);
   assert.equal(isUserEditedControl(radioPro as unknown as Element, 'checked', false), true);
   assert.equal(isUserEditedControl(radioTeam as unknown as Element, 'checked', true), true);
+
+  // Form-owned radio group with an external `form="id"` radio outside the <form> subtree:
+  // form.querySelectorAll misses the external radio, so form.elements must be scanned.
+  const extForm: { elements: unknown[]; querySelectorAll: () => unknown[] } = {
+    elements: [],
+    querySelectorAll: () => [formRadioFree, formRadioTeam],
+  };
+  const formRadioFree = makeInput({ type: 'radio', name: 'ext-plan', form: extForm, checked: false, defaultChecked: true });
+  const formRadioTeam = makeInput({ type: 'radio', name: 'ext-plan', form: extForm, checked: false, defaultChecked: false });
+  const extRadioPro = makeInput({ type: 'radio', name: 'ext-plan', form: extForm, checked: true, defaultChecked: false });
+  const unrelatedText = makeInput({ type: 'text', name: 'ext-plan', form: extForm, value: 'x', defaultValue: 'y' });
+  extForm.elements = [formRadioFree, formRadioTeam, unrelatedText, extRadioPro];
+  assert.equal(isUserEditedControl(formRadioTeam as unknown as Element, 'checked', true), true);
+  // Untouched form-owned group returns false.
+  extRadioPro.checked = false;
+  formRadioFree.checked = true;
+  assert.equal(isUserEditedControl(formRadioTeam as unknown as Element, 'checked', true), false);
 
   // Single-select with explicit defaultSelected
   const makeOption = (selected: boolean, defaultSelected: boolean, disabled = false) => ({

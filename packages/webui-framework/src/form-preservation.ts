@@ -108,11 +108,19 @@ export function isUserEditedControl(el: Element, name: string, next: unknown): b
     const inp = el as HTMLInputElement;
     if (inp.checked !== inp.defaultChecked) return true;
     if (inp.type === 'radio' && next && inp.name) {
-      const scope = (inp.form ?? inp.getRootNode?.()) as ParentNode | undefined;
-      if (scope?.querySelectorAll) {
-        for (const r of scope.querySelectorAll('input[type=radio]')) {
-          const ri = r as HTMLInputElement;
-          if (ri.name === inp.name && ri.form === inp.form && ri.checked !== ri.defaultChecked) return true;
+      const list = inp.form
+        ? inp.form.elements
+        : (inp.getRootNode?.() as ParentNode | undefined)?.querySelectorAll?.('input[type=radio]');
+      if (list) {
+        for (let i = 0; i < list.length; i++) {
+          const ri = list[i] as HTMLInputElement;
+          if (
+            ri.localName === 'input' &&
+            ri.type === 'radio' &&
+            ri.name === inp.name &&
+            ri.form === inp.form &&
+            ri.checked !== ri.defaultChecked
+          ) return true;
         }
       }
     }

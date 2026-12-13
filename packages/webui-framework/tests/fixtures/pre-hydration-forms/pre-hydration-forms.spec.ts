@@ -82,7 +82,26 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
     }))).toEqual({ start: 6, end: 11, direction: 'backward' });
   });
 
-  test('preserves checkbox, radio, select, text, and textarea edits against deferred writes during w-hydrate="lazy"', async ({ page }) => {
+  test('replays non-composed @change after edit and blur inside open Shadow DOM across w-hydrate="interaction"', async ({ page }) => {
+    await page.goto(fixture);
+    const commitInput = page.locator('#ix-commit');
+    const commitMirror = page.locator('#ix-commit-mirror');
+
+    await expect(commitInput).toHaveValue('initial commit');
+
+    // Edit an @change-only text input inside open Shadow DOM, then blur BEFORE hydration releases.
+    await commitInput.focus();
+    await commitInput.fill('shadow blur commit');
+    await page.locator('#outside-focus').focus();
+
+    await page.evaluate(() => window.releaseFormInteraction());
+    await expect(page.locator('test-interaction-form')).toHaveJSProperty('$ready', true);
+
+    await expect(commitInput).toHaveValue('shadow blur commit');
+    await expect(commitMirror).toHaveText('shadow blur commit');
+  });
+
+  test('preserves checkbox, radio (including external form= radios), select, text, and textarea edits against deferred writes during w-hydrate="lazy"', async ({ page }) => {
     await page.goto(fixture);
     const lazyHost = page.locator('#lazy-form');
 
@@ -97,21 +116,24 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
       const query = root.querySelector<HTMLInputElement>('#lz-query')!;
       const note = root.querySelector<HTMLTextAreaElement>('#lz-note')!;
       const agree = root.querySelector<HTMLInputElement>('#lz-agree')!;
-      const radioPro = root.querySelector<HTMLInputElement>('input[type="radio"][value="pro"]')!;
+      const radioPro = root.querySelector<HTMLInputElement>('input[type="radio"][name="lazy-plan"][value="pro"]')!;
+      const extRadioPro = root.querySelector<HTMLInputElement>('#lz-ext-pro')!;
       const role = root.querySelector<HTMLSelectElement>('#lz-role')!;
 
       query.value = 'User typed draft';
       note.value = 'User multiline\nnote';
       agree.checked = true;
       radioPro.checked = true;
+      extRadioPro.checked = true;
       role.value = 'editor';
 
-      // Queue deferred writes with conflicting values (including 3rd radio 'team' & 3rd option 'admin').
+      // Queue deferred writes with conflicting values (including 3rd radio 'team', external form 'team', & 3rd option 'admin').
       host.setState({
         query: 'Stale SSR query',
         note: 'Stale SSR note',
         agree: false,
         plan: 'team',
+        extPlan: 'team',
         role: 'admin',
         status: 'deferred-status-applied',
       });
@@ -130,8 +152,10 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
       const query = root.querySelector<HTMLInputElement>('#lz-query')!;
       const note = root.querySelector<HTMLTextAreaElement>('#lz-note')!;
       const agree = root.querySelector<HTMLInputElement>('#lz-agree')!;
-      const radioPro = root.querySelector<HTMLInputElement>('input[type="radio"][value="pro"]')!;
-      const radioTeam = root.querySelector<HTMLInputElement>('input[type="radio"][value="team"]')!;
+      const radioPro = root.querySelector<HTMLInputElement>('input[type="radio"][name="lazy-plan"][value="pro"]')!;
+      const radioTeam = root.querySelector<HTMLInputElement>('input[type="radio"][name="lazy-plan"][value="team"]')!;
+      const extRadioPro = root.querySelector<HTMLInputElement>('#lz-ext-pro')!;
+      const extRadioTeam = root.querySelector<HTMLInputElement>('#lz-ext-team')!;
       const role = root.querySelector<HTMLSelectElement>('#lz-role')!;
       const status = root.querySelector<HTMLOutputElement>('#lz-status')!;
       return {
@@ -140,6 +164,8 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
         agree: agree.checked,
         radioPro: radioPro.checked,
         radioTeam: radioTeam.checked,
+        extRadioPro: extRadioPro.checked,
+        extRadioTeam: extRadioTeam.checked,
         role: role.value,
         status: status.textContent,
       };
@@ -150,6 +176,8 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
       agree: true,
       radioPro: true,
       radioTeam: false,
+      extRadioPro: true,
+      extRadioTeam: false,
       role: 'editor',
       status: 'deferred-status-applied',
     });
@@ -162,7 +190,8 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
     await expect(lazyHost.locator('#lz-query')).toHaveValue('Updated query');
     await expect(lazyHost.locator('#lz-note')).toHaveValue('Updated note');
     await expect(lazyHost.locator('#lz-agree')).toBeChecked();
-    await expect(lazyHost.locator('input[type="radio"][value="free"]')).toBeChecked();
+    await expect(lazyHost.locator('input[type="radio"][name="lazy-plan"][value="free"]')).toBeChecked();
+    await expect(lazyHost.locator('#lz-ext-free')).toBeChecked();
     await expect(lazyHost.locator('#lz-role')).toHaveValue('viewer');
   });
 
@@ -177,7 +206,7 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
     const lazyHost = page.locator('#lazy-form');
     const query = lazyHost.locator('#lz-query');
     const agree = lazyHost.locator('#lz-agree');
-    const radioPro = lazyHost.locator('input[type="radio"][value="pro"]');
+    const radioPro = lazyHost.locator('input[type="radio"][name="lazy-plan"][value="pro"]');
     const role = lazyHost.locator('#lz-role');
 
     try {

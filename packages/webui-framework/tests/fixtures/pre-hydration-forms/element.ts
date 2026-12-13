@@ -17,6 +17,7 @@ export class TestStaticCard extends WebUIElement {
 export class TestInteractionForm extends WebUIElement {
   @observable query = '';
   @observable note = '';
+  @observable commitText = '';
 
   onQueryInput(e: Event): void {
     this.query = (e.currentTarget as HTMLInputElement).value;
@@ -24,6 +25,10 @@ export class TestInteractionForm extends WebUIElement {
 
   onNoteInput(e: Event): void {
     this.note = (e.currentTarget as HTMLTextAreaElement).value;
+  }
+
+  onCommitChange(e: Event): void {
+    this.commitText = (e.currentTarget as HTMLInputElement).value;
   }
 
   resetAll(): void {
@@ -38,6 +43,7 @@ export class TestLazyForm extends WebUIElement {
   @observable agree = false;
   @observable plans: string[] = [];
   @observable plan = '';
+  @observable extPlan = '';
   @observable roles: Array<{ value: string; label: string }> = [];
   @observable role = '';
   @observable status = '';
@@ -67,6 +73,7 @@ export class TestLazyForm extends WebUIElement {
     this.note = 'Updated note';
     this.agree = true;
     this.plan = 'free';
+    this.extPlan = 'free';
     this.role = 'viewer';
     this.status = 'reactive-applied';
   }

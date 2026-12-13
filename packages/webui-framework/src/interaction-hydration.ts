@@ -76,8 +76,33 @@ export function installInteractionHydration(
   let listening = true;
   let disposed = false;
   let queuedEdits: Map<EventTarget, number> | undefined;
+  let shadowChangeRoots: Set<EventTarget> | undefined;
   const disposal: DisposalSlot = {};
   const dispose = createDisposer(disposal);
+
+  const watchShadowRoot = (candidate: EventTarget | null | undefined): void => {
+    if (
+      !listening ||
+      !candidate ||
+      candidate === root ||
+      (candidate as Node).nodeType !== 11 ||
+      shadowChangeRoots?.has(candidate)
+    ) return;
+    (shadowChangeRoots ??= new Set()).add(candidate);
+    candidate.addEventListener('change', replayEdit, true);
+  };
+
+  const watchEventShadow = (event: Event): void => {
+    const path = event.composedPath ? event.composedPath() : [];
+    for (let i = 0; i < path.length; i++) {
+      const node = path[i];
+      if (node === root) break;
+      if ((node as Node | null)?.nodeType === 11) {
+        watchShadowRoot(node);
+        break;
+      }
+    }
+  };
 
   const remove = (): void => {
     if (!listening) return;
@@ -87,6 +112,10 @@ export function installInteractionHydration(
     }
     for (let i = 0; i < EDIT_EVENTS.length; i++) {
       root.removeEventListener(EDIT_EVENTS[i], replayEdit, true);
+    }
+    if (shadowChangeRoots) {
+      for (const sr of shadowChangeRoots) sr.removeEventListener('change', replayEdit, true);
+      shadowChangeRoots = undefined;
     }
 
     root.removeEventListener('click', replay, true);
@@ -113,12 +142,14 @@ export function installInteractionHydration(
     return loading;
   };
 
-  const wake = (): void => {
+  const wake = (event: Event): void => {
+    watchEventShadow(event);
     void ensureLoaded().catch(() => {});
   };
 
   const replayEdit = (event: Event): void => {
     if (!listening || hasTraversed(event, root)) return;
+    watchEventShadow(event);
     const target = event.composedPath()[0] ?? event.target;
     const type = event.type;
     const bit = type === 'input' ? 1 : 2;
@@ -136,15 +167,16 @@ export function installInteractionHydration(
       }, clear);
       return;
     }
-    wake();
+    void ensureLoaded().catch(() => {});
   };
 
   const replay = (event: Event): void => {
     if (!listening || hasTraversed(event, root)) return;
+    watchEventShadow(event);
     const target = event.composedPath()[0] ?? event.target;
     const replayEvent = target ? cloneClick(event, target, root) : null;
     if (!replayEvent) {
-      wake();
+      void ensureLoaded().catch(() => {});
       return;
     }
     event.preventDefault();
@@ -162,6 +194,7 @@ export function installInteractionHydration(
   for (let i = 0; i < EDIT_EVENTS.length; i++) {
     root.addEventListener(EDIT_EVENTS[i], replayEdit, true);
   }
+  watchShadowRoot(root.shadowRoot);
   root.addEventListener('click', replay, true);
   return dispose;
 }

@@ -225,6 +225,65 @@ startFixtureServer({
       send(200, js, 'application/javascript; charset=utf-8');
       return true;
     }
+    if (url.pathname === '/island-delegation/shadow-form.html') {
+      const data = JSON.stringify({
+        state: { committed: 'initial' },
+        templates: {
+          'island-shadow-form': {
+            v: 8,
+            h: '',
+            sd: 1,
+            l: [5, 0, 1],
+            p: ['committed'],
+            tx: [[[2, 0], [0]]],
+            a: [['value', 4, 0]],
+            ag: [[1, 0, 1]],
+            eg: [['change', [['onCommit', [['e']], 1, 1]]]],
+            dp: { committed: [0, 1] },
+            tr: ['committed'],
+            fc: 1,
+          },
+        },
+      });
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Shadow Island Change Replay</title></head><body>
+        <island-shadow-form>
+          <template shadowrootmode="open">
+            <input id="sf-input" type="text" value="initial">
+            <output id="sf-mirror">initial</output>
+          </template>
+        </island-shadow-form>
+        <button id="sf-outside" type="button">Outside</button>
+        <script type="application/json" id="webui-data">${data}</script>
+        <script type="module">
+          import { installIslandDelegation } from '/framework-dist/island-delegation.js';
+          let release;
+          window.__releaseShadowForm = () => release?.();
+          const gate = new Promise((r) => { release = r; });
+          installIslandDelegation({
+            'island-shadow-form': async () => {
+              await gate;
+              await import('/island-delegation/shadow-form.js');
+            },
+          });
+        </script>
+      </body></html>`;
+      send(200, html, 'text/html; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/shadow-form.js') {
+      const js = `
+        import { WebUIElement, observable } from '/framework-dist/index.js';
+        import { startRuntime } from '/framework-dist/runtime.js';
+        class IslandShadowForm extends WebUIElement {
+          onCommit(e) { this.committed = e.currentTarget.value; }
+        }
+        observable(IslandShadowForm.prototype, 'committed');
+        IslandShadowForm.define('island-shadow-form');
+        startRuntime();
+      `;
+      send(200, js, 'application/javascript; charset=utf-8');
+      return true;
+    }
     if (url.pathname.startsWith('/mpa-navigation/')) {
       const mpaMatch = url.pathname.match(/^\/mpa-navigation\/(plain|speculation)\/(page-a|page-b)$/);
       if (mpaMatch) {
