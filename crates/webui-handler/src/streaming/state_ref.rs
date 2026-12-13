@@ -485,7 +485,6 @@ fn partition_whole_keys(
     let mut pi = 0usize;
     let mut ci = 0usize;
     let mut reused_present = 0usize;
-    let mut saved_bytes = 0usize;
     let mut extra_bytes = 0usize;
     let mut has_extra = false;
 
@@ -521,15 +520,67 @@ fn partition_whole_keys(
             let key = input.reachability.hydration_key(id)?;
             if history.changed_keys.contains(key) {
                 history.delta_key_ids.push(id);
-            } else if let Some(value) = state_obj.get(key) {
+            } else if state_obj.contains_key(key) {
                 reused_present += 1;
-                saved_bytes =
-                    saved_bytes.saturating_add(estimate_saved_entry_bytes(state_obj, key, value));
             }
         }
     }
 
+    // Only price shared (saved) keys when non-subset extra keys exist and need
+    // the cost gate; exact-subset reuse skips value traversal completely.
+    let saved_bytes = if has_extra && reused_present > 0 {
+        estimate_shared_whole_saved_bytes(
+            history,
+            input,
+            state_obj,
+            extra_bytes.max(NON_SUBSET_MIN_SAVED_BYTES),
+        )
+    } else {
+        0
+    };
+
     Some((reused_present, saved_bytes, extra_bytes, has_extra))
+}
+
+/// Sum lower-bound saved bytes across unchanged shared whole keys (`prev ∩ cur`),
+/// stopping early once `target_bytes` is met.
+fn estimate_shared_whole_saved_bytes(
+    history: &RangeStateHistory,
+    input: &RangeStateInput<'_>,
+    state_obj: StateObjectRef<'_>,
+    target_bytes: usize,
+) -> usize {
+    let prev = &history.whole_keys;
+    let cur = input.state_key_ids;
+    let mut pi = 0usize;
+    let mut ci = 0usize;
+    let mut saved_bytes = 0usize;
+
+    while pi < prev.len() && ci < cur.len() {
+        match prev[pi].cmp(&cur[ci]) {
+            std::cmp::Ordering::Less => pi += 1,
+            std::cmp::Ordering::Greater => ci += 1,
+            std::cmp::Ordering::Equal => {
+                let id = cur[ci];
+                pi += 1;
+                ci += 1;
+                let Some(key) = input.reachability.hydration_key(id) else {
+                    continue;
+                };
+                if history.changed_keys.contains(key) {
+                    continue;
+                }
+                if let Some(value) = state_obj.get(key) {
+                    saved_bytes = saved_bytes
+                        .saturating_add(estimate_saved_entry_bytes(state_obj, key, value));
+                    if saved_bytes >= target_bytes {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    saved_bytes
 }
 
 fn can_reuse_narrow_key(
@@ -700,28 +751,89 @@ fn walk_value_bytes(
             }
             StateKind::Array(arr) => {
                 let len = arr.len();
-                total = total.saturating_add(len.saturating_add(2));
-                if require_complete && visits.saturating_add(len) > max_visits {
-                    return None;
-                }
-                for item in arr.iter() {
-                    stack.push(item);
+                total = total.saturating_add(2usize.saturating_add(len.saturating_sub(1)));
+                let remaining = max_visits.saturating_sub(visits.saturating_add(stack.len()));
+                if require_complete {
+                    if len > remaining {
+                        return None;
+                    }
+                    for item in arr.iter() {
+                        stack.push(item);
+                    }
+                } else {
+                    for item in arr.iter().take(remaining) {
+                        stack.push(item);
+                    }
                 }
             }
             StateKind::Object(map) => {
                 let len = map.len();
-                total = total.saturating_add(2);
-                if require_complete && visits.saturating_add(len) > max_visits {
+                total = total.saturating_add(2usize.saturating_add(len.saturating_sub(1)));
+                let remaining = max_visits.saturating_sub(visits.saturating_add(stack.len()));
+                if require_complete && len > remaining {
                     return None;
                 }
-                for index in 0..len {
-                    if let Some((k, v)) = map.entry_at(index) {
-                        total = total.saturating_add(k.len().saturating_add(4));
-                        stack.push(v);
-                    }
-                }
+                let limit = if require_complete {
+                    len
+                } else {
+                    len.min(remaining)
+                };
+                push_object_entries(map, limit, &mut total, &mut stack);
             }
         }
     }
     Some(total)
+}
+
+fn push_object_entries<'a>(
+    map: StateObjectRef<'a>,
+    limit: usize,
+    total: &mut usize,
+    stack: &mut Vec<StateRef<'a>>,
+) {
+    if let Some(json_map) = map.as_json_map() {
+        for (k, v) in json_map.iter().take(limit) {
+            *total = total.saturating_add(k.len().saturating_add(3));
+            stack.push(StateRef::from_json_value(v));
+        }
+        return;
+    }
+    for index in 0..limit {
+        if let Some((k, v)) = map.entry_at(index) {
+            *total = total.saturating_add(k.len().saturating_add(3));
+            stack.push(v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn walk_value_bytes_bounds_queued_work_for_wide_arrays_objects_and_siblings() {
+        // Wide 100,000-element saved array must stay bounded by `max_visits` without
+        // queueing all 100,000 child refs, and still return a valid positive lower bound.
+        let wide_arr = Value::Array(vec![json!(1); 100_000]);
+        let saved_arr = walk_value_bytes(StateRef::from_json_value(&wide_arr), 256, false);
+        assert!(saved_arr.is_some_and(|bytes| bytes >= 100_000));
+
+        // Wide 2,000-key saved object must stay O(limit) and bounded.
+        let wide_obj = Value::Object((0..2_000).map(|i| (format!("k{i:04}"), json!(i))).collect());
+        let saved_obj = walk_value_bytes(StateRef::from_json_value(&wide_obj), 256, false);
+        assert!(saved_obj.is_some_and(|bytes| bytes >= 2_000));
+
+        // Sibling arrays whose combined pending children exceed `max_visits` (even
+        // though each individual array is smaller than `max_visits`) must fail closed.
+        let siblings = Value::Array((0..20).map(|_| Value::Array(vec![json!(1); 100])).collect());
+        assert_eq!(
+            walk_value_bytes(StateRef::from_json_value(&siblings), 1_024, true),
+            None
+        );
+
+        // Small complete extra value fits inside the budget and returns an upper bound.
+        let small = json!({"a": [1, 2, "ok"]});
+        assert!(walk_value_bytes(StateRef::from_json_value(&small), 1_024, true).is_some());
+    }
 }
