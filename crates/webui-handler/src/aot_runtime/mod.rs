@@ -584,6 +584,40 @@ pub fn write_full_state<W: ResponseWriter + ?Sized>(
     crate::write_full_state(&mut bridge, scratch, state)
 }
 
+/// Pre-decoded canonical `hydration_reads` subset used by AOT bootstrap and partial
+/// state serialization when a protocol contains narrow event/property read plans.
+pub struct AotHydrationReads {
+    pub(crate) protocol: webui_protocol::WebUIProtocol,
+}
+
+impl AotHydrationReads {
+    /// Decode a compact protobuf carrying only `hydration_reads` and `client_fragments`.
+    pub fn from_protobuf(bytes: &[u8]) -> Result<Self> {
+        let protocol = webui_protocol::WebUIProtocol::from_protobuf(bytes)?;
+        Ok(Self { protocol })
+    }
+}
+
+/// Write compiler-projected render state combining whole `keys` with canonical
+/// narrow `hydration_reads` for `tags`.
+pub fn write_projected_state_with_reads<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    scratch: &mut Vec<u8>,
+    state: StateRef<'_>,
+    keys: &[&str],
+    reads: (&AotHydrationReads, &[&str]),
+) -> Result<()> {
+    let (reads_holder, tags) = reads;
+    let whole = crate::KeyView::Borrowed(keys);
+    if let Some(selection) =
+        crate::hydration_reads::select(&reads_holder.protocol, tags.iter().copied(), whole, false)?
+    {
+        let mut bridge = DynWriterBridge(writer);
+        return selection.write(&mut bridge, scratch, state, whole);
+    }
+    write_projected_state(writer, scratch, state, keys)
+}
+
 /// Write compiler-projected render state for a sorted, deduplicated key slice.
 pub fn write_projected_state<W: ResponseWriter + ?Sized>(
     writer: &mut W,

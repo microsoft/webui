@@ -39,6 +39,8 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) has_routes: bool,
     pub(crate) has_lazy: bool,
     pub(crate) has_boundaries: bool,
+    pub(crate) has_hydration_reads: bool,
+    pub(crate) hydration_reads_bytes: Option<Vec<u8>>,
     pub(crate) has_authored_raw_signals: bool,
     pub(crate) has_style_closures: bool,
     pub(crate) has_style_chunks: bool,
@@ -196,7 +198,7 @@ pub(crate) fn analyze_protocol(
     let (component_asset_manifest, component_asset_links, component_asset_hrefs) =
         codegen::collect_component_asset_styles(protocol)?;
 
-    let graph = analyze_fragment_graph(protocol, &fragment_ids);
+    let graph = analyze_fragment_graph(protocol, &fragment_ids)?;
     let component_props = analyze_component_props(protocol, &fragment_ids, &graph);
 
     let (route_groups, fragment_route_group) =
@@ -238,11 +240,12 @@ pub(crate) fn analyze_protocol(
 
     let mut static_entry_bootstraps = HashMap::new();
     let has_hydration_reads = !protocol.hydration_reads.is_empty();
-    if !graph.has_routes
-        && !graph.has_lazy
-        && !has_hydration_reads
-        && plugin == CodegenPlugin::WebUI
-    {
+    let hydration_reads_bytes = if has_hydration_reads {
+        Some(encode_hydration_reads_subset(protocol)?)
+    } else {
+        None
+    };
+    if !graph.has_routes && !graph.has_lazy && plugin == CodegenPlugin::WebUI {
         for entry_id in &graph.entry_targets {
             let bootstrap = build_static_entry_bootstrap(
                 protocol,
@@ -292,6 +295,8 @@ pub(crate) fn analyze_protocol(
         has_routes: graph.has_routes,
         has_lazy: graph.has_lazy,
         has_boundaries: graph.has_boundaries,
+        has_hydration_reads,
+        hydration_reads_bytes,
         has_authored_raw_signals: graph.has_authored_raw_signals,
         has_style_closures: !protocol.style_closures.is_empty(),
         has_style_chunks: !protocol.style_chunks.is_empty(),
@@ -639,7 +644,33 @@ struct FragmentGraph {
     has_authored_raw_signals: bool,
 }
 
-fn analyze_fragment_graph(protocol: &WebUIProtocol, fragment_ids: &[String]) -> FragmentGraph {
+fn encode_hydration_reads_subset(protocol: &WebUIProtocol) -> Result<Vec<u8>> {
+    let mut subset = WebUIProtocol {
+        hydration_reads: protocol.hydration_reads.clone(),
+        ..WebUIProtocol::default()
+    };
+    for owner in protocol.hydration_reads.keys() {
+        subset
+            .components
+            .insert(owner.clone(), webui_protocol::ComponentData::default());
+    }
+    for (id, frag) in &protocol.client_fragments {
+        subset.client_fragments.insert(
+            id.clone(),
+            webui_protocol::ClientFragmentData {
+                owner: frag.owner.clone(),
+                entry: frag.entry,
+                ..webui_protocol::ClientFragmentData::default()
+            },
+        );
+    }
+    Ok(subset.to_protobuf()?)
+}
+
+fn analyze_fragment_graph(
+    protocol: &WebUIProtocol,
+    fragment_ids: &[String],
+) -> Result<FragmentGraph> {
     let mut component_targets: BTreeSet<String> = BTreeSet::new();
     let mut subfragment_in_degree: HashMap<String, usize> = HashMap::new();
     let mut lazy_fragment_bits: HashMap<String, u32> = HashMap::new();
@@ -666,6 +697,13 @@ fn analyze_fragment_graph(protocol: &WebUIProtocol, fragment_ids: &[String]) -> 
                     component_targets.insert(comp.fragment_id.clone());
                 }
                 Some(Fragment::ForLoop(fl)) => {
+                    if fl.virtual_config.is_some() {
+                        return Err(crate::CodegenError::UnsupportedFeature {
+                            feature: "virtualized <for> repeats",
+                            fragment: id.clone(),
+                            help: "use runtime `WebUIHandler` with `Protocol` for protocols containing virtualized repeats",
+                        });
+                    }
                     *subfragment_in_degree
                         .entry(fl.fragment_id.clone())
                         .or_insert(0) += 1;
@@ -756,7 +794,7 @@ fn analyze_fragment_graph(protocol: &WebUIProtocol, fragment_ids: &[String]) -> 
         }
     }
 
-    FragmentGraph {
+    Ok(FragmentGraph {
         component_targets,
         entry_targets,
         shared_or_recursive,
@@ -765,7 +803,7 @@ fn analyze_fragment_graph(protocol: &WebUIProtocol, fragment_ids: &[String]) -> 
         has_lazy,
         has_boundaries,
         has_authored_raw_signals,
-    }
+    })
 }
 
 fn collect_route_targets_iterative<'a>(

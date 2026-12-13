@@ -48,6 +48,7 @@ pub struct StaticRouteNode {
     pub pending_component_idx: Option<u32>,
     pub error_component: &'static str,
     pub error_component_idx: Option<u32>,
+    pub content_fragment_id: &'static str,
     pub content_fragment_idx: Option<u32>,
     pub streaming_style_source: bool,
     pub children: &'static [StaticRouteNode],
@@ -464,6 +465,7 @@ pub struct StaticPartialRequest<'a> {
     pub inventory_hex: &'a str,
     pub component_bits: &'a [u32],
     pub chain: Vec<RouteChainEntry>,
+    pub hydration_reads: Option<&'a super::AotHydrationReads>,
 }
 
 /// Produce a partial-navigation JSON response from any [`crate::StateSource`],
@@ -478,6 +480,7 @@ pub fn render_static_partial(
         inventory_hex,
         component_bits,
         mut chain,
+        hydration_reads,
     } = request;
     let client_inv = parse_inventory(inventory_hex)?;
     let mut updated_inv = client_inv.clone();
@@ -486,11 +489,13 @@ pub fn render_static_partial(
     // Resolve navigation state projection across reachable components.
     let mut full_state = false;
     let mut nav_keys: Vec<&'static str> = Vec::new();
+    let mut reachable_names: Vec<&'static str> = Vec::with_capacity(component_bits.len());
     for &idx in component_bits {
         let Some(comp) = meta.components.get(idx as usize) else {
             full_state = true;
             continue;
         };
+        reachable_names.push(comp.name);
         if !has_component(&client_inv, comp.component_bit) {
             needed.push(comp);
         }
@@ -507,6 +512,19 @@ pub fn render_static_partial(
         nav_keys.sort_unstable();
         nav_keys.dedup();
     }
+    let narrow_reads = if !full_state {
+        match hydration_reads {
+            Some(reads_holder) => crate::hydration_reads::select(
+                &reads_holder.protocol,
+                reachable_names.iter().copied(),
+                crate::KeyView::Borrowed(&nav_keys),
+                false,
+            )?,
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // Resolve cache tags and invalidation templates across the chain.
     let mut accumulated_params: HashMap<String, String> = HashMap::new();
@@ -598,18 +616,37 @@ pub fn render_static_partial(
         sink.write(",")?;
     }
     sink.write("\"state\":")?;
-    write_partial_state_json(&mut sink, &mut scratch, state, full_state, &nav_keys)?;
+    write_partial_state_json(
+        &mut sink,
+        &mut scratch,
+        state,
+        PartialStateSpec {
+            full_state,
+            nav_keys: &nav_keys,
+            narrow_reads: narrow_reads.as_ref(),
+        },
+    )?;
     sink.write("}")?;
     Ok(out)
+}
+
+struct PartialStateSpec<'a> {
+    full_state: bool,
+    nav_keys: &'a [&'static str],
+    narrow_reads: Option<&'a crate::hydration_reads::ReadSelection<'a>>,
 }
 
 fn write_partial_state_json(
     sink: &mut super::StringSink<'_>,
     scratch: &mut Vec<u8>,
     state: StateRef<'_>,
-    full_state: bool,
-    nav_keys: &[&str],
+    spec: PartialStateSpec<'_>,
 ) -> Result<()> {
+    let PartialStateSpec {
+        full_state,
+        nav_keys,
+        narrow_reads,
+    } = spec;
     if full_state {
         let Some(obj) = state.as_object() else {
             serde_json::to_writer(&mut *scratch, &state)
@@ -658,6 +695,15 @@ fn write_partial_state_json(
         if let Some(v) = obj.get(key) {
             projected.insert(key.to_owned(), v.to_value());
         }
+    }
+    if let Some(events) = narrow_reads {
+        let mut narrow_source = Map::new();
+        obj.for_each_entry(&mut |key, value| {
+            if key != STATE_INJECT_KEY && events.contains(key) {
+                narrow_source.insert(key.to_owned(), value.to_value());
+            }
+        });
+        events.take_present(&mut narrow_source, &mut projected)?;
     }
     serde_json::to_writer(&mut *scratch, &projected)
         .map_err(|e| HandlerError::Rendering(e.to_string()))?;

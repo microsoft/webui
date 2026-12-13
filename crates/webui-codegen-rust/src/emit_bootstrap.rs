@@ -634,6 +634,21 @@ fn emit_static_body_end_bootstrap(
             "{indent}aot::write_full_state(out, &mut ctx.scratch, ctx.root)?;"
         );
         let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
+    } else if analyzed.has_hydration_reads {
+        let keys_lits: Vec<String> = sb.hydration_keys.iter().map(|k| rust_str_lit(k)).collect();
+        let tag_lits: Vec<String> = sb
+            .reachable_components
+            .iter()
+            .map(|t| rust_str_lit(t))
+            .collect();
+        let _ = writeln!(out, "{indent}out.write(\",\\\"state\\\":\")?;");
+        let _ = writeln!(
+            out,
+            "{indent}aot::write_projected_state_with_reads(out, &mut ctx.scratch, ctx.root, &[{}], (hydration_reads()?, &[{}]))?;",
+            keys_lits.join(", "),
+            tag_lits.join(", "),
+        );
+        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
     } else if sb.hydration_keys.is_empty() {
         let combined = format!(",\"state\":{{}}{suffix}");
         let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&combined));
@@ -1163,6 +1178,15 @@ fn emit_dynamic_route_and_reachability_helpers(
     let _ = writeln!(out, "        if let Some(__routes) = __info.route_group {{");
     let _ = writeln!(out, "            if let Some((__idx, __m)) = aot::routes::select_best_static_route(__routes, &__base, &__segments) {{");
     let _ = writeln!(out, "                let __r = &__routes[__idx];");
+    let _ = writeln!(
+        out,
+        "                if !__r.content_fragment_id.is_empty() {{"
+    );
+    let _ = writeln!(
+        out,
+        "                    __stack.push((__r.content_fragment_id, None, __base.clone()));"
+    );
+    let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "                let __rbase = aot::routes::next_route_base(request_path, __m.consumed_segments);");
     let _ = writeln!(out, "                if !__r.component.is_empty() {{");
     let _ = writeln!(out, "                    let __inv = __r.component_idx.filter(|&i| COMPONENTS.get(i as usize).is_some_and(|c| c.has_template_payload));");
@@ -1433,7 +1457,14 @@ fn emit_dynamic_body_end_fn(
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }} else {{ __full_state = true; break; }}");
         let _ = writeln!(out, "    }}");
-        let _ = writeln!(out, "    if __full_state {{ aot::write_full_state(out, &mut ctx.scratch, ctx.root)?; }} else {{ __keys.sort_unstable(); __keys.dedup(); aot::write_projected_state(out, &mut ctx.scratch, ctx.root, &__keys)?; }}");
+        if analyzed.has_hydration_reads {
+            let _ = writeln!(
+                out,
+                "    if __full_state {{ aot::write_full_state(out, &mut ctx.scratch, ctx.root)?; }} else {{ __keys.sort_unstable(); __keys.dedup(); let __tags: Vec<&'static str> = __reachable.iter().filter_map(|&i| COMPONENTS.get(i as usize).map(|c| c.name)).collect(); aot::write_projected_state_with_reads(out, &mut ctx.scratch, ctx.root, &__keys, (hydration_reads()?, &__tags))?; }}"
+            );
+        } else {
+            let _ = writeln!(out, "    if __full_state {{ aot::write_full_state(out, &mut ctx.scratch, ctx.root)?; }} else {{ __keys.sort_unstable(); __keys.dedup(); aot::write_projected_state(out, &mut ctx.scratch, ctx.root, &__keys)?; }}");
+        }
     } else {
         let _ = writeln!(
             out,

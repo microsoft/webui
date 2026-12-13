@@ -77,6 +77,34 @@ pub mod todo_100_plain {
 pub const TODO_100_PROTO: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/todo_100.protocol.bin"));
 
+pub mod tri_check {
+    include!(concat!(env!("OUT_DIR"), "/tri_check_aot.rs"));
+}
+pub const TRI_CHECK_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/tri_check.protocol.bin"));
+
+pub mod tri_check_routed {
+    include!(concat!(env!("OUT_DIR"), "/tri_check_routed_aot.rs"));
+}
+pub const TRI_CHECK_ROUTED_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/tri_check_routed.protocol.bin"));
+
+pub mod route_boundary_content {
+    include!(concat!(env!("OUT_DIR"), "/route_boundary_content_aot.rs"));
+}
+pub const ROUTE_BOUNDARY_CONTENT_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/route_boundary_content.protocol.bin"
+));
+
+pub mod shared_repeat_inner {
+    include!(concat!(env!("OUT_DIR"), "/shared_repeat_inner_aot.rs"));
+}
+pub const SHARED_REPEAT_INNER_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shared_repeat_inner.protocol.bin"
+));
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]

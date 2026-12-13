@@ -624,5 +624,139 @@ fn fixture_specs() -> Vec<FixtureSpec<'static>> {
                 ),
             ],
         },
+        // 11. Route-free, lazy-free `tri-check` producing `hydration_reads` (:indeterminate)
+        FixtureSpec {
+            name: "tri_check",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Tri Check</title></head>
+<body><tri-check></tri-check></body>
+</html>"#,
+                ),
+                (
+                    "tri-check/tri-check.html",
+                    r#"<template><input type="checkbox" :checked="{{done}}" :indeterminate="{{mixed}}" /><p>{{serverLabel}}</p></template>"#,
+                ),
+                (
+                    "tri-check/tri-check.ts",
+                    r#"import { WebUIElement } from '@microsoft/webui-framework';
+class TriCheck extends WebUIElement {}
+TriCheck.define('tri-check');"#,
+                ),
+            ],
+        },
+        // 12. Routed `tri-check` verifying dynamic bootstrap AND `render_partial` narrow `hydration_reads`
+        FixtureSpec {
+            name: "tri_check_routed",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Routed Tri Check</title></head>
+<body>
+  <route path="/check" component="tri-check" exact></route>
+</body>
+</html>"#,
+                ),
+                (
+                    "tri-check/tri-check.html",
+                    r#"<template><input type="checkbox" :checked="{{done}}" :indeterminate="{{mixed}}" /><p>{{serverLabel}}</p></template>"#,
+                ),
+                (
+                    "tri-check/tri-check.ts",
+                    r#"import { WebUIElement } from '@microsoft/webui-framework';
+class TriCheck extends WebUIElement {}
+TriCheck.define('tri-check');"#,
+                ),
+            ],
+        },
+        // 13. Matched route direct `<boundary>` (`content_fragment_id`) containing a template-bearing component only reachable there
+        FixtureSpec {
+            name: "route_boundary_content",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Route Boundary</title></head>
+<body>
+  <route path="/feed" component="rb-shell" exact>
+    <boundary name="inline-feed">
+      <rb-only-in-boundary msg="{{msg}}"></rb-only-in-boundary>
+    </boundary>
+  </route>
+</body>
+</html>"#,
+                ),
+                (
+                    "rb-shell/rb-shell.html",
+                    r#"<template><section class="shell"><h1>{{heading}}</h1></section></template>"#,
+                ),
+                (
+                    "rb-only-in-boundary/rb-only-in-boundary.html",
+                    r#"<template><aside class="boundary-only">{{msg}}</aside></template>"#,
+                ),
+                (
+                    "rb-only-in-boundary/rb-only-in-boundary.css",
+                    r#".boundary-only { color: teal; }"#,
+                ),
+            ],
+        },
+        // 14. Shared named `<for id="...">` helper with an anonymous inner `<for>` loop (and global fallback)
+        FixtureSpec {
+            name: "shared_repeat_inner",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[(
+                "index.html",
+                r#"<!DOCTYPE html>
+<html>
+<head><title>Shared Repeat Inner</title></head>
+<body>
+  <section class="primary">
+    <for id="group-rows" each="group in primaryGroups">
+      <div class="group">
+        <h2>{{group.title}}</h2>
+        <ul>
+          <for each="entry in group.entries">
+            <li data-fb="{{entry.missingOnEntry}}">{{group.title}}::{{entry.name}}</li>
+          </for>
+        </ul>
+      </div>
+    </for>
+  </section>
+  <section class="secondary">
+    <for id="group-rows" each="group in secondaryGroups" />
+  </section>
+</body>
+</html>"#,
+            )],
+        },
     ]
 }

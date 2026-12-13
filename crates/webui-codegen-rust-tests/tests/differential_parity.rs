@@ -545,3 +545,141 @@ fn parity_render_partial_across_all_state_sources() {
         );
     }
 }
+
+#[test]
+fn parity_hydration_reads_static_and_routed_and_partial() {
+    #[derive(serde::Serialize, webui_state::WebUIState)]
+    #[webui(rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase")]
+    struct TriCheckState {
+        done: bool,
+        mixed: bool,
+        server_label: String,
+        unrelated_secret: String,
+    }
+
+    let native = TriCheckState {
+        done: false,
+        mixed: true,
+        server_label: "Partially selected".to_owned(),
+        unrelated_secret: "must-not-be-projected".to_owned(),
+    };
+    let val = serde_json::to_value(&native).unwrap();
+    let json_str = serde_json::to_string(&native).unwrap();
+    let mut tape_buf = JsonTapeBuf::new();
+    let tape = tape_buf.parse(&json_str).unwrap();
+
+    // 1. Route-free, lazy-free `tri-check` static bootstrap parity
+    let opts = RenderOptions::new("index.html", "/");
+    let rt = render_runtime(fx::TRI_CHECK_PROTO, true, &val, &opts).unwrap();
+    let aot_val = fx::tri_check::render_to_bytes(&val, &opts).unwrap();
+    let aot_tape = fx::tri_check::render_to_bytes(&tape, &opts).unwrap();
+    let aot_native = fx::tri_check::render_to_bytes(&native, &opts).unwrap();
+    assert_bytes_eq("tri_check/val", &aot_val, &rt);
+    assert_bytes_eq("tri_check/tape", &aot_tape, &rt);
+    assert_bytes_eq("tri_check/native", &aot_native, &rt);
+    let html = String::from_utf8(aot_val).unwrap();
+    assert!(
+        html.contains("\"mixed\":true"),
+        "expected narrow hydration read `mixed` in #webui-data: {html}"
+    );
+    assert!(!html.contains("must-not-be-projected"));
+
+    // 2. Routed `tri-check` dynamic bootstrap AND `render_partial` narrow reads parity
+    let routed_opts = RenderOptions::new("index.html", "/check");
+    let rt_routed = render_runtime(fx::TRI_CHECK_ROUTED_PROTO, true, &val, &routed_opts).unwrap();
+    let aot_routed = fx::tri_check_routed::render_to_bytes(&native, &routed_opts).unwrap();
+    assert_bytes_eq("tri_check_routed/html", &aot_routed, &rt_routed);
+
+    let rt_proto = Protocol::from_protobuf(fx::TRI_CHECK_ROUTED_PROTO).unwrap();
+    let rt_partial = rt_proto
+        .render_partial(val.clone(), "index.html", "/check", "")
+        .unwrap();
+    let aot_partial_val =
+        fx::tri_check_routed::render_partial(&val, "index.html", "/check", "").unwrap();
+    let aot_partial_native =
+        fx::tri_check_routed::render_partial(&native, "index.html", "/check", "").unwrap();
+    assert_bytes_eq(
+        "tri_check_routed/partial_val",
+        aot_partial_val.as_bytes(),
+        rt_partial.as_bytes(),
+    );
+    assert_bytes_eq(
+        "tri_check_routed/partial_native",
+        aot_partial_native.as_bytes(),
+        rt_partial.as_bytes(),
+    );
+    assert!(aot_partial_native.contains("\"mixed\":true"));
+    assert!(!aot_partial_native.contains("must-not-be-projected"));
+}
+
+#[test]
+fn parity_route_boundary_content_fragment_reachability() {
+    let state = json!({
+        "heading": "Feed Shell",
+        "msg": "Inside direct route boundary"
+    });
+    let opts = RenderOptions::new("index.html", "/feed");
+
+    let rt = render_runtime(fx::ROUTE_BOUNDARY_CONTENT_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::route_boundary_content::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("route_boundary_content/html", &aot, &rt);
+
+    let html = String::from_utf8(aot).unwrap();
+    assert!(
+        html.contains("\"rb-only-in-boundary\":{"),
+        "expected rb-only-in-boundary template in #webui-data: {html}"
+    );
+
+    let rt_proto = Protocol::from_protobuf(fx::ROUTE_BOUNDARY_CONTENT_PROTO).unwrap();
+    let rt_partial = rt_proto
+        .render_partial(state.clone(), "index.html", "/feed", "")
+        .unwrap();
+    let aot_partial =
+        fx::route_boundary_content::render_partial(&state, "index.html", "/feed", "").unwrap();
+    assert_bytes_eq(
+        "route_boundary_content/cold_partial",
+        aot_partial.as_bytes(),
+        rt_partial.as_bytes(),
+    );
+    assert!(aot_partial.contains("\"rb-only-in-boundary\":{"));
+}
+
+#[test]
+fn parity_shared_named_repeat_inner_loop_scope() {
+    let state = json!({
+        "entry": {
+            "name": "root-entry-must-be-shadowed",
+            "missingOnEntry": "root-fallback-ok"
+        },
+        "primaryGroups": [
+            {
+                "title": "Primary-A",
+                "entries": [
+                    { "name": "alpha" },
+                    { "name": "beta" }
+                ]
+            }
+        ],
+        "secondaryGroups": [
+            {
+                "title": "Secondary-B",
+                "entries": [
+                    { "name": "gamma" }
+                ]
+            }
+        ]
+    });
+    let opts = RenderOptions::new("index.html", "/");
+
+    let rt = render_runtime(fx::SHARED_REPEAT_INNER_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::shared_repeat_inner::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("shared_repeat_inner/html", &aot, &rt);
+
+    let html = String::from_utf8(aot).unwrap();
+    assert!(html.contains("Primary-A::alpha"));
+    assert!(html.contains("Primary-A::beta"));
+    assert!(html.contains("Secondary-B::gamma"));
+    assert!(html.contains("data-fb=\"root-fallback-ok\""));
+    assert!(!html.contains("root-entry-must-be-shadowed"));
+}

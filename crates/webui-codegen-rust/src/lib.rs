@@ -53,6 +53,17 @@ pub enum CodegenError {
     /// Caller supplied an invalid codegen option or missing `OUT_DIR`.
     #[error("invalid codegen configuration: {0}")]
     InvalidConfig(String),
+
+    /// Protocol uses a directive feature not supported by AOT codegen.
+    #[error("unsupported AOT codegen feature: {feature} in fragment `{fragment}` (help: {help})")]
+    UnsupportedFeature {
+        /// Human-readable feature name.
+        feature: &'static str,
+        /// Fragment ID where the feature was encountered.
+        fragment: String,
+        /// Actionable guidance for the caller.
+        help: &'static str,
+    },
 }
 
 /// Result alias for AOT Rust codegen operations.
@@ -388,5 +399,45 @@ mod tests {
         assert!(generated.contains("Mixed logical operators"));
         assert!(generated.contains("pub fn render_streaming"));
         Ok(())
+    }
+
+    #[test]
+    fn rejects_virtualized_for_repeats_with_actionable_error() {
+        let mut fragments = HashMap::new();
+        let mut for_frag = WebUIFragment::for_loop("item", "items", "row");
+        if let Some(webui_protocol::web_ui_fragment::Fragment::ForLoop(ref mut fl)) =
+            for_frag.fragment
+        {
+            fl.virtual_config = Some(Box::new(webui_protocol::VirtualRepeatConfig {
+                row_size: 40.0,
+                ..webui_protocol::VirtualRepeatConfig::default()
+            }));
+        }
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![for_frag],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "row".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>row</div>")],
+                contains_boundary: false,
+            },
+        );
+        let err = Codegen::from_protocol(WebUIProtocol::new(fragments)).generate_string();
+        assert!(
+            matches!(
+                err,
+                Err(CodegenError::UnsupportedFeature {
+                    feature: "virtualized <for> repeats",
+                    ref fragment,
+                    ..
+                }) if fragment == "index.html"
+            ),
+            "expected UnsupportedFeature for virtualized <for>, got {err:?}"
+        );
     }
 }

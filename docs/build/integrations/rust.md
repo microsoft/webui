@@ -564,7 +564,9 @@ monomorphic Rust render functions written to `OUT_DIR`.
 
 Runtime `protocol.bin` loading in `WebUIHandler` remains unchanged and is the
 default. AOT codegen is strictly opt-in and can even coexist with runtime
-`WebUIHandler` in the same binary.
+`WebUIHandler` in the same binary. Protocols using virtualized `<for>` repeats
+fail fast at build time with `CodegenError::UnsupportedFeature` and should use
+runtime `WebUIHandler` + `Protocol`.
 
 ### Setup
 

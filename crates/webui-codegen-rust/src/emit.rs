@@ -43,6 +43,9 @@ pub(crate) fn emit_module(
     if let Some(bytes) = config.streaming_protocol_bytes {
         emit_streaming_bridge(&mut out, bytes, config.plugin);
     }
+    if let Some(reads_bytes) = analyzed.hydration_reads_bytes.as_deref() {
+        emit_hydration_reads_cache(&mut out, reads_bytes);
+    }
 
     out
 }
@@ -338,7 +341,7 @@ fn emit_route_node_const(
                     .and_then(|s| u32::try_from(s).ok());
                 let _ = writeln!(
                     out,
-                    "{pad}aot::routes::StaticRouteNode {{ path: {}, component: {}, component_idx: {:?}, pattern: aot::routes::StaticRoutePattern {{ segments: &[{}], is_relative: {}, exact: {} }}, allowed_query: {}, keep_alive: {}, cache_tags: &[{}], invalidates: &[{}], pending_component: {}, pending_component_idx: {:?}, error_component: {}, error_component_idx: {:?}, content_fragment_idx: {:?}, streaming_style_source: {}, children: &[",
+                    "{pad}aot::routes::StaticRouteNode {{ path: {}, component: {}, component_idx: {:?}, pattern: aot::routes::StaticRoutePattern {{ segments: &[{}], is_relative: {}, exact: {} }}, allowed_query: {}, keep_alive: {}, cache_tags: &[{}], invalidates: &[{}], pending_component: {}, pending_component_idx: {:?}, error_component: {}, error_component_idx: {:?}, content_fragment_id: {}, content_fragment_idx: {:?}, streaming_style_source: {}, children: &[",
                     rust_str_lit(&node.path),
                     rust_str_lit(&node.component),
                     node.component_idx,
@@ -353,6 +356,7 @@ fn emit_route_node_const(
                     node.pending_component_idx,
                     rust_str_lit(&node.error_component),
                     node.error_component_idx,
+                    rust_str_lit(&node.content_fragment_id),
                     content_slot,
                     node.streaming_style_source,
                 );
@@ -697,7 +701,12 @@ fn emit_public_api(
         out,
         "    let __reachable = collect_reachable_for(entry_id, request_path, &__lazy_empty);"
     );
-    let _ = writeln!(out, "    aot::routes::render_static_partial(&PROTOCOL_META, aot::routes::StaticPartialRequest {{ state: state.as_state_ref(), request_path, inventory_hex, component_bits: &__reachable, chain: __chain }})");
+    let reads_expr = if analyzed.has_hydration_reads {
+        "Some(hydration_reads()?)"
+    } else {
+        "None"
+    };
+    let _ = writeln!(out, "    aot::routes::render_static_partial(&PROTOCOL_META, aot::routes::StaticPartialRequest {{ state: state.as_state_ref(), request_path, inventory_hex, component_bits: &__reachable, chain: __chain, hydration_reads: {reads_expr} }})");
     let _ = writeln!(out, "}}\n");
 }
 
@@ -707,7 +716,7 @@ fn emit_outlet_helper(
     analyzed: &AnalyzedProtocol,
     plugin: CodegenPlugin,
 ) {
-    let _ = writeln!(out, "#[allow(unused_variables)]");
+    let _ = writeln!(out, "#[allow(dead_code, unused_variables)]");
     let _ = writeln!(
         out,
         "fn render_outlet<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, outlet_style_source: bool) -> aot::Result<()> {{"
@@ -818,6 +827,7 @@ fn emit_outlet_helper(
     );
     let _ = writeln!(out, "}}\n");
 
+    let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "fn component_has_interaction(tag: &str) -> bool {{");
     let _ = writeln!(out, "    matches!(tag, ");
     let mut inter_tags: Vec<String> = Vec::new();
@@ -837,6 +847,7 @@ fn emit_outlet_helper(
     let _ = writeln!(out, "    )");
     let _ = writeln!(out, "}}\n");
 
+    let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(
         out,
         "fn dispatch_comp_by_name<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, name: &str) -> aot::Result<()> {{"
@@ -1212,5 +1223,31 @@ fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: Codege
         out,
         "    streaming_handler().stream_response(proto, options, writer)"
     );
+    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_hydration_reads_cache(out: &mut String, reads_bytes: &[u8]) {
+    let _ = writeln!(
+        out,
+        "#[allow(dead_code)]\nstatic HYDRATION_READS_BYTES: &[u8] = &{reads_bytes:?};"
+    );
+    let _ = writeln!(
+        out,
+        "#[allow(dead_code)]\nstatic HYDRATION_READS: std::sync::OnceLock<aot::Result<aot::AotHydrationReads>> = std::sync::OnceLock::new();\n"
+    );
+    let _ = writeln!(
+        out,
+        "#[allow(dead_code)]\nfn hydration_reads() -> aot::Result<&'static aot::AotHydrationReads> {{"
+    );
+    let _ = writeln!(
+        out,
+        "    match HYDRATION_READS.get_or_init(|| aot::AotHydrationReads::from_protobuf(HYDRATION_READS_BYTES)) {{"
+    );
+    let _ = writeln!(out, "        Ok(reads) => Ok(reads),");
+    let _ = writeln!(
+        out,
+        "        Err(err) => Err(aot::invariant_error(&err.to_string())),"
+    );
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 }

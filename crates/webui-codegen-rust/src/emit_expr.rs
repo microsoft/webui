@@ -53,12 +53,8 @@ pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
     };
     let rest: Vec<&str> = parts.collect();
 
-    // Dynamic fallback for shared/recursive sub-fragment functions.
-    if let Some(dyn_param) = scope.dyn_loops_param {
-        return emit_dynamic_loop_path_expr(path, first, &rest, scope, dyn_param);
-    }
-
-    // 1. Static active loop variable match (innermost wins; shadows component props).
+    // 1. Static active inline loop variable match (innermost wins; shadows captured
+    //    outer loop bindings in shared helpers and component props).
     if let Some(lv) = scope.find_loop(first) {
         if rest.is_empty() {
             return format!("Some({})", lv.ref_ident);
@@ -68,7 +64,12 @@ pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
         return format!("({from_loop}).or_else(|| {from_root})");
     }
 
-    // 2. Static component prop match (direct struct field access, zero HashMap/scan).
+    // 2. Dynamic captured outer loop bindings for shared/recursive sub-fragment helpers.
+    if let Some(dyn_param) = scope.dyn_loops_param {
+        return emit_dynamic_loop_path_expr(path, first, &rest, scope, dyn_param);
+    }
+
+    // 3. Static component prop match (direct struct field access, zero HashMap/scan).
     if let Some(prop) = scope.find_prop(first) {
         let field_access = format!("props.{}", prop.rust_ident);
         let from_root = emit_root_path_chain(first, &rest);
