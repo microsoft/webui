@@ -193,7 +193,7 @@ fn percent_decode(input: &str) -> Option<String> {
 /// - contains malformed percent-encoding,
 /// - decodes to `..` (path traversal), or
 /// - contains a NUL byte (`\0`).
-fn validate_param(value: &str) -> Option<String> {
+pub(crate) fn validate_param(value: &str) -> Option<String> {
     let decoded = percent_decode(value)?;
     if decoded == ".." || decoded.bytes().any(|b| b == 0) {
         return None;

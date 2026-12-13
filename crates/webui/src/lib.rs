@@ -64,6 +64,8 @@ pub use webui_protocol::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 extern crate self as webui;
 
 // Re-export core types from downstream crates
+#[doc(hidden)]
+pub use webui_handler::aot_runtime;
 pub use webui_handler::route_handler::{encode_inventory, get_needed_components, parse_inventory};
 #[doc(hidden)]
 pub use webui_handler::serde_json_preserves_order;

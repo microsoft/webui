@@ -1,0 +1,534 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Strict byte-for-byte differential parity test suite comparing AOT generated
+//! Rust SSR modules against runtime `webui-handler`.
+
+use serde_json::json;
+use webui_codegen_rust_tests as fx;
+use webui_handler::plugin::webui::WebUIHydrationPlugin;
+use webui_handler::{
+    BoundaryMode, FlushWriter, JsonTapeBuf, MpaNavigationConfig, Protocol, RenderOptions,
+    ResponseWriter, StateSource, WebUIHandler,
+};
+
+struct VecWriter {
+    buf: Vec<u8>,
+}
+
+impl VecWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(8192),
+        }
+    }
+}
+
+impl ResponseWriter for VecWriter {
+    fn write(&mut self, content: &str) -> webui_handler::Result<()> {
+        self.buf.extend_from_slice(content.as_bytes());
+        Ok(())
+    }
+
+    webui_handler::bytes_response_writer_methods!(buf);
+
+    fn end(&mut self) -> webui_handler::Result<()> {
+        Ok(())
+    }
+}
+
+impl FlushWriter for VecWriter {
+    fn flush(&mut self) -> webui_handler::Result<()> {
+        Ok(())
+    }
+}
+
+fn render_runtime<S: StateSource + ?Sized>(
+    proto_bytes: &[u8],
+    with_plugin: bool,
+    state: &S,
+    options: &RenderOptions<'_>,
+) -> webui_handler::Result<Vec<u8>> {
+    let proto = Protocol::from_protobuf(proto_bytes)?;
+    let handler = if with_plugin {
+        WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()))
+    } else {
+        WebUIHandler::new()
+    };
+    let mut writer = VecWriter::new();
+    handler.render(&proto, state, options, &mut writer)?;
+    Ok(writer.buf)
+}
+
+fn assert_bytes_eq(label: &str, aot: &[u8], runtime: &[u8]) {
+    if aot != runtime {
+        let aot_str = String::from_utf8_lossy(aot);
+        let rt_str = String::from_utf8_lossy(runtime);
+        let first_diff = aot
+            .iter()
+            .zip(runtime.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(aot.len().min(runtime.len()));
+        let start = first_diff.saturating_sub(60);
+        let aot_slice = &aot_str[start.min(aot_str.len())..(first_diff + 120).min(aot_str.len())];
+        let rt_slice = &rt_str[start.min(rt_str.len())..(first_diff + 120).min(rt_str.len())];
+        panic!(
+            "[{label}] BYTE PARITY MISMATCH at byte {first_diff} (aot len={}, runtime len={}):\n  AOT    : {aot_slice:?}\n  RUNTIME: {rt_slice:?}",
+            aot.len(),
+            runtime.len(),
+        );
+    }
+}
+
+#[test]
+fn parity_escaping_and_xss() {
+    let state = json!({
+        "title": "XSS <script> & \"quotes\" 'single' /slash/",
+        "rawTextColor": "#ff00aa",
+        "xss": "<img src=x onerror=\"alert('pwn')\"> & </script>",
+        "trustedHtml": "<strong>Raw &amp; <em>trusted</em></strong>",
+        "multilineCr": "line1\r\nline2\rline3<&\"'/",
+        "emptyStr": "",
+        "kind": "primary/wide",
+        "zero": 0,
+        "flag": false,
+        "nullable": null,
+        "unicode": "日本語 🚀 & <tag>",
+    });
+    let opts = RenderOptions::new("index.html", "/");
+
+    let rt_webui = render_runtime(fx::ESCAPING_PROTO, true, &state, &opts).unwrap();
+    let aot_webui = fx::escaping::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("escaping/webui", &aot_webui, &rt_webui);
+
+    let rt_plain = render_runtime(fx::ESCAPING_PROTO, false, &state, &opts).unwrap();
+    let aot_plain = fx::escaping_plain::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("escaping/plain", &aot_plain, &rt_plain);
+
+    // Also test with JsonTape
+    let json_str = serde_json::to_string(&state).unwrap();
+    let mut tape_buf = JsonTapeBuf::new();
+    let tape = tape_buf.parse(&json_str).unwrap();
+    let aot_tape = fx::escaping::render_to_bytes(&tape, &opts).unwrap();
+    assert_bytes_eq("escaping/tape", &aot_tape, &rt_webui);
+}
+
+#[test]
+fn parity_control_flow_and_nested_loops() {
+    let state = json!({
+        "isAdmin": true,
+        "isActive": true,
+        "isGuest": false,
+        "isViewer": true,
+        "isLocked": false,
+        "count": 10,
+        "status": "active",
+        "score": 10.0,
+        "targetScore": 10,
+        "title": "Hello",
+        "item": { "missingOnItem": "global-fallback" },
+        "groups": [
+            {
+                "name": "Alpha",
+                "items": [
+                    { "label": "One", "priority": 3 },
+                    { "label": "Two", "priority": 1 }
+                ]
+            },
+            {
+                "name": "Empty",
+                "items": []
+            }
+        ]
+    });
+    let opts = RenderOptions::new("index.html", "/");
+
+    let rt_webui = render_runtime(fx::CONTROL_FLOW_PROTO, true, &state, &opts).unwrap();
+    let aot_webui = fx::control_flow::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("control_flow/webui", &aot_webui, &rt_webui);
+
+    let rt_plain = render_runtime(fx::CONTROL_FLOW_PROTO, false, &state, &opts).unwrap();
+    let aot_plain = fx::control_flow_plain::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("control_flow/plain", &aot_plain, &rt_plain);
+
+    // Non-array collection TypeError parity
+    let bad_state = json!({ "groups": 42 });
+    let rt_err = render_runtime(fx::CONTROL_FLOW_PROTO, true, &bad_state, &opts);
+    let aot_err = fx::control_flow::render_to_bytes(&bad_state, &opts);
+    assert!(rt_err.is_err() && aot_err.is_err());
+    assert_eq!(
+        rt_err.unwrap_err().to_string(),
+        aot_err.unwrap_err().to_string()
+    );
+}
+
+#[test]
+fn parity_dom_css_style_dedup_and_nonce() {
+    let state = json!({
+        "heading": "Main Title",
+        "subHeading": "Sub Title",
+        "cards": [
+            { "title": "First", "body": "Body 1" },
+            { "title": "Second", "body": "Body 2" },
+            { "title": "Third", "body": "Body 3" }
+        ]
+    });
+
+    // Without nonce
+    let opts = RenderOptions::new("index.html", "/");
+    let rt = render_runtime(fx::DOM_CSS_STYLE_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::dom_css_style::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("dom_css_style/default", &aot, &rt);
+
+    // Plain (no plugin)
+    let rt_plain = render_runtime(fx::DOM_CSS_STYLE_PROTO, false, &state, &opts).unwrap();
+    let aot_plain = fx::dom_css_style_plain::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("dom_css_style/plain", &aot_plain, &rt_plain);
+
+    // With CSP nonce + head/body inject
+    let opts_nonce = RenderOptions::new("index.html", "/")
+        .with_nonce("nonce-abc123")
+        .with_head_inject("<!--head-inj-->")
+        .with_body_inject("<!--body-inj-->");
+    let rt_nonce = render_runtime(fx::DOM_CSS_STYLE_PROTO, true, &state, &opts_nonce).unwrap();
+    let aot_nonce = fx::dom_css_style::render_to_bytes(&state, &opts_nonce).unwrap();
+    assert_bytes_eq("dom_css_style/nonce+inject", &aot_nonce, &rt_nonce);
+}
+
+#[test]
+fn parity_dom_css_link_bundled_and_asset_base() {
+    let state = json!({
+        "banner": "Welcome",
+        "boxTitle": "Shadow Box"
+    });
+    let opts = RenderOptions::new("index.html", "/");
+    let rt = render_runtime(fx::DOM_CSS_LINK_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::dom_css_link::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("dom_css_link/default", &aot, &rt);
+
+    // Request-level $webui override (assetBase + headEnd + bodyStart + bodyEnd)
+    let state_override = json!({
+        "banner": "CDN Banner",
+        "boxTitle": "CDN Box",
+        "$webui": {
+            "assetBase": "https://cdn.example.com/v2/",
+            "headEnd": "<meta name=\"custom\" content=\"1\">",
+            "bodyStart": "<!--start-->",
+            "bodyEnd": "<!--end-->"
+        }
+    });
+    let rt_ov = render_runtime(fx::DOM_CSS_LINK_PROTO, true, &state_override, &opts).unwrap();
+    let aot_ov = fx::dom_css_link::render_to_bytes(&state_override, &opts).unwrap();
+    assert_bytes_eq("dom_css_link/webui-override", &aot_ov, &rt_ov);
+
+    // Invalid $webui.assetBase error parity
+    let bad_base = json!({
+        "banner": "Bad",
+        "$webui": { "assetBase": "no-trailing-slash" }
+    });
+    let rt_err = render_runtime(fx::DOM_CSS_LINK_PROTO, true, &bad_base, &opts);
+    let aot_err = fx::dom_css_link::render_to_bytes(&bad_base, &opts);
+    assert!(rt_err.is_err() && aot_err.is_err());
+}
+
+#[test]
+fn parity_dom_css_module_dedup_and_unrendered_reachable() {
+    let state = json!({
+        "first": "A",
+        "second": "B",
+        "showExtra": false,
+        "note": "Hidden note"
+    });
+    let opts = RenderOptions::new("index.html", "/").with_nonce("mod-nonce-7");
+    let rt = render_runtime(fx::DOM_CSS_MODULE_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::dom_css_module::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("dom_css_module/hidden-extra", &aot, &rt);
+
+    let state_shown = json!({
+        "first": "A",
+        "second": "B",
+        "showExtra": true,
+        "note": "Visible note"
+    });
+    let rt2 = render_runtime(fx::DOM_CSS_MODULE_PROTO, true, &state_shown, &opts).unwrap();
+    let aot2 = fx::dom_css_module::render_to_bytes(&state_shown, &opts).unwrap();
+    assert_bytes_eq("dom_css_module/shown-extra", &aot2, &rt2);
+}
+
+#[test]
+fn parity_shadowed_absent_host_attributes_pr750() {
+    // Global state defines `href` and `items` which MUST be shadowed by unresolved
+    // forwarded props `href="{{missingHref}}"` and `:items="{{missingItems}}"`.
+    let state = json!({
+        "href": "https://global-should-be-shadowed.example",
+        "items": ["global-1", "global-2"],
+        "presentHref": "https://explicit.example/ok",
+        "presentItems": ["child-a", "child-b"],
+        "nullVal": null,
+        "tag": "v1",
+        "isReadOnly": "true",
+        "tabIdx": 0,
+        "isDisabled": true
+    });
+    let opts = RenderOptions::new("index.html", "/");
+    let rt = render_runtime(fx::HOST_ATTRS_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::host_attrs::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("host_attrs/pr750", &aot, &rt);
+
+    // Verify shadowing actually occurred!
+    let html = String::from_utf8(aot).unwrap();
+    assert!(
+        !html.contains("global-should-be-shadowed.example"),
+        "global href leaked past shadowed-absent prop!"
+    );
+    assert!(
+        !html.contains("global-1"),
+        "global items leaked past shadowed-absent :items prop!"
+    );
+    assert!(html.contains("https:&#x2F;&#x2F;explicit.example&#x2F;ok"));
+    assert!(html.contains("child-a"));
+}
+
+#[test]
+fn parity_routes_outlets_mpa_and_partials() {
+    let state = json!({
+        "appTitle": "Contacts App",
+        "welcome": "Hello Home",
+        "formTitle": "Add Contact",
+        "contactName": "Ada Lovelace"
+    });
+    let runtime_proto = Protocol::from_protobuf(fx::ROUTING_PROTO).unwrap();
+
+    for path in [
+        "/",
+        "/contacts",
+        "/contacts/add",
+        "/contacts/42",
+        "/missing",
+    ] {
+        let opts = RenderOptions::new("index.html", path);
+        let rt = render_runtime(fx::ROUTING_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::routing::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(&format!("routing/html{path}"), &aot, &rt);
+
+        // MPA navigation preset parity
+        let mpa = MpaNavigationConfig::default();
+        let opts_mpa = RenderOptions::new("index.html", path)
+            .with_nonce("mpa-nonce")
+            .with_mpa_navigation(&mpa);
+        let rt_mpa = render_runtime(fx::ROUTING_PROTO, true, &state, &opts_mpa).unwrap();
+        let aot_mpa = fx::routing::render_to_bytes(&state, &opts_mpa).unwrap();
+        assert_bytes_eq(&format!("routing/mpa{path}"), &aot_mpa, &rt_mpa);
+
+        // matches_route parity
+        assert_eq!(
+            fx::routing::matches_route("index.html", path),
+            runtime_proto.matches_route("index.html", path),
+            "matches_route mismatch on {path}"
+        );
+
+        // render_partial parity with empty & non-empty client inventories
+        for inv in ["", "01", "ff"] {
+            let rt_partial = runtime_proto
+                .render_partial(state.clone(), "index.html", path, inv)
+                .unwrap();
+            let aot_partial = fx::routing::render_partial(&state, "index.html", path, inv).unwrap();
+            assert_bytes_eq(
+                &format!("routing/partial{path}/inv={inv}"),
+                aot_partial.as_bytes(),
+                rt_partial.as_bytes(),
+            );
+        }
+    }
+}
+
+#[test]
+fn parity_lazy_if_active_and_inactive() {
+    for show in [false, true] {
+        let state = json!({
+            "title": "Lazy Page",
+            "showDetails": show,
+            "detail": "Loaded dynamically"
+        });
+        let opts = RenderOptions::new("index.html", "/");
+        let rt = render_runtime(fx::LAZY_IF_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::lazy_if::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(&format!("lazy_if/show={show}"), &aot, &rt);
+    }
+}
+
+#[test]
+fn parity_streaming_boundaries_and_ordinary_render() {
+    let state = json!({
+        "title": "Streaming Page",
+        "header": "Top Shell",
+        "summary": "Deferred feed payload"
+    });
+    let opts = RenderOptions::new("index.html", "/");
+
+    // 1. Ordinary render ignores boundary markers byte-for-byte
+    let rt = render_runtime(fx::STREAMING_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::streaming::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("streaming/ordinary", &aot, &rt);
+
+    // 2. render_streaming byte-for-byte parity
+    let proto = Protocol::from_protobuf(fx::STREAMING_PROTO).unwrap();
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let mut rt_stream = VecWriter::new();
+    handler
+        .render_streaming(&proto, &state, &opts, &mut rt_stream)
+        .unwrap();
+    let mut aot_stream = VecWriter::new();
+    fx::streaming::render_streaming(&state, &opts, &mut aot_stream).unwrap();
+    assert_bytes_eq(
+        "streaming/render_streaming",
+        &aot_stream.buf,
+        &rt_stream.buf,
+    );
+
+    // 3. Host-driven stream_response session parity
+    let mut rt_sess_out = VecWriter::new();
+    {
+        let mut s = handler
+            .stream_response(&proto, &opts, &mut rt_sess_out)
+            .unwrap();
+        let mut step = s.start(&state).unwrap();
+        while !step.done {
+            step = match step.boundary.as_ref() {
+                Some(b) => s
+                    .resume(b.instance_id, &state, BoundaryMode::Final)
+                    .unwrap(),
+                None => s.advance().unwrap(),
+            };
+        }
+    }
+    let mut aot_sess_out = VecWriter::new();
+    {
+        let mut s = fx::streaming::stream_response(&opts, &mut aot_sess_out).unwrap();
+        let mut step = s.start(&state).unwrap();
+        while !step.done {
+            step = match step.boundary.as_ref() {
+                Some(b) => s
+                    .resume(b.instance_id, &state, BoundaryMode::Final)
+                    .unwrap(),
+                None => s.advance().unwrap(),
+            };
+        }
+    }
+    assert_bytes_eq(
+        "streaming/stream_response",
+        &aot_sess_out.buf,
+        &rt_sess_out.buf,
+    );
+}
+
+#[test]
+fn parity_todo_100_all_state_sources() {
+    let native_state = fx::build_todo_state(100);
+    let json_val = fx::build_todo_json_value(&native_state);
+    let json_str = serde_json::to_string(&native_state).unwrap();
+    let mut tape_buf = JsonTapeBuf::new();
+    let tape = tape_buf.parse(&json_str).unwrap();
+
+    let opts = RenderOptions::new("index.html", "/");
+
+    // WebUI hydration plugin parity across all 3 StateSources!
+    let rt_val = render_runtime(fx::TODO_100_PROTO, true, &json_val, &opts).unwrap();
+    let rt_tape = render_runtime(fx::TODO_100_PROTO, true, &tape, &opts).unwrap();
+    let rt_native = render_runtime(fx::TODO_100_PROTO, true, &native_state, &opts).unwrap();
+    let aot_val = fx::todo_100::render_to_bytes(&json_val, &opts).unwrap();
+    let aot_tape = fx::todo_100::render_to_bytes(&tape, &opts).unwrap();
+    let aot_native = fx::todo_100::render_to_bytes(&native_state, &opts).unwrap();
+
+    assert_bytes_eq("todo_100/rt_tape_vs_val", &rt_tape, &rt_val);
+    assert_bytes_eq("todo_100/rt_native_vs_val", &rt_native, &rt_val);
+    assert_bytes_eq("todo_100/aot_val_vs_rt", &aot_val, &rt_val);
+    assert_bytes_eq("todo_100/aot_tape_vs_rt", &aot_tape, &rt_val);
+    assert_bytes_eq("todo_100/aot_native_vs_rt", &aot_native, &rt_val);
+
+    // Plain SSR (no plugin) parity across all 3 StateSources!
+    let rt_plain = render_runtime(fx::TODO_100_PROTO, false, &json_val, &opts).unwrap();
+    let aot_plain_val = fx::todo_100_plain::render_to_bytes(&json_val, &opts).unwrap();
+    let aot_plain_tape = fx::todo_100_plain::render_to_bytes(&tape, &opts).unwrap();
+    let aot_plain_native = fx::todo_100_plain::render_to_bytes(&native_state, &opts).unwrap();
+
+    assert_bytes_eq("todo_100_plain/aot_val_vs_rt", &aot_plain_val, &rt_plain);
+    assert_bytes_eq("todo_100_plain/aot_tape_vs_rt", &aot_plain_tape, &rt_plain);
+    assert_bytes_eq(
+        "todo_100_plain/aot_native_vs_rt",
+        &aot_plain_native,
+        &rt_plain,
+    );
+
+    // Also verify render_to_string & render_to_writer match render_to_bytes identically!
+    let aot_string = fx::todo_100::render_to_string(&native_state, &opts).unwrap();
+    assert_bytes_eq("todo_100/string_vs_bytes", aot_string.as_bytes(), &rt_val);
+    let mut custom_writer = VecWriter::new();
+    fx::todo_100::render_to_writer(&native_state, &opts, &mut custom_writer).unwrap();
+    assert_bytes_eq("todo_100/writer_vs_bytes", &custom_writer.buf, &rt_val);
+
+    // Unknown entry_id returns MissingFragment just like runtime handler.
+    let bad_opts = RenderOptions::new("nonexistent.html", "/");
+    let rt_missing = render_runtime(fx::TODO_100_PROTO, true, &json_val, &bad_opts);
+    let aot_missing = fx::todo_100::render_to_bytes(&json_val, &bad_opts);
+    assert!(rt_missing.is_err() && aot_missing.is_err());
+    assert_eq!(
+        rt_missing.unwrap_err().to_string(),
+        aot_missing.unwrap_err().to_string()
+    );
+
+    // Tokens parity against runtime Protocol.
+    let runtime_proto = Protocol::from_protobuf(fx::TODO_100_PROTO).unwrap();
+    let expected_tokens: Vec<&str> = runtime_proto.tokens().iter().map(String::as_str).collect();
+    assert_eq!(fx::todo_100::tokens(), expected_tokens.as_slice());
+}
+
+#[test]
+fn parity_render_partial_across_all_state_sources() {
+    #[derive(serde::Serialize, webui_state::WebUIState)]
+    #[webui(rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase")]
+    struct RoutingState {
+        app_title: String,
+        welcome: String,
+        form_title: String,
+        contact_name: String,
+    }
+
+    let native = RoutingState {
+        app_title: "Contacts App".to_owned(),
+        welcome: "Hello Home".to_owned(),
+        form_title: "Add Contact".to_owned(),
+        contact_name: "Grace Hopper".to_owned(),
+    };
+    let val = serde_json::to_value(&native).unwrap();
+    let json_str = serde_json::to_string(&native).unwrap();
+    let mut tape_buf = JsonTapeBuf::new();
+    let tape = tape_buf.parse(&json_str).unwrap();
+
+    let runtime_proto = Protocol::from_protobuf(fx::ROUTING_PROTO).unwrap();
+    for path in ["/", "/contacts/42"] {
+        let rt_partial = runtime_proto
+            .render_partial(val.clone(), "index.html", path, "")
+            .unwrap();
+        let aot_val = fx::routing::render_partial(&val, "index.html", path, "").unwrap();
+        let aot_tape = fx::routing::render_partial(&tape, "index.html", path, "").unwrap();
+        let aot_native = fx::routing::render_partial(&native, "index.html", path, "").unwrap();
+
+        assert_bytes_eq(
+            &format!("partial_sources/val{path}"),
+            aot_val.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+        assert_bytes_eq(
+            &format!("partial_sources/tape{path}"),
+            aot_tape.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+        assert_bytes_eq(
+            &format!("partial_sources/native{path}"),
+            aot_native.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+    }
+}

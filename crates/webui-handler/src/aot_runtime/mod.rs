@@ -1,0 +1,745 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Runtime support helpers used by `microsoft-webui-codegen-rust` generated SSR modules.
+//!
+//! This module is hidden from public API docs and is consumed only by code
+//! generated via `webui_codegen_rust::Codegen` (and by the code generator itself
+//! at build time via [`codegen`]).
+
+pub mod codegen;
+pub mod routes;
+
+use std::fmt::Write as _;
+
+use serde::Serialize;
+
+pub use crate::{
+    append_attribute_to_bytes, append_attribute_to_string, append_boolean_attribute_to_bytes,
+    append_boolean_attribute_to_string, append_component_style_link_to_string,
+    append_escaped_to_bytes, append_escaped_to_string, encode_safe,
+    plugin::webui::WebUIHydrationPlugin, serde_json_preserves_order, BoundaryDescriptor,
+    BoundaryInstanceId, BoundaryKey, BoundaryMode, FlushWriter, HandlerError, MpaNavigationConfig,
+    Protocol, RenderOptions, ResponseWriter, Result, SessionOptions, StateArrayRef, StateKind,
+    StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep,
+    StreamingResponse, StreamingState, WebUIHandler, STATE_INJECT_KEY,
+};
+
+/// Monomorphic byte-buffer sink used by AOT `render_to_bytes` / `render_into_bytes`.
+pub struct BytesSink<'a>(pub &'a mut Vec<u8>);
+
+impl ResponseWriter for BytesSink<'_> {
+    #[inline]
+    fn write(&mut self, content: &str) -> Result<()> {
+        self.0.extend_from_slice(content.as_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn write_escaped(&mut self, content: &str) -> Result<()> {
+        append_escaped_to_bytes(self.0, content);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_escaped_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        self.0.push(b' ');
+        self.0.extend_from_slice(name.as_bytes());
+        self.0.extend_from_slice(b"=\"");
+        append_escaped_to_bytes(self.0, value);
+        self.0.push(b'"');
+        Ok(())
+    }
+
+    #[inline]
+    fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        append_attribute_to_bytes(self.0, name, value);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
+        append_boolean_attribute_to_bytes(self.0, name);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_component_style_link(
+        &mut self,
+        base: Option<&str>,
+        href: &str,
+        resource: &str,
+    ) -> Result<()> {
+        self.0
+            .extend_from_slice(b"<link rel=\"stylesheet\" href=\"");
+        if let Some(base) = base {
+            append_escaped_to_bytes(self.0, base);
+        }
+        append_escaped_to_bytes(self.0, href);
+        self.0.extend_from_slice(b"\" data-webui-resource=\"");
+        append_escaped_to_bytes(self.0, resource);
+        self.0
+            .extend_from_slice(b"\" data-webui-strategy=\"link\">");
+        Ok(())
+    }
+
+    #[inline]
+    fn end(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Monomorphic string-buffer sink used by AOT `render_to_string` / `render_into_string`.
+pub struct StringSink<'a>(pub &'a mut String);
+
+impl ResponseWriter for StringSink<'_> {
+    #[inline]
+    fn write(&mut self, content: &str) -> Result<()> {
+        self.0.push_str(content);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_escaped(&mut self, content: &str) -> Result<()> {
+        append_escaped_to_string(self.0, content);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_escaped_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        self.0.push(' ');
+        self.0.push_str(name);
+        self.0.push_str("=\"");
+        append_escaped_to_string(self.0, value);
+        self.0.push('"');
+        Ok(())
+    }
+
+    #[inline]
+    fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        append_attribute_to_string(self.0, name, value);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
+        append_boolean_attribute_to_string(self.0, name);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_component_style_link(
+        &mut self,
+        base: Option<&str>,
+        href: &str,
+        resource: &str,
+    ) -> Result<()> {
+        append_component_style_link_to_string(self.0, base, href, resource);
+        Ok(())
+    }
+
+    #[inline]
+    fn end(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Bridges a generic `W: ResponseWriter + ?Sized` to `&mut dyn ResponseWriter`
+/// for cold, once-per-request helpers such as `#webui-data` state serialization.
+pub(crate) struct DynWriterBridge<'a, W: ResponseWriter + ?Sized>(pub(crate) &'a mut W);
+
+impl<W: ResponseWriter + ?Sized> ResponseWriter for DynWriterBridge<'_, W> {
+    #[inline]
+    fn write(&mut self, content: &str) -> Result<()> {
+        self.0.write(content)
+    }
+
+    #[inline]
+    fn write_escaped(&mut self, content: &str) -> Result<()> {
+        self.0.write_escaped(content)
+    }
+
+    #[inline]
+    fn write_escaped_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        self.0.write_escaped_attribute(name, value)
+    }
+
+    #[inline]
+    fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        self.0.write_attribute(name, value)
+    }
+
+    #[inline]
+    fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
+        self.0.write_boolean_attribute(name)
+    }
+
+    #[inline]
+    fn write_component_style_link(
+        &mut self,
+        base: Option<&str>,
+        href: &str,
+        resource: &str,
+    ) -> Result<()> {
+        self.0.write_component_style_link(base, href, resource)
+    }
+
+    #[inline]
+    fn end(&mut self) -> Result<()> {
+        self.0.end()
+    }
+}
+
+/// Three-state value for a statically-typed AOT component prop slot.
+///
+/// - [`PropValue::Unset`]: attribute was not passed by the callsite (falls back to global state).
+/// - [`PropValue::Absent`]: whole-binding attribute/property was passed but unresolved at the
+///   parent (shadows colliding global state and evaluates to missing).
+/// - [`PropValue::Value`]: resolved borrowed state value.
+#[derive(Clone, Copy, Default)]
+pub enum PropValue<'a> {
+    #[default]
+    Unset,
+    Absent,
+    Value(StateRef<'a>),
+}
+
+/// Resolved `$webui` reserved state-channel overrides for a single render.
+#[derive(Clone, Copy, Default)]
+pub struct AotStateInject<'state> {
+    pub head_end: Option<&'state str>,
+    pub body_start: Option<&'state str>,
+    pub body_end: Option<&'state str>,
+    pub asset_base: Option<&'state str>,
+}
+
+impl<'state> AotStateInject<'state> {
+    /// Resolve and validate the reserved `$webui` namespace from `state`.
+    #[inline]
+    pub fn resolve(state: StateRef<'state>) -> Result<Self> {
+        let inject = crate::StateInject::resolve(state)?;
+        Ok(Self {
+            head_end: inject.head_end,
+            body_start: inject.body_start,
+            body_end: inject.body_end,
+            asset_base: inject.asset_base,
+        })
+    }
+
+    /// Return the effective asset base: request override, else build default, else none.
+    #[inline]
+    #[must_use]
+    pub fn effective_asset_base<'r>(self, build_default: &'r str) -> Option<&'r str>
+    where
+        'state: 'r,
+    {
+        self.asset_base
+            .or_else(|| (!build_default.is_empty()).then_some(build_default))
+    }
+}
+
+// ── Static Path Lookup Helpers ──────────────────────────────────────────
+
+/// Look up a single non-`"length"` field on a [`StateRef`] without scanning for dots.
+#[inline]
+#[must_use]
+pub fn field<'a>(value: StateRef<'a>, key: &str) -> Option<StateRef<'a>> {
+    value.get(key)
+}
+
+/// Look up a single non-`"length"` field on an already-unpacked [`StateObjectRef`].
+#[inline]
+#[must_use]
+pub fn obj_field<'a>(obj: Option<StateObjectRef<'a>>, key: &str) -> Option<StateRef<'a>> {
+    obj?.get(key)
+}
+
+/// Look up `"length"` on a [`StateRef`]: object member `"length"` takes precedence
+/// over synthetic array/string byte length, matching `webui_state::find_in_state_ref`.
+#[inline]
+#[must_use]
+pub fn field_or_length<'a>(value: StateRef<'a>) -> Option<StateRef<'a>> {
+    match value.kind() {
+        StateKind::Object(obj) => obj.get("length"),
+        StateKind::Array(arr) => Some(StateRef::uint(arr.len() as u64)),
+        StateKind::Str(s) => Some(StateRef::uint(s.len() as u64)),
+        _ => None,
+    }
+}
+
+/// Look up `"length"` starting from an unpacked root object or arbitrary root [`StateRef`].
+#[inline]
+#[must_use]
+pub fn root_field_or_length<'a>(root: StateRef<'a>) -> Option<StateRef<'a>> {
+    field_or_length(root)
+}
+
+// ── Signal & Attribute Emission Helpers ─────────────────────────────────
+
+/// Write a resolved HTML-escaped signal value directly to a monomorphic writer.
+#[inline]
+pub fn write_signal_escaped<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    value: StateRef<'_>,
+) -> Result<()> {
+    if let Some(s) = value.as_str() {
+        return writer.write_escaped(s);
+    }
+    let mut buf = [0u8; 48];
+    if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+        return writer.write(rendered);
+    }
+    write_complex_signal(writer, value, false)
+}
+
+/// Write a resolved raw (unescaped) signal value directly to a monomorphic writer.
+#[inline]
+pub fn write_signal_raw<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    value: StateRef<'_>,
+) -> Result<()> {
+    if let Some(s) = value.as_str() {
+        return writer.write(s);
+    }
+    let mut buf = [0u8; 48];
+    if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+        return writer.write(rendered);
+    }
+    write_complex_signal(writer, value, true)
+}
+
+#[cold]
+#[inline(never)]
+fn write_complex_signal<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    value: StateRef<'_>,
+    raw: bool,
+) -> Result<()> {
+    let serialized = serde_json::to_string(&value).unwrap_or_default();
+    if raw {
+        writer.write(&serialized)
+    } else {
+        writer.write_escaped(&serialized)
+    }
+}
+
+/// Write a resolved dynamic HTML attribute (non-`value` attribute name).
+#[inline]
+pub fn write_dynamic_attr<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    name: &str,
+    value: StateRef<'_>,
+) -> Result<()> {
+    if let Some(s) = value.as_str() {
+        return writer.write_escaped_attribute(name, s);
+    }
+    if value.is_null() {
+        return Ok(());
+    }
+    let mut buf = [0u8; 48];
+    if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+        return writer.write_attribute(name, rendered);
+    }
+    write_complex_attr(writer, name, value)
+}
+
+/// Write a resolved dynamic `value` attribute, preserving `\r` as `&#13;`.
+#[inline]
+pub fn write_dynamic_value_attr<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    value: StateRef<'_>,
+) -> Result<()> {
+    if let Some(s) = value.as_str() {
+        if memchr::memchr(b'\r', s.as_bytes()).is_none() {
+            return writer.write_escaped_attribute("value", s);
+        }
+        return write_value_attr_with_cr(writer, s);
+    }
+    if value.is_null() {
+        return Ok(());
+    }
+    let mut buf = [0u8; 48];
+    if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+        return writer.write_attribute("value", rendered);
+    }
+    write_complex_attr(writer, "value", value)
+}
+
+#[cold]
+#[inline(never)]
+fn write_value_attr_with_cr<W: ResponseWriter + ?Sized>(writer: &mut W, value: &str) -> Result<()> {
+    let mut bridge = DynWriterBridge(writer);
+    crate::html_encode::write_value_attribute(&mut bridge, value)
+}
+
+#[cold]
+#[inline(never)]
+fn write_complex_attr<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    name: &str,
+    value: StateRef<'_>,
+) -> Result<()> {
+    let serialized = serde_json::to_string(&value).unwrap_or_default();
+    writer.write_escaped_attribute(name, &serialized)
+}
+
+/// Append a resolved signal value to a raw attribute template buffer.
+#[inline]
+pub fn append_signal_to_string(out: &mut String, value: StateRef<'_>) {
+    if let Some(s) = value.as_str() {
+        out.push_str(s);
+        return;
+    }
+    let mut buf = [0u8; 48];
+    if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+        out.push_str(rendered);
+        return;
+    }
+    if let Ok(serialized) = serde_json::to_string(&value) {
+        out.push_str(&serialized);
+    }
+}
+
+/// Write a raw-binding hydration marker (`<!--wN-->` or `<!--/wN-->`) with zero heap allocation.
+#[inline]
+pub fn write_raw_marker<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    mut index: usize,
+    closing: bool,
+) -> Result<()> {
+    let mut buf = [0u8; 32];
+    let prefix: &[u8] = if closing { b"<!--/w" } else { b"<!--w" };
+    let mut digits = [0u8; 20];
+    let mut digit_count = 0usize;
+    loop {
+        digits[digit_count] = b"0123456789"[index % 10];
+        digit_count += 1;
+        index /= 10;
+        if index == 0 {
+            break;
+        }
+    }
+    let mut pos = 0usize;
+    buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    for i in (0..digit_count).rev() {
+        buf[pos] = digits[i];
+        pos += 1;
+    }
+    buf[pos..pos + 3].copy_from_slice(b"-->");
+    pos += 3;
+    match std::str::from_utf8(&buf[..pos]) {
+        Ok(s) => writer.write(s),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Write a `usize` as ASCII decimal digits directly to `writer`.
+#[inline]
+pub fn write_usize<W: ResponseWriter + ?Sized>(writer: &mut W, mut n: usize) -> Result<()> {
+    if n == 0 {
+        return writer.write("0");
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n > 0 {
+        pos -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let digit = (n % 10) as u8;
+        buf[pos] = b'0' + digit;
+        n /= 10;
+    }
+    match std::str::from_utf8(&buf[pos..]) {
+        Ok(s) => writer.write(s),
+        Err(_) => writer.write("0"),
+    }
+}
+
+/// Encode a bitset stored as little-endian `u64` words directly to `writer` as lowercase hex,
+/// matching `route_handler::encode_inventory` byte-for-byte with zero heap allocation.
+#[inline]
+pub fn write_inventory_hex<W: ResponseWriter + ?Sized>(writer: &mut W, bits: &[u64]) -> Result<()> {
+    let mut max_byte: Option<usize> = None;
+    for (word_idx, &word) in bits.iter().enumerate().rev() {
+        if word != 0 {
+            let highest_bit = 63 - word.leading_zeros() as usize;
+            max_byte = Some(word_idx * 8 + highest_bit / 8);
+            break;
+        }
+    }
+    let Some(last_byte) = max_byte else {
+        return Ok(());
+    };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+    for byte_idx in 0..=last_byte {
+        let word = bits.get(byte_idx / 8).copied().unwrap_or(0);
+        let byte = ((word >> ((byte_idx % 8) * 8)) & 0xff) as u8;
+        buf[buf_len] = HEX[usize::from(byte >> 4)];
+        buf[buf_len + 1] = HEX[usize::from(byte & 0x0f)];
+        buf_len += 2;
+        if buf_len == buf.len() {
+            if let Ok(chunk) = std::str::from_utf8(&buf[..buf_len]) {
+                writer.write(chunk)?;
+            }
+            buf_len = 0;
+        }
+    }
+    if buf_len > 0 {
+        if let Ok(chunk) = std::str::from_utf8(&buf[..buf_len]) {
+            writer.write(chunk)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write a style-tag body escaping case-insensitive `</style`.
+#[inline]
+pub fn write_style_text<W: ResponseWriter + ?Sized>(writer: &mut W, css: &str) -> Result<()> {
+    let mut bridge = DynWriterBridge(writer);
+    crate::html_encode::write_style_text(&mut bridge, css)
+}
+
+/// Write an HTML-escaped asset href prefixed by `base` when `path` is base-relative.
+#[inline]
+pub fn write_asset_href<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    base: Option<&str>,
+    path: &str,
+) -> Result<()> {
+    if let Some(base) = base.filter(|_| crate::is_base_relative(path)) {
+        writer.write_escaped(base)?;
+    }
+    writer.write_escaped(path)
+}
+
+/// Write a component stylesheet `<link>` tag with optional base prefixing.
+#[inline]
+pub fn write_component_style_link<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    base: Option<&str>,
+    href: &str,
+    resource: &str,
+    lazy: bool,
+) -> Result<()> {
+    let effective_base = base.filter(|_| crate::is_base_relative(href));
+    if lazy {
+        writer.write("<link rel=\"stylesheet\" href=\"")?;
+        if let Some(b) = effective_base {
+            writer.write_escaped(b)?;
+        }
+        writer.write_escaped(href)?;
+        writer.write("\" data-webui-resource=\"")?;
+        writer.write_escaped(resource)?;
+        writer.write("\" data-webui-strategy=\"link\" data-webui-lazy-style>")
+    } else {
+        writer.write_component_style_link(effective_base, href, resource)
+    }
+}
+
+/// Write a CSS module `<script type="importmap">` tag with optional CSP nonce.
+#[inline]
+pub fn write_css_module_importmap<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    specifier: &str,
+    css: &str,
+    nonce: Option<&str>,
+) -> Result<()> {
+    let tag = crate::css_module::build_importmap_tag(specifier, css, nonce);
+    writer.write(&tag)
+}
+
+/// Write MPA Speculation Rules + optional view-transition tags using pre-collected patterns.
+#[cold]
+#[inline(never)]
+pub fn write_mpa_head_tags<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    allow: &[&str],
+    exclude: &[&str],
+    config: &MpaNavigationConfig,
+    nonce: Option<&str>,
+) -> Result<()> {
+    let allow_vec: Vec<String> = allow.iter().map(|s| (*s).to_owned()).collect();
+    let exclude_vec: Vec<String> = exclude.iter().map(|s| (*s).to_owned()).collect();
+    let mut bridge = DynWriterBridge(writer);
+    crate::mpa::write_mpa_head_tags_with_excludes(
+        &mut bridge,
+        &allow_vec,
+        &exclude_vec,
+        config,
+        nonce,
+    )
+}
+
+// ── State & Script-Safe JSON Helpers ────────────────────────────────────
+
+/// Write complete render state (stripping `$webui`) directly into `<script id="webui-data">`.
+pub fn write_full_state<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    scratch: &mut Vec<u8>,
+    state: StateRef<'_>,
+) -> Result<()> {
+    let mut bridge = DynWriterBridge(writer);
+    crate::write_full_state(&mut bridge, scratch, state)
+}
+
+/// Write compiler-projected render state for a sorted, deduplicated key slice.
+pub fn write_projected_state<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    scratch: &mut Vec<u8>,
+    state: StateRef<'_>,
+    keys: &[&str],
+) -> Result<()> {
+    let mut bridge = DynWriterBridge(writer);
+    let selection = crate::StateSelection::Keys(keys.to_vec());
+    crate::write_selected_state(&mut bridge, scratch, state, &selection)
+}
+
+/// Serialize `value` as script-safe JSON (`</` escaped to `<\/`).
+pub fn write_script_safe_json<W: ResponseWriter + ?Sized, T: Serialize + ?Sized>(
+    writer: &mut W,
+    scratch: &mut Vec<u8>,
+    value: &T,
+) -> Result<()> {
+    let mut bridge = DynWriterBridge(writer);
+    crate::write_script_safe_json(&mut bridge, scratch, value)
+}
+
+/// Write an already-serialized JSON string escaping `</` to `<\/`.
+#[inline]
+pub fn write_script_safe_json_str<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    json: &str,
+) -> Result<()> {
+    let mut bridge = DynWriterBridge(writer);
+    crate::write_script_safe_json_str(&mut bridge, json)
+}
+
+// ── Compiled Expression Comparison Helpers ──────────────────────────────
+
+/// Ordered comparison operator for compiled predicates.
+#[derive(Clone, Copy)]
+pub enum OrderedOp {
+    Gt,
+    Lt,
+    Ge,
+    Le,
+}
+
+/// Compare two `StateRef` values with exact JSON equality (`==`).
+#[inline]
+#[must_use]
+pub fn eq_values(left: StateRef<'_>, right: StateRef<'_>) -> bool {
+    left.json_equals(right)
+}
+
+/// Fast equality check against a compile-time string literal.
+#[inline]
+#[must_use]
+pub fn eq_str(left: StateRef<'_>, right: &str) -> bool {
+    left.as_str() == Some(right)
+}
+
+/// Fast equality check against a compile-time boolean literal.
+#[inline]
+#[must_use]
+pub fn eq_bool(left: StateRef<'_>, right: bool) -> bool {
+    left.as_bool() == Some(right)
+}
+
+/// Fast equality check against a compile-time `i64` literal.
+#[inline]
+#[must_use]
+pub fn eq_i64(left: StateRef<'_>, right: i64) -> bool {
+    left.json_equals(StateRef::int(right))
+}
+
+/// Fast equality check against a compile-time finite `f64` literal.
+#[inline]
+#[must_use]
+pub fn eq_f64(left: StateRef<'_>, right: f64) -> bool {
+    left.json_equals(StateRef::float(right))
+}
+
+#[inline]
+fn extract_number(val: StateRef<'_>) -> Result<f64> {
+    if let Some(f) = val.as_f64() {
+        return Ok(f);
+    }
+    if let Some(s) = val.as_str() {
+        return parse_string_number(s);
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(if b { 1.0 } else { 0.0 });
+    }
+    Err(non_numeric_error(val))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_string_number(s: &str) -> Result<f64> {
+    s.parse::<f64>().map_err(|_| {
+        HandlerError::Evaluation(format!("Type error: Cannot convert string to number: {s}"))
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn non_numeric_error(val: StateRef<'_>) -> HandlerError {
+    HandlerError::Evaluation(format!("Type error: Cannot convert to number: {val:?}"))
+}
+
+/// Ordered numeric comparison between two `StateRef` operands.
+#[inline]
+pub fn cmp_ordered(left: StateRef<'_>, right: StateRef<'_>, op: OrderedOp) -> Result<bool> {
+    let l = extract_number(left)?;
+    let r = extract_number(right)?;
+    Ok(apply_ordered_op(l, r, op))
+}
+
+/// Ordered numeric comparison between a `StateRef` and a compile-time `f64` literal.
+#[inline]
+pub fn cmp_ordered_f64(left: StateRef<'_>, right: f64, op: OrderedOp) -> Result<bool> {
+    let l = extract_number(left)?;
+    Ok(apply_ordered_op(l, right, op))
+}
+
+#[inline]
+fn apply_ordered_op(l: f64, r: f64, op: OrderedOp) -> bool {
+    match op {
+        OrderedOp::Gt => l > r,
+        OrderedOp::Lt => l < r,
+        OrderedOp::Ge => l >= r,
+        OrderedOp::Le => l <= r,
+    }
+}
+
+// ── Cold Error Builders ─────────────────────────────────────────────────
+
+#[cold]
+#[inline(never)]
+pub fn missing_fragment(entry_id: &str) -> HandlerError {
+    HandlerError::MissingFragment(entry_id.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+pub fn collection_not_array(collection: &str) -> HandlerError {
+    HandlerError::TypeError(format!("Collection '{collection}' is not an array"))
+}
+
+#[cold]
+#[inline(never)]
+pub fn eval_error(message: &str) -> HandlerError {
+    HandlerError::Evaluation(message.to_owned())
+}
+
+/// Helper to format a tiny diagnostic string without pulling `std::fmt` into generated files.
+#[cold]
+#[inline(never)]
+pub fn invariant_error(message: &str) -> HandlerError {
+    let mut s = String::with_capacity(message.len());
+    let _ = write!(&mut s, "{message}");
+    HandlerError::Invariant(s)
+}

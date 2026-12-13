@@ -1,0 +1,137 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Build-time protocol analysis helpers shared with `microsoft-webui-codegen-rust`.
+//!
+//! Exposing canonical `webui-handler` indexing, escaping, elision, and metadata
+//! algorithms here ensures AOT codegen cannot drift from runtime `webui-handler`.
+
+use std::collections::{HashMap, HashSet};
+
+use webui_protocol::{WebUIFragmentAttribute, WebUIProtocol};
+
+use crate::route_handler::{
+    build_component_index, build_style_escape_and_ineligible_resources, build_style_resource_index,
+    collect_reachable_component_order_for_request, has_component,
+};
+use crate::route_matcher::CompiledRouteIndex;
+use crate::{Protocol, Result};
+
+/// Validate protocol style closures and template JSON identically to `Protocol::from_protobuf`.
+pub fn validate_protocol(protocol: &WebUIProtocol) -> Result<()> {
+    Protocol::new(protocol.clone()).ensure_style_metadata()
+}
+
+/// Deterministic component-name → inventory bit-index map.
+#[must_use]
+pub fn component_index(protocol: &WebUIProtocol) -> HashMap<String, u32> {
+    build_component_index(protocol)
+}
+
+/// Deterministic style-resource → style-inventory bit-index map.
+#[must_use]
+pub fn style_resource_index(
+    protocol: &WebUIProtocol,
+    comp_index: &HashMap<String, u32>,
+) -> HashMap<String, u32> {
+    let idx = build_style_resource_index(protocol);
+    if idx.is_empty() {
+        comp_index.clone()
+    } else {
+        idx
+    }
+}
+
+/// Compute resources needing `</style` escaping and resources ineligible for `css: null`.
+#[must_use]
+pub fn style_escape_and_ineligible(
+    protocol: &WebUIProtocol,
+    style_index: &HashMap<String, u32>,
+) -> (HashSet<String>, Vec<u8>) {
+    let (escape, ineligible) = build_style_escape_and_ineligible_resources(protocol, style_index);
+    (escape, ineligible.into_vec())
+}
+
+/// Check whether a bit is set in an ineligible/inventory byte slice.
+#[must_use]
+pub fn bit_set_in_bytes(bytes: &[u8], index: u32) -> bool {
+    has_component(bytes, index)
+}
+
+/// Canonical camelCase component prop name for an attribute fragment.
+#[must_use]
+pub fn component_attr_prop_name(attr: &WebUIFragmentAttribute) -> String {
+    let mut name = String::new();
+    crate::push_component_attr_name(&mut name, crate::component_attr_source(attr));
+    name
+}
+
+/// Find the end byte offset of a leading `<!doctype ...>` prefix, if present.
+#[must_use]
+pub fn doctype_prefix_end(raw: &str) -> Option<usize> {
+    crate::doctype_prefix_end(raw)
+}
+
+/// Escape `</` to `<\/` inside serialized JSON for `<script>` embedding.
+#[must_use]
+pub fn escape_script_safe_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut sink = super::StringSink(&mut out);
+    let _ = super::write_script_safe_json_str(&mut sink, json);
+    out
+}
+
+/// Elide top-level `"h":"..."` to `""` and append `,"se":1`, script-safe escaped.
+#[must_use]
+pub fn elide_and_escape_template_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut sink = super::StringSink(&mut out);
+    let mut bridge = super::DynWriterBridge(&mut sink);
+    let _ = crate::write_elided_template_json(&mut bridge, json);
+    out
+}
+
+/// Collect static reachable component order for a route-free, lazy-free entry.
+#[must_use]
+pub fn collect_static_reachable_components(
+    protocol: &WebUIProtocol,
+    entry_id: &str,
+) -> Vec<String> {
+    let route_index = CompiledRouteIndex::new(protocol);
+    collect_reachable_component_order_for_request(protocol, entry_id, "/", &route_index)
+}
+
+/// Collect MPA safe/excluded route patterns for `entry_id`.
+#[must_use]
+pub fn collect_mpa_patterns(
+    protocol: &WebUIProtocol,
+    entry_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let patterns = crate::mpa::collect_mpa_route_patterns(protocol, entry_id);
+    (patterns.allow, patterns.exclude)
+}
+
+/// Precompute component-asset style manifest, pre-rendered links, and Light hrefs.
+pub fn collect_component_asset_styles(
+    protocol: &WebUIProtocol,
+) -> Result<(String, String, Vec<String>)> {
+    let runtime_protocol = Protocol::new(protocol.clone());
+    let manifest = runtime_protocol
+        .component_asset_style_manifest()?
+        .to_owned();
+    let links = runtime_protocol.component_asset_style_links().to_owned();
+    let hrefs = runtime_protocol.component_asset_style_hrefs().to_vec();
+    Ok((manifest, links, hrefs))
+}
+
+/// Check if a root tag qualifies as a style root for `#webui-data` `componentStyles`.
+#[must_use]
+pub fn is_style_root(protocol: &WebUIProtocol, root: &str) -> bool {
+    crate::route_handler::is_style_root(protocol, root)
+}
+
+/// Check if a component owns a Shadow CSS tree.
+#[must_use]
+pub fn component_owns_css_tree(component: &str, protocol: &WebUIProtocol) -> bool {
+    crate::WebUIHandler::component_owns_css_tree(component, protocol)
+}

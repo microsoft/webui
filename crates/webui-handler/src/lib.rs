@@ -6,6 +6,8 @@
 //! This crate provides functionality to process and render WebUI protocols
 //! into final HTML output based on provided data.
 
+#[doc(hidden)]
+pub mod aot_runtime;
 pub mod css_module;
 pub(crate) mod html_encode;
 mod hydration_reads;
@@ -1136,7 +1138,7 @@ impl<'protocol> ResolvedRenderFragmentIndex<'protocol> {
 /// once on every other branch. Every field that selects the branch is a
 /// build-time constant, so the choice is made here and the prepared name stays
 /// byte-identical to the per-render conversion it replaces.
-fn component_attr_source(attribute: &webui_protocol::WebUIFragmentAttribute) -> &str {
+pub(crate) fn component_attr_source(attribute: &webui_protocol::WebUIFragmentAttribute) -> &str {
     let takes_complex_branch = attribute.condition_tree.is_none()
         && attribute.template.is_empty()
         && !attribute.value.is_empty()
@@ -1413,7 +1415,7 @@ pub(crate) fn write_interaction_marker(
 
 /// Find the end of a leading doctype without treating quoted `>` bytes in
 /// legacy PUBLIC or SYSTEM identifiers as the declaration close.
-fn doctype_prefix_end(raw: &str) -> Option<usize> {
+pub(crate) fn doctype_prefix_end(raw: &str) -> Option<usize> {
     const PREFIX: &[u8] = b"<!doctype";
 
     let bytes = raw.as_bytes();
@@ -1701,7 +1703,7 @@ fn component_attr_name(name: &str) -> String {
 ///
 /// Used while preparing the render fragment index so a protocol with thousands
 /// of attribute fragments grows one arena instead of allocating per name.
-fn push_component_attr_name(buffer: &mut String, name: &str) {
+pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
     let stripped = name.trim_prefix(':');
     // Same conversion as `webui_protocol::attrs::attribute_to_camel`, written
     // straight into the shared arena. That function returns an owned `String`,
@@ -1845,7 +1847,10 @@ where
 static END_TAG_OPENER: LazyLock<memchr::memmem::Finder<'static>> =
     LazyLock::new(|| memchr::memmem::Finder::new(b"</"));
 
-fn write_script_safe_json_str(writer: &mut dyn ResponseWriter, json: &str) -> Result<()> {
+pub(crate) fn write_script_safe_json_str(
+    writer: &mut dyn ResponseWriter,
+    json: &str,
+) -> Result<()> {
     // Most serialized state has no `<`, so a single-byte scan settles it. From
     // the first `<` on, search for the `</` pair itself so markup-heavy payloads
     // don't stop at every opening or self-closing tag.
@@ -2100,7 +2105,7 @@ fn write_tape_projected_object(
 ///
 /// The membership test is a single map lookup (or O(1) flag check on `JsonTape`)
 /// and the common case — no reserved key — takes the fast zero-overhead path.
-fn write_full_state(
+pub(crate) fn write_full_state(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
     state: StateRef<'_>,
@@ -2700,7 +2705,10 @@ fn write_webui_template_json_map(
 /// Nested `b[i].h` blocks are never touched. If `"h"` is absent or already
 /// empty, the JSON is written verbatim without `"se":1`.
 #[inline(never)]
-fn write_elided_template_json(writer: &mut dyn ResponseWriter, json: &str) -> Result<()> {
+pub(crate) fn write_elided_template_json(
+    writer: &mut dyn ResponseWriter,
+    json: &str,
+) -> Result<()> {
     let trimmed = json.trim_end();
     if let (Some((val_start, val_end)), true) =
         (find_top_level_h_value_span(trimmed), trimmed.ends_with('}'))

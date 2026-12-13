@@ -1,0 +1,29 @@
+[package]
+name = "microsoft-webui-codegen-rust"
+description = "Build-time AOT Rust SSR code generator for WebUI protocols"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["webui", "ssr", "codegen", "aot", "templates"]
+categories = ["web-programming", "template-engine", "development-tools::build-utils"]
+
+[lib]
+name = "webui_codegen_rust"
+
+[dependencies]
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.1" }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.5.1" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+microsoft-webui-parser = { path = "../webui-parser", version = "3.5.1" }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

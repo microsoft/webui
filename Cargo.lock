@@ -2426,6 +2426,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "microsoft-webui-codegen-rust"
+version = "3.5.1"
+dependencies = [
+ "microsoft-webui-handler",
+ "microsoft-webui-parser",
+ "microsoft-webui-protocol",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "microsoft-webui-css"
 version = "3.5.1"
 
@@ -5757,6 +5769,20 @@ dependencies = [
  "libc",
  "soup3-sys",
  "system-deps 7.0.8",
+]
+
+[[package]]
+name = "webui-codegen-rust-tests"
+version = "3.5.1"
+dependencies = [
+ "criterion",
+ "microsoft-webui",
+ "microsoft-webui-codegen-rust",
+ "microsoft-webui-handler",
+ "microsoft-webui-protocol",
+ "microsoft-webui-state",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

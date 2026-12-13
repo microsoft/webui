@@ -1,0 +1,628 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Build script that compiles real WebUI fixture apps into `protocol.bin` files
+//! and generates AOT Rust SSR modules into `OUT_DIR` via `webui_codegen_rust`.
+
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use webui::{build, BuildOptions, CssStrategy, DomStrategy, Plugin};
+use webui_codegen_rust::{Codegen, CodegenPlugin};
+
+struct FixtureSpec<'a> {
+    name: &'a str,
+    files: &'a [(&'a str, &'a str)],
+    css: CssStrategy,
+    dom: DomStrategy,
+    css_bundle: bool,
+    asset_base: &'a str,
+    plugin: CodegenPlugin,
+    also_plain: bool,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
+    let fixtures_root = out_dir.join("fixture_src");
+
+    for spec in fixture_specs() {
+        compile_fixture(&out_dir, &fixtures_root, &spec)?;
+    }
+
+    Ok(())
+}
+
+fn compile_fixture(
+    out_dir: &Path,
+    fixtures_root: &Path,
+    spec: &FixtureSpec<'_>,
+) -> Result<(), Box<dyn Error>> {
+    let app_dir = fixtures_root.join(spec.name);
+    if app_dir.exists() {
+        fs::remove_dir_all(&app_dir)?;
+    }
+    fs::create_dir_all(&app_dir)?;
+
+    for (rel_path, content) in spec.files {
+        let full_path = app_dir.join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(full_path, content)?;
+    }
+
+    let result = build(BuildOptions {
+        app_dir,
+        entry: "index.html".to_owned(),
+        css: spec.css,
+        dom: spec.dom,
+        css_bundle: spec.css_bundle,
+        plugin: Some(Plugin::WebUI),
+        asset_base: (!spec.asset_base.is_empty()).then(|| spec.asset_base.to_owned()),
+        ..BuildOptions::default()
+    })?;
+
+    let proto_path = out_dir.join(format!("{}.protocol.bin", spec.name));
+    fs::write(&proto_path, &result.protocol_bytes)?;
+
+    Codegen::from_protocol_file(&proto_path)?
+        .with_plugin(spec.plugin)
+        .emit_rerun_if_changed(false)
+        .generate_to_out_dir(&format!("{}_aot.rs", spec.name))?;
+
+    if spec.also_plain {
+        Codegen::from_protocol_file(&proto_path)?
+            .with_plugin(CodegenPlugin::None)
+            .emit_rerun_if_changed(false)
+            .generate_to_out_dir(&format!("{}_plain_aot.rs", spec.name))?;
+    }
+
+    Ok(())
+}
+
+fn fixture_specs() -> Vec<FixtureSpec<'static>> {
+    vec![
+        // 1. Escaping & XSS edge cases
+        FixtureSpec {
+            name: "escaping",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: true,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head>
+  <title>{{title}}</title>
+  <style>:root { --accent: {{rawTextColor}}; }</style>
+</head>
+<body>
+  <main data-escaped="{{xss}}" class="box {{kind}} n-{{zero}} b-{{flag}} null-{{nullable}}">
+    <p>{{xss}}</p>
+    <div class="raw">{{{trustedHtml}}}</div>
+    <input type="text" value="{{multilineCr}}" placeholder="{{emptyStr}}" data-zero="{{zero}}" data-false="{{flag}}" data-null="{{nullable}}" data-missing="{{missing}}">
+    <x-safe-panel label="{{unicode}}"></x-safe-panel>
+  </main>
+</body>
+</html>"#,
+                ),
+                (
+                    "x-safe-panel/x-safe-panel.html",
+                    r#"<template><section class="panel"><h3>{{label}}</h3></section></template>"#,
+                ),
+                (
+                    "x-safe-panel/x-safe-panel.css",
+                    r#".panel::after { content: "</style><script>alert(1)</script>"; color: red; }"#,
+                ),
+            ],
+        },
+        // 2. Control flow: <if>/<else>, compound expressions, comparisons, nested <for>, shadowing, .length
+        FixtureSpec {
+            name: "control_flow",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: true,
+            files: &[(
+                "index.html",
+                r#"<!DOCTYPE html>
+<html>
+<head><title>Control Flow</title></head>
+<body>
+  <if condition="isAdmin && isActive">
+    <p id="admin">Admin Active</p>
+  </if>
+  <if condition="isGuest || isViewer">
+    <p id="limited">Limited</p>
+  </if>
+  <if condition="!isLocked">
+    <p id="unlocked">Unlocked</p>
+  </if>
+  <if condition="!missingFlag">
+    <p id="missing-negated">Missing Flag Negated</p>
+  </if>
+  <if condition="missingPred == 1">
+    <p id="bad-pred">Should not render</p>
+  </if>
+  <else>
+    <p id="else-branch">Else branch rendered</p>
+  </else>
+  <if condition="isAdmin">
+    <p id="admin-if">Admin branch</p>
+  </if>
+  <else>
+    <p id="admin-else">Non-admin branch</p>
+  </else>
+  <if condition="missingPred != 1">
+    <p id="missing-ne">Missing ne stays false</p>
+  </if>
+  <if condition="count > 5">
+    <p id="gt">GT5</p>
+  </if>
+  <if condition="count >= 10">
+    <p id="ge">GE10</p>
+  </if>
+  <if condition="status == 'active'">
+    <p id="status">ACTIVE</p>
+  </if>
+  <if condition="score == targetScore">
+    <p id="eq-path">EQUAL</p>
+  </if>
+  <if condition="groups.length > 0">
+    <p id="len">Groups: {{groups.length}} TitleLen: {{title.length}}</p>
+  </if>
+  <div class="groups">
+    <for each="group in groups">
+      <section data-group="{{group.name}}">
+        <h2>{{group.name}} ({{group.items.length}})</h2>
+        <ul>
+          <for each="item in group.items">
+            <li ?data-hot="item.priority >= 2" data-fallback="{{item.missingOnItem}}">{{group.name}}: {{item.label}}</li>
+          </for>
+        </ul>
+      </section>
+    </for>
+  </div>
+  <div class="missing-list">
+    <for each="x in missingCollection"><span>{{x}}</span></for>
+  </div>
+</body>
+</html>"#,
+            )],
+        },
+        // 3. Mixed Light + DSD Shadow DOM, Style strategy, inline CSS dedup, css: null harvesting
+        FixtureSpec {
+            name: "dom_css_style",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: true,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Style Strategy</title></head>
+<body>
+  <x-light-header heading="{{heading}}"></x-light-header>
+  <x-light-header heading="{{subHeading}}"></x-light-header>
+  <for each="card in cards">
+    <x-shadow-card title="{{card.title}}" body="{{card.body}}"></x-shadow-card>
+  </for>
+</body>
+</html>"#,
+                ),
+                (
+                    "x-light-header/x-light-header.html",
+                    r#"<template><header class="lh"><h1>{{heading}}</h1></header></template>"#,
+                ),
+                (
+                    "x-light-header/x-light-header.css",
+                    r#".lh { padding: 8px; border-bottom: 1px solid #ccc; }"#,
+                ),
+                (
+                    "x-shadow-card/x-shadow-card.html",
+                    r#"<article class="card"><h2>{{title}}</h2><p>{{body}}</p><x-light-tag text="{{title}}"></x-light-tag></article>"#,
+                ),
+                (
+                    "x-shadow-card/x-shadow-card.css",
+                    r#":host { display: block; } .card { border: 1px solid #ddd; }"#,
+                ),
+                (
+                    "x-light-tag/x-light-tag.html",
+                    r#"<template><span class="tag">{{text}}</span></template>"#,
+                ),
+                (
+                    "x-light-tag/x-light-tag.css",
+                    r#".tag { font-size: 12px; color: #555; }"#,
+                ),
+            ],
+        },
+        // 4. Link CSS strategy with asset_base, Shadow preloads, and bundled CSS chunks
+        FixtureSpec {
+            name: "dom_css_link",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Shadow,
+            css_bundle: true,
+            asset_base: "/static/",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Link Strategy</title></head>
+<body>
+  <x-light-banner text="{{banner}}"></x-light-banner>
+  <x-shadow-box title="{{boxTitle}}"></x-shadow-box>
+</body>
+</html>"#,
+                ),
+                (
+                    "x-light-banner/x-light-banner.html",
+                    r#"<template><div class="banner">{{text}}</div></template>"#,
+                ),
+                (
+                    "x-light-banner/x-light-banner.css",
+                    r#".banner { background: #eef; }"#,
+                ),
+                (
+                    "x-shadow-box/x-shadow-box.html",
+                    r#"<div class="box"><h3>{{title}}</h3></div>"#,
+                ),
+                (
+                    "x-shadow-box/x-shadow-box.css",
+                    r#".box { padding: 12px; }"#,
+                ),
+            ],
+        },
+        // 5. Module CSS strategy with deduped importmaps + unrendered reachable component importmaps
+        FixtureSpec {
+            name: "dom_css_module",
+            css: CssStrategy::Module,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Module Strategy</title></head>
+<body>
+  <x-mod-item label="{{first}}"></x-mod-item>
+  <x-mod-item label="{{second}}"></x-mod-item>
+  <if condition="showExtra">
+    <x-mod-extra note="{{note}}"></x-mod-extra>
+  </if>
+</body>
+</html>"#,
+                ),
+                (
+                    "x-mod-item/x-mod-item.html",
+                    r#"<div class="mitem">{{label}}</div>"#,
+                ),
+                ("x-mod-item/x-mod-item.css", r#".mitem { color: navy; }"#),
+                (
+                    "x-mod-extra/x-mod-extra.html",
+                    r#"<aside class="mextra">{{note}}</aside>"#,
+                ),
+                (
+                    "x-mod-extra/x-mod-extra.css",
+                    r#".mextra { color: green; }"#,
+                ),
+            ],
+        },
+        // 6. Shadowed-absent host attributes (PR #750), attr_skip, complex :props, irregular camelCase, mixed template props
+        FixtureSpec {
+            name: "host_attrs",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Host Attrs</title></head>
+<body>
+  <x-attr-receiver
+    class="host-cls"
+    style="color:red"
+    role="region"
+    data-track="1"
+    aria-label="panel"
+    href="{{missingHref}}"
+    :items="{{missingItems}}"
+    nullable-prop="{{nullVal}}"
+    static-prop="fixed&amp;val"
+    mixed-prop="prefix-{{tag}}-suffix"
+    readonly="{{isReadOnly}}"
+    tabindex="{{tabIdx}}"
+    ?disabled="isDisabled"
+  ></x-attr-receiver>
+  <x-attr-receiver
+    href="{{presentHref}}"
+    :items="{{presentItems}}"
+  ></x-attr-receiver>
+</body>
+</html>"#,
+                ),
+                (
+                    "x-attr-receiver/x-attr-receiver.html",
+                    r#"<template>
+<div class="recv">
+  <a href="{{href}}">{{href}}</a>
+  <span class="null-prop">{{nullableProp}}</span>
+  <span class="static-prop">{{staticProp}}</span>
+  <span class="mixed-prop">{{mixedProp}}</span>
+  <span class="irregular">{{readOnly}}|{{tabIndex}}</span>
+  <if condition="disabled"><span class="dis">DISABLED</span></if>
+  <if condition="items.length">
+    <ul><for each="it in items"><li>{{it}}</li></for></ul>
+  </if>
+</div>
+</template>"#,
+                ),
+            ],
+        },
+        // 7. Multi-level routing, <outlet />, specificity, keep-alive, pending/error, cache-tags, partials, MPA
+        FixtureSpec {
+            name: "routing",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>{{appTitle}}</title></head>
+<body>
+  <nav>App Nav</nav>
+  <route path="/" component="r-home" exact></route>
+  <route path="/contacts" component="r-contacts" keep-alive cache-tags="contacts">
+    <route path="./add" component="r-contact-add" exact></route>
+    <route path="./:id" component="r-contact-detail" pending="r-loading" error="r-error" cache-tags="contact:{id}" invalidates="contacts,contact:{id}"></route>
+  </route>
+</body>
+</html>"#,
+                ),
+                (
+                    "r-home/r-home.html",
+                    r#"<template><section class="home"><h1>{{welcome}}</h1></section></template>"#,
+                ),
+                ("r-home/r-home.css", r#".home { margin: 0; }"#),
+                (
+                    "r-contacts/r-contacts.html",
+                    r#"<template><div class="contacts"><h2>Contacts</h2><outlet /></div></template>"#,
+                ),
+                (
+                    "r-contacts/r-contacts.css",
+                    r#".contacts { display: flex; }"#,
+                ),
+                (
+                    "r-contact-add/r-contact-add.html",
+                    r#"<template><form class="add-form"><label>{{formTitle}}</label></form></template>"#,
+                ),
+                (
+                    "r-contact-add/r-contact-add.css",
+                    r#".add-form { gap: 8px; }"#,
+                ),
+                (
+                    "r-contact-detail/r-contact-detail.html",
+                    r#"<template><article class="detail"><h3>{{contactName}}</h3></article></template>"#,
+                ),
+                (
+                    "r-contact-detail/r-contact-detail.css",
+                    r#".detail { padding: 16px; }"#,
+                ),
+                (
+                    "r-loading/r-loading.html",
+                    r#"<template><div class="loading">Loading...</div></template>"#,
+                ),
+                (
+                    "r-error/r-error.html",
+                    r#"<template><div class="error">Error</div></template>"#,
+                ),
+            ],
+        },
+        // 8. Lazy conditional body (<if lazy>)
+        FixtureSpec {
+            name: "lazy_if",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Lazy If</title></head>
+<body>
+  <main>
+    <h1>{{title}}</h1>
+    <if condition="showDetails" lazy>
+      <x-lazy-panel detail="{{detail}}"></x-lazy-panel>
+    </if>
+  </main>
+</body>
+</html>"#,
+                ),
+                (
+                    "x-lazy-panel/x-lazy-panel.html",
+                    r#"<template><div class="lazy-panel">{{detail}}</div></template>"#,
+                ),
+                (
+                    "x-lazy-panel/x-lazy-panel.css",
+                    r#".lazy-panel { background: #fafafa; }"#,
+                ),
+            ],
+        },
+        // 9. Streaming <boundary> parity
+        FixtureSpec {
+            name: "streaming",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>{{title}}</title></head>
+<body>
+  <header>{{header}}</header>
+  <boundary name="feed">
+    <x-feed-box summary="{{summary}}"></x-feed-box>
+  </boundary>
+</body>
+</html>"#,
+                ),
+                (
+                    "x-feed-box/x-feed-box.html",
+                    r#"<template><section class="feed"><p>{{summary}}</p></section></template>"#,
+                ),
+                ("x-feed-box/x-feed-box.css", r#".feed { padding: 4px; }"#),
+            ],
+        },
+        // 10. Realistic 100-item x 24-field nested component todo SSR workload (parity + ABBA benchmark)
+        FixtureSpec {
+            name: "todo_100",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: true,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{pageTitle}}</title>
+</head>
+<body>
+  <header class="app-header" data-workspace="{{workspaceSlug}}">
+    <h1>{{workspaceName}}</h1>
+    <div class="user-info">
+      <span class="user-name">{{activeUser.name}}</span>
+      <span class="user-role">{{activeUser.role}}</span>
+      <span class="user-team">{{activeUser.team}}</span>
+    </div>
+    <div class="summary-stats">
+      <span class="stat-total">{{items.length}}</span>
+      <span class="stat-open">{{openCount}}</span>
+      <span class="stat-done">{{doneCount}}</span>
+      <span class="stat-sprint">{{sprintName}}</span>
+    </div>
+  </header>
+  <main class="todo-board" ?data-compact="compactMode">
+    <section class="todo-list">
+      <for each="item in items">
+        <todo-row
+          class="todo-item-host"
+          data-id="{{item.id}}"
+          item-id="{{item.id}}"
+          code="{{item.code}}"
+          title="{{item.title}}"
+          summary="{{item.summary}}"
+          assignee="{{item.assignee}}"
+          assignee-email="{{item.assigneeEmail}}"
+          assignee-avatar="{{item.assigneeAvatar}}"
+          status="{{item.status}}"
+          priority="{{item.priority}}"
+          category="{{item.category}}"
+          project="{{item.project}}"
+          milestone="{{item.milestone}}"
+          due-date="{{item.dueDate}}"
+          created-at="{{item.createdAt}}"
+          updated-at="{{item.updatedAt}}"
+          estimate-hours="{{item.estimateHours}}"
+          logged-hours="{{item.loggedHours}}"
+          comments-count="{{item.commentsCount}}"
+          attachments-count="{{item.attachmentsCount}}"
+          subtasks-done="{{item.subtasksDone}}"
+          subtasks-total="{{item.subtasksTotal}}"
+          ?completed="item.completed"
+          ?starred="item.starred"
+          :tags="{{item.tags}}"
+          :meta="{{item.meta}}"
+        ></todo-row>
+      </for>
+    </section>
+  </main>
+</body>
+</html>"#,
+                ),
+                (
+                    "todo-row/todo-row.html",
+                    r#"<article class="row" ?data-completed="completed" ?data-starred="starred" data-priority="{{priority}}" data-status="{{status}}">
+  <div class="row-head">
+    <span class="code">{{code}}</span>
+    <a class="title" href="/tasks/{{itemId}}">{{title}}</a>
+    <todo-badge label="{{status}}" tone="{{priority}}"></todo-badge>
+    <if condition="starred"><span class="star" aria-label="starred">★</span></if>
+  </div>
+  <p class="summary">{{summary}}</p>
+  <div class="row-meta">
+    <span class="assignee" title="{{assigneeEmail}}">{{assignee}} ({{assigneeAvatar}})</span>
+    <span class="project">{{project}} / {{category}} / {{milestone}}</span>
+    <span class="dates">Due {{dueDate}} · Created {{createdAt}} · Updated {{updatedAt}}</span>
+    <span class="hours">{{loggedHours}}/{{estimateHours}}h</span>
+    <span class="counts">Comments: {{commentsCount}} · Files: {{attachmentsCount}} · Subtasks: {{subtasksDone}}/{{subtasksTotal}}</span>
+    <span class="env">{{meta.region}} · {{meta.source}}</span>
+  </div>
+  <if condition="tags.length > 0">
+    <ul class="tags">
+      <for each="tag in tags">
+        <li class="tag-pill">{{tag}}</li>
+      </for>
+    </ul>
+  </if>
+</article>"#,
+                ),
+                (
+                    "todo-row/todo-row.css",
+                    r#":host { display: block; } .row { padding: 8px 12px; border-bottom: 1px solid #e5e7eb; } .tags { display: flex; gap: 4px; list-style: none; padding: 0; }"#,
+                ),
+                (
+                    "todo-badge/todo-badge.html",
+                    r#"<template><span class="badge badge-{{tone}}">{{label}}</span></template>"#,
+                ),
+                (
+                    "todo-badge/todo-badge.css",
+                    r#".badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 12px; }"#,
+                ),
+            ],
+        },
+    ]
+}

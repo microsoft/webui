@@ -543,6 +543,84 @@ or `HandlerError::StreamTimeout` (flush deadline exceeded) from writes,
 boundary flushes, and the final `end()`, so callers can distinguish a completed
 delivery from a cancelled or stalled stream.
 
+<a id="aot-rust-codegen"></a>
+
+## Build-time AOT Rust codegen (`build.rs`)
+
+For native Rust hosts that prioritize peak single-node throughput over runtime
+`protocol.bin` hot-loading, the opt-in `microsoft-webui-codegen-rust` crate
+compiles a `protocol.bin` artifact at Cargo build time into specialized,
+monomorphic Rust render functions written to `OUT_DIR`.
+
+### Choosing runtime vs AOT
+
+| Aspect | Runtime `Protocol` + `WebUIHandler` | Build-time AOT (`microsoft-webui-codegen-rust`) |
+| --- | --- | --- |
+| Template updates | Reload `protocol.bin` at runtime without recompiling Rust | Requires rebuilding the Rust binary when templates change |
+| Execution model | Generic IR interpreter shared across all host bindings | Monomorphic Rust functions with static literal writes, typed stack prop structs, and pre-baked `#webui-data` metadata |
+| State sources | `&serde_json::Value`, `&JsonTape`, `#[derive(WebUIState)]` | `&serde_json::Value`, `&JsonTape`, `#[derive(WebUIState)]` (identical `StateSource` trait) |
+| Output parity | Canonical SSR HTML and partial JSON | Byte-for-byte identical HTML, escaping, CSS dedup, hydration markers, and partial JSON |
+| Release binary size | Includes protobuf decoder and generic IR interpreter | Smaller for pure AOT hosts (LTO strips unused runtime interpreter code) |
+
+Runtime `protocol.bin` loading in `WebUIHandler` remains unchanged and is the
+default. AOT codegen is strictly opt-in and can even coexist with runtime
+`WebUIHandler` in the same binary.
+
+### Setup
+
+Add `microsoft-webui-codegen-rust` to `[build-dependencies]`:
+
+```toml
+[dependencies]
+microsoft-webui = "*" # or microsoft-webui-handler
+
+[build-dependencies]
+microsoft-webui-codegen-rust = "*"
+```
+
+Generate the module in `build.rs`:
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    webui_codegen_rust::Codegen::from_protocol_file("dist/protocol.bin")?
+        .with_plugin(webui_codegen_rust::CodegenPlugin::WebUI)
+        .with_runtime_crate("::webui") // omit when depending on microsoft-webui-handler directly
+        .generate_to_out_dir("webui_aot.rs")?;
+    Ok(())
+}
+```
+
+Include and call the generated module from your server (for example Actix Web
+or Axum):
+
+```rust
+mod webui_aot {
+    include!(concat!(env!("OUT_DIR"), "/webui_aot.rs"));
+}
+
+use webui::{RenderOptions, WebUIState};
+
+#[derive(WebUIState)]
+#[webui(rename_all = "camelCase")]
+struct PageState {
+    title: String,
+}
+
+fn handle_request(state: &PageState, path: &str) -> webui::HandlerResult<Vec<u8>> {
+    let options = RenderOptions::new("index.html", path);
+    webui_aot::render_to_bytes(state, &options)
+}
+```
+
+For high-throughput worker loops that reuse per-request buffers, call
+`webui_aot::render_into_bytes(state, &options, &mut buf)` or
+`webui_aot::render_into_string(state, &options, &mut buf)`. To serve partial
+navigation from any `StateSource`, call
+`webui_aot::render_partial(state, "index.html", path, inventory_hex)` and
+`webui_aot::matches_route("index.html", path)`. When a protocol declares
+`<boundary>` regions (or `.with_streaming(true)` is configured), the generated
+module also exposes `render_streaming` and `stream_response`.
+
 ## API Reference
 
 ### Build
@@ -698,6 +776,20 @@ component.
 | `StreamingResponse::resume_current(instance_id, mode)` | Commit with retained state and preserve the checkpoint pause |
 | `StreamingResponse::advance()` | Render following parent bytes through the next occurrence or terminal |
 | `StreamingResponse::update(instance_id, patch)` | Send projected object state to a committed updatable occurrence |
+
+### AOT Rust codegen (`microsoft-webui-codegen-rust`)
+
+| API | Description |
+|---|---|
+| `Codegen::from_protocol_file(path)` | Load `protocol.bin` from disk in `build.rs` and emit `cargo:rerun-if-changed` |
+| `Codegen::from_protobuf_bytes(bytes)` / `from_protocol(protocol)` | Create a code generator from in-memory protobuf bytes or a `WebUIProtocol` |
+| `with_plugin(CodegenPlugin)` | Select `CodegenPlugin::WebUI` (default) or `CodegenPlugin::None` |
+| `with_runtime_crate(path)` | Set the runtime helper crate path (`"::webui_handler"` default, or `"::webui"`) |
+| `with_streaming(bool)` | Explicitly enable or disable generated `render_streaming` / `stream_response` |
+| `generate_to_out_dir(file_name)` / `generate_to_file(path)` / `generate_string()` | Emit the generated Rust source module (skips rewriting identical files) |
+| `compile_protocol_file(protocol_path, out_file_name)` | Convenience `build.rs` helper using default WebUI settings |
+| Generated `render` / `render_to_writer` / `render_to_bytes` / `render_into_bytes` / `render_to_string` / `render_into_string` | Monomorphic render entrypoints accepting any `StateSource` and `RenderOptions` |
+| Generated `render_partial` / `matches_route` / `tokens` / `build_id` | Partial-navigation JSON rendering, route matching, and build metadata accessors |
 | `StreamingResponse::is_done()` | Report whether terminal and writer end completed |
 
 `StreamingResponse` borrows the writer for the response's lifetime and avoids
