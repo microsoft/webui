@@ -2608,6 +2608,10 @@ describe('TemplateElement — nested root structural block placement and movemen
       return this.childNodes[0] ?? null;
     }
 
+    get lastChild(): FakeNode | null {
+      return this.childNodes[this.childNodes.length - 1] ?? null;
+    }
+
     private relink(): void {
       for (let i = 0; i < this.childNodes.length; i++) {
         this.childNodes[i].parentNode = this;
@@ -3128,6 +3132,8 @@ describe('TemplateElement — nested root structural block placement and movemen
     let labelReads = 0;
 
     type Row = { id: string; label: string };
+    // Read-counting spy returning a constant value (frozen rows must expose
+    // stable bound properties under the fs:1 contract).
     const mkRow = (id: string, label: string): Row => {
       const obj = { id };
       Object.defineProperty(obj, 'label', {
@@ -3327,5 +3333,76 @@ describe('TemplateElement — nested root structural block placement and movemen
 
     assert.deepEqual(nameNodes.map((n) => n.data), ['One', 'Two']);
     assert.deepEqual(themeNodes.map((n) => n.data), ['high-contrast', 'high-contrast']);
+  });
+
+  test('deferred SSR activation replays primitive and frozen <for> writes against stale SSR DOM', () => {
+    const runDeferredCase = (
+      itemPath: string | readonly string[],
+      nextItems: unknown[],
+      expectedText: string,
+    ): void => {
+      const rowBlock: TemplateBlockMeta = {
+        h: '<li></li>',
+        l: [3, 1],
+        tx: [[[1, 0], [1]]],
+        fs: 1,
+      };
+      const meta: TemplateMeta = {
+        v: 8,
+        h: '<ul></ul>',
+        l: [3, 1],
+        r: [[0, 'item', 0, [1, 0]]],
+        dp: { items: [0] },
+        p: ['items', itemPath],
+        b: [rowBlock],
+        tr: ['items'],
+      };
+
+      const ul = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+      ul.nodeType = 1;
+      ul.localName = 'ul';
+      ul.label = 'ul';
+      ul.parentNode = null;
+      ul.nextSibling = null;
+      ul.remove = function () { this.parentNode?.removeChild(this); };
+
+      const wr = fakeNode(8, 'wr', 'wr');
+      const wi = fakeNode(8, 'wi', 'wi');
+      const li = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+      li.nodeType = 1;
+      li.localName = 'li';
+      li.label = 'li';
+      li.parentNode = null;
+      li.nextSibling = null;
+      li.remove = function () { this.parentNode?.removeChild(this); };
+      const ssrText = fakeNode(3, 'First', 'First');
+      li.insertBefore(ssrText, null);
+      const wrEnd = fakeNode(8, '/wr', '/wr');
+      for (const n of [wr, wi, li, wrEnd]) ul.insertBefore(n, null);
+
+      const host = new TemplateElement();
+      Object.assign(host, {
+        tagName: 'DEFERRED-LIST',
+        childNodes: [ul],
+        children: [ul],
+        isConnected: true,
+      });
+      Object.defineProperty(host, '$meta', { value: meta, writable: true });
+      Object.defineProperty(host, '$deferredSSR', { value: true, writable: true });
+      Object.defineProperty(host, '$ready', { value: true, writable: true });
+      Object.defineProperty(host, '$templateState', {
+        value: Object.assign(Object.create(null) as Record<string, unknown>, { items: nextItems }),
+        writable: true,
+      });
+      Object.defineProperty(host, '$deferredWrites', { value: new Set(['items']), writable: true });
+
+      (host as unknown as { $activateDeferredSSR(): void }).$activateDeferredSSR();
+      assert.equal(ssrText.data, expectedText);
+    };
+
+    runDeferredCase('item', ['Updated'], 'Updated');
+    runDeferredCase('item', [undefined], '');
+    runDeferredCase('item', new Array<string | undefined>(1), '');
+    runDeferredCase(['item', 'label'], [Object.freeze({ label: 'Frozen Updated' })], 'Frozen Updated');
   });
 });

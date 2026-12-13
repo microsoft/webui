@@ -241,7 +241,12 @@ export interface TemplateBlockMeta {
   eg?: CompiledEventGroupMeta[];
   /** Per-section static multi-root dependency map (direct slots + child-block descent mask). */
   dp?: CompiledDepMap;
-  /** `1` when a `<for>` repeat body only accesses shallow item properties (frozen-item skip safe). */
+  /**
+   * `1` when a `<for>` repeat body only accesses shallow item properties
+   * (depth <= 1, no complex `:prop` item bindings, no nested `<for>` over item
+   * collections), allowing collection-only updates to skip unchanged
+   * `Object.freeze()` rows assuming their bound properties have stable values.
+   */
   fs?: 1;
 }
 

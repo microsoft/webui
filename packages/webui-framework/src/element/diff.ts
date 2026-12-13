@@ -48,6 +48,17 @@ export function seedHydratedRepeatKeys(
   else clearRepeatKeyState(state);
 }
 
+/**
+ * Rebind and update a reused repeat row.
+ *
+ * On collection-only updates (`!full`), skips rows whose item identity and
+ * scope state are unchanged when the item is a primitive or an `Object.freeze`
+ * object on a compiler-proven shallow (`fs === 1`) repeat body. Frozen rows
+ * are treated as immutable value snapshots with stable bound properties (no
+ * stateful getters reading external mutable state); replace the frozen row
+ * object or trigger an explicit full refresh when bound values change.
+ * Non-frozen (mutable) objects always re-evaluate.
+ */
 function patchRow(
   host: RepeatHost,
   instance: TemplateInstance,

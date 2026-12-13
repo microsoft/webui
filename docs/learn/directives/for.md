@@ -154,6 +154,23 @@ Because identity is positional, reordering items does not move their existing
 subtrees by logical item. Browser-owned state such as focus or an uncontrolled
 input value remains associated with its position.
 
+### Mutable vs. frozen row items
+
+When a collection updates, WebUI scopes reused row updates to item-dependent
+bindings (skipping unchanged outer-scope bindings inside each row):
+
+- **Mutable (non-frozen) objects** always re-evaluate their item bindings, so
+  in-place mutations followed by reassigning the collection continue to update.
+- **Primitive items** (`string`, `number`, `boolean`, `null`, `undefined`) and
+  **`Object.freeze()` row objects** whose template reads only direct item
+  properties are skipped in O(1) when the same value or reference remains at
+  that row.
+- **Frozen row stability contract:** `Object.freeze()` rows are treated as
+  immutable value snapshots whose bound properties return stable values (plain
+  data properties rather than getters reading external mutable state). Replace
+  the frozen row object with a new object—or trigger an explicit full refresh—if
+  its bound values change.
+
 ### Explicit keys
 
 Use an explicit key when reordered, prepended, or removed items must retain

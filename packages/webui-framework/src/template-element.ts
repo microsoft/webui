@@ -1162,6 +1162,7 @@ export class TemplateElement extends HTMLElement {
   /** Flush all queued path updates. Handles re-entrant setter calls. */
   [RENDER](
     requireKnownState = this.$guardUnknownState === true,
+    full?: boolean,
   ): void {
     if (!this[RENDER_PENDING]) return;
     if (!this.$ready || !this.$root) {
@@ -1181,7 +1182,7 @@ export class TemplateElement extends HTMLElement {
         let path = typeof dirty === 'string' ? dirty : paths!.next().value;
         try {
           while (path !== undefined) {
-            updateRoot(this, this.$root, path, requireKnownState);
+            updateRoot(this, this.$root, path, requireKnownState, full);
             path = paths?.next().value;
           }
         } catch (error) {
@@ -1191,7 +1192,7 @@ export class TemplateElement extends HTMLElement {
         }
         // Update wildcard roots once per flush (not per dirty path)
         const wildcards = resolveWildcards(this);
-        if (wildcards) updateRoot(this, this.$root, wildcards, requireKnownState);
+        if (wildcards) updateRoot(this, this.$root, wildcards, requireKnownState, full);
       }
     } catch (error) {
       renderWork?.fail(this, error);
@@ -2328,7 +2329,9 @@ function replayDeferredWrites(host: TemplateElement): void {
   host['$deferredWrites'] = undefined;
   for (const path of writes) markDirty(host, path);
   enqueueRender(host);
-  host[RENDER](true);
+  // Hydrated SSR repeat scopes were already seeded from deferred state while
+  // the SSR DOM still reflects server markup, so force a full row pass here.
+  host[RENDER](true, true);
 }
 
 function toggleCondIfKnown(
@@ -2399,6 +2402,7 @@ function updateRoot(
   root: TemplateInstance,
   roots: string | WildcardEntry,
   requireKnown: boolean,
+  full?: boolean,
 ): void {
   const gated = host['$us'];
   let stack: TemplateInstance[] | undefined;
@@ -2444,7 +2448,7 @@ function updateRoot(
         toggleCondIfKnown(host, c, paths, requireKnown);
         if (desc && prev && c.instance === prev) (stack ??= []).push(prev);
       } else {
-        updateRepeatIfKnown(host, instance.repeats[s - condDescEnd], requireKnown);
+        updateRepeatIfKnown(host, instance.repeats[s - condDescEnd], requireKnown, full);
       }
     }
   }
