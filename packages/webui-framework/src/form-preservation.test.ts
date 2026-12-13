@@ -202,18 +202,25 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   assert.equal(isUserEditedControl(formRadioTeam as unknown as Element, 'checked', true), false);
 
   // Single-select with explicit defaultSelected
-  const makeOption = (selected: boolean, defaultSelected: boolean, disabled = false) => ({
+  type FakeParent = { localName: string; disabled?: boolean; parentElement?: FakeParent | null };
+  const makeOption = (
+    selected: boolean,
+    defaultSelected: boolean,
+    disabled = false,
+    parentElement?: FakeParent | null,
+  ) => ({
     localName: 'option',
     selected,
     defaultSelected,
     disabled,
+    parentElement: parentElement ?? null,
     closest: () => select,
   });
-  let select: { multiple: boolean; size: number; options: ReturnType<typeof makeOption>[] };
+  let select: { localName: string; multiple: boolean; size: number; disabled?: boolean; options: ReturnType<typeof makeOption>[] };
   const optA = makeOption(false, true);
   const optB = makeOption(true, false);
   const optC = makeOption(false, false);
-  select = { multiple: false, size: 0, options: [optA, optB, optC] };
+  select = { localName: 'select', multiple: false, size: 0, options: [optA, optB, optC] };
   assert.equal(isUserEditedControl(optA as unknown as Element, 'selected', true), true);
   assert.equal(isUserEditedControl(optB as unknown as Element, 'selected', false), true);
   assert.equal(isUserEditedControl(optC as unknown as Element, 'selected', true), true);
@@ -221,14 +228,48 @@ test('isUserEditedControl detects dirty input, textarea, checkbox, 2/3-way radio
   // Single-select with NO defaultSelected: first non-disabled option is browser default (untouched).
   const implA = makeOption(true, false);
   const implB = makeOption(false, false);
-  select = { multiple: false, size: 0, options: [implA, implB] };
+  select = { localName: 'select', multiple: false, size: 0, options: [implA, implB] };
   assert.equal(isUserEditedControl(implA as unknown as Element, 'selected', false), false);
   assert.equal(isUserEditedControl(implB as unknown as Element, 'selected', true), false);
+
+  // Disabled <optgroup> makes its descendant options effectively disabled for implicit default,
+  // even when wrapped in an intermediate container, while explicit defaultSelected still wins.
+  select = { localName: 'select', multiple: false, size: 0, options: [] };
+  const disabledGroup: FakeParent = { localName: 'optgroup', disabled: true, parentElement: select };
+  const wrappedInDisabledGroup: FakeParent = { localName: 'div', parentElement: disabledGroup };
+  const enabledGroup: FakeParent = { localName: 'optgroup', disabled: false, parentElement: select };
+  const grpOptDisabled = makeOption(false, false, false, disabledGroup);
+  const grpOptWrapped = makeOption(false, false, false, wrappedInDisabledGroup);
+  const grpOptFirstEnabled = makeOption(true, false, false, enabledGroup);
+  const grpOptTarget = makeOption(false, false, false, enabledGroup);
+  select.options = [grpOptDisabled, grpOptWrapped, grpOptFirstEnabled, grpOptTarget];
+  assert.equal(
+    isUserEditedControl(grpOptTarget as unknown as Element, 'selected', true),
+    false,
+    'untouched select with disabled first optgroup must not suppress queued selection update',
+  );
+  // Once user selects another enabled option, it is detected as edited.
+  grpOptFirstEnabled.selected = false;
+  grpOptTarget.selected = true;
+  assert.equal(isUserEditedControl(grpOptFirstEnabled as unknown as Element, 'selected', true), true);
+
+  // Explicit defaultSelected inside disabled <optgroup> remains the default (untouched).
+  const grpExplicit = makeOption(true, true, false, disabledGroup);
+  const grpOther = makeOption(false, false, false, enabledGroup);
+  select.options = [grpExplicit, grpOther];
+  assert.equal(isUserEditedControl(grpOther as unknown as Element, 'selected', true), false);
+
+  // Disabled <select> itself still implicitly selects its first non-disabled option (untouched).
+  select = { localName: 'select', multiple: false, size: 0, disabled: true, options: [] };
+  const disSelA = makeOption(true, false, false, select);
+  const disSelB = makeOption(false, false, false, select);
+  select.options = [disSelA, disSelB];
+  assert.equal(isUserEditedControl(disSelB as unknown as Element, 'selected', true), false);
 
   // Multi-select checks each option independently.
   const mulA = makeOption(true, true);
   const mulB = makeOption(true, false);
-  select = { multiple: true, size: 4, options: [mulA, mulB] };
+  select = { localName: 'select', multiple: true, size: 4, options: [mulA, mulB] };
   assert.equal(isUserEditedControl(mulA as unknown as Element, 'selected', false), false);
   assert.equal(isUserEditedControl(mulB as unknown as Element, 'selected', false), true);
 });

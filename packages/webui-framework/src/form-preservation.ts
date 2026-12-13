@@ -26,6 +26,13 @@ function isTextControl(el: Element): boolean {
   return el.localName === 'input' || el.localName === 'textarea';
 }
 
+function isOptionDisabled(opt: HTMLOptionElement, select: HTMLSelectElement): boolean {
+  for (let n: Element | null = opt; n && n !== select; n = n.parentElement) {
+    if ((n === opt || n.localName === 'optgroup') && (n as HTMLOptionElement).disabled) return true;
+  }
+  return false;
+}
+
 function activeControlInRoot(root: ShadowRoot | HTMLElement, host: HTMLElement): Element | null {
   const scope = root !== host ? root : host.getRootNode?.();
   const el = (scope && 'activeElement' in scope ? scope as Document : host.ownerDocument)?.activeElement;
@@ -108,17 +115,17 @@ export function isUserEditedControl(el: Element, name: string, next: unknown): b
     const inp = el as HTMLInputElement;
     if (inp.checked !== inp.defaultChecked) return true;
     if (inp.type === 'radio' && next && inp.name) {
-      const list = inp.form
-        ? inp.form.elements
+      const form = inp.form;
+      const list = form
+        ? form.elements
         : (inp.getRootNode?.() as ParentNode | undefined)?.querySelectorAll?.('input[type=radio]');
       if (list) {
-        for (let i = 0; i < list.length; i++) {
-          const ri = list[i] as HTMLInputElement;
+        for (const ri of list as unknown as Iterable<HTMLInputElement>) {
           if (
             ri.localName === 'input' &&
             ri.type === 'radio' &&
             ri.name === inp.name &&
-            ri.form === inp.form &&
+            ri.form === form &&
             ri.checked !== ri.defaultChecked
           ) return true;
         }
@@ -132,7 +139,7 @@ export function isUserEditedControl(el: Element, name: string, next: unknown): b
     let def: HTMLOptionElement | undefined;
     let cur: HTMLOptionElement | undefined;
     for (const o of sel.options) {
-      if (o.defaultSelected || (!def && sel.size <= 1 && !o.disabled)) def = o;
+      if (o.defaultSelected || (!def && sel.size <= 1 && !isOptionDisabled(o, sel))) def = o;
       if (o.selected) cur = o;
     }
     return cur !== def;

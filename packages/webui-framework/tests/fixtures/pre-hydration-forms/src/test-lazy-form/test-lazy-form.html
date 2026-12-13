@@ -26,6 +26,24 @@
       </for>
     </select>
   </label>
+  <label>Grouped role
+    <select id="lz-grouped-role" aria-label="Grouped role">
+      <optgroup label="Deprecated" disabled>
+        <option value="legacy" :selected="{{groupedRole == 'legacy'}}">Legacy</option>
+      </optgroup>
+      <optgroup label="Active">
+        <option value="viewer" :selected="{{groupedRole == 'viewer'}}">Viewer</option>
+        <option value="editor" :selected="{{groupedRole == 'editor'}}">Editor</option>
+        <option value="admin" :selected="{{groupedRole == 'admin'}}">Admin</option>
+      </optgroup>
+    </select>
+  </label>
+  <label>Disabled role
+    <select id="lz-disabled-role" aria-label="Disabled role" disabled>
+      <option value="viewer" :selected="{{disabledRole == 'viewer'}}">Viewer</option>
+      <option value="admin" :selected="{{disabledRole == 'admin'}}">Admin</option>
+    </select>
+  </label>
   <output id="lz-status">{{status}}</output>
   <button id="lz-apply" type="button" @click="{applyReactive()}">Apply reactive update</button>
 </template>

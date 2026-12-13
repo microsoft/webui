@@ -127,7 +127,8 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
       extRadioPro.checked = true;
       role.value = 'editor';
 
-      // Queue deferred writes with conflicting values (including 3rd radio 'team', external form 'team', & 3rd option 'admin').
+      // Queue deferred writes with conflicting values (including 3rd radio 'team', external form 'team', & 3rd option 'admin'),
+      // plus queued updates for untouched selects with a disabled first <optgroup> and a disabled <select>.
       host.setState({
         query: 'Stale SSR query',
         note: 'Stale SSR note',
@@ -135,6 +136,8 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
         plan: 'team',
         extPlan: 'team',
         role: 'admin',
+        groupedRole: 'admin',
+        disabledRole: 'admin',
         status: 'deferred-status-applied',
       });
       return !(host as unknown as { $hydrated: boolean }).$hydrated;
@@ -146,7 +149,7 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
     await expect(lazyHost).toHaveJSProperty('$hydrated', true);
 
     // Every pre-hydration user edit survived deferred hydration & replayDeferredWrites,
-    // while the unrelated status text received the deferred write.
+    // while untouched selects (including disabled first <optgroup> and disabled <select>) and status applied the deferred write.
     const afterHydrate = await lazyHost.evaluate((el) => {
       const root = (el as TestLazyForm).shadowRoot!;
       const query = root.querySelector<HTMLInputElement>('#lz-query')!;
@@ -157,6 +160,8 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
       const extRadioPro = root.querySelector<HTMLInputElement>('#lz-ext-pro')!;
       const extRadioTeam = root.querySelector<HTMLInputElement>('#lz-ext-team')!;
       const role = root.querySelector<HTMLSelectElement>('#lz-role')!;
+      const groupedRole = root.querySelector<HTMLSelectElement>('#lz-grouped-role')!;
+      const disabledRole = root.querySelector<HTMLSelectElement>('#lz-disabled-role')!;
       const status = root.querySelector<HTMLOutputElement>('#lz-status')!;
       return {
         query: query.value,
@@ -167,6 +172,8 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
         extRadioPro: extRadioPro.checked,
         extRadioTeam: extRadioTeam.checked,
         role: role.value,
+        groupedRole: groupedRole.value,
+        disabledRole: disabledRole.value,
         status: status.textContent,
       };
     });
@@ -179,6 +186,8 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
       extRadioPro: true,
       extRadioTeam: false,
       role: 'editor',
+      groupedRole: 'admin',
+      disabledRole: 'admin',
       status: 'deferred-status-applied',
     });
 

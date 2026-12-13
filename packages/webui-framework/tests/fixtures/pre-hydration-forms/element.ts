@@ -46,6 +46,8 @@ export class TestLazyForm extends WebUIElement {
   @observable extPlan = '';
   @observable roles: Array<{ value: string; label: string }> = [];
   @observable role = '';
+  @observable groupedRole = '';
+  @observable disabledRole = '';
   @observable status = '';
 
   onQueryInput(e: Event): void {

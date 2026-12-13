@@ -13,5 +13,7 @@
     { "value": "admin", "label": "Admin" }
   ],
   "role": "viewer",
+  "groupedRole": "",
+  "disabledRole": "",
   "status": "initial"
 }
