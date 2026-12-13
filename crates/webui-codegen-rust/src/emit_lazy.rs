@@ -49,6 +49,8 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    root_obj: Option<aot::StateObjectRef<'state>>,");
     let _ = writeln!(out, "    request_path: &'opt str,");
     let _ = writeln!(out, "    active_lazy_bits: [u64; {lazy_words}],");
+    let _ = writeln!(out, "    steps: usize,");
+    let _ = writeln!(out, "    depth: usize,");
     if analyzed.has_routes {
         let _ = writeln!(out, "    route_base: std::borrow::Cow<'opt, str>,");
         let _ = writeln!(
@@ -72,6 +74,8 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "            root_obj: root.as_object(),");
     let _ = writeln!(out, "            request_path,");
     let _ = writeln!(out, "            active_lazy_bits: [0u64; {lazy_words}],");
+    let _ = writeln!(out, "            steps: 0,");
+    let _ = writeln!(out, "            depth: 0,");
     if analyzed.has_routes {
         let _ = writeln!(
             out,
@@ -80,6 +84,32 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
         let _ = writeln!(out, "            route_children: &[],");
     }
     let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}\n");
+
+    let _ = writeln!(out, "    #[inline]");
+    let _ = writeln!(out, "    fn step(&mut self) -> aot::Result<()> {{");
+    let _ = writeln!(out, "        self.steps += 1;");
+    let _ = writeln!(
+        out,
+        "        if self.steps > aot::LAZY_MAX_STEPS {{ return Err(aot::lazy_selection_limit()); }}"
+    );
+    let _ = writeln!(out, "        Ok(())");
+    let _ = writeln!(out, "    }}\n");
+
+    let _ = writeln!(out, "    #[inline]");
+    let _ = writeln!(out, "    fn enter(&mut self) -> aot::Result<()> {{");
+    let _ = writeln!(out, "        self.steps += 1;");
+    let _ = writeln!(out, "        self.depth += 1;");
+    let _ = writeln!(
+        out,
+        "        if self.steps > aot::LAZY_MAX_STEPS || self.depth > aot::LAZY_MAX_DEPTH {{ return Err(aot::lazy_selection_limit()); }}"
+    );
+    let _ = writeln!(out, "        Ok(())");
+    let _ = writeln!(out, "    }}\n");
+
+    let _ = writeln!(out, "    #[inline]");
+    let _ = writeln!(out, "    fn leave(&mut self) {{");
+    let _ = writeln!(out, "        self.depth = self.depth.saturating_sub(1);");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 }
@@ -124,11 +154,15 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
         out,
         "fn select_lazy_outlet(ctx: &mut LazySelectCtx<'_, '_>) -> aot::Result<()> {{"
     );
+    let _ = writeln!(out, "    ctx.enter()?;");
     let _ = writeln!(
         out,
         "    let __children = std::mem::take(&mut ctx.route_children);"
     );
-    let _ = writeln!(out, "    if __children.is_empty() {{ return Ok(()); }}");
+    let _ = writeln!(
+        out,
+        "    if __children.is_empty() {{ ctx.leave(); return Ok(()); }}"
+    );
     let _ = writeln!(
         out,
         "    let __segs = aot::routes::split_path(ctx.request_path);"
@@ -158,6 +192,7 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "        ctx.route_base = __saved_base;");
     let _ = writeln!(out, "        ctx.route_children = &[];");
     let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    ctx.leave();");
     let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}\n");
 
@@ -257,6 +292,7 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
             out,
             "fn select_lazy_sub_{slot}<'state>(ctx: &mut LazySelectCtx<'_, 'state>, dyn_loops: &[(&str, aot::StateRef<'state>)]) -> aot::Result<()> {{"
         );
+        let _ = writeln!(out, "    ctx.enter()?;");
         let scope = LexicalScope {
             loops: Vec::new(),
             props: &[],
@@ -264,6 +300,7 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(sub_id, 4, scope);
+        let _ = writeln!(out, "    ctx.leave();");
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
     }
@@ -297,6 +334,7 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
                 "fn select_lazy_comp_{slot}<'props, 'state: 'props>(ctx: &mut LazySelectCtx<'_, 'state>, props: &Props_{slot}<'props>) -> aot::Result<()> {{"
             );
         }
+        let _ = writeln!(out, "    ctx.enter()?;");
         let scope = LexicalScope {
             loops: Vec::new(),
             props,
@@ -304,6 +342,7 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(comp_id, 4, scope);
+        let _ = writeln!(out, "    ctx.leave();");
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
     }
@@ -325,6 +364,7 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
             out,
             "fn select_lazy_entry_{slot}<'state>(ctx: &mut LazySelectCtx<'_, 'state>) -> aot::Result<()> {{"
         );
+        let _ = writeln!(out, "    ctx.enter()?;");
         let scope = LexicalScope {
             loops: Vec::new(),
             props: &[],
@@ -332,6 +372,7 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(entry_id, 4, scope);
+        let _ = writeln!(out, "    ctx.leave();");
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
     }
@@ -354,14 +395,14 @@ struct LazyInlineChild<'a> {
     fragments: &'a [WebUIFragment],
     child_indent: usize,
     scope: LexicalScope<'a>,
-    close_indents: Vec<usize>,
+    close_blocks: Vec<(usize, bool)>,
 }
 
 struct LazyChildSpec<'a> {
     frag_id: &'a str,
     slot: usize,
     child_indent: usize,
-    close_indents: Vec<usize>,
+    close_blocks: Vec<(usize, bool)>,
 }
 
 struct LazyBodyEmitter<'a, 'out> {
@@ -411,6 +452,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             },
             CloseBlock {
                 indent: usize,
+                leave_budget: bool,
             },
         }
 
@@ -441,7 +483,13 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
 
         while let Some(frame) = stack.pop() {
             match frame {
-                Frame::CloseBlock { indent } => {
+                Frame::CloseBlock {
+                    indent,
+                    leave_budget,
+                } => {
+                    if leave_budget {
+                        let _ = writeln!(self.out, "{}ctx.leave();", spaces(indent + 4));
+                    }
                     let _ = writeln!(self.out, "{}}}", spaces(indent));
                 }
                 Frame::List {
@@ -507,8 +555,11 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                                 route_group_var,
                                 route_emitted_idx,
                             });
-                            for close_ind in child.close_indents {
-                                stack.push(Frame::CloseBlock { indent: close_ind });
+                            for (close_ind, leave_budget) in child.close_blocks {
+                                stack.push(Frame::CloseBlock {
+                                    indent: close_ind,
+                                    leave_budget,
+                                });
                             }
                             let child_route_var =
                                 self.prepare_route_var(child.child_id, child.child_indent);
@@ -724,6 +775,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         let cond_expr = match emit_condition_expr(cond, scope) {
             CompiledCondition::PureBool(e) | CompiledCondition::FallibleBool(e) => e,
         };
+        let _ = writeln!(self.out, "{cond_ind}ctx.step()?;");
         let _ = writeln!(self.out, "{cond_ind}if {cond_expr} {{");
 
         let body_indent_n = cond_indent_n + 4;
@@ -744,16 +796,16 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             return None;
         }
 
-        let mut close_indents = Vec::with_capacity(2);
+        let mut close_blocks = Vec::with_capacity(2);
         if guard_outer_outlet {
-            close_indents.push(indent_n);
+            close_blocks.push((indent_n, false));
         }
-        close_indents.push(cond_indent_n);
+        close_blocks.push((cond_indent_n, false));
 
         let guard_inner_outlet = if_cond.lazy && target_flags == LAZY_FLAG_HAS_OUTLET;
         let child_indent_n = if guard_inner_outlet {
             let _ = writeln!(self.out, "{body_ind}if !ctx.route_children.is_empty() {{");
-            close_indents.push(body_indent_n);
+            close_blocks.push((body_indent_n, false));
             body_indent_n + 4
         } else {
             body_indent_n
@@ -764,7 +816,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                 frag_id: &if_cond.fragment_id,
                 slot: target_slot,
                 child_indent: child_indent_n,
-                close_indents,
+                close_blocks,
             },
             scope.clone(),
         )
@@ -801,6 +853,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         let arr_var = format!("__larr_{}", self.fresh_id());
         let col_expr = emit_path_expr(&for_loop.collection, scope);
         let col_lit = rust_str_lit(&for_loop.collection);
+        let _ = writeln!(self.out, "{base_ind}ctx.step()?;");
         let _ = writeln!(
             self.out,
             "{base_ind}let {arr_var} = match {col_expr} {{ Some(__c) => match __c.as_array() {{ Some(__a) => Some(__a), None => return Err(aot::collection_not_array({col_lit})) }}, None => None }};"
@@ -816,6 +869,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
 
         let body_n = loop_n + 4;
         let body_ind = spaces(body_n);
+        let _ = writeln!(self.out, "{body_ind}ctx.enter()?;");
         let _ = writeln!(
             self.out,
             "{body_ind}let {obj_ident} = {ref_ident}.as_object();"
@@ -828,19 +882,19 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             obj_ident,
         });
 
-        let mut close_indents = Vec::with_capacity(3);
+        let mut close_blocks = Vec::with_capacity(3);
         if guard_outlet {
-            close_indents.push(indent_n);
+            close_blocks.push((indent_n, false));
         }
-        close_indents.push(base_n);
-        close_indents.push(loop_n);
+        close_blocks.push((base_n, false));
+        close_blocks.push((loop_n, true));
 
         self.enter_child_fragment(
             LazyChildSpec {
                 frag_id: &for_loop.fragment_id,
                 slot: target_slot,
                 child_indent: body_n,
-                close_indents,
+                close_blocks,
             },
             child_scope,
         )
@@ -855,7 +909,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             frag_id,
             slot,
             child_indent,
-            close_indents,
+            close_blocks,
         } = spec;
         if self
             .analyzed
@@ -863,7 +917,10 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             .contains(frag_id)
         {
             emit_lazy_shared_sub_call(self.out, &spaces(child_indent), slot, &scope);
-            for close_ind in close_indents.into_iter().rev() {
+            for (close_ind, leave_budget) in close_blocks.into_iter().rev() {
+                if leave_budget {
+                    let _ = writeln!(self.out, "{}ctx.leave();", spaces(close_ind + 4));
+                }
                 let _ = writeln!(self.out, "{}}}", spaces(close_ind));
             }
             return None;
@@ -875,7 +932,10 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                 spaces(child_indent),
                 rust_str_lit(frag_id)
             );
-            for close_ind in close_indents.into_iter().rev() {
+            for (close_ind, leave_budget) in close_blocks.into_iter().rev() {
+                if leave_budget {
+                    let _ = writeln!(self.out, "{}ctx.leave();", spaces(close_ind + 4));
+                }
                 let _ = writeln!(self.out, "{}}}", spaces(close_ind));
             }
             return None;
@@ -891,7 +951,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             fragments: &child_list.fragments,
             child_indent,
             scope,
-            close_indents,
+            close_blocks,
         })
     }
 
@@ -918,6 +978,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             "{indent}if let Some((__midx, ref __rm)) = {best_var} {{ if __midx == {node_idx} {{"
         );
         let inner = format!("{indent}    ");
+        let _ = writeln!(self.out, "{inner}ctx.step()?;");
         let _ = writeln!(
             self.out,
             "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments)));"

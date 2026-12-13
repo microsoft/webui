@@ -769,6 +769,18 @@ pub fn eval_error(message: &str) -> HandlerError {
     HandlerError::Evaluation(message.to_owned())
 }
 
+/// Maximum traversal work steps permitted during partial lazy discovery.
+pub const LAZY_MAX_STEPS: usize = crate::lazy::MAX_PLAN_STEPS;
+
+/// Maximum nesting depth permitted during partial lazy discovery.
+pub const LAZY_MAX_DEPTH: usize = crate::lazy::MAX_PLAN_DEPTH;
+
+#[cold]
+#[inline(never)]
+pub fn lazy_selection_limit() -> HandlerError {
+    crate::lazy::selection_limit()
+}
+
 /// Helper to format a tiny diagnostic string without pulling `std::fmt` into generated files.
 #[cold]
 #[inline(never)]

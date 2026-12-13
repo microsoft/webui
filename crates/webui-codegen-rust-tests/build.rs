@@ -827,10 +827,18 @@ OuterHost.define('outer-host');"#,
                     "lazy-route-page/lazy-route-page.html",
                     r#"<template><section>
   <ul class="page-ssr-only"><for each="p in pageRows"><li>{{p}}</li></for></ul>
+  <ul class="ssr-nested-matrix"><for each="so in ssrOuter"><for each="si in ssrInner"><li>{{si.x}}</li></for></for></ul>
   <if condition="openLazy" lazy><lazy-card></lazy-card></if>
   <for each="grp in lazyGroups">
     <if condition="grp.show" lazy><group-lazy></group-lazy></if>
   </for>
+  <if condition="runNested">
+    <for each="lo in lazyOuter">
+      <for each="li in lazyInner">
+        <if condition="li.show" lazy><group-lazy></group-lazy></if>
+      </for>
+    </for>
+  </if>
 </section></template>"#,
                 ),
                 (

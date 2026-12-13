@@ -20,8 +20,8 @@ use webui_state::{StateArrayRef, StateRef};
 pub(crate) use index::LazyIndex;
 pub(crate) type LazySelection<'a> = HashSet<&'a str>;
 
-const MAX_PLAN_STEPS: usize = 1_000_000;
-const MAX_PLAN_DEPTH: usize = 1024;
+pub(crate) const MAX_PLAN_STEPS: usize = 1_000_000;
+pub(crate) const MAX_PLAN_DEPTH: usize = 1024;
 
 pub(crate) struct SelectionInput<'protocol, 'state, 'index> {
     pub(crate) protocol: &'protocol WebUIProtocol,
@@ -398,7 +398,7 @@ fn invalid_plan() -> HandlerError {
 
 #[cold]
 #[inline(never)]
-fn selection_limit() -> HandlerError {
+pub(crate) fn selection_limit() -> HandlerError {
     HandlerError::Rendering(
         "lazy-selection limit exceeded; reduce nested or repeated lazy regions".into(),
     )
