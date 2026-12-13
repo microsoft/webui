@@ -241,6 +241,8 @@ export interface TemplateBlockMeta {
   eg?: CompiledEventGroupMeta[];
   /** Per-section static multi-root dependency map (direct slots + child-block descent mask). */
   dp?: CompiledDepMap;
+  /** `1` when a `<for>` repeat body only accesses shallow item properties (frozen-item skip safe). */
+  fs?: 1;
 }
 
 export const TEMPLATE_META_VERSION = 8;

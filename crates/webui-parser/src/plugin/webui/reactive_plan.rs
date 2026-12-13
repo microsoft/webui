@@ -90,10 +90,18 @@ impl DepEntry {
 #[derive(Default)]
 pub(super) struct SectionDepMap {
     entries: Vec<(String, DepEntry)>,
+    /// True when this section is a `<for>` body whose `item_var` reads never
+    /// traverse past direct properties (depth <= 1), never bind complex `:prop`
+    /// values, and never feed a nested `<for>` collection — making shallow
+    /// `Object.isFrozen(item)` identity skipping sound.
+    frozen_safe: bool,
 }
 
 impl SectionDepMap {
     pub(super) fn emit(&self, out: &mut String) {
+        if self.frozen_safe {
+            out.push_str(",\"fs\":1");
+        }
         if self.entries.is_empty() {
             return;
         }
@@ -140,20 +148,34 @@ impl DepPlan {
 
         propagate_bottom_up(meta, &interns, &mut needs);
 
+        let repeat_item_var = collect_repeat_item_vars(meta, section_count);
+
         let mut reachable: Vec<Vec<u64>> = (0..section_count).map(|_| vec![0u64; words]).collect();
         reachable[0].copy_from_slice(&needs[0]);
+        for (child_idx, item_var) in repeat_item_var.iter().enumerate().skip(1) {
+            if let Some(item_id) = item_var.and_then(|name| interns.get(name)) {
+                if has_bit(&needs[child_idx], item_id) {
+                    set_bit(&mut reachable[child_idx], item_id);
+                }
+            }
+        }
         propagate_top_down(meta, &interns, &needs, &mut reachable);
+
+        let emit_dp = compute_emit_dp(meta, &interns, &needs, &reachable, &repeat_item_var);
 
         let root = build_section_map(meta, 0, &interns, &needs, &reachable[0]);
         let mut blocks = Vec::with_capacity(meta.blocks.len());
         for i in 0..meta.blocks.len() {
-            blocks.push(build_section_map(
-                meta,
-                i + 1,
-                &interns,
-                &needs,
-                &reachable[i + 1],
-            ));
+            let s_idx = i + 1;
+            let frozen_safe = repeat_item_var[s_idx]
+                .is_some_and(|item_var| is_frozen_safe(meta, s_idx, item_var));
+            let mut map = if emit_dp[s_idx] {
+                build_section_map(meta, s_idx, &interns, &needs, &reachable[s_idx])
+            } else {
+                SectionDepMap::default()
+            };
+            map.frozen_safe = frozen_safe;
+            blocks.push(map);
         }
         Self { root, blocks }
     }
@@ -431,7 +453,274 @@ fn build_section_map(
             entries.push((root.to_owned(), entry));
         }
     }
-    SectionDepMap { entries }
+    SectionDepMap {
+        entries,
+        frozen_safe: false,
+    }
+}
+
+fn has_any_bit(bits: &[u64]) -> bool {
+    bits.iter().any(|&word| word != 0)
+}
+
+fn has_any_bit_except(bits: &[u64], skip: Option<usize>) -> bool {
+    for (word_idx, &word) in bits.iter().enumerate() {
+        let mut val = word;
+        if let Some(id) = skip {
+            if (id >> 6) == word_idx {
+                val &= !(1u64 << (id & 63));
+            }
+        }
+        if val != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn shares_any_bit_except(a: &[u64], b: &[u64], skip: Option<usize>) -> bool {
+    for (word_idx, (&wa, &wb)) in a.iter().zip(b.iter()).enumerate() {
+        let mut val = wa & wb;
+        if let Some(id) = skip {
+            if (id >> 6) == word_idx {
+                val &= !(1u64 << (id & 63));
+            }
+        }
+        if val != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_repeat_item_vars(meta: &TemplateMeta, section_count: usize) -> Vec<Option<&str>> {
+    let mut repeat_item_var = vec![None; section_count];
+    for s_idx in 0..section_count {
+        for repeat in &section_at(meta, s_idx).repeats {
+            let child_idx = repeat.block_index + 1;
+            if child_idx < section_count {
+                repeat_item_var[child_idx] = Some(repeat.item_var.as_str());
+            }
+        }
+    }
+    repeat_item_var
+}
+
+fn compute_emit_dp(
+    meta: &TemplateMeta,
+    interns: &RootInterner<'_>,
+    needs: &[Vec<u64>],
+    reachable: &[Vec<u64>],
+    repeat_item_var: &[Option<&str>],
+) -> Vec<bool> {
+    let section_count = reachable.len();
+    let mut emit_dp = vec![false; section_count];
+    emit_dp[0] = true;
+
+    for s_idx in 1..section_count {
+        if let Some(item_var) = repeat_item_var[s_idx] {
+            let skip = interns.get(item_var);
+            if has_any_bit_except(&reachable[s_idx], skip)
+                || !section_at(meta, s_idx).repeats.is_empty()
+            {
+                emit_dp[s_idx] = true;
+            }
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for s_idx in 0..section_count {
+            let section = section_at(meta, s_idx);
+            changed |= propagate_cond_emit_dp(section, reachable, &mut emit_dp, s_idx);
+            if !emit_dp[s_idx]
+                && repeat_needs_parent_dp(section, interns, needs, &reachable[s_idx], &emit_dp)
+            {
+                emit_dp[s_idx] = true;
+                changed = true;
+            }
+        }
+    }
+    emit_dp
+}
+
+fn propagate_cond_emit_dp(
+    section: &TemplateSectionMeta,
+    reachable: &[Vec<u64>],
+    emit_dp: &mut [bool],
+    s_idx: usize,
+) -> bool {
+    let section_count = emit_dp.len();
+    let mut changed = false;
+    for &(_, block_idx) in &section.conditionals {
+        let child_idx = block_idx + 1;
+        if child_idx >= section_count {
+            continue;
+        }
+        if emit_dp[s_idx] && !emit_dp[child_idx] && has_any_bit(&reachable[child_idx]) {
+            emit_dp[child_idx] = true;
+            changed = true;
+        }
+        if emit_dp[child_idx] && !emit_dp[s_idx] && has_any_bit(&reachable[s_idx]) {
+            emit_dp[s_idx] = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn repeat_needs_parent_dp(
+    section: &TemplateSectionMeta,
+    interns: &RootInterner<'_>,
+    needs: &[Vec<u64>],
+    reachable_self: &[u64],
+    emit_dp: &[bool],
+) -> bool {
+    for repeat in &section.repeats {
+        let child_idx = repeat.block_index + 1;
+        if child_idx >= emit_dp.len() || !emit_dp[child_idx] {
+            continue;
+        }
+        let skip = interns.get(&repeat.item_var);
+        if shares_any_bit_except(reachable_self, &needs[child_idx], skip) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_shallow_item_path(path: &str, item_var: &str) -> bool {
+    if path == item_var {
+        return true;
+    }
+    match path
+        .strip_prefix(item_var)
+        .and_then(|rest| rest.strip_prefix('.'))
+    {
+        Some(prop) => !prop.as_bytes().contains(&b'.'),
+        None => true,
+    }
+}
+
+fn is_frozen_safe(meta: &TemplateMeta, repeat_section_idx: usize, item_var: &str) -> bool {
+    let section_count = 1 + meta.blocks.len();
+    let mut visited = vec![false; section_count];
+    let mut stack = Vec::with_capacity(4);
+    stack.push(repeat_section_idx);
+    while let Some(s_idx) = stack.pop() {
+        if s_idx >= section_count || visited[s_idx] {
+            continue;
+        }
+        visited[s_idx] = true;
+        let section = section_at(meta, s_idx);
+        if !section_is_frozen_safe(section, item_var) {
+            return false;
+        }
+        for &(_, block_idx) in &section.conditionals {
+            stack.push(block_idx + 1);
+        }
+        for repeat in &section.repeats {
+            if path_root(&repeat.collection) == item_var {
+                return false;
+            }
+            if repeat.item_var != item_var {
+                stack.push(repeat.block_index + 1);
+            }
+        }
+    }
+    true
+}
+
+fn section_is_frozen_safe(section: &TemplateSectionMeta, item_var: &str) -> bool {
+    for (_, parts, _) in &section.text_runs {
+        if !parts_are_frozen_safe(parts, item_var) {
+            return false;
+        }
+    }
+    for binding in &section.attr_bindings {
+        if !attr_is_frozen_safe(binding, item_var) {
+            return false;
+        }
+    }
+    for (cond, _) in &section.conditionals {
+        if !condition_is_frozen_safe(cond, item_var) {
+            return false;
+        }
+    }
+    for plan in &section.virtual_plans {
+        if !virtual_plan_is_frozen_safe(section, plan, item_var) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parts_are_frozen_safe(parts: &[CompiledAttrPart], item_var: &str) -> bool {
+    parts.iter().all(|part| match part {
+        CompiledAttrPart::Dynamic(path) => is_shallow_item_path(path, item_var),
+        CompiledAttrPart::Static(_) => true,
+    })
+}
+
+fn condition_is_frozen_safe(condition: &ConditionExpr, item_var: &str) -> bool {
+    let mut safe = true;
+    condition_plan::visit_paths(condition, |path| {
+        if !is_shallow_item_path(path, item_var) {
+            safe = false;
+            false
+        } else {
+            true
+        }
+    });
+    safe
+}
+
+fn attr_is_frozen_safe(binding: &CompiledAttrBinding, item_var: &str) -> bool {
+    match binding {
+        CompiledAttrBinding::Complex { value, .. } => path_root(value) != item_var,
+        CompiledAttrBinding::Simple { value, .. }
+        | CompiledAttrBinding::NativeStringProp { value, .. } => {
+            is_shallow_item_path(value, item_var)
+        }
+        CompiledAttrBinding::Template { parts, .. } => parts_are_frozen_safe(parts, item_var),
+        CompiledAttrBinding::Boolean { condition, .. }
+        | CompiledAttrBinding::NativeBoolProp { condition, .. } => {
+            condition_is_frozen_safe(condition, item_var)
+        }
+    }
+}
+
+fn virtual_plan_is_frozen_safe(
+    section: &TemplateSectionMeta,
+    plan: &super::CompiledVirtualPlan,
+    item_var: &str,
+) -> bool {
+    if let Some(ct) = &plan.count_path {
+        if !is_shallow_item_path(ct, item_var) {
+            return false;
+        }
+    }
+    if let Some(st) = &plan.start_path {
+        if !is_shallow_item_path(st, item_var) {
+            return false;
+        }
+    }
+    if let Some(VirtualColumns::Path(cp)) = &plan.columns {
+        if !is_shallow_item_path(cp, item_var) {
+            return false;
+        }
+    }
+    if let Some(sticky) = &plan.sticky_condition {
+        let child_item = section
+            .repeats
+            .get(plan.repeat_index)
+            .map(|r| r.item_var.as_str());
+        if child_item != Some(item_var) && !condition_is_frozen_safe(sticky, item_var) {
+            return false;
+        }
+    }
+    true
 }
 
 fn slot_value(index: usize) -> isize {
@@ -485,7 +774,8 @@ fn build_root_entry(
             path_root(&repeat.collection) == root || virtual_plan_reads_root(section, ri, root);
         if rep_reads {
             slots.push(slot_value(cond_desc_end + ri));
-        } else if repeat.item_var != root
+        }
+        if repeat.item_var != root
             && needs
                 .get(repeat.block_index + 1)
                 .is_some_and(|bits| has_bit(bits, root_id))
@@ -594,9 +884,12 @@ mod tests {
             json.contains(r#""dp":{"header":[0],"rows":[1],"selected":[-1]}"#),
             "{json}"
         );
-        // Repeat body: T=1 (row.name), A=1 (selected); `row` is shadowed so only `selected` is in block dp.
-        assert!(json.contains(r#""dp":{"selected":[1]}"#), "{json}");
-        assert!(!json.contains(r#""row":"#), "{json}");
+        // Repeat body: T=1 (row.name), A=1 (selected); root dp still excludes shadowed `row`,
+        // while the repeat block emits `dp["row"]` for scoped row updates and `"fs":1` for shallow frozen skips.
+        assert!(
+            json.contains(r#""fs":1,"dp":{"row":[0],"selected":[1]}"#),
+            "{json}"
+        );
     }
 
     #[test]
@@ -604,6 +897,7 @@ mod tests {
         let html = r#"<ul><for each="item in items"><li>{{item.label}}</li></for></ul>"#;
         let json = generate_compiled_template("test-rep-clean", html).unwrap();
         assert_eq!(json.matches(r#""dp":"#).count(), 1, "{json}");
+        assert!(json.contains(r#""fs":1"#), "{json}");
     }
 
     #[test]
@@ -611,9 +905,87 @@ mod tests {
         let html = r#"<ul><for id="node" each="n in tree"><li>{{n.name}} {{theme}}<if condition="n.children"><for id="node" each="n in n.children" /></if></li></for></ul>"#;
         let json = generate_compiled_template("test-rec", html).unwrap();
         assert!(json.contains(r#""dp":{"tree":[0],"theme":[-1]}"#), "{json}");
-        // Inside node block: tx[0] reads theme AND child if[0] descends into recursive node.
-        assert!(json.contains(r#""dp":{"theme":[0,-1]}"#), "{json}");
-        assert!(!json.contains(r#""n":"#), "{json}");
+        // Inside node block: tx[0] reads theme + n, cond[0] reads n and descends into recursive node.
+        // Because a nested <for> iterates `n.children`, `"fs":1` must NOT be emitted.
+        assert!(
+            json.contains(r#""dp":{"n":[0,2],"theme":[0,-1]}"#),
+            "{json}"
+        );
+        assert!(!json.contains(r#""fs":1"#), "{json}");
+    }
+
+    #[test]
+    fn frozen_safe_marks_shallow_item_paths_and_rejects_deep_complex_or_nested_collection() {
+        let shallow = r#"<ul><for each="row in rows"><li ?data-on="{{row.active}}" data-id="{{row.id}}"><if condition="row.visible"><span>{{row.label}}</span></if></li></for></ul>"#;
+        let shallow_json = generate_compiled_template("test-fs-shallow", shallow).unwrap();
+        assert!(shallow_json.contains(r#""fs":1"#), "{shallow_json}");
+
+        let deep_text = r#"<ul><for each="row in rows"><li>{{row.meta.count}}</li></for></ul>"#;
+        let deep_json = generate_compiled_template("test-fs-deep", deep_text).unwrap();
+        assert!(!deep_json.contains(r#""fs":1"#), "{deep_json}");
+
+        let nested_len = r#"<ul><for each="row in rows"><li>{{row.tags.length}}</li></for></ul>"#;
+        let len_json = generate_compiled_template("test-fs-len", nested_len).unwrap();
+        assert!(!len_json.contains(r#""fs":1"#), "{len_json}");
+
+        let deep_in_if = r#"<ul><for each="row in rows"><li><if condition="show">{{row.meta.count}}</if></li></for></ul>"#;
+        let if_json = generate_compiled_template("test-fs-if", deep_in_if).unwrap();
+        assert!(!if_json.contains(r#""fs":1"#), "{if_json}");
+
+        let complex_prop =
+            r#"<ul><for each="row in rows"><x-card :item="{{row}}"></x-card></for></ul>"#;
+        let complex_json = generate_compiled_template("test-fs-complex", complex_prop).unwrap();
+        assert!(!complex_json.contains(r#""fs":1"#), "{complex_json}");
+
+        let nested_for = r#"<ul><for each="row in rows"><li><for each="tag in row.tags"><span>{{tag}}</span></for></li></for></ul>"#;
+        let nested_json = generate_compiled_template("test-fs-nested", nested_for).unwrap();
+        // Outer row block iterates `row.tags` (unsafe for shallow freeze), while inner tag block reads `tag` directly (safe).
+        assert_eq!(nested_json.matches(r#""fs":1"#).count(), 1, "{nested_json}");
+        assert!(
+            nested_json.contains(r#""h":"<span></span>","l":[3,1],"tx":[[[1,0],[2]]],"fs":1"#),
+            "{nested_json}"
+        );
+    }
+
+    #[test]
+    fn collection_root_shared_with_row_body_emits_sync_and_descent() {
+        let html = r#"<ul><for each="row in state.rows"><li class="{{state.theme}}">{{row.name}}</li></for></ul>"#;
+        let json = generate_compiled_template("test-shared-root", html).unwrap();
+        assert!(json.contains(r#""dp":{"state":[0,-1]}"#), "{json}");
+        assert!(
+            json.contains(r#""fs":1,"dp":{"state":[1],"row":[0]}"#),
+            "{json}"
+        );
+
+        let with_len =
+            r#"<ul><for each="row in rows"><li>{{row.name}} of {{rows.length}}</li></for></ul>"#;
+        let len_json = generate_compiled_template("test-rows-len", with_len).unwrap();
+        assert!(len_json.contains(r#""dp":{"rows":[0,-1]}"#), "{len_json}");
+        assert!(
+            len_json.contains(r#""fs":1,"dp":{"rows":[0],"row":[0]}"#),
+            "{len_json}"
+        );
+    }
+
+    #[test]
+    fn repeat_with_only_outer_bindings_emits_block_dp_without_item_var() {
+        let html = r#"<ul><for each="row in rows"><li class="{{theme}}">Static</li></for></ul>"#;
+        let json = generate_compiled_template("test-outer-only", html).unwrap();
+        assert!(json.contains(r#""fs":1,"dp":{"theme":[0]}"#), "{json}");
+        assert!(!json.contains(r#""row":"#), "{json}");
+    }
+
+    #[test]
+    fn nested_for_with_outer_item_var_emits_scoped_dp_at_both_levels() {
+        let html = r#"<div><for each="row in rows"><section><h2>{{row.title}}</h2><for each="child in row.children"><span>{{child.name}}</span><em>{{row.badge}}</em></for></section></for></div>"#;
+        let json = generate_compiled_template("test-nested-scoped", html).unwrap();
+        // Outer row block has tx[0] (row.title), r[0] (row.children -> slot 1), and descends `row` into r[0] (-1).
+        assert!(json.contains(r#""dp":{"row":[0,1,-1]}"#), "{json}");
+        // Inner child block has tx[0] (child.name), tx[1] (row.badge), and is frozen-safe on `child`.
+        assert!(
+            json.contains(r#""fs":1,"dp":{"row":[1],"child":[0]}"#),
+            "{json}"
+        );
     }
 
     #[test]

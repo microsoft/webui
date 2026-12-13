@@ -151,7 +151,7 @@ export interface RepeatHost {
     parent: TemplateInstance,
     container: ParentNode & Node,
   ): TemplateInstance | null;
-  $updateInstance(instance: TemplateInstance, requireKnownState?: boolean): void;
+  $updateInstance(instance: TemplateInstance, requireKnownState?: boolean, root?: string): void;
   $removeInstance(instance: TemplateInstance): void;
   $changeStructure(): void;
   $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void;

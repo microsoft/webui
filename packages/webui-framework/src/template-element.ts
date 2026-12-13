@@ -324,7 +324,7 @@ let activeHost: TemplateElement;
 let activePaths: readonly PathSpec[] | undefined;
 
 function resolveActivePath(path: PathRef, scope?: unknown): unknown {
-  return activeHost.$resolveValue(activePaths![path], scope as ScopeFrame | undefined);
+  return activeHost.$resolveValue(activePaths![path], scope as ScopeFrame | undefined, 1);
 }
 
 /** Evaluate a compiled condition with its owning `TemplateMeta.p` table active. */
@@ -1576,7 +1576,12 @@ export class TemplateElement extends HTMLElement {
   $updateInstance(
     instance: TemplateInstance,
     requireKnownState = this.$guardUnknownState === true,
+    root?: string,
   ): void {
+    if (root) {
+      updateRoot(this, instance, root, requireKnownState);
+      return;
+    }
     const scope = instance.scope;
     if (this.$us && scope && !scopeIsKnown(scope)) return;
     const meta = instance.meta;
@@ -1588,17 +1593,17 @@ export class TemplateElement extends HTMLElement {
     const conds = instance.conds;
     for (let i = 0; i < conds.length; i++) toggleCondIfKnown(this, conds[i], paths, requireKnownState, true);
     const repeats = instance.repeats;
-    for (let i = 0; i < repeats.length; i++) updateRepeatIfKnown(this, repeats[i], requireKnownState);
+    for (let i = 0; i < repeats.length; i++) updateRepeatIfKnown(this, repeats[i], requireKnownState, true);
   }
 
   /** Reconcile one repeat binding (internal hook extended by the opt-in virtual runtime). */
-  $ur(binding: RepeatBinding): void {
+  $ur(binding: RepeatBinding, full?: boolean): void {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
       const prev = relaxedPartialHost;
       relaxedPartialHost = null;
       binding.partial = isPartialScope(this, binding.collection, binding.scope);
       try {
-        syncRepeat(this, binding);
+        syncRepeat(this, binding, full);
       } finally {
         relaxedPartialHost = prev;
       }
@@ -1655,9 +1660,9 @@ export class TemplateElement extends HTMLElement {
 
   // ── Value resolution ──────────────────────────────────────────
 
-  $resolveValue(path: PathSpec, scope?: ScopeFrame): unknown;
-  $resolveValue(path: PathSpec, scope?: unknown): unknown {
-    const root = pathRoot(path);
+  $resolveValue(path: PathSpec, scope?: ScopeFrame, dotless?: 1): unknown;
+  $resolveValue(path: PathSpec, scope?: unknown, dotless?: 1): unknown {
+    const root = dotless && typeof path === 'string' ? path : pathRoot(path);
     const frame = findScope(root, scope as ScopeFrame | undefined);
     const state = this.$templateState;
     const value = frame
@@ -2342,9 +2347,10 @@ function updateRepeatIfKnown(
   host: TemplateElement,
   rep: RepeatBinding | undefined,
   requireKnown: boolean,
+  full?: boolean,
 ): void {
   if (rep && (!requireKnown || host.$hasStateRoot(rep.collection, rep.scope))) {
-    host.$ur(rep);
+    host.$ur(rep, full);
   }
 }
 
@@ -2491,7 +2497,7 @@ function patchAttrAt(
     ? evalCondition(host, operand as CompiledCondition, scope, paths)
     : isTpl
       ? resolveParts(host, operand as CompiledAttrPart[], paths, scope)
-      : host.$resolveValue(paths![operand as PathRef], scope);
+      : host.$resolveValue(paths![operand as PathRef], scope, 1);
   if (kind === ATTR_KIND_COMPLEX) {
     writeComplexProperty(el, name, value, replay);
     return;
@@ -2532,7 +2538,7 @@ function resolveParts(
   let result = '';
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
-    const piece = typeof p === 'string' ? p : String(host.$resolveValue(paths![p], scope) ?? '');
+    const piece = typeof p === 'string' ? p : String(host.$resolveValue(paths![p], scope, 1) ?? '');
     if (parts.length === 1) return piece;
     result += piece;
   }

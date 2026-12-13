@@ -48,11 +48,31 @@ export function seedHydratedRepeatKeys(
   else clearRepeatKeyState(state);
 }
 
-function setItemScope(instance: TemplateInstance, item: unknown, partial?: boolean): void {
-  if (!instance.scope) return;
-  instance.scope.value = item;
-  instance.scope.known = true;
-  instance.scope.partial = partial;
+function patchRow(
+  host: RepeatHost,
+  instance: TemplateInstance,
+  item: unknown,
+  rep: RepeatBinding,
+  full?: boolean,
+): void {
+  const scope = instance.scope;
+  const partial = rep.partial || undefined;
+  if (scope) {
+    if (
+      !full
+      && scope.known
+      && !scope.partial === !partial
+      && Object.is(scope.value, item)
+      && (!item || typeof item !== 'object' && typeof item !== 'function' || instance.meta.fs === 1 && Object.isFrozen(item))
+    ) return;
+    scope.value = item;
+    scope.known = true;
+    scope.partial = partial;
+  }
+  const dp = full ? undefined : instance.meta.dp;
+  if (!dp || Object.hasOwn(dp, rep.itemVar)) {
+    host.$updateInstance(instance, partial, dp && rep.itemVar);
+  }
 }
 
 function lastNonEmpty(
@@ -175,16 +195,13 @@ function syncPositional(
   rep: RepeatBinding,
   items: readonly unknown[],
   container: ParentNode & Node,
+  full?: boolean,
 ): void {
   const instances = rep.instances;
   const oldLength = instances.length;
   const reuseCount = Math.min(oldLength, items.length);
   let nextCount = reuseCount;
-  let created = false;
 
-  for (let i = 0; i < reuseCount; i += 1) {
-    setItemScope(instances[i], items[i], rep.partial);
-  }
   for (let i = reuseCount; i < items.length; i += 1) {
     const instance = host.$createBlockInstance(
       rep.blockIndex,
@@ -195,7 +212,6 @@ function syncPositional(
     if (instance) {
       instances[nextCount] = instance;
       nextCount += 1;
-      created = true;
     }
   }
   for (let i = reuseCount; i < oldLength; i += 1) {
@@ -211,22 +227,26 @@ function syncPositional(
     }
   }
   for (let i = 0; i < reuseCount; i += 1) {
-    host.$updateInstance(instances[i], rep.partial || undefined);
+    patchRow(host, instances[i], items[i], rep, full);
   }
-  if (created || oldLength > reuseCount) host.$changeStructure();
+  if (nextCount !== oldLength) host.$changeStructure();
 }
 
 function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 | 1 | 2 {
   const keys = state.nextKeys;
   const seen = state.map;
   const path = state.path;
+  const single = typeof path === 'string' && path && path.indexOf('.') < 0;
   keys.length = items.length;
   seen.clear();
   let sharedOrder = true;
 
   try {
     for (let i = 0; i < items.length; i += 1) {
-      const value = path ? dotWalk(items[i], path, 0) : items[i];
+      const item = items[i];
+      const value = single && typeof item === 'object'
+        ? (item as Record<string, unknown>)[path]
+        : path ? dotWalk(item, path, 0) : item;
       if (typeof value !== 'string' && (typeof value !== 'number' || !Number.isFinite(value))) {
         return 0;
       }
@@ -262,12 +282,10 @@ export function clearRepeatKeyState(state: RepeatKeyState): void {
 function warnKeyFallback(rep: RepeatBinding, state: RepeatKeyState): void {
   if (state.warned) return;
   state.warned = true;
-  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-    const keyText = pathString(state.path);
-    console.warn(
-      `[webui] repeat "${pathString(rep.collection)}" produced duplicate or invalid values for child key="${keyText ? `${rep.itemVar}.${keyText}` : rep.itemVar}"; using positional reconciliation`,
-    );
-  }
+  const keyText = pathString(state.path);
+  console.warn(
+    `[webui] repeat "${pathString(rep.collection)}" produced duplicate or invalid values for child key="${keyText ? `${rep.itemVar}.${keyText}` : rep.itemVar}"; using positional reconciliation`,
+  );
 }
 
 /** Return ascending indices in `0..len - 1` of the longest increasing subsequence of positive entries. */
@@ -302,18 +320,17 @@ function reconcileByKey(
   items: readonly unknown[],
   container: ParentNode & Node,
   state: RepeatKeyState,
+  full?: boolean,
 ): void {
   const instances = rep.instances;
   const oldKeys = state.keys;
   const nextKeys = state.nextKeys;
   const oldLen = instances.length;
   const newLen = items.length;
-  const partial = rep.partial || undefined;
 
   // 1. Skip common prefix (identical keys already in order at the start).
   let start = 0;
   while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) {
-    setItemScope(instances[start], items[start], rep.partial);
     start += 1;
   }
 
@@ -323,7 +340,6 @@ function reconcileByKey(
   while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
     oldEnd -= 1;
     newEnd -= 1;
-    setItemScope(instances[oldEnd], items[newEnd], rep.partial);
   }
 
   const suffixLen = oldLen - oldEnd;
@@ -332,6 +348,7 @@ function reconcileByKey(
   let removed = false;
   let midCount = 0;
   let midInstances: TemplateInstance[] | undefined;
+  let skipped: number[] | undefined;
   let sources: Int32Array | undefined;
   let moved = false;
   let ref: Node | null = null;
@@ -367,7 +384,6 @@ function reconcileByKey(
       if (oldIdx !== undefined) {
         map.delete(key);
         instance = instances[oldIdx];
-        setItemScope(instance, items[i], rep.partial);
         if (oldIdx < maxOld) moved = true;
         else maxOld = oldIdx;
         sources[midCount] = oldIdx + 1;
@@ -378,13 +394,15 @@ function reconcileByKey(
           rep.owner,
           container,
         );
-        if (instance) created = true;
+        if (!instance) {
+          (skipped ??= []).push(i);
+          continue;
+        }
+        created = true;
       }
-      if (instance) {
-        midInstances[midCount] = instance;
-        nextKeys[start + midCount] = key;
-        midCount += 1;
-      }
+      midInstances[midCount] = instance;
+      nextKeys[start + midCount] = key;
+      midCount += 1;
     }
     for (const oldIdx of map.values()) {
       host.$removeInstance(instances[oldIdx]);
@@ -423,9 +441,10 @@ function reconcileByKey(
   }
 
   // Update reused instances in forward document order.
-  for (let i = 0; i < nextCount; i += 1) {
+  for (let i = 0, s = 0; i < nextCount; i += 1) {
+    while (skipped && skipped[s] === i + s) s += 1;
     if (i < start || i >= start + midCount || sources![i - start] > 0) {
-      host.$updateInstance(instances[i], partial);
+      patchRow(host, instances[i], items[i + s], rep, full);
     }
   }
 
@@ -433,42 +452,19 @@ function reconcileByKey(
   if (created || removed) host.$changeStructure();
 }
 
-function syncKeyed(
-  host: RepeatHost,
-  rep: RepeatBinding,
-  items: readonly unknown[],
-  container: ParentNode & Node,
-  state: RepeatKeyState,
-): void {
-  const order = collectRepeatKeys(items, state);
-  if (!order) {
-    warnKeyFallback(rep, state);
-    clearRepeatKeyState(state);
-  }
-
-  if (order !== 2 || state.keys.length !== rep.instances.length) {
-    syncPositional(host, rep, items, container);
-    if (order) {
-      if (rep.instances.length === items.length) commitKeyIdentity(state);
-      else clearRepeatKeyState(state);
-    }
-    return;
-  }
-
-  reconcileByKey(host, rep, items, container, state);
-}
-
 // ── Reconciliation ──────────────────────────────────────────────────
 
 /**
  * Reconcile a repeat binding against its current collection value.
  *
- * Called by `$updateInstance` on every reactive update.  Resolves the
- * collection path and applies either positional or explicit-key identity.
+ * Called by `$updateInstance` (with `full = true`) or reactive `dp` updates
+ * (with `full = false`). Resolves the collection path and applies either
+ * positional or explicit-key identity.
  */
 export function syncRepeat(
   host: RepeatHost,
   rep: RepeatBinding,
+  full?: boolean,
 ): void {
   const resolved = host.$resolveValue(rep.collection, rep.scope);
   const items = Array.isArray(resolved) ? resolved : EMPTY_ITEMS;
@@ -487,10 +483,18 @@ export function syncRepeat(
   ) return;
   rep.synced = true;
 
-  if (rep.keyState && items.length) {
-    syncKeyed(host, rep, items, container, rep.keyState);
-  } else {
-    syncPositional(host, rep, items, container);
-    if (rep.keyState) clearRepeatKeyState(rep.keyState);
+  const state = rep.keyState;
+  const order = state && items.length ? collectRepeatKeys(items, state) : 0;
+  if (order === 2 && state!.keys.length === rep.instances.length) {
+    reconcileByKey(host, rep, items, container, state!, full);
+    return;
+  }
+  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && state && !order && items.length) {
+    warnKeyFallback(rep, state);
+  }
+  syncPositional(host, rep, items, container, full);
+  if (state) {
+    if (order && rep.instances.length === items.length) commitKeyIdentity(state);
+    else clearRepeatKeyState(state);
   }
 }
