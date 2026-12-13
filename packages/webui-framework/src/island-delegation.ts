@@ -107,7 +107,7 @@ export function installIslandDelegation(
     excl = created ? (bag.templateHostExclusions = new Set()) : bag.templateHostExclusions!;
     counts = exclCounts.get(excl) ?? (exclCounts.set(excl, counts = new Map()), counts);
     if (created) counts.set('', 1);
-    for (const tag of pending.keys()) {
+    for (const [tag] of pending) {
       const n = counts.get(tag) ?? 0;
       if (!n && excl.has(tag)) continue;
       excl.add(tag);
@@ -120,18 +120,18 @@ export function installIslandDelegation(
   let listening = true;
   let io: IntersectionObserver | undefined;
   let idleId: number | undefined;
-  let idleTimer = false;
   const edits = new Map<EventTarget, number>();
-  const shadows = new Set<EventTarget>();
+  const shadows = new Map<EventTarget, number>();
   const events: readonly string[] = options.events?.length ? [...WAKE, ...options.events] : WAKE;
 
-  const pushTag = (tags: string[], node: unknown): void => {
+  const pushTag = (tags: Set<string>, node: unknown): void => {
     const tag = (node as Element | null)?.localName;
-    if (tag && pending.has(tag) && !tags.includes(tag)) tags.push(tag);
+    if (tag && pending.has(tag)) tags.add(tag);
   };
 
-  const unwatch = (shadow: EventTarget): void => {
-    if (shadows.delete(shadow)) shadow.removeEventListener('change', onEvent, true);
+  const unwatch = (s: EventTarget, n = (shadows.get(s) ?? 1) - 1): void => {
+    if (n > 0) shadows.set(s, n);
+    else if (shadows.delete(s)) s.removeEventListener('change', onEvent, true);
   };
 
   const release = (tag: string): void => {
@@ -155,11 +155,11 @@ export function installIslandDelegation(
       listening = false;
       for (const type of events) root.removeEventListener(type, onEvent, true);
     }
-    for (const s of shadows) unwatch(s);
+    for (const [s] of shadows) unwatch(s, 0);
     io?.disconnect();
     io = undefined;
     if (idleId !== undefined) {
-      (idleTimer ? clearTimeout : g.cancelIdleCallback)?.(idleId);
+      (g.requestIdleCallback ? g.cancelIdleCallback : clearTimeout)?.(idleId);
       idleId = undefined;
     }
   };
@@ -191,10 +191,10 @@ export function installIslandDelegation(
     return p;
   };
 
-  const loadChain = (tags: readonly string[]): Promise<void> =>
-    tags.reduce((p, t) => p.then(() => loadTag(t)), OK);
+  const loadChain = (tags: Set<string>): Promise<void> =>
+    [...tags].reverse().reduce((p, t) => p.then(() => loadTag(t)), OK);
 
-  const walkAncestors = (tags: string[], start: Node | null): void => {
+  const walkAncestors = (tags: Set<string>, start: Node | null): void => {
     for (
       let n = start;
       n;
@@ -207,19 +207,22 @@ export function installIslandDelegation(
   const onEvent = (event: Event): void => {
     if (!listening || replayed.has(event)) return;
     const path = event.composedPath ? event.composedPath() : [event.target];
-    const tags: string[] = [];
+    const tags = new Set<string>();
     let shadow: EventTarget | undefined;
+    let last: unknown;
     for (const node of path) {
-      if (!shadow && node && node !== root && (node as Node).nodeType === 11) shadow = node;
+      last = node;
+      if (!shadow && node !== root && (node as Node | null)?.nodeType === 11) shadow = node as EventTarget;
       pushTag(tags, node);
     }
-    if (shadow && path[path.length - 1] === shadow) walkAncestors(tags, (shadow as ShadowRoot).host ?? null);
-    if (!tags.length) return;
+    if (shadow && last === shadow) walkAncestors(tags, (shadow as ShadowRoot).host ?? null);
+    if (!tags.size) return;
     const target = path[0] ?? event.target;
-    const load = loadChain(tags.reverse());
-    if (shadow && !shadows.has(shadow)) {
-      shadows.add(shadow);
-      shadow.addEventListener('change', onEvent, true);
+    const load = loadChain(tags);
+    if (shadow) {
+      const n = shadows.get(shadow) ?? 0;
+      if (!n) shadow.addEventListener('change', onEvent, true);
+      shadows.set(shadow, n + 1);
       const drop = (): void => unwatch(shadow);
       void load.then(drop, drop);
     }
@@ -259,7 +262,7 @@ export function installIslandDelegation(
     else if (spec.on === 'idle') idle.push(tag);
   }
 
-  if (visible.size && g.IntersectionObserver && 'querySelectorAll' in root) {
+  if (visible.size && g.IntersectionObserver && (root as Partial<Document>).querySelectorAll) {
     const nodes: Element[] = [];
     const stack: ParentNode[] = [root];
     while (stack.length) {
@@ -274,9 +277,9 @@ export function installIslandDelegation(
           for (const e of entries) {
             if (!e.isIntersecting) continue;
             io?.unobserve(e.target);
-            const tags: string[] = [];
+            const tags = new Set<string>();
             walkAncestors(tags, e.target);
-            if (tags.length) void loadChain(tags.reverse()).catch(() => {});
+            if (tags.size) void loadChain(tags).catch(() => {});
           }
         },
         { rootMargin: options.rootMargin ?? '200px' },
@@ -290,11 +293,9 @@ export function installIslandDelegation(
       idleId = undefined;
       for (const tag of idle) void loadTag(tag).catch(() => {});
     };
-    if (g.requestIdleCallback) idleId = g.requestIdleCallback(run, { timeout: 5000 });
-    else {
-      idleTimer = true;
-      idleId = setTimeout(run, 1) as unknown as number;
-    }
+    idleId = g.requestIdleCallback
+      ? g.requestIdleCallback(run, { timeout: 5000 })
+      : setTimeout(run, 1) as unknown as number;
   }
 
   return {

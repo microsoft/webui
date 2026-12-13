@@ -493,3 +493,105 @@ test('installIslandDelegation captures and replays non-composed change from open
     else Reflect.deleteProperty(globalThis, 'customElements');
   }
 });
+
+test('installIslandDelegation keeps a single shadowRoot change listener until overlapping islands in that root all settle', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  try {
+    const doc = new FakeNode('#document');
+    const shell = Object.assign(new FakeNode('shadow-shell'), { parentNode: doc });
+    let shadowListeners = 0;
+    const shadowRoot = Object.assign(new EventTarget(), {
+      nodeType: 11,
+      host: shell,
+    });
+    const origAdd = shadowRoot.addEventListener.bind(shadowRoot);
+    const origRemove = shadowRoot.removeEventListener.bind(shadowRoot);
+    shadowRoot.addEventListener = (...args: Parameters<EventTarget['addEventListener']>) => {
+      if (args[0] === 'change') shadowListeners++;
+      origAdd(...args);
+    };
+    shadowRoot.removeEventListener = (...args: Parameters<EventTarget['removeEventListener']>) => {
+      if (args[0] === 'change') shadowListeners--;
+      origRemove(...args);
+    };
+
+    const islandA = Object.assign(new FakeNode('overlap-a'), { parentNode: shadowRoot });
+    const btnA = Object.assign(new FakeNode('button'), { parentNode: islandA });
+    const islandB = Object.assign(new FakeNode('overlap-b'), { parentNode: shadowRoot });
+    const inputB = Object.assign(new FakeNode('input'), { parentNode: islandB });
+
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const gateA = new Promise<void>((r) => { releaseA = r; });
+    const gateB = new Promise<void>((r) => { releaseB = r; });
+    const bChanges: boolean[] = [];
+
+    const handle = installIslandDelegation(
+      {
+        'overlap-a': async () => {
+          await gateA;
+          defined.set('overlap-a', class {} as unknown as CustomElementConstructor);
+        },
+        'overlap-b': async () => {
+          await gateB;
+          defined.set('overlap-b', class {} as unknown as CustomElementConstructor);
+          inputB.addEventListener('change', (e) => {
+            bChanges.push(isIslandReplay(e));
+          });
+        },
+        'still-pending': async () => {},
+      },
+      { root: doc as unknown as Document },
+    );
+
+    // 1. A starts loading inside shadowRoot.
+    const wakeA = new Event('pointerdown', { bubbles: true, composed: true });
+    Object.defineProperty(wakeA, 'composedPath', { value: () => [btnA, islandA, shadowRoot, shell, doc] });
+    doc.dispatchEvent(wakeA);
+    assert.equal(shadowListeners, 1);
+
+    // 2. While A is pending, user edits input inside B in the same shadowRoot (single listener reused).
+    const inpB = new Event('input', { bubbles: true, composed: true });
+    Object.defineProperty(inpB, 'composedPath', { value: () => [inputB, islandB, shadowRoot, shell, doc] });
+    doc.dispatchEvent(inpB);
+    assert.equal(shadowListeners, 1, 'must keep a single change listener per shadowRoot');
+
+    // 3. A settles first: shadowRoot listener must stay attached for still-pending B.
+    releaseA();
+    await settle();
+    await settle();
+    assert.equal(shadowListeners, 1, 'listener must remain attached while B is still loading');
+
+    // 4. Focus leaves shadowRoot, emitting non-composed change on B before B settles.
+    const chB = new Event('change', { bubbles: true, composed: false });
+    Object.defineProperty(chB, 'composedPath', { value: () => [inputB, islandB, shadowRoot] });
+    shadowRoot.dispatchEvent(chB);
+
+    // 5. B settles: B receives replayed change and the single shadow listener detaches.
+    releaseB();
+    await settle();
+    await settle();
+    assert.deepEqual(bChanges, [true], 'B must receive replayed change even after A settled first');
+    assert.equal(shadowListeners, 0, 'listener must detach once the last load in shadowRoot settles');
+
+    handle.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});

@@ -284,6 +284,74 @@ startFixtureServer({
       send(200, js, 'application/javascript; charset=utf-8');
       return true;
     }
+    if (url.pathname === '/island-delegation/shadow-overlap.html') {
+      const data = JSON.stringify({
+        state: { count: 0, committed: 'initial' },
+        templates: {
+          'island-overlap-a': {
+            v: 8, h: '', l: [3, 1], p: ['count'], tx: [[[1, 0], [0]]],
+            dp: { count: [0] }, eg: [['click', [['inc', [], 1]]]], tr: ['count'],
+          },
+          'island-overlap-b': {
+            v: 8, h: '', l: [5, 0, 1], p: ['committed'], tx: [[[2, 0], [0]]],
+            a: [['value', 4, 0]], ag: [[1, 0, 1]],
+            eg: [['change', [['onCommit', [['e']], 1, 1]]]],
+            dp: { committed: [0, 1] }, tr: ['committed'], fc: 1,
+          },
+        },
+      });
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Shadow Overlap Replay</title></head><body>
+        <div id="so-shell">
+          <template shadowrootmode="open">
+            <island-overlap-a><button id="so-btn-a" type="button">0</button></island-overlap-a>
+            <island-overlap-b>
+              <input id="so-input-b" type="text" value="initial">
+              <output id="so-mirror-b">initial</output>
+            </island-overlap-b>
+          </template>
+        </div>
+        <button id="so-outside" type="button">Outside</button>
+        <script type="application/json" id="webui-data">${data}</script>
+        <script type="module">
+          import { installIslandDelegation } from '/framework-dist/island-delegation.js';
+          let releaseA, releaseB;
+          window.__releaseOverlapA = () => releaseA?.();
+          window.__releaseOverlapB = () => releaseB?.();
+          const gateA = new Promise((r) => { releaseA = r; });
+          const gateB = new Promise((r) => { releaseB = r; });
+          installIslandDelegation({
+            'island-overlap-a': async () => { await gateA; await import('/island-delegation/overlap-a.js'); },
+            'island-overlap-b': async () => { await gateB; await import('/island-delegation/overlap-b.js'); },
+          });
+        </script>
+      </body></html>`;
+      send(200, html, 'text/html; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/overlap-a.js') {
+      const js = `
+        import { WebUIElement, observable } from '/framework-dist/index.js';
+        import { startRuntime } from '/framework-dist/runtime.js';
+        class OverlapA extends WebUIElement { inc() { this.count = Number(this.count) + 1; } }
+        observable(OverlapA.prototype, 'count');
+        OverlapA.define('island-overlap-a');
+        startRuntime();
+      `;
+      send(200, js, 'application/javascript; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/overlap-b.js') {
+      const js = `
+        import { WebUIElement, observable } from '/framework-dist/index.js';
+        import { startRuntime } from '/framework-dist/runtime.js';
+        class OverlapB extends WebUIElement { onCommit(e) { this.committed = e.currentTarget.value; } }
+        observable(OverlapB.prototype, 'committed');
+        OverlapB.define('island-overlap-b');
+        startRuntime();
+      `;
+      send(200, js, 'application/javascript; charset=utf-8');
+      return true;
+    }
     if (url.pathname.startsWith('/mpa-navigation/')) {
       const mpaMatch = url.pathname.match(/^\/mpa-navigation\/(plain|speculation)\/(page-a|page-b)$/);
       if (mpaMatch) {

@@ -121,3 +121,34 @@ test('installIslandDelegation replays non-composed change after edit and blur in
   await expect(input).toHaveValue('committed draft');
   await expect(mirror).toHaveText('committed draft');
 });
+
+test('installIslandDelegation keeps shadow change capture alive for island B after overlapping island A settles first', async ({
+  page,
+}) => {
+  await page.goto('/island-delegation/shadow-overlap.html');
+  const btnA = page.locator('#so-btn-a');
+  const inputB = page.locator('#so-input-b');
+  const mirrorB = page.locator('#so-mirror-b');
+
+  // 1. Start loading A inside the shared open ShadowRoot.
+  await btnA.dispatchEvent('pointerdown', { bubbles: true, composed: true });
+
+  // 2. While A is still loading, edit B's @change-only input in the same ShadowRoot.
+  await inputB.focus();
+  await inputB.fill('overlap commit');
+
+  // 3. Release A FIRST and wait for A to hydrate while B is still pending.
+  await page.evaluate(() => (window as unknown as { __releaseOverlapA(): void }).__releaseOverlapA());
+  await expect(page.locator('island-overlap-a')).toHaveJSProperty('$ready', true);
+  expect(await page.evaluate(() => customElements.get('island-overlap-b') !== undefined)).toBe(false);
+
+  // 4. Blur B's input outside the ShadowRoot -> non-composed change must still be captured for B.
+  await page.locator('#so-outside').focus();
+
+  // 5. Release B -> B hydrates and receives the replayed @change commit.
+  await page.evaluate(() => (window as unknown as { __releaseOverlapB(): void }).__releaseOverlapB());
+  await expect(page.locator('island-overlap-b')).toHaveJSProperty('$ready', true);
+
+  await expect(inputB).toHaveValue('overlap commit');
+  await expect(mirrorB).toHaveText('overlap commit');
+});
