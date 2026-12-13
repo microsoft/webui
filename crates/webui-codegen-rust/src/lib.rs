@@ -17,6 +17,7 @@ mod emit;
 mod emit_body;
 mod emit_bootstrap;
 mod emit_expr;
+mod emit_lazy;
 
 use std::fs;
 use std::path::{Path, PathBuf};

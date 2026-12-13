@@ -1039,7 +1039,7 @@ fn emit_shared_subfragment_call(
     }
 }
 
-fn emit_template_attr_fill(
+pub(crate) fn emit_template_attr_fill(
     out: &mut String,
     indent: &str,
     buf_expr: &str,
@@ -1067,7 +1067,7 @@ fn emit_template_attr_fill(
     }
 }
 
-fn estimate_template_attr_cap(fragments: &[WebUIFragment]) -> usize {
+pub(crate) fn estimate_template_attr_cap(fragments: &[WebUIFragment]) -> usize {
     fragments
         .iter()
         .map(|f| match f.fragment.as_ref() {
@@ -1078,7 +1078,7 @@ fn estimate_template_attr_cap(fragments: &[WebUIFragment]) -> usize {
         .sum()
 }
 
-fn spaces(n: usize) -> String {
+pub(crate) fn spaces(n: usize) -> String {
     " ".repeat(n)
 }
 

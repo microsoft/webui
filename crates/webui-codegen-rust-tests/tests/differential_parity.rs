@@ -11,8 +11,8 @@ use serde_json::json;
 use webui_codegen_rust_tests as fx;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryMode, FlushWriter, JsonTapeBuf, MpaNavigationConfig, Protocol, RenderOptions,
-    ResponseWriter, StateSource, WebUIHandler,
+    BoundaryMode, FlushWriter, HandlerError, JsonTapeBuf, MpaNavigationConfig, Protocol,
+    RenderOptions, ResponseWriter, StateSource, WebUIHandler,
 };
 
 fn test_nonce(seed: u64) -> String {
@@ -753,4 +753,112 @@ fn parity_nested_lazy_descendant_hydration_reads_owner_stubs() {
         );
         assert_eq!(aot_partial.contains("inner-lazy"), visible && show_inner);
     }
+}
+
+#[test]
+fn parity_partial_lazy_discovery_prunes_ssr_only_branches() {
+    let rt_proto = Protocol::from_protobuf(fx::PARTIAL_LAZY_PRUNING_PROTO).unwrap();
+
+    // 1. Matched route + open lazy gate + SSR-only sibling repeats (`rows: 0`, `pageRows: 0`):
+    // both runtime and AOT skip the SSR-only repeats and produce byte-identical partial JSON.
+    let ssr_only_bad_rows = json!({
+        "rows": 0,
+        "pageRows": 0,
+        "openLazy": true,
+        "lazyGroups": [{ "show": true }],
+        "cardTitle": "Lazy Card",
+        "groupTitle": "Group Lazy"
+    });
+    let rt = rt_proto
+        .render_partial(ssr_only_bad_rows.clone(), "index.html", "/panel", "")
+        .unwrap();
+    let aot =
+        fx::partial_lazy_pruning::render_partial(&ssr_only_bad_rows, "index.html", "/panel", "")
+            .unwrap();
+    assert_bytes_eq("partial_lazy_pruning/panel", aot.as_bytes(), rt.as_bytes());
+    assert!(aot.contains("lazy-card"));
+    assert!(aot.contains("group-lazy"));
+
+    // 2. Non-array collection in a lazy-relevant branch (`lazyGroups: 0`) MUST error identically.
+    let lazy_relevant_bad = json!({
+        "rows": 0,
+        "pageRows": 0,
+        "openLazy": true,
+        "lazyGroups": 0
+    });
+    let rt_err = rt_proto
+        .render_partial(lazy_relevant_bad.clone(), "index.html", "/panel", "")
+        .unwrap_err();
+    let aot_err =
+        fx::partial_lazy_pruning::render_partial(&lazy_relevant_bad, "index.html", "/panel", "")
+            .unwrap_err();
+    assert!(
+        matches!(rt_err, HandlerError::TypeError(_))
+            && matches!(aot_err, HandlerError::TypeError(_)),
+        "expected TypeError from both runtime ({rt_err:?}) and AOT ({aot_err:?})"
+    );
+
+    // 3. Outlet-bearing repeat with active child routes (`/nested/leaf`):
+    // - valid `shellSlots` discovers `leaf-badge` even with SSR-only `rows: 0` & `shellRows: 0`
+    // - invalid `shellSlots: 0` preserves TypeError because the outlet branch is needed!
+    let nested_ok = json!({
+        "rows": 0,
+        "shellRows": 0,
+        "shellSlots": [{}],
+        "leafOpen": true,
+        "leafLabel": "Leaf Ready"
+    });
+    let rt_nested = rt_proto
+        .render_partial(nested_ok.clone(), "index.html", "/nested/leaf", "")
+        .unwrap();
+    let aot_nested =
+        fx::partial_lazy_pruning::render_partial(&nested_ok, "index.html", "/nested/leaf", "")
+            .unwrap();
+    assert_bytes_eq(
+        "partial_lazy_pruning/nested_leaf",
+        aot_nested.as_bytes(),
+        rt_nested.as_bytes(),
+    );
+    assert!(aot_nested.contains("leaf-badge"));
+
+    let nested_bad_slots = json!({
+        "rows": 0,
+        "shellRows": 0,
+        "shellSlots": 0,
+        "leafOpen": true
+    });
+    let rt_nested_err = rt_proto
+        .render_partial(nested_bad_slots.clone(), "index.html", "/nested/leaf", "")
+        .unwrap_err();
+    let aot_nested_err = fx::partial_lazy_pruning::render_partial(
+        &nested_bad_slots,
+        "index.html",
+        "/nested/leaf",
+        "",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(rt_nested_err, HandlerError::TypeError(_))
+            && matches!(aot_nested_err, HandlerError::TypeError(_)),
+        "expected TypeError on active-outlet repeat from runtime ({rt_nested_err:?}) and AOT ({aot_nested_err:?})"
+    );
+
+    // 4. Route with NO child routes (`/plain` -> `plain-shell`):
+    // `HAS_OUTLET`-only `plainSlots` and nested `shellSlots` repeats are pruned because `route_children` is empty!
+    let plain_ok = json!({
+        "rows": 0,
+        "shellRows": 0,
+        "shellSlots": 0,
+        "plainSlots": 0
+    });
+    let rt_plain = rt_proto
+        .render_partial(plain_ok.clone(), "index.html", "/plain", "")
+        .unwrap();
+    let aot_plain =
+        fx::partial_lazy_pruning::render_partial(&plain_ok, "index.html", "/plain", "").unwrap();
+    assert_bytes_eq(
+        "partial_lazy_pruning/plain_no_children",
+        aot_plain.as_bytes(),
+        rt_plain.as_bytes(),
+    );
 }

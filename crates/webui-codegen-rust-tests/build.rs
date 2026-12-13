@@ -798,5 +798,72 @@ OuterHost.define('outer-host');"#,
                 ),
             ],
         },
+        // 16. Partial lazy discovery pruning: SSR-only repeats skipped while lazy- and outlet-relevant errors stay intact
+        FixtureSpec {
+            name: "partial_lazy_pruning",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Partial Lazy Pruning</title></head>
+<body>
+  <ul class="ssr-only-rows"><for each="row in rows"><li>{{row.name}}</li></for></ul>
+  <route path="/panel" component="lazy-route-page" exact></route>
+  <route path="/nested" component="nested-shell">
+    <route path="./leaf" component="leaf-lazy-page" exact></route>
+  </route>
+  <route path="/plain" component="plain-shell" exact></route>
+</body>
+</html>"#,
+                ),
+                (
+                    "lazy-route-page/lazy-route-page.html",
+                    r#"<template><section>
+  <ul class="page-ssr-only"><for each="p in pageRows"><li>{{p}}</li></for></ul>
+  <if condition="openLazy" lazy><lazy-card></lazy-card></if>
+  <for each="grp in lazyGroups">
+    <if condition="grp.show" lazy><group-lazy></group-lazy></if>
+  </for>
+</section></template>"#,
+                ),
+                (
+                    "lazy-card/lazy-card.html",
+                    r#"<template><article class="lazy-card"><p>{{cardTitle}}</p></article></template>"#,
+                ),
+                (
+                    "group-lazy/group-lazy.html",
+                    r#"<template><div class="group-lazy">{{groupTitle}}</div></template>"#,
+                ),
+                (
+                    "nested-shell/nested-shell.html",
+                    r#"<template><div class="shell">
+  <ul class="shell-ssr-only"><for each="r in shellRows"><li>{{r}}</li></for></ul>
+  <for each="slot in shellSlots"><div class="slot"><outlet /></div></for>
+</div></template>"#,
+                ),
+                (
+                    "plain-shell/plain-shell.html",
+                    r#"<template><div class="plain-shell">
+  <for each="ps in plainSlots"><outlet /></for>
+  <nested-shell></nested-shell>
+</div></template>"#,
+                ),
+                (
+                    "leaf-lazy-page/leaf-lazy-page.html",
+                    r#"<template><main><if condition="leafOpen" lazy><leaf-badge></leaf-badge></if></main></template>"#,
+                ),
+                (
+                    "leaf-badge/leaf-badge.html",
+                    r#"<template><span class="leaf-badge">{{leafLabel}}</span></template>"#,
+                ),
+            ],
+        },
     ]
 }

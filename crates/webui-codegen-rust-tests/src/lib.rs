@@ -111,6 +111,14 @@ pub mod nested_lazy_reads {
 pub const NESTED_LAZY_READS_PROTO: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/nested_lazy_reads.protocol.bin"));
 
+pub mod partial_lazy_pruning {
+    include!(concat!(env!("OUT_DIR"), "/partial_lazy_pruning_aot.rs"));
+}
+pub const PARTIAL_LAZY_PRUNING_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/partial_lazy_pruning.protocol.bin"
+));
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]

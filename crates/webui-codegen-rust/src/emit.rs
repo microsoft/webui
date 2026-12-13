@@ -12,6 +12,7 @@ use crate::analyze::{rust_str_lit, AnalyzedProtocol, AnalyzedRouteNode, ParsedSe
 use crate::emit_body::{emit_props_struct, BodyEmitter};
 use crate::emit_bootstrap::{emit_document_static_closure, emit_dynamic_protocol_helpers};
 use crate::emit_expr::LexicalScope;
+use crate::emit_lazy::emit_lazy_selection_helpers;
 use crate::CodegenPlugin;
 
 /// Configuration passed into top-level module emission.
@@ -40,6 +41,9 @@ pub(crate) fn emit_module(
     emit_shared_subfragments(&mut out, protocol, analyzed, config.plugin);
     emit_components(&mut out, protocol, analyzed, config.plugin);
     emit_entries(&mut out, protocol, analyzed, config.plugin);
+    if analyzed.has_lazy {
+        emit_lazy_selection_helpers(&mut out, protocol, analyzed);
+    }
     if let Some(bytes) = config.streaming_protocol_bytes {
         emit_streaming_bridge(&mut out, bytes, config.plugin);
     }
@@ -488,51 +492,6 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "        }})");
     let _ = writeln!(out, "    }}\n");
 
-    if analyzed.has_lazy {
-        let _ = writeln!(out, "    #[inline]");
-        let _ = writeln!(
-            out,
-            "    fn for_lazy_selection(root: aot::StateRef<'state>, request_path: &'opt str) -> Self {{"
-        );
-        let _ = writeln!(out, "        Self {{");
-        let _ = writeln!(out, "            root,");
-        let _ = writeln!(out, "            root_obj: root.as_object(),");
-        let _ = writeln!(out, "            request_path,");
-        let _ = writeln!(out, "            nonce: None,");
-        let _ = writeln!(out, "            head_inject: None,");
-        let _ = writeln!(out, "            body_inject: None,");
-        let _ = writeln!(out, "            mpa_navigation: None,");
-        let _ = writeln!(
-            out,
-            "            state_inject: aot::AotStateInject::default(),"
-        );
-        let _ = writeln!(out, "            rendered_bits: [0u64; {comp_words}],");
-        let _ = writeln!(out, "            doc_style_bits: [0u64; {style_words}],");
-        let _ = writeln!(out, "            inline_style_bits: [0u64; {style_words}],");
-        let _ = writeln!(out, "            active_lazy_bits: [0u64; {lazy_words}],");
-        let _ = writeln!(out, "            buffered_style_source_scope: false,");
-        let _ = writeln!(out, "            head_end_emitted: true,");
-        let _ = writeln!(out, "            body_start_emitted: true,");
-        let _ = writeln!(out, "            body_end_emitted: true,");
-        let _ = writeln!(out, "            component_asset_styles_emitted: true,");
-        if analyzed.has_authored_raw_signals {
-            let _ = writeln!(out, "            raw_index: 0,");
-        }
-        if analyzed.has_routes {
-            let _ = writeln!(
-                out,
-                "            route_base: std::borrow::Cow::Borrowed(\"/\"),"
-            );
-            let _ = writeln!(out, "            route_children: &[],");
-            let _ = writeln!(out, "            route_chain_index: 0,");
-        }
-        let _ = writeln!(out, "            shadow_roots: Vec::new(),");
-        let _ = writeln!(out, "            attr_scratch: String::new(),");
-        let _ = writeln!(out, "            scratch: Vec::new(),");
-        let _ = writeln!(out, "        }}");
-        let _ = writeln!(out, "    }}\n");
-    }
-
     let _ = writeln!(out, "    #[inline]");
     let _ = writeln!(
         out,
@@ -740,27 +699,11 @@ fn emit_public_api(
     if analyzed.has_lazy {
         let _ = writeln!(
             out,
-            "    let mut __ctx = RenderCtx::for_lazy_selection(state.as_state_ref(), request_path);"
+            "    let __active_lazy = select_lazy_for_entry(entry_id, state.as_state_ref(), request_path)?;"
         );
-        let _ = writeln!(out, "    let mut __null = aot::NullSink;");
-        let _ = writeln!(out, "    match entry_id {{");
-        for entry_id in &analyzed.entry_targets {
-            if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
-                let _ = writeln!(
-                    out,
-                    "        {} => render_entry_{slot}(&mut __null, &mut __ctx)?,",
-                    rust_str_lit(entry_id)
-                );
-            }
-        }
         let _ = writeln!(
             out,
-            "        other => return Err(aot::missing_fragment(other)),"
-        );
-        let _ = writeln!(out, "    }}");
-        let _ = writeln!(
-            out,
-            "    let __reachable = collect_reachable_for(entry_id, request_path, &__ctx.active_lazy_bits);"
+            "    let __reachable = collect_reachable_for(entry_id, request_path, &__active_lazy);"
         );
     } else {
         let _ = writeln!(

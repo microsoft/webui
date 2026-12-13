@@ -14,10 +14,16 @@ use webui_protocol::{
 
 use crate::{CodegenPlugin, Result};
 
+/// Fragment (or a transitive descendant) contains an `<if lazy>` gate.
+pub(crate) const LAZY_FLAG_HAS_LAZY: u8 = 1;
+/// Fragment (or a transitive descendant) contains an `<outlet>`.
+pub(crate) const LAZY_FLAG_HAS_OUTLET: u8 = 2;
+
 /// Complete analyzed build-time plan for emitting an AOT Rust module.
 pub(crate) struct AnalyzedProtocol {
     pub(crate) fragment_ids: Vec<String>,
     pub(crate) fragment_slots: HashMap<String, usize>,
+    pub(crate) lazy_flags: Vec<u8>,
     pub(crate) components: Vec<AnalyzedComponent>,
     pub(crate) component_by_name: HashMap<String, usize>,
     pub(crate) style_resources: Vec<AnalyzedStyleResource>,
@@ -269,10 +275,16 @@ pub(crate) fn analyze_protocol(
         .max()
         .map_or(0, |b| (b as usize) + 1);
     let lazy_bit_words = graph.lazy_fragment_bits.len().div_ceil(64).max(1);
+    let lazy_flags = if graph.has_lazy {
+        compute_lazy_flags(protocol, &fragment_ids, &fragment_slots)
+    } else {
+        Vec::new()
+    };
 
     Ok(AnalyzedProtocol {
         fragment_ids,
         fragment_slots,
+        lazy_flags,
         components,
         component_by_name,
         style_resources,
@@ -1435,6 +1447,94 @@ fn prebake_static_component_styles_json(
     out.push_str(strategy.wire_name());
     out.push_str("\",\"version\":1}");
     out
+}
+
+impl AnalyzedProtocol {
+    /// Effective lazy-discovery relevance flags for `slot` (`HAS_LAZY` / `HAS_OUTLET`),
+    /// masking out `HAS_OUTLET` when the protocol contains no routes.
+    pub(crate) fn effective_lazy_flag(&self, slot: usize) -> u8 {
+        let raw = self.lazy_flags.get(slot).copied().unwrap_or(0);
+        if self.has_routes {
+            raw
+        } else {
+            raw & LAZY_FLAG_HAS_LAZY
+        }
+    }
+
+    /// Effective lazy-discovery relevance flags for a fragment ID.
+    pub(crate) fn effective_lazy_flag_for(&self, id: &str) -> u8 {
+        self.fragment_slots
+            .get(id)
+            .map_or(0, |&slot| self.effective_lazy_flag(slot))
+    }
+}
+
+/// Iteratively compute `HAS_LAZY` and `HAS_OUTLET` propagation flags per fragment
+/// slot, matching `webui_handler::lazy::LazyIndex::new`.
+fn compute_lazy_flags(
+    protocol: &WebUIProtocol,
+    fragment_ids: &[String],
+    fragment_slots: &HashMap<String, usize>,
+) -> Vec<u8> {
+    let mut flags = vec![0u8; fragment_ids.len()];
+    let mut reverse = vec![Vec::new(); fragment_ids.len()];
+    let mut targets = Vec::new();
+    let mut route_stack = Vec::new();
+
+    for (slot, id) in fragment_ids.iter().enumerate() {
+        let Some(list) = protocol.fragments.get(id) else {
+            continue;
+        };
+        targets.clear();
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::IfCond(cond)) => {
+                    if cond.lazy {
+                        flags[slot] |= LAZY_FLAG_HAS_LAZY;
+                    }
+                    targets.push(cond.fragment_id.as_str());
+                }
+                Some(Fragment::ForLoop(fl)) => targets.push(fl.fragment_id.as_str()),
+                Some(Fragment::Component(comp)) => targets.push(comp.fragment_id.as_str()),
+                Some(Fragment::Route(route)) => {
+                    route_stack.push(route);
+                    while let Some(node) = route_stack.pop() {
+                        if !node.fragment_id.is_empty() {
+                            targets.push(node.fragment_id.as_str());
+                        }
+                        if !node.content_fragment_id.is_empty() {
+                            targets.push(node.content_fragment_id.as_str());
+                        }
+                        route_stack.extend(node.children.iter());
+                    }
+                }
+                Some(Fragment::Outlet(_)) => flags[slot] |= LAZY_FLAG_HAS_OUTLET,
+                _ => {}
+            }
+        }
+        for target in &targets {
+            if let Some(&child) = fragment_slots.get(*target) {
+                reverse[child].push(slot);
+            }
+        }
+    }
+
+    let mut pending: Vec<usize> = flags
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, &f)| (f != 0).then_some(slot))
+        .collect();
+    while let Some(child) = pending.pop() {
+        for &parent in &reverse[child] {
+            let next = flags[parent] | flags[child];
+            if next != flags[parent] {
+                flags[parent] = next;
+                pending.push(parent);
+            }
+        }
+    }
+
+    flags
 }
 
 fn fragment_has_head_end(protocol: &WebUIProtocol, entry_id: &str) -> bool {
