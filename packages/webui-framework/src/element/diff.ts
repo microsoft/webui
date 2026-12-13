@@ -76,8 +76,10 @@ export function findRootRepeat(root: TemplateInstance, start: Node): RepeatBindi
   let stack: TemplateInstance[] | undefined;
   while (cur) {
     for (const rep of cur.repeats) if (rep.start === start) return rep;
-    for (const cond of cur.conds) {
-      if (cond.instance?.container === container) (stack ??= []).push(cond.instance);
+    for (const slot of cur.conds) {
+      if (slot && (slot as TemplateInstance).meta && (slot as TemplateInstance).container === container) {
+        (stack ??= []).push(slot as TemplateInstance);
+      }
     }
     cur = stack?.pop();
   }

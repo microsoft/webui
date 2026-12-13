@@ -1350,7 +1350,7 @@ function installVirtualRuntime(): void {
         if (st) disposeState(st);
         else { bindingStates.delete(rep); stack.push(...rep.instances); }
       }
-      for (const c of inst.conds) if (c.instance) stack.push(c.instance);
+      for (const slot of inst.conds) if (slot && 'meta' in slot) stack.push(slot);
     }
     origDisposeInstance.call(this, root, removeNodes, retain);
   };

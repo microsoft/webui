@@ -269,10 +269,12 @@ describe('Virtual DOM helpers (ARIA, seeds, ShadowRoot leases)', () => {
       } as unknown as import('./types.js').VirtualHostElement;
 
       const customInst = {
-        conds: [{ blockIndex: 10, instance: {} }, { blockIndex: 11, instance: null }],
+        meta: branchMeta,
+        conds: [{ meta: blocks.get(10)! }, {}],
       } as unknown as import('../element/types.js').TemplateInstance;
       const plainInst = {
-        conds: [{ blockIndex: 10, instance: null }, { blockIndex: 11, instance: {} }],
+        meta: branchMeta,
+        conds: [{}, { meta: blocks.get(11)! }],
       } as unknown as import('../element/types.js').TemplateInstance;
 
       assert.equal(dom.resolveInstanceAriaPosMask(fakeHost, customInst, blockMask), 2);
