@@ -320,9 +320,14 @@ to retry a transient failure (such as HTTP `503`, a timeout, or an offline
 network error). Awaiting `$whenRendered()` never retries failed regions.
 
 Terminal failures - HTTP `404` or `410` pack responses, pack mismatches, missing
-script declarations, and rejected native ES module `import()` calls - are not
-retried and are reported at most once per owner through `lazyerror` (and at most
-once globally through `reportError()` when uncanceled).
+script declarations, and native ES module `import()` fetch/parse failures - are
+not retried and are reported at most once per owner through `lazyerror` (and at
+most once globally through `reportError()` when uncanceled). If a lazy component
+module throws an ordinary evaluation error, the first failure stays retryable so
+an explicit reactivation invokes the loader once more (the browser does not
+refetch or re-evaluate a failed native module); receiving the identical cached
+error promotes the failure to terminal without re-reporting and stops further
+loader calls.
 Recovery from a terminal failure (such as stale assets after a deploy or a
 cached module failure) requires a page reload or an application-owned recovery
 policy.

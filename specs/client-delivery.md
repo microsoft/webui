@@ -421,10 +421,16 @@ render-completion observer: it waits for in-flight lazy activations in the
 component and affected descendants, including nested regions and the scripts of
 open bodies, and rejects if a captured load fails. It never retries failed
 regions or starts network or script work. Transient failures (such as HTTP
-`503` or network errors) retry on explicit condition re-activation; terminal
-failures (HTTP `404`/`410` packs, pack mismatches, missing script declarations,
-and rejected native `import()` calls) are cached, never retried, and reported
-at most once.
+`503` or network errors) retry on explicit condition re-activation. Immediately
+terminal failures (HTTP `404`/`410` packs, pack mismatches, missing script
+declarations, and native `import()` fetch/parse failures such as `SyntaxError`
+or module-loading `TypeError`) are cached on the first failure, never retried,
+and reported at most once. If a script loader rejects with an ordinary
+evaluation error, the first rejection stays retryable in the runtime: an
+explicit re-activation invokes the loader callback once more (the browser does
+not refetch or re-evaluate a cached failed native module), and receiving the
+identical (`Object.is`) cached error promotes the failure to terminal without
+re-notifying so further re-activations do not invoke the loader.
 
 While a region remains active, an activation failure dispatches `lazyerror` on
 the owner: bubbling, composed, cancelable, with `detail.error` (at most once

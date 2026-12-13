@@ -359,8 +359,12 @@ this.settingsDialog.showModal();
   and never retries failed regions. Handle activation failures through its
   rejection or the owner's `lazyerror` event; reset and re-enable the condition
   to retry transient failures. Terminal failures (HTTP `404`/`410` packs, pack
-  mismatches, missing script declarations, and rejected native `import()` calls)
-  are reported at most once and are not retried.
+  mismatches, missing script declarations, and native `import()` fetch/parse
+  failures) are not retried and are reported at most once per owner (and once
+  globally when uncanceled); an ordinary module evaluation error invokes the
+  loader once more on explicit reactivation (without the browser refetching or
+  re-evaluating the module) and becomes terminal without re-reporting when it
+  returns the identical cached error.
 - Where `AbortSignal.timeout` is supported, pack fetches time out after
   10 seconds. That deadline does not bound component script imports or
   stylesheet readiness; stylesheet waits have no deadline.
