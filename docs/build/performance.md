@@ -140,12 +140,18 @@ automatically when source scripts reference `createElement`.
 
 ### Compile-time inlining of pure Light-DOM scriptless leaves
 
-When building with `--plugin webui`, pure Light-DOM scriptless leaf components
-(effective Light DOM, no authored `.ts`/`.js` module, no `w-render`/`w-hydrate`
-policy, and no `<boundary>`, `<route>`, `<outlet>`, `<if lazy>`, or named
-`<for id>`) are automatically inlined into their enclosing component templates
-at build time within strict depth and size budgets. Inlining is all-or-nothing
-per component tag:
+On one-shot `--plugin webui` builds where client class ownership is complete
+before template compilation (`webui build`, `webui serve`, or `webui::build()`
+without `--keep-client-templates` or a pending projection manifest), pure
+Light-DOM scriptless leaf components (effective Light DOM, no authored
+`.ts`/`.js` module, no `w-render`/`w-hydrate` policy, and no `<boundary>`,
+`<route>`, `<outlet>`, `<if lazy>`, or named `<for id>`) are automatically
+inlined into their enclosing component templates at build time within strict
+depth and size budgets. Split builds (`prepare_build` / `prepareBuild`, used by
+`webui app build` and `webui app dev`) and builds with a pending projection
+manifest disable this inlining pass separately from SSR-only template elision
+so standalone templates stay available when late class ownership arrives at
+`finish()`. Inlining is all-or-nothing per component tag:
 
 - The outer `<my-leaf ...>` tag and all non-complex HTML attributes (`class`,
   `data-*`, `aria-*`, dynamic attributes) remain in SSR and client DOM, so CSS

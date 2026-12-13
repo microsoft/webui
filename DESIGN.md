@@ -160,12 +160,15 @@ Component templates may share named loop bodies without expanding them at each
 callsite. Structural recursion through component templates is invalid; finite
 data-driven loop reuse is supported. Lexical scopes are compiled so the
 handler can evaluate a loop item's fields alongside global state without
-copying the state tree. When compiling for the WebUI plugin, pure Light-DOM
-scriptless leaf components (no authored client module, Shadow root, or work
-policy) may be inlined into enclosing component templates all-or-nothing at
-build time within explicit depth and growth budgets, preserving their outer
-host tag, non-complex attributes, and ordered CSS style closures without
-shipping a standalone custom-element host or per-instance upgrade.
+copying the state tree. When compiling a one-shot build for the WebUI plugin
+with complete up-front client class ownership, pure Light-DOM scriptless leaf
+components (no authored client module, Shadow root, or work policy) may be
+inlined into enclosing component templates all-or-nothing at build time within
+explicit depth and growth budgets, preserving their outer host tag, non-complex
+attributes, and ordered CSS style closures without shipping a standalone
+custom-element host or per-instance upgrade. Split builds that defer class
+ownership until after template compilation skip this inlining pass so
+standalone metadata remains intact.
 
 Framework-specific source conversion and hydration metadata belong to paired
 **discovery, parser, and handler plugins**. The protocol carries opaque plugin

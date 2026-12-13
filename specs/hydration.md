@@ -296,12 +296,20 @@ Static-position bindings (text, attributes, events) do not have this problem. Th
 
 ### Compile-time inlining of pure Light-DOM scriptless leaves
 
-When compiling with the WebUI plugin (unless `--keep-client-templates` is set),
-`webui-parser` runs a bounded, iterative, all-or-nothing build-time inlining
-pass for pure Light-DOM scriptless leaf components (effective Light DOM, no
-authored `.ts`/`.js` or projection-manifest class, no `w-render`/`w-hydrate`
-work policy, no `<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/
-`<if lazy>`/named `<for id>`/virtual repeat/`@event`/`w-ref`). Eligible leaves
+When compiling a one-shot build with the WebUI plugin (unless
+`--keep-client-templates` is set or a pending projection manifest is
+configured), `webui-parser` runs a bounded, iterative, all-or-nothing
+build-time inlining pass for pure Light-DOM scriptless leaf components
+(effective Light DOM, no authored `.ts`/`.js` or projection-manifest class, no
+`w-render`/`w-hydrate` work policy, no
+`<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/`<if lazy>`/
+named `<for id>`/virtual repeat/`@event`/`w-ref`). Split builds
+(`prepare_build` / `prepareBuild`, used by managed `webui app build` and
+`webui app dev`) and builds with `ProjectionManifestSource::Pending` disable
+compile-time inlining before template compilation — even when no late manifest
+arrives at `finish()` — so standalone fragments and `TemplateMeta` remain
+intact if late class ownership is discovered during bundling; this is separate
+from SSR-only template elision (`--keep-client-templates`). Eligible leaves
 expand directly inside their preserved outer `<leaf-tag ...>` host element in
 enclosing component templates while stripping `:prop` bindings from the host
 opening tag and substituting host inputs into the parent's scope (preserving

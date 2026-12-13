@@ -1150,14 +1150,21 @@ application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
 HTML from initial `#webui-data` and streaming checkpoints (and completely inert
 styleless Light DOM SSR-only scriptless components omit their
 `#webui-data.templates` entry altogether) while preserving full templates in
-`protocol.bin` for partial navigation. Pure Light-DOM scriptless leaf components
-(effective Light DOM, no authored script, no `w-render`/`w-hydrate` policy) are
-also compile-time inlined all-or-nothing into enclosing component templates
-within strict size/depth budgets, keeping the outer `<leaf-tag>` and CSS style
-closures intact while eliminating standalone `TemplateMeta` entries and
-`customElements.define()` upgrades (opt out of both elision and inlining with
+`protocol.bin` for partial navigation (opt out of SSR-only elision with
 `--keep-client-templates` on `webui build`/`webui serve`; `webui app build`
-preserves them automatically when source calls `createElement`).
+preserves elided templates automatically when source calls `createElement`).
+Separately, on one-shot builds where class ownership is complete up front
+(`webui build`, `webui serve`, or `webui::build()` without
+`--keep-client-templates` or a pending projection manifest), pure Light-DOM
+scriptless leaf components (effective Light DOM, no authored script, no
+`w-render`/`w-hydrate` policy) are compile-time inlined all-or-nothing into
+enclosing component templates within strict size/depth budgets, keeping the
+outer `<leaf-tag>` and CSS style closures intact while eliminating standalone
+`TemplateMeta` entries and `customElements.define()` upgrades. Split builds
+(`prepare_build`/`prepareBuild`, used by `webui app build` and `webui app dev`)
+and builds with a pending projection manifest disable this inlining pass before
+compilation — separate from SSR-only template elision — so late bundler class
+ownership never loses standalone component metadata.
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
 from `@microsoft/webui-framework/island-delegation.js` (~1.7 KB gzip) defers
 loading and hydrating each island until first interaction (with ancestor-first
