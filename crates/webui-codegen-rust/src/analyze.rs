@@ -655,6 +655,9 @@ fn encode_hydration_reads_subset(protocol: &WebUIProtocol) -> Result<Vec<u8>> {
             .insert(owner.clone(), webui_protocol::ComponentData::default());
     }
     for (id, frag) in &protocol.client_fragments {
+        if protocol.components.contains_key(&frag.owner) {
+            subset.components.entry(frag.owner.clone()).or_default();
+        }
         subset.client_fragments.insert(
             id.clone(),
             webui_protocol::ClientFragmentData {
@@ -664,7 +667,11 @@ fn encode_hydration_reads_subset(protocol: &WebUIProtocol) -> Result<Vec<u8>> {
             },
         );
     }
-    Ok(subset.to_protobuf()?)
+    let bytes = subset.to_protobuf()?;
+    // Validate the compact subset at codegen time so a schema/owner mismatch
+    // can never defer into a runtime decode error in generated code.
+    let _ = WebUIProtocol::from_protobuf(&bytes)?;
+    Ok(bytes)
 }
 
 fn analyze_fragment_graph(

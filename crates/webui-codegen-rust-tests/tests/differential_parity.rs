@@ -683,3 +683,74 @@ fn parity_shared_named_repeat_inner_loop_scope() {
     assert!(html.contains("data-fb=\"root-fallback-ok\""));
     assert!(!html.contains("root-entry-must-be-shadowed"));
 }
+
+#[test]
+fn parity_nested_lazy_descendant_hydration_reads_owner_stubs() {
+    let raw_proto =
+        webui_protocol::WebUIProtocol::from_protobuf(fx::NESTED_LAZY_READS_PROTO).unwrap();
+    assert!(
+        raw_proto.hydration_reads.contains_key("outer-host"),
+        "precondition: outer-host must have a hydration_reads plan"
+    );
+    assert!(
+        !raw_proto.hydration_reads.contains_key("middle-box"),
+        "precondition: middle-box must have no hydration_reads entry of its own"
+    );
+    assert!(
+        raw_proto
+            .client_fragments
+            .values()
+            .any(|f| f.entry && f.owner == "middle-box"),
+        "precondition: middle-box must own an entry lazy client fragment"
+    );
+
+    let rt_proto = Protocol::from_protobuf(fx::NESTED_LAZY_READS_PROTO).unwrap();
+    let opts = RenderOptions::new("index.html", "/");
+
+    for (visible, show_inner) in [(false, false), (true, false), (true, true)] {
+        let state = json!({
+            "visible": visible,
+            "showInner": show_inner,
+            "shared": {
+                "eager": "eager-value",
+                "lazy": "lazy-value",
+                "unused": "drop-me"
+            },
+            "lazyOnly": {
+                "text": "lazy-only-text"
+            },
+            "secret": "never-projected"
+        });
+
+        let rt = render_runtime(fx::NESTED_LAZY_READS_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::nested_lazy_reads::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(
+            &format!("nested_lazy_reads/html/v={visible},s={show_inner}"),
+            &aot,
+            &rt,
+        );
+        let html = std::str::from_utf8(&aot).unwrap();
+        assert!(html.contains("eager-value"));
+        assert!(!html.contains("never-projected"));
+        assert!(!html.contains("drop-me"));
+        assert_eq!(html.contains("lazy-value"), visible && show_inner);
+        assert_eq!(html.contains("lazy-only-text"), visible && show_inner);
+
+        let rt_partial = rt_proto
+            .render_partial(state.clone(), "index.html", "/", "")
+            .unwrap();
+        let aot_partial =
+            fx::nested_lazy_reads::render_partial(&state, "index.html", "/", "").unwrap();
+        assert_bytes_eq(
+            &format!("nested_lazy_reads/partial/v={visible},s={show_inner}"),
+            aot_partial.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+        assert!(!aot_partial.contains("never-projected"));
+        assert_eq!(
+            aot_partial.contains("lazy-only-text"),
+            visible && show_inner
+        );
+        assert_eq!(aot_partial.contains("inner-lazy"), visible && show_inner);
+    }
+}

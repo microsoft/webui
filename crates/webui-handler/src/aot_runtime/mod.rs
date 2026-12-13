@@ -144,6 +144,52 @@ impl ResponseWriter for StringSink<'_> {
     }
 }
 
+/// Zero-sized no-op [`ResponseWriter`] used by AOT `render_partial` when
+/// evaluating active `<if lazy>` gates without emitting HTML output.
+pub struct NullSink;
+
+impl ResponseWriter for NullSink {
+    #[inline]
+    fn write(&mut self, _content: &str) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_escaped(&mut self, _content: &str) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_escaped_attribute(&mut self, _name: &str, _value: &str) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_attribute(&mut self, _name: &str, _value: &str) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_boolean_attribute(&mut self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_component_style_link(
+        &mut self,
+        _base: Option<&str>,
+        _href: &str,
+        _resource: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn end(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Bridges a generic `W: ResponseWriter + ?Sized` to `&mut dyn ResponseWriter`
 /// for cold, once-per-request helpers such as `#webui-data` state serialization.
 pub(crate) struct DynWriterBridge<'a, W: ResponseWriter + ?Sized>(pub(crate) &'a mut W);

@@ -105,6 +105,12 @@ pub const SHARED_REPEAT_INNER_PROTO: &[u8] = include_bytes!(concat!(
     "/shared_repeat_inner.protocol.bin"
 ));
 
+pub mod nested_lazy_reads {
+    include!(concat!(env!("OUT_DIR"), "/nested_lazy_reads_aot.rs"));
+}
+pub const NESTED_LAZY_READS_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/nested_lazy_reads.protocol.bin"));
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]

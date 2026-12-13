@@ -758,5 +758,45 @@ TriCheck.define('tri-check');"#,
 </html>"#,
             )],
         },
+        // 15. Ancestor hydration_reads referencing a descendant lazy gate whose owner has no read plan of its own
+        FixtureSpec {
+            name: "nested_lazy_reads",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Nested Lazy Reads</title></head>
+<body><outer-host></outer-host></body>
+</html>"#,
+                ),
+                (
+                    "outer-host/outer-host.html",
+                    r#"<template shadowrootmode="open"><if condition="visible"><span>{{shared.eager}}</span><middle-box></middle-box></if></template>"#,
+                ),
+                (
+                    "outer-host/outer-host.ts",
+                    r#"import { WebUIElement, observable } from '@microsoft/webui-framework';
+export class OuterHost extends WebUIElement {
+  @observable visible = false;
+}
+OuterHost.define('outer-host');"#,
+                ),
+                (
+                    "middle-box/middle-box.html",
+                    r#"<template shadowrootmode="open"><if condition="showInner" lazy><inner-lazy></inner-lazy></if></template>"#,
+                ),
+                (
+                    "inner-lazy/inner-lazy.html",
+                    r#"<template shadowrootmode="open"><button aria-label="{{shared.lazy}}">{{lazyOnly.text}}</button></template>"#,
+                ),
+            ],
+        },
     ]
 }
