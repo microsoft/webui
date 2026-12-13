@@ -158,10 +158,12 @@ void webui_free(char *string_ptr);
 Free a string returned by a WebUI protocol operation such as
 `webui_protocol_render_partial`. Passing `NULL` is a safe no-op.
 
-Never pass an opaque handle to `webui_free`: release a document from
-`webui_handler_render` with `webui_render_free`, and streaming
-steps and sessions with their own destroy functions. C converts these `void *`
-handles to `char *` silently, so the compiler will not catch the mistake.
+Never pass an opaque handle or borrowed buffer to `webui_free`: release a
+document from `webui_handler_render` with `webui_render_free`, and a streaming
+session with `webui_streaming_session_destroy` (borrowed pointers in
+`webui_streaming_step_view_t` and from `webui_streaming_session_update` are
+owned by the session and must not be freed). C converts these `void *` handles
+to `char *` silently, so the compiler will not catch the mistake.
 
 ### webui_last_error
 

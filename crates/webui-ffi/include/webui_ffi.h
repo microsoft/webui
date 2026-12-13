@@ -349,8 +349,10 @@ char *webui_protocol_render_component_templates(const webui_protocol_t *protocol
  *
  * Only strings belong here. Opaque handles have their own release
  * functions: a document from [`webui_handler_render`] is released
- * with [`webui_render_free`], and streaming steps and sessions with
- * [`webui_streaming_step_destroy`] and [`webui_streaming_session_destroy`].
+ * with [`webui_render_free`], and a streaming session with
+ * [`webui_streaming_session_destroy`]. Borrowed pointers in
+ * [`webui_streaming_step_view_t`] and from [`webui_streaming_session_update`]
+ * are owned by the session and must not be freed.
  *
  * # Safety
  *
