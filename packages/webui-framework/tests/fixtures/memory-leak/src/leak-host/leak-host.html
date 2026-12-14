@@ -1,0 +1,36 @@
+<template shadowrootmode="open">
+  <ul class="rows">
+    <for each="row in rows">
+      <li class="row" key="{{row.id}}" data-id="{{row.id}}">
+        <span class="row-label">{{row.label}}</span>
+        <if condition="row.flag">
+          <em class="row-flag">{{row.tag}}</em>
+        </if>
+        <button class="row-btn" @click="{onRowClick(row)}">Row</button>
+      </li>
+    </for>
+  </ul>
+  <section class="branches">
+    <if condition="branchA">
+      <div class="branch-a">
+        <span class="branch-label">{{branchLabel}}</span>
+        <button class="branch-btn" @click="{onBranchClick()}">A</button>
+        <leak-item title="{{branchLabel}}"></leak-item>
+      </div>
+    </if>
+    <if condition="branchB">
+      <div class="branch-b">
+        <span class="branch-label">{{branchLabel}}</span>
+        <button class="branch-btn" @click="{onBranchClick()}">B</button>
+        <leak-item title="{{branchLabel}}"></leak-item>
+      </div>
+    </if>
+  </section>
+  <section class="ref-section">
+    <if condition="showRefPanel">
+      <div class="ref-panel" w-ref="{panelEl}">
+        <input class="ref-input" w-ref="{panelInputEl}" value="{{branchLabel}}" />
+      </div>
+    </if>
+  </section>
+</template>

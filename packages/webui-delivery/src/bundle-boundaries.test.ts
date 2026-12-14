@@ -5,7 +5,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { build } from 'esbuild';
 
@@ -567,6 +567,212 @@ test('pure-ESM strategy opt-ins preserve Light Link readiness, Style catalog reg
     ] as const) {
       if (desc) Object.defineProperty(globalThis, name, desc);
       else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+});
+
+interface EsmDepthCeiling {
+  /** Maximum browser waterfall waves (1 = zero extra static import hops). */
+  readonly maxWaterfallDepth: number;
+  /** Maximum longest static import chain length from the entrypoint. */
+  readonly maxChainDepth: number;
+  /** Optional cap on total statically reachable ESM modules for lean entrypoints. */
+  readonly maxModules?: number;
+}
+
+interface EsmImportGraphMetrics {
+  readonly entrypoint: string;
+  readonly staticModules: number;
+  readonly waterfallDepth: number;
+  readonly maxChainDepth: number;
+  readonly hasCycle: boolean;
+  readonly longestChain: readonly string[];
+}
+
+const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
+  // Zero-hop / ultra-lean startup entrypoints
+  '@microsoft/webui-framework/island-delegation.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
+  '@microsoft/webui-framework/features.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
+  '@microsoft/webui-framework/interaction-hydration.js': { maxWaterfallDepth: 2, maxChainDepth: 2, maxModules: 2 },
+  '@microsoft/webui-framework/templates.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 9 },
+  '@microsoft/webui-framework/runtime.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 12 },
+  '@microsoft/webui-framework/render-completion.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 4 },
+  '@microsoft/webui-framework/lazy-hydration.js': { maxWaterfallDepth: 4, maxChainDepth: 4, maxModules: 5 },
+  '@microsoft/webui-framework/template-cache.js': { maxWaterfallDepth: 4, maxChainDepth: 4, maxModules: 10 },
+  // Core element, static host, lazy, form, virtual, and streaming entrypoints
+  '@microsoft/webui-framework': { maxWaterfallDepth: 4, maxChainDepth: 6 },
+  '@microsoft/webui-framework/static-hosts.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
+  '@microsoft/webui-framework/lazy.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
+  '@microsoft/webui-framework/virtual/fixed.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
+  '@microsoft/webui-framework/virtual/measured.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
+  '@microsoft/webui-framework/virtual/grid.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
+  '@microsoft/webui-framework/virtual/rail.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
+  '@microsoft/webui-framework/form.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
+  '@microsoft/webui-framework/streaming.js': { maxWaterfallDepth: 5, maxChainDepth: 8 },
+  '@microsoft/webui-framework/component-asset-runtime.js': { maxWaterfallDepth: 5, maxChainDepth: 5 },
+  '@microsoft/webui-framework/component-asset.js': { maxWaterfallDepth: 6, maxChainDepth: 6 },
+  // Pure-ESM style strategy subpaths
+  '@microsoft/webui-framework/styles/link.js': { maxWaterfallDepth: 4, maxChainDepth: 7 },
+  '@microsoft/webui-framework/styles/module.js': { maxWaterfallDepth: 5, maxChainDepth: 7 },
+  '@microsoft/webui-framework/styles/light-link.js': { maxWaterfallDepth: 6, maxChainDepth: 7 },
+  '@microsoft/webui-framework/styles/style.js': { maxWaterfallDepth: 6, maxChainDepth: 7 },
+  // Delivery entrypoints
+  '@microsoft/webui-delivery/resources.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 7 },
+  '@microsoft/webui-delivery/router.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
+};
+
+async function measureStaticEsmImportGraph(specifier: string): Promise<EsmImportGraphMetrics> {
+  const result = await build({
+    absWorkingDir: root,
+    stdin: {
+      contents: `import * as entry from '${specifier}'; globalThis.__webuiEsmProbe = entry;`,
+      sourcefile: 'esm-depth-probe.js',
+      resolveDir: consumerRoot,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    metafile: true,
+    platform: 'browser',
+    target: 'es2022',
+    supported: { 'import-attributes': true },
+    define: { __WEBUI_DEV__: 'false' },
+    logLevel: 'silent',
+  });
+  const inputs = result.metafile.inputs;
+  const probeKey = Object.keys(inputs).find(key => key.replaceAll('\\', '/').endsWith('/esm-depth-probe.js') || key === 'esm-depth-probe.js');
+  assert.ok(probeKey, `probe input missing for ${specifier}`);
+  const rootEdge = inputs[probeKey].imports.find(edge => !edge.external && edge.kind !== 'dynamic-import');
+  assert.ok(rootEdge && inputs[rootEdge.path], `could not resolve static entrypoint for ${specifier}`);
+  const entrypoint = rootEdge.path;
+
+  // 1. Iterative BFS over static ESM edges computes exact unbundled fetch-wave
+  //    depth (shortest-path distance from entrypoint) and the reachable subgraph.
+  const dist = new Map<string, number>([[entrypoint, 1]]);
+  const adj = new Map<string, string[]>();
+  const inDegree = new Map<string, number>([[entrypoint, 0]]);
+  const bfsQueue = [entrypoint];
+  let waterfallDepth = 1;
+
+  for (let head = 0; head < bfsQueue.length; head++) {
+    const node = bfsQueue[head];
+    const depth = dist.get(node)!;
+    if (depth > waterfallDepth) waterfallDepth = depth;
+    const seenTargets = new Set<string>();
+    const neighbors: string[] = [];
+    for (const edge of inputs[node]?.imports ?? []) {
+      if (edge.external || edge.kind === 'dynamic-import' || !inputs[edge.path]) continue;
+      if (seenTargets.has(edge.path)) continue;
+      seenTargets.add(edge.path);
+      neighbors.push(edge.path);
+      if (!dist.has(edge.path)) {
+        dist.set(edge.path, depth + 1);
+        inDegree.set(edge.path, 0);
+        bfsQueue.push(edge.path);
+      }
+      inDegree.set(edge.path, (inDegree.get(edge.path) ?? 0) + 1);
+    }
+    adj.set(node, neighbors);
+  }
+
+  // 2. Iterative Kahn topological sort verifies acyclicity and computes the
+  //    exact longest static import chain in O(V + E).
+  const topoQueue: string[] = [];
+  for (const [node, deg] of inDegree) {
+    if (deg === 0) topoQueue.push(node);
+  }
+  const longest = new Map<string, number>([[entrypoint, 1]]);
+  const parent = new Map<string, string | null>([[entrypoint, null]]);
+  let visited = 0;
+  let maxChainDepth = 1;
+  let maxChainTail = entrypoint;
+
+  for (let head = 0; head < topoQueue.length; head++) {
+    const node = topoQueue[head];
+    visited += 1;
+    const nodeLen = longest.get(node) ?? 1;
+    if (nodeLen > maxChainDepth) {
+      maxChainDepth = nodeLen;
+      maxChainTail = node;
+    }
+    for (const next of adj.get(node) ?? []) {
+      const candidate = nodeLen + 1;
+      if (candidate > (longest.get(next) ?? 0)) {
+        longest.set(next, candidate);
+        parent.set(next, node);
+      }
+      const remaining = inDegree.get(next)! - 1;
+      inDegree.set(next, remaining);
+      if (remaining === 0) topoQueue.push(next);
+    }
+  }
+
+  const hasCycle = visited !== dist.size;
+  const longestChain: string[] = [];
+  if (!hasCycle) {
+    for (let cursor: string | null | undefined = maxChainTail; cursor; cursor = parent.get(cursor)) {
+      longestChain.push(cursor.replaceAll('\\', '/'));
+    }
+    longestChain.reverse();
+  }
+
+  return {
+    entrypoint: entrypoint.replaceAll('\\', '/'),
+    staticModules: dist.size,
+    waterfallDepth,
+    maxChainDepth,
+    hasCycle,
+    longestChain,
+  };
+}
+
+function exportedSpecifiers(packageDir: string, packageName: string): string[] {
+  const pkg = JSON.parse(readFileSync(resolve(root, 'packages', packageDir, 'package.json'), 'utf8')) as {
+    exports?: Record<string, unknown>;
+  };
+  return Object.keys(pkg.exports ?? {}).map(subpath =>
+    subpath === '.' ? packageName : `${packageName}/${subpath.replace(/^\.\//, '')}`,
+  );
+}
+
+test('unbundled ESM public entrypoints enforce static import-depth ceilings and remain acyclic', async () => {
+  const allExports = [
+    ...exportedSpecifiers('webui-framework', '@microsoft/webui-framework'),
+    ...exportedSpecifiers('webui-delivery', '@microsoft/webui-delivery'),
+  ].sort();
+  const coveredExports = Object.keys(esmImportDepthCeilings).sort();
+  assert.deepEqual(
+    coveredExports,
+    allExports,
+    'every public package export must declare an unbundled ESM import-depth ceiling',
+  );
+
+  const measured = await Promise.all(
+    allExports.map(async specifier => [specifier, await measureStaticEsmImportGraph(specifier)] as const),
+  );
+
+  for (const [specifier, metrics] of measured) {
+    const ceiling = esmImportDepthCeilings[specifier];
+    const chainSummary = metrics.longestChain.map(p => p.split('/dist/').pop() ?? p).join(' -> ');
+    assert.equal(
+      metrics.hasCycle,
+      false,
+      `${specifier} must not introduce circular static ESM imports`,
+    );
+    assert.ok(
+      metrics.waterfallDepth <= ceiling.maxWaterfallDepth,
+      `${specifier} unbundled waterfall depth ${metrics.waterfallDepth} exceeds ceiling ${ceiling.maxWaterfallDepth} (${metrics.staticModules} static modules; longest chain: ${chainSummary})`,
+    );
+    assert.ok(
+      metrics.maxChainDepth <= ceiling.maxChainDepth,
+      `${specifier} longest static ESM import chain ${metrics.maxChainDepth} exceeds ceiling ${ceiling.maxChainDepth} (${chainSummary})`,
+    );
+    if (ceiling.maxModules !== undefined) {
+      assert.ok(
+        metrics.staticModules <= ceiling.maxModules,
+        `${specifier} pulls ${metrics.staticModules} static ESM modules, exceeding lean ceiling ${ceiling.maxModules}`,
+      );
     }
   }
 });
