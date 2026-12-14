@@ -499,11 +499,128 @@ pub fn is_raw_text_element(tag_name: &str) -> bool {
     )
 }
 
+#[inline]
+const fn is_tag_name_delimiter(byte: u8) -> bool {
+    matches!(byte, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
+#[inline]
+fn matches_script_tag(bytes: &[u8], name_start: usize) -> Option<usize> {
+    let name_end = name_start + 6;
+    if name_end < bytes.len()
+        && bytes[name_start..name_end].eq_ignore_ascii_case(b"script")
+        && is_tag_name_delimiter(bytes[name_end])
+    {
+        Some(name_end)
+    } else {
+        None
+    }
+}
+
+/// Consume trailing `-` bytes in HTML5 script escaped / double-escaped
+/// dash-dash states (`--...`). Returns `(next_cursor, exited_to_normal)`.
+#[inline]
+fn finish_escaped_dashes(bytes: &[u8], mut cursor: usize) -> (usize, bool) {
+    while cursor < bytes.len() && bytes[cursor] == b'-' {
+        cursor += 1;
+    }
+    if cursor < bytes.len() && bytes[cursor] == b'>' {
+        (cursor + 1, true)
+    } else {
+        (cursor, false)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptScanState {
+    Normal,
+    Escaped,
+    DoubleEscaped,
+}
+
+#[inline]
+fn step_script_escaped(
+    bytes: &[u8],
+    pos: usize,
+    state: &mut ScriptScanState,
+) -> (usize, Option<usize>) {
+    if bytes[pos] == b'-' {
+        if pos + 1 < bytes.len() && bytes[pos + 1] == b'-' {
+            let (next, exited) = finish_escaped_dashes(bytes, pos + 2);
+            if exited {
+                *state = ScriptScanState::Normal;
+            }
+            return (next, None);
+        }
+        return (pos + 1, None);
+    }
+    if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' {
+        if let Some(name_end) = matches_script_tag(bytes, pos + 2) {
+            if *state == ScriptScanState::Escaped {
+                let end = find_tag_close(bytes, name_end).map_or(bytes.len(), |gt| gt + 1);
+                return (end, Some(end));
+            }
+            *state = ScriptScanState::Escaped;
+            return (name_end + 1, None);
+        }
+    } else if *state == ScriptScanState::Escaped {
+        if let Some(name_end) = matches_script_tag(bytes, pos + 1) {
+            *state = ScriptScanState::DoubleEscaped;
+            return (name_end + 1, None);
+        }
+    }
+    (pos + 1, None)
+}
+
+/// HTML5 script data tokenizer (WHATWG §13.2.5.6–13.2.5.31) supporting
+/// `<!--` escaped and `<script>` double-escaped states without regex or
+/// recursion.
+fn find_script_close(bytes: &[u8], content_start: usize) -> usize {
+    let mut state = ScriptScanState::Normal;
+    let mut cursor = content_start;
+
+    while cursor < bytes.len() {
+        if state == ScriptScanState::Normal {
+            let Some(rel) = memchr::memchr(b'<', &bytes[cursor..]) else {
+                break;
+            };
+            let pos = cursor + rel;
+            if bytes[pos..].starts_with(b"<!--") {
+                let (next, exited) = finish_escaped_dashes(bytes, pos + 4);
+                cursor = next;
+                if !exited {
+                    state = ScriptScanState::Escaped;
+                }
+                continue;
+            }
+            if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' {
+                if let Some(name_end) = matches_script_tag(bytes, pos + 2) {
+                    return find_tag_close(bytes, name_end).map_or(bytes.len(), |gt| gt + 1);
+                }
+            }
+            cursor = pos + 1;
+        } else {
+            let Some(rel) = memchr::memchr2(b'<', b'-', &bytes[cursor..]) else {
+                break;
+            };
+            let (next, closed) = step_script_escaped(bytes, cursor + rel, &mut state);
+            if let Some(end) = closed {
+                return end;
+            }
+            cursor = next;
+        }
+    }
+    bytes.len()
+}
+
 /// Find the byte index immediately after the matching closing tag of a
 /// raw-text / RCDATA / opaque element. `plaintext` consumes to EOF.
 #[inline]
 #[must_use]
 pub fn find_raw_text_close(bytes: &[u8], content_start: usize, tag_name: &str) -> usize {
+    if tag_name.eq_ignore_ascii_case("script") {
+        return find_script_close(bytes, content_start);
+    }
     if tag_name.eq_ignore_ascii_case("plaintext") {
         return bytes.len();
     }
@@ -519,10 +636,7 @@ pub fn find_raw_text_close(bytes: &[u8], content_start: usize, tag_name: &str) -
         if name_end < bytes.len()
             && bytes[pos + 1] == b'/'
             && bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
-            && matches!(
-                bytes[name_end],
-                b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0C
-            )
+            && is_tag_name_delimiter(bytes[name_end])
         {
             if let Some(gt) = find_tag_close(bytes, name_end) {
                 return gt + 1;
@@ -592,6 +706,56 @@ mod tests {
 
         let comment = "<!-- a -- b -->tail";
         assert_eq!(&comment[find_comment_end(comment.as_bytes(), 4)..], "tail");
+    }
+
+    #[test]
+    fn finds_script_close_across_html5_escaped_and_double_escaped_states() {
+        // Double-escaped `</script>` returns to escaped state without closing.
+        let double_escaped =
+            r#"<script><!-- <script>var x = 1;</script><link rel="preload"> --> </script>after"#;
+        let tag = parse_html_tag(double_escaped, 0).unwrap();
+        let end = find_raw_text_close(double_escaped.as_bytes(), tag.end, tag.name);
+        assert_eq!(&double_escaped[end..], "after");
+
+        // No space between `<!--` and `<script>` still enters double-escaped state.
+        let compact = r#"<script><!--<SCRIPT type="x"></script>still-in-script--></script>tail"#;
+        let tag = parse_html_tag(compact, 0).unwrap();
+        let end = find_raw_text_close(compact.as_bytes(), tag.end, tag.name);
+        assert_eq!(&compact[end..], "tail");
+
+        // `-->` exits directly from double-escaped to normal so the next `</script>` closes.
+        let exit_dash = r#"<script><!-- <script> --> </script>outside"#;
+        let tag = parse_html_tag(exit_dash, 0).unwrap();
+        let end = find_raw_text_close(exit_dash.as_bytes(), tag.end, tag.name);
+        assert_eq!(&exit_dash[end..], "outside");
+
+        // `<!-->` and `<!--->` stay in normal state, so `<script>` does not double-escape.
+        for abrupt in [
+            r#"<script><!--> <script> </script>outside"#,
+            r#"<script><!---> <script> </script>outside"#,
+        ] {
+            let tag = parse_html_tag(abrupt, 0).unwrap();
+            let end = find_raw_text_close(abrupt.as_bytes(), tag.end, tag.name);
+            assert_eq!(&abrupt[end..], "outside", "case: {abrupt}");
+        }
+
+        // Second `</script>` closes even without `-->` (first exits double-escaped to escaped).
+        let no_comment_close = r#"<script><!-- <script> </script> still-script </script>after"#;
+        let tag = parse_html_tag(no_comment_close, 0).unwrap();
+        let end = find_raw_text_close(no_comment_close.as_bytes(), tag.end, tag.name);
+        assert_eq!(&no_comment_close[end..], "after");
+
+        // `</script>` directly in escaped state (without inner `<script>`) closes the element.
+        let escaped_close = r#"<script><!-- </script>after"#;
+        let tag = parse_html_tag(escaped_close, 0).unwrap();
+        let end = find_raw_text_close(escaped_close.as_bytes(), tag.end, tag.name);
+        assert_eq!(&escaped_close[end..], "after");
+
+        // Double-escaped is a state, not a depth counter: nested `<script>` exits on first `</script>`.
+        let nested_once = r#"<script><!-- <script><script></script></script>after"#;
+        let tag = parse_html_tag(nested_once, 0).unwrap();
+        let end = find_raw_text_close(nested_once.as_bytes(), tag.end, tag.name);
+        assert_eq!(&nested_once[end..], "after");
     }
 
     #[test]

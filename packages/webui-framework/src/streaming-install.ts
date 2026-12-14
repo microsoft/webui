@@ -26,13 +26,13 @@ function watchNonDpuPatches(): void {
   let obs: MutationObserver | null = null;
   let onBody = false;
   let active = true;
+  const sel = 'template[for^="wb"]';
   const off = (): void => { obs?.disconnect(); obs = null; };
   const stop = (): void => { active = false; off(); };
-  const observe = (t: Node): void => {
+  const watch = (n: Node): void => {
     (obs ??= new MutationObserver(check)).disconnect();
-    obs.observe(t, { childList: true });
+    obs.observe(n, { childList: true });
   };
-  const sel = 'template[for^="wb"]';
   const check = (recs?: MutationRecord[]): void => {
     const b = document.body;
     if (!b || !active) return;
@@ -42,21 +42,21 @@ function watchNonDpuPatches(): void {
         for (const n of r.addedNodes) if ((n as Element).matches?.(sel)) hit = true;
       }
     } else if ((onBody = true), !(hit = !!b.querySelector(sel))) {
-      observe(b);
+      watch(b);
     }
     if (!hit) return;
     off();
     if (!configureDpuFallback([stop], true)) return;
     void import('./streaming-dpu-fallback.js').then(
-      (m) => active && installed && configureDpuFallback(
+      (m) => active && configureDpuFallback(
         m.installDpuFallback(setImportMapJson, (d) => configureDpuFallback([d], true)),
         false,
       ),
-      (e) => active && installed && failStreamingCoordinator(e),
+      (e) => active && failStreamingCoordinator(e),
     );
   };
   check();
-  if (!onBody && document.documentElement) observe(document.documentElement);
+  if (!onBody && document.documentElement) watch(document.documentElement);
   if (obs) configureDpuFallback([stop, check]);
 }
 

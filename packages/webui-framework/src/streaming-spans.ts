@@ -26,8 +26,7 @@ type OpenSpan = [
 ];
 
 const openSpans = new Map<number, OpenSpan>();
-const hostScratch: Element[] = [];
-const idScratch: number[] = [];
+const scratch: Array<[Element, number]> = [];
 let nextExpectedSpanInstanceId = 0;
 
 function spanIdOf(element: Element): number {
@@ -52,13 +51,12 @@ function registerEnclosingSpans(
       if (t === 1) {
         const id = spanIdOf(current as Element);
         if (id !== NOT_A_SPAN_HOST) {
-          if (hostScratch.length >= MAX_SPAN_NESTING) return `span nesting exceeds ${MAX_SPAN_NESTING}`;
+          if (scratch.length >= MAX_SPAN_NESTING) return `span nesting exceeds ${MAX_SPAN_NESTING}`;
           if (id === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
-          if (!hostScratch.length && id !== enclosingSpanInstanceId) {
+          if (!scratch.length && id !== enclosingSpanInstanceId) {
             return `enclosing span ${enclosingSpanInstanceId} mismatch (${id})`;
           }
-          hostScratch.push(current as Element);
-          idScratch.push(id);
+          scratch.push([current as Element, id]);
         }
       }
       current = t === 11
@@ -66,13 +64,12 @@ function registerEnclosingSpans(
         : (current as Element).assignedSlot || current.parentNode;
     }
 
-    if (!hostScratch.length) return `missing enclosing span ${enclosingSpanInstanceId}`;
+    if (!scratch.length) return `missing enclosing span ${enclosingSpanInstanceId}`;
     if (current) return `span ancestor walk exceeds ${MAX_MARKER_SCAN_NODES}`;
 
-    for (let i = hostScratch.length - 1; i >= 0; i--) {
-      const id = idScratch[i];
-      const host = hostScratch[i];
-      const parentId = idScratch[i + 1];
+    for (let i = scratch.length - 1; i >= 0; i--) {
+      const [host, id] = scratch[i];
+      const parentId = scratch[i + 1]?.[1];
       const existing = openSpans.get(id);
       if (existing) {
         if (existing[0] !== host || existing[2] !== parentId) return `span ${id} ancestry mismatch`;
@@ -89,9 +86,9 @@ function registerEnclosingSpans(
       if (parent) parent[3]++;
       nextExpectedSpanInstanceId++;
     }
-    return [String(enclosingSpanInstanceId), hostScratch[0]];
+    return [String(enclosingSpanInstanceId), scratch[0][0]];
   } finally {
-    hostScratch.length = idScratch.length = 0;
+    scratch.length = 0;
   }
 }
 
@@ -108,7 +105,6 @@ function prepareSpanCompletion(
   range: HydrationRange,
 ): string | null {
   const [start, end] = range;
-  if (!start || !end) return `span ${id} completion is markerless`;
 
   let host: Element | undefined;
   for (let hops = 0, node = start.nextSibling; node && node !== end; node = node.nextSibling) {
@@ -129,9 +125,8 @@ function prepareSpanCompletion(
   if (!span) {
     const res = registerEnclosingSpans(host, id);
     if (typeof res === 'string') return res;
-    span = openSpans.get(id);
+    span = openSpans.get(id)!;
   }
-  if (!span) return `span ${id} is not open`;
   if (span[3]) return `span ${id} has open children`;
   return span[0] === host && span[1] === start && host.parentNode === start.parentNode
     ? null
@@ -154,7 +149,7 @@ function abandonOpenSpans(): void {
     safeRemove(span[1]);
   }
   openSpans.clear();
-  hostScratch.length = idScratch.length = nextExpectedSpanInstanceId = 0;
+  nextExpectedSpanInstanceId = 0;
 }
 
 /**

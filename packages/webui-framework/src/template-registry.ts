@@ -143,9 +143,14 @@ function acceptTemplateData(
     else queueCatalogStyles(componentStyles);
   }
   const registry = (window.__webui ??= {}).templates ??= {};
-  for (const tag of names) registry[tag] = templates[tag];
+  for (let i = 0; i < names.length; i++) {
+    const tag = names[i];
+    registry[tag] = templates[tag];
+  }
   if (templateRuntimeReady) {
-    for (const tag of names) completeTemplateDefinition(tag);
+    for (let i = 0; i < names.length; i++) {
+      completeTemplateDefinition(names[i]);
+    }
   }
   return names;
 }
@@ -154,7 +159,8 @@ let registryInstalled = false;
 
 /** Install this realm's renderer resource bridge once. Pure API imports do not install it. */
 export function installTemplateRegistry(): void {
-  if (registryInstalled || typeof window > 'u' || !window.addEventListener) return;
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function' ||
+      registryInstalled) return;
   registryInstalled = true;
   if (window.__webui?.componentStyles) registerStyles(window.__webui.componentStyles);
   onTemplatesRegistered((detail) => {
@@ -291,16 +297,21 @@ function prepareTemplateData(
   templates: Record<string, TemplateMeta>,
 ): string[] {
   const names = Object.keys(templates);
-  for (const name of names) normalizeTemplate(name, templates[name]);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    normalizeTemplate(name, templates[name]);
+  }
   return names;
 }
 
 /**
  * Prepare compiled component asset metadata before publishing the asset's resources.
  */
-export const prepareAssetTemplateData: (
+export function prepareAssetTemplateData(
   templates: Record<string, TemplateMeta>,
-) => void = prepareTemplateData;
+): void {
+  prepareTemplateData(templates);
+}
 
 /**
  * Hold an authored definition until rendering starts and compiled metadata arrives.
@@ -331,7 +342,7 @@ export function hasPendingTemplateDefinition(tagName: string): boolean {
 }
 
 function loadWebUIDataBlock(): void {
-  if (webuiDataLoaded || window.__webui?.state !== undefined || typeof document > 'u') return;
+  if (webuiDataLoaded || window.__webui?.state !== undefined || typeof document === 'undefined') return;
   const el = document.getElementById(WEBUI_DATA_ID);
   const text = el?.textContent;
   let componentStyles: ComponentStyles | undefined;
@@ -408,6 +419,7 @@ function normalizeTemplate(name: string, meta: TemplateMeta): void {
   }
   if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
   registerTrustedTemplateBlock(meta);
-  if (meta.b) for (const b of meta.b) registerTrustedTemplateBlock(b);
+  const blocks = meta.b;
+  if (blocks) for (let i = 0; i < blocks.length; i++) registerTrustedTemplateBlock(blocks[i]);
   normalizedTemplates.add(meta);
 }

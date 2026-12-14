@@ -27,6 +27,11 @@ export const STREAMING_SPAN_HOST_ATTR = 'data-ws-span';
  */
 export const STREAMING_ENCLOSING_SPAN_ATTR = 'data-ws-enclosing';
 
+/** Throw a plain Error; shared cold helper across streaming modules. */
+export function throwStreamingError(message: string): never {
+  throw new Error(message);
+}
+
 /** Normalize an unknown exception for cold streaming diagnostics. */
 export function streamingErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -42,7 +47,7 @@ export const BOUNDARY_START_PREFIX = 'wb:';
 export const SPAN_START_PREFIX = 'ws:';
 
 /** The DOM span one committed boundary activates: `[start, end]`. */
-export type HydrationRange = readonly [start: Comment | null, end: Comment | null];
+export type HydrationRange = readonly [start: Comment, end: Comment];
 
 export type RangeResolution =
   | HydrationRange
@@ -54,10 +59,10 @@ export function resolveMarkerRange(
   instanceId: number,
   isSpan: boolean,
 ): RangeResolution {
-  const prefix = isSpan ? SPAN_START_PREFIX : BOUNDARY_START_PREFIX;
+  const tag = `${isSpan ? SPAN_START_PREFIX : BOUNDARY_START_PREFIX}${instanceId}`;
   const prev = scriptEl.previousSibling;
-  const end = prev?.nodeType === 8 && (prev as Comment).data === `/${prefix}${instanceId}` ? (prev as Comment) : null;
-  const start = findCommentBefore(end ?? scriptEl, `${prefix}${instanceId}`);
+  const end = prev?.nodeType === 8 && (prev as Comment).data === `/${tag}` ? (prev as Comment) : null;
+  const start = findCommentBefore(end ?? scriptEl, tag);
   if (end && start) return [start, end];
   return [`missing ${isSpan ? 'span' : 'boundary'} ${instanceId} ${end ? 'start' : 'end'}`, end ? false : start];
 }

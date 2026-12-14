@@ -1940,8 +1940,8 @@ describe('streaming coordinator pipeline', () => {
     const savedStyles = streamingHooks.styles;
     const previousBridge = styleCatalogContract.styleCatalogBridge;
     streamingHooks.styles = undefined;
-    styleCatalogContract.pendingCatalogStyles.delete(document);
-    styleCatalogContract.installStyleCatalogBridge(undefined as never, document);
+    if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
+    styleCatalogContract.installStyleCatalogBridge(undefined as never);
     try {
       for (const strategy of ['link', 'style', 'module'] as const) {
         applyBoundaryBootstrap({
@@ -1949,7 +1949,9 @@ describe('streaming coordinator pipeline', () => {
           componentStyles: { version: 1, strategy, resources: {}, closures: {} },
         });
       }
-      assert.equal(styleCatalogContract.pendingCatalogStyles.get(document)?.length ?? 0, 0);
+      const queuedEmpty = (styleCatalogContract.pendingCatalogStyles ?? [])
+        .filter((entry) => (entry[1] ?? document) === document);
+      assert.equal(queuedEmpty.length, 0);
 
       const nonEmpty = { version: 1, strategy: 'link', resources: { a: { kind: 'link', href: 'a.css' } }, closures: {} };
       const malformed = { version: 2, strategy: 'link', resources: {}, closures: {} };
@@ -1957,10 +1959,12 @@ describe('streaming coordinator pipeline', () => {
       for (const componentStyles of [nonEmpty, malformed, badStrategy]) {
         applyBoundaryBootstrap({ declarationId: 0, componentStyles: componentStyles as never });
       }
-      assert.equal(styleCatalogContract.pendingCatalogStyles.get(document)?.length, 3);
+      const queuedNonEmpty = (styleCatalogContract.pendingCatalogStyles ?? [])
+        .filter((entry) => (entry[1] ?? document) === document);
+      assert.equal(queuedNonEmpty.length, 3);
     } finally {
-      styleCatalogContract.pendingCatalogStyles.delete(document);
-      styleCatalogContract.installStyleCatalogBridge(previousBridge as never, document);
+      if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
+      styleCatalogContract.installStyleCatalogBridge(previousBridge as never);
       streamingHooks.styles = savedStyles;
     }
   });
@@ -1969,8 +1973,8 @@ describe('streaming coordinator pipeline', () => {
     const savedStyles = streamingHooks.styles;
     const previousBridge = styleCatalogContract.styleCatalogBridge;
     streamingHooks.styles = undefined;
-    styleCatalogContract.pendingCatalogStyles.delete(document);
-    styleCatalogContract.installStyleCatalogBridge(undefined as never, document);
+    if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
+    styleCatalogContract.installStyleCatalogBridge(undefined as never);
     const panel = element('late-link-card', { hook() {} });
     predefine('late-link-card');
     const nonEmptyCatalog = {
@@ -1995,9 +1999,11 @@ describe('streaming coordinator pipeline', () => {
       assert.equal(__getLifecycleStateForTests().completed, true);
       assert.equal(webuiGlobal().inventory, '01');
 
-      const queued = styleCatalogContract.pendingCatalogStyles.get(document);
-      assert.equal(queued?.length, 1, 'terminal must retain nonempty queued catalogs and filter empty deltas');
-      assert.deepEqual(queued?.[0], nonEmptyCatalog);
+      const queued = (styleCatalogContract.pendingCatalogStyles ?? [])
+        .filter((entry) => (entry[1] ?? document) === document)
+        .map((entry) => entry[0]);
+      assert.equal(queued.length, 1, 'terminal must retain nonempty queued catalogs and filter empty deltas');
+      assert.deepEqual(queued[0], nonEmptyCatalog);
 
       const registered: unknown[] = [];
       styleCatalogContract.installStyleCatalogBridge([
@@ -2009,12 +2015,12 @@ describe('streaming coordinator pipeline', () => {
           return v as never;
         },
         () => false,
-      ], document);
-      assert.equal(styleCatalogContract.pendingCatalogStyles.has(document), false);
+      ]);
+      assert.equal(styleCatalogContract.pendingCatalogStyles, undefined);
       assert.deepEqual(registered, [nonEmptyCatalog]);
     } finally {
-      styleCatalogContract.pendingCatalogStyles.delete(document);
-      styleCatalogContract.installStyleCatalogBridge(previousBridge as never, document);
+      if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
+      styleCatalogContract.installStyleCatalogBridge(previousBridge as never);
       streamingHooks.styles = savedStyles;
     }
   });

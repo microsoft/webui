@@ -20,16 +20,16 @@ function resolveInlineStyles(
   range?: HydrationRange,
 ): void {
   let pending = 0;
-  for (const id of Object.keys(resources)) {
+  for (const id in resources) {
     if (isPendingInline(resources[id])) pending++;
   }
   if (!pending) return;
 
-  const root = range?.[0]?.parentNode;
-  const end = range?.[1] ?? null;
+  const root = range?.[0].parentNode;
   if (root) {
+    const end = range[1];
     for (
-      let visited = 0, node: Node | null = range![0]!.nextSibling;
+      let visited = 0, node: Node | null = range[0].nextSibling;
       pending > 0 && node && node !== end;
       node = nextWithinRoot(node, root)
     ) {
@@ -50,11 +50,9 @@ function resolveInlineStyles(
   }
 
   if (pending > 0) {
-    fail(
-      `Missing inline component stylesheet in streaming checkpoint: ${
-        Object.keys(resources).filter((id) => isPendingInline(resources[id])).join(', ')
-      }`,
-    );
+    const missing: string[] = [];
+    for (const id in resources) if (isPendingInline(resources[id])) missing.push(id);
+    fail(`Missing inline component stylesheet in streaming checkpoint: ${missing.join(', ')}`);
   }
 }
 

@@ -730,3 +730,49 @@ fn deferred_resume_preserves_foreign_cdata_and_hoists_after_html_bogus_cdata() {
 
     assert!(session.advance().unwrap().done);
 }
+
+#[test]
+fn deferred_resume_preserves_double_escaped_script_and_hoists_following_links() {
+    let protocol = build_protocol(
+        &document(r#"<boundary name="s">{{{rawScript}}}</boundary>"#),
+        &[],
+        ParserOptions::default(),
+    );
+
+    let mut session = new_session(protocol, None);
+    let s0 = session.start(&test_json!({})).unwrap();
+    let b0 = s0.boundary.expect("script boundary");
+    let s1 = session.advance().unwrap();
+    assert!(!s1.done && s1.boundary.is_none());
+
+    let script_body = concat!(
+        r#"<script><!-- <script>var s = 1;</script>"#,
+        r#"<link rel="preload" as="script" href="/inside-double-escaped.js"> --> </script>"#,
+    );
+    let outside_link = r#"<link rel="preload" as="script" href="/outside-script.js">"#;
+    let payload = format!("{script_body}{outside_link}");
+
+    let patch = session
+        .resume(
+            b0.instance_id,
+            &test_json!({ "rawScript": payload }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let patch_html = utf8(&patch.bytes);
+    assert!(
+        patch_html.starts_with(&format!(r#"{outside_link}<template for="wb0">"#)),
+        "link after real </script> must hoist ahead of <template>: {patch_html}"
+    );
+    assert!(
+        patch_html.contains(script_body),
+        "double-escaped <script> body and its literal <link> must remain verbatim: {patch_html}"
+    );
+    assert!(
+        !patch_html
+            .starts_with(r#"<link rel="preload" as="script" href="/inside-double-escaped.js">"#),
+        "literal <link> inside double-escaped <script> must not be hoisted: {patch_html}"
+    );
+
+    assert!(session.advance().unwrap().done);
+}

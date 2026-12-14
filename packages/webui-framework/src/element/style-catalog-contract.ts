@@ -20,31 +20,20 @@ export type StyleCatalogBridge = readonly [
 ];
 
 export let styleCatalogBridge: StyleCatalogBridge | undefined;
+export let pendingCatalogStyles: Array<readonly [unknown, Document | undefined]> | undefined;
 
-export const pendingCatalogStyles = new WeakMap<Document, unknown[]>();
-
-export function installStyleCatalogBridge(
-  next: StyleCatalogBridge,
-  doc: Document | undefined = globalThis.document,
-): void {
+export function installStyleCatalogBridge(next: StyleCatalogBridge): void {
   if (styleCatalogBridge === next) return;
   styleCatalogBridge = next;
-  const queued = doc && pendingCatalogStyles.get(doc);
+  const queued = pendingCatalogStyles;
   if (!queued) return;
-  pendingCatalogStyles.delete(doc);
-  for (const item of queued) next[3](item, doc);
-}
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
+  pendingCatalogStyles = undefined;
+  for (let i = 0; i < queued.length; i++) next[3](queued[i][0], queued[i][1]);
 }
 
 export function queueCatalogStyles(
   value: unknown,
-  doc: Document | undefined = globalThis.document,
+  document: Document | undefined = globalThis.document,
 ): void {
-  if (!doc) return;
-  const list = pendingCatalogStyles.get(doc);
-  if (list) list.push(value);
-  else pendingCatalogStyles.set(doc, [value]);
+  (pendingCatalogStyles ??= []).push([value, document]);
 }

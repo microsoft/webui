@@ -99,6 +99,10 @@ export type ParseBoundaryEnvelopeResult =
   | { readonly ok: true; readonly envelope: BoundaryEnvelope }
   | { readonly ok: false; readonly reason: string };
 
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function parseBoundaryEnvelope(text: string): ParseBoundaryEnvelopeResult {
   try {
     const parsed: unknown = JSON.parse(text);

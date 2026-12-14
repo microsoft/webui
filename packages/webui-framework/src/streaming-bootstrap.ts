@@ -3,13 +3,14 @@
 
 import { registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
-import { isPlainObject, styleCatalogBridge } from './element/style-catalog-contract.js';
+import { styleCatalogBridge } from './element/style-catalog-contract.js';
 import { streamingHooks } from './streaming-hooks.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
-import type {
-  BoundaryBootstrap,
-  SpanCompletionPayload,
+import {
+  isPlainObject,
+  type BoundaryBootstrap,
+  type SpanCompletionPayload,
 } from './streaming-protocol.js';
 
 const SKIP_BOOTSTRAP_KEYS = new Set([

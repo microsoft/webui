@@ -614,4 +614,28 @@ mod tests {
         assert!(hoisted.is_empty());
         assert!(omitted.is_empty());
     }
+
+    #[test]
+    fn respects_html5_script_double_escaped_state_during_preload_hoisting() {
+        let html = concat!(
+            r#"<script><!-- <script>var a = 1;</script><link rel="preload" as="script" href="/inside-script.js"> --> </script>"#,
+            r#"<link rel="preload" as="script" href="/after-script.js">"#,
+            r#"<script><!-- <script> --> </script>"#,
+            r#"<link rel="preload" as="script" href="/after-dash-exit.js">"#,
+            r#"<script><!--> <script> </script>"#,
+            r#"<link rel="preload" as="script" href="/after-abrupt-comment.js">"#,
+        );
+        let mut hoisted = String::new();
+        let mut omitted = Vec::new();
+        extract_hoisted_links(html, None, &mut hoisted, &mut omitted);
+        assert_eq!(
+            hoisted,
+            concat!(
+                r#"<link rel="preload" as="script" href="/after-script.js">"#,
+                r#"<link rel="preload" as="script" href="/after-dash-exit.js">"#,
+                r#"<link rel="preload" as="script" href="/after-abrupt-comment.js">"#,
+            )
+        );
+        assert_eq!(omitted.len(), 3);
+    }
 }

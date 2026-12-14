@@ -20,6 +20,7 @@ import {
   STREAMING_ENCLOSING_SPAN_ATTR,
   streamingErrorMessage,
   tagOf,
+  throwStreamingError,
 } from './streaming-dom.js';
 import {
   ACTIVATION_ACTIVATED,
@@ -44,8 +45,8 @@ export const ELEMENT_ACTIVATED_FROM_PENDING = 13;
 export const ELEMENT_BARRIER_LIMIT_FAILURE = 14;
 /** A hook returned something outside the shared activation contract. */
 export const ELEMENT_INVALID_OUTCOME = 15;
-export const MAX_PENDING_UNDEFINED_ROOTS = 50_000;
-export const MAX_PENDING_BARRIER_ROOTS = 50_000;
+const MAX_PENDING_UNDEFINED_ROOTS = MAX_MARKER_SCAN_NODES;
+const MAX_PENDING_BARRIER_ROOTS = MAX_MARKER_SCAN_NODES;
 
 type BoundaryActivatable = Element & {
   // Typed as `number`, not `ActivationOutcome`: the hook may belong to a
@@ -130,7 +131,7 @@ export function configureStreamingFailureHandler(
 
 function fail(reason: string): void {
   if (failureHandler) failureHandler(reason);
-  else throw new Error(reason);
+  else throwStreamingError(reason);
 }
 
 function outcomeFailure(tag: string, outcome: number): string | null {
@@ -327,7 +328,7 @@ export function activateRootsBetween(
   bypass?: SpanBypass,
 ): void {
   const root = startMarker.parentNode;
-  if (!root) throw new Error('detached boundary start marker');
+  if (!root) throwStreamingError('detached boundary start marker');
   const failure = activateDeferredTree(
     startMarker.nextSibling,
     root,
@@ -335,11 +336,10 @@ export function activateRootsBetween(
     state,
     updates,
     bypass,
-    updates !== undefined,
   );
   if (!failure) return;
   abandonDeferredRange(startMarker, endMarker);
-  throw new Error(failure);
+  throwStreamingError(failure);
 }
 
 /**
@@ -348,16 +348,15 @@ export function activateRootsBetween(
  * `root` bounds traversal. `end` is the exclusive marker for a boundary walk
  * and `null` when walking a retained element subtree.
  */
-export function activateDeferredTree(
+function activateDeferredTree(
   first: Node | null,
   root: Node,
   end: Node | null,
   state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
   bypass?: SpanBypass,
-  countRetention = false,
 ): string | null {
-  const count = countRetention && updates !== undefined;
+  const count = !!end && !!updates;
   let node = first;
   let resumeAfterDeferred: Node | null = null;
   let skipping = false;

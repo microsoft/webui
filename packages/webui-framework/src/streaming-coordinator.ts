@@ -37,8 +37,10 @@ import {
   removeBoundaryScaffolding,
   resolveMarkerRange,
   streamingErrorMessage,
+  throwStreamingError,
 } from './streaming-dom.js';
 import {
+  isPlainObject,
   parseBoundaryEnvelope,
   RECORD_KIND_FINAL_CHECKPOINT,
   RECORD_KIND_SPAN_COMPLETION,
@@ -56,7 +58,7 @@ import {
   resolveRangeState,
 } from './streaming-record-state.js';
 import { streamingHooks } from './streaming-hooks.js';
-import { isPlainObject, pendingCatalogStyles } from './element/style-catalog-contract.js';
+import { pendingCatalogStyles } from './element/style-catalog-contract.js';
 
 const MAX_BOUNDARY_OCCURRENCES = 512;
 const MAX_QUEUED_RECORDS = 512;
@@ -261,9 +263,7 @@ function fail(reason: string): void {
   streamingHooks.spans?.[3]();
   clearUpdatableBoundaries();
   clearRangeState();
-  if (typeof window < 'u') {
-    delete (window as { __webui?: { virtualSeeds?: unknown } }).__webui?.virtualSeeds;
-  }
+  delete (window as { __webui?: { virtualSeeds?: unknown } }).__webui?.virtualSeeds;
   settlePendingTerminal(false);
   while (queueHead < queue.length) discardRejectedBoundary(queue[queueHead++]);
   for (const el of replay) discardRejectedBoundary(el);
@@ -331,7 +331,7 @@ function processSentinel(sentinel: Element): boolean {
       }
       for (const root of boundary[0]) {
         const err = applyStateUpdate(root, payload as Record<string, unknown>);
-        if (err) throw new Error(err);
+        if (err) throwStreamingError(err);
       }
       notifyCommit(`${BOUNDARY_MARK_PREFIX}${target}${UPDATE_MARK_SUFFIX}`, sequence, 'update');
     } catch (error) {
@@ -360,14 +360,16 @@ function processSentinel(sentinel: Element): boolean {
   const range = resolveMarkerRange(scriptEl, target, isSpan);
   if (typeof range[0] === 'string') {
     const [reason, truncatedStart] = range as readonly [string, Comment | null | false];
-    if (truncatedStart === false) return failBoundary(sentinel, reason);
-    if (truncatedStart) abandonDeferredRange(truncatedStart, scriptEl);
-    removeBoundaryScaffolding(sentinel, scriptEl, truncatedStart);
+    if (truncatedStart === false) discardRejectedBoundary(sentinel);
+    else {
+      if (truncatedStart) abandonDeferredRange(truncatedStart, scriptEl);
+      removeBoundaryScaffolding(sentinel, scriptEl, truncatedStart);
+    }
     fail(reason);
     return true;
   }
 
-  const [rangeStart, rangeEnd] = range as readonly [Comment | null, Comment | null];
+  const [rangeStart, rangeEnd] = range as readonly [Comment, Comment];
   nextExpectedRecordSequence++;
   if (!isSpan) committedBoundaries[word] |= bit;
   const updatable = kind === RECORD_KIND_UPDATABLE_CHECKPOINT;
@@ -380,29 +382,27 @@ function processSentinel(sentinel: Element): boolean {
     let bypass: SpanBypass | undefined;
     let boundary: UpdatableBoundary | undefined;
     if (isSpan) {
-      const invalid = spans ? spans[1](target, range as readonly [Comment | null, Comment | null]) : noSpans;
-      if (invalid) throw new Error(invalid);
+      const invalid = spans ? spans[1](target, range as readonly [Comment, Comment]) : noSpans;
+      if (invalid) throwStreamingError(invalid);
     } else {
       const enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
-      if (enclosing !== undefined && rangeStart?.parentNode) {
+      if (enclosing !== undefined && rangeStart.parentNode) {
         const res = spans ? spans[0](rangeStart.parentNode, enclosing) : noSpans;
-        if (typeof res === 'string') throw new Error(res);
+        if (typeof res === 'string') throwStreamingError(res);
         bypass = res;
       }
       if (updatable) boundary = [[], true, 0, 0];
     }
-    applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range as readonly [Comment | null, Comment | null]);
-    if (rangeStart && rangeEnd) {
-      activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
-    }
+    applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range as readonly [Comment, Comment]);
+    activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
     if (isSpan) {
       spans![2](target);
     } else if (boundary) {
       if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
-        throw new Error(`updatable boundaries exceed ${MAX_UPDATABLE_BOUNDARIES}`);
+        throwStreamingError(`updatable boundaries exceed ${MAX_UPDATABLE_BOUNDARIES}`);
       }
       if (retainedUpdateRoots + boundary[2] > MAX_RETAINED_UPDATE_ROOTS) {
-        throw new Error(`retained roots exceed ${MAX_RETAINED_UPDATE_ROOTS}`);
+        throwStreamingError(`retained roots exceed ${MAX_RETAINED_UPDATE_ROOTS}`);
       }
       retainedUpdateRoots += boundary[2];
       updatableBoundaries.set(target, boundary);
@@ -513,7 +513,7 @@ export function resetStreamingCoordinatorStateForTests(): void {
   settlePendingTerminal(false);
   clearUpdatableBoundaries();
   clearRangeState();
-  if (typeof document !== 'undefined') pendingCatalogStyles.delete(document);
+  if (pendingCatalogStyles) pendingCatalogStyles.length = 0;
   coordinatorGeneration++;
   clearDpuFallback();
   committedBoundaries.fill(0);

@@ -1,10 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { isPlainObject as isObj } from './element/style-catalog-contract.js';
-import type {
-  BoundaryBootstrap,
-  SpanCompletionPayload,
+import { throwStreamingError as bad } from './streaming-dom.js';
+import {
+  isPlainObject as isObj,
+  type BoundaryBootstrap,
+  type SpanCompletionPayload,
 } from './streaming-protocol.js';
 
 type RangePayload = BoundaryBootstrap | SpanCompletionPayload;
@@ -16,10 +17,6 @@ let lastRangeState: StreamedState;
 function cloneState(s: Record<string, unknown>): Record<string, unknown> {
   for (const k in s) if (Object.hasOwn(s, k) && s[k] && typeof s[k] === 'object') return structuredClone(s);
   return { ...s };
-}
-
-function bad(msg: string): never {
-  throw new Error(msg);
 }
 
 /**
@@ -44,7 +41,7 @@ export function resolveRangeState(
     bad(`invalid streaming state reference ${String(reference)}`);
   }
   if (payload.state !== undefined) bad('referenced streaming state must not include complete state');
-  if (lastRangeSequence === undefined || reference !== lastRangeSequence) {
+  if (reference !== lastRangeSequence) {
     bad(`streaming state reference ${reference} does not match prior range record ${lastRangeSequence ?? 'none'}`);
   }
 

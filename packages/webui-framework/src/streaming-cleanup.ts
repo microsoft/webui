@@ -40,8 +40,8 @@ type BoundaryAbandonable = Element & {
 
 /** Clear both coordinator and element-owned streaming state from one root. */
 export function abandonDeferredElement(el: Element): void {
+  if (!STREAMING_ROOT_ATTRS.some((attr) => el.hasAttribute(attr))) return;
   try {
-    if (!STREAMING_ROOT_ATTRS.some((attr) => el.hasAttribute(attr))) return;
     const hook = (el as BoundaryAbandonable)[STREAMING_BOUNDARY_ABANDON];
     if (typeof hook === 'function') hook.call(el);
   } catch (error) {
@@ -104,8 +104,8 @@ function abandonWalk(
       const el = node as Element;
       const scaffold = stripScaffold && (el.tagName === 'WEBUI-HYDRATE' || el.hasAttribute(BOUNDARY_SCRIPT_ATTR));
       next = scaffold ? nextAfterSubtreeWithin(node, root) : nextWithinRoot(node, root);
-      abandonDeferredElement(el);
       if (scaffold) safeRemove(el);
+      else abandonDeferredElement(el);
     } else {
       next = nextWithinRoot(node, root);
       if (stripScaffold && node.nodeType === 8) {
