@@ -1,0 +1,641 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Iterative `ConditionExpr` and lexical state-path compiler to specialized JS.
+//!
+//! Preserves exact `webui-expressions` & `webui-state` semantics:
+//! - Empty arrays `[]` and empty objects `{}` are falsy.
+//! - Missing identifier paths are falsy (`!missing` is `true`).
+//! - Missing predicate operands cause the entire enclosing condition evaluation
+//!   to resolve to `false` (even under `!` or `||` when reached), matching
+//!   `Err(ExpressionError::MissingValue(_)) => Ok(false)`.
+//! - Lexical scope lookup order: visible loop vars (innermost to outermost) ->
+//!   component locals (respecting `_ABS` shadowing sentinel) -> global state.
+
+use std::fmt::Write as _;
+
+use webui_protocol::{
+    condition_expr, ComparisonOperator, ConditionExpr, LogicalOperator, Predicate, PredicateOperand,
+};
+
+use crate::js_str::{push_js_string, push_prop_access};
+use crate::CodegenError;
+
+/// Static lexical scope known at a codegen emission site.
+#[derive(Clone, Debug)]
+pub(crate) struct LexicalScope<'a> {
+    /// Whether component `loc` may be non-null (inside a component body).
+    pub(crate) has_locals: bool,
+    /// Dynamic outer loop-chain variable name (non-None in standalone loop/child functions).
+    pub(crate) dynamic_loop_var: Option<&'static str>,
+    /// Statically inlined loop bindings from outermost to innermost: `(item_name, val_var, is_obj_var)`.
+    pub(crate) inline_loops: Vec<(&'a str, String, String)>,
+}
+
+impl<'a> LexicalScope<'a> {
+    #[must_use]
+    pub(crate) fn entry() -> Self {
+        Self {
+            has_locals: false,
+            dynamic_loop_var: None,
+            inline_loops: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn component() -> Self {
+        Self {
+            has_locals: true,
+            dynamic_loop_var: None,
+            inline_loops: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn dynamic_fragment() -> Self {
+        Self {
+            has_locals: true,
+            dynamic_loop_var: Some("lp"),
+            inline_loops: Vec::new(),
+        }
+    }
+
+    /// Push an inlined loop variable onto the scope.
+    pub(crate) fn push_loop(&mut self, item_name: &'a str, val_var: String, is_obj_var: String) {
+        self.inline_loops.push((item_name, val_var, is_obj_var));
+    }
+
+    /// Pop the innermost inlined loop variable.
+    pub(crate) fn pop_loop(&mut self) {
+        self.inline_loops.pop();
+    }
+}
+
+/// Emit a fast JS expression resolving dotted `path` in `scope`, evaluating to
+/// the resolved value or `undefined` when missing.
+///
+/// Specializes hot cases (direct top-level state reads, single-hop loop item
+/// property reads like `item.title`, component prop reads) so V8 TurboFan and
+/// Bun JSC execute monomorphic property loads with zero path splitting.
+#[must_use]
+pub(crate) fn emit_resolve_expr(path: &str, scope: &LexicalScope<'_>) -> String {
+    let mut parts_iter = path.split('.');
+    let Some(first) = parts_iter.next() else {
+        return "undefined".to_owned();
+    };
+    let rest: Vec<&str> = parts_iter.collect();
+
+    // Fast path 1: Entry scope with no locals and no loops -> direct read from global `s`.
+    if !scope.has_locals && scope.dynamic_loop_var.is_none() && scope.inline_loops.is_empty() {
+        return emit_root_read("s", "_so", first, &rest);
+    }
+
+    // Fast path 2: Innermost inlined loop matches `first`!
+    // Matches Rust `resolve_value_from_sources`: innermost loop is checked FIRST,
+    // BEFORE component locals!
+    if let Some((item_name, val_var, is_obj_var)) = scope.inline_loops.last() {
+        if *item_name == first {
+            if rest.is_empty() {
+                return val_var.clone();
+            }
+            if rest.len() == 1 && rest[0] != "length" {
+                let mut out = String::with_capacity(64);
+                let _ = write!(out, "({is_obj_var}&&_h({val_var},");
+                push_js_string(&mut out, rest[0]);
+                out.push_str(")?");
+                push_prop_access(&mut out, val_var, rest[0]);
+                out.push(':');
+                out.push_str(&emit_root_read("s", "_so", first, &rest));
+                out.push(')');
+                return out;
+            }
+            let mut out = String::with_capacity(64);
+            out.push_str("_gl(");
+            out.push_str(val_var);
+            out.push(',');
+            push_key_array(&mut out, &rest);
+            out.push_str(",s,");
+            push_js_string(&mut out, first);
+            out.push(')');
+            return out;
+        }
+    }
+
+    // Fast path 3: Component scope with no dynamic loops and no matching inline loop
+    // -> check `loc` then fall back to `s`.
+    let matches_any_inline_loop = scope.inline_loops.iter().any(|(name, _, _)| *name == first);
+    if scope.dynamic_loop_var.is_none() && !matches_any_inline_loop {
+        if !scope.has_locals {
+            return emit_root_read("s", "_so", first, &rest);
+        }
+        return emit_local_then_global(first, &rest);
+    }
+
+    // General lexical lookup (outer inline loop or dynamic loop chain `lp`).
+    emit_general_lookup(first, &rest, scope)
+}
+
+fn emit_root_read(root: &str, is_obj: &str, first: &str, rest: &[&str]) -> String {
+    if rest.is_empty() {
+        if first == "length" {
+            let mut out = String::with_capacity(48);
+            let _ = write!(out, "_g1({root},\"length\")");
+            return out;
+        }
+        let mut out = String::with_capacity(48);
+        let _ = write!(out, "({is_obj}&&_h({root},");
+        push_js_string(&mut out, first);
+        out.push_str(")?");
+        push_prop_access(&mut out, root, first);
+        out.push_str(":undefined)");
+        return out;
+    }
+    if rest.len() == 1 && first != "length" && rest[0] != "length" {
+        let mut out = String::with_capacity(64);
+        let _ = write!(out, "_g2({root},");
+        push_js_string(&mut out, first);
+        out.push(',');
+        push_js_string(&mut out, rest[0]);
+        out.push(')');
+        return out;
+    }
+    let mut out = String::with_capacity(64);
+    let _ = write!(out, "_gp({root},");
+    push_full_key_array(&mut out, first, rest);
+    out.push(')');
+    out
+}
+
+/// Return whether `name` exists on `Object.prototype` and therefore requires an
+/// explicit own-property check even on compiler-constructed plain prop objects.
+#[must_use]
+fn is_object_prototype_key(name: &str) -> bool {
+    matches!(
+        name,
+        "constructor"
+            | "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toLocaleString"
+            | "toString"
+            | "valueOf"
+            | "__proto__"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
+    )
+}
+
+fn emit_local_then_global(first: &str, rest: &[&str]) -> String {
+    if rest.is_empty() && first != "length" && !is_object_prototype_key(first) {
+        // `loc` is always null or a compiler-constructed plain object whose
+        // missing props are set to `_ABS` (never `undefined`). Static property
+        // access keeps V8 TurboFan and Bun JSC inline caches 100% monomorphic!
+        let mut out = String::with_capacity(96);
+        out.push_str("(_lo&&(_lv=");
+        push_prop_access(&mut out, "loc", first);
+        out.push_str(")!==undefined?(_lv===_ABS?undefined:_lv):(_so&&_h(s,");
+        push_js_string(&mut out, first);
+        out.push_str(")?");
+        push_prop_access(&mut out, "s", first);
+        out.push_str(":undefined))");
+        return out;
+    }
+    if rest.is_empty() {
+        let mut out = String::with_capacity(72);
+        out.push_str("_rl1(loc,s,");
+        push_js_string(&mut out, first);
+        out.push(')');
+        return out;
+    }
+    let mut out = String::with_capacity(80);
+    out.push_str("_rlp(loc,s,");
+    push_js_string(&mut out, first);
+    out.push(',');
+    push_key_array(&mut out, rest);
+    out.push(')');
+    out
+}
+
+fn emit_general_lookup(first: &str, rest: &[&str], scope: &LexicalScope<'_>) -> String {
+    // Visible loop bindings always shadow component locals of the same name
+    // (native loop entry removes the shadowed local for the loop's lifetime).
+    if scope.dynamic_loop_var.is_none() {
+        if let Some((_, val_var, _)) = scope
+            .inline_loops
+            .iter()
+            .rev()
+            .find(|(name, _, _)| *name == first)
+        {
+            if rest.is_empty() {
+                return val_var.clone();
+            }
+            let mut out = String::with_capacity(64);
+            out.push_str("_gl(");
+            out.push_str(val_var);
+            out.push(',');
+            push_key_array(&mut out, rest);
+            out.push_str(",s,");
+            push_js_string(&mut out, first);
+            out.push(')');
+            return out;
+        }
+    }
+
+    // Full dynamic lookup with `lp` (linked list of `{n, v, p}`) + `loc` + `s`.
+    let mut out = String::with_capacity(96);
+    out.push_str("_res(");
+    if scope.has_locals {
+        out.push_str("loc");
+    } else {
+        out.push_str("null");
+    }
+    out.push(',');
+    // Build combined loop chain if inline loops exist inside a dynamic fragment.
+    if scope.inline_loops.is_empty() {
+        out.push_str(scope.dynamic_loop_var.unwrap_or("null"));
+    } else {
+        for (name, val_var, _) in scope.inline_loops.iter().rev() {
+            out.push_str("{n:");
+            push_js_string(&mut out, name);
+            out.push_str(",v:");
+            out.push_str(val_var);
+            out.push_str(",p:");
+        }
+        out.push_str(scope.dynamic_loop_var.unwrap_or("null"));
+        for _ in &scope.inline_loops {
+            out.push('}');
+        }
+    }
+    out.push_str(",s,");
+    push_js_string(&mut out, first);
+    out.push(',');
+    push_key_array(&mut out, rest);
+    out.push(')');
+    out
+}
+
+fn push_key_array(out: &mut String, keys: &[&str]) {
+    if keys.is_empty() {
+        out.push_str("null");
+        return;
+    }
+    out.push('[');
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_js_string(out, k);
+    }
+    out.push(']');
+}
+
+fn push_full_key_array(out: &mut String, first: &str, rest: &[&str]) {
+    out.push('[');
+    push_js_string(out, first);
+    for k in rest {
+        out.push(',');
+        push_js_string(out, k);
+    }
+    out.push(']');
+}
+
+/// Validate a `ConditionExpr` against WebUI's logical-operator constraints
+/// (max 5 logical operators, no mixing `&&` and `||`) iteratively.
+fn validate_condition(condition: &ConditionExpr) -> Result<bool, CodegenError> {
+    let mut stack = vec![condition];
+    let mut op_count = 0usize;
+    let mut last_op: Option<i32> = None;
+    let mut has_predicate = false;
+
+    while let Some(node) = stack.pop() {
+        match node.expr.as_ref() {
+            Some(condition_expr::Expr::Compound(c)) => {
+                op_count += 1;
+                if op_count > 5 {
+                    return Err(CodegenError::InvalidProtocol(
+                        "too many logical operators in condition (found > 5)".to_owned(),
+                    ));
+                }
+                if let Some(prev) = last_op {
+                    if prev != c.op {
+                        return Err(CodegenError::InvalidProtocol(
+                            "mixed AND and OR operators in condition".to_owned(),
+                        ));
+                    }
+                } else {
+                    last_op = Some(c.op);
+                }
+                if let Some(r) = c.right.as_deref() {
+                    stack.push(r);
+                }
+                if let Some(l) = c.left.as_deref() {
+                    stack.push(l);
+                }
+            }
+            Some(condition_expr::Expr::Not(n)) => {
+                if let Some(inner) = n.condition.as_deref() {
+                    stack.push(inner);
+                }
+            }
+            Some(condition_expr::Expr::Predicate(_)) => {
+                has_predicate = true;
+            }
+            Some(condition_expr::Expr::Identifier(_)) => {}
+            None => {
+                return Err(CodegenError::InvalidProtocol(
+                    "empty condition expression".to_owned(),
+                ));
+            }
+        }
+    }
+
+    Ok(has_predicate)
+}
+
+enum EmitStep<'a> {
+    Visit(&'a ConditionExpr),
+    ApplyNot,
+    ApplyCompound(LogicalOperator),
+}
+
+/// Compile a `ConditionExpr` into a JS boolean expression matching
+/// `WebUIHandler::evaluate_condition` byte-for-byte.
+///
+/// Uses an explicit iterative stack (zero recursion). When a condition contains
+/// a `Predicate` nested inside `Not` or `Compound`, uses 3-state propagation
+/// (`0` = false, `1` = true, `-1` = missing operand) so `Err(MissingValue) => false`
+/// semantics match Rust even under `!` and `||`.
+pub(crate) fn emit_condition_expr(
+    condition: &ConditionExpr,
+    scope: &LexicalScope<'_>,
+) -> Result<String, CodegenError> {
+    let has_predicate = validate_condition(condition)?;
+
+    // Fast path: standalone Identifier or standalone Predicate needs no 3-state wrapper.
+    match condition.expr.as_ref() {
+        Some(condition_expr::Expr::Identifier(id)) => {
+            return Ok(emit_identifier_bool(&id.value, scope));
+        }
+        Some(condition_expr::Expr::Predicate(pred)) => {
+            return emit_predicate_expr(pred, scope, false);
+        }
+        _ => {}
+    }
+
+    // If no predicates appear anywhere in the tree, missing identifiers simply
+    // evaluate to `false` so standard JS `!`, `&&`, `||` are 100% exact!
+    if !has_predicate {
+        return emit_boolean_tree(condition, scope);
+    }
+
+    // Tree contains predicates inside Not/Compound: evaluate in 3-state mode
+    // (`0` = false, `1` = true, `-1` = missing operand), then compare `=== 1`.
+    let tri = emit_tristate_tree(condition, scope)?;
+    Ok(format!("({tri}===1)"))
+}
+
+fn emit_identifier_bool(value: &str, scope: &LexicalScope<'_>) -> String {
+    if value == "true" {
+        return "true".to_owned();
+    }
+    if value == "false" {
+        return "false".to_owned();
+    }
+    let resolved = emit_resolve_expr(value, scope);
+    format!("_tr({resolved})")
+}
+
+fn emit_boolean_tree(
+    condition: &ConditionExpr,
+    scope: &LexicalScope<'_>,
+) -> Result<String, CodegenError> {
+    let mut work = vec![EmitStep::Visit(condition)];
+    let mut values: Vec<String> = Vec::new();
+
+    while let Some(step) = work.pop() {
+        match step {
+            EmitStep::Visit(node) => match node.expr.as_ref() {
+                Some(condition_expr::Expr::Identifier(id)) => {
+                    values.push(emit_identifier_bool(&id.value, scope));
+                }
+                Some(condition_expr::Expr::Not(not)) => {
+                    let inner = not.condition.as_deref().ok_or_else(|| {
+                        CodegenError::InvalidProtocol("not condition missing inner".to_owned())
+                    })?;
+                    work.push(EmitStep::ApplyNot);
+                    work.push(EmitStep::Visit(inner));
+                }
+                Some(condition_expr::Expr::Compound(c)) => {
+                    let left = c.left.as_deref().ok_or_else(|| {
+                        CodegenError::InvalidProtocol("compound missing left".to_owned())
+                    })?;
+                    let right = c.right.as_deref().ok_or_else(|| {
+                        CodegenError::InvalidProtocol("compound missing right".to_owned())
+                    })?;
+                    let op = LogicalOperator::try_from(c.op).map_err(|_| {
+                        CodegenError::InvalidProtocol(format!("invalid logical op {}", c.op))
+                    })?;
+                    work.push(EmitStep::ApplyCompound(op));
+                    work.push(EmitStep::Visit(right));
+                    work.push(EmitStep::Visit(left));
+                }
+                Some(condition_expr::Expr::Predicate(_)) | None => {
+                    return Err(CodegenError::InvalidProtocol(
+                        "unexpected node in pure-boolean condition tree".to_owned(),
+                    ));
+                }
+            },
+            EmitStep::ApplyNot => {
+                let inner = values.pop().ok_or_else(|| {
+                    CodegenError::InvalidProtocol("condition stack underflow".to_owned())
+                })?;
+                values.push(format!("(!{inner})"));
+            }
+            EmitStep::ApplyCompound(op) => {
+                let right = values.pop().ok_or_else(|| {
+                    CodegenError::InvalidProtocol("condition stack underflow".to_owned())
+                })?;
+                let left = values.pop().ok_or_else(|| {
+                    CodegenError::InvalidProtocol("condition stack underflow".to_owned())
+                })?;
+                let js_op = match op {
+                    LogicalOperator::And => "&&",
+                    LogicalOperator::Or => "||",
+                    LogicalOperator::Unspecified => {
+                        return Err(CodegenError::InvalidProtocol(
+                            "unspecified logical operator".to_owned(),
+                        ));
+                    }
+                };
+                values.push(format!("({left}{js_op}{right})"));
+            }
+        }
+    }
+
+    values.pop().ok_or_else(|| {
+        CodegenError::InvalidProtocol("empty condition compilation result".to_owned())
+    })
+}
+
+fn emit_tristate_tree(
+    condition: &ConditionExpr,
+    scope: &LexicalScope<'_>,
+) -> Result<String, CodegenError> {
+    let mut work = vec![EmitStep::Visit(condition)];
+    let mut values: Vec<String> = Vec::new();
+
+    while let Some(step) = work.pop() {
+        match step {
+            EmitStep::Visit(node) => match node.expr.as_ref() {
+                Some(condition_expr::Expr::Identifier(id)) => {
+                    let b = emit_identifier_bool(&id.value, scope);
+                    values.push(format!("({b}?1:0)"));
+                }
+                Some(condition_expr::Expr::Predicate(pred)) => {
+                    values.push(emit_predicate_expr(pred, scope, true)?);
+                }
+                Some(condition_expr::Expr::Not(not)) => {
+                    let inner = not.condition.as_deref().ok_or_else(|| {
+                        CodegenError::InvalidProtocol("not condition missing inner".to_owned())
+                    })?;
+                    work.push(EmitStep::ApplyNot);
+                    work.push(EmitStep::Visit(inner));
+                }
+                Some(condition_expr::Expr::Compound(c)) => {
+                    let left = c.left.as_deref().ok_or_else(|| {
+                        CodegenError::InvalidProtocol("compound missing left".to_owned())
+                    })?;
+                    let right = c.right.as_deref().ok_or_else(|| {
+                        CodegenError::InvalidProtocol("compound missing right".to_owned())
+                    })?;
+                    let op = LogicalOperator::try_from(c.op).map_err(|_| {
+                        CodegenError::InvalidProtocol(format!("invalid logical op {}", c.op))
+                    })?;
+                    work.push(EmitStep::ApplyCompound(op));
+                    work.push(EmitStep::Visit(right));
+                    work.push(EmitStep::Visit(left));
+                }
+                None => {
+                    return Err(CodegenError::InvalidProtocol(
+                        "empty condition expression".to_owned(),
+                    ));
+                }
+            },
+            EmitStep::ApplyNot => {
+                let inner = values.pop().ok_or_else(|| {
+                    CodegenError::InvalidProtocol("condition stack underflow".to_owned())
+                })?;
+                values.push(format!("_cnot({inner})"));
+            }
+            EmitStep::ApplyCompound(op) => {
+                let right = values.pop().ok_or_else(|| {
+                    CodegenError::InvalidProtocol("condition stack underflow".to_owned())
+                })?;
+                let left = values.pop().ok_or_else(|| {
+                    CodegenError::InvalidProtocol("condition stack underflow".to_owned())
+                })?;
+                // Preserve exact short-circuit evaluation: right is evaluated lazily!
+                match op {
+                    LogicalOperator::And => {
+                        values.push(format!("((_ct=({left}))===1?({right}):_ct)"));
+                    }
+                    LogicalOperator::Or => {
+                        values.push(format!("((_ct=({left}))===0?({right}):_ct)"));
+                    }
+                    LogicalOperator::Unspecified => {
+                        return Err(CodegenError::InvalidProtocol(
+                            "unspecified logical operator".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    values.pop().ok_or_else(|| {
+        CodegenError::InvalidProtocol("empty condition compilation result".to_owned())
+    })
+}
+
+fn emit_predicate_expr(
+    pred: &Predicate,
+    scope: &LexicalScope<'_>,
+    tristate: bool,
+) -> Result<String, CodegenError> {
+    let op = ComparisonOperator::try_from(pred.operator).map_err(|_| {
+        CodegenError::InvalidProtocol(format!("invalid comparison operator {}", pred.operator))
+    })?;
+    let op_code: u8 = match op {
+        ComparisonOperator::Equal => 0,
+        ComparisonOperator::NotEqual => 1,
+        ComparisonOperator::GreaterThan => 2,
+        ComparisonOperator::LessThan => 3,
+        ComparisonOperator::GreaterThanOrEqual => 4,
+        ComparisonOperator::LessThanOrEqual => 5,
+        ComparisonOperator::Unspecified => {
+            return Err(CodegenError::InvalidProtocol(
+                "unspecified comparison operator".to_owned(),
+            ));
+        }
+    };
+
+    let left_expr = emit_resolve_expr(&pred.left, scope);
+
+    match PredicateOperand::classify(&pred.right) {
+        PredicateOperand::Path(right_path) => {
+            let right_expr = emit_resolve_expr(right_path, scope);
+            let helper = if tristate { "_cmp3" } else { "_cmp" };
+            Ok(format!("{helper}({left_expr},{op_code},{right_expr})"))
+        }
+        literal => {
+            const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+            let mut is_bigint_lit = false;
+            let right_lit = match literal {
+                PredicateOperand::String(s) => {
+                    let mut lit = String::with_capacity(s.len() + 2);
+                    push_js_string(&mut lit, s);
+                    lit
+                }
+                PredicateOperand::Bool(b) => {
+                    if b {
+                        "true".to_owned()
+                    } else {
+                        "false".to_owned()
+                    }
+                }
+                PredicateOperand::Integer(i) => {
+                    if (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
+                        i.to_string()
+                    } else {
+                        is_bigint_lit = true;
+                        format!("{i}n")
+                    }
+                }
+                PredicateOperand::Float(f) if f.is_finite() => {
+                    let mut s = f.to_string();
+                    if s == "-0" {
+                        s = "0".to_owned();
+                    }
+                    s
+                }
+                _ => {
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "invalid predicate literal `{}`",
+                        pred.right
+                    )));
+                }
+            };
+            // Fast path for non-tristate `==` against a safe primitive literal!
+            if !tristate && !is_bigint_lit && op == ComparisonOperator::Equal {
+                return Ok(format!("({left_expr}==={right_lit})"));
+            }
+            if !tristate && op == ComparisonOperator::NotEqual {
+                return Ok(format!("_cmp({left_expr},1,{right_lit})"));
+            }
+            let helper = if tristate { "_cmp3" } else { "_cmp" };
+            Ok(format!("{helper}({left_expr},{op_code},{right_lit})"))
+        }
+    }
+}
