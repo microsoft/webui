@@ -994,7 +994,9 @@ no separate end command.
 
 The CLI owns response-local instance IDs and the browser transport. A
 capacity-one command channel preserves backpressure, and each record is capped
-at 2,000,000 bytes. Before HTTP 200, bytes from `start` are staged without
+at 2,000,000 bytes. Deferred `resume`/`update` records queued behind a pending
+non-deferrable boundary are bounded at 1,024 operations and 4,000,000 aggregate
+bytes. Before HTTP 200, bytes from `start` are staged without
 copying up to a 4,000,000-byte limit. Dropping the browser response cancels the
 backend stream. The backend must honor its HTTP writer's backpressure signal and
 cap concurrent streams. Returning JSON retains ordinary buffered behavior. See

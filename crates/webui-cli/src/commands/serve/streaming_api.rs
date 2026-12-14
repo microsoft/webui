@@ -31,6 +31,8 @@ pub(super) const ACCEPT: &str = "application/x-webui-stream, application/json";
 const VERSION: u8 = 2;
 const MAX_RECORD_BYTES: usize = 2_000_000;
 const MAX_PRECOMMIT_BYTES: usize = 4_000_000;
+const MAX_QUEUED_DEFERRED_OPS: usize = 1024;
+const MAX_QUEUED_DEFERRED_BYTES: usize = MAX_PRECOMMIT_BYTES;
 const INITIAL_RECORD_CAPACITY: usize = 4 * 1024;
 
 pub(super) struct StateDefaults {
@@ -320,6 +322,10 @@ enum RendererError {
         record: usize,
         command: &'static str,
     },
+    #[error(
+        "WebUI API stream record {record} exceeds the queued deferred limit ({MAX_QUEUED_DEFERRED_OPS} operations or {MAX_QUEUED_DEFERRED_BYTES} bytes) while waiting for a pending non-deferrable boundary; resume the pending boundary before sending more deferred resumes or updates"
+    )]
+    QueuedDeferredLimitExceeded { record: usize },
     #[error("WebUI streaming session returned an unfinished step without a boundary descriptor")]
     MissingDescriptor,
 }
@@ -402,6 +408,7 @@ struct CommandDecoder {
 
 struct ApiStreamRecord {
     index: usize,
+    bytes_len: usize,
     command: ApiStreamCommand,
 }
 
@@ -429,12 +436,14 @@ impl CommandDecoder {
 
     fn decode(&mut self, encoded: EncodedRecord) -> Result<ApiStreamRecord, ApiStreamError> {
         let record = encoded.index;
+        let bytes_len = encoded.bytes.len();
         let mut command = serde_json::from_slice::<ApiStreamCommand>(&encoded.bytes)
             .map_err(|source| ApiStreamError::InvalidJson { record, source })?;
         self.validate_order(&command, record)?;
         command.prepare(&self.state_defaults, record)?;
         Ok(ApiStreamRecord {
             index: record,
+            bytes_len,
             command,
         })
     }
@@ -715,6 +724,7 @@ fn run_renderer(
         needs_advance: false,
         deferred: Vec::new(),
         queued_deferred: Vec::new(),
+        queued_deferred_bytes: 0,
         committed: Vec::with_capacity(8),
     };
     let _ = ready.send(Ok(()));
@@ -730,6 +740,10 @@ fn run_renderer(
             });
         }
 
+        let meta = RecordMeta {
+            index: record.index,
+            bytes_len: record.bytes_len,
+        };
         match record.command {
             ApiStreamCommand::Start { .. } => {
                 return Err(RendererError::DuplicateStart {
@@ -744,13 +758,25 @@ fn run_renderer(
                 mode,
                 state,
             } => {
-                driver.resume(boundary, BoundaryMode::from(mode), state, record.index)?;
+                driver.resume(boundary, BoundaryMode::from(mode), state, meta)?;
             }
             ApiStreamCommand::Update { boundary, state } => {
-                driver.update(&boundary, state, record.index)?;
+                driver.update(&boundary, state, meta)?;
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct RecordMeta {
+    index: usize,
+    bytes_len: usize,
+}
+
+#[cold]
+#[inline(never)]
+fn queued_deferred_limit_exceeded(record: usize) -> RendererError {
+    RendererError::QueuedDeferredLimitExceeded { record }
 }
 
 enum QueuedDeferredOp {
@@ -771,14 +797,32 @@ struct StreamDriver<'a> {
     needs_advance: bool,
     deferred: Vec<BoundaryDescriptor>,
     queued_deferred: Vec<QueuedDeferredOp>,
+    queued_deferred_bytes: usize,
     committed: Vec<CommittedBoundary>,
 }
 
 impl StreamDriver<'_> {
+    fn push_queued_deferred(
+        &mut self,
+        op: QueuedDeferredOp,
+        meta: RecordMeta,
+    ) -> Result<(), RendererError> {
+        let next_bytes = self.queued_deferred_bytes.saturating_add(meta.bytes_len);
+        if self.queued_deferred.len() >= MAX_QUEUED_DEFERRED_OPS
+            || next_bytes > MAX_QUEUED_DEFERRED_BYTES
+        {
+            return Err(queued_deferred_limit_exceeded(meta.index));
+        }
+        self.queued_deferred_bytes = next_bytes;
+        self.queued_deferred.push(op);
+        Ok(())
+    }
+
     fn flush_queued_deferred(&mut self) -> Result<(), RendererError> {
         if self.status.done || self.status.boundary.is_some() || self.queued_deferred.is_empty() {
             return Ok(());
         }
+        self.queued_deferred_bytes = 0;
         for op in std::mem::take(&mut self.queued_deferred) {
             match op {
                 QueuedDeferredOp::Resume {
@@ -876,13 +920,12 @@ impl StreamDriver<'_> {
         &mut self,
         boundary: &ApiBoundaryTarget,
         state: Value,
-        record: usize,
+        meta: RecordMeta,
     ) -> Result<(), RendererError> {
         let (instance_id, queued) =
-            resolve_update_target(&self.committed, &self.queued_deferred, boundary, record)?;
+            resolve_update_target(&self.committed, &self.queued_deferred, boundary, meta.index)?;
         if queued {
-            self.queued_deferred
-                .push(QueuedDeferredOp::Update { instance_id, state });
+            self.push_queued_deferred(QueuedDeferredOp::Update { instance_id, state }, meta)?;
         } else {
             self.response.update(instance_id, &state)?;
         }
@@ -894,8 +937,9 @@ impl StreamDriver<'_> {
         boundary: ApiBoundaryTarget,
         mode: BoundaryMode,
         state: Option<Value>,
-        record: usize,
+        meta: RecordMeta,
     ) -> Result<(), RendererError> {
+        let record = meta.index;
         self.advance_committed_cursor()?;
         if self.status.done {
             return Err(RendererError::CommandAfterDone {
@@ -912,11 +956,14 @@ impl StreamDriver<'_> {
                     resume_descriptor(&mut self.response, descriptor.instance_id, state, mode)?;
                 self.committed.push(CommittedBoundary { descriptor, mode });
             } else {
-                self.queued_deferred.push(QueuedDeferredOp::Resume {
-                    descriptor,
-                    state,
-                    mode,
-                });
+                self.push_queued_deferred(
+                    QueuedDeferredOp::Resume {
+                        descriptor,
+                        state,
+                        mode,
+                    },
+                    meta,
+                )?;
             }
             return Ok(());
         }
@@ -1422,21 +1469,24 @@ mod tests {
                     version: VERSION,
                     ..
                 },
-                index: 0
+                index: 0,
+                ..
             }
         ));
         assert!(matches!(
             decoder.decode(receiver.recv().await.unwrap()).unwrap(),
             ApiStreamRecord {
                 command: ApiStreamCommand::Resume { .. },
-                index: 1
+                index: 1,
+                ..
             }
         ));
         assert!(matches!(
             decoder.decode(receiver.recv().await.unwrap()).unwrap(),
             ApiStreamRecord {
                 command: ApiStreamCommand::Update { .. },
-                index: 2
+                index: 2,
+                ..
             }
         ));
     }
@@ -1997,6 +2047,121 @@ mod tests {
             inner_pos < slow_pos && slow_pos < update_pos,
             "{mixed_html}"
         );
+    }
+
+    #[test]
+    fn renderer_bounds_queued_deferred_updates_by_count_and_bytes() {
+        use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentBoundary};
+        let make_mixed_doc = || {
+            WebUIProtocol::new(HashMap::from([(
+                "index.html".to_owned(),
+                FragmentList {
+                    fragments: vec![
+                        WebUIFragment::raw("<html><head>"),
+                        structural("head_start"),
+                        structural("head_end"),
+                        WebUIFragment::raw("</head><body>"),
+                        structural("body_start"),
+                        WebUIFragment {
+                            fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                                declaration_id: 0,
+                                owner_fragment_id: "index.html".to_owned(),
+                                name: "slow".to_owned(),
+                                key: None,
+                                may_repeat: false,
+                                fallback_fragment_id: String::new(),
+                                deferrable: true,
+                            }))),
+                        },
+                        WebUIFragment::raw("<p>"),
+                        WebUIFragment::signal("slow", false),
+                        WebUIFragment::raw("</p>"),
+                        WebUIFragment::boundary_end(0),
+                        WebUIFragment {
+                            fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                                declaration_id: 1,
+                                owner_fragment_id: "index.html".to_owned(),
+                                name: "inner".to_owned(),
+                                key: None,
+                                may_repeat: false,
+                                fallback_fragment_id: String::new(),
+                                deferrable: false,
+                            }))),
+                        },
+                        WebUIFragment::raw("<p>"),
+                        WebUIFragment::signal("inner", false),
+                        WebUIFragment::raw("</p>"),
+                        WebUIFragment::boundary_end(1),
+                        structural("body_end"),
+                        WebUIFragment::raw("</body></html>"),
+                    ],
+                    contains_boundary: true,
+                },
+            )]))
+        };
+
+        // Count cap: 1 queued deferred resume + MAX_QUEUED_DEFERRED_OPS updates exceeds cap.
+        let mut count_cmds = Vec::with_capacity(MAX_QUEUED_DEFERRED_OPS + 3);
+        count_cmds.push(ApiStreamCommand::Start {
+            version: VERSION,
+            state: serde_json::json!({ "slow": "s0", "inner": "i0" }),
+        });
+        count_cmds.push(ApiStreamCommand::Defer {
+            boundary: target("index.html", "slow"),
+        });
+        count_cmds.push(ApiStreamCommand::Resume {
+            boundary: target("index.html", "slow"),
+            mode: ApiBoundaryMode::Updatable,
+            state: Some(serde_json::json!({ "slow": "s1" })),
+        });
+        for i in 0..MAX_QUEUED_DEFERRED_OPS {
+            count_cmds.push(ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "n": i }),
+            });
+        }
+        let (count_res, _) = run_commands(render_config(make_mixed_doc()), count_cmds);
+        assert!(matches!(
+            count_res,
+            Err(RendererError::QueuedDeferredLimitExceeded {
+                record
+            }) if record == MAX_QUEUED_DEFERRED_OPS + 2
+        ));
+
+        // Aggregate byte cap: 3 large (~1.5 MB each) updates stay under MAX_RECORD_BYTES
+        // individually, but exceed MAX_QUEUED_DEFERRED_BYTES (4 MB) in aggregate.
+        let big = "x".repeat(1_500_000);
+        let byte_cmds = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({ "slow": "s0", "inner": "i0" }),
+            },
+            ApiStreamCommand::Defer {
+                boundary: target("index.html", "slow"),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "slow"),
+                mode: ApiBoundaryMode::Updatable,
+                state: Some(serde_json::json!({ "slow": "s1" })),
+            },
+            ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "a": big }),
+            },
+            ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "b": big }),
+            },
+            ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "c": big }),
+            },
+        ];
+        let (byte_res, _) = run_commands(render_config(make_mixed_doc()), byte_cmds);
+        assert!(matches!(
+            byte_res,
+            Err(RendererError::QueuedDeferredLimitExceeded { record: 5 })
+        ));
     }
 
     #[test]
