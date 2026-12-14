@@ -68,6 +68,8 @@ pub use webui_codegen_js::{
     emit as emit_js_ssr, emit_declaration as emit_js_ssr_declaration,
     emit_from_protobuf as emit_js_ssr_from_protobuf, CodegenError, JsSsrOptions, JsSsrPlugin,
 };
+#[doc(hidden)]
+pub use webui_handler::aot_runtime;
 pub use webui_handler::route_handler::{encode_inventory, get_needed_components, parse_inventory};
 #[doc(hidden)]
 pub use webui_handler::serde_json_preserves_order;

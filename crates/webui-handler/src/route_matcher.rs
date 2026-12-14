@@ -24,7 +24,7 @@ pub struct RouteMatch {
 
 /// A single parsed segment from a path template.
 #[derive(Debug, Clone)]
-enum SegmentPattern {
+pub(crate) enum SegmentPattern {
     /// Literal segment (e.g., "users").
     Literal(String),
     /// Named parameter (e.g., `:id`).
@@ -114,7 +114,7 @@ pub fn split_request_path(path: &str) -> Vec<&str> {
 }
 
 /// Parse a path template string into segment patterns.
-fn parse_template(template: &str) -> Vec<SegmentPattern> {
+pub(crate) fn parse_template(template: &str) -> Vec<SegmentPattern> {
     let mut segments = Vec::new();
     let template = template.trim_prefix("./");
 
@@ -193,7 +193,7 @@ fn percent_decode(input: &str) -> Option<String> {
 /// - contains malformed percent-encoding,
 /// - decodes to `..` (path traversal), or
 /// - contains a NUL byte (`\0`).
-fn validate_param(value: &str) -> Option<String> {
+pub(crate) fn validate_param(value: &str) -> Option<String> {
     let decoded = percent_decode(value)?;
     if decoded == ".." || decoded.bytes().any(|b| b == 0) {
         return None;

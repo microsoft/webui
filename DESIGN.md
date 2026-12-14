@@ -350,7 +350,11 @@ Rendering targets a `ResponseWriter`, allowing buffered HTML or bounded,
 backpressured transport writers. Writer failures and disconnects propagate;
 the handler does not finish rendering into an abandoned channel. Host entry
 points may render a whole document, a component fragment, a route partial,
-or a host-paced streaming session from the same loaded protocol.
+or a host-paced streaming session from the same loaded protocol. Rust hosts
+that do not require runtime protocol hot-loading may optionally compile
+`protocol.bin` ahead of time via `webui-codegen-rust` in `build.rs` into
+monomorphic Rust render functions that preserve identical output and
+`StateSource` semantics.
 
 Lazy regions add no server request path. Closed regions render no body and only
 reference their pack; initially active regions use ordinary SSR, inline their

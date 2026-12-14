@@ -32,10 +32,44 @@ impl<'a> ReadSelection<'a> {
         state: StateRef<'_>,
         whole: KeyView<'_>,
     ) -> Result<()> {
-        let Some(source) = state.as_object() else {
+        if state.as_object().is_none() {
             return writer.write("{}");
-        };
+        }
+        self.write_json(scratch, state, whole)?;
+        let json = std::str::from_utf8(scratch).map_err(json_utf8_error)?;
+        write_script_safe_json_str(writer, json)
+    }
+
+    pub(crate) fn write_json(
+        &self,
+        scratch: &mut Vec<u8>,
+        state: StateRef<'_>,
+        whole: KeyView<'_>,
+    ) -> Result<()> {
+        self.write_json_ordered(scratch, state, whole, false)
+    }
+
+    pub(crate) fn write_partial_json(
+        &self,
+        scratch: &mut Vec<u8>,
+        state: StateRef<'_>,
+        whole: KeyView<'_>,
+    ) -> Result<()> {
+        self.write_json_ordered(scratch, state, whole, crate::serde_json_preserves_order())
+    }
+
+    fn write_json_ordered(
+        &self,
+        scratch: &mut Vec<u8>,
+        state: StateRef<'_>,
+        whole: KeyView<'_>,
+        whole_before_narrow: bool,
+    ) -> Result<()> {
         scratch.clear();
+        let Some(source) = state.as_object() else {
+            scratch.extend_from_slice(b"{}");
+            return Ok(());
+        };
         let mut walk = Walk {
             output: scratch,
             active_lazy: self.active_lazy.as_ref(),
@@ -44,38 +78,66 @@ impl<'a> ReadSelection<'a> {
             frames: Vec::new(),
             seen: HashSet::new(),
         };
-        let mut all = whole.iter().peekable();
-        let mut narrow = self.roots.iter().peekable();
         walk.output.push(b'{');
         let mut first = true;
-        while all.peek().is_some() || narrow.peek().is_some() {
-            let (name, selectors) = if all
-                .peek()
-                .is_some_and(|name| narrow.peek().is_none_or(|(key, _)| name <= *key))
-            {
-                (all.next().ok_or_else(invalid_plan)?, None)
-            } else {
-                let (name, selectors) = narrow.next().ok_or_else(invalid_plan)?;
-                (*name, Some(selectors.as_slice()))
-            };
-            if name == crate::STATE_INJECT_KEY {
-                continue;
+        if whole_before_narrow {
+            // Mirrors `select_owned_state` under `serde_json/preserve_order`:
+            // whole navigation keys are inserted first (in sorted order), then
+            // narrow event-read roots follow (in sorted order).
+            for name in whole.iter() {
+                if name == crate::STATE_INJECT_KEY {
+                    continue;
+                }
+                if let Some((value, raw)) = source.get_with_raw(name) {
+                    write_field(walk.output, &mut first, name)?;
+                    if let Some(raw) = raw {
+                        walk.output.extend_from_slice(raw.as_bytes());
+                    } else {
+                        json(walk.output, &value)?;
+                    }
+                }
             }
-            if let Some((value, raw)) = source.get_with_raw(name) {
-                write_field(walk.output, &mut first, name)?;
-                if let Some(selectors) = selectors {
+            for (&name, selectors) in &self.roots {
+                if name == crate::STATE_INJECT_KEY {
+                    continue;
+                }
+                if let Some((value, raw)) = source.get_with_raw(name) {
+                    write_field(walk.output, &mut first, name)?;
                     walk.compact_lengths = self.can_compact_strings(name);
-                    walk.write_value(value, raw, selectors)?;
-                } else if let Some(raw) = raw {
-                    walk.output.extend_from_slice(raw.as_bytes());
+                    walk.write_value(value, raw, selectors.as_slice())?;
+                }
+            }
+        } else {
+            let mut all = whole.iter().peekable();
+            let mut narrow = self.roots.iter().peekable();
+            while all.peek().is_some() || narrow.peek().is_some() {
+                let (name, selectors) = if all
+                    .peek()
+                    .is_some_and(|name| narrow.peek().is_none_or(|(key, _)| name <= *key))
+                {
+                    (all.next().ok_or_else(invalid_plan)?, None)
                 } else {
-                    json(walk.output, &value)?;
+                    let (name, selectors) = narrow.next().ok_or_else(invalid_plan)?;
+                    (*name, Some(selectors.as_slice()))
+                };
+                if name == crate::STATE_INJECT_KEY {
+                    continue;
+                }
+                if let Some((value, raw)) = source.get_with_raw(name) {
+                    write_field(walk.output, &mut first, name)?;
+                    if let Some(selectors) = selectors {
+                        walk.compact_lengths = self.can_compact_strings(name);
+                        walk.write_value(value, raw, selectors)?;
+                    } else if let Some(raw) = raw {
+                        walk.output.extend_from_slice(raw.as_bytes());
+                    } else {
+                        json(walk.output, &value)?;
+                    }
                 }
             }
         }
         walk.output.push(b'}');
-        let json = std::str::from_utf8(scratch).map_err(json_utf8_error)?;
-        write_script_safe_json_str(writer, json)
+        Ok(())
     }
 }
 
