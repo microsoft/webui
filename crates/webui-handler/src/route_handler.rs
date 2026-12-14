@@ -1558,14 +1558,14 @@ pub(crate) fn build_component_index(protocol: &WebUIProtocol) -> HashMap<String,
     index
 }
 
-/// Build the exact resource-ID index used by streaming style deduplication.
 fn has_style_only_inlined_components(protocol: &WebUIProtocol) -> bool {
     protocol.components.keys().any(|tag| {
         !protocol.fragments.contains_key(tag) && protocol.component_style_resource(tag).is_some()
     })
 }
 
-fn build_style_resource_index(protocol: &WebUIProtocol) -> HashMap<String, u32> {
+/// Build the exact resource-ID index used by streaming style deduplication.
+pub(crate) fn build_style_resource_index(protocol: &WebUIProtocol) -> HashMap<String, u32> {
     if protocol.style_chunks.is_empty() && !has_style_only_inlined_components(protocol) {
         return HashMap::new();
     }
@@ -1593,7 +1593,7 @@ fn build_style_resource_index(protocol: &WebUIProtocol) -> HashMap<String, u32> 
     index
 }
 
-fn build_style_escape_and_ineligible_resources(
+pub(crate) fn build_style_escape_and_ineligible_resources(
     protocol: &WebUIProtocol,
     style_resource_index: &HashMap<String, u32>,
 ) -> (HashSet<String>, Box<[u8]>) {
@@ -3325,7 +3325,10 @@ fn collect_params_from_children(
 /// Replaces `{paramName}` with the actual value from `params`.
 /// Tags without placeholders are returned as-is. Missing params
 /// result in the placeholder being left unresolved (defensive).
-fn resolve_tag_templates(templates: &[String], params: &HashMap<String, String>) -> Vec<String> {
+pub(crate) fn resolve_tag_templates(
+    templates: &[String],
+    params: &HashMap<String, String>,
+) -> Vec<String> {
     let mut resolved = Vec::with_capacity(templates.len());
     for template in templates {
         if !template.contains('{') {
@@ -3893,7 +3896,7 @@ fn push_partial_link_href(out: &mut String, base: Option<&str>, href: &str) {
     out.push_str(href);
 }
 
-fn route_chain_matches(chain: &[RouteChainEntry], request_path: &str) -> bool {
+pub(crate) fn route_chain_matches(chain: &[RouteChainEntry], request_path: &str) -> bool {
     if request_path
         .split_once('?')
         .map_or(request_path, |(path, _)| path)

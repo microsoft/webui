@@ -2426,6 +2426,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "microsoft-webui-codegen-rust"
+version = "3.5.1"
+dependencies = [
+ "microsoft-webui-handler",
+ "microsoft-webui-protocol",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "microsoft-webui-css"
 version = "3.5.1"
 
