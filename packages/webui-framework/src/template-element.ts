@@ -327,7 +327,7 @@ let activeHost: TemplateElement;
 let activePaths: readonly PathSpec[] | undefined;
 
 function resolveActivePath(path: PathRef, scope?: unknown): unknown {
-  return activeHost.$resolveValue(activePaths![path], scope as ScopeFrame | undefined);
+  return activeHost.$resolveValue(activePaths![path], scope as ScopeFrame | undefined, 1);
 }
 
 /** Evaluate a compiled condition with its owning `TemplateMeta.p` table active. */
@@ -398,10 +398,9 @@ function queuePendingParentState(
 ): void {
   let pending = pendingParentStateByElement.get(element);
   if (!pending) {
-    pending = {
+    pendingParentStateByElement.set(element, pending = {
       v: Object.create(null) as Record<string, unknown>,
-    };
-    pendingParentStateByElement.set(element, pending);
+    });
   }
   pending.v[name] = value;
   if (replayAfterHydration) {
@@ -425,11 +424,10 @@ export function consumePendingParentState(
 }
 
 function isUnupgradedWebUITarget(element: Element): boolean {
-  const tagName = element.localName;
-  if (tagName.indexOf('-') === -1) return false;
-  const ctor = customElements.get(tagName);
-  if (ctor) return ctor.prototype instanceof TemplateElement;
-  return getTemplate(tagName) !== undefined;
+  const tag = element.localName;
+  if (!tag.includes('-')) return false;
+  const ctor = customElements.get(tag);
+  return ctor ? ctor.prototype instanceof TemplateElement : getTemplate(tag) !== undefined;
 }
 
 type TemplateObservedConstructor = CustomElementConstructor & {
@@ -633,10 +631,10 @@ export class TemplateElement extends HTMLElement {
     bypassAncestor?: Element,
   ): ActivationOutcome {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
-      if (!this.$deferredSSR && this.hasAttribute(STREAMED_HOST_ATTR)) {
+      if (!this.$deferredSSR) {
+        if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
         this.$ssr = this.$deferredSSR = this.$ready = true;
       }
-      if (!this.$deferredSSR) return ACTIVATION_ACTIVATED;
       const meta = templateMeta(this);
       if (!meta) {
         blockRenderWork(this, MISSING_TEMPLATE);
@@ -668,11 +666,9 @@ export class TemplateElement extends HTMLElement {
   [STREAMING_BOUNDARY_ABANDON](): void {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       detachDeferredAncestor(this, true);
-      abandonDeferredDescendants(this);
+      drainDeferredDescendants(this);
       if (!this.$mountPhase) this.$ssr = false;
-      this.$deferredSSR = false;
-      this.$ad = false;
-      this.$ready = false;
+      this.$deferredSSR = this.$ad = this.$ready = false;
       if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) this.$pw = undefined;
       this.$dw = this.$deferredWrites = undefined;
     }
@@ -813,7 +809,7 @@ export class TemplateElement extends HTMLElement {
     this.$ready = this.$us = false;
     if (!this.$root) {
       detachDeferredAncestor(this, true);
-      abandonDeferredDescendants(this);
+      drainDeferredDescendants(this);
       this.$deferredSSR = false;
       this.$deferredWrites = undefined;
       return;
@@ -1072,12 +1068,8 @@ export class TemplateElement extends HTMLElement {
     const replay = pending.r;
     if (replayAfterHydration && replay) {
       if (this.$deferredSSR) blockRenderWork(this, 'hydration is deferred');
-      const deferredWrites = this.$deferredWrites;
-      if (deferredWrites) {
-        for (const key of replay) deferredWrites.add(key);
-      } else {
-        this.$deferredWrites = replay;
-      }
+      if (this.$deferredWrites) for (const key of replay) this.$deferredWrites.add(key);
+      else this.$deferredWrites = replay;
     }
   }
 
@@ -1166,6 +1158,7 @@ export class TemplateElement extends HTMLElement {
   /** Flush all queued path updates. Handles re-entrant setter calls. */
   [RENDER](
     requireKnownState = this.$guardUnknownState === true,
+    full?: boolean,
   ): void {
     if (!this[RENDER_PENDING]) return;
     if (!this.$ready || !this.$root) {
@@ -1185,7 +1178,7 @@ export class TemplateElement extends HTMLElement {
         let path = typeof dirty === 'string' ? dirty : paths!.next().value;
         try {
           while (path !== undefined) {
-            updateRoot(this, this.$root, path, requireKnownState);
+            updateRoot(this, this.$root, path, requireKnownState, full);
             path = paths?.next().value;
           }
         } catch (error) {
@@ -1195,7 +1188,7 @@ export class TemplateElement extends HTMLElement {
         }
         // Update wildcard roots once per flush (not per dirty path)
         const wildcards = resolveWildcards(this);
-        if (wildcards) updateRoot(this, this.$root, wildcards, requireKnownState);
+        if (wildcards) updateRoot(this, this.$root, wildcards, requireKnownState, full);
       }
     } catch (error) {
       renderWork?.fail(this, error);
@@ -1239,16 +1232,12 @@ export class TemplateElement extends HTMLElement {
           if (!pending) continue;
           if (entry[2] === 1) {
             const index = rawIndex++;
-            const start = ownerDocument.createComment(rawMarker(index));
             const end = ownerDocument.createComment(rawMarker(index, true));
-            targets[i] = start;
+            targets[i] = pending.n = ownerDocument.createComment(rawMarker(index));
             (instance.raws ??= bindingArray(texts.length))[i] = { end };
-            pending.n = start;
             pending.e = end;
           } else {
-            const textNode = ownerDocument.createTextNode('');
-            targets[i] = textNode;
-            pending.n = textNode;
+            targets[i] = pending.n = ownerDocument.createTextNode('');
           }
           pendingSlots[pendingSlotCount++] = pending;
         }
@@ -1277,23 +1266,26 @@ export class TemplateElement extends HTMLElement {
       const ownerDocument = this.ownerDocument;
       const scope = instance.scope;
       const paths = pathsOf(this, instance);
-      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && meta.c) {
-        for (let i = 0; i < meta.c.length; i++) {
-          const pending = pendingSlot(elements, meta.c[i][2]);
-          if (!pending) continue;
+      const queueAnchor = (slotMeta: TemplateSlot): PendingSlot | undefined => {
+        const pending = pendingSlot(elements, slotMeta);
+        if (pending) {
           pending.n = ownerDocument.createComment('');
           pendingSlots[pendingSlotCount++] = pending;
-          instance.conds[i] = pending.n as Comment;
+        }
+        return pending;
+      };
+      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && meta.c) {
+        for (let i = 0; i < meta.c.length; i++) {
+          const pending = queueAnchor(meta.c[i][2]);
+          if (pending) instance.conds[i] = pending.n as Comment;
         }
       }
 
       let repeatCount = 0;
       if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && meta.r) {
         for (const [collectionRef, itemVar, blockIndex, slotMeta, keyPathRef] of meta.r) {
-          const pending = pendingSlot(elements, slotMeta);
+          const pending = queueAnchor(slotMeta);
           if (!pending) continue;
-          pending.n = ownerDocument.createComment('');
-          pendingSlots[pendingSlotCount++] = pending;
           instance.repeats[repeatCount++] = {
             collection: paths![collectionRef],
             itemVar, blockIndex,
@@ -1342,7 +1334,7 @@ export class TemplateElement extends HTMLElement {
 
       let rawTextCount = 0;
       if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && meta.tx) {
-        for (let i = 0; i < meta.tx.length; i++) if (meta.tx[i][2] === 1) rawTextCount++;
+        for (const entry of meta.tx) if (entry[2] === 1) rawTextCount++;
       }
       const needMarkers = (hasStructural ? (meta.c ? MARKER_NEED_COND : 0) | (meta.r ? MARKER_NEED_REPEAT : 0) : 0)
         | (rawTextCount ? MARKER_NEED_RAW : 0);
@@ -1370,11 +1362,12 @@ export class TemplateElement extends HTMLElement {
             const rawRange = rawRanges?.[rawIndex++];
             if (!rawRange) continue;
             targets[i] = rawRange[0];
-            const rawState: RawTextState = { end: rawRange[1] };
-            if ((!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)) {
-              rawState.value = resolveParts(this, parts, paths, scope);
-            }
-            (instance.raws ??= bindingArray(meta.tx.length))[i] = rawState;
+            (instance.raws ??= bindingArray(meta.tx.length))[i] = {
+              end: rawRange[1],
+              value: (!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)
+                ? resolveParts(this, parts, paths, scope)
+                : undefined,
+            };
           } else if (raw !== 1) {
             const rootStart = ssrParent === ssrRoot ? rangeStart : undefined;
             const slotEnd = rootStart ? rangeEnd : null;
@@ -1391,17 +1384,14 @@ export class TemplateElement extends HTMLElement {
             let previous = before ? before.previousSibling : ssrParent.lastChild;
             if (
               previous?.nodeType === 8
-              && (previous as Comment).data === ''
+              && !(previous as Comment).data
               && previous.previousSibling?.nodeType === 3
             ) {
               previous = previous.previousSibling;
             }
-            let textNode = previous?.nodeType === 3 ? previous as Text : null;
-            if (textNode === null) {
-              textNode = ownerDocument.createTextNode('');
-              ssrParent.insertBefore(textNode, before);
-            }
-            targets[i] = textNode;
+            targets[i] = previous?.nodeType === 3
+              ? previous as Text
+              : ssrParent.insertBefore(ownerDocument.createTextNode(''), before);
           }
         }
       }
@@ -1418,22 +1408,18 @@ export class TemplateElement extends HTMLElement {
             const condsMeta = meta.c;
             const condMarkers = ssrIndex.conds.length === condsMeta.length * 2 ? ssrIndex.conds : null;
             for (let i = 0; i < condsMeta.length; i++) {
-              const markerIndex = i * 2;
               const [, blockIndex, slotMeta] = condsMeta[i];
-              let blockMeta = this.$block(blockIndex, instance.fragment);
-              let condInst: TemplateInstance | undefined;
-
-              const marker = condMarkers?.[markerIndex];
+              const marker = condMarkers?.[i * 2];
               const condAnchor = marker ?? hydrateAnchor(ownerDocument, context, slotMeta);
+              let condInst: TemplateInstance | undefined;
               if (marker) {
-                const endMarker = condMarkers![markerIndex + 1];
-                const rendered = marker.nextSibling !== endMarker;
-                if (!blockMeta && rendered && typeof blockIndex === 'string') {
-                  blockMeta = requireLazyFragment(blockIndex, this.localName);
-                }
-                if (blockMeta && rendered) {
-                  condInst = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker);
-                  condInst.parent = instance;
+                const endMarker = condMarkers![i * 2 + 1];
+                if (marker.nextSibling !== endMarker) {
+                  const blockMeta = this.$block(blockIndex, instance.fragment)
+                    ?? (typeof blockIndex === 'string' ? requireLazyFragment(blockIndex, this.localName) : undefined);
+                  if (blockMeta) {
+                    (condInst = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker)).parent = instance;
+                  }
                 }
                 if (endMarker) staleMarkerStack.push(endMarker);
               }
@@ -1577,7 +1563,12 @@ export class TemplateElement extends HTMLElement {
   $updateInstance(
     instance: TemplateInstance,
     requireKnownState = this.$guardUnknownState === true,
+    root?: string,
   ): void {
+    if (root) {
+      updateRoot(this, instance, root, requireKnownState);
+      return;
+    }
     const scope = instance.scope;
     if (this.$us && scope && !scopeIsKnown(scope)) return;
     const meta = instance.meta;
@@ -1589,17 +1580,17 @@ export class TemplateElement extends HTMLElement {
     const condLen = instance.conds.length;
     for (let i = 0; i < condLen; i++) toggleCondIfKnown(this, instance, i, paths, requireKnownState, true);
     const repeats = instance.repeats;
-    for (let i = 0; i < repeats.length; i++) updateRepeatIfKnown(this, repeats[i], requireKnownState);
+    for (let i = 0; i < repeats.length; i++) updateRepeatIfKnown(this, repeats[i], requireKnownState, true);
   }
 
   /** Reconcile one repeat binding (internal hook extended by the opt-in virtual runtime). */
-  $ur(binding: RepeatBinding): void {
+  $ur(binding: RepeatBinding, full?: boolean): void {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
       const prev = relaxedPartialHost;
       relaxedPartialHost = null;
       binding.partial = isPartialScope(this, binding.collection, binding.scope);
       try {
-        syncRepeat(this, binding);
+        syncRepeat(this, binding, full);
       } finally {
         relaxedPartialHost = prev;
       }
@@ -1640,12 +1631,11 @@ export class TemplateElement extends HTMLElement {
         }
         this.$changeStructure();
       } else if (active) {
-        const first = active.nodes[0] ?? null;
-        const container = first?.parentNode as (ParentNode & Node) | null;
+        const first = active.nodes[0];
+        const container = first?.parentNode;
         let anchor = active.anchor;
         if (first && container) {
-          anchor = this.ownerDocument.createComment('');
-          container.insertBefore(anchor, first);
+          container.insertBefore(anchor = this.ownerDocument.createComment(''), first);
           swapOwnedRange(owner, active.nodes, anchor, lastInstanceNode(active));
         }
         this.$removeInstance(active);
@@ -1660,9 +1650,9 @@ export class TemplateElement extends HTMLElement {
 
   // ── Value resolution ──────────────────────────────────────────
 
-  $resolveValue(path: PathSpec, scope?: ScopeFrame): unknown;
-  $resolveValue(path: PathSpec, scope?: unknown): unknown {
-    const root = pathRoot(path);
+  $resolveValue(path: PathSpec, scope?: ScopeFrame, dotless?: 1): unknown;
+  $resolveValue(path: PathSpec, scope?: unknown, dotless?: 1): unknown {
+    const root = dotless && typeof path === 'string' ? path : pathRoot(path);
     const frame = findScope(root, scope as ScopeFrame | undefined);
     const state = this.$templateState;
     const value = frame
@@ -1804,7 +1794,7 @@ function captureDescendantState(
 function isPartialScope(host: TemplateElement, path: PathSpec, scope?: ScopeFrame): boolean {
   const root = pathRoot(path);
   const frame = findScope(root, scope);
-  return frame ? !!frame.partial : !!host['$pr']?.has(root);
+  return !!(frame ? frame.partial : host['$pr']?.has(root));
 }
 
 function createStagingRoot(
@@ -1812,14 +1802,10 @@ function createStagingRoot(
   meta: TemplateBlockMeta,
   context?: Element,
 ): Element | DocumentFragment {
-  let staging: Element | DocumentFragment;
-  if ((!context || context instanceof HTMLElement) && !meta.c && !meta.r) {
-    staging = cloneTemplateContent(meta, owner);
-  } else {
-    const wrapper = createTemplateContainer(owner, context);
-    wrapper.appendChild(cloneTemplateContent(meta, owner, wrapper));
-    staging = wrapper;
-  }
+  const staging = (!context || context instanceof HTMLElement) && !meta.c && !meta.r
+    ? cloneTemplateContent(meta, owner)
+    : createTemplateContainer(owner, context);
+  if (staging.nodeType === 1) staging.appendChild(cloneTemplateContent(meta, owner, staging as Element));
   customElements.upgrade(staging);
   return staging;
 }
@@ -1850,8 +1836,7 @@ function captureConnectedStyles(nodes: ArrayLike<Node>): void {
 
 function removeInstanceNodes(nodes: readonly Node[]): void {
   captureConnectedStyles(nodes);
-  for (let i = 0; i < nodes.length; i++) {
-    const node = nodes[i];
+  for (const node of nodes) {
     const previous = renderWork?.remove(node);
     try {
       node.parentNode?.removeChild(node);
@@ -1916,19 +1901,17 @@ function disposeInstanceEffects(
   instance: TemplateInstance,
   removeNodes: boolean,
 ): void {
-  const refs = instance.refs;
+  const { refs, listeners } = instance;
   if (refs) {
     if (removeNodes) {
+      const target = host as unknown as Record<string, unknown>;
       for (let i = 0; i < refs.length; i += 2) {
         const name = refs[i] as string;
-        if ((host as unknown as Record<string, unknown>)[name] === refs[i + 1]) {
-          (host as unknown as Record<string, unknown>)[name] = undefined;
-        }
+        if (target[name] === refs[i + 1]) target[name] = undefined;
       }
     }
     refs.length = 0;
   }
-  const listeners = instance.listeners;
   if (listeners) {
     if (Array.isArray(listeners)) {
       for (const listener of listeners) removeListener(listener);
@@ -1977,8 +1960,7 @@ function wireAttrs(
   const txLen = meta.tx?.length ?? 0;
   const targets = instance.targets;
   const paths = primeSSRComplexProperties ? pathsOf(host, instance) : undefined;
-  for (let g = 0; g < ag.length; g++) {
-    const [targetIndex, start, count]: readonly [number, number, number] = ag[g];
+  for (const [targetIndex, start, count] of ag) {
     const element = elements[targetIndex] as Element | undefined;
     if (element?.nodeType !== 1) continue;
     for (let j = 0; j < count; j++) {
@@ -2026,11 +2008,13 @@ function installStyles(
     observedStyleRuntime = styles;
     styles.observeLinkGuard?.(handleStyleGuard);
   }
-  const styleTarget = root && root.nodeType === 11 && 'host' in root
-    ? root as ShadowRoot
-    : styleTargetFor(host);
-  const installation = styles.install(tag, styleTarget, host, freshShadow, meta);
-  if (installation) void installation.catch((error) => { console.error(error); });
+  void styles.install(
+    tag,
+    root?.nodeType === 11 && 'host' in root ? root as ShadowRoot : styleTargetFor(host),
+    host,
+    freshShadow,
+    meta,
+  )?.catch((error) => { console.error(error); });
 }
 
 function deliverHydration(this: TemplateElement): void {
@@ -2075,9 +2059,8 @@ function activateDeferredSSRWithState(
   if (!host['$deferredSSR']) return;
   const meta = host['$meta'];
   if (!meta) return;
-  host['$deferredSSR'] = false;
+  host['$deferredSSR'] = host['$ready'] = false;
   host['$guardUnknownState'] = true;
-  host['$ready'] = false;
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) host['$pw'] = undefined;
   const wasActivating = host['$ad'];
   host['$ad'] = true;
@@ -2113,7 +2096,7 @@ function mountTemplate(
   if (remountStructuralTemplate) {
     root = renderShadow ?? host;
     const retainedStyles: Element[] = [];
-    for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
+    for (const child of root.children) {
       if (isComponentStyleMarker(child)) retainedStyles.push(child);
     }
     captureConnectedStyles(root.children);
@@ -2183,8 +2166,7 @@ function mountTemplate(
     }
 
     host['$meta'] = meta;
-    host['$hydrated'] = true;
-    host['$ready'] = true;
+    host['$hydrated'] = host['$ready'] = true;
     unblockRenderWork(host);
     host['$syncAuthoredAttributes']();
     if (isSSR && host['$deferredWrites']) replayDeferredWrites(host);
@@ -2214,16 +2196,15 @@ function restoreConnection(host: TemplateElement): void {
   if (host['$deferredSSR']) {
     host['$ready'] = true;
     const deferral = ancestorDeferrals.get(host);
-    if (deferral) {
-      const ancestor = nearestHydrationBarrier(host);
-      if (ancestor) {
-        registerHydrationBarrier(host, ancestor, deferral[1], deferral[2]);
-        return;
-      }
+    if (!deferral) {
+      host['$didDeferSSRHydration']();
+      return;
+    }
+    const ancestor = nearestHydrationBarrier(host);
+    if (ancestor) registerHydrationBarrier(host, ancestor, deferral[1], deferral[2]);
+    else {
       detachDeferredAncestor(host);
       releaseAncestorBarrier(host);
-    } else {
-      host['$didDeferSSRHydration']();
     }
     return;
   }
@@ -2338,7 +2319,9 @@ function replayDeferredWrites(host: TemplateElement): void {
   host['$deferredWrites'] = undefined;
   for (const path of writes) markDirty(host, path);
   enqueueRender(host);
-  host[RENDER](true);
+  // Hydrated SSR repeat scopes were already seeded from deferred state while
+  // the SSR DOM still reflects server markup, so force a full row pass here.
+  host[RENDER](true, true);
 }
 
 function toggleCondIfKnown(
@@ -2359,9 +2342,10 @@ function updateRepeatIfKnown(
   host: TemplateElement,
   rep: RepeatBinding | undefined,
   requireKnown: boolean,
+  full?: boolean,
 ): void {
   if (rep && (!requireKnown || host.$hasStateRoot(rep.collection, rep.scope))) {
-    host.$ur(rep);
+    host.$ur(rep, full);
   }
 }
 
@@ -2410,6 +2394,7 @@ function updateRoot(
   root: TemplateInstance,
   roots: string | WildcardEntry,
   requireKnown: boolean,
+  full?: boolean,
 ): void {
   const gated = host['$us'];
   let stack: TemplateInstance[] | undefined;
@@ -2456,7 +2441,7 @@ function updateRoot(
         toggleCondIfKnown(host, instance, ci, paths, requireKnown);
         if (desc && prev && instance.conds[ci] === prev) (stack ??= []).push(prev);
       } else {
-        updateRepeatIfKnown(host, instance.repeats[s - condDescEnd], requireKnown);
+        updateRepeatIfKnown(host, instance.repeats[s - condDescEnd], requireKnown, full);
       }
     }
   }
@@ -2509,15 +2494,13 @@ function patchAttrAt(
     ? evalCondition(host, operand as CompiledCondition, scope, paths)
     : isTpl
       ? resolveParts(host, operand as CompiledAttrPart[], paths, scope)
-      : host.$resolveValue(paths![operand as PathRef], scope);
-  if (kind === ATTR_KIND_COMPLEX) {
-    writeComplexProperty(el, name, value, replay);
-    return;
-  }
+      : host.$resolveValue(paths![operand as PathRef], scope, 1);
+  if (kind === ATTR_KIND_COMPLEX) return writeComplexProperty(el, name, value, replay);
   if (kind >= ATTR_KIND_PROP_STRING) {
     const next = isCond ? value : String(value ?? '');
-    const target = el as unknown as Record<string, unknown>;
-    if (target[name] !== next) target[name] = next;
+    if ((el as unknown as Record<string, unknown>)[name] !== next) {
+      (el as unknown as Record<string, unknown>)[name] = next;
+    }
     return;
   }
   const text = isCond ? value ? '' : null : value == null ? null : String(value);
@@ -2550,7 +2533,7 @@ function resolveParts(
   let result = '';
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
-    const piece = typeof p === 'string' ? p : String(host.$resolveValue(paths![p], scope) ?? '');
+    const piece = typeof p === 'string' ? p : String(host.$resolveValue(paths![p], scope, 1) ?? '');
     if (parts.length === 1) return piece;
     result += piece;
   }
@@ -2576,21 +2559,19 @@ function patchRawText(
   } finally {
     renderWork?.restoreRemoval(previousRemoval);
   }
-  const rawNodes = start.parentNode === ownerInstance.container
+  const container = start.parentNode;
+  const rawNodes = container === ownerInstance.container
     ? (fragment ? childNodesArray(fragment) : EMPTY_ARR)
     : undefined;
   if (fragment) range.insertNode(fragment);
   if (rawNodes) {
-    const container = start.parentNode;
-    let owner: TemplateInstance | undefined = ownerInstance;
-    while (owner && owner.container === container) {
-      const ownerNodes = owner.nodes;
-      const startIndex = ownerNodes.indexOf(start);
-      const endIndex = ownerNodes.indexOf(end, startIndex + 1);
+    for (let owner: TemplateInstance | undefined = ownerInstance; owner && owner.container === container; owner = owner.parent) {
+      const nodes = owner.nodes;
+      const startIndex = nodes.indexOf(start);
+      const endIndex = nodes.indexOf(end, startIndex + 1);
       if (startIndex >= 0 && endIndex > startIndex) {
-        ownerNodes.splice(startIndex + 1, endIndex - startIndex - 1, ...rawNodes);
+        nodes.splice(startIndex + 1, endIndex - startIndex - 1, ...rawNodes);
       }
-      owner = owner.parent;
     }
   }
   state.value = value;
@@ -2620,34 +2601,24 @@ function warnMissingVirtualRuntime(tag: string): void {
 
 function nearestHydrationBarrier(
   start: Element,
-  bypassAncestor?: Element,
+  bypass?: Element,
 ): Element | undefined {
-  let bypass = bypassAncestor;
-  let current: Element = start;
-  while (true) {
+  for (let current: Element = start; ;) {
     let parent: Element | null = current.assignedSlot ?? current.parentElement;
     if (!parent) {
       const root = current.getRootNode?.();
       parent = root?.nodeType === 11 ? (root as ShadowRoot).host ?? null : null;
     }
     if (!parent) return undefined;
-    if (parent === bypass) {
-      bypass = undefined;
-      current = parent;
-      continue;
-    }
+    current = parent;
+    if (parent === bypass) { bypass = undefined; continue; }
     if (parent instanceof TemplateElement) {
-      const parentMeta = parent['$currentTemplateMetadata']();
-      if (parentMeta?.th) {
-        current = parent;
-        continue;
-      }
+      if (parent['$currentTemplateMetadata']()?.th) continue;
       if (parent['$deferredSSR'] || !parent['$hydrated']) return parent;
     } else {
       const parentMeta = getTemplate(parent.tagName.toLowerCase());
       if (parentMeta && !parentMeta.th) return parent;
     }
-    current = parent;
   }
 }
 
@@ -2679,13 +2650,16 @@ function detachDeferredAncestor(child: TemplateElement, clear = false): void {
   if (clear) ancestorDeferrals.delete(child);
 }
 
-function abandonDeferredDescendants(ancestor: Element): void {
+function drainDeferredDescendants(ancestor: Element, out?: TemplateElement[]): void {
   const descendants = deferredDescendants.get(ancestor);
   if (!descendants) return;
   deferredDescendants.delete(ancestor);
   for (const descendant of descendants) {
     const deferral = ancestorDeferrals.get(descendant);
-    if (deferral?.[0] === ancestor) deferral[0] = undefined;
+    if (deferral?.[0] === ancestor) {
+      deferral[0] = undefined;
+      out?.push(descendant);
+    }
   }
 }
 
@@ -2699,23 +2673,15 @@ function releaseAncestorBarrier(host: TemplateElement): void {
   if (meta && host['$shouldDeferSSRHydration'](meta)) {
     if (hasBoundaryState) host['$didDeferStreamedSSRHydration'](boundaryState);
     else host['$didDeferSSRHydration']();
-    return;
+  } else if (hasBoundaryState) {
+    host['$activateDeferredSSRFromBoundary'](boundaryState);
+  } else {
+    host['$activateDeferredSSR']();
   }
-  if (hasBoundaryState) host['$activateDeferredSSRFromBoundary'](boundaryState);
-  else host['$activateDeferredSSR']();
 }
 
 function releaseDeferredDescendants(ancestor: TemplateElement): void {
-  const descendants = deferredDescendants.get(ancestor);
-  if (!descendants) return;
-  deferredDescendants.delete(ancestor);
-  for (const descendant of descendants) {
-    const deferral = ancestorDeferrals.get(descendant);
-    if (deferral?.[0] === ancestor) {
-      deferral[0] = undefined;
-      ancestorReleaseQueue.push(descendant);
-    }
-  }
+  drainDeferredDescendants(ancestor, ancestorReleaseQueue);
   if (ancestorReleaseActive) return;
 
   ancestorReleaseActive = true;
@@ -2810,34 +2776,17 @@ function findSSRSlotRef(
   first: ChildNode | null,
   end: Node | null,
 ): Node | null {
-  let marker: Comment | null = null;
-  if (markerBoundary >= RAW_MARKER_BOUNDARY_BASE) {
-    marker =
-      ssrIndex.raws[markerBoundary - RAW_MARKER_BOUNDARY_BASE - 1]?.[0] ?? null;
-  } else if (
-    markerBoundary > 0
-    && meta.c
-    && ssrIndex.conds.length === meta.c.length * 2
-  ) {
-    marker = ssrIndex.conds[(markerBoundary - 1) * 2];
-  } else if (
-    markerBoundary < 0
-    && meta.r
-    && ssrIndex.repeats.length === meta.r.length
-  ) {
-    marker = ssrIndex.repeats[-markerBoundary - 1].start;
-  }
+  const marker = markerBoundary >= RAW_MARKER_BOUNDARY_BASE
+    ? ssrIndex.raws[markerBoundary - RAW_MARKER_BOUNDARY_BASE - 1]?.[0]
+    : markerBoundary > 0 && meta.c && ssrIndex.conds.length === meta.c.length * 2
+      ? ssrIndex.conds[(markerBoundary - 1) * 2]
+      : markerBoundary < 0 && meta.r && ssrIndex.repeats.length === meta.r.length
+        ? ssrIndex.repeats[-markerBoundary - 1].start
+        : null;
   if (marker?.parentNode === ssrParent) return marker;
-
   if (!staticBoundary) return null;
   const kind = staticBoundary & 3;
-  return findByOrdinal(
-    ssrParent,
-    kind === 1 ? 1 : kind === 2 ? 3 : 8,
-    staticBoundary >> 2,
-    first,
-    end,
-  );
+  return findByOrdinal(ssrParent, kind < 2 ? 1 : kind === 2 ? 3 : 8, staticBoundary >> 2, first, end);
 }
 
 function invalidateRawValues(root: TemplateInstance): void {
