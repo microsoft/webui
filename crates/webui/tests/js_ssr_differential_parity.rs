@@ -3011,9 +3011,12 @@ fn parity_inlined_light_dom_leaf_css_across_strategies() {
         (
             "index.html",
             r#"<!DOCTYPE html><html><head><title>{{title}}</title></head><body>
-  <leaf-pill label="{{title}}"></leaf-pill>
-  <boundary name="b0"><leaf-pill label="{{extra}}"></leaf-pill></boundary>
+  <boundary name="b0"><pill-host heading="{{extra}}"></pill-host></boundary>
 </body></html>"#,
+        ),
+        (
+            "pill-host.html",
+            r#"<template><section><leaf-pill label="{{heading}}"></leaf-pill></section></template>"#,
         ),
         (
             "leaf-pill.html",
@@ -3035,15 +3038,70 @@ fn parity_inlined_light_dom_leaf_css_across_strategies() {
                 asset_base: None,
             },
         );
+        let raw_proto = webui_protocol::WebUIProtocol::from_protobuf(&fx.protocol_bytes)
+            .expect("decode raw proto");
+        assert!(
+            !raw_proto.fragments.contains_key("leaf-pill"),
+            "leaf-pill must be compile-time inlined so style-only inlined asset paths run ({css:?})"
+        );
+        assert!(
+            raw_proto.components.contains_key("leaf-pill"),
+            "leaf-pill style metadata must remain in components table ({css:?})"
+        );
         let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+
+        // Also run full progressive streaming (`start` -> `resumeCurrent` -> `advance`)
+        // so module-scoped `_addStyleOnlyInlined` is exercised in Link/Style/Module checkpoints.
+        let protocol_arc =
+            std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        let handler_arc = std::sync::Arc::new(fx.handler());
+        let mut rust_sess = StreamingSession::new(
+            handler_arc,
+            protocol_arc,
+            SessionOptions::new("index.html", "/"),
+        )
+        .expect("new session");
+        let s0 = rust_sess.start(&state).expect("start");
+        let b0 = s0.boundary.as_ref().expect("b0");
+        let s1 = rust_sess
+            .resume_current(b0.instance_id, BoundaryMode::Final)
+            .expect("resumeCurrent");
+        let s2 = rust_sess.advance().expect("advance");
+        assert!(s2.done);
+        let rust_steps: Vec<String> = [s0, s1, s2]
+            .into_iter()
+            .map(|s| String::from_utf8(s.bytes).unwrap())
+            .collect();
+
         let res = run_node_cases(
             &fx.js_path,
-            &json!([{ "kind": "render", "name": format!("inlined-{css:?}"), "state": state }]),
+            &json!([
+                { "kind": "render", "name": format!("inlined-{css:?}"), "state": state },
+                {
+                    "kind": "stream",
+                    "name": format!("inlined-stream-{css:?}"),
+                    "options": {},
+                    "ops": [
+                        { "op": "start", "state": state },
+                        { "op": "resumeCurrent", "id": 0, "mode": "final" },
+                        { "op": "advance" }
+                    ]
+                }
+            ]),
         );
         assert_html_eq(
             &format!("inlined Light-DOM leaf CSS ({css:?})"),
             res[0]["html"].as_str().unwrap(),
             &rust_html,
         );
+        let js_steps = res[1]["steps"].as_array().unwrap();
+        assert_eq!(js_steps.len(), rust_steps.len());
+        for (i, rust_chunk) in rust_steps.iter().enumerate() {
+            assert_html_eq(
+                &format!("inlined Light-DOM leaf CSS stream ({css:?}) step {i}"),
+                js_steps[i]["bytes"].as_str().unwrap(),
+                rust_chunk,
+            );
+        }
     }
 }

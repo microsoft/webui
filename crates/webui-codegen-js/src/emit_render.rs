@@ -252,6 +252,27 @@ function _emitBodyStart(ctx) {
 "#,
     );
 
+    if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
+        out.push_str(
+            r#"function _addStyleOnlyInlined(ctx, resNames, cssHrefs, styleSpecs, deferredMods) {
+  for (let i = 0; i < resNames.length; i++) {
+    const tag = resNames[i], c = _COMP[tag];
+    if (!c || !c.soi) continue;
+    if (_CSS_STRAT === 0 && c.href) {
+      if (cssHrefs.indexOf(c.href) === -1) cssHrefs.push(c.href);
+    } else if (_CSS_STRAT === 2 && c.muri) {
+      if (styleSpecs.indexOf(tag) === -1) styleSpecs.push(tag);
+      const idx = _CIDX[tag];
+      if ((idx === undefined || !_hasBit(ctx.rc, idx)) && !deferredMods.some((m) => m[0] === tag)) {
+        deferredMods.push([tag, c.muri]);
+      }
+    }
+  }
+}
+"#,
+        );
+    }
+
     if analyzed.hydration {
         emit_body_end_hydration_helper(out, analyzed);
     } else {
@@ -284,26 +305,6 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     if analyzed.flags.has_virtual {
         out.push_str(
             "  if (ctx.vLight) { res += _writeVirtualStyle(ctx, false, ctx.vLight); ctx.vLight = \"\"; }\n",
-        );
-    }
-    if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
-        out.push_str(
-            r#"function _addStyleOnlyInlined(ctx, resNames, cssHrefs, styleSpecs, deferredMods) {
-  for (let i = 0; i < resNames.length; i++) {
-    const tag = resNames[i], c = _COMP[tag];
-    if (!c || !c.soi) continue;
-    if (_CSS_STRAT === 0 && c.href) {
-      if (cssHrefs.indexOf(c.href) === -1) cssHrefs.push(c.href);
-    } else if (_CSS_STRAT === 2 && c.muri) {
-      if (styleSpecs.indexOf(tag) === -1) styleSpecs.push(tag);
-      const idx = _CIDX[tag];
-      if ((idx === undefined || !_hasBit(ctx.rc, idx)) && !deferredMods.some((m) => m[0] === tag)) {
-        deferredMods.push([tag, c.muri]);
-      }
-    }
-  }
-}
-"#,
         );
     }
 

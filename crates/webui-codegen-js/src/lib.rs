@@ -7,7 +7,10 @@
 //! (`render`, `renderToBytes`, `streamResponse`, `renderPartial`,
 //! `renderComponentTemplates`, and `tokens`) directly from the compiled
 //! protobuf IR (`protocol.bin`), maintaining byte-for-byte parity with
-//! `webui-handler`.
+//! `webui-handler` for buffered rendering and partials, and full wire/hydration
+//! parity for progressive streaming (where `stateRef`/`stateDelta` compression
+//! gating uses a bounded decoded-value walk rather than native `JsonTape` raw
+//! byte lengths or continuation-plan dirty filtering).
 
 mod analyze;
 mod emit_metadata;

@@ -64,10 +64,14 @@ const html = render({ title: 'Home', items }, { requestPath: '/items' });
 ```
 
 The generated module uses no `eval` or `new Function()`, has zero external
-runtime dependencies, and matches the Rust handler byte-for-byte. Protocols
-using `<if lazy>` or virtualized `<for>` repeats are rejected by `--emit-js-ssr`
-before outputs are written; omit the flag and use native `Protocol` SSR for
-those templates. See the [build CLI reference](/reference/cli/#webui-build).
+runtime dependencies, and matches the Rust handler byte-for-byte on buffered
+renders and partials (progressive streaming preserves the exact wire contract
+and hydrated state, while its `stateRef`/`stateDelta` wire-compression
+heuristic may choose differently from native `JsonTape` raw-length gating on
+non-subset checkpoints). Protocols using `<if lazy>` or virtualized `<for>`
+repeats are rejected by `--emit-js-ssr` before outputs are written; omit the
+flag and use native `Protocol` SSR for those templates. See the
+[build CLI reference](/reference/cli/#webui-build).
 
 ### Choose an entry point
 
