@@ -1189,3 +1189,126 @@ test('installIslandDelegation does not assimilate an already-defined thenable cu
     else Reflect.deleteProperty(globalThis, 'customElements');
   }
 });
+
+test('installIslandDelegation does not re-insert shadow root into map when drop runs after teardown or dispose', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  try {
+    const doc = new FakeNode('#document');
+    const island = new FakeNode('shadow-teardown-island');
+    const shadowRoot = Object.assign(new FakeNode('#shadow-root'), { nodeType: 11, host: island });
+    const input = new FakeNode('input');
+
+    let shadowListeners = 0;
+    const origAdd = shadowRoot.addEventListener.bind(shadowRoot);
+    const origRemove = shadowRoot.removeEventListener.bind(shadowRoot);
+    shadowRoot.addEventListener = (...args: Parameters<EventTarget['addEventListener']>) => {
+      if (args[0] === 'change') shadowListeners++;
+      return origAdd(...args);
+    };
+    shadowRoot.removeEventListener = (...args: Parameters<EventTarget['removeEventListener']>) => {
+      if (args[0] === 'change') shadowListeners--;
+      return origRemove(...args);
+    };
+
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+
+    const handle = installIslandDelegation(
+      {
+        'shadow-teardown-island': async () => {
+          await gate;
+          defined.set('shadow-teardown-island', class {} as unknown as CustomElementConstructor);
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+
+    const ev = new Event('focusin', { bubbles: true, composed: true });
+    Object.defineProperty(ev, 'composedPath', { value: () => [input, shadowRoot, island, doc] });
+    doc.dispatchEvent(ev);
+    assert.equal(shadowListeners, 1);
+
+    // Track whether any Map.set re-inserts shadowRoot while load finishes & teardown clears shadows before drop runs.
+    let reinsertedShadow = 0;
+    const origMapSet = Map.prototype.set;
+    Map.prototype.set = function (key: unknown, value: unknown) {
+      if (key === shadowRoot) reinsertedShadow++;
+      return origMapSet.call(this, key, value);
+    };
+    try {
+      release();
+      await settle();
+    } finally {
+      Map.prototype.set = origMapSet;
+    }
+
+    assert.equal(reinsertedShadow, 0, 'late drop after teardown must never re-insert shadowRoot into shadows map');
+    assert.equal(shadowListeners, 0);
+
+    // A follow-up dispose() must not find a stale negative entry or call removeEventListener again.
+    handle.dispose();
+    assert.equal(shadowListeners, 0);
+
+    // Same check when dispose() runs mid-load before settlement.
+    const island2 = new FakeNode('shadow-dispose-island');
+    const shadowRoot2 = Object.assign(new FakeNode('#shadow-root'), { nodeType: 11, host: island2 });
+    let shadow2Listeners = 0;
+    const origAdd2 = shadowRoot2.addEventListener.bind(shadowRoot2);
+    const origRemove2 = shadowRoot2.removeEventListener.bind(shadowRoot2);
+    shadowRoot2.addEventListener = (...args: Parameters<EventTarget['addEventListener']>) => {
+      if (args[0] === 'change') shadow2Listeners++;
+      return origAdd2(...args);
+    };
+    shadowRoot2.removeEventListener = (...args: Parameters<EventTarget['removeEventListener']>) => {
+      if (args[0] === 'change') shadow2Listeners--;
+      return origRemove2(...args);
+    };
+
+    let release2!: () => void;
+    const gate2 = new Promise<void>((r) => { release2 = r; });
+    const handle2 = installIslandDelegation(
+      { 'shadow-dispose-island': () => gate2 },
+      { root: doc as unknown as Document },
+    );
+    const ev2 = new Event('focusin', { bubbles: true, composed: true });
+    Object.defineProperty(ev2, 'composedPath', { value: () => [input, shadowRoot2, island2, doc] });
+    doc.dispatchEvent(ev2);
+    assert.equal(shadow2Listeners, 1);
+
+    handle2.dispose();
+    assert.equal(shadow2Listeners, 0);
+
+    let reinsertedShadow2 = 0;
+    Map.prototype.set = function (key: unknown, value: unknown) {
+      if (key === shadowRoot2) reinsertedShadow2++;
+      return origMapSet.call(this, key, value);
+    };
+    try {
+      release2();
+      await settle();
+    } finally {
+      Map.prototype.set = origMapSet;
+    }
+    assert.equal(reinsertedShadow2, 0, 'late drop after dispose must never re-insert shadowRoot2 into shadows map');
+    handle2.dispose();
+    assert.equal(shadow2Listeners, 0);
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});

@@ -79,7 +79,7 @@ const g = globalThis as unknown as {
 
 function bump<K>(map: Map<K, number>, key: K, delta: number): number {
   const next = (map.get(key) ?? 0) + delta;
-  if (next) map.set(key, next);
+  if (next > 0) map.set(key, next);
   else map.delete(key);
   return next;
 }
