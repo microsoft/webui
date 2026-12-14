@@ -3520,6 +3520,108 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__getLifecycleStateForTests().completed, true);
   });
 
+  test('does not re-decode a blocked paused head on subsequent parser turns and clears blocked state on unpause, halt, and reset', async () => {
+    const origParse = JSON.parse;
+    let parseCalls = 0;
+    const parseSpy: typeof JSON.parse = function (text, reviver) {
+      parseCalls++;
+      return origParse.call(JSON, text, reviver);
+    };
+
+    const counts: number[] = [];
+    const ticker = element('blocked-ticker', {
+      hook() {},
+      setState(state) {
+        counts.push(state.count as number);
+      },
+    });
+    const latePanel = element('blocked-late', { hook() {} });
+    predefine('blocked-ticker', 'blocked-late');
+
+    try {
+      // Commit boundary 0 as Updatable (seq 0) and pause while fallback loads.
+      enqueue(buildUpdatableBoundary(0, 0, [ticker], { state: { count: 0 } }).sentinel);
+      await flush();
+      configureDpuFallback([() => {}], true);
+
+      JSON.parse = parseSpy;
+
+      // One gap-free update (seq 1) still drains normally.
+      enqueue(buildStateUpdate(1, 0, { count: 1 }).sentinel);
+      await flush();
+      assert.deepEqual(counts, [1]);
+      assert.equal(parseCalls, 1);
+
+      // First gapped update (seq 3, behind unadopted checkpoint seq 2) is decoded once, then blocks.
+      enqueue(buildStateUpdate(3, 0, { count: 3 }).sentinel);
+      await flush();
+      assert.deepEqual(counts, [1]);
+      assert.equal(parseCalls, 2);
+
+      // 15 subsequent parser turns (including re-registering disconnect via configureDpuFallback(..., true))
+      // must perform ZERO additional JSON.parse calls on the blocked head.
+      for (let seq = 4; seq < 19; seq++) {
+        enqueue(buildStateUpdate(seq, 0, { count: seq }).sentinel);
+        await flush();
+      }
+      configureDpuFallback([() => {}], true);
+      enqueue(buildUpdatableBoundary(2, 1, [latePanel], { state: {} }).sentinel);
+      await flush();
+      assert.equal(parseCalls, 2, 'blocked head must not be re-decoded on later parser turns');
+
+      // Unpausing reorders and drains seq 2..18 cleanly.
+      configureDpuFallback(null, false);
+      enqueue(buildMarkerless(19, 1, {}).sentinel);
+      await flush();
+      assert.equal(__isHaltedForTests(), false);
+      assert.equal(counts.length, 17);
+      assert.equal(counts[counts.length - 1], 18);
+      assert.equal(__getLifecycleStateForTests().completed, true);
+
+      // Blocked state must also clear on halt + reset so a new paused session drains gap-free updates.
+      JSON.parse = origParse;
+      __resetStreamingCoordinatorForTests();
+      __resetLifecycleForTests();
+      beginStreamingGate();
+      const { restore } = captureErrors();
+      try {
+        let countAfterReset = 0;
+        const t2 = element('blocked-ticker-2', {
+          hook() {},
+          setState(state) {
+            countAfterReset = state.count as number;
+          },
+        });
+        predefine('blocked-ticker-2');
+        enqueue(buildUpdatableBoundary(0, 0, [t2], { state: { count: 0 } }).sentinel);
+        await flush();
+        configureDpuFallback([() => {}], true);
+        // Trigger blocked state (seq 2 ahead of seq 1), then overflow replay to halt.
+        enqueue(buildStateUpdate(2, 0, { count: 2 }).sentinel);
+        await flush();
+        for (let i = 0; i < 4096; i++) {
+          enqueue(buildStateUpdate(i + 3, 0, { count: i + 3 }).sentinel);
+        }
+        assert.equal(__isHaltedForTests(), true);
+
+        // Reset and verify gap-free paused updates drain immediately (not stuck blocked).
+        __resetStreamingCoordinatorForTests();
+        __resetLifecycleForTests();
+        beginStreamingGate();
+        enqueue(buildUpdatableBoundary(0, 0, [t2], { state: { count: 0 } }).sentinel);
+        await flush();
+        configureDpuFallback([() => {}], true);
+        enqueue(buildStateUpdate(1, 0, { count: 99 }).sentinel);
+        await flush();
+        assert.equal(countAfterReset, 99);
+      } finally {
+        restore();
+      }
+    } finally {
+      JSON.parse = origParse;
+    }
+  });
+
   test('an element-cap breach aborts instead of partially committing', async () => {
     const roots: FakeElement[] = [];
     for (let i = 0; i < 10_001; i++) {

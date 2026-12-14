@@ -26,24 +26,23 @@ type StateRoot = Element & {
  * that root alone. Rethrowing would let one app-level bug strand every later
  * boundary on the page, so the failure is reported and the caller continues.
  *
- * Returns `false` only when the target has no `setState` at all. That is a
- * framework invariant violation rather than an application error, so the
- * decision to halt belongs to the caller that owns the stream.
+ * Returns an error message only when the target has no `setState` at all.
+ * That is a framework invariant violation rather than an application error,
+ * so the decision to halt belongs to the caller that owns the stream.
  */
 export function applyStateUpdate(
   el: Element,
   patch: Record<string, unknown>,
-): boolean {
+): string | null {
   const root = el as StateRoot;
-  if (typeof root.setState !== 'function') return false;
+  const tag = root.tagName.toLowerCase();
+  if (typeof root.setState !== 'function') return `<${tag}> lacks setState()`;
   try {
     root.setState(patch);
   } catch (error) {
     console.error(
-      `[WebUI] streaming: state update failed for <${
-        root.tagName.toLowerCase()
-      }>: ${streamingErrorMessage(error)}`,
+      `[WebUI] streaming: state update failed for <${tag}>: ${streamingErrorMessage(error)}`,
     );
   }
-  return true;
+  return null;
 }

@@ -89,13 +89,14 @@ let terminalValidationScheduled = false;
 let coordinatorGeneration = 0;
 let retainedUpdateRoots = 0;
 let dpuFallback: readonly [(flush?: boolean) => void, (() => void)?] | null = null;
-let dpuPaused = false;
+/** 0 = running, 1 = paused (draining gap-free updates), 2 = paused and blocked on head. */
+let dpuPaused = 0;
 let parserCompleted = false;
 
 function clearDpuFallback(flush?: boolean): void {
   dpuFallback?.[0](flush);
   dpuFallback = null;
-  dpuPaused = false;
+  dpuPaused = 0;
 }
 
 function admitReplay(): void {
@@ -105,13 +106,14 @@ function admitReplay(): void {
 }
 
 function scheduleDrain(): void {
-  if (!pumpScheduled) {
+  if (!pumpScheduled && dpuPaused < 2) {
     pumpScheduled = true;
     queueMicrotask(drainQueue);
   }
 }
 
 function finishDrain(): void {
+  compactReplay();
   if (dpuPaused) return;
   queue.length = queueHead = 0;
   scheduleTerminalValidation();
@@ -128,7 +130,8 @@ export function configureDpuFallback(
     return false;
   }
   dpuFallback = hooks;
-  if (paused !== undefined && !(dpuPaused = paused)) {
+  if (paused !== undefined && !(dpuPaused = paused ? dpuPaused || 1 : 0)) {
+    compactReplay();
     if (queueHead < queue.length) replay.push(...queue.slice(queueHead)), queue.length = queueHead = 0;
     if (replay.length) sortSentinels(replay, true), admitReplay();
     if (queueHead < queue.length || parserCompleted) scheduleDrain();
@@ -158,10 +161,10 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
   // sentinel (`update()` or `terminal`) that arrived in the same chunk.
   dpuFallback?.[1]?.();
   if (halted) return;
-  const buffered = dpuPaused || replay.length > 0;
+  const buffered = dpuPaused || replay.length;
   const cap = buffered ? MAX_REPLAY_RECORDS : MAX_QUEUED_RECORDS;
   if ((buffered ? replay.length : queue.length - queueHead) >= cap) {
-    failBoundary(sentinel, `queued boundaries exceed ${cap}`);
+    failBoundary(sentinel, `queued boundaries exceed ${cap}`, true);
     return;
   }
   if (buffered && !dpuPaused) replay.unshift(sentinel);
@@ -169,37 +172,40 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
   scheduleDrain();
 }
 
+let pausedIdx = 0;
+
+function compactReplay(): void {
+  if (pausedIdx && !halted) replay.splice(0, pausedIdx);
+  pausedIdx = 0;
+}
+
+function stepDrain(): boolean {
+  if (halted) return false;
+  const inReplay = dpuPaused && queueHead >= queue.length;
+  const list = inReplay ? replay : queue;
+  const head = inReplay ? pausedIdx : queueHead;
+  if (head >= list.length) return false;
+  const sentinel = list[head];
+  if (!dpuPaused) {
+    queueHead++;
+    admitReplay();
+  }
+  if (!processSentinel(sentinel)) return !(dpuPaused = 2);
+  if (dpuPaused && !halted) {
+    if (inReplay) pausedIdx++;
+    else if (++queueHead === queue.length) queue.length = queueHead = 0;
+  }
+  return true;
+}
+
 function drainQueue(): void {
   const raw = (window as unknown as { __WEBUI_STREAMING_SLICE_MS__?: unknown })
     .__WEBUI_STREAMING_SLICE_MS__;
-  let pausedIdx = 0;
-  const compactReplay = (): void => {
-    if (pausedIdx && !halted) replay.splice(0, pausedIdx);
-    pausedIdx = 0;
-  };
-  const step = (): boolean => {
-    if (halted) return false;
-    const inReplay = dpuPaused && queueHead >= queue.length;
-    const list = inReplay ? replay : queue;
-    const head = inReplay ? pausedIdx : queueHead;
-    if (head >= list.length) return false;
-    const sentinel = list[head];
-    if (!dpuPaused) {
-      queueHead++;
-      admitReplay();
-    }
-    if (!processSentinel(sentinel, dpuPaused)) return false;
-    if (dpuPaused && !halted) {
-      if (inReplay) pausedIdx++;
-      else if (++queueHead === queue.length) queue.length = queueHead = 0;
-    }
-    return true;
-  };
   if (typeof raw === 'number' && raw > 0) {
     const generation = coordinatorGeneration;
     const now = (): number => perf?.now() ?? Date.now();
     let deadline = now() + raw;
-    if (step()) {
+    if (stepDrain()) {
       slicedDrainActive = true;
       void (async () => {
         do {
@@ -210,8 +216,7 @@ function drainQueue(): void {
             if (generation !== coordinatorGeneration) return void (slicedDrainActive = false);
             deadline = now() + raw;
           }
-        } while (step());
-        compactReplay();
+        } while (stepDrain());
         slicedDrainActive = pumpScheduled = false;
         finishDrain();
       })();
@@ -219,8 +224,7 @@ function drainQueue(): void {
     }
   }
   pumpScheduled = false;
-  while (step());
-  compactReplay();
+  while (stepDrain());
   finishDrain();
 }
 
@@ -231,7 +235,7 @@ function sortSentinels(list: Element[], desc = false): void {
   let ordered = true;
   for (const el of list) {
     const t = findBoundaryScript(el)?.textContent;
-    const n = t ? parseInt(t.slice(t.indexOf('[') + 1, 13), 10) : 1e9;
+    const n = t ? parseInt(t.slice(t.indexOf('[') + 1), 10) : -1;
     const s = n >= 0 ? n : 1e9;
     if (s < prev) ordered = false;
     m.set(el, (prev = s));
@@ -257,18 +261,18 @@ function fail(reason: string): void {
   streamingHooks.spans?.[3]();
   clearUpdatableBoundaries();
   clearRangeState();
-  if (typeof window !== 'undefined') {
+  if (typeof window < 'u') {
     delete (window as { __webui?: { virtualSeeds?: unknown } }).__webui?.virtualSeeds;
   }
   settlePendingTerminal(false);
   while (queueHead < queue.length) discardRejectedBoundary(queue[queueHead++]);
   for (const el of replay) discardRejectedBoundary(el);
-  queue.length = queueHead = replay.length = 0;
+  queue.length = queueHead = replay.length = pausedIdx = 0;
   abandonDeferredDocumentRoots();
 }
 
-function failBoundary(sentinel: Element, reason: string, pausedOnly?: boolean): boolean {
-  if (pausedOnly) return false;
+function failBoundary(sentinel: Element, reason: string, force?: boolean): boolean {
+  if (dpuPaused && !force) return false;
   discardRejectedBoundary(sentinel);
   fail(reason);
   return true;
@@ -282,24 +286,24 @@ function discardRejectedBoundary(sentinel: Element): void {
   removeBoundaryScaffolding(sentinel, scriptEl, startMarker, endMarker);
 }
 
-function processSentinel(sentinel: Element, pausedOnly: boolean): boolean {
-  if (terminalCommitted) return failBoundary(sentinel, 'record after terminal', pausedOnly);
+function processSentinel(sentinel: Element): boolean {
+  if (terminalCommitted) return failBoundary(sentinel, 'record after terminal');
 
   const scriptEl = findBoundaryScript(sentinel);
-  if (!scriptEl) return failBoundary(sentinel, 'missing boundary script', pausedOnly);
+  if (!scriptEl) return failBoundary(sentinel, 'missing boundary script');
 
   const parsed = parseBoundaryEnvelope(scriptEl.textContent ?? '');
-  if (!parsed.ok) return failBoundary(sentinel, parsed.reason, pausedOnly);
+  if (!parsed.ok) return failBoundary(sentinel, parsed.reason);
 
   const [sequence, kind, target, payload] = parsed.envelope;
   if (sequence !== nextExpectedRecordSequence) {
-    return failBoundary(sentinel, `expected sequence ${nextExpectedRecordSequence}, got ${sequence}`, pausedOnly);
+    return failBoundary(sentinel, `expected sequence ${nextExpectedRecordSequence}, got ${sequence}`);
   }
 
-  if (kind === RECORD_KIND_STATE_UPDATE || (!pausedOnly && kind === RECORD_KIND_TERMINAL)) {
+  if (kind === RECORD_KIND_STATE_UPDATE || (!dpuPaused && kind === RECORD_KIND_TERMINAL)) {
     const terminal = kind === RECORD_KIND_TERMINAL;
     if (findRangeEndMarkerByPrefix(scriptEl)) {
-      return failBoundary(sentinel, `${terminal ? 'terminal' : 'state update'} must be markerless`, pausedOnly);
+      return failBoundary(sentinel, `${terminal ? 'terminal' : 'state update'} must be markerless`);
     }
     if (terminal) {
       if (streamingHooks.spans?.[4]()) return failBoundary(sentinel, 'terminal with open spans');
@@ -315,8 +319,8 @@ function processSentinel(sentinel: Element, pausedOnly: boolean): boolean {
       return true;
     }
     const boundary = updatableBoundaries.get(target);
-    if (!boundary) return failBoundary(sentinel, `boundary ${target} is not updatable`, pausedOnly);
-    if (pausedOnly && !isPlainObject(payload)) return false;
+    if (!boundary) return failBoundary(sentinel, `boundary ${target} is not updatable`);
+    if (dpuPaused && !isPlainObject(payload)) return false;
     nextExpectedRecordSequence++;
     try {
       if (boundary[3]) {
@@ -326,9 +330,8 @@ function processSentinel(sentinel: Element, pausedOnly: boolean): boolean {
         );
       }
       for (const root of boundary[0]) {
-        if (!applyStateUpdate(root, payload as Record<string, unknown>)) {
-          throw new Error(`<${root.tagName.toLowerCase()}> lacks setState()`);
-        }
+        const err = applyStateUpdate(root, payload as Record<string, unknown>);
+        if (err) throw new Error(err);
       }
       notifyCommit(`${BOUNDARY_MARK_PREFIX}${target}${UPDATE_MARK_SUFFIX}`, sequence, 'update');
     } catch (error) {
@@ -338,7 +341,7 @@ function processSentinel(sentinel: Element, pausedOnly: boolean): boolean {
     }
     return true;
   }
-  if (pausedOnly) return false;
+  if (dpuPaused) return false;
 
   const isSpan = kind === RECORD_KIND_SPAN_COMPLETION;
   if (!isSpan && kind !== RECORD_KIND_FINAL_CHECKPOINT && kind !== RECORD_KIND_UPDATABLE_CHECKPOINT) {
@@ -483,7 +486,7 @@ function settlePendingTerminal(success: boolean): void {
 
 /** Install the one-shot parser-completion guard for a truncated stream. */
 export function installStreamingTruncationGuard(): void {
-  if (typeof document === 'undefined') return;
+  if (typeof document > 'u') return;
   const g = coordinatorGeneration;
   const run = (): void => {
     if (g !== coordinatorGeneration) return;
@@ -514,7 +517,7 @@ export function resetStreamingCoordinatorStateForTests(): void {
   coordinatorGeneration++;
   clearDpuFallback();
   committedBoundaries.fill(0);
-  queue.length = queueHead = replay.length = nextExpectedRecordSequence = 0;
+  queue.length = queueHead = replay.length = pausedIdx = nextExpectedRecordSequence = 0;
   pumpScheduled = slicedDrainActive = halted = terminalCommitted = terminalValidationScheduled = parserCompleted = false;
   pendingTerminalSequence = null;
 }

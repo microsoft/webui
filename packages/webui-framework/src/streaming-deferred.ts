@@ -153,9 +153,8 @@ function joinBoundaryUpdates(
   updates: PendingBoundaryUpdates,
 ): void {
   if (updates[1]) updates[0].push(el);
-  if (updates[4] && !applyStateUpdate(el, updates[4])) {
-    fail(`<${tagOf(el)}> lacks setState()`);
-  }
+  const err = updates[4] && applyStateUpdate(el, updates[4]);
+  if (err) fail(err);
 }
 
 /**
