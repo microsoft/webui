@@ -1,1 +1,1 @@
-import{a as e,o as t}from"./docs-theme-toggle-3hOoFpHo.js";t({styles:e});
+import{a as e,o as t}from"./docs-theme-toggle-CI4mclR_.js";t({styles:e});
