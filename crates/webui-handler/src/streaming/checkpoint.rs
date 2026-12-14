@@ -9,6 +9,7 @@ use super::inventory::{
     replace_checkpoint_reachability,
 };
 use super::state::StateUpdatePlan;
+use super::state_ref::{commit_range_state, plan_range_state_ref, RangeStateInput, StateRefDelta};
 use super::{flush_streaming_transport, streaming_state, MarkerBuffer};
 use crate::plugin::WebUiTemplatePayload;
 use crate::{
@@ -54,45 +55,6 @@ impl RangeRecord {
             } => RECORD_KIND_FINAL_CHECKPOINT,
             Self::Span { .. } => RECORD_KIND_SPAN_COMPLETION,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum StateDelta {
-    Empty,
-    Keys,
-    FullExceptLast,
-}
-
-/// Build `current - base` while proving that the sorted base is a subset.
-fn collect_state_key_delta(base: &[u32], current: &[u32], delta: &mut Vec<u32>) -> bool {
-    let mut base_index = 0usize;
-    let mut current_index = 0usize;
-    while current_index < current.len() {
-        if base_index == base.len() {
-            delta.extend_from_slice(&current[current_index..]);
-            return true;
-        }
-        match current[current_index].cmp(&base[base_index]) {
-            std::cmp::Ordering::Less => {
-                delta.push(current[current_index]);
-                current_index += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                current_index += 1;
-                base_index += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                delta.clear();
-                return false;
-            }
-        }
-    }
-    if base_index == base.len() {
-        true
-    } else {
-        delta.clear();
-        false
     }
 }
 
@@ -175,7 +137,7 @@ impl WebUIHandler {
             checkpoint_tags.iter().copied(),
             &mut state_key_ids,
         );
-        let hydration_reads = if requires_full_state {
+        let mut hydration_reads = if requires_full_state {
             None
         } else {
             crate::hydration_reads::select(
@@ -191,76 +153,22 @@ impl WebUIHandler {
             )?
         };
         let has_narrow_state = hydration_reads.is_some();
-        let (
-            record_sequence,
-            state_revision,
-            last_state_record_sequence,
-            last_state_revision,
-            last_state_full,
-            last_state_narrow,
-            mut last_state_key_ids,
-            mut state_delta_key_ids,
-        ) = {
+        let (record_sequence, mut range_state) = {
             let streaming = streaming_state(context)?;
             (
                 streaming.next_record_sequence,
-                streaming.state_revision,
-                streaming.last_state_record_sequence,
-                streaming.last_state_revision,
-                streaming.last_state_full,
-                streaming.last_state_narrow,
-                std::mem::take(&mut streaming.last_state_key_ids),
-                std::mem::take(&mut streaming.state_delta_key_ids),
+                std::mem::take(&mut streaming.range_state),
             )
         };
-        state_delta_key_ids.clear();
-        let can_reference = context
-            .state
-            .as_object()
-            .is_some_and(|state| !state.is_empty())
-            && last_state_record_sequence.is_some()
-            && last_state_revision == state_revision;
-        let can_reference = can_reference && (last_state_full || !last_state_key_ids.is_empty());
-        let state_ref = last_state_record_sequence.and_then(|sequence| {
-            if !can_reference {
-                return None;
-            }
-            if has_narrow_state || last_state_narrow {
-                // Key-level deltas cannot merge two partial objects. Only
-                // identical read resources prove the same shape here.
-                return (has_narrow_state
-                    && last_state_narrow
-                    && checkpoint_tags == last_state_key_ids)
-                    .then_some((sequence, StateDelta::Empty));
-            }
-            if requires_full_state {
-                return Some((
-                    sequence,
-                    if last_state_full {
-                        StateDelta::Empty
-                    } else {
-                        StateDelta::FullExceptLast
-                    },
-                ));
-            }
-            if last_state_full
-                || !collect_state_key_delta(
-                    &last_state_key_ids,
-                    &state_key_ids,
-                    &mut state_delta_key_ids,
-                )
-            {
-                return None;
-            }
-            Some((
-                sequence,
-                if state_delta_key_ids.is_empty() {
-                    StateDelta::Empty
-                } else {
-                    StateDelta::Keys
-                },
-            ))
-        });
+        let range_input = RangeStateInput {
+            protocol: context.protocol,
+            reachability: checkpoint_reachability,
+            state: context.state,
+            checkpoint_tags: &checkpoint_tags,
+            state_key_ids: &state_key_ids,
+            requires_full_state,
+        };
+        let state_ref = plan_range_state_ref(&mut range_state, &range_input, &mut hydration_reads);
         let chain = if first_checkpoint {
             crate::WebUIHandler::ensure_request_route_chain(context);
             match context.route_chain.as_deref() {
@@ -334,6 +242,15 @@ impl WebUIHandler {
                 sources.clear();
             }
         }
+        if context.has_style_only_inlined && context.css_strategy != CssStrategy::Style {
+            crate::collect_style_only_inlined_assets(
+                context.protocol,
+                context.css_strategy,
+                &context.rendered_components,
+                &component_styles,
+                (&mut css_hrefs, &mut style_specs, &mut deferred_css_modules),
+            );
+        }
         for resource in component_styles.resource_names() {
             let Some(&index) = context.style_resource_index.get(resource) else {
                 continue;
@@ -354,27 +271,43 @@ impl WebUIHandler {
             .as_ref()
             .map_or("", |streaming| streaming.inventory_hex.as_str());
         let bootstrap_state = match state_ref {
-            Some((record_sequence, delta)) => {
-                let delta = match delta {
-                    StateDelta::Empty => None,
-                    StateDelta::Keys => Some(StateSelection::KeyIds(HydrationKeySelection {
-                        ids: &state_delta_key_ids,
-                        index: checkpoint_reachability,
-                    })),
-                    StateDelta::FullExceptLast => {
-                        Some(StateSelection::FullExceptKeyIds(HydrationKeySelection {
-                            ids: &last_state_key_ids,
+            Some(planned) => {
+                let (delta, reads) = match planned.delta {
+                    StateRefDelta::Empty => (None, None),
+                    StateRefDelta::KeyIds => (
+                        Some(StateSelection::KeyIds(HydrationKeySelection {
+                            ids: &range_state.delta_key_ids,
                             index: checkpoint_reachability,
-                        }))
-                    }
+                        })),
+                        None,
+                    ),
+                    StateRefDelta::ChangedKeyNames => (
+                        Some(StateSelection::KeyBoxed(range_state.changed_keys.keys())),
+                        None,
+                    ),
+                    StateRefDelta::FullExceptRetained => (
+                        Some(StateSelection::FullExceptKeyIds(HydrationKeySelection {
+                            ids: &range_state.retained_key_ids,
+                            index: checkpoint_reachability,
+                        })),
+                        None,
+                    ),
+                    StateRefDelta::KeyIdsAndReads => (
+                        Some(StateSelection::KeyIds(HydrationKeySelection {
+                            ids: &range_state.delta_key_ids,
+                            index: checkpoint_reachability,
+                        })),
+                        hydration_reads,
+                    ),
                 };
                 WebUiBootstrapState::Reference {
-                    record_sequence,
+                    record_sequence: planned.record_sequence,
                     value: context.state,
                     delta,
+                    reads,
                 }
             }
-            _ => WebUiBootstrapState::Complete {
+            None => WebUiBootstrapState::Complete {
                 value: context.state,
                 reads: hydration_reads,
                 selection: if requires_full_state {
@@ -505,22 +438,14 @@ impl WebUIHandler {
             }
             streaming.update_plans[target] = Some(plan);
         }
-        last_state_key_ids.clear();
-        if has_narrow_state {
-            last_state_key_ids.extend_from_slice(&checkpoint_tags);
-        } else if !requires_full_state {
-            last_state_key_ids.extend_from_slice(&state_key_ids);
-        }
-        state_delta_key_ids.clear();
-        {
-            let streaming = streaming_state(context)?;
-            streaming.last_state_record_sequence = Some(record_sequence);
-            streaming.last_state_revision = state_revision;
-            streaming.last_state_full = requires_full_state;
-            streaming.last_state_narrow = has_narrow_state;
-            streaming.last_state_key_ids = last_state_key_ids;
-            streaming.state_delta_key_ids = state_delta_key_ids;
-        }
+        commit_range_state(
+            &mut range_state,
+            record_sequence,
+            &range_input,
+            state_ref,
+            has_narrow_state,
+        );
+        streaming_state(context)?.range_state = range_state;
         finish_capture(
             context,
             CapturedBuffers {

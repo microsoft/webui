@@ -1,0 +1,21 @@
+{
+  "title": "Non-form card",
+  "query": "Hello world",
+  "note": "Alpha Beta Gamma",
+  "commitText": "initial commit",
+  "agree": false,
+  "plans": ["free", "pro", "team"],
+  "plan": "free",
+  "untouchedPlan": "free",
+  "extPlan": "free",
+  "roles": [
+    { "value": "viewer", "label": "Viewer" },
+    { "value": "editor", "label": "Editor" },
+    { "value": "admin", "label": "Admin" }
+  ],
+  "role": "viewer",
+  "sizeTwoRole": "viewer",
+  "groupedRole": "",
+  "disabledRole": "",
+  "status": "initial"
+}

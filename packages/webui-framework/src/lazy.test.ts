@@ -5,7 +5,8 @@ import { strict as assert } from 'node:assert';
 import { after, test } from 'node:test';
 import { whenRendered } from './render-completion.js';
 import { evaluateCondition } from './template-conditions.js';
-import type { CondBinding, TemplateInstance } from './element/types.js';
+import type { CondSlot, TemplateInstance } from './element/types.js';
+import type { LazyCondHandle } from './lazy-runtime.js';
 import type { CompiledCondition, CompiledConditionalMeta, TemplateMeta } from './template-types.js';
 
 interface FakeScript {
@@ -113,12 +114,18 @@ function lazyCondition(id: string, trigger: 1 | 2 | 3 | 4): CompiledConditionalM
   return [[[0], [0]], id, [0, 0], trigger];
 }
 
-/** A binding in a live owner instance unless `detached`. */
-function bindingFor(id: string, detached = false): CondBinding {
-  const owner = { conds: [] as CondBinding[] } as unknown as TemplateInstance;
-  const binding = { blockIndex: id, owner, instance: null } as unknown as CondBinding;
-  if (!detached) owner.conds.push(binding);
-  return binding;
+/** A lazy handle in a live owner instance unless `detached`. */
+function bindingFor(id: string, detached = false): LazyCondHandle {
+  const anchor = { parentNode: {} } as unknown as Comment;
+  const owner = {
+    meta: { h: '', c: [[[() => true, []], id, [0, 0]]] },
+    container: null,
+    nodes: [],
+    targets: [],
+    conds: (detached ? [] : [anchor]) as CondSlot[],
+    repeats: [],
+  } as TemplateInstance;
+  return runtime.getLazyHandle(owner, 0, id);
 }
 
 const registry = (): Record<string, TemplateMeta> => browser.__webui.templates ?? {};
@@ -160,19 +167,37 @@ test('a pack loads once, uses compiled condition data without scripts, and merge
   assert.equal(requests.length, 1, 'a registered region needs no request');
 });
 
-test('invalid or failed packs reject with guidance and the next load retries', async () => {
-  const id = region('retry-owner');
-  const url = '_webui/packs/retry-owner.0002.json';
+test('transient pack failures retry on the next load while terminal failures stay cached', async () => {
+  const transientId = region('retry-owner');
+  const transientUrl = '_webui/packs/retry-owner.0002.json';
   requests.length = 0;
-  await assert.rejects(runtime.load(id, url), /failed with HTTP 404/);
-  serve(url, pack('retry-owner', { fragment: region('other-owner') }));
-  await assert.rejects(runtime.load(id, url), /is not the template pack for lazy region/);
-  serve(url, pack('retry-owner', { version: 2 }));
-  await assert.rejects(runtime.load(id, url), /Serve packs from the same build/);
-  serve(url, pack('retry-owner'));
-  await runtime.load(id, url);
-  assert.equal(requests.length, 4);
-  assert.ok(registry()[id]);
+  responses.set(transientUrl, () => new Response('unavailable', { status: 503 }));
+  await assert.rejects(runtime.load(transientId, transientUrl), /failed with HTTP 503/);
+  serve(transientUrl, pack('retry-owner'));
+  await runtime.load(transientId, transientUrl);
+  assert.equal(requests.length, 2);
+  assert.ok(registry()[transientId]);
+
+  // Terminal pack failures: HTTP 404, HTTP 410, wrong fragment, wrong version, wrong type.
+  const cases: [ordinal: number, suffix: string, respond: () => Response, pattern: RegExp][] = [
+    [1, '404', () => new Response('missing', { status: 404 }), /failed with HTTP 404/],
+    [2, '410', () => new Response('gone', { status: 410 }), /failed with HTTP 410/],
+    [3, 'fragment', () => new Response(JSON.stringify(pack('retry-owner', { fragment: region('other-owner') }))), /is not the template pack for lazy region/],
+    [4, 'version', () => new Response(JSON.stringify(pack('retry-owner', { version: 2 }))), /Serve packs from the same build/],
+    [5, 'type', () => new Response(JSON.stringify(pack('retry-owner', { type: 'other' }))), /is not the template pack for lazy region/],
+  ];
+  for (const [ordinal, suffix, respond, pattern] of cases) {
+    const id = region('retry-owner', ordinal);
+    const url = `_webui/packs/retry-owner.terminal-${suffix}.json`;
+    requests.length = 0;
+    responses.set(url, respond);
+    await assert.rejects(runtime.load(id, url), pattern);
+    // Subsequent loads reject from cache without issuing another network fetch.
+    await assert.rejects(runtime.load(id, url), pattern);
+    assert.equal(requests.length, 1, `${suffix} failure must not refetch`);
+    assert.equal(registry()[id], undefined);
+    responses.delete(url);
+  }
 });
 
 test('templates the page already owns are neither replaced nor re-executed', async () => {
@@ -216,22 +241,24 @@ test('templates only the template cache holds are registered again before their 
 test('regions no binding shows are released at idle and revived while their metadata lives', () => {
   const id = region('pack-owner');
   const template = registry()[id];
-  const binding = bindingFor(id);
-  binding.instance = {} as TemplateInstance;
-  runtime.opened(id, binding);
-  runtime.opened(id, binding);
+  const handle = bindingFor(id);
+  const active = { meta: { h: '' } } as TemplateInstance;
+  const anchor = {} as Comment;
+  handle.owner.conds[0] = active;
+  runtime.opened(id, handle);
+  runtime.opened(id, handle);
   runtime.disposed();
   runIdle();
   assert.equal(registry()[id], template, 'a shown region is kept');
 
-  binding.instance = null;
+  handle.owner.conds[0] = anchor;
   runtime.disposed();
-  binding.instance = {} as TemplateInstance;
+  handle.owner.conds[0] = active;
   runIdle();
   assert.equal(registry()[id], template, 'a region reopened before idle is kept');
 
-  // Disposing an owner clears the instance of every binding it contains.
-  binding.instance = null;
+  // Disposing an owner clears the slot of every conditional it contains.
+  handle.owner.conds[0] = anchor;
   runtime.disposed();
   runIdle();
   assert.equal(registry()[id], undefined);
@@ -245,10 +272,10 @@ test('regions no binding shows are released at idle and revived while their meta
 
 test('regions the page or a prefetch registered are never tracked or released', () => {
   const id = region('app-shell');
-  const binding = bindingFor(id);
-  binding.instance = {} as TemplateInstance;
-  runtime.opened(id, binding);
-  binding.instance = null;
+  const handle = bindingFor(id);
+  handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+  runtime.opened(id, handle);
+  handle.owner.conds[0] = {} as Comment;
   const before = idleCallbacks.length;
   runtime.disposed();
   assert.equal(idleCallbacks.length, before, 'nothing to check');
@@ -273,10 +300,10 @@ test('never-opened packs stay warm; closing releases only the root, not ordinary
     runtime.disposed();
     runIdle();
     assert.equal(registry()[id], root, 'never-opened warming is intentional');
-    const binding = bindingFor(id);
-    binding.instance = {} as TemplateInstance;
-    runtime.opened(id, binding);
-    binding.instance = null;
+    const handle = bindingFor(id);
+    handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+    runtime.opened(id, handle);
+    handle.owner.conds[0] = {} as Comment;
     runtime.disposed();
     runIdle();
     assert.equal(registry()[id], undefined);
@@ -338,10 +365,10 @@ test('idle and eager triggers prefetch at low priority after startup unless the 
   await new Promise(resolve => setTimeout(resolve, 0));
 
   // Show, close, and release the eager region; rendering its block again must not re-pin it.
-  const binding = bindingFor(eagerId);
-  binding.instance = {} as TemplateInstance;
-  runtime.opened(eagerId, binding);
-  binding.instance = null;
+  const handle = bindingFor(eagerId);
+  handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+  runtime.opened(eagerId, handle);
+  handle.owner.conds[0] = {} as Comment;
   runtime.disposed();
   runIdle();
   assert.equal(registry()[eagerId], undefined);
@@ -376,43 +403,60 @@ test('idle and eager triggers prefetch at low priority after startup unless the 
   }
 });
 
-test('activation loads at high priority, re-enters its host, and completion retries failures', async () => {
+test('activation loads at high priority, does not retry on $whenRendered, and recovers on explicit reactivation', async () => {
   const id = region('active-owner');
   const url = '_webui/packs/active-owner.0011.json';
-  const binding = bindingFor(id);
-  const mounted: CondBinding[] = [];
+  const handle = bindingFor(id);
+  const mounted: LazyCondHandle[] = [];
   const host = Object.assign(new EventTarget(), {
     isConnected: true,
     localName: 'active-owner',
-    $toggleCond(c: CondBinding): void {
-      if (runtime.resolve(id, 'active-owner', true)) mounted.push(c);
-      else runtime.activate(host, c, url);
+    $toggleCond(owner: TemplateInstance, index: number): void {
+      const h = runtime.getLazyHandle(owner, index, id);
+      if (runtime.resolve(id, 'active-owner', true)) mounted.push(h);
+      else runtime.activate(host, h, url);
     },
   }) as unknown as import('./lazy-runtime.js').LazyHost;
   requests.length = 0;
-  host.$toggleCond(binding);
-  host.$toggleCond(binding);
-  await assert.rejects(whenRendered(host), /failed with HTTP 404/);
-  assert.deepEqual(mounted, []);
-  assert.equal(reported.length, 1, 'the failed activation is reported once');
-  assert.match(String(reported[0]), /failed with HTTP 404/);
-  serve(url, pack('active-owner'));
-  await whenRendered(host);
-  assert.deepEqual(mounted, [binding]);
-  assert.deepEqual(requests, [{ url, priority: 'high' }, { url, priority: 'high' }]);
-  await whenRendered(host);
-  assert.equal(mounted.length, 1, 'settled hosts have nothing left to render');
+  reported.length = 0;
+  responses.set(url, () => new Response('unavailable', { status: 503 }));
+  try {
+    host.$toggleCond(handle.owner, handle.index);
+    host.$toggleCond(handle.owner, handle.index);
+    await assert.rejects(whenRendered(host), /failed with HTTP 503/);
+    assert.deepEqual(mounted, []);
+    assert.equal(reported.length, 1, 'the failed activation is reported once');
+    assert.match(String(reported[0]), /failed with HTTP 503/);
+
+    // Observing completion never triggers an implicit retry.
+    serve(url, pack('active-owner'));
+    await whenRendered(host);
+    assert.deepEqual(mounted, []);
+    assert.deepEqual(requests, [{ url, priority: 'high' }]);
+
+    // Explicit reactivation retries the transient failure and mounts the body.
+    host.$toggleCond(handle.owner, handle.index);
+    await whenRendered(host);
+    assert.deepEqual(mounted, [handle]);
+    assert.deepEqual(requests, [{ url, priority: 'high' }, { url, priority: 'high' }]);
+    await whenRendered(host);
+    assert.equal(mounted.length, 1, 'settled hosts have nothing left to render');
+  } finally {
+    responses.delete(url);
+  }
 });
 
 test('concurrent activations skip retry scans until a failure exists', async () => {
   const id = region('many-active');
   const url = '_webui/packs/many-active.json';
   const bindings = Array.from({ length: 32 }, () => bindingFor(id));
-  const mounted: CondBinding[] = [];
+  const mounted: LazyCondHandle[] = [];
   const host = Object.assign(new EventTarget(), {
     isConnected: true,
     localName: 'many-active',
-    $toggleCond(binding: CondBinding): void { mounted.push(binding); },
+    $toggleCond(owner: TemplateInstance, index: number): void {
+      mounted.push(runtime.getLazyHandle(owner, index, id));
+    },
   }) as unknown as import('./lazy-runtime.js').LazyHost;
   const resources = holdResources();
   const values = Map.prototype.values;
@@ -449,28 +493,33 @@ test('concurrent activations skip retry scans until a failure exists', async () 
   }
 });
 
-test('cancelling one failed region keeps another on the same host retryable', async () => {
+test('cancelling one failed region keeps another on the same host explicitly retryable without $whenRendered retries', async () => {
   const id = region('retry-siblings');
   const url = '_webui/packs/retry-siblings.json';
   const first = bindingFor(id);
   const second = bindingFor(id);
-  const mounted: CondBinding[] = [];
+  const mounted: LazyCondHandle[] = [];
   const host = Object.assign(new EventTarget(), {
     isConnected: true,
     localName: 'retry-siblings',
-    $toggleCond(binding: CondBinding): void {
-      if (runtime.resolve(id, 'retry-siblings', true)) mounted.push(binding);
-      else runtime.activate(host, binding, url);
+    $toggleCond(owner: TemplateInstance, index: number): void {
+      const h = runtime.getLazyHandle(owner, index, id);
+      if (runtime.resolve(id, 'retry-siblings', true)) mounted.push(h);
+      else runtime.activate(host, h, url);
     },
   }) as unknown as import('./lazy-runtime.js').LazyHost;
   host.addEventListener('lazyerror', event => { event.preventDefault(); });
+  responses.set(url, () => new Response('unavailable', { status: 503 }));
   try {
     runtime.activate(host, first, url);
     runtime.activate(host, second, url);
-    await assert.rejects(whenRendered(host), /failed with HTTP 404/);
+    await assert.rejects(whenRendered(host), /failed with HTTP 503/);
     await tick();
     runtime.cancelActivation(host, first);
     serve(url, pack('retry-siblings'));
+    await whenRendered(host);
+    assert.deepEqual(mounted, [], 'whenRendered must not implicitly retry failed siblings');
+    host.$toggleCond(second.owner, second.index);
     await whenRendered(host);
     assert.deepEqual(mounted, [second]);
   } finally {
@@ -743,16 +792,18 @@ test('the element waits for a closed region condition and never mounts into a di
     $meta?: TemplateMeta;
     $whenRendered(): Promise<void>;
   };
-  const binding = bindingFor(id, true);
-  Object.assign(binding, { condition: [() => open], anchor: { parentNode: {} } });
+  const handle = bindingFor(id);
+  handle.owner.meta.c = [[[() => open, []], id, [0, 0]]];
   requests.length = 0;
-  host.$toggleCond(binding);
+  host.$toggleCond(handle.owner, 0);
   assert.equal(requests.length, 0, 'a false condition loads nothing');
   open = true;
-  host.$toggleCond(binding);
+  host.$toggleCond(handle.owner, 0);
+  // Dispose owner slots while pack is in flight.
+  handle.owner.conds.length = 0;
   await whenRendered(host);
   assert.deepEqual(requests, [{ url, priority: 'high' }]);
-  assert.equal(binding.instance, null, 'the detached binding stays unmounted');
+  assert.equal(handle.owner.conds[0], undefined, 'the disposed owner stays unmounted');
   assert.ok(registry()[id], 'the pack stays available for the next activation');
   assert.equal(typeof host.$whenRendered, 'function');
   assert.equal(typeof (host as { $prefetch?: unknown }).$prefetch, 'function');
@@ -770,14 +821,15 @@ test('the element joins an installing pack instead of mounting before its resour
       isConnected: true,
       $meta: { v: 8, h: '', lp: { [id]: url } } as TemplateMeta,
     }) as unknown as import('./lazy-runtime.js').LazyHost;
-    // Detached bindings never mount, so the core needs no DOM here.
-    const first = bindingFor(id, true);
-    const second = bindingFor(id, true);
-    for (const binding of [first, second]) Object.assign(binding, { condition: [() => true], anchor: { parentNode: {} } });
+    // Dispose owners after activation starts so they never mount once resources settle.
+    const first = bindingFor(id);
+    const second = bindingFor(id);
     requests.length = 0;
-    host.$toggleCond(first);
+    host.$toggleCond(first.owner, 0);
+    first.owner.conds.length = 0;
     await until(() => registry()[id]);
-    host.$toggleCond(second);
+    host.$toggleCond(second.owner, 0);
+    second.owner.conds.length = 0;
     let settled = false;
     const done = whenRendered(host).then(() => { settled = true; });
     await tick();
@@ -785,8 +837,261 @@ test('the element joins an installing pack instead of mounting before its resour
     resources.release();
     await done;
     assert.deepEqual(requests, [{ url, priority: 'high' }]);
-    assert.equal(second.instance, null);
+    assert.equal(second.owner.conds[0], undefined);
   } finally {
     resources.restore();
   }
+});
+
+test('disconnecting >32 hosts still cancels an in-flight lazy activation at the microtask checkpoint while preserving same-turn reconnect', async () => {
+  const { TemplateElement } = await import('./template-element.js');
+  const id = region('bulk-disconnect-lazy');
+  const url = '_webui/packs/bulk-disconnect-lazy.json';
+  const deferred = Promise.withResolvers<Response>();
+  responses.set(url, () => deferred.promise);
+
+  const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+  const bgTasks: VoidFunction[] = [];
+  Object.defineProperty(globalThis, 'scheduler', {
+    configurable: true,
+    writable: true,
+    value: { postTask(cb: VoidFunction) { bgTasks.push(cb); return Promise.resolve(); } },
+  });
+
+  const makeHost = (withLazy: boolean) => {
+    const owner: TemplateInstance = {
+      meta: { h: '', c: withLazy ? [[[() => true, []], id, [0, 0]]] : undefined },
+      container: null, nodes: [], targets: [],
+      conds: withLazy ? [{ parentNode: {} } as unknown as Comment] : [],
+      repeats: [],
+    };
+    const host = Object.assign(Object.create(TemplateElement.prototype) as object, {
+      localName: 'bulk-disconnect-lazy',
+      isConnected: true,
+      $root: owner,
+      $hydrated: true,
+      $ready: true,
+      $meta: { v: 8, h: '', lp: { [id]: url } } as TemplateMeta,
+    }) as unknown as import('./lazy-runtime.js').LazyHost & {
+      isConnected: boolean;
+      $root: TemplateInstance | null;
+      connectedCallback(): void;
+      disconnectedCallback(): void;
+    };
+    return { host, owner };
+  };
+
+  let errors = 0;
+  const { host: detachedLazy, owner: detachedOwner } = makeHost(true);
+  const { host: movedLazy, owner: movedOwner } = makeHost(true);
+  // EventTarget dispatchEvent stub so lazyerror would be observable if fired.
+  const attachErrorSpy = (h: object) => {
+    Object.assign(h, {
+      dispatchEvent(ev: Event) {
+        if (ev.type === 'lazyerror') errors++;
+        return false;
+      },
+    });
+  };
+  attachErrorSpy(detachedLazy);
+  attachErrorSpy(movedLazy);
+
+  try {
+    // Start in-flight lazy activations on both hosts.
+    detachedLazy.$toggleCond(detachedOwner, 0);
+    movedLazy.$toggleCond(movedOwner, 0);
+
+    // Disconnect 35 plain hosts first so both lazy hosts sit past the 32-element sync teardown batch.
+    for (let i = 0; i < 35; i++) {
+      const { host } = makeHost(false);
+      host.isConnected = false;
+      host.disconnectedCallback();
+    }
+    detachedLazy.isConnected = false;
+    detachedLazy.disconnectedCallback();
+
+    // Disconnect and immediately reconnect movedLazy in the same synchronous turn.
+    movedLazy.isConnected = false;
+    movedLazy.disconnectedCallback();
+    movedLazy.isConnected = true;
+    movedLazy.connectedCallback();
+
+    // Flush microtasks ONLY (do NOT run background postTask callbacks yet!).
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.ok(bgTasks.length > 0, 'bulk disconnect yielded remaining hosts to background postTask');
+    assert.equal(detachedLazy.$root, null, 'detached host with pending lazy activation must destroy at microtask checkpoint');
+    assert.notEqual(movedLazy.$root, null, 'same-turn reconnected lazy host must remain mounted');
+
+    // Reject the in-flight pack before background teardown runs: detachedLazy must not fire lazyerror,
+    // while movedLazy (still connected) reports it once.
+    deferred.reject(new Error('late pack failure'));
+    await tick();
+    assert.equal(errors, 1, 'only the still-connected host receives lazyerror; detached host was cancelled at microtask');
+  } finally {
+    // Drain background tasks so module queue stays empty for subsequent tests.
+    while (bgTasks.length) bgTasks.shift()!();
+    runtime.cancelActivation(movedLazy, runtime.findLazyHandle(movedOwner, 0));
+    responses.delete(url);
+    if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+    else Reflect.deleteProperty(globalThis, 'scheduler');
+  }
+});
+
+test('ancestor whenRendered never retries failed descendant lazy regions or amplifies terminal failures', async () => {
+  const id = region('ancestor-storm');
+  const url = '_webui/packs/ancestor-storm.404.json';
+  const handle = bindingFor(id);
+  let lazyErrors = 0;
+  const child = Object.assign(new EventTarget(), {
+    isConnected: true,
+    localName: 'ancestor-storm',
+    parentNode: null as unknown,
+    contains(other: unknown) { return other === child; },
+    getRootNode() { return ancestor; },
+    $toggleCond(owner: TemplateInstance, index: number): void {
+      runtime.activate(child, runtime.getLazyHandle(owner, index, id), url);
+    },
+  }) as unknown as import('./lazy-runtime.js').LazyHost & { parentNode: unknown };
+  const ancestor = Object.assign(new EventTarget(), {
+    isConnected: true,
+    localName: 'page-shell',
+    parentNode: null,
+    contains(other: unknown) { return other === ancestor || other === child; },
+    getRootNode() { return ancestor; },
+  }) as unknown as Element;
+  child.parentNode = ancestor;
+  child.addEventListener('lazyerror', () => { lazyErrors++; });
+
+  requests.length = 0;
+  reported.length = 0;
+  child.$toggleCond(handle.owner, handle.index);
+  await assert.rejects(whenRendered(ancestor), /failed with HTTP 404/);
+  assert.equal(requests.length, 1);
+  assert.equal(lazyErrors, 1);
+  assert.equal(reported.length, 1);
+
+  // Repeated ancestor and host completion waits must not fetch or re-report.
+  await whenRendered(ancestor);
+  await whenRendered(ancestor);
+  await whenRendered(child);
+  assert.equal(requests.length, 1, 'ancestor whenRendered must never refetch');
+  assert.equal(lazyErrors, 1, 'ancestor whenRendered must never re-dispatch lazyerror');
+  assert.equal(reported.length, 1, 'ancestor whenRendered must never re-invoke reportError');
+
+  // Re-evaluating the still-true condition does not refetch, re-report, or reject completion.
+  child.$toggleCond(handle.owner, handle.index);
+  await whenRendered(ancestor);
+  assert.equal(requests.length, 1);
+  assert.equal(lazyErrors, 1);
+  assert.equal(reported.length, 1);
+
+  // Explicit close and reopen after a terminal 404 rejects completion without refetching or re-reporting.
+  runtime.cancelActivation(child, handle);
+  child.$toggleCond(handle.owner, handle.index);
+  await assert.rejects(whenRendered(child), /failed with HTTP 404/);
+  assert.equal(requests.length, 1, 'terminal 404 must not refetch on reopen');
+  assert.equal(lazyErrors, 1, 'terminal 404 must not re-dispatch lazyerror on reopen');
+  assert.equal(reported.length, 1, 'terminal 404 must not re-invoke reportError on reopen');
+});
+
+test('silent terminal prefetch caches the error and first activation reports it once without refetching', async () => {
+  const id = region('prefetch-terminal');
+  const url = '_webui/packs/prefetch-terminal.410.json';
+  const handle = bindingFor(id);
+  const host = Object.assign(new EventTarget(), {
+    isConnected: true,
+    localName: 'prefetch-terminal',
+    $toggleCond(): void {},
+  }) as unknown as import('./lazy-runtime.js').LazyHost;
+  let lazyErrors = 0;
+  host.addEventListener('lazyerror', () => { lazyErrors++; });
+  responses.set(url, () => new Response('gone', { status: 410 }));
+  try {
+    requests.length = 0;
+    reported.length = 0;
+    runtime.warmTemplatePack(id, url);
+    await tick();
+    runtime.warmTemplatePack(id, url);
+    await tick();
+    assert.equal(requests.length, 1, 'terminal 410 prefetch is cached and not refetched');
+    assert.equal(lazyErrors, 0, 'prefetch failures remain silent');
+    assert.equal(reported.length, 0);
+
+    runtime.activate(host, handle, url);
+    await assert.rejects(whenRendered(host), /failed with HTTP 410/);
+    assert.equal(requests.length, 1, 'activation reuses cached terminal failure without refetching');
+    assert.equal(lazyErrors, 1, 'first activation reports the terminal failure once');
+    assert.equal(reported.length, 1);
+
+    runtime.cancelActivation(host, handle);
+    runtime.activate(host, handle, url);
+    await assert.rejects(whenRendered(host), /failed with HTTP 410/);
+    assert.equal(requests.length, 1);
+    assert.equal(lazyErrors, 1, 'subsequent activation does not re-report terminal failure');
+    assert.equal(reported.length, 1);
+  } finally {
+    responses.delete(url);
+  }
+});
+
+test('two owners sharing a terminal pack failure each receive lazyerror once while global reportError fires at most once', async () => {
+  const id = region('shared-terminal');
+  const url = '_webui/packs/shared-terminal.404.json';
+  const makeHost = () => {
+    const host = Object.assign(new EventTarget(), {
+      isConnected: true,
+      localName: 'shared-terminal',
+      contains(other: unknown) { return other === host; },
+      getRootNode() { return host; },
+      $toggleCond(): void {},
+    }) as unknown as import('./lazy-runtime.js').LazyHost;
+    return host;
+  };
+
+  // Case 1: two owners both handle and cancel lazyerror so each can reset its own state.
+  const first = makeHost();
+  const second = makeHost();
+  const firstHandle = bindingFor(id);
+  const secondHandle = bindingFor(id);
+  const handled = { first: 0, second: 0 };
+  first.addEventListener('lazyerror', event => { event.preventDefault(); handled.first++; });
+  second.addEventListener('lazyerror', event => { event.preventDefault(); handled.second++; });
+
+  requests.length = 0;
+  reported.length = 0;
+  runtime.activate(first, firstHandle, url);
+  runtime.activate(second, secondHandle, url);
+  await Promise.all([
+    assert.rejects(whenRendered(first), /failed with HTTP 404/),
+    assert.rejects(whenRendered(second), /failed with HTTP 404/),
+  ]);
+  assert.equal(requests.length, 1, 'shared terminal failure fetches once');
+  assert.deepEqual(handled, { first: 1, second: 1 }, 'each active owner receives lazyerror once');
+  assert.equal(reported.length, 0, 'canceled lazyerror listeners suppress global reportError');
+
+  // Reopening an already-notified owner does not re-dispatch lazyerror or refetch.
+  runtime.cancelActivation(first, firstHandle);
+  runtime.activate(first, firstHandle, url);
+  await assert.rejects(whenRendered(first), /failed with HTTP 404/);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(handled, { first: 1, second: 1 });
+  assert.equal(reported.length, 0);
+
+  // Case 2: two uncanceled owners sharing the same terminal failure still each observe lazyerror,
+  // while global reportError() fires only once across the document.
+  const uncanceledA = makeHost();
+  const uncanceledB = makeHost();
+  const seen = { a: 0, b: 0 };
+  uncanceledA.addEventListener('lazyerror', () => { seen.a++; });
+  uncanceledB.addEventListener('lazyerror', () => { seen.b++; });
+  runtime.activate(uncanceledA, bindingFor(id), url);
+  runtime.activate(uncanceledB, bindingFor(id), url);
+  await Promise.all([
+    assert.rejects(whenRendered(uncanceledA), /failed with HTTP 404/),
+    assert.rejects(whenRendered(uncanceledB), /failed with HTTP 404/),
+  ]);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(seen, { a: 1, b: 1 }, 'each uncanceled owner receives lazyerror once');
+  assert.equal(reported.length, 1, 'global reportError fires at most once across owners');
 });

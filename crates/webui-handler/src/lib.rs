@@ -47,8 +47,9 @@ pub use webui_state::__derive::WebUIStateHandler as WebUIState;
 #[doc(hidden)]
 pub use webui_state::serde_json_preserves_order;
 pub use webui_state::{
-    with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, StateArrayRef, StateKind,
-    StateObject, StateObjectRef, StateRef, StateSeq, StateSource, TapeError,
+    with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, PatchedStateObject,
+    StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource,
+    TapeError, MAX_RETAINED_TAPE_BYTES,
 };
 
 /// Minimal HTML escaper for the 6 XSS-critical characters
@@ -62,9 +63,10 @@ pub use webui_state::{
 /// without having to pull in a separate HTML-escape crate.
 pub use html_encode::encode_safe;
 
-use plugin::BootstrapExtensionContext;
-use plugin::HandlerPlugin;
-use plugin::WebUiTemplatePayload;
+use plugin::{
+    BootstrapExtensionContext, HandlerPlugin, WebUiTemplatePayload, PLUGIN_HOOK_ELEMENT_DATA,
+    PLUGIN_HOOK_NON_RAW_BINDING, PLUGIN_HOOK_REPEAT_ITEM_END, PLUGIN_HOOK_SCOPE,
+};
 use route_handler::{ComponentReachabilityIndex, PreparedShadowStyle};
 use route_matcher::CompiledRouteIndex;
 use serde::ser::SerializeMap;
@@ -875,9 +877,18 @@ impl<'protocol> RenderFragmentList<'protocol> {
         let Some(prepared) = self.metadata.get(index) else {
             return ComponentRenderTarget::UNRESOLVED;
         };
+        let mut flags = 0u8;
+        if (prepared.detail & COMPONENT_CSS_TREE_KNOWN_BIT) != 0 {
+            flags |= ComponentRenderTarget::CSS_TREE_KNOWN;
+        }
+        if (prepared.detail & COMPONENT_OWNS_CSS_TREE_BIT) != 0 {
+            flags |= ComponentRenderTarget::OWNS_CSS_TREE;
+        }
         ComponentRenderTarget {
             fragment_slot: prepared.target,
-            shadow_style_slot: u16::try_from(prepared.detail).unwrap_or(NO_PREPARED_SHADOW_STYLE),
+            component_index: prepared.attr_start,
+            shadow_style_slot: (prepared.detail & 0xFFFF) as u16,
+            flags,
         }
     }
 
@@ -896,21 +907,53 @@ impl<'protocol> RenderFragmentList<'protocol> {
 const NO_RENDER_SLOT: u32 = u32::MAX;
 /// Sentinel for "this fragment is not an attribute fragment".
 const NO_ATTR_NAME: u32 = u32::MAX;
+/// Sentinel for "this component has no precomputed component index".
+const NO_COMPONENT_INDEX: u32 = u32::MAX;
+/// Number of inline component bits tracked per render without hashing.
+const INLINE_RENDERED_COMPONENT_BITS: usize = 128;
+/// Bit flags packed into `RenderFragmentMetadata::detail` for `Fragment::Component`.
+const COMPONENT_OWNS_CSS_TREE_BIT: u32 = 1 << 16;
+const COMPONENT_CSS_TREE_KNOWN_BIT: u32 = 1 << 17;
 
 #[derive(Clone, Copy)]
 struct ComponentRenderTarget {
     fragment_slot: u32,
+    component_index: u32,
     shadow_style_slot: u16,
+    flags: u8,
 }
 
 impl ComponentRenderTarget {
+    const OWNS_CSS_TREE: u8 = 1 << 0;
+    const CSS_TREE_KNOWN: u8 = 1 << 1;
+
     const UNRESOLVED: Self = Self {
         fragment_slot: NO_RENDER_SLOT,
+        component_index: NO_COMPONENT_INDEX,
         shadow_style_slot: NO_PREPARED_SHADOW_STYLE,
+        flags: 0,
     };
 
+    #[inline]
     fn fragment(self) -> Option<usize> {
         (self.fragment_slot != NO_RENDER_SLOT).then_some(self.fragment_slot as usize)
+    }
+
+    #[inline]
+    fn component_bit_index(self) -> Option<usize> {
+        let index = self.component_index as usize;
+        (self.component_index != NO_COMPONENT_INDEX && index < INLINE_RENDERED_COMPONENT_BITS)
+            .then_some(index)
+    }
+
+    #[inline]
+    fn css_tree_known(self) -> bool {
+        (self.flags & Self::CSS_TREE_KNOWN) != 0
+    }
+
+    #[inline]
+    fn owns_css_tree(self) -> bool {
+        (self.flags & Self::OWNS_CSS_TREE) != 0
     }
 }
 
@@ -1017,17 +1060,23 @@ impl RenderFragmentIndex {
                         (start, len)
                     }
                     Some(Fragment::Component(component)) => {
-                        let slot = if prepared_shadow_styles.is_empty() {
+                        let comp_idx = component_index
+                            .get(&component.fragment_id)
+                            .copied()
+                            .unwrap_or(NO_COMPONENT_INDEX);
+                        let slot = if prepared_shadow_styles.is_empty()
+                            || comp_idx == NO_COMPONENT_INDEX
+                        {
                             NO_PREPARED_SHADOW_STYLE
                         } else {
-                            component_index
-                                .get(&component.fragment_id)
-                                .and_then(|&index| {
-                                    prepared_shadow_style_slot(prepared_shadow_styles, index)
-                                })
+                            prepared_shadow_style_slot(prepared_shadow_styles, comp_idx)
                                 .unwrap_or(NO_PREPARED_SHADOW_STYLE)
                         };
-                        (NO_ATTR_NAME, u32::from(slot))
+                        let mut detail = u32::from(slot) | COMPONENT_CSS_TREE_KNOWN_BIT;
+                        if WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol) {
+                            detail |= COMPONENT_OWNS_CSS_TREE_BIT;
+                        }
+                        (comp_idx, detail)
                     }
                     _ => (NO_ATTR_NAME, 0),
                 };
@@ -1236,8 +1285,13 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// and CSS module dedup — only the first render of each component emits
     /// its `<script type="importmap">` data-URI tag).
     pub(crate) rendered_components: HashSet<String>,
+    /// Inline bitset caching rendered status for the first 128 indexed components
+    /// so repeated component instances skip SipHash `HashSet<String>` probes.
+    pub(crate) rendered_component_bits: [u64; 2],
     /// Per-render plugin instance created from the handler's factory.
     pub(crate) plugin: Option<Box<dyn HandlerPlugin>>,
+    /// Cached [`HandlerPlugin::active_hooks`] bitmask for the active plugin (0 when none).
+    pub(crate) plugin_hooks: u8,
     /// Current position in the route tree for outlet-based rendering.
     /// Contains the children of the currently matched route fragment.
     ///
@@ -1364,6 +1418,10 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Placed at the tail of the context so hot-path field offsets stay intact.
     pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
     pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
+    /// True only when the protocol carries style-only compile-time inlined
+    /// Light-DOM leaf CSS entries (no `fragments` record), keeping the common
+    /// `body_end` / streaming checkpoint path zero-overhead.
+    pub(crate) has_style_only_inlined: bool,
 }
 
 impl WebUIProcessContext<'_, '_, '_> {
@@ -1655,6 +1713,7 @@ pub(crate) enum WebUiBootstrapState<'a> {
         record_sequence: usize,
         value: StateRef<'a>,
         delta: Option<StateSelection<'a>>,
+        reads: Option<hydration_reads::ReadSelection<'a>>,
     },
 }
 
@@ -1721,6 +1780,50 @@ fn push_component_attr_name(buffer: &mut String, name: &str) {
             capitalize_next = false;
         } else {
             buffer.push(ch);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn collect_style_only_inlined_assets<'protocol>(
+    protocol: &'protocol WebUIProtocol,
+    css_strategy: webui_protocol::CssStrategy,
+    rendered_components: &HashSet<String>,
+    component_styles: &crate::route_handler::BorrowedComponentStyleDelta<'_>,
+    outputs: (
+        &mut Vec<&'protocol str>,
+        &mut Vec<&'protocol str>,
+        &mut Vec<(&'protocol str, &'protocol str)>,
+    ),
+) {
+    let (css_hrefs, style_specs, deferred_modules) = outputs;
+    for resource in component_styles.resource_names() {
+        let Some((tag, component)) = protocol.components.get_key_value(resource) else {
+            continue;
+        };
+        let tag = tag.as_str();
+        if protocol.fragments.contains_key(tag) {
+            continue;
+        }
+        match css_strategy {
+            webui_protocol::CssStrategy::Link if !component.css_href.is_empty() => {
+                let href = component.css_href.as_str();
+                if !css_hrefs.contains(&href) {
+                    css_hrefs.push(href);
+                }
+            }
+            webui_protocol::CssStrategy::Module if !component.css.is_empty() => {
+                if !style_specs.contains(&tag) {
+                    style_specs.push(tag);
+                }
+                if !rendered_components.contains(tag)
+                    && !deferred_modules.iter().any(|(n, _)| *n == tag)
+                {
+                    deferred_modules.push((tag, component.css.as_str()));
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2032,6 +2135,28 @@ fn write_json_key_colon(
     }
 }
 
+fn write_tape_value_json(
+    writer: &mut dyn ResponseWriter,
+    scratch: &mut Vec<u8>,
+    value: StateRef<'_>,
+) -> Result<()> {
+    if let Some(raw) = value.compact_raw_json() {
+        return write_script_safe_json_str(writer, raw);
+    }
+    scratch.clear();
+    let handled = value
+        .write_tape_canonical_json(scratch)
+        .map_err(|error| HandlerError::Rendering(format!("failed to serialize JSON: {error}")))?;
+    if !handled {
+        serde_json::to_writer(&mut *scratch, &value).map_err(|error| {
+            HandlerError::Rendering(format!("failed to serialize JSON: {error}"))
+        })?;
+    }
+    let json = std::str::from_utf8(scratch)
+        .map_err(|error| HandlerError::Rendering(format!("invalid JSON UTF-8: {error}")))?;
+    write_script_safe_json_str(writer, json)
+}
+
 fn write_tape_full_object(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
@@ -2058,7 +2183,7 @@ fn write_tape_full_object(
             if let Some(raw) = raw_opt {
                 write_script_safe_json_str(writer, raw)
             } else {
-                write_script_safe_json(writer, scratch, &val)
+                write_tape_value_json(writer, scratch, val)
             }
         })();
     });
@@ -2089,10 +2214,40 @@ fn write_tape_projected_object(
             if let Some(raw) = raw_opt {
                 write_script_safe_json_str(writer, raw)?;
             } else {
-                write_script_safe_json(writer, scratch, &val)?;
+                write_tape_value_json(writer, scratch, val)?;
             }
         }
     }
+    writer.write("}")
+}
+
+fn write_tape_full_except_object(
+    writer: &mut dyn ResponseWriter,
+    scratch: &mut Vec<u8>,
+    obj: StateObjectRef<'_>,
+    excluded: KeyView<'_>,
+) -> Result<()> {
+    writer.write("{")?;
+    let mut first = true;
+    let mut result = Ok(());
+    obj.for_each_entry_with_raw(&mut |key, raw_opt, val| {
+        if result.is_err() || key == STATE_INJECT_KEY || excluded.contains(key) {
+            return;
+        }
+        result = (|| {
+            if !first {
+                writer.write(",")?;
+            }
+            first = false;
+            write_json_key_colon(writer, scratch, key)?;
+            if let Some(raw) = raw_opt {
+                write_script_safe_json_str(writer, raw)
+            } else {
+                write_tape_value_json(writer, scratch, val)
+            }
+        })();
+    });
+    result?;
     writer.write("}")
 }
 
@@ -2141,14 +2296,21 @@ pub(crate) fn write_selected_state(
     let keys = match selection {
         StateSelection::Full => return write_full_state(writer, scratch, state),
         StateSelection::Keys(keys) => KeyView::Borrowed(keys.as_slice()),
+        StateSelection::KeyBoxed(keys) => KeyView::Boxed(keys),
         StateSelection::KeyIds(selection) => KeyView::Ids(*selection),
         StateSelection::FullExceptKeyIds(selection) => {
+            let excluded = KeyView::Ids(*selection);
+            if let Some(obj) = state.as_object() {
+                if obj.supports_raw_json() {
+                    return write_tape_full_except_object(writer, scratch, obj, excluded);
+                }
+            }
             return write_script_safe_json(
                 writer,
                 scratch,
                 &StateWithoutSelectedKeys {
                     value: state,
-                    keys: KeyView::Ids(*selection),
+                    keys: excluded,
                 },
             );
         }
@@ -2192,6 +2354,8 @@ pub(crate) enum StateSelection<'a> {
     Full,
     /// Project an object to a sorted, deduplicated key allowlist.
     Keys(Vec<&'a str>),
+    /// Project an object to a sorted, deduplicated slice of owned key names.
+    KeyBoxed(&'a [Box<str>]),
     /// Project using the streaming continuation's interned hydration key IDs.
     ///
     /// IDs are assigned in lexicographic order, so a sorted ID slice is a
@@ -2207,6 +2371,7 @@ impl StateSelection<'_> {
     fn key_view(&self) -> Option<KeyView<'_>> {
         match self {
             Self::Keys(keys) => Some(KeyView::Borrowed(keys)),
+            Self::KeyBoxed(keys) => Some(KeyView::Boxed(keys)),
             Self::KeyIds(selection) => Some(KeyView::Ids(*selection)),
             Self::Full | Self::FullExceptKeyIds(_) => None,
         }
@@ -2231,6 +2396,7 @@ impl<'a> HydrationKeySelection<'a> {
 #[derive(Clone, Copy)]
 enum KeyView<'a> {
     Borrowed(&'a [&'a str]),
+    Boxed(&'a [Box<str>]),
     Ids(HydrationKeySelection<'a>),
 }
 
@@ -2238,6 +2404,7 @@ impl<'a> KeyView<'a> {
     fn len(self) -> usize {
         match self {
             Self::Borrowed(keys) => keys.len(),
+            Self::Boxed(keys) => keys.len(),
             Self::Ids(selection) => selection.ids.len(),
         }
     }
@@ -2249,6 +2416,7 @@ impl<'a> KeyView<'a> {
     fn get(self, position: usize) -> Option<&'a str> {
         match self {
             Self::Borrowed(keys) => keys.get(position).copied(),
+            Self::Boxed(keys) => keys.get(position).map(Box::as_ref),
             Self::Ids(selection) => selection.key(position),
         }
     }
@@ -2263,6 +2431,9 @@ impl<'a> KeyView<'a> {
         match self {
             Self::Borrowed(keys) => keys
                 .binary_search_by(|candidate| str::cmp(candidate, key))
+                .is_ok(),
+            Self::Boxed(keys) => keys
+                .binary_search_by(|candidate| str::cmp(candidate.as_ref(), key))
                 .is_ok(),
             Self::Ids(selection) => selection
                 .ids
@@ -2539,6 +2710,7 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
             record_sequence,
             value,
             delta,
+            reads,
         } => {
             write_json_field(
                 writer,
@@ -2547,7 +2719,14 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
                 "stateRef",
                 &record_sequence,
             )?;
-            if let Some(delta) = delta {
+            if let Some(reads) = reads {
+                write_json_field_name(writer, &mut wrote_field, "stateDelta")?;
+                let keys = delta
+                    .as_ref()
+                    .and_then(StateSelection::key_view)
+                    .unwrap_or(KeyView::Borrowed(&[]));
+                reads.write(writer, scratch, value, keys)?;
+            } else if let Some(delta) = delta {
                 write_json_field_name(writer, &mut wrote_field, "stateDelta")?;
                 write_selected_state(writer, scratch, value, &delta)?;
             }
@@ -3161,8 +3340,10 @@ impl WebUIHandler {
                     )?;
                 }
                 Some(Fragment::Plugin(plugin_frag)) => {
-                    if let Some(p) = &mut context.plugin {
-                        p.on_element_data(&plugin_frag.data, context.writer)?;
+                    if (context.plugin_hooks & PLUGIN_HOOK_ELEMENT_DATA) != 0 {
+                        if let Some(p) = &mut context.plugin {
+                            p.on_element_data(&plugin_frag.data, context.writer)?;
+                        }
                     }
                 }
                 Some(Fragment::Route(route_frag)) => {
@@ -3435,11 +3616,15 @@ impl WebUIHandler {
                         if static_closure.component_tags.iter().any(|tag| tag == name) {
                             continue;
                         }
-                        context.component_index.get(name).copied().ok_or_else(|| {
-                            HandlerError::Invariant(format!(
+                        context
+                            .style_resource_index
+                            .get(name)
+                            .copied()
+                            .ok_or_else(|| {
+                                HandlerError::Invariant(format!(
                                 "component style resource `{name}` is missing its protocol index"
                             ))
-                        })?
+                            })?
                     }
                 };
                 let shadow_root = context.shadow_style_roots.last_mut().ok_or_else(|| {
@@ -3932,11 +4117,17 @@ impl WebUIHandler {
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
         // Emit the component's CSS module importmap into its light DOM and track
-        // the component as rendered on first encounter only. `rendered_components`
-        // is a set, so gating the `insert` (and its `String` clone) behind the
-        // first-encounter check avoids allocating a throwaway `String` for every
-        // duplicate instance while keeping the set contents identical.
-        if !context.rendered_components.contains(fragment_id) {
+        // the component as rendered on first encounter only. Repeated instances
+        // of the first 128 indexed components short-circuit in one bit test,
+        // avoiding a SipHash `HashSet<String>` probe per component render.
+        let fast_already_rendered = target.component_bit_index().is_some_and(|bit_idx| {
+            let word = bit_idx / 64;
+            let bit = 1u64 << (bit_idx % 64);
+            let seen = (context.rendered_component_bits[word] & bit) != 0;
+            context.rendered_component_bits[word] |= bit;
+            seen
+        });
+        if !fast_already_rendered && !context.rendered_components.contains(fragment_id) {
             self.emit_css_module(fragment_id, context)?;
             context.rendered_components.insert(fragment_id.to_string());
         }
@@ -3950,6 +4141,13 @@ impl WebUIHandler {
                 target.shadow_style_slot,
             ));
             true
+        } else if target.css_tree_known() {
+            if target.owns_css_tree() {
+                Self::push_shadow_style_root(fragment_id, context)?;
+                true
+            } else {
+                false
+            }
         } else if Self::component_owns_css_tree(fragment_id, context.protocol) {
             Self::push_shadow_style_root(fragment_id, context)?;
             true
@@ -3980,8 +4178,10 @@ impl WebUIHandler {
             end: context.loop_vars.len(),
         };
 
-        if let Some(p) = &mut context.plugin {
-            p.push_scope();
+        if (context.plugin_hooks & PLUGIN_HOOK_SCOPE) != 0 {
+            if let Some(p) = &mut context.plugin {
+                p.push_scope();
+            }
         }
 
         let render_result = self.process_fragment_target(target.fragment(), fragment_id, context);
@@ -3992,8 +4192,10 @@ impl WebUIHandler {
         }
         render_result?;
 
-        if let Some(p) = &mut context.plugin {
-            p.pop_scope();
+        if (context.plugin_hooks & PLUGIN_HOOK_SCOPE) != 0 {
+            if let Some(p) = &mut context.plugin {
+                p.pop_scope();
+            }
         }
 
         // Restore parent scope, recycling this component's local map (its
@@ -4211,9 +4413,12 @@ impl WebUIHandler {
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
         let (index, item_name, item, saved_scope) = iter_state;
+        let has_scope_hook = (context.plugin_hooks & PLUGIN_HOOK_SCOPE) != 0;
         if let Some(plugin) = &mut context.plugin {
             plugin.on_repeat_item_start(index, context.writer)?;
-            plugin.push_scope();
+            if has_scope_hook {
+                plugin.push_scope();
+            }
         }
 
         context.loop_vars.push(LoopBinding {
@@ -4225,9 +4430,15 @@ impl WebUIHandler {
         context.loop_vars.pop();
         context.visible_loop_scope = saved_scope;
 
-        if let Some(plugin) = &mut context.plugin {
-            plugin.pop_scope();
-            plugin.on_repeat_item_end(index, context.writer)?;
+        if (context.plugin_hooks & (PLUGIN_HOOK_SCOPE | PLUGIN_HOOK_REPEAT_ITEM_END)) != 0 {
+            if let Some(plugin) = &mut context.plugin {
+                if has_scope_hook {
+                    plugin.pop_scope();
+                }
+                if (context.plugin_hooks & PLUGIN_HOOK_REPEAT_ITEM_END) != 0 {
+                    plugin.on_repeat_item_end(index, context.writer)?;
+                }
+            }
         }
         Ok(())
     }
@@ -4653,6 +4864,24 @@ impl WebUIHandler {
                         context.style_resource_index,
                         &context.style_chunk_index,
                     )?;
+                // Include CSS resources belonging to style-only compile-time
+                // inlined Light-DOM leaf components that are not in `reachable`.
+                let mut deferred_inlined_modules: Vec<(&str, &str)> = Vec::new();
+                if context.has_style_only_inlined
+                    && context.css_strategy != webui_protocol::CssStrategy::Style
+                {
+                    collect_style_only_inlined_assets(
+                        context.protocol,
+                        context.css_strategy,
+                        &context.rendered_components,
+                        &component_styles,
+                        (
+                            &mut css_hrefs,
+                            &mut style_specs,
+                            &mut deferred_inlined_modules,
+                        ),
+                    );
+                }
                 if !context.buffered_inline_style_sources.is_empty() {
                     component_styles.refer_to_inline_sources(
                         &context.buffered_inline_style_sources,
@@ -4667,6 +4896,13 @@ impl WebUIHandler {
                         context.style_resource_index,
                     )?
                 };
+                if !deferred_inlined_modules.is_empty() {
+                    for (tag, css) in deferred_inlined_modules {
+                        let importmap =
+                            crate::css_module::build_importmap_tag(tag, css, context.nonce);
+                        context.writer.write(&importmap)?;
+                    }
+                }
                 write_webui_data_block(
                     context.writer,
                     &mut context.json_scratch,
@@ -4749,8 +4985,12 @@ impl WebUIHandler {
         owns_html_range: bool,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        if let Some(p) = &mut context.plugin {
-            p.on_binding_start(&signal.value, owns_html_range, context.writer)?;
+        let emit_binding_hooks =
+            owns_html_range || (context.plugin_hooks & PLUGIN_HOOK_NON_RAW_BINDING) != 0;
+        if emit_binding_hooks {
+            if let Some(p) = &mut context.plugin {
+                p.on_binding_start(&signal.value, owns_html_range, context.writer)?;
+            }
         }
 
         if let Some(value) = resolve_value_from_sources(
@@ -4766,8 +5006,10 @@ impl WebUIHandler {
             self.write_signal_value(value, signal.raw, context.writer)?;
         }
 
-        if let Some(p) = &mut context.plugin {
-            p.on_binding_end(&signal.value, owns_html_range, context.writer)?;
+        if emit_binding_hooks {
+            if let Some(p) = &mut context.plugin {
+                p.on_binding_end(&signal.value, owns_html_range, context.writer)?;
+            }
         }
         Ok(())
     }
@@ -4832,14 +5074,18 @@ impl WebUIHandler {
             if if_cond.lazy && context.streaming.is_some() {
                 record_checkpoint_tag(context, &if_cond.fragment_id);
             }
-            if let Some(p) = &mut context.plugin {
-                p.push_scope();
+            if (context.plugin_hooks & PLUGIN_HOOK_SCOPE) != 0 {
+                if let Some(p) = &mut context.plugin {
+                    p.push_scope();
+                }
             }
 
             self.process_fragment_target(target, &if_cond.fragment_id, context)?;
 
-            if let Some(p) = &mut context.plugin {
-                p.pop_scope();
+            if (context.plugin_hooks & PLUGIN_HOOK_SCOPE) != 0 {
+                if let Some(p) = &mut context.plugin {
+                    p.pop_scope();
+                }
             }
         }
 
@@ -4876,12 +5122,15 @@ impl WebUIHandler {
 
             if context.collecting_component_attrs && !attr.attr_skip {
                 let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                set_owned_component_attr(context, name, Value::Bool(condition_met));
+                set_borrowed_component_attr(
+                    context,
+                    name,
+                    BorrowedScopeValue::Present(StateRef::bool(condition_met)),
+                );
             }
 
             if condition_met {
-                context.writer.write(" ")?;
-                context.writer.write(&attr.name)?;
+                context.writer.write_boolean_attribute(&attr.name)?;
             }
             return Ok(());
         }
@@ -5149,6 +5398,8 @@ impl WebUIHandler {
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
         // Reject an invalid `$webui.assetBase` before writing any byte.
         let state_inject = StateInject::resolve(state)?;
+        let plugin = self.plugin_factory.map(|f| f());
+        let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
             protocol: document,
             render_fragments,
@@ -5170,7 +5421,9 @@ impl WebUIHandler {
             request_path: options.request_path,
             route_base: Cow::Borrowed("/"),
             rendered_components: HashSet::new(),
-            plugin: self.plugin_factory.map(|f| f()),
+            rendered_component_bits: [0u64; 2],
+            plugin,
+            plugin_hooks,
             route_children: Cow::Borrowed(&[]),
             entry_id: options.entry_id,
             // Same defensive normalisation as `handle()`. See the
@@ -5184,6 +5437,7 @@ impl WebUIHandler {
             } else {
                 None
             },
+            has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
             head_end_emitted: false,
             body_start_emitted: false,
@@ -14258,6 +14512,7 @@ mod tests {
         match collect_navigation_state(&protocol, ["app-shell"]) {
             StateSelection::Keys(keys) => assert_eq!(keys, vec!["selected"]),
             StateSelection::Full
+            | StateSelection::KeyBoxed(_)
             | StateSelection::KeyIds(_)
             | StateSelection::FullExceptKeyIds(_) => {
                 panic!("legacy navigation keys should remain owned and projected")

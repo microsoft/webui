@@ -29,6 +29,7 @@
 import type {
   CompiledAttrMeta,
   CompiledAttrPart,
+  CompiledCondition,
   PathRef,
   PathSpec,
   TemplateMeta,
@@ -40,7 +41,6 @@ import {
   ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
   hasNativeLiveProperty,
-  type CondBinding,
   type RepeatBinding,
   type ScopeFrame,
   type TemplateInstance,
@@ -65,7 +65,7 @@ export interface MismatchContext {
 }
 
 function evalMismatchCond(
-  condition: import('./template.js').CompiledCondition,
+  condition: CompiledCondition,
   scope: ScopeFrame | undefined,
   paths: readonly PathSpec[] | undefined,
   ctx: MismatchContext,
@@ -129,10 +129,9 @@ export function instanceDisagreesWithDom(
       if (slot < 0) {
         const k = ~slot;
         if (k < condLen) {
-          // Provisional empty SSR bodies (`instance === undefined`) trigger
-          // reconciliation on body writes, not presence proof.
-          const child = instance.conds[k]?.instance;
-          if (child) stack.push(child);
+          // Provisional empty SSR bodies remain Comment anchors until reconciled.
+          const s = instance.conds[k];
+          if (s && 'meta' in s) stack.push(s);
         } else {
           const children = instance.repeats[k - condLen]?.instances;
           if (children) for (let j = 0; j < children.length; j++) stack.push(children[j]);
@@ -145,10 +144,13 @@ export function instanceDisagreesWithDom(
         if (el && attr && attrDiffersFromDom(el, attr, paths, instance.scope, ctx)) return true;
       } else if (slot < condDescEnd) {
         const desc = slot >= condEnd;
-        const c = instance.conds[slot - (desc ? condEnd : attrEnd)];
-        if (c) {
-          if (condDiffersFromDom(c, paths, ctx)) return true;
-          if (desc && c.instance) stack.push(c.instance);
+        const ci = slot - (desc ? condEnd : attrEnd);
+        const entry = meta.c?.[ci];
+        if (entry && ci < instance.conds.length) {
+          const s = instance.conds[ci];
+          const child = s && 'meta' in s ? s : undefined;
+          if (condDiffersFromDom(entry[0], child !== undefined, instance.scope, paths, ctx)) return true;
+          if (desc && child) stack.push(child);
         }
       } else {
         const rep = instance.repeats[slot - condDescEnd];
@@ -214,11 +216,13 @@ export function attrDiffersFromDom(
  * under `count > 0`) leaves the DOM correct and must not warn.
  */
 export function condDiffersFromDom(
-  c: CondBinding,
+  condition: CompiledCondition,
+  present: boolean,
+  scope: ScopeFrame | undefined,
   paths: readonly PathSpec[] | undefined,
   ctx: MismatchContext,
 ): boolean {
-  return (c.instance != null) !== evalMismatchCond(c.condition, c.owner.scope, paths, ctx);
+  return present !== evalMismatchCond(condition, scope, paths, ctx);
 }
 
 /**

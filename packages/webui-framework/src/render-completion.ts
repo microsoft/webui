@@ -51,12 +51,12 @@ class BlockedTarget extends WeakRef<Element> {
   }
 }
 
-export type WeakElementRefs<
+type WeakElementRefs<
   T extends Element,
   R extends WeakRef<T> = WeakRef<T>,
 > = [Set<R>, WeakMap<T, R>, FinalizationRegistry<R>];
 
-export function createWeakElementRefs<
+function createWeakElementRefs<
   T extends Element,
   R extends WeakRef<T> = WeakRef<T>,
 >(): WeakElementRefs<T, R> {
@@ -64,7 +64,7 @@ export function createWeakElementRefs<
   return [set, new WeakMap<T, R>(), new FinalizationRegistry<R>(ref => { set.delete(ref); })];
 }
 
-export function trackWeakElement<T extends Element, R extends WeakRef<T>>(
+function trackWeakElement<T extends Element, R extends WeakRef<T>>(
   refs: WeakElementRefs<T, R>,
   element: T,
   ref: R,
@@ -74,7 +74,7 @@ export function trackWeakElement<T extends Element, R extends WeakRef<T>>(
   refs[2].register(element, ref, ref);
 }
 
-export function untrackWeakElement<T extends Element, R extends WeakRef<T>>(
+function untrackWeakElement<T extends Element, R extends WeakRef<T>>(
   refs: WeakElementRefs<T, R>,
   element: T,
 ): void {
@@ -85,7 +85,7 @@ export function untrackWeakElement<T extends Element, R extends WeakRef<T>>(
   refs[2].unregister(ref);
 }
 
-export function forEachWeakElement<T extends Element, R extends WeakRef<T>>(
+function forEachWeakElement<T extends Element, R extends WeakRef<T>>(
   refs: WeakElementRefs<T, R>,
   visit: (element: T, ref: R) => boolean | void,
 ): void {
@@ -104,7 +104,6 @@ export let observingRender = false;
 let gated: Map<WorkElement, number> | undefined;
 let blocked: WeakElementRefs<Element, BlockedTarget> | undefined;
 let pendingTasks: Map<Element, Set<RenderTask>> | undefined;
-let retryTasks: ((root: Element) => void) | undefined;
 type RenderObserverState = ReturnType<typeof createRenderObserver>;
 let renderState: RenderObserverState | undefined;
 export { renderState as renderWork };
@@ -169,10 +168,6 @@ function unqueueTask(task: RenderTask): void {
   const tasks = pendingTasks?.get(task.element);
   if (!tasks?.delete(task)) return;
   if (!tasks.size) pendingTasks?.delete(task.element);
-}
-
-export function installRenderTaskRetry(retry: (root: Element) => void): void {
-  retryTasks = retry;
 }
 
 export function unblockRenderWork(element: Element): void {
@@ -666,7 +661,6 @@ function createRenderObserver() {
     try {
       // Only a positive containment shortcut; live ancestry remains authoritative.
       completion.rr = element.shadowRoot ?? element;
-      retryTasks?.(element);
       for (const node of pendingRenders) {
         if (node) include(node, completion);
       }

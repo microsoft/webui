@@ -23,6 +23,8 @@ export const FEATURE_CLIENT_MOUNT = 1 << 2;
 export const FEATURE_STREAMING = 1 << 3;
 /** `<if>` conditional blocks and compiled condition evaluation (`template-conditions.ts`). */
 export const FEATURE_CONDITIONS = 1 << 4;
+/** Build-time flagged pre-hydration form edit and caret selection preservation. */
+export const FEATURE_FORMS = 1 << 5;
 
 /** Bitmask with every built-in template feature enabled (matches undefined `__WEBUI_FEATURES__`). */
 export const FEATURE_ALL =
@@ -30,4 +32,5 @@ export const FEATURE_ALL =
   FEATURE_RAW_HTML |
   FEATURE_CLIENT_MOUNT |
   FEATURE_STREAMING |
-  FEATURE_CONDITIONS;
+  FEATURE_CONDITIONS |
+  FEATURE_FORMS;

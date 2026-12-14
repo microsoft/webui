@@ -241,6 +241,22 @@ export interface TemplateBlockMeta {
   eg?: CompiledEventGroupMeta[];
   /** Per-section static multi-root dependency map (direct slots + child-block descent mask). */
   dp?: CompiledDepMap;
+  /** Present (`1`) when this section or a nested block contains live form controls or form-control property bindings. */
+  fc?: 1;
+  /**
+   * Build-time `<for>` row identity-skip capability:
+   * - `1`: shallow item paths only (depth <= 1, no complex `:prop` item
+   *   bindings, no nested `<for>` over item collections) and no native live
+   *   properties reading `itemVar` — collection-only updates may skip unchanged
+   *   primitives and `Object.freeze()` rows (whose bound property values are
+   *   immutable primitives or frozen objects/arrays).
+   * - `2`: no native live properties reading `itemVar`, but item paths traverse
+   *   nested sub-objects/collections — collection-only updates may skip
+   *   unchanged primitive rows only.
+   * - absent: uncompiled/legacy metadata or contains native live-property item
+   *   bindings (`:value`, `:checked`, ...) — never skip reused rows.
+   */
+  fs?: 1 | 2;
 }
 
 export const TEMPLATE_META_VERSION = 8;

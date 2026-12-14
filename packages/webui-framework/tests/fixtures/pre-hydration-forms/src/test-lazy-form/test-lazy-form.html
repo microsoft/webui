@@ -1,0 +1,60 @@
+<template w-hydrate="lazy">
+  <label>Lazy query
+    <input id="lz-query" type="text" :value="{{query}}" @input="{onQueryInput(e)}">
+  </label>
+  <label>Lazy note
+    <textarea id="lz-note" :value="{{note}}" @input="{onNoteInput(e)}"></textarea>
+  </label>
+  <label>Lazy agree
+    <input id="lz-agree" type="checkbox" :checked="{{agree}}" @change="{onAgreeChange(e)}">
+  </label>
+  <fieldset>
+    <legend>Plan</legend>
+    <for each="p in plans">
+      <label>{{p}} <input type="radio" name="lazy-plan" value="{{p}}" :checked="{{plan == p}}" @change="{onPlanChange(e)}"></label>
+    </for>
+  </fieldset>
+  <form id="lz-ext-form">
+    <label>ext free <input id="lz-ext-free" type="radio" name="ext-plan" value="free" :checked="{{extPlan == 'free'}}"></label>
+    <label>ext team <input id="lz-ext-team" type="radio" name="ext-plan" value="team" :checked="{{extPlan == 'team'}}"></label>
+  </form>
+  <label>ext pro <input id="lz-ext-pro" type="radio" form="lz-ext-form" name="ext-plan" value="pro" :checked="{{extPlan == 'pro'}}"></label>
+  <label>Role
+    <select id="lz-role" aria-label="Role" @change="{onRoleChange(e)}">
+      <for each="r in roles">
+        <option value="{{r.value}}" :selected="{{role == r.value}}">{{r.label}}</option>
+      </for>
+    </select>
+  </label>
+  <fieldset>
+    <legend>Untouched plan</legend>
+    <label>free <input id="lz-untouched-free" type="radio" name="untouched-plan" value="free" :checked="{{untouchedPlan == 'free'}}"></label>
+    <label>pro <input id="lz-untouched-pro" type="radio" name="untouched-plan" value="pro" :checked="{{untouchedPlan == 'pro'}}"></label>
+  </fieldset>
+  <label>Size-2 role
+    <select id="lz-size2-role" aria-label="Size-2 role" size="2">
+      <option value="viewer" :selected="{{sizeTwoRole == 'viewer'}}">Viewer</option>
+      <option value="admin" :selected="{{sizeTwoRole == 'admin'}}">Admin</option>
+    </select>
+  </label>
+  <label>Grouped role
+    <select id="lz-grouped-role" aria-label="Grouped role">
+      <optgroup label="Deprecated" disabled>
+        <option value="legacy" :selected="{{groupedRole == 'legacy'}}">Legacy</option>
+      </optgroup>
+      <optgroup label="Active">
+        <option value="viewer" :selected="{{groupedRole == 'viewer'}}">Viewer</option>
+        <option value="editor" :selected="{{groupedRole == 'editor'}}">Editor</option>
+        <option value="admin" :selected="{{groupedRole == 'admin'}}">Admin</option>
+      </optgroup>
+    </select>
+  </label>
+  <label>Disabled role
+    <select id="lz-disabled-role" aria-label="Disabled role" disabled>
+      <option value="viewer" :selected="{{disabledRole == 'viewer'}}">Viewer</option>
+      <option value="admin" :selected="{{disabledRole == 'admin'}}">Admin</option>
+    </select>
+  </label>
+  <output id="lz-status">{{status}}</output>
+  <button id="lz-apply" type="button" @click="{applyReactive()}">Apply reactive update</button>
+</template>

@@ -423,7 +423,9 @@ mod tests {
             request_path: "/account/details",
             route_base: std::borrow::Cow::Borrowed("/account"),
             rendered_components: std::collections::HashSet::new(),
+            rendered_component_bits: [0u64; 2],
             plugin: None,
+            plugin_hooks: 0,
             route_children: std::borrow::Cow::Borrowed(&[]),
             entry_id: "index.html",
             nonce: None,
@@ -438,6 +440,7 @@ mod tests {
             body_inject: None,
             mpa_navigation: None,
             mpa_route_patterns: None,
+            has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject: crate::StateInject::resolve(webui_state::StateSource::as_state_ref(
                 &state,
             ))?,

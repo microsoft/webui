@@ -64,6 +64,75 @@ struct ValidatedFiles {
     manifest_values: BTreeMap<String, String>,
     identities: BTreeMap<ArtifactIdentity, String>,
     physical_paths: BTreeMap<String, PathBuf>,
+    physical_checks: Vec<PhysicalArtifactCheck>,
+}
+
+/// One physical input/output hash check pinned from a preloaded disk or inline
+/// manifest so finalization can re-verify exact artifact bytes without
+/// re-reading manifest ownership from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PhysicalArtifactCheck {
+    manifest_path: Arc<Path>,
+    root: Arc<Path>,
+    key: String,
+    expected_hash: String,
+    expected_canonical: PathBuf,
+    kind: ArtifactKind,
+}
+
+impl PhysicalArtifactCheck {
+    fn verify(&self) -> Result<PathBuf, WebUIError> {
+        let joined = self.root.join(path_from_manifest_key(&self.key));
+        let canonical = std::fs::canonicalize(&joined)
+            .map_err(|_| missing_artifact(&self.manifest_path, self.kind, &self.key))?;
+        if !canonical.starts_with(&*self.root) {
+            return Err(path_error(&self.manifest_path, &self.key));
+        }
+        let actual_hash = hash_file(&canonical)
+            .map_err(|_| missing_artifact(&self.manifest_path, self.kind, &self.key))?;
+        if actual_hash != self.expected_hash {
+            return Err(projection_error(
+                self.kind.stale_code(),
+                format!(
+                    "projection manifest '{}' is stale: {} '{}' changed",
+                    self.manifest_path.display(),
+                    self.kind.label(),
+                    self.key
+                ),
+                "Rebuild the client bundle so manifest hashes match the files on disk.",
+            ));
+        }
+        Ok(canonical)
+    }
+}
+
+/// Validated projection snapshot plus the physical input/output inventory
+/// loaded from `Path`/`Inline` sources, allowing finalization to re-verify
+/// artifact bytes and canonical identities against the exact pinned ownership
+/// snapshot.
+#[derive(Debug)]
+pub(crate) struct PreloadedProjection {
+    pub(crate) snapshot: Arc<ProjectionSnapshot>,
+    physical_checks: Vec<PhysicalArtifactCheck>,
+}
+
+impl PreloadedProjection {
+    pub(crate) fn revalidate_artifacts(&self) -> Result<(), WebUIError> {
+        for check in &self.physical_checks {
+            let canonical = check.verify()?;
+            if canonical != check.expected_canonical {
+                return Err(invalid_field(
+                    &check.manifest_path,
+                    &format!(
+                        "{} '{}' resolved to a different canonical file after preload",
+                        check.kind.label(),
+                        check.key
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One entry output and its ordered static-import closure, retaining the
@@ -98,19 +167,33 @@ pub(crate) struct ProjectionSnapshot {
 pub(crate) fn load_and_merge(
     sources: &[ProjectionManifestSource],
 ) -> Result<Option<Arc<ProjectionSnapshot>>, WebUIError> {
+    load_and_merge_preloaded(sources).map(|loaded| loaded.map(|preloaded| preloaded.snapshot))
+}
+
+/// Load, validate, and merge manifest fragments while retaining the exact
+/// physical input/output checks from `Path`/`Inline` sources so finalization
+/// can re-verify artifact bytes without re-reading ownership from disk.
+pub(crate) fn load_and_merge_preloaded(
+    sources: &[ProjectionManifestSource],
+) -> Result<Option<PreloadedProjection>, WebUIError> {
     if sources.is_empty() {
         return Ok(None);
     }
 
     if sources.len() == 1 {
-        return load_source(&sources[0]).map(Some);
+        let (snapshot, physical_checks) = load_source_with_checks(&sources[0])?;
+        return Ok(Some(PreloadedProjection {
+            snapshot,
+            physical_checks,
+        }));
     }
 
     let mut components = BTreeMap::new();
     let mut artifacts = BTreeMap::new();
     let mut entry_closures: BTreeMap<PathBuf, EntryClosure> = BTreeMap::new();
+    let mut physical_checks = Vec::new();
     for source in sources {
-        let fragment = load_source(source)?;
+        let (fragment, fragment_checks) = load_source_with_checks(source)?;
         for (tag, entry) in &fragment.components {
             if components.insert(tag.clone(), entry.clone()).is_some() {
                 return Err(projection_error(
@@ -137,29 +220,45 @@ pub(crate) fn load_and_merge(
             }
         }
         merge_artifact_refs(&mut artifacts, &fragment.artifacts)?;
+        physical_checks.extend(fragment_checks);
     }
-    Ok(Some(Arc::new(ProjectionSnapshot {
-        components,
-        entry_closures,
-        artifacts,
-    })))
+    Ok(Some(PreloadedProjection {
+        snapshot: Arc::new(ProjectionSnapshot {
+            components,
+            entry_closures,
+            artifacts,
+        }),
+        physical_checks,
+    }))
 }
 
-fn load_source(source: &ProjectionManifestSource) -> Result<Arc<ProjectionSnapshot>, WebUIError> {
+fn load_source_with_checks(
+    source: &ProjectionManifestSource,
+) -> Result<(Arc<ProjectionSnapshot>, Vec<PhysicalArtifactCheck>), WebUIError> {
     match source {
-        ProjectionManifestSource::Path(path) => load_fragment_path(path).map(Arc::new),
+        ProjectionManifestSource::Path(path) => {
+            let (snapshot, checks) = load_fragment_path(path)?;
+            Ok((Arc::new(snapshot), checks))
+        }
         ProjectionManifestSource::Inline {
             manifest_path,
             json,
-        } => load_fragment_bytes(manifest_path, json.as_bytes()).map(Arc::new),
-        ProjectionManifestSource::Prepared(prepared) => Ok(Arc::clone(&prepared.snapshot)),
-        ProjectionManifestSource::Pending(pending) => {
-            pending.wait().map(|prepared| prepared.snapshot)
+        } => {
+            let (snapshot, checks) = load_fragment_bytes(manifest_path, json.as_bytes())?;
+            Ok((Arc::new(snapshot), checks))
         }
+        ProjectionManifestSource::Prepared(prepared) => {
+            Ok((Arc::clone(&prepared.snapshot), Vec::new()))
+        }
+        ProjectionManifestSource::Pending(pending) => pending
+            .wait()
+            .map(|prepared| (prepared.snapshot, Vec::new())),
     }
 }
 
-fn load_fragment_path(path: &Path) -> Result<ProjectionSnapshot, WebUIError> {
+fn load_fragment_path(
+    path: &Path,
+) -> Result<(ProjectionSnapshot, Vec<PhysicalArtifactCheck>), WebUIError> {
     let metadata = std::fs::metadata(path).map_err(|_| manifest_unreadable(path))?;
     if metadata.len() > MAX_MANIFEST_BYTES {
         return Err(projection_error(
@@ -177,7 +276,10 @@ fn load_fragment_path(path: &Path) -> Result<ProjectionSnapshot, WebUIError> {
     load_fragment_bytes(path, &bytes)
 }
 
-fn load_fragment_bytes(path: &Path, bytes: &[u8]) -> Result<ProjectionSnapshot, WebUIError> {
+fn load_fragment_bytes(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(ProjectionSnapshot, Vec<PhysicalArtifactCheck>), WebUIError> {
     if bytes.len() > MAX_MANIFEST_BYTES_USIZE {
         return Err(projection_error(
             codes::MANIFEST_TOO_LARGE,
@@ -194,8 +296,20 @@ fn load_fragment_bytes(path: &Path, bytes: &[u8]) -> Result<ProjectionSnapshot, 
 
     let manifest_path = canonical_manifest_location(path)?;
     let root = resolve_root(&manifest_path, &raw.root)?;
-    let inputs = validate_files(path, &root, raw.inputs, ArtifactKind::Input)?;
-    let outputs = validate_files(path, &root, raw.outputs, ArtifactKind::Output)?;
+    let shared_manifest_path: Arc<Path> = Arc::from(path);
+    let shared_root: Arc<Path> = Arc::from(root.as_path());
+    let inputs = validate_files(
+        &shared_manifest_path,
+        &shared_root,
+        raw.inputs,
+        ArtifactKind::Input,
+    )?;
+    let outputs = validate_files(
+        &shared_manifest_path,
+        &shared_root,
+        raw.outputs,
+        ArtifactKind::Output,
+    )?;
     let entry_closures = qualify_entry_closures(path, raw.entry_closures, &outputs.physical_paths)?;
     let components = validate_components(
         path,
@@ -206,6 +320,10 @@ fn load_fragment_bytes(path: &Path, bytes: &[u8]) -> Result<ProjectionSnapshot, 
 
     let mut artifacts = inputs.identities;
     merge_artifacts(&mut artifacts, outputs.identities)?;
+    let mut physical_checks =
+        Vec::with_capacity(inputs.physical_checks.len() + outputs.physical_checks.len());
+    physical_checks.extend(inputs.physical_checks);
+    physical_checks.extend(outputs.physical_checks);
     let output_paths = outputs.physical_paths;
     let runtime_components = components
         .into_iter()
@@ -232,11 +350,14 @@ fn load_fragment_bytes(path: &Path, bytes: &[u8]) -> Result<ProjectionSnapshot, 
             )
         })
         .collect();
-    Ok(ProjectionSnapshot {
-        components: runtime_components,
-        entry_closures,
-        artifacts,
-    })
+    Ok((
+        ProjectionSnapshot {
+            components: runtime_components,
+            entry_closures,
+            artifacts,
+        },
+        physical_checks,
+    ))
 }
 
 fn canonical_manifest_location(path: &Path) -> Result<PathBuf, WebUIError> {
@@ -284,7 +405,7 @@ fn resolve_root(manifest_path: &Path, raw: &str) -> Result<PathBuf, WebUIError> 
     Ok(root)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArtifactKind {
     Input,
     Output,
@@ -307,14 +428,15 @@ impl ArtifactKind {
 }
 
 fn validate_files(
-    manifest_path: &Path,
-    root: &Path,
+    manifest_path: &Arc<Path>,
+    root: &Arc<Path>,
     declared: BTreeMap<String, String>,
     kind: ArtifactKind,
 ) -> Result<ValidatedFiles, WebUIError> {
     let mut values = BTreeMap::new();
     let mut identities = BTreeMap::new();
     let mut physical_paths = BTreeMap::new();
+    let mut physical_checks = Vec::new();
 
     for (key, expected_hash) in declared {
         if projection_manifest::is_virtual_key(&key) {
@@ -342,26 +464,16 @@ fn validate_files(
         if !projection_manifest::is_sha256(&expected_hash) {
             return Err(invalid_hash(manifest_path, &key));
         }
-        let joined = root.join(path_from_manifest_key(&key));
-        let canonical = std::fs::canonicalize(&joined)
-            .map_err(|_| missing_artifact(manifest_path, kind, &key))?;
-        if !canonical.starts_with(root) {
-            return Err(path_error(manifest_path, &key));
-        }
-        let actual_hash =
-            hash_file(&canonical).map_err(|_| missing_artifact(manifest_path, kind, &key))?;
-        if actual_hash != expected_hash {
-            return Err(projection_error(
-                kind.stale_code(),
-                format!(
-                    "projection manifest '{}' is stale: {} '{}' changed",
-                    manifest_path.display(),
-                    kind.label(),
-                    key
-                ),
-                "Rebuild the client bundle so manifest hashes match the files on disk.",
-            ));
-        }
+        let mut check = PhysicalArtifactCheck {
+            manifest_path: Arc::clone(manifest_path),
+            root: Arc::clone(root),
+            key: key.clone(),
+            expected_hash: expected_hash.clone(),
+            expected_canonical: PathBuf::new(),
+            kind,
+        };
+        let canonical = check.verify()?;
+        check.expected_canonical = canonical.clone();
 
         physical_paths.insert(key.clone(), canonical.clone());
         let identity = ArtifactIdentity::Physical(canonical);
@@ -374,6 +486,7 @@ fn validate_files(
                 ),
             ));
         }
+        physical_checks.push(check);
         values.insert(key, expected_hash);
     }
 
@@ -381,6 +494,7 @@ fn validate_files(
         manifest_values: values,
         identities,
         physical_paths,
+        physical_checks,
     })
 }
 
@@ -1130,6 +1244,75 @@ mod tests {
             ),
             ["client", "server", "shared"]
         );
+    }
+
+    #[test]
+    fn preloaded_revalidation_rejects_canonical_identity_drift() {
+        let dir = TempDir::new().unwrap();
+        let json = build_valid_manifest_json(
+            dir.path(),
+            &[("src/card.ts", "source")],
+            &[
+                ("dist/a.js", "identical-bytes"),
+                ("dist/b.js", "identical-bytes"),
+            ],
+            &[(
+                "demo-card",
+                "src/card.ts",
+                &["dist/a.js", "dist/b.js"],
+                &["name"],
+                &["name"],
+            )],
+        );
+        let manifest = write_manifest(dir.path(), "projection.json", &json);
+        let preloaded = load_and_merge_preloaded(&[manifest.into()])
+            .unwrap()
+            .unwrap();
+        assert!(preloaded.revalidate_artifacts().is_ok());
+
+        // On Unix (and Windows when symlink privileges are enabled), verify
+        // replacing dist/b.js with an in-root symlink to dist/a.js is rejected
+        // even though both files carry identical SHA-256 bytes.
+        let path_a = dir.path().join("dist/a.js");
+        let path_b = dir.path().join("dist/b.js");
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path_b).unwrap();
+            std::os::unix::fs::symlink(&path_a, &path_b).unwrap();
+            assert_error_code(
+                &preloaded.revalidate_artifacts().unwrap_err(),
+                codes::INVALID_FIELD,
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            {
+                fs::remove_file(&path_b).unwrap();
+                if std::os::windows::fs::symlink_file(&path_a, &path_b).is_ok() {
+                    assert_error_code(
+                        &preloaded.revalidate_artifacts().unwrap_err(),
+                        codes::INVALID_FIELD,
+                    );
+                    return;
+                }
+                fs::write(&path_b, "identical-bytes").unwrap();
+            }
+            // Fallback when OS symlink creation is unprivileged: pin b.js to
+            // a.js's canonical path to verify identity mismatch rejection.
+            let mut preloaded = preloaded;
+            let canon_a = std::fs::canonicalize(&path_a).unwrap();
+            let b_check = preloaded
+                .physical_checks
+                .iter_mut()
+                .find(|c| c.key == "dist/b.js")
+                .unwrap();
+            b_check.expected_canonical = canon_a;
+            assert_error_code(
+                &preloaded.revalidate_artifacts().unwrap_err(),
+                codes::INVALID_FIELD,
+            );
+        }
     }
 
     #[test]

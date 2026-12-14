@@ -416,18 +416,32 @@ optional method to elements and to their types through module augmentation.
 `$prefetch(path?)` loads, without rendering, the regions whose conditions are in
 the element's own template, all of them (including demand regions) or only
 those whose compiled condition paths equal `path` or lie below it; it returns
-nothing and its failures are silent. The core's `$whenRendered()` waits for
-captured lazy activations in the component and affected descendants, including
-nested regions and the scripts of open bodies. It rejects with a pack or script
-failure and retries failed regions that remain active when called again.
+nothing and its failures are silent. The core's `$whenRendered()` is a pure
+render-completion observer: it waits for in-flight lazy activations in the
+component and affected descendants, including nested regions and the scripts of
+open bodies, and rejects if a captured load fails. It never retries failed
+regions or starts network or script work. Transient failures (such as HTTP
+`503` or network errors) retry on explicit condition re-activation. Immediately
+terminal failures (HTTP `404`/`410` packs, pack mismatches, missing script
+declarations, and native `import()` fetch/parse failures such as `SyntaxError`
+or module-loading `TypeError`) are cached on the first failure, never retried,
+and reported at most once. If a script loader rejects with an ordinary
+evaluation error, the first rejection stays retryable in the runtime: an
+explicit re-activation invokes the loader callback once more (the browser does
+not refetch or re-evaluate a cached failed native module), and receiving the
+identical (`Object.is`) cached error promotes the failure to terminal without
+re-notifying so further re-activations do not invoke the loader.
 
 While a region remains active, an activation failure dispatches `lazyerror` on
-the owner: bubbling, composed, cancelable, with `detail.error`. If no listener
-cancels it, the error goes to `reportError` (or `console.error`). Internal
-promises never become unhandled rejections. Closing or disposing a region
-retires its activation; a late failure
-does not dispatch an error for that activation or affect a replacement. Shared
-loads still report failures to any activations that remain active.
+the owner: bubbling, composed, cancelable, with `detail.error` (at most once
+per owner for terminal failures). If no listener cancels it, the error goes to
+`reportError` (or `console.error`), at most once globally for terminal failures.
+Internal promises never become unhandled rejections.
+Failed activations, including SSR-open `hydrated()` script loads, are removed
+from active tracking on settlement so they never remain wedged in a retryable
+failure state. Closing or disposing a region retires its activation; a late
+failure does not dispatch an error for that activation or affect a replacement.
+Shared loads still report failures to any activations that remain active.
 
 Development builds add two warnings, each issued once. After the
 page loads and goes idle, the runtime warns for each tag in the script map that

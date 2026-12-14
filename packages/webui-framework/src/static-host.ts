@@ -44,100 +44,85 @@ function applyPendingNoopHostState(host: HTMLElement): void {
   const pending = consumePendingParentState(host);
   if (!pending) return;
   const target = host as unknown as Record<string, unknown>;
-  const keys = Object.keys(pending.v);
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
+  for (const key of Object.keys(pending.v)) {
     if (!Object.hasOwn(target, key)) target[key] = pending.v[key];
+  }
+}
+
+class NoopTemplateHost extends HTMLElement {
+  connectedCallback(): void {
+    // Preserve streamed deferral before a queued property can shadow
+    // hasAttribute(). Ordinary data-ws attributes remain author-owned.
+    if (isStreamingHydrationMode() && this.hasAttribute(STREAMED_HOST_ATTR)) return;
+    applyPendingNoopHostState(this);
+  }
+
+  [STREAMING_BOUNDARY_ACTIVATE](): typeof ACTIVATION_STATIC_HOST_OPT_OUT {
+    applyPendingNoopHostState(this);
+    return ACTIVATION_STATIC_HOST_OPT_OUT;
+  }
+}
+
+class StaticTemplateHost extends TemplateElement {
+  protected $afterExternalStateWrite(applied: boolean): void {
+    if (applied) this.$activateDeferredSSR();
+  }
+
+  protected $shouldDeferSSRHydration(): boolean {
+    return true;
+  }
+
+  protected $didDeferSSRHydration(): void {
+    if (!isStreamingHydrationMode() || !this.hasAttribute(STREAMED_HOST_ATTR)) {
+      this.$pb(staticBootstrapState());
+    }
+    if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
+  }
+
+  protected override $primeSSRStateForDeferral(): void {
+    this.$pb(staticBootstrapState());
+    super.$primeSSRStateForDeferral();
+  }
+
+  protected override $didDeferStreamedSSRHydration(
+    state: Record<string, unknown> | undefined,
+  ): void {
+    this.$pb(state, true);
+    if (this.$hasDeferredWrites()) this.$activateDeferredSSRFromBoundary(state);
+  }
+
+  protected $shouldApplySSRBootstrapState(): boolean {
+    return false;
+  }
+
+  // Streaming boundaries have no per-root activation signal, so
+  // a committed boundary alone must not wake a compiler-owned host — it
+  // stays dormant until an explicit client state write, same as today.
+  protected $shouldActivateOnBoundaryCommit(): boolean {
+    return this.$hasDeferredWrites();
   }
 }
 
 /** Define the smallest client-rendering element for a compiler-owned template. */
 function defineTemplateHost(tag: string, meta: TemplateMeta): void {
-  const w = window as Window;
-  if (!w.__webui) w.__webui = {};
-  if (!w.__webui.templates) w.__webui.templates = {};
-  if (!w.__webui.templates[tag] && templateCacheHooks?.lookup(tag) !== meta) {
-    w.__webui.templates[tag] = meta;
+  const templates = ((window as Window).__webui ??= {}).templates ??= {};
+  if (!templates[tag] && templateCacheHooks?.lookup(tag) !== meta) {
+    templates[tag] = meta;
   }
 
   if (templateIsNoopHost(meta) && !hasCatalogStyleWork(tag)) {
     // Prototype-only behavior avoids TemplateElement's per-instance state.
-    customElements.define(tag, class extends HTMLElement {
-      connectedCallback(): void {
-        // Preserve streamed deferral before a queued property can shadow
-        // hasAttribute(). Ordinary data-ws attributes remain author-owned.
-        if (
-          isStreamingHydrationMode() &&
-          this.hasAttribute(STREAMED_HOST_ATTR)
-        ) {
-          return;
-        }
-        applyPendingNoopHostState(this);
-      }
-
-      [STREAMING_BOUNDARY_ACTIVATE](): typeof ACTIVATION_STATIC_HOST_OPT_OUT {
-        applyPendingNoopHostState(this);
-        return ACTIVATION_STATIC_HOST_OPT_OUT;
-      }
-    });
+    customElements.define(tag, class extends NoopTemplateHost {});
     return;
   }
 
-  class StaticTemplateHost extends TemplateElement {
-    protected $afterExternalStateWrite(applied: boolean): void {
-      if (applied) this.$activateDeferredSSR();
-    }
-
-    protected $shouldDeferSSRHydration(): boolean {
-      return true;
-    }
-
-    protected $didDeferSSRHydration(): void {
-      if (!isStreamingHydrationMode() || !this.hasAttribute(STREAMED_HOST_ATTR)) {
-        this.$pb(staticBootstrapState());
-      }
-      if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
-    }
-
-    protected override $primeSSRStateForDeferral(): void {
-      this.$pb(staticBootstrapState());
-      super.$primeSSRStateForDeferral();
-    }
-
-    protected override $didDeferStreamedSSRHydration(
-      state: Record<string, unknown> | undefined,
-    ): void {
-      this.$pb(state, true);
-      if (this.$hasDeferredWrites()) this.$activateDeferredSSRFromBoundary(state);
-    }
-
-    protected $shouldApplySSRBootstrapState(): boolean {
-      return false;
-    }
-
-    // Streaming boundaries have no per-root activation signal, so
-    // a committed boundary alone must not wake a compiler-owned host — it
-    // stays dormant until an explicit client state write, same as today.
-    protected $shouldActivateOnBoundaryCommit(): boolean {
-      return this.$hasDeferredWrites();
-    }
-  }
-
-  StaticTemplateHost.define(tag);
+  (class extends StaticTemplateHost {}).define(tag);
 }
 
 /** Whether metadata proves there is no DOM or reactive work. */
 function templateIsNoopHost(meta: TemplateMeta): boolean {
-  return meta.h.length === 0
-    && meta.tx === undefined
-    && meta.a === undefined
-    && meta.c === undefined
-    && meta.r === undefined
-    && meta.eg === undefined
-    && meta.b === undefined
-    && meta.re === undefined
-    && meta.tr === undefined
-    && meta.sd === undefined;
+  return !(meta.h || meta.tx || meta.a || meta.c || meta.r ||
+    meta.eg || meta.b || meta.re || meta.tr || meta.sd);
 }
 
 /** Define a dormant host for one compiler-owned template tag when safe. */
@@ -157,9 +142,7 @@ function defineTemplateHosts(templates?: Record<string, TemplateMeta>): void {
   const includeRetained = templates === undefined;
   templates ??= getTemplateRegistry();
   if (templates) {
-    const tags = Object.keys(templates);
-    for (let i = 0; i < tags.length; i++) {
-      const tag = tags[i];
+    for (const tag of Object.keys(templates)) {
       const meta = templates[tag];
       if (meta) defineMissingTemplateHost(tag, meta);
     }

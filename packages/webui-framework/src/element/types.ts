@@ -21,7 +21,6 @@
  */
 
 import type {
-  CompiledCondition,
   PathSpec,
   TemplateBlockMeta,
   TemplateBlockReference,
@@ -63,6 +62,8 @@ export interface ScopeFrame {
   known?: boolean;
   /** True when hydrated from projected template-only state that may omit unread fields. */
   partial?: boolean;
+  /** Pending repeat-row update mode (`0` = settled, `1` = scoped, `2` = full). */
+  u?: 0 | 1 | 2;
 }
 
 export interface TemplateInstance {
@@ -83,12 +84,15 @@ export interface TemplateInstance {
   targets: (Node | undefined)[];
   /** Allocated only when `meta.tx` contains raw HTML (`{{{...}}}`) bindings. */
   raws?: (RawTextState | undefined)[];
-  conds: CondBinding[];
+  /** Flat conditional slots aligned 1:1 with `meta.c`: active child or inactive anchor. */
+  conds: CondSlot[];
   repeats: RepeatBinding[];
-  /** View-owned cleanup, including refs of removable blocks. */
-  cleanups?: Array<(removeNodes: boolean) => void>;
-  /** Direct listeners owned by this view, with shared dispatch code. */
-  listeners?: TemplateEventListener[];
+  /** Retained Comment anchor for an active empty-body conditional (`nodes.length === 0`). */
+  anchor?: Comment;
+  /** Flat alternating `[name, node, ...]` pairs for removable `w-ref` cleanup (no closures). */
+  refs?: (string | Node)[];
+  /** Direct listener(s) owned by this view; stored inline when there is one. */
+  listeners?: TemplateEventListener | TemplateEventListener[];
 }
 
 /** A removable direct listener; the listener record is also its DOM callback. */
@@ -97,15 +101,11 @@ export interface TemplateEventListener extends EventListenerObject {
   readonly eventName: string;
 }
 
-/** Conditional block state. Visible blocks need no live DOM anchor. */
-export interface CondBinding {
-  condition: CompiledCondition;
-  blockIndex: TemplateBlockReference;
-  anchor: Comment | null;
-  owner: TemplateInstance;
-  /** Undefined is an absent SSR view not yet reconciled; null is known inactive. */
-  instance: TemplateInstance | null | undefined;
-}
+/**
+ * Flat conditional slot entry aligned 1:1 with `TemplateInstance.meta.c`.
+ * Holds the active `TemplateInstance`, an inactive `Comment` anchor, or `undefined`.
+ */
+export type CondSlot = TemplateInstance | Comment | undefined;
 
 export type RepeatKey = string | number;
 
@@ -151,7 +151,7 @@ export interface RepeatHost {
     parent: TemplateInstance,
     container: ParentNode & Node,
   ): TemplateInstance | null;
-  $updateInstance(instance: TemplateInstance, requireKnownState?: boolean): void;
+  $updateInstance(instance: TemplateInstance, requireKnownState?: boolean, root?: string): void;
   $removeInstance(instance: TemplateInstance): void;
   $changeStructure(): void;
   $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void;

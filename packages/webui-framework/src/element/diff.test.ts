@@ -400,6 +400,40 @@ describe('syncRepeat', () => {
       syncRepeat(host, repeat);
       assert.deepEqual(repeat.instances, [oldInstances[1], oldInstances[0]]);
       assert.equal(warningCount, 1);
+
+      // A throwing row update during a same-length duplicate-key fallback must
+      // still have cleared key identity so the next valid update (even with the
+      // previous valid keys reversed) reuses rows by position instead of moving
+      // them by stale keys.
+      const baseUpdate = host.$updateInstance;
+      let throwOnce = true;
+      host.$updateInstance = (instance, requireKnown, root) => {
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('row update failed');
+        }
+        baseUpdate(instance, requireKnown, root);
+      };
+      currentItems = [{ id: 6 }, { id: 6 }];
+      assert.throws(() => syncRepeat(host, repeat), /row update failed/);
+      assert.deepEqual(repeat.keyState?.keys, []);
+      assert.equal(repeat.instances[0].scope?.u, 1);
+
+      inserted.length = 0;
+      updated.length = 0;
+      currentItems = [{ id: 4 }, { id: 5 }];
+      syncRepeat(host, repeat);
+      assert.deepEqual(repeat.instances, [oldInstances[1], oldInstances[0]]);
+      assert.deepEqual(inserted, []);
+      assert.deepEqual(updated, [oldInstances[1], oldInstances[0]]);
+      assert.deepEqual(repeat.keyState?.keys, [4, 5]);
+      assert.equal(repeat.instances[0].scope?.u, 0);
+      assert.equal(repeat.instances[1].scope?.u, 0);
+
+      currentItems = [{ id: 5 }, { id: 4 }];
+      syncRepeat(host, repeat);
+      assert.deepEqual(repeat.instances, [oldInstances[0], oldInstances[1]]);
+      assert.deepEqual(repeat.keyState?.keys, [5, 4]);
     } finally {
       console.warn = originalWarn;
     }
@@ -845,9 +879,7 @@ describe('syncRepeat nested root <for> reconciliation', () => {
     };
     condChild.repeats.push(repDeep);
     const bItem = mkInst([wrDeep]);
-    bItem.conds.push({
-      condition: [() => true, []], blockIndex: 3, anchor: null, owner: bItem, instance: condChild,
-    });
+    bItem.conds.push(condChild);
     // Also add a wrapped non-root <if> with another container to confirm findRootRepeat skips it.
     const wrappedComment = makeLinkedNode(8, 'wrWrapped');
     const wrappedCond = mkInst([wrappedComment], otherContainer);
@@ -855,9 +887,7 @@ describe('syncRepeat nested root <for> reconciliation', () => {
       collection: 'w', itemVar: 'w', blockIndex: 4, container: otherContainer,
       start: wrappedComment as unknown as Comment, owner: wrappedCond, instances: [],
     });
-    bItem.conds.push({
-      condition: [() => true, []], blockIndex: 5, anchor: null, owner: bItem, instance: wrappedCond,
-    });
+    bItem.conds.push(wrappedCond);
     repB.instances.push(bItem, mkInst([]));
 
     assert.equal(findRootRepeat(bItem, wrappedComment as unknown as Node), undefined);
@@ -968,5 +998,308 @@ describe('syncRepeat nested root <for> reconciliation', () => {
     syncRepeat(host, rep);
     assert.deepEqual(container.labels(), ['P', 'A', 'C', 'Y', 'D', 'E', 'FOOTER']);
     assert.equal(container.existingMoves, 0);
+  });
+});
+
+describe('syncRepeat scoped dp updates and sound immutable/primitive row skips', () => {
+  test('mutable objects always re-update even when meta.fs === 1 and reference is unchanged', () => {
+    const a = { id: 'a', value: 1 };
+    const b = { id: 'b', value: 2 };
+    const items = [a, b];
+    const instances = items.map((v) => {
+      const inst = itemInstance(v);
+      inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
+      return inst;
+    });
+    const calls: Array<{ inst: TemplateInstance; root: string | undefined }> = [];
+    const host = repeatHost(items, [], [], [], []);
+    host.$updateInstance = (inst, _partial, root) => { calls.push({ inst, root }); };
+
+    // Positional path: mutate in place without replacing object references.
+    const posRep = repeatBinding(items, instances.slice());
+    a.value = 3;
+    syncRepeat(host, posRep);
+    assert.equal(calls.length, 2, 'mutable objects must never be skipped');
+    assert.deepEqual(calls.map((c) => c.root), ['item', 'item'], 'scoped update dispatches dp[itemVar]');
+
+    // Keyed reorder path: mutable objects still update via scoped dp[itemVar].
+    calls.length = 0;
+    const keyedInstances = items.map((v) => {
+      const inst = itemInstance(v);
+      inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
+      return inst;
+    });
+    const keyedRep = keyedRepeatBinding(items, keyedInstances, 'id', ['a', 'b']);
+    const reordered = [b, a];
+    host.$resolveValue = () => reordered;
+    b.value = 99;
+    syncRepeat(host, keyedRep);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map((c) => c.inst), [keyedInstances[1], keyedInstances[0]]);
+    assert.deepEqual(calls.map((c) => c.root), ['item', 'item']);
+  });
+
+  test('shallowly frozen objects with nested paths (fs: 2) still update when nested child mutates', () => {
+    const row0 = Object.freeze({ id: 'a', meta: { count: 0 } });
+    const row1 = Object.freeze({ id: 'b', meta: { count: 10 } });
+    const items = [row0, row1];
+    // `fs: 2` models a compiled row that reads multi-segment `item.meta.count` (primitive-only skip).
+    const instances = items.map((v) => {
+      const inst = itemInstance(v);
+      inst.meta = { h: '', fs: 2, dp: { item: [0], theme: [1] } };
+      return inst;
+    });
+    const calls: Array<{ inst: TemplateInstance; root: string | undefined }> = [];
+    const host = repeatHost(items, [], [], [], []);
+    host.$updateInstance = (inst, _partial, root) => { calls.push({ inst, root }); };
+
+    const rep = keyedRepeatBinding(items, instances, 'id', ['a', 'b']);
+    row0.meta.count = 1;
+    syncRepeat(host, rep);
+    assert.equal(calls.length, 2, 'shallowly frozen objects without fs:1 must still update');
+    assert.deepEqual(calls.map((c) => c.root), ['item', 'item']);
+  });
+
+  test('shallowly frozen objects with fs === 1 skip unchanged rows in positional and keyed paths', () => {
+    type FrozenItem = Readonly<{ id: string; label: string }>;
+    const r0: FrozenItem = Object.freeze({ id: 'a', label: 'A' });
+    const r1: FrozenItem = Object.freeze({ id: 'b', label: 'B' });
+    const r2: FrozenItem = Object.freeze({ id: 'c', label: 'C' });
+    let items: FrozenItem[] = [r0, r1, r2];
+    const instances = items.map((v) => {
+      const inst = itemInstance(v);
+      inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
+      return inst;
+    });
+    const calls: Array<{ inst: TemplateInstance; root: string | undefined }> = [];
+    const host = repeatHost(items, [], [], [], []);
+    host.$resolveValue = () => items;
+    host.$updateInstance = (inst, _partial, root) => { calls.push({ inst, root }); };
+
+    const rep = keyedRepeatBinding(items, instances, 'id', ['a', 'b', 'c']);
+
+    // 1. Single-row edit (positional fast path): only edited r1 updates, scoped to `item`.
+    const r1Next = Object.freeze({ id: 'b', label: 'B!' });
+    items = [r0, r1Next, r2];
+    syncRepeat(host, rep);
+    assert.equal(calls.length, 1, 'unchanged frozen rows r0 and r2 must skip');
+    assert.equal(calls[0].inst, instances[1]);
+    assert.equal(calls[0].root, 'item');
+
+    // 2. Keyed reorder/reverse with zero changed frozen items: 0 binding updates!
+    calls.length = 0;
+    items = [r2, r1Next, r0];
+    syncRepeat(host, rep);
+    assert.equal(calls.length, 0, 'pure reorder of frozen fs:1 rows must perform 0 row updates');
+
+    // 3. Full refresh (full = true): NEVER skips frozen rows and dispatches full update (root = undefined).
+    calls.length = 0;
+    syncRepeat(host, rep, true);
+    assert.equal(calls.length, 3, 'full refresh must update every row even when frozen');
+    assert.deepEqual(calls.map((c) => c.root), [undefined, undefined, undefined]);
+  });
+
+  test('primitive items skip when fs is 1 or 2, respect Object.is/known/partial, and never skip when fs is absent', () => {
+    let items: unknown[] = ['alpha', 42, NaN, null, +0, undefined];
+    const instances = items.map((v, idx) => {
+      const inst = itemInstance(v);
+      inst.meta = { h: '', fs: idx % 2 === 0 ? 1 : 2 };
+      return inst;
+    });
+    // Mark index 5 (`undefined`) as previously unknown SSR scope (known: false).
+    instances[5].scope!.known = false;
+    // Mark index 0 (`'alpha'`) as previously partial scope (partial: true).
+    instances[0].scope!.partial = true;
+
+    const updated: TemplateInstance[] = [];
+    const host = repeatHost(items, [], updated, [], []);
+    host.$resolveValue = () => items;
+    const rep = repeatBinding(items, instances);
+
+    // Next items: 'alpha' (partial changed true->undefined -> update), 42 (skip), NaN (skip),
+    // null (skip), -0 (Object.is(+0, -0) is false -> update), undefined (known changed false->true -> update).
+    items = ['alpha', 42, NaN, null, -0, undefined];
+    syncRepeat(host, rep);
+    assert.deepEqual(updated, [instances[0], instances[4], instances[5]]);
+
+    // Second sync with identical primitives (now all known & non-partial): 0 updates!
+    updated.length = 0;
+    syncRepeat(host, rep);
+    assert.deepEqual(updated, []);
+
+    // Rows without `fs` (e.g., native live-property `<input :value="{{item}}">` or uncompiled blocks) NEVER skip primitives.
+    const liveInst = itemInstance('123');
+    liveInst.meta = { h: '', dp: { item: [0] } };
+    const liveUpdated: TemplateInstance[] = [];
+    const liveHost = repeatHost(['123'], [], liveUpdated, [], []);
+    syncRepeat(liveHost, repeatBinding(['123'], [liveInst]));
+    assert.deepEqual(liveUpdated, [liveInst], 'rows without fs must always reconcile live properties');
+
+    // Function items are mutable objects in JS and must NOT be treated as primitives.
+    const fn = () => {};
+    const fnInst = itemInstance(fn);
+    fnInst.meta = { h: '', fs: 1 };
+    const fnUpdated: TemplateInstance[] = [];
+    const fnHost = repeatHost([fn], [], fnUpdated, [], []);
+    syncRepeat(fnHost, repeatBinding([fn], [fnInst]));
+    assert.deepEqual(fnUpdated, [fnInst], 'non-frozen function items must not skip');
+  });
+
+  test('outer-only dp with empty itemVar slot skips updates, while legacy v8 dp without itemVar and missing dp fall back to full update', () => {
+    const a = { id: 'a' };
+    const b = { id: 'b' };
+
+    // 1. New compiler outer-only row emits `dp: { theme: [0], item: [] }`: collection update calls $updateInstance 0 times.
+    const outerOnlyInst = itemInstance(a);
+    outerOnlyInst.meta = { h: '', fs: 1, dp: { theme: [0], item: [] } };
+    const calls: Array<{ root: string | undefined }> = [];
+    const host = repeatHost([b], [], [], [], []);
+    host.$updateInstance = (_inst, _partial, root) => { calls.push({ root }); };
+    const rep = repeatBinding([a], [outerOnlyInst]);
+    syncRepeat(host, rep);
+    assert.equal(calls.length, 0, 'outer-only row with empty dp[itemVar] needs zero updates on collection change');
+    assert.equal(outerOnlyInst.scope?.value, b, 'scope value still advances for events/outer updates');
+
+    // Full refresh still updates outer-only rows with root = undefined.
+    syncRepeat(host, rep, true);
+    assert.deepEqual(calls, [{ root: undefined }]);
+
+    // 2. Legacy v8 repeat block (`dp` present without `itemVar` key): falls back to full update even for unchanged primitives.
+    const legacyCalls: Array<{ root: string | undefined }> = [];
+    const legacyInst = itemInstance('same');
+    legacyInst.meta = { h: '', dp: { theme: [0] } };
+    const legacyHost = repeatHost(['same'], [], [], [], []);
+    legacyHost.$updateInstance = (_inst, _partial, root) => { legacyCalls.push({ root }); };
+    syncRepeat(legacyHost, repeatBinding(['same'], [legacyInst]));
+    assert.deepEqual(legacyCalls, [{ root: undefined }], 'legacy v8 dp omitting itemVar must fall back to full update');
+
+    // 3. Uncompiled fallback (missing dp): falls back cleanly to full $updateInstance (root = undefined).
+    calls.length = 0;
+    const uncompiledInst = itemInstance(a);
+    uncompiledInst.meta = { h: '' };
+    syncRepeat(host, repeatBinding([a], [uncompiledInst]));
+    assert.deepEqual(calls, [{ root: undefined }]);
+  });
+
+  test('unknown-to-known SSR transition forces full row update including outer bindings', () => {
+    const row = Object.freeze({ id: 'a', label: 'A' });
+    const inst = itemInstance(row);
+    inst.scope!.known = false;
+    inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
+    const calls: Array<{ root: string | undefined }> = [];
+    const host = repeatHost([row], [], [], [], []);
+    host.$updateInstance = (_inst, _partial, root) => { calls.push({ root }); };
+
+    const rep = repeatBinding([row], [inst]);
+    syncRepeat(host, rep);
+    assert.deepEqual(calls, [{ root: undefined }], 'unknown->known transition must force full update');
+    assert.equal(inst.scope?.known, true);
+
+    // Subsequent sync with the same frozen row now skips cleanly.
+    calls.length = 0;
+    syncRepeat(host, rep);
+    assert.equal(calls.length, 0);
+  });
+
+  test('failed row update stays pending so retries with the same primitive or frozen item still reconcile', () => {
+    const frozen = Object.freeze({ id: 'a', label: 'A' });
+    const inst = itemInstance('initial');
+    inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
+
+    let shouldThrow = true;
+    const calls: Array<{ value: unknown; root: string | undefined }> = [];
+    let current: unknown[] = [frozen];
+    const host = repeatHost(current, [], [], [], []);
+    host.$resolveValue = () => current;
+    host.$updateInstance = (target, _partial, root) => {
+      calls.push({ value: target.scope?.value, root });
+      if (shouldThrow) throw new Error('boom');
+    };
+
+    const rep = repeatBinding(['initial'], [inst]);
+    assert.throws(() => syncRepeat(host, rep), /boom/);
+    assert.equal(inst.scope?.value, frozen);
+    assert.equal(calls.length, 1);
+
+    // Retry with the exact same frozen item must NOT skip!
+    shouldThrow = false;
+    syncRepeat(host, rep);
+    assert.equal(calls.length, 2, 'retry after throw must re-run update instead of skipping');
+    assert.equal(calls[1].root, 'item');
+
+    // After success, the next sync with the same frozen item skips.
+    syncRepeat(host, rep);
+    assert.equal(calls.length, 2);
+
+    // Failed full refresh must not be downgraded to a scoped update on retry.
+    shouldThrow = true;
+    assert.throws(() => syncRepeat(host, rep, true), /boom/);
+    shouldThrow = false;
+    calls.length = 0;
+    syncRepeat(host, rep);
+    assert.deepEqual(calls, [{ value: frozen, root: undefined }]);
+  });
+
+  test('reused scopes are rebound before DOM removals, creations, and moves in both positional and keyed reconciliation', () => {
+    // 1. Keyed reorder with replacement object under the same key: `$insertInstanceBefore` sees new scope.value.
+    const oldA = { id: 'a', label: 'old-a' };
+    const oldB = { id: 'b', label: 'old-b' };
+    const newA = { id: 'a', label: 'new-a' };
+    const newB = { id: 'b', label: 'new-b' };
+    const instA = itemInstance(oldA);
+    const instB = itemInstance(oldB);
+    instA.meta = instB.meta = { h: '', fs: 1, dp: { item: [0] } };
+
+    const seenDuringMove: unknown[] = [];
+    const keyedHost = repeatHost([newB, newA], [], [], [], []);
+    keyedHost.$insertInstanceBefore = (_ref, _container, inst) => {
+      seenDuringMove.push(inst.scope?.value);
+    };
+    const keyedRep = keyedRepeatBinding([oldA, oldB], [instA, instB], 'id', ['a', 'b']);
+    syncRepeat(keyedHost, keyedRep);
+    assert.ok(seenDuringMove.length > 0);
+    for (const val of seenDuringMove) {
+      assert.ok(val === newA || val === newB, 'move callback must see rebound scope value');
+    }
+
+    // 2. Positional sync: `$removeInstance` and `$createBlockInstance` see already-rebound reused scopes.
+    const posOld0 = { id: 'a', label: 'old-0' };
+    const posOld1 = { id: 'b', label: 'old-1' };
+    const posNew0 = { id: 'a', label: 'new-0' };
+    const posInst0 = itemInstance(posOld0);
+    const posInst1 = itemInstance(posOld1);
+    let seenOnRemove: unknown;
+    const posHost = repeatHost([posNew0], [], [], [], []);
+    posHost.$removeInstance = () => { seenOnRemove = posInst0.scope?.value; };
+    syncRepeat(posHost, repeatBinding([posOld0, posOld1], [posInst0, posInst1]));
+    assert.equal(seenOnRemove, posNew0, 'reused positional scope must be rebound before removals');
+  });
+
+  test('reconcileByKey keeps exact item alignment when $createBlockInstance returns null for new keys', () => {
+    const p0 = { id: 'p0', v: 1 };
+    const a = { id: 'a', v: 2 };
+    const b = { id: 'b', v: 3 };
+    const s0 = { id: 's0', v: 4 };
+    const oldItems = [p0, a, b, s0];
+    const instances = oldItems.map(itemInstance);
+    const p0Next = { id: 'p0', v: 10 };
+    const xNew = { id: 'x', v: 99 };
+    const yNew = { id: 'y', v: 100 };
+    const bNext = { id: 'b', v: 30 };
+    const aNext = { id: 'a', v: 20 };
+    const s0Next = { id: 's0', v: 40 };
+    const nextItems = [p0Next, xNew, bNext, yNew, aNext, s0Next];
+
+    const host = repeatHost(nextItems, [], [], [], []);
+    host.$createBlockInstance = () => null;
+    const rep = keyedRepeatBinding(oldItems, instances, 'id', ['p0', 'a', 'b', 's0']);
+    syncRepeat(host, rep);
+
+    assert.deepEqual(rep.instances, [instances[0], instances[2], instances[1], instances[3]]);
+    assert.equal(instances[0].scope?.value, p0Next);
+    assert.equal(instances[2].scope?.value, bNext);
+    assert.equal(instances[1].scope?.value, aNext);
+    assert.equal(instances[3].scope?.value, s0Next);
+    assert.deepEqual(rep.keyState?.keys, ['p0', 'b', 'a', 's0']);
   });
 });

@@ -202,10 +202,13 @@ export function resolveInstanceAriaPosMask(
   fallbackFragment?: TemplateMeta,
 ): number {
   if (blockMask >= 0) return blockMask;
-  for (const b of instance.conds) {
-    if (b.instance) {
+  const conds = instance.conds;
+  const entries = instance.meta.c;
+  for (let i = 0; i < conds.length; i++) {
+    const slot = conds[i];
+    if (slot && 'meta' in slot && entries?.[i]) {
       return detectAuthoredAriaPosMask(
-        host.$block(b.blockIndex, b.instance.fragment ?? instance.fragment ?? fallbackFragment),
+        host.$block(entries[i][1], slot.fragment ?? instance.fragment ?? fallbackFragment),
       );
     }
   }

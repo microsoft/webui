@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { expect, test, type Page, type Request } from '@playwright/test';
-import type { LazyOwner } from './element.js';
+import type { LazyOwner, LazySearch } from './element.js';
 
 const isPack = (request: Request): boolean => request.url().includes('/lazy-ui/_webui/packs/');
 const isState = (request: Request): boolean => request.url().includes('/lazy-ui/state');
@@ -379,4 +379,121 @@ test('activating a region before the window loads imports its scripts at once', 
   await page.waitForFunction(() => document.readyState === 'complete');
   await page.evaluate(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
   expect(await page.evaluate(() => window.__lazyFixture.imports()), 'the deferred import finds it loaded').toHaveLength(1);
+});
+
+test('ancestor $whenRendered never retries failed descendant lazy regions or amplifies terminal 404 errors', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const finishLoading = await holdWindowLoad(page);
+  let packRequests = 0;
+  await page.route('**/lazy-ui/_webui/packs/test-lazy-search.*.json', route => {
+    packRequests++;
+    return route.fulfill({ status: 404, body: 'missing' });
+  });
+  await page.goto('/lazy-ui/fixture.html?initial=0&search=1', { waitUntil: 'commit' });
+  await ready(page, ['test-lazy-search']);
+  await page.evaluate(() => {
+    (window as unknown as { __lazyErrorCount: number }).__lazyErrorCount = 0;
+    document.addEventListener('lazyerror', () => {
+      (window as unknown as { __lazyErrorCount: number }).__lazyErrorCount++;
+    });
+  });
+
+  // Trigger activation of the descendant lazy region (pack returns terminal HTTP 404).
+  const initialOutcome = await page.evaluate(async () => {
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    search.suggesting = true;
+    try {
+      await search.$whenRendered();
+      return 'resolved';
+    } catch (error) {
+      return String(error);
+    }
+  });
+  expect(initialOutcome).toContain('failed with HTTP 404');
+  expect(packRequests).toBe(1);
+  expect(errors).toHaveLength(1);
+  expect(await page.evaluate(() => (window as unknown as { __lazyErrorCount: number }).__lazyErrorCount)).toBe(1);
+
+  // Repeated ancestor and host $whenRendered() calls must not refetch, re-dispatch lazyerror, or call reportError().
+  await page.evaluate(async () => {
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    await window.__lazyFixture.whenRendered(document.body);
+    await window.__lazyFixture.whenRendered(document.body);
+    await search.$whenRendered();
+  });
+  expect(packRequests).toBe(1);
+  expect(errors).toHaveLength(1);
+  expect(await page.evaluate(() => (window as unknown as { __lazyErrorCount: number }).__lazyErrorCount)).toBe(1);
+
+  // Explicit close and reopen after a terminal 404 rejects completion without refetching or re-reporting.
+  const reopenOutcome = await page.evaluate(async () => {
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    search.suggesting = false;
+    await search.$whenRendered();
+    search.suggesting = true;
+    try {
+      await search.$whenRendered();
+      return 'resolved';
+    } catch (error) {
+      return String(error);
+    }
+  });
+  expect(reopenOutcome).toContain('failed with HTTP 404');
+  expect(packRequests).toBe(1);
+  expect(errors).toHaveLength(1);
+  expect(await page.evaluate(() => (window as unknown as { __lazyErrorCount: number }).__lazyErrorCount)).toBe(1);
+  finishLoading();
+});
+
+test('transient 503 failure does not retry on ancestor $whenRendered but recovers on explicit condition toggle', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const finishLoading = await holdWindowLoad(page);
+  let fail = true;
+  let packRequests = 0;
+  await page.route('**/lazy-ui/_webui/packs/test-lazy-search.*.json', route => {
+    packRequests++;
+    return fail ? route.fulfill({ status: 503, body: 'unavailable' }) : route.continue();
+  });
+  await page.goto('/lazy-ui/fixture.html?initial=0&search=1', { waitUntil: 'commit' });
+  await ready(page, ['test-lazy-search']);
+
+  const first = await page.evaluate(async () => {
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    search.suggesting = true;
+    try {
+      await search.$whenRendered();
+      return 'resolved';
+    } catch (error) {
+      return String(error);
+    }
+  });
+  expect(first).toContain('failed with HTTP 503');
+  expect(packRequests).toBe(1);
+  expect(errors).toHaveLength(1);
+
+  // Even once the server recovers, ancestor and owner $whenRendered() must not implicitly retry.
+  fail = false;
+  await page.evaluate(async () => {
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    await window.__lazyFixture.whenRendered(document.body);
+    await search.$whenRendered();
+  });
+  expect(packRequests).toBe(1);
+  expect(errors).toHaveLength(1);
+  await expect(page.locator('test-lazy-search .suggestions')).toHaveCount(0);
+
+  // Explicitly toggling the condition off and on retries and mounts cleanly.
+  await page.evaluate(async () => {
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    search.suggesting = false;
+    await search.$whenRendered();
+    search.suggesting = true;
+    await search.$whenRendered();
+  });
+  expect(packRequests).toBe(2);
+  expect(errors).toHaveLength(1);
+  await expect(page.locator('test-lazy-search .suggestions')).toHaveCount(1);
+  finishLoading();
 });

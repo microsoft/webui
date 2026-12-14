@@ -8,6 +8,9 @@ import type { PathSpec } from '../template-types.js';
 /** Walk a dotted path string or pre-split segment array without allocating. When `own` is true, returns whether every segment is an own property (or string `.length`). */
 export function dotWalk(cursor: unknown, path: PathSpec, from: number, own?: boolean): unknown {
   const isStr = typeof path === 'string';
+  if (isStr && !from && !own && path.indexOf('.') < 0 && cursor && typeof cursor === 'object') {
+    return (cursor as Record<string, unknown>)[path];
+  }
   for (const len = path.length; from <= len;) {
     const dot = isStr ? path.indexOf('.', from) : -1;
     const segment = isStr ? path.slice(from, dot < 0 ? undefined : dot) : path[from++];

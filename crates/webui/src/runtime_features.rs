@@ -35,10 +35,16 @@ pub const FEATURE_CLIENT_MOUNT: u32 = 1 << 2;
 pub const FEATURE_STREAMING: u32 = 1 << 3;
 /// `<if>` conditional blocks and compiled condition evaluation (`template-conditions.ts`).
 pub const FEATURE_CONDITIONS: u32 = 1 << 4;
+/// Build-time flagged pre-hydration form edit and caret selection preservation.
+pub const FEATURE_FORMS: u32 = 1 << 5;
 
 /// Bitmask enabling every built-in template-engine feature.
-pub const FEATURE_ALL: u32 =
-    FEATURE_FOR | FEATURE_RAW_HTML | FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_CONDITIONS;
+pub const FEATURE_ALL: u32 = FEATURE_FOR
+    | FEATURE_RAW_HTML
+    | FEATURE_CLIENT_MOUNT
+    | FEATURE_STREAMING
+    | FEATURE_CONDITIONS
+    | FEATURE_FORMS;
 
 const MAX_SCAN_FILES: usize = 2_048;
 const MAX_SCAN_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -67,6 +73,17 @@ pub fn derive_runtime_features(
         .components
         .values()
         .any(|c| !c.template_json.is_empty() && !c.ssr_only_html);
+    let has_forms = protocol
+        .components
+        .values()
+        .any(|c| c.template_json.contains(r#""fc":1"#))
+        || protocol
+            .client_fragments
+            .values()
+            .any(|f| f.template_json.contains(r#""fc":1"#))
+        || _components
+            .iter()
+            .any(|c| c.template_json.contains(r#""fc":1"#));
     let needs_client_mount = scan.has_for
         || scan.has_conditions
         || scan.has_routes
@@ -91,6 +108,9 @@ pub fn derive_runtime_features(
     if scan.has_conditions {
         mask |= FEATURE_CONDITIONS;
     }
+    if has_forms {
+        mask |= FEATURE_FORMS;
+    }
     mask
 }
 
@@ -106,9 +126,10 @@ pub fn source_may_create_client_elements(source_dir: &Path) -> bool {
 /// Narrow a protocol-derived bitmask using bounded static inspection of authored
 /// browser scripts in `source_dir` (for example `web/` in `webui app build`).
 ///
-/// Conservatively enables [`FEATURE_CLIENT_MOUNT`] on I/O errors, oversized
-/// projects, imperative `createElement` / `defineComponentAsset` calls, router
-/// imports, or lazy/virtual imports.
+/// Conservatively enables [`FEATURE_CLIENT_MOUNT`] and [`FEATURE_FORMS`] on
+/// I/O errors or oversized projects, and enables feature bits for imperative
+/// `createElement` / `defineComponentAsset` calls, router, streaming, form, or
+/// lazy/virtual imports.
 #[must_use]
 pub fn refine_runtime_features_for_source(
     _protocol: &WebUIProtocol,
@@ -117,11 +138,14 @@ pub fn refine_runtime_features_for_source(
 ) -> u32 {
     let mut mask = features;
     let Some(summary) = scan_source_scripts(source_dir) else {
-        return mask | FEATURE_CLIENT_MOUNT;
+        return mask | FEATURE_CLIENT_MOUNT | FEATURE_FORMS;
     };
 
     if summary.has_streaming_import {
         mask |= FEATURE_STREAMING;
+    }
+    if summary.has_form_import {
+        mask |= FEATURE_FORMS;
     }
     if summary.has_router_import || summary.has_client_create || summary.has_lazy_or_virtual_import
     {
@@ -207,6 +231,7 @@ struct SourceScanSummary {
     has_streaming_import: bool,
     has_router_import: bool,
     has_lazy_or_virtual_import: bool,
+    has_form_import: bool,
 }
 
 fn scan_source_scripts(root: &Path) -> Option<SourceScanSummary> {
@@ -273,6 +298,9 @@ fn inspect_script_text(text: &str, summary: &mut SourceScanSummary) {
     {
         summary.has_lazy_or_virtual_import = true;
     }
+    if text.contains("@microsoft/webui-framework/form") {
+        summary.has_form_import = true;
+    }
 }
 
 #[cfg(test)]
@@ -337,8 +365,40 @@ mod tests {
                 ],
             },
         );
+        protocol.components.insert(
+            "my-form".into(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+                ..Default::default()
+            },
+        );
         let features = derive_runtime_features(&protocol, &[], false);
         assert_eq!(features, FEATURE_ALL);
+    }
+
+    #[test]
+    fn form_flag_enables_feature_forms_only_when_present() {
+        let mut protocol = WebUIProtocol::default();
+        protocol.components.insert(
+            "my-form".into(),
+            ComponentData {
+                ssr_only_html: true,
+                template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_runtime_features(&protocol, &[], false),
+            FEATURE_FORMS
+        );
+    }
+
+    #[test]
+    fn source_refinement_retains_forms_when_source_scan_cannot_complete() {
+        let protocol = WebUIProtocol::default();
+        let missing = Path::new("definitely-missing-source-dir-for-runtime-features-test");
+        let refined = refine_runtime_features_for_source(&protocol, 0, missing);
+        assert_eq!(refined, FEATURE_CLIENT_MOUNT | FEATURE_FORMS);
     }
 
     #[test]
