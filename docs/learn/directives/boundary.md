@@ -211,15 +211,24 @@ const inFlight = new Map<
 let step = session.start(shellState);
 res.write(step.bytes);
 
-// Flush the full shell and kick off slow boundary fetches in parallel:
+// Flush the full shell and kick off slow deferrable boundary fetches in parallel:
 while (!step.done && step.boundary) {
   const b = step.boundary;
-  inFlight.set(
-    b.instanceId,
-    loadBoundary(b).then((state) => ({ id: b.instanceId, state })),
-  );
-  step = session.advance(); // emits placeholder, parks b, flushes onward
-  res.write(step.bytes);
+  if (b.deferrable) {
+    inFlight.set(
+      b.instanceId,
+      loadBoundary(b).then((state) => ({ id: b.instanceId, state })),
+    );
+    step = session.advance(); // emits placeholder, parks b, flushes onward
+    res.write(step.bytes);
+  } else {
+    // Component-owned and ShadowRoot boundaries stream inline in-order:
+    const state = await loadBoundary(b);
+    step = session.resume(b.instanceId, state, 'final');
+    res.write(step.bytes);
+    step = session.advance();
+    res.write(step.bytes);
+  }
 }
 
 // Resolve deferred boundaries in any completion order:

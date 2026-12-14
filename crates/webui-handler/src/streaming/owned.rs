@@ -182,7 +182,19 @@ impl StreamingSession {
         })
     }
 
-    /// Commit the pending occurrence through its checkpoint, then stop.
+    /// Commit the pending or deferred occurrence through its checkpoint, then stop.
+    ///
+    /// The returned bytes hold that occurrence's record and nothing that
+    /// follows it. Call [`Self::advance`] for the parent bytes (or for terminal
+    /// emission once all deferred occurrences have been resumed).
+    ///
+    /// [`BoundaryMode::Updatable`] is refused once the response has committed
+    /// as many updatable occurrences as the browser retains. The refusal
+    /// produces no bytes and leaves the occurrence pending, so it can be
+    /// committed with [`BoundaryMode::Final`] instead.
+    /// Pass an owned [`Value`] to move changed subtrees, or a reference to retain
+    /// caller ownership. Equal values preserve the prior state-reference base.
+    /// Use [`Self::resume_current`] when no state changed.
     pub fn resume<'state>(
         &mut self,
         instance_id: BoundaryInstanceId,
@@ -223,7 +235,10 @@ impl StreamingSession {
         })
     }
 
-    /// Commit the pending occurrence using a borrowed JSON tape.
+    /// Commit the pending or deferred occurrence using a borrowed JSON tape.
+    ///
+    /// Allows callers backed by a reusable scratch tape buffer to diff and
+    /// overlay state changes without allocating a per-call [`OwnedJsonTape`].
     #[cfg(feature = "streaming-tape")]
     pub fn resume_borrowed_tape(
         &mut self,
@@ -249,7 +264,11 @@ impl StreamingSession {
         self.core.retained_base_tape()
     }
 
-    /// Commit the pending occurrence against the session's retained state.
+    /// Commit the pending or deferred occurrence against the session's retained state.
+    ///
+    /// The call still returns immediately after the checkpoint flush, preserving
+    /// the host's async pause point before [`Self::advance`], but avoids a state
+    /// overlay when no data changed since the preceding step.
     pub fn resume_current(
         &mut self,
         instance_id: BoundaryInstanceId,
@@ -270,8 +289,13 @@ impl StreamingSession {
         self.run_in_place(0, |core, call| core.resume_current(call, instance_id, mode))
     }
 
-    /// Write the ordinary parent bytes that follow a committed occurrence, or
-    /// defer a pending boundary out of order.
+    /// Write the ordinary parent bytes that follow a committed occurrence, defer
+    /// a pending `deferrable` boundary out of order, or emit the terminal once
+    /// all deferred occurrences are resumed.
+    ///
+    /// Valid after [`Self::resume`] / [`Self::resume_current`], on a pending
+    /// `deferrable` boundary to emit its placeholder and park it, or at
+    /// `body_end` when [`Self::deferred_count`] is zero.
     pub fn advance(&mut self) -> Result<StreamStep> {
         let hint = self.advance_capacity_hint;
         self.step(hint, StepHint::Advance, SessionCore::advance)
@@ -283,6 +307,11 @@ impl StreamingSession {
     }
 
     /// Emit an update for one committed updatable runtime occurrence.
+    ///
+    /// Valid after [`Self::resume`] / [`Self::resume_current`] (including
+    /// before [`Self::advance`] or while resolving deferred occurrences), so a
+    /// host can revise any committed updatable occurrence while the response
+    /// stays open.
     pub fn update(&mut self, instance_id: BoundaryInstanceId, patch: &Value) -> Result<Vec<u8>> {
         self.run_in_place(0, |core, call| core.update(call, instance_id, patch))?;
         Ok(std::mem::take(&mut self.sink.bytes))

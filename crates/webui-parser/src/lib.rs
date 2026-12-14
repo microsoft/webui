@@ -12587,6 +12587,22 @@ mod tests {
                 codes::INVALID_BOUNDARY_FALLBACK,
             ),
             (
+                r#"<body><boundary name="a"><fallback><test-card></test-card></fallback><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback><route path="/x" component="test-card" /></fallback><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback><outlet /></fallback><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback><if condition="{{show}}" lazy><p>y</p></if></fallback><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
                 r#"<body><boundary name="a" defer="nope"><p>x</p></boundary></body>"#,
                 codes::INVALID_BOUNDARY_ATTRIBUTE,
             ),
@@ -12595,7 +12611,18 @@ mod tests {
                 codes::INVALID_BOUNDARY_ATTRIBUTE,
             ),
         ] {
-            let err = HtmlParser::new()
+            let mut parser = HtmlParser::new();
+            parser
+                .component_registry_mut()
+                .register_component(ComponentRegistration {
+                    tag_name: "test-card",
+                    html_content: "<p>Card</p>",
+                    css_content: None,
+                    is_client_owned: false,
+                    script_path: None,
+                })
+                .unwrap();
+            let err = parser
                 .parse("index.html", html)
                 .expect_err(&format!("expected err for {html}"));
             let ParserError::Template(diag) = err else {

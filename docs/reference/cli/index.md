@@ -967,7 +967,11 @@ already-deferred boundary or the current pending cursor using `owner`, `name`,
 and `key` (omitting `key` only when the descriptor has none; an optional
 `declarationId` tightens the match). If `resume.boundary` names a later
 boundary while the current cursor is `deferrable`, the CLI automatically defers
-intervening deferrable boundaries until the target is reached. Resume `state`
+intervening deferrable boundaries until the target is reached. If a `resume`
+targets an already-deferred boundary while later boundaries are still pending,
+the CLI defers any remaining `deferrable` boundaries to `</body>` so the patch
+flushes immediately (or queues the resume/update until any preceding
+non-deferrable boundary completes and the shell reaches `</body>`). Resume `state`
 is optional: provide an object to overlay state via core `resume`, or omit
 `state` to reuse the retained state via `resume_current`. `mode` is `final` by
 default or `updatable`. `update.boundary` uses the same identity to target one

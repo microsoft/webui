@@ -570,3 +570,173 @@ test('non-DPU fallback stays stopped on halt during chunk load and during initia
     await request.post(`/streaming-bootstrap/dpu-step?id=${id2}&action=finish`);
   }
 });
+
+test('non-DPU fallback preserves placeholder when fragment preparation throws and tears down standalone observer', async ({
+  page,
+  request,
+  browserName,
+}) => {
+  if (browserName === 'webkit') test.skip();
+  const isSimulatedFallback = browserName === 'chromium';
+
+  await page.addInitScript((simulate: boolean) => {
+    if (simulate) {
+      delete (HTMLTemplateElement.prototype as unknown as Record<string, unknown>).htmlFor;
+    }
+    const NativeMO = window.MutationObserver;
+    let activeObservers = 0;
+    let createdObservers = 0;
+    const tracked = new WeakSet<MutationObserver>();
+    const live = new Set<MutationObserver>();
+    (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats = () => ({
+      created: createdObservers,
+      active: activeObservers,
+    });
+    window.MutationObserver = class TrackedMO extends NativeMO {
+      constructor(cb: MutationCallback) {
+        super(cb);
+        const stack = new Error().stack ?? '';
+        if (!stack.includes('InjectedScript')) {
+          tracked.add(this);
+          createdObservers++;
+        }
+      }
+      override observe(target: Node, options?: MutationObserverInit): void {
+        if (tracked.has(this) && !live.has(this)) {
+          live.add(this);
+          activeObservers++;
+        }
+        super.observe(target, options);
+      }
+      override disconnect(): void {
+        if (tracked.has(this) && live.delete(this)) activeObservers--;
+        super.disconnect();
+      }
+    } as typeof MutationObserver;
+  }, isSimulatedFallback);
+
+  // Grab the built fallback chunk URL via a quick streamed DPU load first.
+  let fallbackUrl = '';
+  const id = randomUUID();
+  const query = new URLSearchParams({ id });
+  if (isSimulatedFallback) query.set('simulateNonDpu', '1');
+  page.on('response', (res) => {
+    if (res.url().includes('streaming-dpu-fallback') && res.url().endsWith('.js')) {
+      fallbackUrl = res.url();
+    }
+  });
+  try {
+    await page.goto(`/streaming-bootstrap/dpu.html?${query.toString()}`, { waitUntil: 'commit' });
+    await expect(page.getByTestId('shell-footer')).toHaveText('Shell painted immediately');
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=scriptless-note`);
+    await expect(page.getByTestId('note-body')).toBeVisible();
+    await expect.poll(() => fallbackUrl).not.toBe('');
+  } finally {
+    await request.post(`/streaming-bootstrap/dpu-step?id=${id}&action=finish`);
+  }
+
+  // Case 1: prepareFragment throws (invalid shadowrootmode on <input> cannot host a ShadowRoot)
+  // — placeholder fallback DOM must remain intact rather than being deleted first.
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  await page.setContent(
+    '<!DOCTYPE html><html><body>' +
+    '<div id="slot"><!--?start name="wb0"--><span id="fb0">Keep fallback</span><!--?end--></div>' +
+    '<div id="slot1"><!--?start name="wb1"--><span id="fb1">Old 1</span><!--?end--></div>' +
+    '</body></html>',
+  );
+  const res1 = await page.evaluate(async (url: string) => {
+    const mod = await import(url) as {
+      installDpuFallback: (setImportMap?: unknown, onRegister?: (d: (f?: boolean) => void) => boolean | void) => readonly [(f?: boolean) => void, () => void];
+    };
+    const [disconnect, flush] = mod.installDpuFallback(undefined, () => true);
+    const bad = document.createElement('template');
+    bad.setAttribute('for', 'wb0');
+    // <input> cannot host a ShadowRoot: attachShadow throws NotSupportedError inside prepareFragment.
+    const inp = document.createElement('input');
+    const badShadow = document.createElement('template');
+    badShadow.setAttribute('shadowrootmode', 'open');
+    inp.appendChild(badShadow);
+    bad.content.appendChild(inp);
+    document.body.appendChild(bad);
+    document.body.appendChild(document.createTextNode('\n'));
+    let threw = false;
+    try {
+      flush();
+    } catch {
+      threw = true;
+    }
+    const fb0AfterBad = document.getElementById('fb0')?.textContent ?? null;
+
+    // A subsequent valid patch still applies cleanly after the failed one.
+    const good = document.createElement('template');
+    good.setAttribute('for', 'wb1');
+    const okSpan = document.createElement('span');
+    okSpan.id = 'ok1';
+    okSpan.textContent = 'Patched 1';
+    good.content.appendChild(okSpan);
+    document.body.appendChild(good);
+    document.body.appendChild(document.createTextNode('\n'));
+    flush();
+    const ok1 = document.getElementById('ok1')?.textContent ?? null;
+    disconnect();
+    return { threw, fb0AfterBad, ok1 };
+  }, fallbackUrl);
+  expect(res1.threw).toBe(true);
+  expect(res1.fb0AfterBad).toBe('Keep fallback');
+  expect(res1.ok1).toBe('Patched 1');
+
+  // Case 2: standalone installDpuFallback() tears down its MutationObserver on DOMContentLoaded
+  // (while loading) and immediately after sweeping (when readyState !== 'loading').
+  await page.setContent(
+    '<!DOCTYPE html><html><body>' +
+    '<div id="slot"><!--?start name="wb0"--><span id="fb">Old</span><!--?end--></div>' +
+    '</body></html>',
+  );
+  const res2 = await page.evaluate(async (url: string) => {
+    const mod = await import(url) as {
+      installDpuFallback: () => readonly [(f?: boolean) => void, () => void];
+    };
+    let state = 'loading';
+    Object.defineProperty(document, 'readyState', { configurable: true, get: () => state });
+    const stats = (window as unknown as { __moStats: () => { created: number; active: number } }).__moStats;
+    const beforeLoading = stats();
+    mod.installDpuFallback();
+    const whileLoading = stats();
+    const tpl = document.createElement('template');
+    tpl.setAttribute('for', 'wb0');
+    const span = document.createElement('span');
+    span.id = 'patched-loading';
+    span.textContent = 'Standalone Loading OK';
+    tpl.content.appendChild(span);
+    document.body.appendChild(tpl);
+    state = 'interactive';
+    document.dispatchEvent(new Event('DOMContentLoaded'));
+    const afterDcl = stats();
+    const patchedLoading = document.getElementById('patched-loading')?.textContent ?? null;
+
+    // Already-loaded standalone install sweeps and disconnects synchronously.
+    document.body.innerHTML =
+      '<div id="slot2"><!--?start name="wb1"--><span id="fb2">Old 2</span><!--?end--></div>' +
+      '<template for="wb1"><span id="patched-complete">Standalone Complete OK</span></template>\n';
+    state = 'complete';
+    mod.installDpuFallback();
+    const afterComplete = stats();
+    return {
+      beforeLoading,
+      whileLoading,
+      afterDcl,
+      afterComplete,
+      patchedLoading,
+      patchedComplete: document.getElementById('patched-complete')?.textContent ?? null,
+      templatesLeft: document.querySelectorAll('template[for]').length,
+    };
+  }, fallbackUrl);
+  expect(res2.whileLoading.active).toBe(1);
+  expect(res2.patchedLoading).toBe('Standalone Loading OK');
+  expect(res2.afterDcl.active).toBe(0);
+  expect(res2.patchedComplete).toBe('Standalone Complete OK');
+  expect(res2.afterComplete.created).toBeGreaterThan(res2.afterDcl.created);
+  expect(res2.afterComplete.active).toBe(0);
+  expect(res2.templatesLeft).toBe(0);
+});

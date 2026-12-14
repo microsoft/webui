@@ -714,6 +714,7 @@ fn run_renderer(
         status,
         needs_advance: false,
         deferred: Vec::new(),
+        queued_deferred: Vec::new(),
         committed: Vec::with_capacity(8),
     };
     let _ = ready.send(Ok(()));
@@ -746,11 +747,22 @@ fn run_renderer(
                 driver.resume(boundary, BoundaryMode::from(mode), state, record.index)?;
             }
             ApiStreamCommand::Update { boundary, state } => {
-                let instance_id = resolve_update(&driver.committed, &boundary, record.index)?;
-                driver.response.update(instance_id, &state)?;
+                driver.update(&boundary, state, record.index)?;
             }
         }
     }
+}
+
+enum QueuedDeferredOp {
+    Resume {
+        descriptor: BoundaryDescriptor,
+        state: Option<Value>,
+        mode: BoundaryMode,
+    },
+    Update {
+        instance_id: BoundaryInstanceId,
+        state: Value,
+    },
 }
 
 struct StreamDriver<'a> {
@@ -758,10 +770,45 @@ struct StreamDriver<'a> {
     status: StreamStatus,
     needs_advance: bool,
     deferred: Vec<BoundaryDescriptor>,
+    queued_deferred: Vec<QueuedDeferredOp>,
     committed: Vec<CommittedBoundary>,
 }
 
 impl StreamDriver<'_> {
+    fn flush_queued_deferred(&mut self) -> Result<(), RendererError> {
+        if self.status.done || self.status.boundary.is_some() || self.queued_deferred.is_empty() {
+            return Ok(());
+        }
+        for op in std::mem::take(&mut self.queued_deferred) {
+            match op {
+                QueuedDeferredOp::Resume {
+                    descriptor,
+                    state,
+                    mode,
+                } => {
+                    self.status =
+                        resume_descriptor(&mut self.response, descriptor.instance_id, state, mode)?;
+                    self.committed.push(CommittedBoundary { descriptor, mode });
+                }
+                QueuedDeferredOp::Update { instance_id, state } => {
+                    self.response.update(instance_id, &state)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn defer_remaining_deferrable(&mut self) -> Result<(), RendererError> {
+        while let Some(pending) = self.status.boundary.as_ref() {
+            if !pending.deferrable {
+                break;
+            }
+            self.deferred.push(pending.clone());
+            self.status = self.response.advance()?;
+        }
+        Ok(())
+    }
+
     fn advance_committed_cursor(&mut self) -> Result<(), RendererError> {
         // A following resume, defer, or backend EOF is the implicit advance control.
         // Updates stay ahead of that point so they can target the just-committed
@@ -769,17 +816,20 @@ impl StreamDriver<'_> {
         if self.needs_advance && !self.status.done {
             self.needs_advance = false;
             self.status = self.response.advance()?;
+            self.flush_queued_deferred()?;
         }
         Ok(())
     }
 
     fn finish(&mut self) -> Result<(), RendererError> {
+        self.advance_committed_cursor()?;
         if let Some(pending) = self.deferred.first() {
             return Err(RendererError::Truncated {
                 pending: format_descriptor(pending),
             });
         }
-        if !self.status.done && (self.needs_advance || self.status.boundary.is_none()) {
+        self.flush_queued_deferred()?;
+        if !self.status.done && self.status.boundary.is_none() {
             self.status = self.response.advance()?;
         }
         if self.status.done {
@@ -818,6 +868,24 @@ impl StreamDriver<'_> {
         }
         self.deferred.push(pending.clone());
         self.status = self.response.advance()?;
+        self.flush_queued_deferred()?;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        boundary: &ApiBoundaryTarget,
+        state: Value,
+        record: usize,
+    ) -> Result<(), RendererError> {
+        let (instance_id, queued) =
+            resolve_update_target(&self.committed, &self.queued_deferred, boundary, record)?;
+        if queued {
+            self.queued_deferred
+                .push(QueuedDeferredOp::Update { instance_id, state });
+        } else {
+            self.response.update(instance_id, &state)?;
+        }
         Ok(())
     }
 
@@ -837,17 +905,25 @@ impl StreamDriver<'_> {
         }
 
         if let Some(descriptor) = take_deferred_match(&mut self.deferred, &boundary, record)? {
-            let next = resume_descriptor(&mut self.response, descriptor.instance_id, state, mode)?;
+            self.defer_remaining_deferrable()?;
             if self.status.boundary.is_none() {
-                self.status = next;
+                self.flush_queued_deferred()?;
+                self.status =
+                    resume_descriptor(&mut self.response, descriptor.instance_id, state, mode)?;
+                self.committed.push(CommittedBoundary { descriptor, mode });
+            } else {
+                self.queued_deferred.push(QueuedDeferredOp::Resume {
+                    descriptor,
+                    state,
+                    mode,
+                });
             }
-            self.committed.push(CommittedBoundary { descriptor, mode });
             return Ok(());
         }
 
         loop {
             let Some(pending) = self.status.boundary.as_ref() else {
-                if self.deferred.is_empty() {
+                if self.deferred.is_empty() && self.queued_deferred.is_empty() {
                     self.status = self.response.advance()?;
                     if self.status.done {
                         return Err(RendererError::CommandAfterDone {
@@ -884,6 +960,7 @@ impl StreamDriver<'_> {
             }
             self.deferred.push(pending.clone());
             self.status = self.response.advance()?;
+            self.flush_queued_deferred()?;
         }
     }
 }
@@ -935,18 +1012,28 @@ struct CommittedBoundary {
     mode: BoundaryMode,
 }
 
-fn resolve_update(
+fn resolve_update_target(
     committed: &[CommittedBoundary],
+    queued_deferred: &[QueuedDeferredOp],
     target: &ApiBoundaryTarget,
     record: usize,
-) -> Result<BoundaryInstanceId, RendererError> {
+) -> Result<(BoundaryInstanceId, bool), RendererError> {
+    let entries = committed
+        .iter()
+        .map(|b| (&b.descriptor, b.mode, false))
+        .chain(queued_deferred.iter().filter_map(|op| match op {
+            QueuedDeferredOp::Resume {
+                descriptor, mode, ..
+            } => Some((descriptor, *mode, true)),
+            QueuedDeferredOp::Update { .. } => None,
+        }));
     let mut updatable = None;
     let mut final_match = false;
-    for boundary in committed {
-        if !target.matches(&boundary.descriptor) {
+    for (descriptor, mode, is_queued) in entries {
+        if !target.matches(descriptor) {
             continue;
         }
-        if boundary.mode == BoundaryMode::Final {
+        if mode == BoundaryMode::Final {
             final_match = true;
             continue;
         }
@@ -956,10 +1043,10 @@ fn resolve_update(
                 target: format_target(target),
             });
         }
-        updatable = Some(boundary.descriptor.instance_id);
+        updatable = Some((descriptor.instance_id, is_queued));
     }
-    if let Some(instance_id) = updatable {
-        return Ok(instance_id);
+    if let Some(matched) = updatable {
+        return Ok(matched);
     }
     let target = format_target(target);
     if final_match {
@@ -967,6 +1054,15 @@ fn resolve_update(
     } else {
         Err(RendererError::UpdateNotCommitted { record, target })
     }
+}
+
+#[cfg(test)]
+fn resolve_update(
+    committed: &[CommittedBoundary],
+    target: &ApiBoundaryTarget,
+    record: usize,
+) -> Result<BoundaryInstanceId, RendererError> {
+    resolve_update_target(committed, &[], target, record).map(|(id, _)| id)
 }
 
 fn pending_descriptor(status: &webui::StreamStatus) -> Result<String, RendererError> {
@@ -1764,6 +1860,143 @@ mod tests {
         assert!(html.contains(
             r#"<template for="wb0"><section data-boundary="slow">s1</section></template>"#
         ));
+    }
+
+    #[test]
+    fn renderer_resumes_deferred_boundary_while_later_deferrable_or_non_deferrable_boundaries_remain(
+    ) {
+        // Case 1: 3 deferrable boundaries (A, B, C) — backend resumes B (auto-deferring A),
+        // then resumes A while C is still pending, then resumes C.
+        let commands = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({ "a": "a0", "b": "b0", "c": "c0" }),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "b"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "b": "b1" })),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "a"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "a": "a1" })),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "c"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "c": "c1" })),
+            },
+        ];
+        let (result, segments) =
+            run_commands(deferrable_streaming_config(&["a", "b", "c"]), commands);
+        result.unwrap_or_else(|error| panic!("3-boundary out-of-order resume failed: {error}"));
+        let html = String::from_utf8(join_segments(&segments))
+            .unwrap_or_else(|error| panic!("invalid UTF-8: {error}"));
+        assert!(html.contains(r#"<?marker name="wb0">"#), "html: {html}");
+        assert!(html.contains(r#"<section data-boundary="b">b1</section>"#));
+        assert!(html.contains(r#"<?marker name="wb2">"#), "html: {html}");
+        let a_patch = html
+            .find(r#"<template for="wb0"><section data-boundary="a">a1</section></template>"#)
+            .expect("a patch");
+        let c_patch = html
+            .find(r#"<template for="wb2"><section data-boundary="c">c1</section></template>"#)
+            .expect("c patch");
+        assert!(a_patch < c_patch, "a should flush before c: {html}");
+
+        // Case 2: deferrable `slow` followed by non-deferrable `inner` —
+        // backend defers `slow`, resumes+updates `slow` while `inner` is still
+        // pending, then resumes `inner`.
+        use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentBoundary};
+        let mixed_doc = WebUIProtocol::new(HashMap::from([(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    structural("head_start"),
+                    structural("head_end"),
+                    WebUIFragment::raw("</head><body>"),
+                    structural("body_start"),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                            declaration_id: 0,
+                            owner_fragment_id: "index.html".to_owned(),
+                            name: "slow".to_owned(),
+                            key: None,
+                            may_repeat: false,
+                            fallback_fragment_id: String::new(),
+                            deferrable: true,
+                        }))),
+                    },
+                    WebUIFragment::raw("<p>"),
+                    WebUIFragment::signal("slow", false),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::boundary_end(0),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                            declaration_id: 1,
+                            owner_fragment_id: "index.html".to_owned(),
+                            name: "inner".to_owned(),
+                            key: None,
+                            may_repeat: false,
+                            fallback_fragment_id: String::new(),
+                            deferrable: false,
+                        }))),
+                    },
+                    WebUIFragment::raw("<p>"),
+                    WebUIFragment::signal("inner", false),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::boundary_end(1),
+                    structural("body_end"),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: true,
+            },
+        )]));
+        let mixed_commands = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({ "slow": "s0", "inner": "i0" }),
+            },
+            ApiStreamCommand::Defer {
+                boundary: target("index.html", "slow"),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "slow"),
+                mode: ApiBoundaryMode::Updatable,
+                state: Some(serde_json::json!({ "slow": "s1" })),
+            },
+            ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "slow": "s2" }),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "inner"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "inner": "i1" })),
+            },
+        ];
+        let (mixed_result, mixed_segments) = run_commands(render_config(mixed_doc), mixed_commands);
+        mixed_result.unwrap_or_else(|error| {
+            panic!("mixed deferred + non-deferrable stream failed: {error}")
+        });
+        let mixed_html = String::from_utf8(join_segments(&mixed_segments))
+            .unwrap_or_else(|error| panic!("invalid UTF-8: {error}"));
+        assert!(
+            mixed_html.contains(r#"<?marker name="wb0">"#),
+            "{mixed_html}"
+        );
+        let inner_pos = mixed_html.find("<p>i1</p>").expect("inline inner boundary");
+        let slow_pos = mixed_html
+            .find(r#"<template for="wb0">"#)
+            .expect("queued slow patch flushed at body_end");
+        let update_pos = mixed_html
+            .find(r#"{"slow":"s2"}"#)
+            .expect("queued update flushed after slow patch");
+        assert!(
+            inner_pos < slow_pos && slow_pos < update_pos,
+            "{mixed_html}"
+        );
     }
 
     #[test]

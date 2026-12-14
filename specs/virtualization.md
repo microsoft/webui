@@ -36,7 +36,7 @@ mode, or deferred memory/accessibility gate.
    host-valid spacer tags, scroll-root resolution, row purity proof, and
    compact plan lowering are computed once in `webui-parser`, never discovered
    by scanning the live DOM at runtime.
-5. **Explicit opt-in browser activation (mirroring `streaming.js` and
+5. **Explicit opt-in browser activation (mirroring `streaming-runtime.js` and
    `lazy-hydration.js`).** Applications that use virtualization import only
    the exact `@microsoft/webui-framework/virtual/*` subpath(s) they need before
    `startRuntime()`. Applications that do not import them bundle zero
@@ -568,7 +568,7 @@ Following the same prototype-extension architecture used by `lazy-entry.ts` for
   `template-element.ts` with zero extra bytes or branches) alongside existing
   `$hydrateRepeats`, `$wireStructuralSlots`, `$mount`, and `$disposeInstance`.
 - Default framework entries (`index.js`, `runtime.js`, `styles.js`,
-  `templates.js`, `lazy.js`, `streaming.js`, `lazy-hydration.js`) import
+  `templates.js`, `lazy.js`, `streaming-runtime.js`, `lazy-hydration.js`) import
   **nothing** from `virtual/*` and contain **zero** virtualization identifiers
   or string tokens.
 - Importing `@microsoft/webui-framework/virtual/fixed.js` wraps those prototype
@@ -578,11 +578,11 @@ Following the same prototype-extension architecture used by `lazy-entry.ts` for
 - `measured.js`, `grid.js`, and `rail.js` each register their strategy handler
   with the kernel installed by `fixed.js` as a module side effect.
 
-### Explicit opt-in imports and graceful fallback (mirroring `streaming.js` and `lazy-hydration.js`)
+### Explicit opt-in imports and graceful fallback (mirroring `streaming-runtime.js` and `lazy-hydration.js`)
 
 Virtualization is **strictly opt-in** via explicit side-effect subpath imports
 from `@microsoft/webui-framework/virtual/*` placed before `startRuntime()`—the
-exact same pattern used by `@microsoft/webui-framework/streaming.js` and
+exact same pattern used by `@microsoft/webui-framework/streaming-runtime.js` and
 `@microsoft/webui-framework/lazy-hydration.js`:
 
 ```ts

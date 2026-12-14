@@ -21,7 +21,7 @@
  * the coordinator module registers itself here as a side effect of
  * `installLazyHydrationCoordinator()`, which always runs before any
  * component `.define()` body in the same module graph (the optional entry
- * is import-ordered ahead of component modules, mirroring `streaming.js`).
+ * is import-ordered ahead of component modules, mirroring `streaming-runtime.js`).
  */
 
 /** Shared activation hook a coordinator invokes on a deferred target. */

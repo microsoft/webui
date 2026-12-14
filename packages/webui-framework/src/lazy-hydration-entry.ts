@@ -7,7 +7,7 @@
  * Importing this module installs the shared viewport/interaction coordinator
  * for components compiled with lazy hydration as a one-time side effect. It is
  * published separately (as `@microsoft/webui-framework/lazy-hydration.js`,
- * mirroring `@microsoft/webui-framework/streaming.js`) so the default
+ * mirroring `@microsoft/webui-framework/streaming-runtime.js`) so the default
  * framework entry (`@microsoft/webui-framework`) carries no static or dynamic
  * dependency on the coordinator — an application with no `hydration =
  * 'lazy'` components never loads `lazy-hydration.js` at all, and pays

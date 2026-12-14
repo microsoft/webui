@@ -19,6 +19,7 @@ let openTpl: HTMLTemplateElement | null = null;
 let markers: Map<string, readonly [Comment, Comment | null]> | null = null;
 let importMapSetter: ImportMapSetter | null = null;
 let domReadyBound = false;
+let standalone = false;
 let indexed = false;
 let flushing = false;
 let applying = false;
@@ -165,6 +166,12 @@ function applyTemplate(el: Element, forceComplete = false): void {
   if (!entry || !parent) return;
 
   const [start, end] = entry;
+  if (openTpl === tpl) {
+    openTpl = null;
+    tailObs?.disconnect();
+  }
+  const frag = document.adoptNode(content);
+  prepareFragment(frag);
   if (end && end.parentNode === parent) {
     for (let c = start.nextSibling, n: ChildNode | null; c && c !== end; c = n) {
       n = c.nextSibling;
@@ -172,8 +179,6 @@ function applyTemplate(el: Element, forceComplete = false): void {
     }
     end.remove();
   }
-  const frag = document.adoptNode(content);
-  prepareFragment(frag);
   applying = true;
   try {
     parent.insertBefore(frag, start);
@@ -181,10 +186,6 @@ function applyTemplate(el: Element, forceComplete = false): void {
     applying = false;
   }
   markers?.delete(name);
-  if (openTpl === tpl) {
-    openTpl = null;
-    tailObs?.disconnect();
-  }
   start.remove();
   tpl.remove();
 }
@@ -219,7 +220,8 @@ function flushPending(force = false): void {
 
 function onDomContentLoaded(): void {
   domReadyBound = false;
-  flushPending(true);
+  if (standalone) disconnectDpuFallback(true);
+  else flushPending(true);
 }
 
 function observeBody(body: HTMLElement): void {
@@ -249,6 +251,7 @@ function observeBody(body: HTMLElement): void {
   } finally {
     flushing = false;
   }
+  if (standalone && document.readyState !== 'loading') disconnectDpuFallback(true);
 }
 
 /** Install the automatic `<template for>` fallback and return `[disconnect, flush]`. */
@@ -269,6 +272,7 @@ export function installDpuFallback(
     !observer &&
     onRegister?.(disconnectDpuFallback) !== false
   ) {
+    standalone = !onRegister;
     if (document.body) {
       observeBody(document.body);
     } else if (document.documentElement) {
@@ -287,13 +291,14 @@ export function disconnectDpuFallback(flush = false): void {
     domReadyBound = false;
     document.removeEventListener('DOMContentLoaded', onDomContentLoaded);
   }
+  if (flush && !applying) flushPending(true);
   observer?.disconnect();
   observer = null;
-  if (flush && !applying) flushOpen(true);
   tailObs?.disconnect();
   tailObs = null;
   openTpl = null;
   markers?.clear();
   markers = null;
   indexed = false;
+  standalone = false;
 }
