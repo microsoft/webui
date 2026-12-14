@@ -53,7 +53,6 @@ export interface IslandDelegationHandle {
   readonly wake: (tag: string) => Promise<void>;
 }
 
-const WAKE = ['pointerdown', 'focusin', 'keydown', 'input', 'change', 'click'] as const;
 const OK = Promise.resolve();
 const replayed = new WeakSet<Event>();
 // Maps an exclusions Set to ref-counts per tag; key '' === 1 marks a delegator-created Set.
@@ -80,7 +79,7 @@ const g = globalThis as unknown as {
 
 function bump<K>(map: Map<K, number>, key: K, delta: number): number {
   const next = (map.get(key) ?? 0) + delta;
-  if (next > 0) map.set(key, next);
+  if (next) map.set(key, next);
   else map.delete(key);
   return next;
 }
@@ -130,13 +129,6 @@ export function installIslandDelegation(
     trig |= spec.on === 'visible' ? 1 : spec.on === 'idle' ? 2 : 0;
   }
 
-  let disposed = false;
-  let io: IntersectionObserver | undefined;
-  let idleId = 0;
-  const shadows = new Map<EventTarget, number>();
-  const owned = new Set<OwnedEdit>();
-  const events: readonly string[] = options.events ? [...WAKE, ...options.events] : WAKE;
-
   const release = (tag: string): void => {
     if (!reserved.delete(tag) || bump(counts!, tag, -1)) return;
     excl!.delete(tag);
@@ -146,29 +138,28 @@ export function installIslandDelegation(
     }
   };
 
-  const teardown = (): void => {
-    for (const type of events) root.removeEventListener(type, onEvent, true);
-    for (const s of shadows.keys()) s.removeEventListener('change', onEvent, true);
-    shadows.clear();
-    io?.disconnect();
-    if (idleId) {
-      (g.requestIdleCallback ? g.cancelIdleCallback : clearTimeout)?.(idleId);
-      idleId = 0;
-    }
-  };
+  let disposed = false;
+  let io: IntersectionObserver | undefined;
+  let idleId = 0;
+  const shadows = new Map<EventTarget, number>();
+  const owned = new Set<OwnedEdit>();
+  const events: readonly string[] = [
+    'pointerdown', 'focusin', 'keydown', 'input', 'change', 'click',
+    ...(options.events ?? []),
+  ];
 
   const loadTag = (raw: string): Promise<void> => {
     const key = raw.toLowerCase();
     let p = inflight.get(key);
     const spec = !p && pending.get(key);
     if (!spec) return p ?? OK;
-    p = OK
+    inflight.set(key, p = OK
       .then(spec.load)
-      .then(() => ce?.get(key) || ce?.whenDefined(key))
+      .then((): unknown => !ce?.get(key) && ce?.whenDefined(key))
       .then(
         () => {
-          pending.delete(key);
           inflight.delete(key);
+          pending.delete(key);
           release(key);
           if (!pending.size) teardown();
         },
@@ -178,8 +169,7 @@ export function installIslandDelegation(
           else queueMicrotask(() => { throw err; });
           throw err;
         },
-      );
-    inflight.set(key, p);
+      ));
     return p;
   };
 
@@ -226,7 +216,7 @@ export function installIslandDelegation(
     const tags = new Set<string>();
     let shadow: EventTarget | undefined;
     for (const node of path) {
-      if (!shadow && node !== root && (node as Node | null)?.nodeType === 11) shadow = node as EventTarget;
+      if ((node as Node | null)?.nodeType === 11 && node !== root) shadow ??= node as EventTarget;
       if (pending.has((node as Element | null)?.localName as string)) tags.add((node as Element).localName);
     }
     if (shadow && path.at(-1) === shadow) walk(shadow as Node, tags);
@@ -247,10 +237,13 @@ export function installIslandDelegation(
       else item = [target, clone, 0, 0];
       item[1] = clone;
       edits.add(item);
-      if (
-        (!shadow || shadows.has(shadow)) &&
-        ![...tags].some((t) => ![...owned].some((e) => e[0] === item && e[1].has(t)))
-      ) return;
+      next: if (!shadow || shadows.has(shadow)) {
+        scan: for (const t of tags) {
+          for (const e of owned) if (e[0] === item && e[1].has(t)) continue scan;
+          break next;
+        }
+        return;
+      }
     }
     const load = loadChain(tags);
     if (shadow) {
@@ -319,6 +312,17 @@ export function installIslandDelegation(
       ? g.requestIdleCallback(run, { timeout: 5000 })
       : setTimeout(run, 1) as unknown as number;
   }
+
+  const teardown = (): void => {
+    for (const type of events) root.removeEventListener(type, onEvent, true);
+    for (const [s] of shadows) s.removeEventListener('change', onEvent, true);
+    shadows.clear();
+    io?.disconnect();
+    if (idleId) {
+      (g.requestIdleCallback ? g.cancelIdleCallback : clearTimeout)?.(idleId);
+      idleId = 0;
+    }
+  };
 
   return {
     dispose() {

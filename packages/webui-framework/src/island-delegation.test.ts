@@ -1037,19 +1037,27 @@ test('installIslandDelegation enrolls newly encountered island when a pending co
     await settle();
     assert.equal(loadsB, 1, 'newly encountered island B must be scheduled even when reusing control item');
 
-    // 3. Repeated edits on the same control while stationary under B must stay O(1) (no extra Promise reactions).
+    // 3. Repeated edits on the same control while stationary under B must stay O(1) (no extra Promise reactions or Set copies).
     let extraThenCalls = 0;
+    let someCalls = 0;
     const origThen = Promise.prototype.then;
+    const origSome = Array.prototype.some;
     Promise.prototype.then = (function (this: Promise<unknown>, ...args: unknown[]) {
       extraThenCalls++;
       return origThen.apply(this, args as Parameters<typeof origThen>);
     }) as typeof origThen;
+    Array.prototype.some = (function (this: unknown[], ...args: unknown[]) {
+      someCalls++;
+      return origSome.apply(this, args as Parameters<typeof origSome>);
+    }) as typeof origSome;
     try {
       for (let i = 2; i <= 15; i++) fireUnder(islandB, `under-b-${i}`);
     } finally {
       Promise.prototype.then = origThen;
+      Array.prototype.some = origSome;
     }
     assert.equal(extraThenCalls, 0, 'repeated edits under already-enrolled island B must not attach extra reactions');
+    assert.equal(someCalls, 0, 'repeated edits must check ownership directly without copying Sets into arrays');
 
     // 4. Island A settles first — must NOT replay before B installs its handler!
     releaseA();
@@ -1110,6 +1118,70 @@ test('installIslandDelegation enrolls newly encountered island when a pending co
     await settle();
     assert.equal(freshReplays, 1, 'late settlement of disposed multi-island loaders is a no-op');
     hFresh.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});
+
+test('installIslandDelegation does not assimilate an already-defined thenable custom element constructor', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  let thenInvoked = 0;
+  class ThenableIsland {
+    static then(): void {
+      // Never settles: Promise assimilation would hang wake() and replay forever.
+      thenInvoked++;
+    }
+  }
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  try {
+    const doc = new FakeNode('#document');
+    const island = new FakeNode('thenable-island');
+    const control = new FakeNode('input');
+    const btn = new FakeNode('button');
+    let inputs = 0;
+    let clicks = 0;
+
+    const handle = installIslandDelegation(
+      {
+        'thenable-island': async () => {
+          defined.set('thenable-island', ThenableIsland as unknown as CustomElementConstructor);
+          control.addEventListener('input', (e) => { if (isIslandReplay(e)) inputs++; });
+          btn.addEventListener('click', (e) => { if (isIslandReplay(e)) clicks++; });
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+
+    const inputEv = new Event('input', { bubbles: true, composed: true });
+    Object.defineProperty(inputEv, 'composedPath', { value: () => [control, island, doc] });
+    doc.dispatchEvent(inputEv);
+
+    const clickEv = new FakeMouseEvent('click', { bubbles: true, cancelable: true, composed: true });
+    Object.defineProperty(clickEv, 'composedPath', { value: () => [btn, island, doc] });
+    doc.dispatchEvent(clickEv);
+
+    await handle.wake('thenable-island');
+    await settle();
+
+    assert.equal(thenInvoked, 0, 'must not assimilate already-defined constructor as a thenable');
+    assert.equal(inputs, 1, 'queued edit replays normally');
+    assert.equal(clicks, 1, 'intercepted click replays normally');
+    handle.dispose();
   } finally {
     if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
     else Reflect.deleteProperty(globalThis, 'window');
