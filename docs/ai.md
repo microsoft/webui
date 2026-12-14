@@ -1153,17 +1153,13 @@ styleless Light DOM SSR-only scriptless components omit their
 `protocol.bin` for partial navigation (opt out of SSR-only elision with
 `--keep-client-templates` on `webui build`/`webui serve`; `webui app build`
 preserves elided templates automatically when source calls `createElement`).
-Separately, on one-shot builds (`webui build`, `webui serve`, or
-`webui::build()` without `--keep-client-templates` or a pending projection
-manifest), pure Light-DOM scriptless leaf components (effective Light DOM, no
-authored script, no `w-render`/`w-hydrate` policy) are automatically inlined
-all-or-nothing into enclosing component templates within size/depth budgets,
-keeping the outer `<leaf-tag>`, bindings, and CSS cascade unchanged while
-omitting `customElements.define()` registrations for fully inlined leaves
-(declare shared-module leaves with `--component-module` or
-`--projection-manifest`, or opt out with `--keep-client-templates`; split
-`webui app build`/`webui app dev` and `prepare_build`/`prepareBuild` skip this
-pass).
+One-shot builds (`webui build`, `webui serve`, and `webui::build()` without
+`--keep-client-templates` or a pending projection manifest) also automatically
+inline eligible pure Light-DOM scriptless leaf components into their enclosing
+templates with zero configuration, keeping the outer `<leaf-tag>`, parent
+bindings, and CSS cascade intact without `customElements.define()` upgrades
+(split `webui app build`/`webui app dev` and `prepare_build`/`prepareBuild`
+keep standalone templates).
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
 from `@microsoft/webui-framework/island-delegation.js` (~1.7 KB gzip) defers
 loading and hydrating each island until first interaction (with ancestor-first

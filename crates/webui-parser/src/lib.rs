@@ -2118,6 +2118,7 @@ impl HtmlParser {
     /// Record component tags proven to have authored client classes outside
     /// sibling `.ts`/`.js` discovery (such as bundled projection manifests or
     /// explicit component-module mappings).
+    #[doc(hidden)]
     pub fn set_external_client_owned_tags<I, S>(&mut self, tags: I)
     where
         I: IntoIterator<Item = S>,
@@ -2130,12 +2131,17 @@ impl HtmlParser {
 
     /// Enable or disable compile-time inlining of eligible pure Light-DOM
     /// scriptless leaf components.
+    ///
+    /// Internal compiler hook enabled by high-level build entry points (`webui`
+    /// and `webui-wasm`) that forward style-only resources and closures.
+    #[doc(hidden)]
     pub fn set_inline_scriptless_light_dom(&mut self, enabled: bool) {
         self.inline_scriptless_light_dom = enabled;
     }
 
     /// Return interleaved `(fragment_index, css_tag)` style dependencies
     /// contributed by compile-time inlined Light-DOM leaf components.
+    #[doc(hidden)]
     #[must_use]
     pub fn inlined_style_deps(&self) -> &HashMap<String, Vec<(usize, String)>> {
         &self.inlined_style_deps
@@ -2143,6 +2149,7 @@ impl HtmlParser {
 
     /// Return true when `tag_name` is a CSS-bearing Light-DOM leaf component
     /// that was compile-time inlined into its callers.
+    #[doc(hidden)]
     #[must_use]
     pub fn is_inlined_style_component(&self, tag_name: &str) -> bool {
         self.inlined_style_components.contains(tag_name)
