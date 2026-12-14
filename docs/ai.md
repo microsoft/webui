@@ -1835,7 +1835,10 @@ and `basePath` are preserved. See
 
 Choose a supported [host binding](/build/integrations/), load `protocol.bin`
 once, and reuse it with JSON state per request. Native bindings need a
-compatible platform library; WASM is a separate browser-hosted option.
+compatible platform library; WASM is a separate browser-hosted option. Rust
+hosts that prefer peak throughput over runtime `protocol.bin` hot-loading can
+also opt into build-time AOT codegen via `microsoft-webui-codegen-rust` in
+`build.rs` (see [Build-time AOT Rust codegen](/build/integrations/rust#aot-rust-codegen)).
 
 Keep request state, route information, and CSP nonces request-scoped. Follow the
 binding's guide for rendering and partial responses rather than translating API
