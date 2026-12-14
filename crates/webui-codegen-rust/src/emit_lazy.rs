@@ -574,7 +574,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                                     self.analyzed.fragment_route_group.get(cur_frag_id).copied(),
                                     &route_group_var,
                                 ) {
-                                    self.emit_route(&ind, (g, route_emitted_idx), best_var);
+                                    self.emit_route(&ind, (g, route_emitted_idx), best_var, &scope);
                                 }
                                 route_emitted_idx += 1;
                                 None
@@ -1032,7 +1032,13 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         })
     }
 
-    fn emit_route(&mut self, indent: &str, pos: (usize, usize), best_var: &str) {
+    fn emit_route(
+        &mut self,
+        indent: &str,
+        pos: (usize, usize),
+        best_var: &str,
+        scope: &LexicalScope<'_>,
+    ) {
         let (group_idx, node_idx) = pos;
         let Some(route) = self
             .analyzed
@@ -1068,15 +1074,12 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         if content_flags != 0 {
             if let Some(&cslot) = self.analyzed.fragment_slots.get(&route.content_fragment_id) {
                 if content_flags == LAZY_FLAG_HAS_OUTLET {
-                    let _ = writeln!(
-                        self.out,
-                        "{inner}if !ctx.route_children.is_empty() {{ select_lazy_sub_{cslot}(ctx, &[], &mut Vec::new())?; }}"
-                    );
+                    let _ = writeln!(self.out, "{inner}if !ctx.route_children.is_empty() {{");
+                    let nested = format!("{inner}    ");
+                    emit_lazy_shared_sub_call(self.out, &nested, cslot, scope);
+                    let _ = writeln!(self.out, "{inner}}}");
                 } else {
-                    let _ = writeln!(
-                        self.out,
-                        "{inner}select_lazy_sub_{cslot}(ctx, &[], &mut Vec::new())?;"
-                    );
+                    emit_lazy_shared_sub_call(self.out, &inner, cslot, scope);
                 }
             }
         }

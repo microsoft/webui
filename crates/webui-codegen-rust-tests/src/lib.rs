@@ -175,6 +175,25 @@ pub mod headless_link_bare {
 pub const HEADLESS_LINK_BARE_PROTO: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/headless_link_bare.protocol.bin"));
 
+pub mod component_route_boundary_scope {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/component_route_boundary_scope_aot.rs"
+    ));
+}
+pub const COMPONENT_ROUTE_BOUNDARY_SCOPE_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/component_route_boundary_scope.protocol.bin"
+));
+
+pub mod route_content_in_loop {
+    include!(concat!(env!("OUT_DIR"), "/route_content_in_loop_aot.rs"));
+}
+pub const ROUTE_CONTENT_IN_LOOP_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/route_content_in_loop.protocol.bin"
+));
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]

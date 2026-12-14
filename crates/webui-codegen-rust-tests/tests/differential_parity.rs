@@ -1287,3 +1287,123 @@ fn parity_headless_link_omits_reachable_shadow_preloads_while_keeping_route_prel
         }
     }
 }
+
+#[test]
+fn parity_component_route_boundary_content_preserves_props_and_loops() {
+    let rt_proto = Protocol::from_protobuf(fx::COMPONENT_ROUTE_BOUNDARY_SCOPE_PROTO).unwrap();
+    let rt_loop_proto = Protocol::from_protobuf(fx::ROUTE_CONTENT_IN_LOOP_PROTO).unwrap();
+    let opts = RenderOptions::new("index.html", "/scoped");
+    let loop_opts = RenderOptions::new("index.html", "/loop-scoped");
+
+    for (host_gate, slot_lazy) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = json!({
+            "hostLabel": "HostPropLabel",
+            "hostGate": host_gate,
+            // Same-named globals with opposite/distinct values to prove prop and loop
+            // shadowing across both SSR HTML rendering and partial lazy-gate selection.
+            "label": "GLOBAL-LABEL-MUST-NOT-LEAK",
+            "shadowed": "GLOBAL-SHADOW-MUST-NOT-LEAK",
+            "gate": !host_gate,
+            "slot": { "tag": "GLOBAL-SLOT-MUST-NOT-LEAK", "showLazy": !slot_lazy },
+            "slots": [
+                { "tag": "slot-alpha", "showLazy": slot_lazy },
+                { "tag": "slot-beta", "showLazy": false }
+            ],
+            "badgeText": "PropGateLazy",
+            "loopBadgeText": "LoopGateLazy"
+        });
+
+        // 1. Parser-produced component `<route><boundary>` with props + Absent shadowing + lazy gate
+        let rt = render_runtime(
+            fx::COMPONENT_ROUTE_BOUNDARY_SCOPE_PROTO,
+            true,
+            &state,
+            &opts,
+        )
+        .unwrap();
+        let aot = fx::component_route_boundary_scope::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(
+            &format!("component_route_boundary_scope/html/g={host_gate},l={slot_lazy}"),
+            &aot,
+            &rt,
+        );
+
+        let html = std::str::from_utf8(&aot).unwrap();
+        let body_dom = html
+            .split("<script type=\"application/json\" id=\"webui-data\"")
+            .next()
+            .unwrap();
+        assert!(body_dom.contains("<p class=\"scoped-p\">HostPropLabel</p>"));
+        assert!(body_dom.contains("HostPropLabel::slot-alpha"));
+        assert!(body_dom.contains("HostPropLabel::slot-beta"));
+        assert!(!body_dom.contains("GLOBAL-LABEL-MUST-NOT-LEAK"));
+        assert!(!body_dom.contains("GLOBAL-SHADOW-MUST-NOT-LEAK"));
+        assert!(!body_dom.contains("GLOBAL-SLOT-MUST-NOT-LEAK"));
+        assert_eq!(
+            body_dom.contains("<span class=\"slb\">PropGateLazy</span>"),
+            host_gate
+        );
+        assert_eq!(
+            body_dom.contains("<em class=\"sll\">LoopGateLazy</em>"),
+            slot_lazy
+        );
+
+        let rt_partial = rt_proto
+            .render_partial(state.clone(), "index.html", "/scoped", "")
+            .unwrap();
+        let aot_partial =
+            fx::component_route_boundary_scope::render_partial(&state, "index.html", "/scoped", "")
+                .unwrap();
+        assert_bytes_eq(
+            &format!("component_route_boundary_scope/partial/g={host_gate},l={slot_lazy}"),
+            aot_partial.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+        assert_eq!(aot_partial.contains("scoped-lazy-badge"), host_gate);
+        assert_eq!(aot_partial.contains("scoped-loop-lazy"), slot_lazy);
+
+        // 2. `<for>` directly enclosing `<route>` with `content_fragment_id` inside a component:
+        // verifies enclosing `<for>` loop variable (`slot`) AND enclosing props (`label`, `shadowed`, `gate`).
+        let rt_loop =
+            render_runtime(fx::ROUTE_CONTENT_IN_LOOP_PROTO, true, &state, &loop_opts).unwrap();
+        let aot_loop = fx::route_content_in_loop::render_to_bytes(&state, &loop_opts).unwrap();
+        assert_bytes_eq(
+            &format!("route_content_in_loop/html/g={host_gate},l={slot_lazy}"),
+            &aot_loop,
+            &rt_loop,
+        );
+
+        let loop_html = std::str::from_utf8(&aot_loop).unwrap();
+        let loop_dom = loop_html
+            .split("<script type=\"application/json\" id=\"webui-data\"")
+            .next()
+            .unwrap();
+        assert!(loop_dom.contains("<p class=\"loop-p\">HostPropLabel::slot-alpha</p>"));
+        assert!(loop_dom.contains("<p class=\"loop-p\">HostPropLabel::slot-beta</p>"));
+        assert!(!loop_dom.contains("GLOBAL-LABEL-MUST-NOT-LEAK"));
+        assert!(!loop_dom.contains("GLOBAL-SHADOW-MUST-NOT-LEAK"));
+        assert!(!loop_dom.contains("GLOBAL-SLOT-MUST-NOT-LEAK"));
+        assert_eq!(
+            loop_dom.contains("<span class=\"slb\">PropGateLazy</span>"),
+            host_gate
+        );
+        assert_eq!(
+            loop_dom.contains("<em class=\"sll\">LoopGateLazy</em>"),
+            slot_lazy
+        );
+
+        let rt_loop_partial = rt_loop_proto
+            .render_partial(state.clone(), "index.html", "/loop-scoped", "")
+            .unwrap();
+        let aot_loop_partial =
+            fx::route_content_in_loop::render_partial(&state, "index.html", "/loop-scoped", "")
+                .unwrap();
+        assert_bytes_eq(
+            &format!("route_content_in_loop/partial/g={host_gate},l={slot_lazy}"),
+            aot_loop_partial.as_bytes(),
+            rt_loop_partial.as_bytes(),
+        );
+        assert_eq!(aot_loop_partial.contains("scoped-lazy-badge"), host_gate);
+        assert_eq!(aot_loop_partial.contains("scoped-loop-lazy"), slot_lazy);
+    }
+}

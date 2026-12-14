@@ -69,6 +69,34 @@ fn compile_fixture(
         let mut proto = result.protocol;
         proto.style_closures.clear();
         proto.to_protobuf_deterministic()?
+    } else if spec.name == "route_content_in_loop" {
+        // Relocate the component's parsed `<route>` (with `content_fragment_id`) into the
+        // enclosing `<for>` body so both enclosing component props and enclosing `<for>` loop
+        // bindings are exercised across interpreter and AOT SSR + partial lazy discovery.
+        let mut proto = result.protocol;
+        let for_key = proto
+            .fragments
+            .keys()
+            .find(|k| k.starts_with("for-"))
+            .cloned()
+            .ok_or("missing for-* fragment in route_content_in_loop")?;
+        let host_frags = proto
+            .fragments
+            .get_mut("scoped-loop-host")
+            .ok_or("missing scoped-loop-host")?;
+        let route_pos = host_frags
+            .fragments
+            .iter()
+            .position(|f| format!("{f:?}").contains("Some(Route("))
+            .ok_or("missing Route fragment in scoped-loop-host")?;
+        let route_frag = host_frags.fragments.remove(route_pos);
+        proto
+            .fragments
+            .get_mut(&for_key)
+            .ok_or("missing for-* target")?
+            .fragments
+            .push(route_frag);
+        proto.to_protobuf_deterministic()?
     } else {
         result.protocol_bytes
     };
@@ -1187,6 +1215,110 @@ DepsHost.define('deps-host');"#,
                 (
                     "hb-route-shadow/hb-route-shadow.css",
                     r#".hbr { color: maroon; }"#,
+                ),
+            ],
+        },
+        // 25. Non-entry component `<route><boundary>` content reading enclosing component props (including Absent shadowing) + lazy gate
+        FixtureSpec {
+            name: "component_route_boundary_scope",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Component Route Boundary Scope</title></head>
+<body>
+  <scoped-route-host
+    label="{{hostLabel}}"
+    shadowed="{{missingHostProp}}"
+    :gate="{{hostGate}}"
+  ></scoped-route-host>
+</body>
+</html>"#,
+                ),
+                (
+                    "scoped-route-host/scoped-route-host.html",
+                    r#"<template><div class="host">
+  <route path="/scoped" component="scoped-leaf" exact>
+    <boundary name="scoped-b">
+      <p class="scoped-p" data-shadow="{{shadowed}}">{{label}}</p>
+      <if condition="gate" lazy><scoped-lazy-badge></scoped-lazy-badge></if>
+      <for each="slot in slots">
+        <span class="slot">{{label}}::{{slot.tag}}</span>
+        <if condition="slot.showLazy" lazy><scoped-loop-lazy></scoped-loop-lazy></if>
+      </for>
+    </boundary>
+  </route>
+</div></template>"#,
+                ),
+                (
+                    "scoped-leaf/scoped-leaf.html",
+                    r#"<template><section class="scoped-leaf">Leaf</section></template>"#,
+                ),
+                (
+                    "scoped-lazy-badge/scoped-lazy-badge.html",
+                    r#"<template><span class="slb">{{badgeText}}</span></template>"#,
+                ),
+                (
+                    "scoped-loop-lazy/scoped-loop-lazy.html",
+                    r#"<template><em class="sll">{{loopBadgeText}}</em></template>"#,
+                ),
+            ],
+        },
+        // 26. Protocol-level `<for>` directly enclosing `<route>` with `content_fragment_id` inside a non-entry component
+        FixtureSpec {
+            name: "route_content_in_loop",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Route Content In Loop</title></head>
+<body>
+  <scoped-loop-host
+    label="{{hostLabel}}"
+    shadowed="{{missingHostProp}}"
+    :gate="{{hostGate}}"
+  ></scoped-loop-host>
+</body>
+</html>"#,
+                ),
+                (
+                    "scoped-loop-host/scoped-loop-host.html",
+                    r#"<template><div class="loop-host">
+  <for each="slot in slots"><i class="s">{{slot.tag}}</i></for>
+  <route path="/loop-scoped" component="scoped-leaf" exact>
+    <boundary name="loop-b">
+      <p class="loop-p" data-shadow="{{shadowed}}">{{label}}::{{slot.tag}}</p>
+      <if condition="gate" lazy><scoped-lazy-badge></scoped-lazy-badge></if>
+      <if condition="slot.showLazy" lazy><scoped-loop-lazy></scoped-loop-lazy></if>
+    </boundary>
+  </route>
+</div></template>"#,
+                ),
+                (
+                    "scoped-leaf/scoped-leaf.html",
+                    r#"<template><section class="scoped-leaf">Leaf</section></template>"#,
+                ),
+                (
+                    "scoped-lazy-badge/scoped-lazy-badge.html",
+                    r#"<template><span class="slb">{{badgeText}}</span></template>"#,
+                ),
+                (
+                    "scoped-loop-lazy/scoped-loop-lazy.html",
+                    r#"<template><em class="sll">{{loopBadgeText}}</em></template>"#,
                 ),
             ],
         },

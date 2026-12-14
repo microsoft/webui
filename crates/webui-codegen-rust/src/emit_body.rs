@@ -421,6 +421,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         &ind,
                                         (group_idx, route_emitted_idx),
                                         best_var,
+                                        &scope,
                                     );
                                     route_emitted_idx += 1;
                                 }
@@ -879,7 +880,13 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         })
     }
 
-    fn emit_route_fragment(&mut self, indent: &str, pos: (usize, usize), best_var: &str) {
+    fn emit_route_fragment(
+        &mut self,
+        indent: &str,
+        pos: (usize, usize),
+        best_var: &str,
+        scope: &LexicalScope<'_>,
+    ) {
         let (group_idx, node_idx) = pos;
         let Some(group) = self.analyzed.route_groups.get(group_idx) else {
             return;
@@ -939,10 +946,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
 
         if !route.content_fragment_id.is_empty() {
             if let Some(&cslot) = self.analyzed.fragment_slots.get(&route.content_fragment_id) {
-                let _ = writeln!(
-                    self.out,
-                    "{inner}render_sub_{cslot}(out, ctx, &[], &mut Vec::new())?;"
-                );
+                emit_shared_subfragment_call(self.out, &inner, cslot, scope);
             }
         }
 
