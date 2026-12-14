@@ -507,7 +507,8 @@ fn emit_static_body_end_bootstrap(
     analyzed: &AnalyzedProtocol,
     sb: &StaticEntryBootstrap,
 ) {
-    // Emit CSS module importmaps for reachable-but-unrendered components.
+    // Emit CSS module importmaps for reachable-but-unrendered components, followed by
+    // any style-only compile-time inlined Light-DOM leaf CSS modules.
     if analyzed.css_strategy == CssStrategy::Module {
         for name in &sb.reachable_components {
             if let Some(&idx) = analyzed.component_by_name.get(name) {
@@ -523,6 +524,14 @@ fn emit_static_body_end_bootstrap(
                     );
                 }
             }
+        }
+        for (tag, css) in &sb.inlined_module_importmaps {
+            let _ = writeln!(
+                out,
+                "{indent}aot::write_css_module_importmap(out, {}, {}, ctx.nonce)?;",
+                rust_str_lit(tag),
+                rust_str_lit(css)
+            );
         }
     }
 
@@ -1463,13 +1472,30 @@ fn emit_dynamic_body_end_fn(
         out,
         "    let mut __comp_styles_buf = String::with_capacity(256);"
     );
-    let _ = writeln!(out, "    let __style_inv = {{");
+    let _ = writeln!(out, "    let __styles_out = {{");
     let _ = writeln!(
         out,
         "        let mut __cs_sink = aot::StringSink(&mut __comp_styles_buf);"
     );
     let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles(&mut __cs_sink, &PROTOCOL_META, &__style_roots, &ctx.inline_style_bits)?");
     let _ = writeln!(out, "    }};");
+    let _ = writeln!(out, "    let __style_inv = __styles_out.style_inventory;");
+    if is_module && analyzed.has_style_only_inlined {
+        let _ = writeln!(
+            out,
+            "    for &__ridx in &__styles_out.inlined_style_resources {{"
+        );
+        let _ = writeln!(
+            out,
+            "        if let Some(__res) = STYLE_RESOURCES.get(__ridx as usize) {{"
+        );
+        let _ = writeln!(
+            out,
+            "            if !__res.resource.is_empty() {{ aot::write_css_module_importmap(out, __res.name, __res.resource, ctx.nonce)?; }}"
+        );
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+    }
 
     // Emit `<script type="application/json" id="webui-data"[ nonce="..."]>{...}</script>\n`
     let _ = writeln!(
@@ -1501,12 +1527,21 @@ fn emit_dynamic_body_end_fn(
 
     if is_link {
         let _ = writeln!(out, "    let mut __wrote_css = false;");
+        if analyzed.has_style_only_inlined {
+            let _ = writeln!(
+                out,
+                "    let mut __seen_hrefs: Vec<&'static str> = Vec::new();"
+            );
+        }
         let _ = writeln!(out, "    for &__cidx in &__reachable {{");
         let _ = writeln!(
             out,
             "        if let Some(__comp) = COMPONENTS.get(__cidx as usize) {{"
         );
         let _ = writeln!(out, "            if !__comp.css_href.is_empty() {{");
+        if analyzed.has_style_only_inlined {
+            let _ = writeln!(out, "                __seen_hrefs.push(__comp.css_href);");
+        }
         let _ = writeln!(out, "                if !__wrote_css {{ out.write(\",\\\"css\\\":[\")?; __wrote_css = true; }} else {{ out.write(\",\")?; }}");
         let _ = writeln!(
             out,
@@ -1515,6 +1550,29 @@ fn emit_dynamic_body_end_fn(
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
+        if analyzed.has_style_only_inlined {
+            let _ = writeln!(
+                out,
+                "    for &__ridx in &__styles_out.inlined_style_resources {{"
+            );
+            let _ = writeln!(
+                out,
+                "        if let Some(__res) = STYLE_RESOURCES.get(__ridx as usize) {{"
+            );
+            let _ = writeln!(
+                out,
+                "            if !__res.resource.is_empty() && !__seen_hrefs.contains(&__res.resource) {{"
+            );
+            let _ = writeln!(out, "                __seen_hrefs.push(__res.resource);");
+            let _ = writeln!(out, "                if !__wrote_css {{ out.write(\",\\\"css\\\":[\")?; __wrote_css = true; }} else {{ out.write(\",\")?; }}");
+            let _ = writeln!(
+                out,
+                "                aot::write_script_safe_json(out, &mut ctx.scratch, __res.resource)?;"
+            );
+            let _ = writeln!(out, "            }}");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "    }}");
+        }
         let _ = writeln!(out, "    if __wrote_css {{ out.write(\"]\")?; }}");
     }
 
@@ -1581,12 +1639,21 @@ fn emit_dynamic_body_end_fn(
 
     if is_module {
         let _ = writeln!(out, "    let mut __wrote_specs = false;");
+        if analyzed.has_style_only_inlined {
+            let _ = writeln!(
+                out,
+                "    let mut __seen_specs: Vec<&'static str> = Vec::new();"
+            );
+        }
         let _ = writeln!(out, "    for &__cidx in &__reachable {{");
         let _ = writeln!(
             out,
             "        if let Some(__comp) = COMPONENTS.get(__cidx as usize) {{"
         );
         let _ = writeln!(out, "            if !__comp.css.is_empty() {{");
+        if analyzed.has_style_only_inlined {
+            let _ = writeln!(out, "                __seen_specs.push(__comp.name);");
+        }
         let _ = writeln!(out, "                if !__wrote_specs {{ out.write(\",\\\"styles\\\":[\")?; __wrote_specs = true; }} else {{ out.write(\",\")?; }}");
         let _ = writeln!(
             out,
@@ -1595,6 +1662,29 @@ fn emit_dynamic_body_end_fn(
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
+        if analyzed.has_style_only_inlined {
+            let _ = writeln!(
+                out,
+                "    for &__ridx in &__styles_out.inlined_style_resources {{"
+            );
+            let _ = writeln!(
+                out,
+                "        if let Some(__res) = STYLE_RESOURCES.get(__ridx as usize) {{"
+            );
+            let _ = writeln!(
+                out,
+                "            if !__res.resource.is_empty() && !__seen_specs.contains(&__res.name) {{"
+            );
+            let _ = writeln!(out, "                __seen_specs.push(__res.name);");
+            let _ = writeln!(out, "                if !__wrote_specs {{ out.write(\",\\\"styles\\\":[\")?; __wrote_specs = true; }} else {{ out.write(\",\")?; }}");
+            let _ = writeln!(
+                out,
+                "                aot::write_script_safe_json(out, &mut ctx.scratch, __res.name)?;"
+            );
+            let _ = writeln!(out, "            }}");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "    }}");
+        }
         let _ = writeln!(out, "    if __wrote_specs {{ out.write(\"]\")?; }}");
     }
 

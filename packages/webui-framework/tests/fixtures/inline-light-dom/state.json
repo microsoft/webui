@@ -1,0 +1,7 @@
+{
+  "href": "https://global.example/leaked",
+  "rows": [
+    { "id": "r1", "title": "First item", "done": false, "status": "Open" },
+    { "id": "r2", "title": "Second item", "done": true, "status": "Done", "url": "https://example.com/2" }
+  ]
+}

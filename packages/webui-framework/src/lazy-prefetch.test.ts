@@ -3,7 +3,7 @@
 
 import { strict as assert } from 'node:assert';
 import { after, beforeEach, test } from 'node:test';
-import type { CondBinding, TemplateInstance } from './element/types.js';
+import type { CondSlot, TemplateEventListener, TemplateInstance } from './element/types.js';
 import type { CompiledConditionalMeta, CompiledEventArgs, LazyTrigger, TemplateBlockMeta, TemplateMeta } from './template-types.js';
 
 const restore: [string, PropertyDescriptor | undefined][] = [];
@@ -39,10 +39,11 @@ setGlobal('HTMLElement', class extends EventTarget {});
 setGlobal('window', browser);
 setGlobal('document', page);
 setGlobal('customElements', { get: (): undefined => undefined });
-// Every pack is missing: speculative failures must stay silent.
+// Default responses are transient failures (HTTP 503): speculative failures stay silent.
+let defaultStatus = 503;
 setGlobal('fetch', async (url: string, init?: { priority?: string }): Promise<Response> => {
   requests.push({ url, priority: init?.priority });
-  return new Response('missing', { status: 404 });
+  return new Response('unavailable', { status: defaultStatus });
 });
 setGlobal('requestIdleCallback', (callback: () => void): number => idleCallbacks.push(callback));
 setGlobal('reportError', (error: unknown): void => { reported.push(error); });
@@ -110,7 +111,7 @@ const { WebUIElement } = await import('./element.js');
 interface Component extends EventTarget {
   $meta?: TemplateMeta;
   $prefetch(path?: string): void;
-  $toggleCond(binding: CondBinding): void;
+  $toggleCond(owner: TemplateInstance, index: number): void;
 }
 
 function component(tag: string, meta: TemplateMeta): Component {
@@ -193,6 +194,21 @@ test('$prefetch(path) selects regions whose condition reads that path or a path 
   requests.length = 0;
   host.$prefetch('missing');
   assert.deepEqual(requests, []);
+
+  // Terminal 404 prefetch failures stay silent and are not refetched on subsequent $prefetch calls.
+  defaultStatus = 404;
+  try {
+    const dead = component('prefetch-dead', owner('prefetch-dead', [[0, 4, ['open']]]));
+    requests.length = 0;
+    dead.$prefetch('open');
+    await tick();
+    dead.$prefetch('open');
+    await tick();
+    assert.equal(requests.length, 1, 'terminal 404 prefetch must not refetch');
+    assert.deepEqual(reported, []);
+  } finally {
+    defaultStatus = 503;
+  }
 });
 
 test('a compiled event binding passes its string literal to $prefetch', () => {
@@ -213,10 +229,10 @@ test('a compiled event binding passes its string literal to $prefetch', () => {
   }, [undefined, button]);
   button.dispatchEvent(new Event('pointerenter'));
   assert.deepEqual(requests, [{ url: pack('prefetch-event', 0), priority: 'high' }]);
-  const listeners = instance.listeners!;
+  const listeners = instance.listeners as TemplateEventListener[];
   assert.equal(listeners.length, 2);
   assert.equal(listeners[0].handleEvent, listeners[1].handleEvent, 'Dispatch code is shared, not a per-event closure');
-  assert.equal(instance.cleanups, undefined, 'Listener records replace per-event removal closures');
+  assert.equal(instance.refs, undefined, 'Listener records replace per-event removal closures');
   (host as unknown as { $disposeInstance(instance: TemplateInstance, removeNodes: boolean): void })
     .$disposeInstance(instance, false);
   assert.equal(listeners.length, 0);
@@ -254,32 +270,76 @@ test('shared direct dispatch preserves its owner and zero through five arguments
   assert.equal(calls.length, 6);
 });
 
-test('only removable views retain ref cleanup, including hostless fragment roots', () => {
+test('single direct event listener stores inline without wrapping in an array and disposes cleanly', () => {
+  let clicks = 0;
+  const host = Object.assign(component('single-listener', owner('single-listener', [])), {
+    onClick() { clicks++; },
+  });
+  const button = new class extends EventTarget { nodeType = 1; };
+  const instance: TemplateInstance = { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [] };
+  const interactive = host as unknown as {
+    $finalize(inst: TemplateInstance, meta: TemplateMeta, elements: readonly unknown[]): void;
+    $disposeInstance(inst: TemplateInstance, removeNodes: boolean): void;
+  };
+  interactive.$finalize(instance, {
+    v: 8, h: '<button></button>', eg: [['click', [['onClick', [], 1]]]],
+  }, [undefined, button]);
+
+  assert.equal(Array.isArray(instance.listeners), false, 'single listener must be stored inline, not wrapped in an array');
+  assert.ok(instance.listeners && !Array.isArray(instance.listeners));
+  button.dispatchEvent(new Event('click'));
+  assert.equal(clicks, 1);
+
+  interactive.$disposeInstance(instance, false);
+  assert.equal(instance.listeners, undefined);
+  button.dispatchEvent(new Event('click'));
+  assert.equal(clicks, 1, 'disposed inline listener must no longer fire');
+});
+
+test('ordinary numeric conditionals never allocate a LazyCondHandle', () => {
+  const host = component('ordinary-cond', owner('ordinary-cond', []));
+  const inst: TemplateInstance = {
+    meta: { h: '', c: [[[() => false, []], 0, [0, 0]]] },
+    container: null,
+    nodes: [],
+    targets: [],
+    conds: [{ nodeType: 8, data: '' } as unknown as Comment],
+    repeats: [],
+  };
+  host.$toggleCond(inst, 0);
+  assert.equal(runtime.findLazyHandle(inst, 0), undefined, 'ordinary numeric <if> must never allocate a lazy handle');
+});
+
+test('only removable views retain closure-free ref cleanup, including hostless fragment roots', () => {
   const host = component('ref-lifetime', owner('ref-lifetime', []));
   const node = { nodeType: 1 } as unknown as Node;
   const interactive = host as unknown as {
     ref?: Node;
     $finalize(instance: TemplateInstance, meta: TemplateBlockMeta, elements: readonly Node[]): void;
+    $disposeInstance(instance: TemplateInstance, removeNodes: boolean): void;
   };
   const wire = (meta: TemplateBlockMeta): TemplateInstance => {
-    const instance = { meta, targets: [], conds: [], repeats: [] } as unknown as TemplateInstance;
+    const instance = { meta, container: null, nodes: [], targets: [], conds: [], repeats: [] } as TemplateInstance;
     interactive.$finalize(instance, meta, [node, node]);
     assert.equal(interactive.ref, node);
     return instance;
   };
   const root: TemplateMeta = { v: 8, h: '', rf: [['ref', 1]] };
-  assert.equal(wire(root).cleanups, undefined, 'Component roots retain their DOM on destroy');
+  assert.equal(wire(root).refs, undefined, 'Component roots retain their DOM on destroy');
   for (const meta of [{ h: '', rf: root.rf }, { ...root, f: region('ref-lifetime') }]) {
-    const instance = wire(meta);
-    assert.equal(instance.cleanups?.length, 1);
-    instance.cleanups![0](false);
+    const retained = wire(meta);
+    assert.deepEqual(retained.refs, ['ref', node]);
+    interactive.$disposeInstance(retained, false);
     assert.equal(interactive.ref, node, 'Retained DOM keeps its refs');
+
+    const replaced = wire(meta);
     const replacement = { nodeType: 1 } as unknown as Node;
     interactive.ref = replacement;
-    instance.cleanups![0](true);
+    interactive.$disposeInstance(replaced, true);
     assert.equal(interactive.ref, replacement, 'Disposing an older view cannot clear a newer ref');
-    interactive.ref = node;
-    instance.cleanups![0](true);
+
+    const removed = wire(meta);
+    interactive.$disposeInstance(removed, true);
     assert.equal(interactive.ref, undefined);
   }
 });
@@ -296,17 +356,10 @@ test('speculative loads wait for prerendering to end while activation does not',
   host.$prefetch();
   assert.equal(requests.length, 0, 'nothing speculative loads while prerendering');
 
-  const c = {
-    blockIndex: region('prerender-owner', 4),
-    owner: { conds: [] },
-    instance: null,
-    condition: [() => true],
-    anchor: { parentNode: {} },
-  } as unknown as CondBinding;
-  (c.owner.conds as CondBinding[]).push(c);
+  const ownerInst = openOwner(region('prerender-owner', 4));
   host.$meta!.lp = { ...host.$meta!.lp, [region('prerender-owner', 4)]: pack('prerender-owner', 4) };
   page.readyState = 'interactive';
-  host.$toggleCond(c);
+  host.$toggleCond(ownerInst, 0);
   assert.deepEqual(requests, [{ url: pack('prerender-owner', 4), priority: 'high' }], 'activation never waits');
 
   page.prerendering = false;
@@ -362,17 +415,16 @@ test('every prefetch trigger starts the region scripts with its pack', async () 
   assert.deepEqual(reported, [], 'speculative script failures are silent');
 });
 
-/** A closed, live binding whose condition holds, for the given region. */
-function openBinding(id: string): CondBinding {
-  const c = {
-    blockIndex: id,
-    owner: { conds: [] },
-    instance: null,
-    condition: [() => true],
-    anchor: { parentNode: {} },
-  } as unknown as CondBinding;
-  (c.owner.conds as CondBinding[]).push(c);
-  return c;
+/** A closed, live owner instance whose conditional slot 0 holds a lazy region. */
+function openOwner(id: string): TemplateInstance {
+  return {
+    meta: { h: '', c: [[[() => true, []], id, [0, 0]]] },
+    container: null,
+    nodes: [],
+    targets: [],
+    conds: [{ parentNode: {} } as unknown as Comment] as CondSlot[],
+    repeats: [],
+  };
 }
 
 test('speculative loads before the window loads import region scripts only once it has', async () => {
@@ -417,7 +469,7 @@ test('after the window loads, every load of a region preloads its link styleshee
 
     // Activation, through the element, uses the template that names the region.
     const host = component('styled-owner', meta);
-    host.$toggleCond(openBinding(region('styled-owner', 2)));
+    host.$toggleCond(openOwner(region('styled-owner', 2)), 0);
     assert.deepEqual(preloads.at(-1), [['demand.css'], 'high']);
 
     component('plain-owner', owner('plain-owner', [[0, 4]])).$prefetch();
@@ -548,9 +600,10 @@ test('warmTemplatePack warms a lazy region at low priority while respecting Save
     }) as typeof fetch;
     try {
       await runtime.load(releasedId, pack('route-warm-released', 0), 'high');
-      const binding = { instance: {} } as unknown as CondBinding;
-      runtime.opened(releasedId, binding);
-      binding.instance = null;
+      const inst = { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [{ meta: { h: '' } } as TemplateInstance], repeats: [] } as TemplateInstance;
+      const handle = runtime.getLazyHandle(inst, 0, releasedId);
+      runtime.opened(releasedId, handle);
+      inst.conds[0] = {} as Comment;
       runtime.disposed();
       runIdle();
       releasedRequests.length = 0;

@@ -6,6 +6,7 @@ import { linkStyles } from '../../../src/styles/link.js';
 import '../../../src/template-cache-entry.js';
 import { registerGeneratedLazyScripts } from '../../../src/lazy-entry.js';
 import { attr, getTemplate, observable, WebUIElement } from '../../../src/index.js';
+import { whenRendered } from '../../../src/render-completion.js';
 import { collectTemplates } from '../../../src/template-cache.js';
 
 /** The document readiness each time the search region's script loader ran. */
@@ -65,7 +66,10 @@ export class LazyOwner extends WebUIElement {
       this.opened = true;
       await this.$whenRendered();
     } catch (error) {
-      if (generation === this.generation && !controller.signal.aborted) this.error = String(error);
+      if (generation === this.generation && !controller.signal.aborted) {
+        this.opened = false;
+        this.error = String(error);
+      }
     } finally {
       if (generation === this.generation) this.loading = false;
     }
@@ -130,6 +134,7 @@ declare global {
       track(owner: string): void;
       retained(): boolean;
       imports(): DocumentReadyState[];
+      whenRendered(element: Element): Promise<void>;
     };
   }
 }
@@ -154,4 +159,5 @@ window.__lazyFixture = {
   },
   retained: () => observed?.deref() !== undefined,
   imports: () => [...imports],
+  whenRendered: element => whenRendered(element),
 };

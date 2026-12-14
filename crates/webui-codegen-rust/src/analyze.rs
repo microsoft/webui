@@ -51,6 +51,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) has_authored_raw_signals: bool,
     pub(crate) has_style_closures: bool,
     pub(crate) has_style_chunks: bool,
+    pub(crate) has_style_only_inlined: bool,
     pub(crate) component_bit_words: usize,
     pub(crate) style_bit_words: usize,
     pub(crate) lazy_fragment_bits: HashMap<String, u32>,
@@ -104,6 +105,7 @@ pub(crate) struct AnalyzedStyleResource {
     pub(crate) needs_style_escape: bool,
     pub(crate) inline_source_eligible: bool,
     pub(crate) is_chunk: bool,
+    pub(crate) style_only_inlined: bool,
 }
 
 /// Resolved style closure for one Document, ShadowRoot, or lazy entry.
@@ -131,6 +133,8 @@ pub(crate) struct StaticEntryBootstrap {
     pub(crate) static_component_styles_json: Option<String>,
     /// Sorted unique style resource indices included in `componentStyles.resources`.
     pub(crate) style_resource_indices: Vec<usize>,
+    /// Deferred CSS module importmaps `(tag, css)` for style-only compile-time inlined leaves.
+    pub(crate) inlined_module_importmaps: Vec<(String, String)>,
 }
 
 /// Pre-compiled route tree node.
@@ -281,6 +285,8 @@ pub(crate) fn analyze_protocol(
         Vec::new()
     };
 
+    let has_style_only_inlined = style_resources.iter().any(|r| r.style_only_inlined);
+
     Ok(AnalyzedProtocol {
         fragment_ids,
         fragment_slots,
@@ -312,6 +318,7 @@ pub(crate) fn analyze_protocol(
         has_authored_raw_signals: graph.has_authored_raw_signals,
         has_style_closures: !protocol.style_closures.is_empty(),
         has_style_chunks: !protocol.style_chunks.is_empty(),
+        has_style_only_inlined,
         component_bit_words: max_comp_bit.div_ceil(64).max(1),
         style_bit_words: max_style_bit.div_ceil(64).max(1),
         lazy_fragment_bits: graph.lazy_fragment_bits,
@@ -355,6 +362,7 @@ fn build_style_resources(
                 needs_style_escape,
                 inline_source_eligible,
                 is_chunk: false,
+                style_only_inlined: !protocol.fragments.contains_key(tag),
             },
         );
     }
@@ -392,6 +400,8 @@ fn build_style_resources(
                 needs_style_escape,
                 inline_source_eligible,
                 is_chunk: true,
+                style_only_inlined: protocol.components.contains_key(&chunk.name)
+                    && !protocol.fragments.contains_key(&chunk.name),
             },
         );
     }
@@ -1234,8 +1244,9 @@ fn build_static_entry_bootstrap(
         templates_json.push('}');
     }
 
-    // Pre-baked css hrefs and module style specs.
-    let css_hrefs: Vec<&str> = if strategy == CssStrategy::Link {
+    // Pre-baked css hrefs and module style specs (completed after componentStyles
+    // so style-only compile-time inlined Light-DOM leaf CSS resources are included).
+    let mut css_hrefs: Vec<&str> = if strategy == CssStrategy::Link {
         reachable
             .iter()
             .filter_map(|name| {
@@ -1249,13 +1260,8 @@ fn build_static_entry_bootstrap(
     } else {
         Vec::new()
     };
-    let css_hrefs_json = if css_hrefs.is_empty() {
-        String::new()
-    } else {
-        codegen::escape_script_safe_json(&serde_json::to_string(&css_hrefs).unwrap_or_default())
-    };
 
-    let style_specs: Vec<&str> = if strategy == CssStrategy::Module {
+    let mut style_specs: Vec<&str> = if strategy == CssStrategy::Module {
         reachable
             .iter()
             .filter(|name| {
@@ -1269,11 +1275,7 @@ fn build_static_entry_bootstrap(
     } else {
         Vec::new()
     };
-    let style_specs_json = if style_specs.is_empty() {
-        String::new()
-    } else {
-        codegen::escape_script_safe_json(&serde_json::to_string(&style_specs).unwrap_or_default())
-    };
+    let mut inlined_module_importmaps: Vec<(String, String)> = Vec::new();
 
     // Component styles closures & resources (exact parity with `collect_borrowed_component_style_delta`).
     let mut style_roots: Vec<(String, Vec<usize>)> = Vec::new();
@@ -1333,6 +1335,34 @@ fn build_static_entry_bootstrap(
         style_resource_indices
             .sort_unstable_by(|&a, &b| style_resources[a].name.cmp(&style_resources[b].name));
 
+        // Append style-only compile-time inlined Light-DOM leaf CSS resources
+        // (exact parity with `webui_handler::collect_style_only_inlined_assets`).
+        for &res_idx in &style_resource_indices {
+            let res = &style_resources[res_idx];
+            if !res.style_only_inlined || res.resource.is_empty() {
+                continue;
+            }
+            match strategy {
+                CssStrategy::Link => {
+                    if !css_hrefs.contains(&res.resource.as_str()) {
+                        css_hrefs.push(res.resource.as_str());
+                    }
+                }
+                CssStrategy::Module => {
+                    if !style_specs.contains(&res.name.as_str()) {
+                        style_specs.push(res.name.as_str());
+                    }
+                    if !inlined_module_importmaps
+                        .iter()
+                        .any(|(n, _)| n == &res.name)
+                    {
+                        inlined_module_importmaps.push((res.name.clone(), res.resource.clone()));
+                    }
+                }
+                CssStrategy::Style => {}
+            }
+        }
+
         if !protocol.build_id.is_empty() {
             let mut inv_bytes = Vec::new();
             for &res_idx in &style_resource_indices {
@@ -1346,6 +1376,17 @@ fn build_static_entry_bootstrap(
             style_inventory_hex = webui_handler::route_handler::encode_inventory(&inv_bytes);
         }
     }
+
+    let css_hrefs_json = if css_hrefs.is_empty() {
+        String::new()
+    } else {
+        codegen::escape_script_safe_json(&serde_json::to_string(&css_hrefs).unwrap_or_default())
+    };
+    let style_specs_json = if style_specs.is_empty() {
+        String::new()
+    } else {
+        codegen::escape_script_safe_json(&serde_json::to_string(&style_specs).unwrap_or_default())
+    };
 
     let static_component_styles_json =
         if strategy != CssStrategy::Style || style_resource_indices.is_empty() {
@@ -1371,6 +1412,7 @@ fn build_static_entry_bootstrap(
         style_roots,
         static_component_styles_json,
         style_resource_indices,
+        inlined_module_importmaps,
     }
 }
 

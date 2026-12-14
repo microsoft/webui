@@ -420,6 +420,7 @@ const CRITERION_BENCHES: &[(&str, &str)] = &[
     ("microsoft-webui", "component_assets_bench"),
     ("microsoft-webui", "server_request_bench"),
     ("microsoft-webui", "lazy_bench"),
+    ("microsoft-webui", "lightdom_inline_bench"),
 ];
 
 fn bench_all_criterion(

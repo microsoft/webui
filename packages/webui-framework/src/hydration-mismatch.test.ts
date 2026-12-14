@@ -19,7 +19,7 @@ import {
   ATTR_KIND_PROP_BOOL_PRIME,
   ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
-  type CondBinding,
+  type CondSlot,
   type RepeatBinding,
   type TemplateInstance,
 } from './element/types.js';
@@ -78,7 +78,7 @@ function cond(fn: (resolve: (p: PathRef, s?: unknown) => unknown) => boolean): C
 function makeInstance(
   meta: TemplateBlockMeta,
   targets: (Node | undefined)[] = [],
-  conds: CondBinding[] = [],
+  conds: CondSlot[] = [],
   repeats: RepeatBinding[] = [],
 ): TemplateInstance {
   return { meta, container: null, nodes: [], targets, conds, repeats };
@@ -193,49 +193,39 @@ describe('attrDiffersFromDom', () => {
 // ── condDiffersFromDom ──────────────────────────────────────────
 
 describe('condDiffersFromDom', () => {
-  const owner = makeInstance({ h: '' });
-
   test('compiled conditions receive the shared collection coercion helper', () => {
     const condition: CompiledCondition = [
       (resolve, scope, truthy) => truthy(resolve(0, scope)),
       [0],
     ];
-    const binding: CondBinding = {
-      condition, blockIndex: 0, anchor: null, owner, instance: null,
-    };
-    assert.equal(condDiffersFromDom(binding, ['items'], makeCtx({ items: [] })), false);
-    assert.equal(condDiffersFromDom(binding, ['items'], makeCtx({ items: [0] })), true);
+    assert.equal(condDiffersFromDom(condition, false, undefined, ['items'], makeCtx({ items: [] })), false);
+    assert.equal(condDiffersFromDom(condition, false, undefined, ['items'], makeCtx({ items: [0] })), true);
     const attr: CompiledAttrMeta = ['disabled', ATTR_KIND_BOOLEAN, condition];
     assert.equal(attrDiffersFromDom(fakeEl(), attr, ['items'], undefined, makeCtx({ items: [] })), false);
     assert.equal(attrDiffersFromDom(fakeEl(), attr, ['items'], undefined, makeCtx({ items: [0] })), true);
   });
 
   test('rendered block with a true condition does not differ', () => {
-    const c: CondBinding = { condition: cond(() => true), blockIndex: 0, anchor: {} as Comment, owner, instance: owner };
-    assert.equal(condDiffersFromDom(c, undefined, makeCtx()), false);
+    assert.equal(condDiffersFromDom(cond(() => true), true, undefined, undefined, makeCtx()), false);
   });
 
   test('absent block with a false condition does not differ', () => {
-    const c: CondBinding = { condition: cond(() => false), blockIndex: 0, anchor: {} as Comment, owner, instance: null };
-    assert.equal(condDiffersFromDom(c, undefined, makeCtx()), false);
+    assert.equal(condDiffersFromDom(cond(() => false), false, undefined, undefined, makeCtx()), false);
   });
 
   test('absent block with a true condition differs (server dropped it)', () => {
-    const c: CondBinding = { condition: cond(() => true), blockIndex: 0, anchor: {} as Comment, owner, instance: null };
-    assert.equal(condDiffersFromDom(c, undefined, makeCtx()), true);
+    assert.equal(condDiffersFromDom(cond(() => true), false, undefined, undefined, makeCtx()), true);
   });
 
   test('rendered block with a false condition differs', () => {
-    const c: CondBinding = { condition: cond(() => false), blockIndex: 0, anchor: {} as Comment, owner, instance: owner };
-    assert.equal(condDiffersFromDom(c, undefined, makeCtx()), true);
+    assert.equal(condDiffersFromDom(cond(() => false), true, undefined, undefined, makeCtx()), true);
   });
 
   test('render-invariant value change does not differ', () => {
     // count 5 -> 3 both satisfy `count > 0`; the block stays rendered, so a
     // value-only comparison would false-positive but a presence check must not.
     const gtZero = cond((r) => (r(0) as number) > 0);
-    const c: CondBinding = { condition: gtZero, blockIndex: 0, anchor: null, owner, instance: owner };
-    assert.equal(condDiffersFromDom(c, ['count'], makeCtx({ count: 3 })), false);
+    assert.equal(condDiffersFromDom(gtZero, true, undefined, ['count'], makeCtx({ count: 3 })), false);
   });
 });
 

@@ -11,6 +11,8 @@ export const RUNTIME_FEATURE_CLIENT_MOUNT = 1 << 2;
 export const RUNTIME_FEATURE_STREAMING = 1 << 3;
 /** `<if>` conditional blocks and compiled condition evaluation (`template-conditions.ts`). */
 export const RUNTIME_FEATURE_CONDITIONS = 1 << 4;
+/** Build-time flagged pre-hydration form edit and caret selection preservation. */
+export const RUNTIME_FEATURE_FORMS = 1 << 5;
 
 /** Bitmask enabling every built-in template-engine feature. */
 export const RUNTIME_FEATURE_ALL =
@@ -18,7 +20,8 @@ export const RUNTIME_FEATURE_ALL =
   | RUNTIME_FEATURE_RAW_HTML
   | RUNTIME_FEATURE_CLIENT_MOUNT
   | RUNTIME_FEATURE_STREAMING
-  | RUNTIME_FEATURE_CONDITIONS;
+  | RUNTIME_FEATURE_CONDITIONS
+  | RUNTIME_FEATURE_FORMS;
 
 /**
  * Compiler output accepted by {@link createRuntimeDefines}: a `PreparedBuild`,
@@ -42,6 +45,8 @@ export interface RuntimeDefinesOptions {
   streaming?: boolean;
   /** Include `<if>` conditional evaluation (`template-conditions.ts`). */
   conditions?: boolean;
+  /** Include pre-hydration form edit and caret selection preservation. */
+  forms?: boolean;
 }
 
 function isFeaturesSource(
@@ -90,6 +95,7 @@ export function createRuntimeDefines(
     mask = setBit(mask, RUNTIME_FEATURE_CLIENT_MOUNT, options.clientMount);
     mask = setBit(mask, RUNTIME_FEATURE_STREAMING, options.streaming);
     mask = setBit(mask, RUNTIME_FEATURE_CONDITIONS, options.conditions);
+    mask = setBit(mask, RUNTIME_FEATURE_FORMS, options.forms);
   }
 
   return {

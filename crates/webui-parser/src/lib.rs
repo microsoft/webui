@@ -19,6 +19,7 @@ mod diagnostic;
 mod error;
 mod handlebars_parser;
 mod html_parser;
+mod inline_light_dom;
 mod lazy;
 mod native_control_warnings;
 mod native_property;
@@ -987,6 +988,43 @@ pub struct HtmlParser {
     /// every module entry the browser executes, without promoting low-priority
     /// scripts to `<link rel="modulepreload">`.
     all_module_entry_srcs: Vec<String>,
+    /// Component asset roots that must retain standalone component entries and
+    /// style-closure component payloads.
+    component_asset_roots: HashSet<String>,
+    /// Component tags proven externally client-owned (e.g. via projection
+    /// manifests or explicit module mappings without sibling `.ts`/`.js` files).
+    external_client_owned_tags: HashSet<String>,
+    /// Whether compile-time inlining of eligible pure Light-DOM scriptless leaf
+    /// components is enabled for this parser instance.
+    inline_scriptless_light_dom: bool,
+    /// Active build-time plan for inlining eligible pure Light-DOM scriptless
+    /// leaf components.
+    inline_plan: Option<inline_light_dom::InlinePlan>,
+    /// Sorted byte offsets in the currently parsed component HTML corresponding
+    /// to already-inlined `<leaf-tag>` host elements.
+    current_inlined_host_offsets: Vec<usize>,
+    /// Sorted `(byte_offset, css_tag)` sites in the currently parsed component
+    /// HTML for CSS-bearing leaves inlined at `byte_offset`.
+    current_inlined_style_sites: Vec<(usize, String)>,
+    /// `(fragment_index, css_tag)` pairs recorded while parsing the active
+    /// fragment list.
+    current_fragment_inlined_styles: Vec<(usize, String)>,
+    /// Saved parent `current_fragment_inlined_styles` frames for nested `<for>`
+    /// / `<if>` scopes (only pushed when `current_inlined_style_sites` is non-empty,
+    /// keeping `ParseContext`/`ParseOp` at exact baseline size).
+    saved_fragment_inlined_styles: Vec<Vec<(usize, String)>>,
+    /// Per-fragment-id interleaved `(fragment_index, css_tag)` style dependencies
+    /// contributed by compile-time inlined Light-DOM leaves.
+    inlined_style_deps: HashMap<String, Vec<(usize, String)>>,
+    /// Set of CSS-bearing leaf component tags that were compile-time inlined.
+    inlined_style_components: HashSet<String>,
+    /// Leaf component tags whose authored native-control warnings were already
+    /// collected.
+    emitted_inlined_warnings: HashSet<String>,
+    /// Materialized parent component tags that have inlined each leaf tag.
+    /// Used to preserve all-or-nothing consistency if a subsequent root `parse`
+    /// materializes a previously inlined leaf.
+    inlined_parents_by_leaf: HashMap<String, Vec<String>>,
 }
 
 struct BuiltComponentTemplate {
@@ -994,6 +1032,9 @@ struct BuiltComponentTemplate {
     artifact: Option<String>,
     uses_shadow_dom: bool,
     style: Option<OwnedComponentStyle>,
+    inlined_host_offsets: Vec<usize>,
+    inlined_style_sites: Vec<(usize, String)>,
+    inlined_tags: Vec<String>,
 }
 
 /// Owned form of [`plugin::ComponentStyleDelivery`], held for the lifetime of a
@@ -2003,6 +2044,18 @@ impl HtmlParser {
             component_native_control_warning: false,
             module_entry_srcs: Vec::new(),
             all_module_entry_srcs: Vec::new(),
+            component_asset_roots: HashSet::new(),
+            external_client_owned_tags: HashSet::new(),
+            inline_scriptless_light_dom: false,
+            inline_plan: None,
+            current_inlined_host_offsets: Vec::new(),
+            current_inlined_style_sites: Vec::new(),
+            current_fragment_inlined_styles: Vec::new(),
+            saved_fragment_inlined_styles: Vec::new(),
+            inlined_style_deps: HashMap::new(),
+            inlined_style_components: HashSet::new(),
+            emitted_inlined_warnings: HashSet::new(),
+            inlined_parents_by_leaf: HashMap::new(),
         }
     }
 
@@ -2052,6 +2105,263 @@ impl HtmlParser {
     /// Check if a fragment ID has been parsed (exists in the fragment records).
     pub fn has_fragment(&self, fragment_id: &str) -> bool {
         self.fragment_records.contains_key(fragment_id)
+    }
+
+    /// Configure component asset roots that must retain standalone component
+    /// records and style-closure component payloads.
+    pub fn set_component_asset_roots(&mut self, roots: &[String]) {
+        self.component_asset_roots.clear();
+        self.component_asset_roots
+            .extend(roots.iter().map(|root| root.trim().to_string()));
+    }
+
+    /// Record component tags proven to have authored client classes outside
+    /// sibling `.ts`/`.js` discovery (such as bundled projection manifests or
+    /// explicit component-module mappings).
+    #[doc(hidden)]
+    pub fn set_external_client_owned_tags<I, S>(&mut self, tags: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.external_client_owned_tags.clear();
+        self.external_client_owned_tags
+            .extend(tags.into_iter().map(Into::into));
+    }
+
+    /// Enable or disable compile-time inlining of eligible pure Light-DOM
+    /// scriptless leaf components.
+    ///
+    /// Internal compiler hook enabled by high-level build entry points (`webui`
+    /// and `webui-wasm`) that forward style-only resources and closures.
+    #[doc(hidden)]
+    pub fn set_inline_scriptless_light_dom(&mut self, enabled: bool) {
+        self.inline_scriptless_light_dom = enabled;
+    }
+
+    /// Return interleaved `(fragment_index, css_tag)` style dependencies
+    /// contributed by compile-time inlined Light-DOM leaf components.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn inlined_style_deps(&self) -> &HashMap<String, Vec<(usize, String)>> {
+        &self.inlined_style_deps
+    }
+
+    /// Return true when `tag_name` is a CSS-bearing Light-DOM leaf component
+    /// that was compile-time inlined into its callers.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_inlined_style_component(&self, tag_name: &str) -> bool {
+        self.inlined_style_components.contains(tag_name)
+    }
+
+    #[inline(never)]
+    fn record_inlined_style_sites_at(&mut self, element_start: usize, fragment_index: usize) {
+        if self.current_inlined_style_sites.is_empty() {
+            return;
+        }
+        let pos = self
+            .current_inlined_style_sites
+            .partition_point(|(offset, _)| *offset < element_start);
+        for (offset, tag) in &self.current_inlined_style_sites[pos..] {
+            if *offset != element_start {
+                break;
+            }
+            self.current_fragment_inlined_styles
+                .push((fragment_index, tag.clone()));
+            self.inlined_style_components.insert(tag.clone());
+        }
+    }
+
+    #[inline(never)]
+    fn emit_inlined_native_control_warnings(&mut self, tags: &[String]) {
+        for tag in tags {
+            if !self.emitted_inlined_warnings.insert(tag.clone()) {
+                continue;
+            }
+            if let Some(component) = self.component_registry.get(tag) {
+                native_control_warnings::collect_authored_warnings(
+                    tag,
+                    &component.html_content,
+                    &mut self.warnings,
+                );
+            }
+        }
+    }
+
+    fn compile_and_parse_component(
+        &mut self,
+        tag_name: &str,
+        html_content: &str,
+        css_content: Option<&str>,
+        authored_html: Option<&str>,
+    ) -> Result<()> {
+        match self.compile_and_parse_component_once(
+            tag_name,
+            html_content,
+            css_content,
+            authored_html,
+        ) {
+            Ok(()) => Ok(()),
+            Err((err, true)) => {
+                // Cold path: re-parse without inlining so diagnostics keep exact
+                // authored component owner, line, column, and snippet.
+                self.remove_component_fragment_subtree(tag_name);
+                self.remove_parent_from_inlined_map(tag_name);
+                let saved_plan = self.inline_plan.take();
+                let retry = self.compile_and_parse_component_once(
+                    tag_name,
+                    html_content,
+                    css_content,
+                    authored_html,
+                );
+                self.inline_plan = saved_plan;
+                match retry {
+                    Err((exact, _)) => Err(exact),
+                    Ok(()) => Err(err),
+                }
+            }
+            Err((err, false)) => Err(err),
+        }
+    }
+
+    fn compile_and_parse_component_once(
+        &mut self,
+        tag_name: &str,
+        html_content: &str,
+        css_content: Option<&str>,
+        authored_html: Option<&str>,
+    ) -> std::result::Result<(), (ParserError, bool)> {
+        let artifact_html = self
+            .component_registry
+            .component_artifact_source(tag_name)
+            .map(str::to_string);
+        let built = self
+            .build_component_templates(ComponentTemplateInput {
+                tag_name,
+                html: html_content,
+                artifact_html: artifact_html.as_deref(),
+                authored_html,
+                css_content,
+                artifact_needed: self.plugin.is_some(),
+            })
+            .map_err(|e| (e, false))?;
+        let had_inlined = !built.inlined_host_offsets.is_empty();
+
+        if let Some(ref mut p) = self.plugin {
+            let component_data = self
+                .component_registry
+                .get(tag_name)
+                .ok_or_else(|| {
+                    (
+                        ParserError::NotFound(format!(
+                            "component <{tag_name}> disappeared during CSS compilation"
+                        )),
+                        had_inlined,
+                    )
+                })?
+                .clone();
+            p.component_built(built.plugin_context(&component_data))
+                .map_err(|e| (e, had_inlined))?;
+        }
+
+        for leaf_tag in &built.inlined_tags {
+            let parents = self
+                .inlined_parents_by_leaf
+                .entry(leaf_tag.clone())
+                .or_default();
+            if !parents.iter().any(|p| p == tag_name) {
+                parents.push(tag_name.to_string());
+            }
+        }
+        self.emit_inlined_native_control_warnings(&built.inlined_tags);
+        self.parse_component_ssr(
+            tag_name,
+            &built.ssr,
+            built.inlined_host_offsets,
+            built.inlined_style_sites,
+        )
+        .map_err(|e| (e, had_inlined))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dematerialize_inlined_leaf(&mut self, tag: &str) -> Result<()> {
+        if !self.inlined_parents_by_leaf.contains_key(tag) {
+            return Ok(());
+        }
+        let evicted = match self.inline_plan.as_mut() {
+            Some(plan) => plan.evict_leaf(tag),
+            None => vec![tag.to_string()],
+        };
+        let mut parents_to_rebuild = Vec::new();
+        for leaf in &evicted {
+            self.inlined_style_components.remove(leaf);
+            if let Some(parents) = self.inlined_parents_by_leaf.remove(leaf) {
+                for parent in parents {
+                    if !parents_to_rebuild.contains(&parent)
+                        && !self.in_progress_fragments.contains(&parent)
+                    {
+                        parents_to_rebuild.push(parent);
+                    }
+                }
+            }
+        }
+        for parent in parents_to_rebuild {
+            self.remove_component_fragment_subtree(&parent);
+            self.remove_parent_from_inlined_map(&parent);
+            let authored = self.component_registry.component_authored_source(&parent);
+            let Some((html, css)) = self
+                .component_registry
+                .get(&parent)
+                .map(|c| (c.html_content.clone(), c.css_content.clone()))
+            else {
+                continue;
+            };
+            self.compile_and_parse_component(&parent, &html, css.as_deref(), authored.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn remove_parent_from_inlined_map(&mut self, parent_tag: &str) {
+        self.inlined_parents_by_leaf.retain(|_, parents| {
+            parents.retain(|p| p != parent_tag);
+            !parents.is_empty()
+        });
+    }
+
+    fn remove_component_fragment_subtree(&mut self, root_tag: &str) {
+        let mut stack = vec![root_tag.to_string()];
+        let mut visited = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            self.inlined_style_deps.remove(&id);
+            let Some(list) = self.fragment_records.remove(&id) else {
+                continue;
+            };
+            for frag in &list.fragments {
+                let child_id = match frag.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::ForLoop(f)) => Some(f.fragment_id.as_str()),
+                    Some(web_ui_fragment::Fragment::IfCond(i)) => Some(i.fragment_id.as_str()),
+                    Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                        Some(a.template.as_str())
+                    }
+                    Some(web_ui_fragment::Fragment::Route(r))
+                        if !r.content_fragment_id.is_empty() =>
+                    {
+                        Some(r.content_fragment_id.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(sub) = child_id {
+                    if !self.component_registry.contains(sub) {
+                        stack.push(sub.to_string());
+                    }
+                }
+            }
+        }
     }
 
     /// Return true when any parsed template contains a virtualized `<for>`.
@@ -2848,7 +3158,18 @@ impl HtmlParser {
         let Some(fragments) = self.fragment_records.get(fragment_id) else {
             return;
         };
-        for fragment in fragments.fragments.iter().rev() {
+        let inlined_styles = self
+            .inlined_style_deps
+            .get(fragment_id)
+            .map_or(&[][..], Vec::as_slice);
+        let mut style_cursor = inlined_styles.len();
+        for (frag_index, fragment) in fragments.fragments.iter().enumerate().rev() {
+            while style_cursor > 0 && inlined_styles[style_cursor - 1].0 > frag_index {
+                style_cursor -= 1;
+                ops.push(TokenGraphOp::EnterComponent(
+                    inlined_styles[style_cursor].1.as_str(),
+                ));
+            }
             match fragment.fragment.as_ref() {
                 Some(web_ui_fragment::Fragment::Component(component)) => {
                     ops.push(TokenGraphOp::EnterComponent(component.fragment_id.as_str()));
@@ -2864,6 +3185,18 @@ impl HtmlParser {
                 }
                 _ => {}
             }
+            while style_cursor > 0 && inlined_styles[style_cursor - 1].0 == frag_index {
+                style_cursor -= 1;
+                ops.push(TokenGraphOp::EnterComponent(
+                    inlined_styles[style_cursor].1.as_str(),
+                ));
+            }
+        }
+        while style_cursor > 0 {
+            style_cursor -= 1;
+            ops.push(TokenGraphOp::EnterComponent(
+                inlined_styles[style_cursor].1.as_str(),
+            ));
         }
     }
 
@@ -2948,8 +3281,25 @@ impl HtmlParser {
         self.parse_source(fragment_id, html_content, false)
     }
 
-    fn parse_component_ssr(&mut self, tag_name: &str, ssr_html: &str) -> Result<()> {
-        self.parse_source(tag_name, ssr_html, true)
+    fn parse_component_ssr(
+        &mut self,
+        tag_name: &str,
+        ssr_html: &str,
+        inlined_host_offsets: Vec<usize>,
+        inlined_style_sites: Vec<(usize, String)>,
+    ) -> Result<()> {
+        let prev_offsets =
+            std::mem::replace(&mut self.current_inlined_host_offsets, inlined_host_offsets);
+        let prev_sites =
+            std::mem::replace(&mut self.current_inlined_style_sites, inlined_style_sites);
+        let prev_frag_styles = std::mem::take(&mut self.current_fragment_inlined_styles);
+        let prev_saved_styles = std::mem::take(&mut self.saved_fragment_inlined_styles);
+        let result = self.parse_source(tag_name, ssr_html, true);
+        self.current_inlined_host_offsets = prev_offsets;
+        self.current_inlined_style_sites = prev_sites;
+        self.current_fragment_inlined_styles = prev_frag_styles;
+        self.saved_fragment_inlined_styles = prev_saved_styles;
+        result
     }
 
     fn parse_source(
@@ -2963,6 +3313,25 @@ impl HtmlParser {
         if is_token_root {
             self.module_entry_srcs.clear();
             self.all_module_entry_srcs.clear();
+            if self.inline_scriptless_light_dom
+                && !self.component_registry.is_empty()
+                && self.inline_plan.is_none()
+                && self.fragment_records.is_empty()
+            {
+                self.inline_plan = Some(inline_light_dom::InlinePlan::build(
+                    inline_light_dom::InlinePlanInput {
+                        registry: &self.component_registry,
+                        dom_strategy: self.options.dom_strategy,
+                        entry_id: fragment_id,
+                        entry_html: html_content,
+                        component_asset_roots: &self.component_asset_roots,
+                        external_client_owned: &self.external_client_owned_tags,
+                        already_materialized: &self.fragment_records,
+                    },
+                ));
+            } else if !self.inline_scriptless_light_dom {
+                self.inline_plan = None;
+            }
         }
         self.boundary_names_by_owner.remove(&fragment_key);
         // Save the caller's fragment id and restore it before returning. A
@@ -3089,6 +3458,12 @@ impl HtmlParser {
         }
 
         self.flush_raw_buffer(&mut entry_fragment);
+
+        let frag_styles = std::mem::take(&mut self.current_fragment_inlined_styles);
+        if !frag_styles.is_empty() {
+            self.inlined_style_deps
+                .insert(fragment_id.to_string(), frag_styles);
+        }
 
         self.fragment_records.insert(
             fragment_id.to_string(),
@@ -3343,6 +3718,20 @@ impl HtmlParser {
                                 name if name.eq_ignore_ascii_case("style") => {
                                     self.process_style_element(&element, fragments)?;
                                 }
+                                _ if !self.current_inlined_host_offsets.is_empty()
+                                    && self
+                                        .current_inlined_host_offsets
+                                        .binary_search(&element.start)
+                                        .is_ok() =>
+                                {
+                                    self.record_inlined_style_sites_at(
+                                        element.start,
+                                        fragments.len(),
+                                    );
+                                    self.enter_regular_element(
+                                        &element, fragments, depth, &mut ops,
+                                    )?;
+                                }
                                 _ if self.component_registry.contains(element.name()) => {
                                     self.enter_component_directive(
                                         &element, fragments, depth, &mut ops,
@@ -3433,8 +3822,20 @@ impl HtmlParser {
                     let for_fragment = std::mem::take(fragments);
                     *fragments = parent.fragments;
                     self.raw_buffer = parent.raw_buffer;
+                    let for_styles = if !self.current_inlined_style_sites.is_empty() {
+                        let styles = std::mem::take(&mut self.current_fragment_inlined_styles);
+                        self.current_fragment_inlined_styles =
+                            self.saved_fragment_inlined_styles.pop().unwrap_or_default();
+                        styles
+                    } else {
+                        Vec::new()
+                    };
 
                     if !for_fragment.is_empty() || named_definition {
+                        if !for_styles.is_empty() {
+                            self.inlined_style_deps
+                                .insert(fragment_id.clone(), for_styles);
+                        }
                         self.fragment_records.insert(
                             fragment_id.clone(),
                             FragmentList {
@@ -3462,7 +3863,15 @@ impl HtmlParser {
                     let if_fragment = std::mem::take(fragments);
                     *fragments = parent.fragments;
                     self.raw_buffer = parent.raw_buffer;
-
+                    if !self.current_inlined_style_sites.is_empty() {
+                        let if_styles = std::mem::take(&mut self.current_fragment_inlined_styles);
+                        self.current_fragment_inlined_styles =
+                            self.saved_fragment_inlined_styles.pop().unwrap_or_default();
+                        if !if_styles.is_empty() {
+                            self.inlined_style_deps
+                                .insert(fragment_id.clone(), if_styles);
+                        }
+                    }
                     self.fragment_records.insert(
                         fragment_id.clone(),
                         FragmentList {
@@ -3986,6 +4395,10 @@ impl HtmlParser {
             fragments: std::mem::take(fragments),
             raw_buffer: std::mem::take(&mut self.raw_buffer),
         };
+        if !self.current_inlined_style_sites.is_empty() {
+            self.saved_fragment_inlined_styles
+                .push(std::mem::take(&mut self.current_fragment_inlined_styles));
+        }
 
         let previous_for_depth = self.for_depth;
         let previous_virtual_for_depth = self.virtual_for_depth;
@@ -4105,6 +4518,10 @@ impl HtmlParser {
             fragments: std::mem::take(fragments),
             raw_buffer: std::mem::take(&mut self.raw_buffer),
         };
+        if !self.current_inlined_style_sites.is_empty() {
+            self.saved_fragment_inlined_styles
+                .push(std::mem::take(&mut self.current_fragment_inlined_styles));
+        }
         let fragment_id = if lazy {
             let id = lazy::fragment_id(&self.current_fragment_id, self.lazy_ordinal);
             self.lazy_ordinal += 1;
@@ -4572,6 +4989,12 @@ impl HtmlParser {
         depth: usize,
         ops: &mut Vec<ParseOp<'a>>,
     ) -> Result<()> {
+        if !self.inlined_parents_by_leaf.is_empty() {
+            let saved_raw = std::mem::take(&mut self.raw_buffer);
+            let res = self.dematerialize_inlined_leaf(element.name());
+            self.raw_buffer = saved_raw;
+            res?;
+        }
         let needs_template_build = !self.fragment_records.contains_key(element.name());
         let cached_dom_analysis = self.component_dom_analyses.get(element.name()).copied();
         let has_plugin_artifact = self
@@ -4671,34 +5094,12 @@ impl HtmlParser {
         self.flush_raw_buffer(fragments);
 
         if let Some((html_content, css_content)) = template_source {
-            let artifact_html = self
-                .component_registry
-                .component_artifact_source(element.name())
-                .map(str::to_string);
-            let built = self.build_component_templates(ComponentTemplateInput {
-                tag_name: element.name(),
-                html: &html_content,
-                artifact_html: artifact_html.as_deref(),
-                authored_html: authored_html.as_deref(),
-                css_content: css_content.as_deref(),
-                artifact_needed: self.plugin.is_some(),
-            })?;
-
-            if let Some(ref mut p) = self.plugin {
-                let component_data = self
-                    .component_registry
-                    .get(element.name())
-                    .ok_or_else(|| {
-                        ParserError::NotFound(format!(
-                            "component <{}> disappeared during CSS compilation",
-                            element.name()
-                        ))
-                    })?
-                    .clone();
-                p.component_built(built.plugin_context(&component_data))?;
-            }
-
-            self.parse_component_ssr(element.name(), &built.ssr)?;
+            self.compile_and_parse_component(
+                element.name(),
+                &html_content,
+                css_content.as_deref(),
+                authored_html.as_deref(),
+            )?;
         }
 
         let mut component = WebUIFragment::component(element.name());
@@ -5438,9 +5839,10 @@ impl HtmlParser {
             // Pure handlebars — simple attribute fragment
             self.add_fragment(WebUIFragment::attribute(name, signal_name), fragments);
         } else {
-            // Mixed static + dynamic — create a template sub-stream
+            // Mixed static + dynamic — decode HTML entities on literal segments
+            // so `webui-handler` does not double-escape them on render.
             let template_id = self.next_fragment_id("attr");
-            let parsed = self.handlebars_parser.parse(value)?;
+            let parsed = self.parse_attribute_template(value)?;
 
             self.fragment_records.insert(
                 template_id.clone(),
@@ -5977,8 +6379,14 @@ impl HtmlParser {
             p.component_built(built.plugin_context(&component_data))?;
         }
 
+        self.emit_inlined_native_control_warnings(&built.inlined_tags);
         let saved_buffer = std::mem::take(&mut self.raw_buffer);
-        self.parse_component_ssr(component, &built.ssr)?;
+        self.parse_component_ssr(
+            component,
+            &built.ssr,
+            built.inlined_host_offsets,
+            built.inlined_style_sites,
+        )?;
         self.raw_buffer = saved_buffer;
 
         Ok(())
@@ -6081,7 +6489,7 @@ impl HtmlParser {
         // Keep CSS braces after client bindings when requested by the plugin.
         let styles_at_end = matches!(self.options.css_strategy, CssStrategy::Style)
             && self.component_processing.inline_styles_after_content;
-        let ssr = self.process_component_template_with_mode(
+        let mut ssr = self.process_component_template_with_mode(
             html,
             ComponentStyleInjection {
                 css_snippet: None,
@@ -6094,7 +6502,7 @@ impl HtmlParser {
                 styles_at_end,
             },
         )?;
-        let artifact = match artifact_source {
+        let mut artifact = match artifact_source {
             Some(source) => {
                 let fast_artifact = synthesize_fast_shadow
                     .then(|| Self::append_shadow_mode_if_missing(source.to_string()));
@@ -6123,11 +6531,43 @@ impl HtmlParser {
             }
             None => None,
         };
+        let parent_is_scripted = self
+            .component_registry
+            .get(tag_name)
+            .is_some_and(|c| c.is_client_owned)
+            || self.external_client_owned_tags.contains(tag_name);
+        let (inlined_host_offsets, inlined_style_sites, inlined_tags) = if let Some(plan) =
+            self.inline_plan.as_ref()
+        {
+            if let Some(expanded) = plan.expand_parent_template(tag_name, &ssr, parent_is_scripted)
+            {
+                ssr = expanded.html;
+                if let Some(ref mut art) = artifact {
+                    if let Some(art_expanded) =
+                        plan.expand_parent_template(tag_name, art, parent_is_scripted)
+                    {
+                        *art = art_expanded.html;
+                    }
+                }
+                (
+                    expanded.inlined_host_offsets,
+                    expanded.inlined_style_sites,
+                    expanded.inlined_tags,
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         Ok(BuiltComponentTemplate {
             ssr,
             artifact,
             uses_shadow_dom: dom_analysis.uses_shadow_dom,
             style,
+            inlined_host_offsets,
+            inlined_style_sites,
+            inlined_tags,
         })
     }
 

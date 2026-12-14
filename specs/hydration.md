@@ -294,6 +294,41 @@ their boundaries explicit.
 
 Static-position bindings (text, attributes, events) do not have this problem. Their position relative to the static skeleton is fixed at compile time, so a pre-order element index is enough.
 
+### Compile-time inlining of pure Light-DOM scriptless leaves
+
+On one-shot builds with the WebUI plugin (excluding `--keep-client-templates`
+and pending projection manifests), `webui` and `webui-wasm` automatically run a
+bounded, iterative, all-or-nothing build-time inlining pass in `webui-parser`
+for pure Light-DOM scriptless leaf components (effective Light DOM, no authored
+`.ts`/`.js`, `component_modules`, or projection-manifest class, no CSS
+custom-property `--*` definitions, no `w-render`/`w-hydrate` work policy, no
+`<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/`<if lazy>`/
+named `<for id>`/virtual repeat/`@event`/`w-ref`). Direct low-level
+`HtmlParser` callers keep inlining disabled by default so consumers that do not
+forward style-only resources never lose leaf CSS. Split builds
+(`prepare_build` / `prepareBuild`, used by managed `webui app build` and
+`webui app dev`) and builds with `ProjectionManifestSource::Pending` skip this
+inlining pass before template compilation — even when no late manifest arrives
+at `finish()` — so standalone fragments and `TemplateMeta` remain intact if
+late class ownership is discovered during bundling; this is separate from
+SSR-only template elision (`--keep-client-templates`). Eligible leaves expand
+directly inside their preserved outer `<leaf-tag ...>` host element in
+enclosing component templates while stripping `:prop` bindings from the host
+opening tag and substituting host inputs into the parent's scope (preserving
+shadowed-absent forwarding, missing-field dotted fallback, evaluated-boolean
+boundaries, and `<for>` variable alpha-capture safety).
+
+Because `window.customElements` is global per tag name, eligibility is
+all-or-nothing across the build: if any call site is top-level in the entry
+document, inside `<boundary>`, a `<route>` target, a component-asset root,
+carries `w-*` attributes, would violate unpassed-root soundness, exceeds the
+size/depth budget, or would inline a `<for>`-owning component into an eagerly
+hydrating scripted parent (defeating dormant `StaticTemplateHost` deferral),
+the tag is not inlined anywhere. Fully inlined leaves emit no `TemplateMeta`
+and never call `customElements.define()`, while any paired `.css` file stays
+registered as a style-only resource in exact cascade order within its enclosing
+`style_closures` and CSS token analysis.
+
 ### Example
 
 Template:
@@ -395,7 +430,8 @@ resources deliver the same metadata as JSON.
 | `a` / `ag` | Attribute bindings (with integer `p` path refs) and the elements they target. |
 | `c` | Conditional blocks with `[condition, blockRef, slot, trigger?]`; a lazy region's trigger is `1` intent, `2` idle, `3` eager, or `4` demand. |
 | `r` | Repeat blocks with `[collectionRef, itemVar, blockRef, slot, keyPathRef?]`. |
-| `dp` | Per-section compiled multi-root dependency map (`Record<string, number[]>`). Maps each unshadowed reactive root key to packed signed slot integers targeting this section's `tx`, `a`, `c`, `r` bindings and negative child-block descent indices (`-1 - k` in reverse document order for LIFO stack push) for nested `<if>`/`<for>` blocks whose descendants read that outer root. |
+| `dp` | Per-section compiled multi-root dependency map (`Record<string, number[]>`). Maps each reactive root key to packed signed slot integers targeting this section's `tx`, `a`, `c`, `r` bindings and negative child-block descent indices (`-1 - k` in reverse document order for LIFO stack push) for nested `<if>`/`<for>` blocks whose descendants read that root. On `<for>` blocks that also read outer roots (or contain nested `<for>` blocks), `dp` includes the block's own `itemVar` (empty `[]` when the body reads only outer roots) so collection updates reconcile only item-dependent bindings while legacy v8 blocks omitting `dp[itemVar]` fall back to full row updates; component root `dp` never leaks shadowed `itemVar` keys. |
+| `fs` | Optional build-time `<for>` row skip capability: `1` when the repeat subtree reads only shallow `itemVar` paths (depth ≤ 1, no complex `:prop` item bindings, no nested `<for>` over item collections) and has no native live-property (`:value`, `:checked`, …) bindings reading `itemVar` (safe to skip unchanged primitives and immutable `Object.isFrozen(item)` snapshots whose bound properties hold immutable primitives or frozen objects/arrays); `2` when no native live-property binding reads `itemVar` but item paths traverse nested sub-objects/collections (safe to skip unchanged primitives only); absent on uncompiled/legacy metadata or when any native live property reads `itemVar` (never skip). |
 | `eg` | Event bindings grouped by event name, with handler argument specs and target paths. |
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
 | `sd` | Shadow DOM configuration when client-created instances attach a shadow root: `1` for a plain open shadow root (using a shared `{ mode: 'open' }` constant), or a pre-compiled `ShadowRootInit` object (`{ mode: 'open', delegatesFocus?, clonable?, serializable?, referenceTarget? }`) passed directly to `attachShadow`. Omitted for Light DOM. |
@@ -408,6 +444,7 @@ resources deliver the same metadata as JSON.
 | `lp` | Pack paths, relative to the asset base, for the lazy regions whose conditions this template contains, keyed by region identity. |
 | `lc` | Link builds only: for the same regions, the stylesheet paths, relative to the asset base, that each region's pack registers, in closure order without duplicates. Regions without any are left out, and the field is absent when none remain. The lazy runtime preloads them in parallel with the pack. |
 | `rf` | Compiler-owned refs `[name, elementIndex]`. Absence is proven empty; the renderer never scans attributes to reconstruct refs. |
+| `fc` | Present (`1`) when this section or a nested conditional/repeat block contains live form controls (`<input>`, `<textarea>`, `<select>`, `<option>`) or bindings on form-control properties (`value`, `checked`, `selected`, `indeterminate`). Absent on non-form templates so SSR hydration skips focus/selection snapshotting and pre-hydration edit checks with zero DOM reads. |
 
 Ref source attributes are compiler-only. Both SSR HTML and compiled template
 HTML omit `w-ref`; `rf` is the sole delivered ref-binding representation.
@@ -670,7 +707,8 @@ new writes, not an automatic retry of the failing path.
 - `meta.dp[root]` is an O(1) static lookup shared across every instance of the component.
 - Structural changes (`<if>` toggle, `<for>` insert/remove) never invalidate or rebuild any per-instance dependency index (`$changeStructure()` is O(1)).
 - Flat `instance.targets[slot]` eliminates per-binding JS wrapper objects, cutting JS heap and GC work on large lists and wide component trees.
-- Pre-split `meta.p` path arrays let `dotWalk` traverse dotted paths with zero `indexOf('.')` or `slice()` allocations.
+- Pre-split `meta.p` path arrays and a dotless compiled-string fast path let hot bindings resolve single-segment roots without `indexOf('.')` scanning and traverse multi-segment paths without string slicing.
+- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip unchanged primitive (`fs: 1 | 2`) and shallow-frozen (`fs: 1`) rows in O(1). Frozen rows must hold immutable bound property values (primitives or frozen nested objects/arrays; replace the frozen row snapshot if a value changes). Non-frozen mutable objects, rows with native live-property item bindings (absent `fs`), unknown-to-known SSR transitions, retries after a failed update, deferred-write SSR replays, full refreshes, and shared collection-root descents always reconcile.
 - Single-path dirty tracking needs no collection allocation.
 
 ---

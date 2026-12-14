@@ -138,7 +138,7 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
         };
         let _ = writeln!(
             out,
-            "    aot::routes::StaticStyleResourceMeta {{ name: {}, style_bit: {}u32, component_bit: {comp_bit_expr}, resource: {}, resource_json: {}, members_json: {}, members: &[{}], needs_style_escape: {}, inline_source_eligible: {}, is_chunk: {} }},",
+            "    aot::routes::StaticStyleResourceMeta {{ name: {}, style_bit: {}u32, component_bit: {comp_bit_expr}, resource: {}, resource_json: {}, members_json: {}, members: &[{}], needs_style_escape: {}, inline_source_eligible: {}, is_chunk: {}, style_only_inlined: {} }},",
             rust_str_lit(&res.name),
             res.style_bit,
             rust_str_lit(&res.resource),
@@ -148,6 +148,7 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
             res.needs_style_escape,
             res.inline_source_eligible,
             res.is_chunk,
+            res.style_only_inlined,
         );
     }
     let _ = writeln!(out, "];\n");
@@ -226,10 +227,11 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
 
     let _ = writeln!(
         out,
-        "#[allow(dead_code)]\nconst PROTOCOL_META: aot::routes::StaticProtocolMeta = aot::routes::StaticProtocolMeta {{ build_id: {}, css_strategy: {css_strategy_lit}, initial_state_strategy: {init_strategy_lit}, has_style_closures: {}, has_style_chunks: {}, components: COMPONENTS, style_resources: STYLE_RESOURCES }};",
+        "#[allow(dead_code)]\nconst PROTOCOL_META: aot::routes::StaticProtocolMeta = aot::routes::StaticProtocolMeta {{ build_id: {}, css_strategy: {css_strategy_lit}, initial_state_strategy: {init_strategy_lit}, has_style_closures: {}, has_style_chunks: {}, has_style_only_inlined: {}, components: COMPONENTS, style_resources: STYLE_RESOURCES }};",
         rust_str_lit(&protocol.build_id),
         analyzed.has_style_closures,
         analyzed.has_style_chunks,
+        analyzed.has_style_only_inlined,
     );
     let _ = writeln!(
         out,

@@ -137,6 +137,7 @@ pub(crate) fn build_app_inner(
             dom,
             asset_base,
             minify: options.minify,
+            external_client_owned: options.component_modules.keys().cloned().collect(),
         },
     )?;
     let mut warnings: Vec<String> = diagnostics.iter().map(ToString::to_string).collect();

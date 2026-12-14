@@ -318,6 +318,9 @@ pub struct StaticStyleResourceMeta {
     pub needs_style_escape: bool,
     pub inline_source_eligible: bool,
     pub is_chunk: bool,
+    /// True when this resource belongs to a style-only compile-time inlined
+    /// Light-DOM leaf component (present in `protocol.components` with no `fragments` record).
+    pub style_only_inlined: bool,
 }
 
 /// One candidate style root passed to [`write_dynamic_component_styles`].
@@ -366,8 +369,18 @@ pub struct StaticProtocolMeta {
     pub initial_state_strategy: StaticInitialStateStrategy,
     pub has_style_closures: bool,
     pub has_style_chunks: bool,
+    pub has_style_only_inlined: bool,
     pub components: &'static [StaticComponentMeta],
     pub style_resources: &'static [StaticStyleResourceMeta],
+}
+
+/// Output of [`write_dynamic_component_styles`].
+pub struct DynamicStylesOutput {
+    pub style_inventory: String,
+    /// Sorted `STYLE_RESOURCES` indices for style-only compile-time inlined
+    /// Light-DOM leaf resources emitted in `componentStyles.resources`
+    /// (empty unless `meta.has_style_only_inlined` and strategy is Link/Module).
+    pub inlined_style_resources: Vec<u32>,
 }
 
 /// Once-per-module cache of canonicalized component template JSON strings for
@@ -435,14 +448,17 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
     meta: &StaticProtocolMeta,
     style_roots: &[StaticStyleRoot],
     inline_source_bits: &[u64],
-) -> Result<String> {
+) -> Result<DynamicStylesOutput> {
     let strategy_wire = meta.css_strategy.wire_name();
 
     if !meta.has_style_closures || style_roots.is_empty() {
         writer.write("{\"closures\":{},\"resources\":{},\"strategy\":\"")?;
         writer.write(strategy_wire)?;
         writer.write("\",\"version\":1}")?;
-        return Ok(String::new());
+        return Ok(DynamicStylesOutput {
+            style_inventory: String::new(),
+            inlined_style_resources: Vec::new(),
+        });
     }
 
     let mut seen_roots: HashSet<&str> = HashSet::with_capacity(style_roots.len());
@@ -486,12 +502,19 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
             .map_or("", |r| r.name)
     });
 
-    // Build styleInventory bits matching `borrowed_style_inventory`.
+    // Build styleInventory bits matching `borrowed_style_inventory`, plus
+    // style-only compile-time inlined resources when present.
     let mut style_inv_bytes: Vec<u8> = Vec::new();
-    if !meta.build_id.is_empty() {
-        for &res_idx in &resource_indices {
-            if let Some(res) = meta.style_resources.get(res_idx as usize) {
+    let collect_inlined =
+        meta.has_style_only_inlined && meta.css_strategy != StaticCssStrategy::Style;
+    let mut inlined_style_resources: Vec<u32> = Vec::new();
+    for &res_idx in &resource_indices {
+        if let Some(res) = meta.style_resources.get(res_idx as usize) {
+            if !meta.build_id.is_empty() {
                 set_component(&mut style_inv_bytes, res.style_bit);
+            }
+            if collect_inlined && res.style_only_inlined {
+                inlined_style_resources.push(res_idx);
             }
         }
     }
@@ -532,7 +555,10 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
     writer.write(strategy_wire)?;
     writer.write("\",\"version\":1}")?;
 
-    Ok(encode_inventory(&style_inv_bytes))
+    Ok(DynamicStylesOutput {
+        style_inventory: encode_inventory(&style_inv_bytes),
+        inlined_style_resources,
+    })
 }
 
 #[inline]

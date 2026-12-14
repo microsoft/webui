@@ -1,19 +1,22 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+function hasResourceAttr(element: Element): boolean {
+  return typeof element.getAttribute === 'function' &&
+    element.getAttribute('data-webui-resource') !== null;
+}
+
 /** Whether an element is a compiler-owned Link/Style resource marker. */
 export function isComponentStyleMarker(element: Element): boolean {
-  if (typeof element.getAttribute !== 'function') return false;
-  if (element.getAttribute('data-webui-resource') === null) return false;
+  const tag = element.localName;
+  if ((tag !== 'link' && tag !== 'style') || !hasResourceAttr(element)) return false;
   const strategy = element.getAttribute('data-webui-strategy');
-  return (element.localName === 'link' && strategy === 'link') ||
-    (element.localName === 'style' && (strategy === 'style' || strategy === 'module'));
+  return tag === 'link' ? strategy === 'link' : strategy === 'style' || strategy === 'module';
 }
 
 /** Whether an element is any compiler-owned style resource marker. */
 export function isComponentStyleResourceMarker(element: Element): boolean {
-  if (isComponentStyleMarker(element)) return true;
-  return element.localName === 'script' &&
-    element.getAttribute('type') === 'importmap' &&
-    element.getAttribute('data-webui-resource') !== null;
+  return element.localName === 'script'
+    ? hasResourceAttr(element) && element.getAttribute('type') === 'importmap'
+    : isComponentStyleMarker(element);
 }

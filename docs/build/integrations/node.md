@@ -176,6 +176,7 @@ Bun.serve({
 | `protocol.render(state, options?)` | Render into a UTF-8 `Buffer` for direct HTTP writes |
 | `protocol.prepareState(state)` | Parse an immutable, process-local native state snapshot once |
 | `protocol.renderPrepared(state, options?)` | Render a prepared snapshot without serializing or parsing it again |
+| `protocol.renderPreparedWithPatch(state, patch, options?)` | Render a prepared snapshot overlaid with a small per-request top-level JSON patch without re-serializing or re-parsing the base snapshot |
 | `protocol.renderStream(state, onChunk, options?)` | Render with callbacks coalesced around a 16 KiB target before crossing into JavaScript |
 | `protocol.streamResponse(options?)` | Open a [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
 | `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response |

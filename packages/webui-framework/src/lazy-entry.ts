@@ -17,20 +17,21 @@ import {
   activate,
   blockOwner,
   cancelActivation,
+  disconnectPending,
   disposeActivations,
   disposed,
+  findLazyHandle,
+  getLazyHandle,
   hydrated,
   joinHydratedMount,
   opened,
   prefetchRegions,
   resolve,
-  retryFailed,
   warmTemplatePack,
   watch,
 } from './lazy-runtime.js';
 import {
   installRenderCompletionRuntime,
-  installRenderTaskRetry,
   renderWork,
 } from './render-completion.js';
 import { evalCondition, TemplateElement } from './template-element.js';
@@ -40,7 +41,7 @@ import {
   requireComponentStyleRuntime,
   styleTargetFor,
 } from './element/style-runtime.js';
-import type { CondBinding, TemplateInstance } from './element/types.js';
+import type { TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
 
 requestLazyComponentStyles();
@@ -56,7 +57,7 @@ declare module './template-element.js' {
      * `$prefetch('settings')` covers `settings.open`. Call it from the control
      * that opens a `lazy="demand"` region, for example
      * `@pointerenter="{$prefetch('settingsOpen')}"`. Failures are silent; the
-     * activation that follows retries and reports them.
+     * activation that follows surfaces them and retries transient failures.
      */
     $prefetch(path?: string): void;
   }
@@ -74,10 +75,12 @@ declare global {
 
 /** Element internals this runtime extends. */
 interface Host extends HTMLElement {
-  $toggleCond(binding: CondBinding, requireKnown?: boolean, cascade?: boolean): void;
+  $toggleCond(owner: TemplateInstance, index: number, requireKnown?: boolean, cascade?: boolean): void;
   $meta?: TemplateMeta;
   $changeStructure(): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
+  $destroy(): void;
+  disconnectedCallback(): void;
   $mount(...args: unknown[]): void;
   $prefetch(path?: string): void;
 }
@@ -87,26 +90,31 @@ const {
   $toggleCond: toggle,
   $disposeInstance: dispose,
   $mount: mount,
+  disconnectedCallback: disconnect,
 } = element;
 /** The host whose template is hydrating or mounting. */
 let mounting: Host | undefined;
 
 Object.assign(element, {
-  $toggleCond(this: Host, c: CondBinding, rk?: boolean, cs?: boolean): void {
-    const region = c.blockIndex;
-    if (typeof region !== 'string' || c.instance) return toggle.call(this, c, rk, cs);
-    const owner = c.owner.fragment ?? this.$meta;
+  $toggleCond(this: Host, owner: TemplateInstance, index: number, rk?: boolean, cs?: boolean): void {
+    const entry = owner.meta.c?.[index];
+    if (!entry) return;
+    const region = entry[1];
+    const slot = owner.conds[index];
+    if (typeof region !== 'string' || (slot && (slot as TemplateInstance).meta)) return toggle.call(this, owner, index, rk, cs);
+    const ownerMeta = owner.fragment ?? this.$meta;
     // A closed region needs its template only once its condition holds.
-    if (!evalCondition(this as unknown as TemplateElement, c.condition, c.owner.scope, owner?.p)) {
-      return cancelActivation(this, c);
+    if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, ownerMeta?.p)) {
+      return cancelActivation(this, findLazyHandle(owner, index));
     }
-    const container = c.anchor?.parentNode ? owner : undefined;
-    if (activate(this, c, container?.lp?.[region], container?.lc?.[region], meta => (
+    const handle = getLazyHandle(owner, index, region);
+    const container = (slot as Comment | undefined)?.parentNode ? ownerMeta : undefined;
+    if (activate(this, handle, container?.lp?.[region], container?.lc?.[region], meta => (
       requireComponentStyleRuntime(region, meta, this.ownerDocument)
         ?.installLazy?.(region, styleTargetFor(this), this, waitLazyLinks)
     ))) return;
-    toggle.call(this, c, rk, cs);
-    if (c.instance) opened(region, c);
+    toggle.call(this, owner, index, rk, cs);
+    if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle);
   },
   $mount(this: Host, ...args: unknown[]): void {
     const previous = mounting;
@@ -136,6 +144,10 @@ Object.assign(element, {
     dispose.call(this, root, removeNodes, retainFragments);
     disposed();
   },
+  disconnectedCallback(this: Host): void {
+    disconnectPending(this);
+    disconnect.call(this);
+  },
   $prefetch(this: Host, path?: string): void {
     prefetchRegions(this.$meta, path);
   },
@@ -160,7 +172,6 @@ function waitLazyLinks(
 }
 
 installRenderCompletionRuntime();
-installRenderTaskRetry(retryFailed);
 window.__webuiPrefetchLazy = warmTemplatePack;
 installLazyResolver(resolve, (meta, instance) => {
   // A region body rendered by the server hydrates with its templates but not

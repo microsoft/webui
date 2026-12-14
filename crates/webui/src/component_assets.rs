@@ -51,13 +51,22 @@ impl ComponentAssetGraph {
         protocol
             .fragments
             .retain(|name, _| self.entry_fragments.binary_search(name).is_ok());
-        protocol
-            .components
-            .retain(|name, _| self.entry_components.binary_search(name).is_ok());
         let fragments = &protocol.fragments;
         protocol
             .style_closures
             .retain(|name, _| fragments.contains_key(name));
+        let surviving_style_tags: HashSet<String> = protocol
+            .style_closures
+            .values()
+            .flat_map(|closure| closure.component_tags.iter())
+            .filter(|tag| protocol.component_style_resource(tag).is_some())
+            .cloned()
+            .collect();
+        protocol.components.retain(|name, component| {
+            self.entry_components.binary_search(name).is_ok()
+                || (!traversal::has_template_payload(component)
+                    && surviving_style_tags.contains(name))
+        });
         let components = &protocol.components;
         for closure in protocol.style_closures.values_mut() {
             closure

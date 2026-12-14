@@ -355,8 +355,16 @@ this.settingsDialog.showModal();
   `@microsoft/webui/chunks.js` with `chunkGroups` to coalesce co-loaded route
   and lazy-pack components without crossing `<if lazy>` boundaries.
 - State remains application-owned; lazy regions never fetch it. Await
-  `$whenRendered()` only before using body DOM. Handle activation failures through
-  its rejection or the owner's `lazyerror` event; do not silently ignore them.
+  `$whenRendered()` only before using body DOM; it is a pure completion observer
+  and never retries failed regions. Handle activation failures through its
+  rejection or the owner's `lazyerror` event; reset and re-enable the condition
+  to retry transient failures. Terminal failures (HTTP `404`/`410` packs, pack
+  mismatches, missing script declarations, and native `import()` fetch/parse
+  failures) are not retried and are reported at most once per owner (and once
+  globally when uncanceled); an ordinary module evaluation error invokes the
+  loader once more on explicit reactivation (without the browser refetching or
+  re-evaluating the module) and becomes terminal without re-reporting when it
+  returns the identical cached error.
 - Where `AbortSignal.timeout` is supported, pack fetches time out after
   10 seconds. That deadline does not bound component script imports or
   stylesheet readiness; stylesheet waits have no deadline.
@@ -1140,24 +1148,33 @@ entry, opting into only the capabilities your app uses:
 Streaming and visibility coordinators remain explicit opt-ins.
 
 On top of pure-ESM capability selection, `webui app build` automatically injects
-a compiler-derived 5-bit `__WEBUI_FEATURES__` template-engine bitmask (`FOR`,
-`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`) so Rolldown
+a compiler-derived 6-bit `__WEBUI_FEATURES__` template-engine bitmask (`FOR`,
+`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`) so Rolldown
 dead-code-eliminates unused `TemplateElement` subsystems (`element/diff.ts`, raw
-HTML patching, `$wire` cloning, streaming hooks, `<if>` conditions) with zero
+HTML patching, `$wire` cloning, streaming hooks, `<if>` conditions, pre-hydration
+form preservation) with zero
 application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
 `<route>`, lazy fragments, or `--emit-component-assets`, and owning no
 `<if>`/`<for>` structural blocks) also elide their root `TemplateMeta.h` static
 HTML from initial `#webui-data` and streaming checkpoints (and completely inert
 styleless Light DOM SSR-only scriptless components omit their
 `#webui-data.templates` entry altogether) while preserving full templates in
-`protocol.bin` for partial navigation (opt out with `--keep-client-templates`
-on `webui build`/`webui serve`; `webui app build` preserves them automatically
-when source calls `createElement`).
+`protocol.bin` for partial navigation (opt out of SSR-only elision with
+`--keep-client-templates` on `webui build`/`webui serve`; `webui app build`
+preserves elided templates automatically when source calls `createElement`).
+One-shot builds (`webui build`, `webui serve`, and `webui::build()` without
+`--keep-client-templates` or a pending projection manifest) also automatically
+inline eligible pure Light-DOM scriptless leaf components into their enclosing
+templates with zero configuration, keeping the outer `<leaf-tag>`, parent
+bindings, and CSS cascade intact without `customElements.define()` upgrades
+(split `webui app build`/`webui app dev` and `prepare_build`/`prepareBuild`
+keep standalone templates).
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
-from `@microsoft/webui-framework/island-delegation.js` (~1.7 KB gzip) defers
+from `@microsoft/webui-framework/island-delegation.js` (~1.8 KB gzip) defers
 loading and hydrating each island until first interaction (with ancestor-first
-nested hydration, click replay, and optional `visible`/`idle` triggers). Custom
-Vite/Rollup/Rolldown/esbuild builds get the same 5-bit template pruning via
+nested hydration, click and coalesced `input`/`change` replay, and optional
+`visible`/`idle` triggers). Custom
+Vite/Rollup/Rolldown/esbuild builds get the same 6-bit template pruning via
 `createRuntimeDefines(prepared)` from `@microsoft/webui/build.js` (or
 `@microsoft/webui/chunks.js`).
 
