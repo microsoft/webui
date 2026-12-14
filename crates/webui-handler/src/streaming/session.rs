@@ -1033,6 +1033,7 @@ impl SessionCore {
             mpa_route_patterns: options
                 .mpa_navigation
                 .and_then(|_| protocol.mpa_route_patterns(options.entry_id)),
+            has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
             head_end_emitted: render.head_end_emitted,
             body_start_emitted: render.body_start_emitted,

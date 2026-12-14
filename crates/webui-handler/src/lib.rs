@@ -1453,6 +1453,10 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Placed at the tail of the context so hot-path field offsets stay intact.
     pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
     pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
+    /// True only when the protocol carries style-only compile-time inlined
+    /// Light-DOM leaf CSS entries (no `fragments` record), keeping the common
+    /// `body_end` / streaming checkpoint path zero-overhead.
+    pub(crate) has_style_only_inlined: bool,
 }
 
 impl WebUIProcessContext<'_, '_, '_> {
@@ -1787,6 +1791,50 @@ fn push_component_attr_name(buffer: &mut String, name: &str) {
             capitalize_next = false;
         } else {
             buffer.push(ch);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn collect_style_only_inlined_assets<'protocol>(
+    protocol: &'protocol WebUIProtocol,
+    css_strategy: webui_protocol::CssStrategy,
+    rendered_components: &HashSet<String>,
+    component_styles: &crate::route_handler::BorrowedComponentStyleDelta<'_>,
+    outputs: (
+        &mut Vec<&'protocol str>,
+        &mut Vec<&'protocol str>,
+        &mut Vec<(&'protocol str, &'protocol str)>,
+    ),
+) {
+    let (css_hrefs, style_specs, deferred_modules) = outputs;
+    for resource in component_styles.resource_names() {
+        let Some((tag, component)) = protocol.components.get_key_value(resource) else {
+            continue;
+        };
+        let tag = tag.as_str();
+        if protocol.fragments.contains_key(tag) {
+            continue;
+        }
+        match css_strategy {
+            webui_protocol::CssStrategy::Link if !component.css_href.is_empty() => {
+                let href = component.css_href.as_str();
+                if !css_hrefs.contains(&href) {
+                    css_hrefs.push(href);
+                }
+            }
+            webui_protocol::CssStrategy::Module if !component.css.is_empty() => {
+                if !style_specs.contains(&tag) {
+                    style_specs.push(tag);
+                }
+                if !rendered_components.contains(tag)
+                    && !deferred_modules.iter().any(|(n, _)| *n == tag)
+                {
+                    deferred_modules.push((tag, component.css.as_str()));
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -3579,11 +3627,15 @@ impl WebUIHandler {
                         if static_closure.component_tags.iter().any(|tag| tag == name) {
                             continue;
                         }
-                        context.component_index.get(name).copied().ok_or_else(|| {
-                            HandlerError::Invariant(format!(
+                        context
+                            .style_resource_index
+                            .get(name)
+                            .copied()
+                            .ok_or_else(|| {
+                                HandlerError::Invariant(format!(
                                 "component style resource `{name}` is missing its protocol index"
                             ))
-                        })?
+                            })?
                     }
                 };
                 let shadow_root = context.shadow_style_roots.last_mut().ok_or_else(|| {
@@ -4823,6 +4875,24 @@ impl WebUIHandler {
                         context.style_resource_index,
                         &context.style_chunk_index,
                     )?;
+                // Include CSS resources belonging to style-only compile-time
+                // inlined Light-DOM leaf components that are not in `reachable`.
+                let mut deferred_inlined_modules: Vec<(&str, &str)> = Vec::new();
+                if context.has_style_only_inlined
+                    && context.css_strategy != webui_protocol::CssStrategy::Style
+                {
+                    collect_style_only_inlined_assets(
+                        context.protocol,
+                        context.css_strategy,
+                        &context.rendered_components,
+                        &component_styles,
+                        (
+                            &mut css_hrefs,
+                            &mut style_specs,
+                            &mut deferred_inlined_modules,
+                        ),
+                    );
+                }
                 if !context.buffered_inline_style_sources.is_empty() {
                     component_styles.refer_to_inline_sources(
                         &context.buffered_inline_style_sources,
@@ -4837,6 +4907,13 @@ impl WebUIHandler {
                         context.style_resource_index,
                     )?
                 };
+                if !deferred_inlined_modules.is_empty() {
+                    for (tag, css) in deferred_inlined_modules {
+                        let importmap =
+                            crate::css_module::build_importmap_tag(tag, css, context.nonce);
+                        context.writer.write(&importmap)?;
+                    }
+                }
                 write_webui_data_block(
                     context.writer,
                     &mut context.json_scratch,
@@ -5371,6 +5448,7 @@ impl WebUIHandler {
             } else {
                 None
             },
+            has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
             head_end_emitted: false,
             body_start_emitted: false,

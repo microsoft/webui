@@ -1,0 +1,9 @@
+<template shadowrootmode="open">
+  <if condition="open" lazy="demand">
+    <section class="lazy-panel">
+      <span class="lazy-msg">{{message}}</span>
+      <input class="lazy-input" w-ref="{lazyInputEl}" value="{{message}}" />
+      <button class="lazy-btn" @click="{onLazyClick()}">Lazy</button>
+    </section>
+  </if>
+</template>

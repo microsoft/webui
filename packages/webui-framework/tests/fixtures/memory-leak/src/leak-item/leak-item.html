@@ -1,0 +1,9 @@
+<template shadowrootmode="open">
+  <div class="item-card" ?data-active="{{active}}">
+    <span class="title">{{title}}</span>
+    <button class="item-btn" w-ref="{btnEl}" @click="{onItemClick()}">Action</button>
+    <if condition="showNote">
+      <p class="item-note" w-ref="{noteEl}">{{note}}</p>
+    </if>
+  </div>
+</template>

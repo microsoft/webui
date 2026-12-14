@@ -140,6 +140,22 @@ bytes and custom-element upgrades while leaving semantic tags intact for CSS
 SSR-only tags via `document.createElement()`; `webui app build` enables this
 automatically when source scripts reference `createElement`.
 
+### Automatic inlining of pure Light-DOM scriptless leaves
+
+With zero configuration, one-shot `--plugin webui` builds (`webui build` and
+`webui serve`) automatically inline small, pure Light-DOM scriptless leaf
+components (no `.ts`/`.js` file, no Shadow root, and no `w-render`/`w-hydrate`
+policy) into their enclosing templates at build time:
+
+- Your outer `<my-leaf ...>` tag, attributes, reactive `:prop` updates from the
+  parent, and paired `.css` cascade stay identical.
+- Inlined leaves skip `customElements.define()`, eliminating per-instance
+  browser upgrades and SSR scope switches.
+- Split builds (`webui app build` / `webui app dev`) and
+  `--keep-client-templates` keep standalone templates intact (useful if you
+  imperatively call `document.createElement('my-leaf')` or register the tag
+  from a shared script).
+
 ## Project only the state hydration needs
 
 The WebUI plugin projects client state automatically:

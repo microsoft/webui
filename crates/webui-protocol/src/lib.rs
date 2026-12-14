@@ -661,6 +661,18 @@ impl WebUiProtocol {
     /// children, lazy bodies, and route activation edges, and deduplicates
     /// resources at first discovery. Activated roots install their own closures.
     pub fn populate_style_closures(&mut self, entry_fragments: &[&str]) {
+        let empty = HashMap::new();
+        self.populate_style_closures_with_inlined(entry_fragments, &empty);
+    }
+
+    /// Precompute ordered style-resource closures while incorporating
+    /// interleaved `(fragment_index, css_tag)` style dependencies from
+    /// compile-time inlined Light-DOM leaf components.
+    pub fn populate_style_closures_with_inlined(
+        &mut self,
+        entry_fragments: &[&str],
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+    ) {
         // Chunks are planned from the closures this call rebuilds, so any
         // previously planned bundle is stale the moment closures change.
         self.style_chunks.clear();
@@ -708,13 +720,17 @@ impl WebUiProtocol {
         self.style_closures = roots
             .into_iter()
             .map(|root| {
-                let closure = self.build_style_closure(&root);
+                let closure = self.build_style_closure(&root, inlined_style_deps);
                 (root, closure)
             })
             .collect();
     }
 
-    fn build_style_closure<'a>(&'a self, root: &'a str) -> ComponentStyleClosure {
+    fn build_style_closure<'a>(
+        &'a self,
+        root: &'a str,
+        inlined_style_deps: &'a HashMap<String, Vec<(usize, String)>>,
+    ) -> ComponentStyleClosure {
         let mut component_tags = Vec::new();
         let mut seen_styles = HashSet::new();
         let mut visited_fragments = HashSet::new();
@@ -737,7 +753,15 @@ impl WebUiProtocol {
                     let Some(fragment_list) = self.fragments.get(fragment_id) else {
                         continue;
                     };
-                    for fragment in fragment_list.fragments.iter().rev() {
+                    let inlined = inlined_style_deps
+                        .get(fragment_id)
+                        .map_or(&[][..], Vec::as_slice);
+                    let mut style_cursor = inlined.len();
+                    for (frag_index, fragment) in fragment_list.fragments.iter().enumerate().rev() {
+                        while style_cursor > 0 && inlined[style_cursor - 1].0 > frag_index {
+                            style_cursor -= 1;
+                            work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
+                        }
                         match fragment.fragment.as_ref() {
                             Some(web_ui_fragment::Fragment::Component(component)) => {
                                 work.push(StyleClosureOp::Component(&component.fragment_id));
@@ -755,6 +779,14 @@ impl WebUiProtocol {
                             }
                             _ => {}
                         }
+                        while style_cursor > 0 && inlined[style_cursor - 1].0 == frag_index {
+                            style_cursor -= 1;
+                            work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
+                        }
+                    }
+                    while style_cursor > 0 {
+                        style_cursor -= 1;
+                        work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
                     }
                 }
                 StyleClosureOp::Component(tag_name) => {
