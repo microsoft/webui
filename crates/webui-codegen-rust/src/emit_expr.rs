@@ -27,9 +27,12 @@ pub(crate) struct LexicalScope<'a> {
     pub(crate) loops: Vec<LexicalLoopVar>,
     /// Props struct fields of the enclosing component (empty for entries/routes).
     pub(crate) props: &'a [PropField],
-    /// When rendering a shared/recursive sub-fragment function, dynamic loop slice
+    /// When rendering a shared/recursive sub-fragment function, dynamic loop vector
     /// parameter name (e.g. `Some("dyn_loops")`), otherwise `None`.
     pub(crate) dyn_loops_param: Option<&'a str>,
+    /// When rendering a shared/recursive sub-fragment function, dynamic prop slice
+    /// parameter name (e.g. `Some("dyn_props")`), otherwise `None`.
+    pub(crate) dyn_props_param: Option<&'a str>,
 }
 
 impl<'a> LexicalScope<'a> {
@@ -84,8 +87,28 @@ pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
         );
     }
 
-    // 3. Direct root state lookup (zero loop/prop overhead).
+    // 4. Dynamic forwarded component prop scope (when dyn_props is active without dyn_loops).
+    if let Some(dyn_props) = scope.dyn_props_param {
+        return emit_dyn_prop_fallback(first, &rest, dyn_props);
+    }
+
+    // 5. Direct root state lookup (zero loop/prop overhead).
     emit_root_path_chain(first, &rest)
+}
+
+fn emit_dyn_prop_fallback(first: &str, rest: &[&str], dyn_props: &str) -> String {
+    let first_lit = rust_str_lit(first);
+    let from_root = emit_root_path_chain(first, rest);
+    if rest.is_empty() {
+        format!(
+            "match aot::lookup_dyn_prop({dyn_props}, {first_lit}) {{ aot::PropValue::Value(__v) => Some(__v), aot::PropValue::Absent => None, aot::PropValue::Unset => {from_root} }}"
+        )
+    } else {
+        let from_prop = emit_segment_chain("__v", rest);
+        format!(
+            "match aot::lookup_dyn_prop({dyn_props}, {first_lit}) {{ aot::PropValue::Value(__v) => ({from_prop}).or_else(|| {from_root}), aot::PropValue::Absent => None, aot::PropValue::Unset => {from_root} }}"
+        )
+    }
 }
 
 fn emit_dynamic_loop_path_expr(
@@ -109,6 +132,8 @@ fn emit_dynamic_loop_path_expr(
                 "match {field_access} {{ aot::PropValue::Value(__v) => ({from_prop}).or_else(|| {from_root}), aot::PropValue::Absent => None, aot::PropValue::Unset => {from_root} }}"
             )
         }
+    } else if let Some(dyn_props) = scope.dyn_props_param {
+        emit_dyn_prop_fallback(first, rest, dyn_props)
     } else {
         from_root.clone()
     };

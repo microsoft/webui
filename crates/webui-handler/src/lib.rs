@@ -1917,9 +1917,9 @@ where
 /// is smaller: hydration keys with direct map lookup for wide states, or state
 /// entries with binary-search membership for compact states. Non-object states
 /// carry nothing hydratable and serialize as an empty object.
-struct ProjectedState<'a> {
-    value: StateRef<'a>,
-    keys: KeyView<'a>,
+pub(crate) struct ProjectedState<'a> {
+    pub(crate) value: StateRef<'a>,
+    pub(crate) keys: KeyView<'a>,
 }
 
 impl Serialize for ProjectedState<'_> {
@@ -1981,8 +1981,8 @@ impl Serialize for ProjectedState<'_> {
 /// would both duplicate the markup as a JSON string and expose the host's
 /// inject channel to client code. Filtering happens during serialization so
 /// the state tree is never cloned.
-struct StateWithoutReservedKey<'a> {
-    value: StateRef<'a>,
+pub(crate) struct StateWithoutReservedKey<'a> {
+    pub(crate) value: StateRef<'a>,
 }
 
 impl Serialize for StateWithoutReservedKey<'_> {

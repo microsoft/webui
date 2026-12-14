@@ -5,7 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use webui_handler::aot_runtime::codegen;
+use webui_handler::aot_runtime::codegen::{self, RouteSegment};
+use webui_handler::aot_runtime::routes::{StaticNavigationMode, StaticProjectionMode};
 use webui_protocol::web_ui_fragment::Fragment;
 use webui_protocol::{
     condition_expr, ConditionExpr, CssStrategy, InitialStateStrategy, StateProjectionMode,
@@ -81,11 +82,12 @@ pub(crate) struct AnalyzedComponent {
     pub(crate) legacy_template: String,
     pub(crate) css_href: String,
     pub(crate) css: String,
-    pub(crate) hydration_mode: u8,
+    pub(crate) hydration_mode: StaticProjectionMode,
     pub(crate) hydration_keys: Vec<String>,
-    pub(crate) navigation_mode: u8,
+    pub(crate) navigation_mode: StaticNavigationMode,
     pub(crate) navigation_keys: Vec<String>,
     pub(crate) style_closure_units: Vec<u32>,
+    pub(crate) style_closure_component_tags: Vec<String>,
     pub(crate) has_style_closure: bool,
     pub(crate) style_closure_uses_chunks: bool,
 }
@@ -94,6 +96,7 @@ pub(crate) struct AnalyzedComponent {
 pub(crate) struct AnalyzedStyleResource {
     pub(crate) name: String,
     pub(crate) style_bit: u32,
+    pub(crate) component_bit: Option<u32>,
     pub(crate) resource: String,
     pub(crate) resource_json: String,
     pub(crate) members: Vec<String>,
@@ -106,6 +109,7 @@ pub(crate) struct AnalyzedStyleResource {
 /// Resolved style closure for one Document, ShadowRoot, or lazy entry.
 pub(crate) struct AnalyzedStyleClosure {
     pub(crate) unit_indices: Vec<usize>,
+    pub(crate) component_tags: Vec<String>,
     pub(crate) uses_chunks: bool,
     /// Pre-baked static HTML when no CSP nonce or request `$webui.assetBase` override applies.
     pub(crate) static_html: String,
@@ -129,22 +133,13 @@ pub(crate) struct StaticEntryBootstrap {
     pub(crate) style_resource_indices: Vec<usize>,
 }
 
-/// One pre-compiled route segment (matches `route_matcher::parse_template`).
-#[derive(Clone, Debug)]
-pub(crate) enum ParsedSegment {
-    Literal(String),
-    Param(String),
-    OptionalParam(String),
-    Splat(String),
-}
-
 /// Pre-compiled route tree node.
 #[derive(Clone, Debug)]
 pub(crate) struct AnalyzedRouteNode {
     pub(crate) path: String,
     pub(crate) component: String,
     pub(crate) component_idx: Option<u32>,
-    pub(crate) segments: Vec<ParsedSegment>,
+    pub(crate) segments: Vec<RouteSegment>,
     pub(crate) is_relative: bool,
     pub(crate) exact: bool,
     pub(crate) allowed_query: String,
@@ -185,8 +180,13 @@ pub(crate) fn analyze_protocol(
         codegen::style_escape_and_ineligible(protocol, &style_index);
     let style_chunk_index_borrowed = protocol.style_chunk_index();
 
-    let (style_resources, style_resource_by_name) =
-        build_style_resources(protocol, &style_index, &style_escape, &style_ineligible);
+    let (style_resources, style_resource_by_name) = build_style_resources(
+        protocol,
+        &component_index,
+        &style_index,
+        &style_escape,
+        &style_ineligible,
+    );
     let style_closures = build_style_closures(
         protocol,
         &style_chunk_index_borrowed,
@@ -323,6 +323,7 @@ pub(crate) fn analyze_protocol(
 
 fn build_style_resources(
     protocol: &WebUIProtocol,
+    component_index: &HashMap<String, u32>,
     style_index: &HashMap<String, u32>,
     style_escape: &HashSet<String>,
     style_ineligible: &[u8],
@@ -335,6 +336,7 @@ fn build_style_resources(
             continue;
         };
         let style_bit = style_index.get(tag).copied().unwrap_or(0);
+        let component_bit = component_index.get(tag).copied();
         let needs_style_escape = style_escape.contains(tag);
         let inline_source_eligible = strategy == CssStrategy::Style
             && !needs_style_escape
@@ -345,6 +347,7 @@ fn build_style_resources(
             AnalyzedStyleResource {
                 name: tag.clone(),
                 style_bit,
+                component_bit,
                 resource: res.to_owned(),
                 resource_json,
                 members: Vec::new(),
@@ -381,6 +384,7 @@ fn build_style_resources(
             AnalyzedStyleResource {
                 name: chunk.name.clone(),
                 style_bit,
+                component_bit: None,
                 resource: resource.to_owned(),
                 resource_json,
                 members: chunk.component_tags.clone(),
@@ -431,6 +435,7 @@ fn build_style_closures(
             root.clone(),
             AnalyzedStyleClosure {
                 unit_indices: units,
+                component_tags: closure.component_tags.clone(),
                 uses_chunks: !closure.style_chunks.is_empty(),
                 static_html,
             },
@@ -454,7 +459,7 @@ fn prebake_closure_html(
         };
         match strategy {
             CssStrategy::Link => {
-                let base = default_base.filter(|_| is_base_relative(&res.resource));
+                let base = default_base.filter(|_| codegen::is_base_relative(&res.resource));
                 webui_handler::append_component_style_link_to_string(
                     &mut html,
                     base,
@@ -523,9 +528,9 @@ fn build_components(
                 codegen::escape_script_safe_json(&comp.template_json)
             };
             let nav_mode = match comp.navigation_mode {
-                Some(m) => clamp_mode(m),
-                None if !comp.navigation_keys.is_empty() => 1,
-                None => 3, // Absent -> full state
+                Some(m) => clamp_nav_mode(m),
+                None if !comp.navigation_keys.is_empty() => StaticNavigationMode::Keys,
+                None => StaticNavigationMode::Absent,
             };
             (
                 false,
@@ -538,7 +543,7 @@ fn build_components(
                 comp.template.clone(),
                 comp.css_href.clone(),
                 comp.css.clone(),
-                clamp_mode(comp.hydration_mode),
+                clamp_proj_mode(comp.hydration_mode),
                 comp.hydration_keys.clone(),
                 nav_mode,
                 comp.navigation_keys.clone(),
@@ -551,10 +556,12 @@ fn build_components(
                 codegen::escape_script_safe_json(&frag.template_json)
             };
             let (hyd_mode, hyd_keys) = match owner {
-                Some(c) => (clamp_mode(c.hydration_mode), c.hydration_keys.clone()),
-                None => (2, Vec::new()),
+                Some(c) => (clamp_proj_mode(c.hydration_mode), c.hydration_keys.clone()),
+                None => (StaticProjectionMode::All, Vec::new()),
             };
-            let nav_mode = frag.state_mode.map_or(3, clamp_mode);
+            let nav_mode = frag
+                .state_mode
+                .map_or(StaticNavigationMode::Absent, clamp_nav_mode);
             (
                 true,
                 frag.entry,
@@ -583,31 +590,36 @@ fn build_components(
                 String::new(),
                 String::new(),
                 String::new(),
-                2,
+                StaticProjectionMode::All,
                 Vec::new(),
-                3,
+                StaticNavigationMode::Absent,
                 Vec::new(),
             )
         };
 
-        let (style_closure_units, has_style_closure, style_closure_uses_chunks) =
-            match style_closures.get(name) {
-                Some(closure) => (
-                    closure
-                        .unit_indices
-                        .iter()
-                        .map(|&u| {
-                            #[allow(clippy::cast_possible_truncation)]
-                            {
-                                u as u32
-                            }
-                        })
-                        .collect(),
-                    true,
-                    closure.uses_chunks,
-                ),
-                None => (Vec::new(), false, false),
-            };
+        let (
+            style_closure_units,
+            style_closure_component_tags,
+            has_style_closure,
+            style_closure_uses_chunks,
+        ) = match style_closures.get(name) {
+            Some(closure) => (
+                closure
+                    .unit_indices
+                    .iter()
+                    .map(|&u| {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            u as u32
+                        }
+                    })
+                    .collect(),
+                closure.component_tags.clone(),
+                true,
+                closure.uses_chunks,
+            ),
+            None => (Vec::new(), Vec::new(), false, false),
+        };
 
         let idx = list.len();
         by_name.insert(name.to_owned(), idx);
@@ -629,6 +641,7 @@ fn build_components(
             navigation_mode,
             navigation_keys,
             style_closure_units,
+            style_closure_component_tags,
             has_style_closure,
             style_closure_uses_chunks,
         });
@@ -637,11 +650,19 @@ fn build_components(
     (list, by_name)
 }
 
-fn clamp_mode(raw: i32) -> u8 {
+fn clamp_proj_mode(raw: i32) -> StaticProjectionMode {
     match StateProjectionMode::try_from(raw) {
-        Ok(StateProjectionMode::None) => 0,
-        Ok(StateProjectionMode::Keys) => 1,
-        _ => 2,
+        Ok(StateProjectionMode::None) => StaticProjectionMode::None,
+        Ok(StateProjectionMode::Keys) => StaticProjectionMode::Keys,
+        _ => StaticProjectionMode::All,
+    }
+}
+
+fn clamp_nav_mode(raw: i32) -> StaticNavigationMode {
+    match StateProjectionMode::try_from(raw) {
+        Ok(StateProjectionMode::None) => StaticNavigationMode::None,
+        Ok(StateProjectionMode::Keys) => StaticNavigationMode::Keys,
+        _ => StaticNavigationMode::All,
     }
 }
 
@@ -679,7 +700,7 @@ fn encode_hydration_reads_subset(protocol: &WebUIProtocol) -> Result<Vec<u8>> {
             },
         );
     }
-    let bytes = subset.to_protobuf()?;
+    let bytes = subset.to_protobuf_deterministic()?;
     // Validate the compact subset at codegen time so a schema/owner mismatch
     // can never defer into a runtime decode error in generated code.
     let _ = WebUIProtocol::from_protobuf(&bytes)?;
@@ -805,13 +826,9 @@ fn analyze_fragment_graph(
         }
     }
 
-    // Entry targets: every top-level non-subfragment (plus every component target).
-    let mut entry_targets = Vec::new();
-    for id in fragment_ids {
-        if !subfragment_in_degree.contains_key(id) || component_targets.contains(id) {
-            entry_targets.push(id.clone());
-        }
-    }
+    // Entry targets: every protocol fragment (matching runtime `WebUIHandler::render`,
+    // which accepts any existing fragment ID including ordinary subfragments).
+    let entry_targets = fragment_ids.to_vec();
 
     Ok(FragmentGraph {
         component_targets,
@@ -1074,7 +1091,7 @@ fn analyze_route_node_iterative(
                     component_idx: component_by_name
                         .get(&route.fragment_id)
                         .and_then(|&i| u32::try_from(i).ok()),
-                    segments: parse_route_segments(&route.path),
+                    segments: codegen::parse_route_segments(&route.path),
                     is_relative,
                     exact: route.exact,
                     allowed_query: route.allowed_query.clone(),
@@ -1116,29 +1133,6 @@ fn analyze_route_node_iterative(
         streaming_style_source: false,
         children: Vec::new(),
     })
-}
-
-fn parse_route_segments(template: &str) -> Vec<ParsedSegment> {
-    let mut segments = Vec::new();
-    let trimmed = template.strip_prefix("./").unwrap_or(template);
-    for part in trimmed.split('/') {
-        if part.is_empty() {
-            continue;
-        }
-        if let Some(rest) = part.strip_prefix('*') {
-            let name = if rest.is_empty() { "rest" } else { rest };
-            segments.push(ParsedSegment::Splat(name.to_owned()));
-        } else if let Some(rest) = part.strip_prefix(':') {
-            if let Some(name) = rest.strip_suffix('?') {
-                segments.push(ParsedSegment::OptionalParam(name.to_owned()));
-            } else {
-                segments.push(ParsedSegment::Param(rest.to_owned()));
-            }
-        } else {
-            segments.push(ParsedSegment::Literal(part.to_owned()));
-        }
-    }
-    segments
 }
 
 fn build_static_entry_bootstrap(
@@ -1320,12 +1314,11 @@ fn build_static_entry_bootstrap(
                 continue;
             };
             if !closure.uses_chunks
-                && !closure.unit_indices.is_empty()
-                && closure.unit_indices.iter().all(|&u| {
-                    style_resources
-                        .get(u)
-                        .is_some_and(|r| covered.contains(r.name.as_str()))
-                })
+                && !closure.component_tags.is_empty()
+                && closure
+                    .component_tags
+                    .iter()
+                    .all(|tag| covered.contains(tag.as_str()))
             {
                 continue;
             }
@@ -1591,13 +1584,6 @@ pub(crate) fn script_safe_json_string(value: &str) -> String {
     codegen::escape_script_safe_json(&raw)
 }
 
-pub(crate) fn is_base_relative(href: &str) -> bool {
-    !href.starts_with('/')
-        && href
-            .find([':', '/'])
-            .is_none_or(|end| href.as_bytes()[end] == b'/')
-}
-
 /// Sanitize an arbitrary fragment or prop name into a valid, unique Rust identifier.
 pub(crate) fn make_unique_rust_ident(
     prefix: &str,
@@ -1643,6 +1629,31 @@ pub(crate) fn rust_str_lit(s: &str) -> String {
                 let _ = write!(&mut out, "\\u{{{:x}}}", c as u32);
             }
             c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Format raw bytes as a single Rust byte-string literal (`b"..."`) so `rustc`
+/// parses one token instead of one decimal expression per byte.
+pub(crate) fn rust_byte_str_lit(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2 + 3);
+    out.push_str("b\"");
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(char::from(b)),
+            _ => {
+                out.push_str("\\x");
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 0x0f)]));
+            }
         }
     }
     out.push('"');

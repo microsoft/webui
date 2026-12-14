@@ -22,7 +22,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-microsoft-webui-parser = { path = "../webui-parser", version = "3.5.1" }
 tempfile = { workspace = true }
 
 [lints]

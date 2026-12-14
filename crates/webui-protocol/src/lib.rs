@@ -1204,6 +1204,54 @@ impl WebUiProtocol {
         Ok(buf)
     }
 
+    /// Serialize protocol to deterministic protobuf binary format with all map
+    /// entries emitted in ascending key order.
+    pub fn to_protobuf_deterministic(&self) -> Result<Vec<u8>> {
+        let Self {
+            fragments,
+            tokens,
+            components,
+            css_strategy,
+            initial_state_strategy,
+            module_preloads,
+            component_render_css,
+            style_closures,
+            style_chunks,
+            component_asset_style_preloads,
+            build_id,
+            client_fragments,
+            asset_base,
+            hydration_reads,
+        } = self;
+
+        let mut buf = Vec::with_capacity(self.encoded_len());
+        encode_sorted_message_map(1, fragments, &mut buf);
+        prost::encoding::string::encode_repeated(2, tokens, &mut buf);
+        encode_sorted_message_map(3, components, &mut buf);
+        if *css_strategy != 0 {
+            prost::encoding::int32::encode(4, css_strategy, &mut buf);
+        }
+        if *initial_state_strategy != 0 {
+            prost::encoding::int32::encode(6, initial_state_strategy, &mut buf);
+        }
+        prost::encoding::string::encode_repeated(7, module_preloads, &mut buf);
+        if !component_render_css.is_empty() {
+            prost::encoding::string::encode(9, component_render_css, &mut buf);
+        }
+        encode_sorted_message_map(10, style_closures, &mut buf);
+        prost::encoding::message::encode_repeated(11, style_chunks, &mut buf);
+        prost::encoding::message::encode_repeated(12, component_asset_style_preloads, &mut buf);
+        if !build_id.is_empty() {
+            prost::encoding::string::encode(13, build_id, &mut buf);
+        }
+        encode_sorted_message_map(14, client_fragments, &mut buf);
+        if !asset_base.is_empty() {
+            prost::encoding::string::encode(15, asset_base, &mut buf);
+        }
+        encode_sorted_message_map(16, hydration_reads, &mut buf);
+        Ok(buf)
+    }
+
     /// Deserialize protocol from protobuf binary bytes with validation.
     pub fn from_protobuf(bytes: &[u8]) -> Result<Self> {
         let protocol = Self::decode(bytes)
@@ -1222,6 +1270,29 @@ impl WebUiProtocol {
         let bytes = self.to_protobuf()?;
         std::fs::write(path, bytes)?;
         Ok(())
+    }
+}
+
+fn encode_sorted_message_map<V: Message>(tag: u32, map: &HashMap<String, V>, buf: &mut Vec<u8>) {
+    if map.is_empty() {
+        return;
+    }
+    let mut entries: Vec<(&String, &V)> = map.iter().collect();
+    entries.sort_unstable_by_key(|(a, _)| *a);
+    for (key, value) in entries {
+        let key_len = if key.is_empty() {
+            0
+        } else {
+            prost::encoding::string::encoded_len(1, key)
+        };
+        let val_len = prost::encoding::message::encoded_len(2, value);
+        let entry_len = key_len + val_len;
+        prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, buf);
+        prost::encoding::encode_varint(entry_len as u64, buf);
+        if !key.is_empty() {
+            prost::encoding::string::encode(1, key, buf);
+        }
+        prost::encoding::message::encode(2, value, buf);
     }
 }
 
@@ -2619,5 +2690,43 @@ mod tests {
         let json = protocol.to_json_pretty().expect("json encode failed");
         let decoded_json: WebUIProtocol = serde_json::from_str(&json).expect("json decode failed");
         assert_eq!(protocol, decoded_json);
+    }
+
+    #[test]
+    fn test_to_protobuf_deterministic_roundtrip() {
+        let mut protocol = WebUIProtocol::new(HashMap::from([
+            (
+                "z.html".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("<p>z</p>")],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "a.html".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("<p>a</p>")],
+                    contains_boundary: false,
+                },
+            ),
+        ]));
+        protocol
+            .components
+            .insert("x-b".to_string(), ComponentData::default());
+        protocol
+            .components
+            .insert("x-a".to_string(), ComponentData::default());
+        protocol.build_id = "det-test".to_string();
+
+        let bytes_first = protocol
+            .to_protobuf_deterministic()
+            .expect("deterministic encode failed");
+        let bytes_second = protocol
+            .to_protobuf_deterministic()
+            .expect("deterministic encode failed");
+        assert_eq!(bytes_first, bytes_second);
+
+        let decoded = WebUIProtocol::from_protobuf(&bytes_first).expect("decode failed");
+        assert_eq!(protocol, decoded);
     }
 }

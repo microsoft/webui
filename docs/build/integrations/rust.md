@@ -621,7 +621,11 @@ navigation from any `StateSource`, call
 `webui_aot::render_partial(state, "index.html", path, inventory_hex)` and
 `webui_aot::matches_route("index.html", path)`. When a protocol declares
 `<boundary>` regions (or `.with_streaming(true)` is configured), the generated
-module also exposes `render_streaming` and `stream_response`.
+module also exposes `render_streaming` and `stream_response`; note that these
+streaming entrypoints decode an embedded copy of the protocol and delegate to
+the runtime `WebUIHandler` (and `render_streaming` materializes non-JSON
+`StateSource` values into an owned `Value`), so streaming calls retain runtime
+handler costs rather than the monomorphic buffered AOT fast path.
 
 ## API Reference
 
@@ -768,17 +772,6 @@ component.
 | `Protocol::prepare_partial(state, entry_id, request_path, inventory_hex)` | Prepare the same projected response for direct serialization; inspect `is_match()` before sending |
 | `Protocol::render_partial_json(state_json, entry_id, request_path, inventory_hex)` | Validate and project serialized state without materializing a duplicate state tree |
 
-### Host-driven streaming
-
-| API | Description |
-|---|---|
-| `WebUIHandler::stream_response(protocol, options, writer)` | Create one progressive response session |
-| `StreamingResponse::start(state)` | Borrow or move state, then render and flush through the first runtime occurrence or terminal |
-| `StreamingResponse::resume(instance_id, state, mode)` | Borrow or move a state overlay, then flush only the pending occurrence |
-| `StreamingResponse::resume_current(instance_id, mode)` | Commit with retained state and preserve the checkpoint pause |
-| `StreamingResponse::advance()` | Render following parent bytes through the next occurrence or terminal |
-| `StreamingResponse::update(instance_id, patch)` | Send projected object state to a committed updatable occurrence |
-
 ### AOT Rust codegen (`microsoft-webui-codegen-rust`)
 
 | API | Description |
@@ -792,6 +785,17 @@ component.
 | `compile_protocol_file(protocol_path, out_file_name)` | Convenience `build.rs` helper using default WebUI settings |
 | Generated `render` / `render_to_writer` / `render_to_bytes` / `render_into_bytes` / `render_to_string` / `render_into_string` | Monomorphic render entrypoints accepting any `StateSource` and `RenderOptions` |
 | Generated `render_partial` / `matches_route` / `tokens` / `build_id` | Partial-navigation JSON rendering, route matching, and build metadata accessors |
+
+### Host-driven streaming
+
+| API | Description |
+|---|---|
+| `WebUIHandler::stream_response(protocol, options, writer)` | Create one progressive response session |
+| `StreamingResponse::start(state)` | Borrow or move state, then render and flush through the first runtime occurrence or terminal |
+| `StreamingResponse::resume(instance_id, state, mode)` | Borrow or move a state overlay, then flush only the pending occurrence |
+| `StreamingResponse::resume_current(instance_id, mode)` | Commit with retained state and preserve the checkpoint pause |
+| `StreamingResponse::advance()` | Render following parent bytes through the next occurrence or terminal |
+| `StreamingResponse::update(instance_id, patch)` | Send projected object state to a committed updatable occurrence |
 | `StreamingResponse::is_done()` | Report whether terminal and writer end completed |
 
 `StreamingResponse` borrows the writer for the response's lifetime and avoids

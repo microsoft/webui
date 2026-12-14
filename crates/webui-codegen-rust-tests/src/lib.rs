@@ -119,6 +119,46 @@ pub const PARTIAL_LAZY_PRUNING_PROTO: &[u8] = include_bytes!(concat!(
     "/partial_lazy_pruning.protocol.bin"
 ));
 
+pub mod shared_repeat_props {
+    include!(concat!(env!("OUT_DIR"), "/shared_repeat_props_aot.rs"));
+}
+pub const SHARED_REPEAT_PROPS_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shared_repeat_props.protocol.bin"
+));
+
+pub mod route_free_outlet {
+    include!(concat!(env!("OUT_DIR"), "/route_free_outlet_aot.rs"));
+}
+pub const ROUTE_FREE_OUTLET_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/route_free_outlet.protocol.bin"));
+
+pub mod lazy_link_shadow {
+    include!(concat!(env!("OUT_DIR"), "/lazy_link_shadow_aot.rs"));
+}
+pub const LAZY_LINK_SHADOW_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/lazy_link_shadow.protocol.bin"));
+
+pub mod routed_lazy_deps {
+    include!(concat!(env!("OUT_DIR"), "/routed_lazy_deps_aot.rs"));
+}
+pub const ROUTED_LAZY_DEPS_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/routed_lazy_deps.protocol.bin"));
+
+pub mod routed_bundled_chunks {
+    include!(concat!(env!("OUT_DIR"), "/routed_bundled_chunks_aot.rs"));
+}
+pub const ROUTED_BUNDLED_CHUNKS_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/routed_bundled_chunks.protocol.bin"
+));
+
+pub mod plain_subfrags {
+    include!(concat!(env!("OUT_DIR"), "/plain_subfrags_aot.rs"));
+}
+pub const PLAIN_SUBFRAGS_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/plain_subfrags.protocol.bin"));
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]

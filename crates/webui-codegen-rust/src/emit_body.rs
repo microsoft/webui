@@ -123,7 +123,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                 fragments: &'p [WebUIFragment],
                 index: usize,
                 indent: usize,
-                scope: LexicalScope<'p>,
+                scope: Box<LexicalScope<'p>>,
                 attr_groups: HashMap<usize, CallsiteAttrGroup>,
                 active_group: Option<(String, usize, bool)>,
                 route_group_var: Option<String>,
@@ -156,7 +156,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             fragments: &root_list.fragments,
             index: start_index,
             indent: initial_indent,
-            scope: initial_scope,
+            scope: Box::new(initial_scope),
             attr_groups: root_groups,
             active_group: None,
             route_group_var: root_route_var,
@@ -401,7 +401,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         fragments: child.fragments,
                                         index: 0,
                                         indent: child_indent,
-                                        scope: child.scope,
+                                        scope: Box::new(child.scope),
                                         attr_groups: child_groups,
                                         active_group: None,
                                         route_group_var: child_route_var,
@@ -425,7 +425,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                     route_emitted_idx += 1;
                                 }
                             }
-                            Some(Fragment::Outlet(outlet)) => {
+                            Some(Fragment::Outlet(outlet)) if self.analyzed.has_routes => {
                                 self.flush_lit(&ind);
                                 let _ = writeln!(
                                     self.out,
@@ -433,7 +433,10 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                     outlet.streaming_style_source
                                 );
                             }
-                            Some(Fragment::Plugin(_)) | Some(Fragment::Boundary(_)) | None => {}
+                            Some(Fragment::Outlet(_))
+                            | Some(Fragment::Plugin(_))
+                            | Some(Fragment::Boundary(_))
+                            | None => {}
                         }
                     }
 
@@ -936,7 +939,10 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
 
         if !route.content_fragment_id.is_empty() {
             if let Some(&cslot) = self.analyzed.fragment_slots.get(&route.content_fragment_id) {
-                let _ = writeln!(self.out, "{inner}render_sub_{cslot}(out, ctx, &[])?;");
+                let _ = writeln!(
+                    self.out,
+                    "{inner}render_sub_{cslot}(out, ctx, &[], &mut Vec::new())?;"
+                );
             }
         }
 
@@ -1002,39 +1008,66 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
     }
 }
 
+pub(crate) fn dyn_props_arg_expr(scope: &LexicalScope<'_>) -> String {
+    if let Some(dp) = scope.dyn_props_param {
+        return dp.to_owned();
+    }
+    if scope.props.is_empty() {
+        return "&[]".to_owned();
+    }
+    let pairs: Vec<String> = scope
+        .props
+        .iter()
+        .map(|p| format!("({}, props.{})", rust_str_lit(&p.prop_name), p.rust_ident))
+        .collect();
+    format!("&[{}]", pairs.join(", "))
+}
+
 fn emit_shared_subfragment_call(
     out: &mut String,
     indent: &str,
     slot: usize,
     scope: &LexicalScope<'_>,
 ) {
+    let dp_expr = dyn_props_arg_expr(scope);
     if let Some(dyn_param) = scope.dyn_loops_param {
         if scope.loops.is_empty() {
-            let _ = writeln!(out, "{indent}render_sub_{slot}(out, ctx, {dyn_param})?;");
+            let _ = writeln!(
+                out,
+                "{indent}render_sub_{slot}(out, ctx, {dp_expr}, {dyn_param})?;"
+            );
         } else {
-            let _ = writeln!(out, "{indent}let mut __dl = {dyn_param}.to_vec();");
+            let _ = writeln!(out, "{indent}let __dl_saved = {dyn_param}.len();");
             for lv in &scope.loops {
                 let _ = writeln!(
                     out,
-                    "{indent}__dl.push(({}, {}));",
+                    "{indent}{dyn_param}.push(({}, {}));",
                     rust_str_lit(&lv.item_name),
                     lv.ref_ident
                 );
             }
-            let _ = writeln!(out, "{indent}render_sub_{slot}(out, ctx, &__dl)?;");
+            let _ = writeln!(
+                out,
+                "{indent}let __dl_res = render_sub_{slot}(out, ctx, {dp_expr}, {dyn_param});"
+            );
+            let _ = writeln!(out, "{indent}{dyn_param}.truncate(__dl_saved);");
+            let _ = writeln!(out, "{indent}__dl_res?;");
         }
     } else if scope.loops.is_empty() {
-        let _ = writeln!(out, "{indent}render_sub_{slot}(out, ctx, &[])?;");
+        let _ = writeln!(
+            out,
+            "{indent}render_sub_{slot}(out, ctx, {dp_expr}, &mut Vec::new())?;"
+        );
     } else {
         let pairs: Vec<String> = scope
             .loops
             .iter()
             .map(|lv| format!("({}, {})", rust_str_lit(&lv.item_name), lv.ref_ident))
             .collect();
+        let _ = writeln!(out, "{indent}let mut __dl = vec![{}];", pairs.join(", "));
         let _ = writeln!(
             out,
-            "{indent}render_sub_{slot}(out, ctx, &[{}])?;",
-            pairs.join(", ")
+            "{indent}render_sub_{slot}(out, ctx, {dp_expr}, &mut __dl)?;"
         );
     }
 }

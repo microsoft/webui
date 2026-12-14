@@ -32,10 +32,25 @@ impl<'a> ReadSelection<'a> {
         state: StateRef<'_>,
         whole: KeyView<'_>,
     ) -> Result<()> {
-        let Some(source) = state.as_object() else {
+        if state.as_object().is_none() {
             return writer.write("{}");
-        };
+        }
+        self.write_json(scratch, state, whole)?;
+        let json = std::str::from_utf8(scratch).map_err(json_utf8_error)?;
+        write_script_safe_json_str(writer, json)
+    }
+
+    pub(crate) fn write_json(
+        &self,
+        scratch: &mut Vec<u8>,
+        state: StateRef<'_>,
+        whole: KeyView<'_>,
+    ) -> Result<()> {
         scratch.clear();
+        let Some(source) = state.as_object() else {
+            scratch.extend_from_slice(b"{}");
+            return Ok(());
+        };
         let mut walk = Walk {
             output: scratch,
             active_lazy: self.active_lazy.as_ref(),
@@ -74,8 +89,7 @@ impl<'a> ReadSelection<'a> {
             }
         }
         walk.output.push(b'}');
-        let json = std::str::from_utf8(scratch).map_err(json_utf8_error)?;
-        write_script_safe_json_str(writer, json)
+        Ok(())
     }
 }
 

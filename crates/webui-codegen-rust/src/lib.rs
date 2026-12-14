@@ -177,7 +177,7 @@ impl Codegen {
         let embedded_bytes = if include_streaming {
             match &self.protocol_bytes {
                 Some(bytes) => Some(bytes.clone()),
-                None => Some(self.protocol.to_protobuf()?),
+                None => Some(self.protocol.to_protobuf_deterministic()?),
             }
         } else {
             None
@@ -440,5 +440,94 @@ mod tests {
             ),
             "expected UnsupportedFeature for virtualized <for>, got {err:?}"
         );
+    }
+
+    #[test]
+    fn generates_deterministic_output_with_byte_string_literals() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::for_loop("a", "listA", "shared-a"),
+                    WebUIFragment::for_loop("a", "listA2", "shared-a"),
+                    WebUIFragment::for_loop("b", "listB", "shared-b"),
+                    WebUIFragment::for_loop("b", "listB2", "shared-b"),
+                    WebUIFragment::route("/x", "x-zeta"),
+                    WebUIFragment::route("/y", "x-alpha"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "shared-a".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<span>a</span>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "shared-b".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<span>b</span>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-zeta".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>z</div>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-alpha".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>a</div>")],
+                contains_boundary: false,
+            },
+        );
+
+        let mut protocol = WebUIProtocol::new(fragments);
+        for tag in ["x-zeta", "x-alpha", "x-mid"] {
+            protocol.components.insert(
+                tag.to_owned(),
+                webui_protocol::ComponentData {
+                    work_policy: webui_protocol::ComponentWorkPolicy::Interaction as i32,
+                    ..webui_protocol::ComponentData::default()
+                },
+            );
+            protocol.hydration_reads.insert(
+                tag.to_owned(),
+                webui_protocol::HydrationReadPlan {
+                    nodes: vec![webui_protocol::HydrationReadNode {
+                        reads_event: true,
+                        ..webui_protocol::HydrationReadNode::default()
+                    }],
+                    roots: vec![webui_protocol::HydrationReadRoot {
+                        key: "k".to_owned(),
+                        node: 0,
+                        reaches_event: true,
+                    }],
+                    has_lazy_edges: false,
+                },
+            );
+        }
+
+        let first = Codegen::from_protocol(protocol.clone())
+            .with_streaming(true)
+            .generate_string()?;
+        let second = Codegen::from_protocol(protocol)
+            .with_streaming(true)
+            .generate_string()?;
+
+        assert_eq!(first, second);
+        // Embedded protobuf blobs must use compact byte-string literals (`b"..."`),
+        // not per-byte decimal array expressions (`&[...]`).
+        assert!(first.contains("static STREAMING_PROTOCOL_BYTES: &[u8] = b\""));
+        assert!(first.contains("static HYDRATION_READS_BYTES: &[u8] = b\""));
+        // Interaction matcher tags must be emitted in sorted order.
+        assert!(first.contains("\"x-alpha\" | \"x-mid\" | \"x-zeta\""));
+        Ok(())
     }
 }

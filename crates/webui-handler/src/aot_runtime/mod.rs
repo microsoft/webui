@@ -10,8 +10,6 @@
 pub mod codegen;
 pub mod routes;
 
-use std::fmt::Write as _;
-
 use serde::Serialize;
 
 pub use crate::{
@@ -781,11 +779,79 @@ pub fn lazy_selection_limit() -> HandlerError {
     crate::lazy::selection_limit()
 }
 
-/// Helper to format a tiny diagnostic string without pulling `std::fmt` into generated files.
+/// Construct an invariant [`HandlerError`] from a static or borrowed diagnostic message.
 #[cold]
 #[inline(never)]
 pub fn invariant_error(message: &str) -> HandlerError {
-    let mut s = String::with_capacity(message.len());
-    let _ = write!(&mut s, "{message}");
-    HandlerError::Invariant(s)
+    HandlerError::Invariant(message.to_owned())
+}
+
+/// Look up an enclosing component prop in a dynamically forwarded prop slice
+/// (preserving [`PropValue::Absent`] global-shadowing semantics).
+#[inline]
+#[must_use]
+pub fn lookup_dyn_prop<'a>(props: &[(&str, PropValue<'a>)], name: &str) -> PropValue<'a> {
+    for &(k, v) in props {
+        if k == name {
+            return v;
+        }
+    }
+    PropValue::Unset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route_handler::{encode_inventory, set_component};
+
+    fn render_hex_via_aot(bits: &[u64]) -> String {
+        let mut out = String::new();
+        let mut sink = StringSink(&mut out);
+        write_inventory_hex(&mut sink, bits).expect("write_inventory_hex failed");
+        out
+    }
+
+    fn canonical_hex_for_indices(indices: &[u32]) -> (Vec<u64>, String) {
+        let max_word = indices
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |b| (b as usize) / 64 + 1);
+        let mut words = vec![0u64; max_word];
+        let mut bytes = Vec::new();
+        for &bit in indices {
+            words[(bit as usize) / 64] |= 1u64 << (bit % 64);
+            set_component(&mut bytes, bit);
+        }
+        (words, encode_inventory(&bytes))
+    }
+
+    #[test]
+    fn write_inventory_hex_matches_canonical_encoding() {
+        // Empty slice & all-zero trailing words
+        assert_eq!(render_hex_via_aot(&[]), "");
+        assert_eq!(render_hex_via_aot(&[0, 0, 0]), "");
+
+        // Single bit, multi-word, trailing zero words
+        for case in [
+            vec![0u32],
+            vec![7],
+            vec![8],
+            vec![0, 5, 63],
+            vec![0, 64, 127, 130],
+            // >32 bytes (>256 bits) to exercise the 64-byte stack-buffer flush path
+            vec![0, 19, 128, 255, 256, 300, 511, 520],
+        ] {
+            let (mut words, expected) = canonical_hex_for_indices(&case);
+            assert_eq!(render_hex_via_aot(&words), expected, "case={case:?}");
+            // Appending trailing zero words must not emit trailing "00" bytes.
+            words.push(0);
+            words.push(0);
+            assert_eq!(
+                render_hex_via_aot(&words),
+                expected,
+                "trailing-zero words case={case:?}"
+            );
+        }
+    }
 }

@@ -60,13 +60,21 @@ fn compile_fixture(
         css: spec.css,
         dom: spec.dom,
         css_bundle: spec.css_bundle,
-        plugin: Some(Plugin::WebUI),
+        plugin: (spec.plugin == CodegenPlugin::WebUI).then_some(Plugin::WebUI),
         asset_base: (!spec.asset_base.is_empty()).then(|| spec.asset_base.to_owned()),
         ..BuildOptions::default()
     })?;
 
+    let proto_bytes = if spec.name == "plain_subfrags" {
+        let mut proto = result.protocol;
+        proto.style_closures.clear();
+        proto.to_protobuf_deterministic()?
+    } else {
+        result.protocol_bytes
+    };
+
     let proto_path = out_dir.join(format!("{}.protocol.bin", spec.name));
-    fs::write(&proto_path, &result.protocol_bytes)?;
+    fs::write(&proto_path, &proto_bytes)?;
 
     Codegen::from_protocol_file(&proto_path)?
         .with_plugin(spec.plugin)
@@ -872,6 +880,242 @@ OuterHost.define('outer-host');"#,
                     r#"<template><span class="leaf-badge">{{leafLabel}}</span></template>"#,
                 ),
             ],
+        },
+        // 17. Reused/recursive named repeat over forwarded `:items` prop with owning component props + shadowed-absent prop + lazy gate
+        FixtureSpec {
+            name: "shared_repeat_props",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Shared Repeat Props</title></head>
+<body>
+  <prop-tree :items="{{treeData}}" label="{{hostLabel}}" shadowed="{{missingHost}}"></prop-tree>
+  <prop-tree :items="{{treeData}}" label="{{altLabel}}"></prop-tree>
+</body>
+</html>"#,
+                ),
+                (
+                    "prop-tree/prop-tree.html",
+                    r#"<template><div class="tree">
+  <for id="prop-nodes" each="node in items">
+    <div class="node" data-label="{{label}}" data-shadow="{{shadowed}}">
+      <span>{{node.name}}</span>
+      <if condition="showExtra" lazy><prop-lazy></prop-lazy></if>
+      <if condition="node.children">
+        <for id="prop-nodes" each="node in node.children" />
+      </if>
+    </div>
+  </for>
+</div></template>"#,
+                ),
+                (
+                    "prop-lazy/prop-lazy.html",
+                    r#"<template><em class="prop-lazy">{{lazyNote}}</em></template>"#,
+                ),
+            ],
+        },
+        // 18. Route-free template containing `<outlet />` (must compile and render empty)
+        FixtureSpec {
+            name: "route_free_outlet",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[(
+                "index.html",
+                r#"<!DOCTYPE html>
+<html>
+<head><title>Route Free Outlet</title></head>
+<body><main><outlet /></main></body>
+</html>"#,
+            )],
+        },
+        // 19. Route-free Link + Shadow lazy preloads AND source-ordered `<if>`-wrapped vs direct edges
+        FixtureSpec {
+            name: "lazy_link_shadow",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "/cdn/",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Lazy Link Shadow</title></head>
+<body>
+  <if condition="showFirst"><ord-a></ord-a></if>
+  <ord-b></ord-b>
+  <if condition="showLazy" lazy><lazy-shadow></lazy-shadow></if>
+</body>
+</html>"#,
+                ),
+                (
+                    "ord-a/ord-a.html",
+                    r#"<template shadowrootmode="open"><div class="a">A</div></template>"#,
+                ),
+                ("ord-a/ord-a.css", r#".a { color: red; }"#),
+                (
+                    "ord-b/ord-b.html",
+                    r#"<template shadowrootmode="open"><div class="b">B</div></template>"#,
+                ),
+                ("ord-b/ord-b.css", r#".b { color: blue; }"#),
+                (
+                    "lazy-shadow/lazy-shadow.html",
+                    r#"<template shadowrootmode="open"><div class="lz">{{lazyText}}</div></template>"#,
+                ),
+                ("lazy-shadow/lazy-shadow.css", r#".lz { color: green; }"#),
+            ],
+        },
+        // 20. Routed Link + Shadow lazy preloads, nested child-route declaring `<route>`, and client_fragments dependencies
+        FixtureSpec {
+            name: "routed_lazy_deps",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Routed Lazy Deps</title></head>
+<body>
+  <route path="/a" component="a-shell">
+    <route path="./b" component="b-panel"></route>
+  </route>
+  <route path="/deps" component="deps-host" exact></route>
+</body>
+</html>"#,
+                ),
+                (
+                    "a-shell/a-shell.html",
+                    r#"<template shadowrootmode="open"><div class="a-shell"><outlet /></div></template>"#,
+                ),
+                ("a-shell/a-shell.css", r#".a-shell { padding: 4px; }"#),
+                (
+                    "b-panel/b-panel.html",
+                    r#"<template shadowrootmode="open"><section class="b-panel"><route path="./c" component="c-leaf" exact></route></section></template>"#,
+                ),
+                ("b-panel/b-panel.css", r#".b-panel { margin: 4px; }"#),
+                (
+                    "c-leaf/c-leaf.html",
+                    r#"<template shadowrootmode="open"><article class="c-leaf"><if condition="showLeafLazy" lazy><leaf-lazy-s></leaf-lazy-s></if></article></template>"#,
+                ),
+                (
+                    "c-leaf/c-leaf.css",
+                    r#".c-leaf { border: 1px solid #ccc; }"#,
+                ),
+                (
+                    "leaf-lazy-s/leaf-lazy-s.html",
+                    r#"<template shadowrootmode="open"><span class="lls">{{leafMsg}}</span></template>"#,
+                ),
+                (
+                    "leaf-lazy-s/leaf-lazy-s.css",
+                    r#".lls { font-weight: 700; }"#,
+                ),
+                (
+                    "deps-host/deps-host.html",
+                    r#"<template shadowrootmode="open">
+  <if condition="openOne" lazy>
+    <ul class="one"><for id="shared-cf-rows" each="r in rowsOne"><li>{{r.label}}</li></for></ul>
+  </if>
+  <if condition="openTwo" lazy>
+    <ul class="two"><for id="shared-cf-rows" each="r in rowsTwo" /></ul>
+  </if>
+</template>"#,
+                ),
+                (
+                    "deps-host/deps-host.ts",
+                    r#"import { WebUIElement, observable } from '@microsoft/webui-framework';
+export class DepsHost extends WebUIElement {
+  @observable openOne = false;
+  @observable openTwo = false;
+}
+DepsHost.define('deps-host');"#,
+                ),
+            ],
+        },
+        // 21. Routed bundled CSS chunks verifying covered-component closure pruning in dynamic SSR and partials
+        FixtureSpec {
+            name: "routed_bundled_chunks",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            css_bundle: true,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Routed Bundled Chunks</title></head>
+<body>
+  <chk-a></chk-a>
+  <chk-b></chk-b>
+  <route path="/view" component="chk-view" exact></route>
+</body>
+</html>"#,
+                ),
+                (
+                    "chk-a/chk-a.html",
+                    r#"<template><div class="ca">A</div></template>"#,
+                ),
+                ("chk-a/chk-a.css", r#".ca { color: #111; }"#),
+                (
+                    "chk-b/chk-b.html",
+                    r#"<template><div class="cb">B</div></template>"#,
+                ),
+                ("chk-b/chk-b.css", r#".cb { color: #222; }"#),
+                (
+                    "chk-view/chk-view.html",
+                    r#"<template><section class="cv"><chk-a></chk-a><chk-c></chk-c></section></template>"#,
+                ),
+                ("chk-view/chk-view.css", r#".cv { color: #333; }"#),
+                (
+                    "chk-c/chk-c.html",
+                    r#"<template><div class="cc">C</div></template>"#,
+                ),
+                ("chk-c/chk-c.css", r#".cc { color: #444; }"#),
+            ],
+        },
+        // 22. Plain protocol (empty style_closures) for direct subfragment entry rendering (`if`, `for`, attr template)
+        FixtureSpec {
+            name: "plain_subfrags",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::None,
+            also_plain: false,
+            files: &[(
+                "index.html",
+                r#"<!DOCTYPE html>
+<html>
+<head><title>Plain Subfrags</title></head>
+<body>
+  <div class="box-{{kind}}">
+    <if condition="show"><p>Shown: {{msg}}</p></if>
+    <ul><for each="it in items"><li>{{it.name}}</li></for></ul>
+  </div>
+</body>
+</html>"#,
+            )],
         },
     ]
 }

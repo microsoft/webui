@@ -5,6 +5,7 @@
 //! and `render_partial` helpers for AOT generated Rust modules.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
@@ -14,7 +15,10 @@ use crate::route_handler::{
     set_component,
 };
 use crate::route_matcher::{compute_route_base, split_request_path, validate_param};
-use crate::{HandlerError, ResponseWriter, Result, StateRef, STATE_INJECT_KEY};
+use crate::{
+    HandlerError, KeyView, ProjectedState, ResponseWriter, Result, StateRef,
+    StateWithoutReservedKey, STATE_INJECT_KEY,
+};
 
 /// One pre-parsed segment of a static route path template.
 #[derive(Clone, Copy, Debug)]
@@ -252,11 +256,56 @@ pub fn write_chain_json<W: ResponseWriter + ?Sized>(
 
 // ── Static Style & Component Metadata for Dynamic Routes / Partials ────
 
+/// Build-time CSS delivery strategy stored in static AOT metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StaticCssStrategy {
+    Link,
+    Style,
+    Module,
+}
+
+impl StaticCssStrategy {
+    #[inline]
+    const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Style => "style",
+            Self::Module => "module",
+        }
+    }
+}
+
+/// Build-time initial SSR state projection strategy stored in static AOT metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StaticInitialStateStrategy {
+    Full,
+    Components,
+}
+
+/// Component initial-hydration state projection mode stored in static AOT metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StaticProjectionMode {
+    None,
+    Keys,
+    All,
+}
+
+/// Component partial-navigation state projection mode stored in static AOT metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StaticNavigationMode {
+    None,
+    Keys,
+    All,
+    Absent,
+}
+
 /// Pre-baked style resource entry for AOT style closure & partial assembly.
 #[derive(Clone, Copy)]
 pub struct StaticStyleResourceMeta {
     pub name: &'static str,
     pub style_bit: u32,
+    /// Owning component's inventory bit when this resource is a non-chunk component stylesheet.
+    pub component_bit: Option<u32>,
     /// Raw CSS (for Style/Module) or href (for Link).
     pub resource: &'static str,
     /// Pre-serialized JSON string literal for `resource` (or href) ready for JSON emission.
@@ -268,6 +317,15 @@ pub struct StaticStyleResourceMeta {
     pub needs_style_escape: bool,
     pub inline_source_eligible: bool,
     pub is_chunk: bool,
+}
+
+/// One candidate style root passed to [`write_dynamic_component_styles`].
+#[derive(Clone, Copy)]
+pub struct StaticStyleRoot {
+    pub root: &'static str,
+    pub units: &'static [u32],
+    pub uses_chunks: bool,
+    pub component_tags: &'static [&'static str],
 }
 
 /// Pre-baked component or client-fragment metadata for dynamic route/partial responses.
@@ -288,14 +346,14 @@ pub struct StaticComponentMeta {
     pub legacy_template: &'static str,
     pub css_href: &'static str,
     pub css: &'static str,
-    /// State projection mode for initial hydration: 0=None, 1=Keys, 2=All.
-    pub hydration_mode: u8,
+    pub hydration_mode: StaticProjectionMode,
     pub hydration_keys: &'static [&'static str],
-    /// State projection mode for partial navigation: 0=None, 1=Keys, 2=All, 3=Absent (legacy full).
-    pub navigation_mode: u8,
+    pub navigation_mode: StaticNavigationMode,
     pub navigation_keys: &'static [&'static str],
     /// Style closure resource indices (into `STYLE_RESOURCES`) when this component is a style root.
     pub style_closure_units: &'static [u32],
+    /// Original authored component tags in this closure (for chunk-coverage pruning).
+    pub style_closure_component_tags: &'static [&'static str],
     pub has_style_closure: bool,
     pub style_closure_uses_chunks: bool,
 }
@@ -303,27 +361,81 @@ pub struct StaticComponentMeta {
 /// Static protocol-wide metadata shared by dynamic `render_partial` and routed SSR `body_end`.
 pub struct StaticProtocolMeta {
     pub build_id: &'static str,
-    pub css_strategy: u8,           // 0=Link, 1=Style, 2=Module
-    pub initial_state_strategy: u8, // 0=Full, 1=Components
+    pub css_strategy: StaticCssStrategy,
+    pub initial_state_strategy: StaticInitialStateStrategy,
     pub has_style_closures: bool,
     pub has_style_chunks: bool,
     pub components: &'static [StaticComponentMeta],
     pub style_resources: &'static [StaticStyleResourceMeta],
 }
 
+/// Once-per-module cache of canonicalized component template JSON strings for
+/// `render_partial`, preserving the consuming host's `serde_json` key ordering.
+pub struct StaticTemplateCache(OnceLock<std::result::Result<Box<[Box<str>]>, String>>);
+
+impl StaticTemplateCache {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    fn get_or_init(&self, components: &[StaticComponentMeta]) -> Result<&[Box<str>]> {
+        let cached = self.0.get_or_init(|| {
+            let mut entries = Vec::with_capacity(components.len());
+            for comp in components {
+                if !comp.full_template_json.is_empty() {
+                    let parsed: Value =
+                        serde_json::from_str(comp.full_template_json).map_err(|error| {
+                            format!(
+                                "failed to parse template metadata for {}: {error}",
+                                comp.name
+                            )
+                        })?;
+                    let serialized = serde_json::to_string(&parsed).map_err(|error| {
+                        format!(
+                            "failed to serialize template metadata for {}: {error}",
+                            comp.name
+                        )
+                    })?;
+                    entries.push(serialized.into_boxed_str());
+                } else if !comp.legacy_template.is_empty() {
+                    let serialized =
+                        serde_json::to_string(comp.legacy_template).map_err(|error| {
+                            format!(
+                                "failed to serialize legacy template for {}: {error}",
+                                comp.name
+                            )
+                        })?;
+                    entries.push(serialized.into_boxed_str());
+                } else {
+                    entries.push(Box::from(""));
+                }
+            }
+            Ok(entries.into_boxed_slice())
+        });
+        match cached {
+            Ok(slice) => Ok(slice),
+            Err(message) => Err(HandlerError::Rendering(message.clone())),
+        }
+    }
+}
+
+impl Default for StaticTemplateCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Write `componentStyles` JSON object for `#webui-data`, applying `css: null` for any
-/// style resource whose bit is set in `inline_source_bits` (for `CssStrategy::Style`).
+/// style resource whose bit is set in `inline_source_bits` (for `StaticCssStrategy::Style`)
+/// and pruning component closures already covered by selected chunks.
 pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
     writer: &mut W,
     meta: &StaticProtocolMeta,
-    style_roots: &[(&str, &[u32])],
+    style_roots: &[StaticStyleRoot],
     inline_source_bits: &[u64],
 ) -> Result<String> {
-    let strategy_wire = match meta.css_strategy {
-        1 => "style",
-        2 => "module",
-        _ => "link",
-    };
+    let strategy_wire = meta.css_strategy.wire_name();
 
     if !meta.has_style_closures || style_roots.is_empty() {
         writer.write("{\"closures\":{},\"resources\":{},\"strategy\":\"")?;
@@ -333,16 +445,33 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
     }
 
     let mut seen_roots: HashSet<&str> = HashSet::with_capacity(style_roots.len());
-    let mut closures: Vec<(&str, &[u32])> = Vec::with_capacity(style_roots.len());
+    let mut unique_roots: Vec<StaticStyleRoot> = Vec::with_capacity(style_roots.len());
+    let mut covered: HashSet<&str> = HashSet::new();
+
+    for &entry in style_roots {
+        if !seen_roots.insert(entry.root) {
+            continue;
+        }
+        if meta.has_style_chunks && entry.uses_chunks {
+            for &res_idx in entry.units {
+                if let Some(res) = meta.style_resources.get(res_idx as usize) {
+                    covered.extend(res.members.iter().copied());
+                }
+            }
+        }
+        unique_roots.push(entry);
+    }
+
+    let mut closures: Vec<(&str, &[u32])> = Vec::with_capacity(unique_roots.len());
     let mut resource_indices: Vec<u32> = Vec::new();
     let mut seen_resources: HashSet<u32> = HashSet::new();
 
-    for &(root, units) in style_roots {
-        if !seen_roots.insert(root) {
+    for entry in unique_roots {
+        if is_closure_covered(entry.uses_chunks, entry.component_tags, &covered) {
             continue;
         }
-        closures.push((root, units));
-        for &res_idx in units {
+        closures.push((entry.root, entry.units));
+        for &res_idx in entry.units {
             if seen_resources.insert(res_idx) {
                 resource_indices.push(res_idx);
             }
@@ -393,42 +522,9 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
         }
         write_json_string_literal(writer, res.name)?;
         writer.write(":{")?;
-        let use_null_css = meta.css_strategy == 1 && bit_is_set(inline_source_bits, res.style_bit);
-        match meta.css_strategy {
-            0 => {
-                writer.write("\"href\":")?;
-                writer.write(res.resource_json)?;
-                writer.write(",\"kind\":\"link\"")?;
-                if !res.members_json.is_empty() {
-                    writer.write(",\"members\":")?;
-                    writer.write(res.members_json)?;
-                }
-            }
-            1 => {
-                writer.write("\"css\":")?;
-                if use_null_css {
-                    writer.write("null")?;
-                } else {
-                    writer.write(res.resource_json)?;
-                }
-                writer.write(",\"kind\":\"style\"")?;
-                if !res.members_json.is_empty() {
-                    writer.write(",\"members\":")?;
-                    writer.write(res.members_json)?;
-                }
-            }
-            _ => {
-                writer.write("\"css\":")?;
-                writer.write(res.resource_json)?;
-                writer.write(",\"kind\":\"module\"")?;
-                if !res.members_json.is_empty() {
-                    writer.write(",\"members\":")?;
-                    writer.write(res.members_json)?;
-                }
-                writer.write(",\"specifier\":")?;
-                write_json_string_literal(writer, res.name)?;
-            }
-        }
+        let use_null_css = meta.css_strategy == StaticCssStrategy::Style
+            && bit_is_set(inline_source_bits, res.style_bit);
+        write_style_resource_entry(writer, meta.css_strategy, res, use_null_css)?;
         writer.write("}")?;
     }
     writer.write("},\"strategy\":\"")?;
@@ -436,6 +532,57 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
     writer.write("\",\"version\":1}")?;
 
     Ok(encode_inventory(&style_inv_bytes))
+}
+
+#[inline]
+fn is_closure_covered(uses_chunks: bool, component_tags: &[&str], covered: &HashSet<&str>) -> bool {
+    !uses_chunks
+        && !component_tags.is_empty()
+        && component_tags.iter().all(|tag| covered.contains(tag))
+}
+
+fn write_style_resource_entry<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    strategy: StaticCssStrategy,
+    res: &StaticStyleResourceMeta,
+    use_null_css: bool,
+) -> Result<()> {
+    match strategy {
+        StaticCssStrategy::Link => {
+            writer.write("\"href\":")?;
+            writer.write(res.resource_json)?;
+            writer.write(",\"kind\":\"link\"")?;
+            if !res.members_json.is_empty() {
+                writer.write(",\"members\":")?;
+                writer.write(res.members_json)?;
+            }
+        }
+        StaticCssStrategy::Style => {
+            writer.write("\"css\":")?;
+            if use_null_css {
+                writer.write("null")?;
+            } else {
+                writer.write(res.resource_json)?;
+            }
+            writer.write(",\"kind\":\"style\"")?;
+            if !res.members_json.is_empty() {
+                writer.write(",\"members\":")?;
+                writer.write(res.members_json)?;
+            }
+        }
+        StaticCssStrategy::Module => {
+            writer.write("\"css\":")?;
+            writer.write(res.resource_json)?;
+            writer.write(",\"kind\":\"module\"")?;
+            if !res.members_json.is_empty() {
+                writer.write(",\"members\":")?;
+                writer.write(res.members_json)?;
+            }
+            writer.write(",\"specifier\":")?;
+            write_json_string_literal(writer, res.name)?;
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -458,6 +605,27 @@ fn write_json_string_literal<W: ResponseWriter + ?Sized>(writer: &mut W, s: &str
     }
 }
 
+fn write_raw_json_string(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    s: &str,
+) -> Result<()> {
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        sink.write("\"")?;
+        sink.write(s)?;
+        sink.write("\"")
+    } else {
+        scratch.clear();
+        serde_json::to_writer(&mut *scratch, s)
+            .map_err(|e| HandlerError::Rendering(e.to_string()))?;
+        let text =
+            std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
+        sink.write(text)?;
+        scratch.clear();
+        Ok(())
+    }
+}
+
 /// Request parameters for [`render_static_partial`].
 pub struct StaticPartialRequest<'a> {
     pub state: StateRef<'a>,
@@ -466,6 +634,7 @@ pub struct StaticPartialRequest<'a> {
     pub component_bits: &'a [u32],
     pub chain: Vec<RouteChainEntry>,
     pub hydration_reads: Option<&'a super::AotHydrationReads>,
+    pub template_cache: &'a StaticTemplateCache,
 }
 
 /// Produce a partial-navigation JSON response from any [`crate::StateSource`],
@@ -481,10 +650,11 @@ pub fn render_static_partial(
         component_bits,
         mut chain,
         hydration_reads,
+        template_cache,
     } = request;
     let client_inv = parse_inventory(inventory_hex)?;
     let mut updated_inv = client_inv.clone();
-    let mut needed: Vec<&StaticComponentMeta> = Vec::with_capacity(component_bits.len());
+    let mut needed: Vec<(usize, &StaticComponentMeta)> = Vec::with_capacity(component_bits.len());
 
     // Resolve navigation state projection across reachable components.
     let mut full_state = false;
@@ -497,14 +667,16 @@ pub fn render_static_partial(
         };
         reachable_names.push(comp.name);
         if !has_component(&client_inv, comp.component_bit) {
-            needed.push(comp);
+            needed.push((idx as usize, comp));
         }
         set_component(&mut updated_inv, comp.component_bit);
         if !full_state {
             match comp.navigation_mode {
-                0 if comp.navigation_keys.is_empty() => {}
-                0 | 1 => nav_keys.extend_from_slice(comp.navigation_keys),
-                _ => full_state = true,
+                StaticNavigationMode::None if comp.navigation_keys.is_empty() => {}
+                StaticNavigationMode::None | StaticNavigationMode::Keys => {
+                    nav_keys.extend_from_slice(comp.navigation_keys);
+                }
+                StaticNavigationMode::All | StaticNavigationMode::Absent => full_state = true,
             }
         }
     }
@@ -517,7 +689,7 @@ pub fn render_static_partial(
             Some(reads_holder) => crate::hydration_reads::select(
                 &reads_holder.protocol,
                 reachable_names.iter().copied(),
-                crate::KeyView::Borrowed(&nav_keys),
+                KeyView::Borrowed(&nav_keys),
                 false,
             )?,
             None => None,
@@ -538,79 +710,49 @@ pub fn render_static_partial(
         all_resolved_tags.extend(entry.cache_tags.iter().cloned());
     }
 
-    let component_styles = build_partial_component_styles(meta, &needed, &client_inv)?;
-
-    let mut templates = Map::new();
-    let mut sorted_needed = needed;
-    sorted_needed.sort_unstable_by_key(|c| c.name);
-    for comp in sorted_needed {
-        if !comp.full_template_json.is_empty() {
-            let parsed: Value = serde_json::from_str(comp.full_template_json).map_err(|error| {
-                HandlerError::Rendering(format!(
-                    "failed to parse template metadata for {}: {error}",
-                    comp.name
-                ))
-            })?;
-            templates.insert(comp.name.to_owned(), parsed);
-        } else if !comp.legacy_template.is_empty() {
-            templates.insert(
-                comp.name.to_owned(),
-                Value::String(comp.legacy_template.to_owned()),
-            );
-        }
-    }
-
-    let chain_array = Value::Array(chain.iter().map(RouteChainEntry::to_json).collect());
-
-    let mut result = Map::with_capacity(8);
-    if !meta.build_id.is_empty() {
-        result.insert("buildId".into(), Value::String(meta.build_id.to_owned()));
-        let style_inv = compute_partial_style_inventory(&component_styles, meta)?;
-        result.insert("styleInventory".into(), Value::String(style_inv));
-    }
-    result.insert("componentStyles".into(), component_styles);
-    result.insert("templates".into(), Value::Object(templates));
-    result.insert(
-        "inventory".into(),
-        Value::String(encode_inventory(&updated_inv)),
-    );
-    result.insert("path".into(), Value::String(request_path.to_owned()));
-    result.insert("chain".into(), chain_array);
-    if !all_resolved_tags.is_empty() {
-        let mut seen = HashSet::new();
-        let deduped: Vec<Value> = all_resolved_tags
+    let deduped_tags: Vec<String> = if all_resolved_tags.is_empty() {
+        Vec::new()
+    } else {
+        let mut seen = HashSet::with_capacity(all_resolved_tags.len());
+        all_resolved_tags
             .into_iter()
             .filter(|t| seen.insert(t.clone()))
-            .map(Value::String)
-            .collect();
-        result.insert("cacheTags".into(), Value::Array(deduped));
-    }
+            .collect()
+    };
 
-    // Serialize response fields first, then `"state"` last — exact match with
-    // `PartialResponseWithState::serialize` in `route_handler.rs`!
+    let (component_styles, style_inv_hex) =
+        build_partial_component_styles(meta, &needed, &client_inv)?;
+
+    needed.sort_unstable_by_key(|(_, c)| c.name);
+    let cached_templates = if needed.is_empty() {
+        &[][..]
+    } else {
+        template_cache.get_or_init(meta.components)?
+    };
+    let updated_inv_hex = encode_inventory(&updated_inv);
+    let chain_array = Value::Array(chain.iter().map(RouteChainEntry::to_json).collect());
+
     let mut out = String::with_capacity(1024);
     let mut sink = super::StringSink(&mut out);
     let mut scratch = Vec::new();
+    let ctx = PartialEmitFields {
+        build_id: meta.build_id,
+        style_inv_hex: &style_inv_hex,
+        component_styles: &component_styles,
+        needed: &needed,
+        cached_templates,
+        updated_inv_hex: &updated_inv_hex,
+        request_path,
+        chain_array: &chain_array,
+        cache_tags: &deduped_tags,
+    };
+
     sink.write("{")?;
     let mut first = true;
-    for (k, v) in &result {
-        if !first {
-            sink.write(",")?;
-        }
-        first = false;
-        serde_json::to_writer(&mut scratch, k)
-            .map_err(|e| HandlerError::Rendering(e.to_string()))?;
-        let key_json =
-            std::str::from_utf8(&scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
-        sink.write(key_json)?;
-        scratch.clear();
-        sink.write(":")?;
-        serde_json::to_writer(&mut scratch, v)
-            .map_err(|e| HandlerError::Rendering(e.to_string()))?;
-        let val_json =
-            std::str::from_utf8(&scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
-        sink.write(val_json)?;
-        scratch.clear();
+    if super::serde_json_preserves_order() {
+        emit_partial_fields_insertion_order(&mut sink, &mut scratch, &ctx, &mut first)?;
+    } else {
+        emit_partial_fields_sorted_order(&mut sink, &mut scratch, &ctx, &mut first)?;
     }
     if !first {
         sink.write(",")?;
@@ -628,6 +770,132 @@ pub fn render_static_partial(
     )?;
     sink.write("}")?;
     Ok(out)
+}
+
+struct PartialEmitFields<'a> {
+    build_id: &'a str,
+    style_inv_hex: &'a str,
+    component_styles: &'a Value,
+    needed: &'a [(usize, &'static StaticComponentMeta)],
+    cached_templates: &'a [Box<str>],
+    updated_inv_hex: &'a str,
+    request_path: &'a str,
+    chain_array: &'a Value,
+    cache_tags: &'a [String],
+}
+
+fn emit_partial_fields_sorted_order(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    f: &PartialEmitFields<'_>,
+    first: &mut bool,
+) -> Result<()> {
+    if !f.build_id.is_empty() {
+        emit_partial_str_field(sink, scratch, first, "buildId", f.build_id)?;
+    }
+    if !f.cache_tags.is_empty() {
+        emit_partial_json_field(sink, scratch, first, "cacheTags", f.cache_tags)?;
+    }
+    emit_partial_json_field(sink, scratch, first, "chain", f.chain_array)?;
+    emit_partial_json_field(sink, scratch, first, "componentStyles", f.component_styles)?;
+    emit_partial_str_field(sink, scratch, first, "inventory", f.updated_inv_hex)?;
+    emit_partial_str_field(sink, scratch, first, "path", f.request_path)?;
+    if !f.build_id.is_empty() {
+        emit_partial_str_field(sink, scratch, first, "styleInventory", f.style_inv_hex)?;
+    }
+    emit_partial_templates_field(sink, scratch, first, f.needed, f.cached_templates)
+}
+
+fn emit_partial_fields_insertion_order(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    f: &PartialEmitFields<'_>,
+    first: &mut bool,
+) -> Result<()> {
+    if !f.build_id.is_empty() {
+        emit_partial_str_field(sink, scratch, first, "buildId", f.build_id)?;
+        emit_partial_str_field(sink, scratch, first, "styleInventory", f.style_inv_hex)?;
+    }
+    emit_partial_json_field(sink, scratch, first, "componentStyles", f.component_styles)?;
+    emit_partial_templates_field(sink, scratch, first, f.needed, f.cached_templates)?;
+    emit_partial_str_field(sink, scratch, first, "inventory", f.updated_inv_hex)?;
+    emit_partial_str_field(sink, scratch, first, "path", f.request_path)?;
+    emit_partial_json_field(sink, scratch, first, "chain", f.chain_array)?;
+    if !f.cache_tags.is_empty() {
+        emit_partial_json_field(sink, scratch, first, "cacheTags", f.cache_tags)?;
+    }
+    Ok(())
+}
+
+fn emit_partial_str_field(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    first: &mut bool,
+    key: &str,
+    val: &str,
+) -> Result<()> {
+    if !*first {
+        sink.write(",")?;
+    }
+    *first = false;
+    sink.write("\"")?;
+    sink.write(key)?;
+    sink.write("\":")?;
+    write_raw_json_string(sink, scratch, val)
+}
+
+fn emit_partial_json_field<T: serde::Serialize + ?Sized>(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    first: &mut bool,
+    key: &str,
+    val: &T,
+) -> Result<()> {
+    if !*first {
+        sink.write(",")?;
+    }
+    *first = false;
+    sink.write("\"")?;
+    sink.write(key)?;
+    sink.write("\":")?;
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, val)
+        .map_err(|e| HandlerError::Rendering(e.to_string()))?;
+    let text = std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
+    sink.write(text)?;
+    scratch.clear();
+    Ok(())
+}
+
+fn emit_partial_templates_field(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    first: &mut bool,
+    needed: &[(usize, &'static StaticComponentMeta)],
+    cached_templates: &[Box<str>],
+) -> Result<()> {
+    if !*first {
+        sink.write(",")?;
+    }
+    *first = false;
+    sink.write("\"templates\":{")?;
+    let mut first_tmpl = true;
+    for &(comp_idx, comp) in needed {
+        let Some(cached) = cached_templates.get(comp_idx) else {
+            continue;
+        };
+        if cached.is_empty() {
+            continue;
+        }
+        if !first_tmpl {
+            sink.write(",")?;
+        }
+        first_tmpl = false;
+        write_raw_json_string(sink, scratch, comp.name)?;
+        sink.write(":")?;
+        sink.write(cached)?;
+    }
+    sink.write("}")
 }
 
 struct PartialStateSpec<'a> {
@@ -648,64 +916,52 @@ fn write_partial_state_json(
         narrow_reads,
     } = spec;
     if full_state {
-        let Some(obj) = state.as_object() else {
-            serde_json::to_writer(&mut *scratch, &state)
-                .map_err(|e| HandlerError::Rendering(e.to_string()))?;
-            let text =
-                std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
-            sink.write(text)?;
-            scratch.clear();
-            return Ok(());
-        };
-        if !obj.has_webui_key() {
-            if let Some(raw) = obj.compact_raw_json() {
-                return sink.write(raw);
+        if let Some(obj) = state.as_object() {
+            if !obj.has_webui_key() {
+                if let Some(raw) = obj.compact_raw_json() {
+                    return sink.write(raw);
+                }
+                return write_serialized_raw(sink, scratch, &state);
             }
-            serde_json::to_writer(&mut *scratch, &state)
-                .map_err(|e| HandlerError::Rendering(e.to_string()))?;
-            let text =
-                std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
-            sink.write(text)?;
-            scratch.clear();
-            return Ok(());
+            return write_serialized_raw(sink, scratch, &StateWithoutReservedKey { value: state });
         }
-        let mut filtered = Map::with_capacity(obj.len().saturating_sub(1));
-        obj.for_each_entry(&mut |k, v| {
-            if k != STATE_INJECT_KEY {
-                filtered.insert(k.to_owned(), v.to_value());
-            }
-        });
-        serde_json::to_writer(&mut *scratch, &filtered)
-            .map_err(|e| HandlerError::Rendering(e.to_string()))?;
+        return write_serialized_raw(sink, scratch, &state);
+    }
+
+    let Some(obj) = state.as_object() else {
+        return sink.write("{}");
+    };
+    if let Some(events) = narrow_reads {
+        events.write_json(scratch, state, KeyView::Borrowed(nav_keys))?;
         let text =
             std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
         sink.write(text)?;
         scratch.clear();
         return Ok(());
     }
-
-    let Some(obj) = state.as_object() else {
+    if nav_keys.is_empty() {
         return sink.write("{}");
-    };
-    let mut projected = Map::with_capacity(nav_keys.len().min(obj.len()));
-    for &key in nav_keys {
-        if key == STATE_INJECT_KEY {
-            continue;
-        }
-        if let Some(v) = obj.get(key) {
-            projected.insert(key.to_owned(), v.to_value());
-        }
     }
-    if let Some(events) = narrow_reads {
-        let mut narrow_source = Map::new();
-        obj.for_each_entry(&mut |key, value| {
-            if key != STATE_INJECT_KEY && events.contains(key) {
-                narrow_source.insert(key.to_owned(), value.to_value());
-            }
-        });
-        events.take_present(&mut narrow_source, &mut projected)?;
+    if obj.supports_raw_json() {
+        return write_tape_partial_object(sink, scratch, obj, nav_keys);
     }
-    serde_json::to_writer(&mut *scratch, &projected)
+    write_serialized_raw(
+        sink,
+        scratch,
+        &ProjectedState {
+            value: state,
+            keys: KeyView::Borrowed(nav_keys),
+        },
+    )
+}
+
+fn write_serialized_raw<T: serde::Serialize + ?Sized>(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    value: &T,
+) -> Result<()> {
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, value)
         .map_err(|e| HandlerError::Rendering(e.to_string()))?;
     let text = std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
     sink.write(text)?;
@@ -713,33 +969,60 @@ fn write_partial_state_json(
     Ok(())
 }
 
+fn write_tape_partial_object(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    obj: crate::StateObjectRef<'_>,
+    keys: &[&str],
+) -> Result<()> {
+    sink.write("{")?;
+    let mut first = true;
+    let mut previous = None;
+    for &key in keys {
+        if key == STATE_INJECT_KEY || previous == Some(key) {
+            continue;
+        }
+        previous = Some(key);
+        if let Some((value, raw_opt)) = obj.get_with_raw(key) {
+            if !first {
+                sink.write(",")?;
+            }
+            first = false;
+            write_raw_json_string(sink, scratch, key)?;
+            sink.write(":")?;
+            if let Some(raw) = raw_opt {
+                sink.write(raw)?;
+            } else {
+                write_serialized_raw(sink, scratch, &value)?;
+            }
+        }
+    }
+    sink.write("}")
+}
+
 fn build_partial_component_styles(
     meta: &StaticProtocolMeta,
-    needed: &[&StaticComponentMeta],
+    needed: &[(usize, &StaticComponentMeta)],
     client_inventory: &[u8],
-) -> Result<Value> {
-    let strategy_wire = match meta.css_strategy {
-        1 => "style",
-        2 => "module",
-        _ => "link",
-    };
+) -> Result<(Value, String)> {
+    let strategy_wire = meta.css_strategy.wire_name();
 
     if !meta.has_style_closures {
-        return Ok(make_component_styles_value(
-            strategy_wire,
-            Map::new(),
-            Map::new(),
+        return Ok((
+            make_component_styles_value(strategy_wire, Map::new(), Map::new()),
+            String::new(),
         ));
     }
 
     let mut resources = Map::new();
     let mut closures = Map::new();
     let mut seen_roots: HashSet<&str> = HashSet::new();
+    let mut style_inv_bits: Vec<u8> = Vec::new();
 
     // Covered components when chunks are present (mirrors `covered_components` in `route_handler.rs`).
     let mut covered: HashSet<&str> = HashSet::new();
     if meta.has_style_chunks {
-        for comp in needed {
+        for &(_, comp) in needed {
             if comp.style_closure_uses_chunks {
                 for &res_idx in comp.style_closure_units {
                     if let Some(res) = meta.style_resources.get(res_idx as usize) {
@@ -750,7 +1033,7 @@ fn build_partial_component_styles(
         }
     }
 
-    for comp in needed {
+    for &(_, comp) in needed {
         if comp.is_client_fragment
             && !(comp.client_fragment_entry && !comp.style_closure_units.is_empty())
         {
@@ -759,14 +1042,11 @@ fn build_partial_component_styles(
         if !comp.has_style_closure || !seen_roots.insert(comp.name) {
             continue;
         }
-        if !comp.style_closure_uses_chunks
-            && !comp.style_closure_units.is_empty()
-            && comp.style_closure_units.iter().all(|&res_idx| {
-                meta.style_resources
-                    .get(res_idx as usize)
-                    .is_some_and(|r| covered.contains(r.name))
-            })
-        {
+        if is_closure_covered(
+            comp.style_closure_uses_chunks,
+            comp.style_closure_component_tags,
+            &covered,
+        ) {
             continue;
         }
 
@@ -780,23 +1060,21 @@ fn build_partial_component_styles(
                 continue;
             }
             let client_has_it = !res.is_chunk
-                && meta
-                    .components
-                    .iter()
-                    .find(|c| c.name == res.name)
-                    .is_some_and(|c| has_component(client_inventory, c.component_bit));
+                && res
+                    .component_bit
+                    .is_some_and(|bit| has_component(client_inventory, bit));
             if !client_has_it && !resources.contains_key(res.name) {
                 let mut entry = Map::new();
                 match meta.css_strategy {
-                    0 => {
+                    StaticCssStrategy::Link => {
                         entry.insert("href".into(), Value::String(res.resource.to_owned()));
                         entry.insert("kind".into(), Value::String("link".into()));
                     }
-                    1 => {
+                    StaticCssStrategy::Style => {
                         entry.insert("css".into(), Value::String(res.resource.to_owned()));
                         entry.insert("kind".into(), Value::String("style".into()));
                     }
-                    _ => {
+                    StaticCssStrategy::Module => {
                         entry.insert("css".into(), Value::String(res.resource.to_owned()));
                         entry.insert("kind".into(), Value::String("module".into()));
                         entry.insert("specifier".into(), Value::String(res.name.to_owned()));
@@ -815,16 +1093,23 @@ fn build_partial_component_styles(
                 }
                 entry.sort_keys();
                 resources.insert(res.name.to_owned(), Value::Object(entry));
+                if !meta.build_id.is_empty() {
+                    set_component(&mut style_inv_bits, res.style_bit);
+                }
             }
             ordered.push(Value::String(res.name.to_owned()));
         }
         closures.insert(comp.name.to_owned(), Value::Array(ordered));
     }
 
-    Ok(make_component_styles_value(
-        strategy_wire,
-        resources,
-        closures,
+    let style_inv_hex = if meta.build_id.is_empty() {
+        String::new()
+    } else {
+        encode_inventory(&style_inv_bits)
+    };
+    Ok((
+        make_component_styles_value(strategy_wire, resources, closures),
+        style_inv_hex,
     ))
 }
 
@@ -841,19 +1126,4 @@ fn make_component_styles_value(
     payload.insert("strategy".into(), Value::String(strategy_wire.to_owned()));
     payload.insert("version".into(), Value::Number(1.into()));
     Value::Object(payload)
-}
-
-fn compute_partial_style_inventory(styles: &Value, meta: &StaticProtocolMeta) -> Result<String> {
-    let mut bits = Vec::new();
-    if let Some(resources) = styles.get("resources").and_then(Value::as_object) {
-        for name in resources.keys() {
-            let Some(res) = meta.style_resources.iter().find(|r| r.name == name) else {
-                return Err(HandlerError::Invariant(format!(
-                    "style resource '{name}' has no inventory index"
-                )));
-            };
-            set_component(&mut bits, res.style_bit);
-        }
-    }
-    Ok(encode_inventory(&bits))
 }

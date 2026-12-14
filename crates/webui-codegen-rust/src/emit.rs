@@ -5,10 +5,11 @@
 
 use std::fmt::Write as _;
 
-use webui_handler::aot_runtime::codegen;
+use webui_handler::aot_runtime::codegen::{self, RouteSegment};
+use webui_handler::aot_runtime::routes::{StaticNavigationMode, StaticProjectionMode};
 use webui_protocol::{ComponentWorkPolicy, CssStrategy, InitialStateStrategy, WebUIProtocol};
 
-use crate::analyze::{rust_str_lit, AnalyzedProtocol, AnalyzedRouteNode, ParsedSegment};
+use crate::analyze::{rust_byte_str_lit, rust_str_lit, AnalyzedProtocol, AnalyzedRouteNode};
 use crate::emit_body::{emit_props_struct, BodyEmitter};
 use crate::emit_bootstrap::{emit_document_static_closure, emit_dynamic_protocol_helpers};
 use crate::emit_expr::LexicalScope;
@@ -131,9 +132,13 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
     );
     for res in &analyzed.style_resources {
         let members_lits: Vec<String> = res.members.iter().map(|m| rust_str_lit(m)).collect();
+        let comp_bit_expr = match res.component_bit {
+            Some(b) => format!("Some({b}u32)"),
+            None => "None".to_owned(),
+        };
         let _ = writeln!(
             out,
-            "    aot::routes::StaticStyleResourceMeta {{ name: {}, style_bit: {}u32, resource: {}, resource_json: {}, members_json: {}, members: &[{}], needs_style_escape: {}, inline_source_eligible: {}, is_chunk: {} }},",
+            "    aot::routes::StaticStyleResourceMeta {{ name: {}, style_bit: {}u32, component_bit: {comp_bit_expr}, resource: {}, resource_json: {}, members_json: {}, members: &[{}], needs_style_escape: {}, inline_source_eligible: {}, is_chunk: {} }},",
             rust_str_lit(&res.name),
             res.style_bit,
             rust_str_lit(&res.resource),
@@ -168,9 +173,25 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
             .iter()
             .map(|u| format!("{u}u32"))
             .collect();
+        let stags: Vec<String> = comp
+            .style_closure_component_tags
+            .iter()
+            .map(|t| rust_str_lit(t))
+            .collect();
+        let hyd_mode_lit = match comp.hydration_mode {
+            StaticProjectionMode::None => "aot::routes::StaticProjectionMode::None",
+            StaticProjectionMode::Keys => "aot::routes::StaticProjectionMode::Keys",
+            StaticProjectionMode::All => "aot::routes::StaticProjectionMode::All",
+        };
+        let nav_mode_lit = match comp.navigation_mode {
+            StaticNavigationMode::None => "aot::routes::StaticNavigationMode::None",
+            StaticNavigationMode::Keys => "aot::routes::StaticNavigationMode::Keys",
+            StaticNavigationMode::All => "aot::routes::StaticNavigationMode::All",
+            StaticNavigationMode::Absent => "aot::routes::StaticNavigationMode::Absent",
+        };
         let _ = writeln!(
             out,
-            "    aot::routes::StaticComponentMeta {{ name: {}, component_bit: {}u32, is_client_fragment: {}, client_fragment_entry: {}, uses_shadow_dom: {}, inert_ssr_only: {}, has_template_payload: {}, ssr_template_json: {}, full_template_json: {}, legacy_template: {}, css_href: {}, css: {}, hydration_mode: {}u8, hydration_keys: &[{}], navigation_mode: {}u8, navigation_keys: &[{}], style_closure_units: &[{}], has_style_closure: {}, style_closure_uses_chunks: {} }},",
+            "    aot::routes::StaticComponentMeta {{ name: {}, component_bit: {}u32, is_client_fragment: {}, client_fragment_entry: {}, uses_shadow_dom: {}, inert_ssr_only: {}, has_template_payload: {}, ssr_template_json: {}, full_template_json: {}, legacy_template: {}, css_href: {}, css: {}, hydration_mode: {hyd_mode_lit}, hydration_keys: &[{}], navigation_mode: {nav_mode_lit}, navigation_keys: &[{}], style_closure_units: &[{}], style_closure_component_tags: &[{}], has_style_closure: {}, style_closure_uses_chunks: {} }},",
             rust_str_lit(&comp.name),
             comp.component_bit,
             comp.is_client_fragment,
@@ -183,33 +204,36 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
             rust_str_lit(&comp.legacy_template),
             rust_str_lit(&comp.css_href),
             rust_str_lit(&comp.css),
-            comp.hydration_mode,
             hkeys.join(", "),
-            comp.navigation_mode,
             nkeys.join(", "),
             sunits.join(", "),
+            stags.join(", "),
             comp.has_style_closure,
             comp.style_closure_uses_chunks,
         );
     }
     let _ = writeln!(out, "];\n");
 
-    let css_strategy_u8: u8 = match analyzed.css_strategy {
-        CssStrategy::Link => 0,
-        CssStrategy::Style => 1,
-        CssStrategy::Module => 2,
+    let css_strategy_lit = match analyzed.css_strategy {
+        CssStrategy::Link => "aot::routes::StaticCssStrategy::Link",
+        CssStrategy::Style => "aot::routes::StaticCssStrategy::Style",
+        CssStrategy::Module => "aot::routes::StaticCssStrategy::Module",
     };
-    let init_strategy_u8: u8 = match analyzed.initial_state_strategy {
-        InitialStateStrategy::Full => 0,
-        InitialStateStrategy::Components => 1,
+    let init_strategy_lit = match analyzed.initial_state_strategy {
+        InitialStateStrategy::Full => "aot::routes::StaticInitialStateStrategy::Full",
+        InitialStateStrategy::Components => "aot::routes::StaticInitialStateStrategy::Components",
     };
 
     let _ = writeln!(
         out,
-        "#[allow(dead_code)]\nconst PROTOCOL_META: aot::routes::StaticProtocolMeta = aot::routes::StaticProtocolMeta {{ build_id: {}, css_strategy: {css_strategy_u8}u8, initial_state_strategy: {init_strategy_u8}u8, has_style_closures: {}, has_style_chunks: {}, components: COMPONENTS, style_resources: STYLE_RESOURCES }};\n",
+        "#[allow(dead_code)]\nconst PROTOCOL_META: aot::routes::StaticProtocolMeta = aot::routes::StaticProtocolMeta {{ build_id: {}, css_strategy: {css_strategy_lit}, initial_state_strategy: {init_strategy_lit}, has_style_closures: {}, has_style_chunks: {}, components: COMPONENTS, style_resources: STYLE_RESOURCES }};",
         rust_str_lit(&protocol.build_id),
         analyzed.has_style_closures,
         analyzed.has_style_chunks,
+    );
+    let _ = writeln!(
+        out,
+        "#[allow(dead_code)]\nstatic PARTIAL_TEMPLATE_CACHE: aot::routes::StaticTemplateCache = aot::routes::StaticTemplateCache::new();\n"
     );
 
     // Style closure lookup helpers when dynamic routes or lazy regions exist.
@@ -233,7 +257,7 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}\n");
 
-        let _ = writeln!(out, "#[allow(dead_code)]\nfn entry_style_closure(entry_id: &str) -> Option<(&'static str, &'static [u32])> {{");
+        let _ = writeln!(out, "#[allow(dead_code)]\nfn entry_style_closure(entry_id: &str) -> Option<aot::routes::StaticStyleRoot> {{");
         let _ = writeln!(out, "    match entry_id {{");
         for entry_id in &analyzed.entry_targets {
             if let Some(closure) = analyzed.style_closures.get(entry_id) {
@@ -242,11 +266,18 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
                     .iter()
                     .map(|&u| format!("{u}u32"))
                     .collect();
+                let tags: Vec<String> = closure
+                    .component_tags
+                    .iter()
+                    .map(|t| rust_str_lit(t))
+                    .collect();
                 let lit = rust_str_lit(entry_id);
                 let _ = writeln!(
                     out,
-                    "        {lit} => Some(({lit}, &[{}])),",
-                    units.join(", ")
+                    "        {lit} => Some(aot::routes::StaticStyleRoot {{ root: {lit}, units: &[{}], uses_chunks: {}, component_tags: &[{}] }}),",
+                    units.join(", "),
+                    closure.uses_chunks,
+                    tags.join(", ")
                 );
             }
         }
@@ -254,7 +285,7 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}\n");
 
-        let _ = writeln!(out, "#[allow(dead_code)]\nfn named_style_closure(name: &str) -> Option<(&'static str, &'static [u32])> {{");
+        let _ = writeln!(out, "#[allow(dead_code)]\nfn named_style_closure(name: &str) -> Option<aot::routes::StaticStyleRoot> {{");
         let _ = writeln!(out, "    match name {{");
         for (root, closure) in &analyzed.style_closures {
             let units: Vec<String> = closure
@@ -262,11 +293,18 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
                 .iter()
                 .map(|&u| format!("{u}u32"))
                 .collect();
+            let tags: Vec<String> = closure
+                .component_tags
+                .iter()
+                .map(|t| rust_str_lit(t))
+                .collect();
             let lit = rust_str_lit(root);
             let _ = writeln!(
                 out,
-                "        {lit} => Some(({lit}, &[{}])),",
-                units.join(", ")
+                "        {lit} => Some(aot::routes::StaticStyleRoot {{ root: {lit}, units: &[{}], uses_chunks: {}, component_tags: &[{}] }}),",
+                units.join(", "),
+                closure.uses_chunks,
+                tags.join(", ")
             );
         }
         let _ = writeln!(out, "        _ => None,");
@@ -308,23 +346,23 @@ fn emit_route_node_const(
                     .segments
                     .iter()
                     .map(|s| match s {
-                        ParsedSegment::Literal(v) => {
+                        RouteSegment::Literal(v) => {
                             format!(
                                 "aot::routes::StaticRouteSegment::Literal({})",
                                 rust_str_lit(v)
                             )
                         }
-                        ParsedSegment::Param(v) => {
+                        RouteSegment::Param(v) => {
                             format!(
                                 "aot::routes::StaticRouteSegment::Param({})",
                                 rust_str_lit(v)
                             )
                         }
-                        ParsedSegment::OptionalParam(v) => format!(
+                        RouteSegment::OptionalParam(v) => format!(
                             "aot::routes::StaticRouteSegment::OptionalParam({})",
                             rust_str_lit(v)
                         ),
-                        ParsedSegment::Splat(v) => {
+                        RouteSegment::Splat(v) => {
                             format!(
                                 "aot::routes::StaticRouteSegment::Splat({})",
                                 rust_str_lit(v)
@@ -673,7 +711,7 @@ fn emit_public_api(
     );
     let _ = writeln!(
         out,
-        "    let (__chain, _) = collect_route_chain_for(entry_id, request_path);"
+        "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, false);"
     );
     let _ = writeln!(
         out,
@@ -694,7 +732,7 @@ fn emit_public_api(
     let _ = writeln!(out, ") -> aot::Result<String> {{");
     let _ = writeln!(
         out,
-        "    let (__chain, _) = collect_route_chain_for(entry_id, request_path);"
+        "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, true);"
     );
     if analyzed.has_lazy {
         let _ = writeln!(
@@ -721,7 +759,7 @@ fn emit_public_api(
     } else {
         "None"
     };
-    let _ = writeln!(out, "    aot::routes::render_static_partial(&PROTOCOL_META, aot::routes::StaticPartialRequest {{ state: state.as_state_ref(), request_path, inventory_hex, component_bits: &__reachable, chain: __chain, hydration_reads: {reads_expr} }})");
+    let _ = writeln!(out, "    aot::routes::render_static_partial(&PROTOCOL_META, aot::routes::StaticPartialRequest {{ state: state.as_state_ref(), request_path, inventory_hex, component_bits: &__reachable, chain: __chain, hydration_reads: {reads_expr}, template_cache: &PARTIAL_TEMPLATE_CACHE }})");
     let _ = writeln!(out, "}}\n");
 }
 
@@ -854,6 +892,7 @@ fn emit_outlet_helper(
             inter_tags.push(rust_str_lit(tag));
         }
     }
+    inter_tags.sort_unstable();
     if inter_tags.is_empty() {
         let _ = writeln!(out, "        \"\" if false");
     } else {
@@ -902,13 +941,22 @@ fn emit_outlet_helper(
         "fn dispatch_sub_by_slot<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, slot: u32) -> aot::Result<()> {{"
     );
     let _ = writeln!(out, "    match slot {{");
-    for sub_id in &analyzed.shared_or_recursive_fragments {
-        if let Some(&slot) = analyzed.fragment_slots.get(sub_id) {
-            let _ = writeln!(
-                out,
-                "        {slot}u32 => render_sub_{slot}(out, ctx, &[]),"
-            );
-        }
+    let mut sorted_shared: Vec<(usize, &str)> = analyzed
+        .shared_or_recursive_fragments
+        .iter()
+        .filter_map(|sub_id| {
+            analyzed
+                .fragment_slots
+                .get(sub_id)
+                .map(|&slot| (slot, sub_id.as_str()))
+        })
+        .collect();
+    sorted_shared.sort_unstable();
+    for (slot, _) in sorted_shared {
+        let _ = writeln!(
+            out,
+            "        {slot}u32 => render_sub_{slot}(out, ctx, &[], &mut Vec::new()),"
+        );
     }
     // Also include route content_fragment_ids that weren't marked shared.
     for group in &analyzed.route_groups {
@@ -925,7 +973,7 @@ fn emit_route_content_dispatch_arms(
     analyzed: &AnalyzedProtocol,
 ) {
     let mut stack: Vec<&AnalyzedRouteNode> = roots.iter().collect();
-    let mut emitted = std::collections::HashSet::new();
+    let mut slots = std::collections::BTreeSet::new();
     while let Some(node) = stack.pop() {
         if !node.content_fragment_id.is_empty()
             && !analyzed
@@ -933,17 +981,18 @@ fn emit_route_content_dispatch_arms(
                 .contains(&node.content_fragment_id)
         {
             if let Some(&slot) = analyzed.fragment_slots.get(&node.content_fragment_id) {
-                if emitted.insert(slot) {
-                    let _ = writeln!(
-                        out,
-                        "        {slot}u32 => render_sub_{slot}(out, ctx, &[]),"
-                    );
-                }
+                slots.insert(slot);
             }
         }
         for child in &node.children {
             stack.push(child);
         }
+    }
+    for slot in slots {
+        let _ = writeln!(
+            out,
+            "        {slot}u32 => render_sub_{slot}(out, ctx, &[], &mut Vec::new()),"
+        );
     }
 }
 
@@ -975,15 +1024,19 @@ fn emit_shared_subfragments(
         let Some(&slot) = analyzed.fragment_slots.get(sub_id) else {
             continue;
         };
-        let _ = writeln!(out, "#[allow(unused_variables, unused_mut, unused_parens)]");
         let _ = writeln!(
             out,
-            "fn render_sub_{slot}<'state, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>, dyn_loops: &[(&str, aot::StateRef<'state>)]) -> aot::Result<()> {{"
+            "#[allow(unused_variables, unused_mut, unused_parens, clippy::field_reassign_with_default)]"
+        );
+        let _ = writeln!(
+            out,
+            "fn render_sub_{slot}<'scope, 'state: 'scope, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>, dyn_props: &[(&'static str, aot::PropValue<'scope>)], dyn_loops: &mut Vec<(&'static str, aot::StateRef<'scope>)>) -> aot::Result<()> {{"
         );
         let scope = LexicalScope {
             loops: Vec::new(),
             props: &[],
             dyn_loops_param: Some("dyn_loops"),
+            dyn_props_param: Some("dyn_props"),
         };
         let mut emitter = BodyEmitter::new(out, protocol, analyzed, plugin, sub_id);
         emitter.emit_fragment_slice(sub_id, 0, 4, scope);
@@ -1009,7 +1062,10 @@ fn emit_components(
             .unwrap_or(&[]);
         emit_props_struct(out, slot, props);
 
-        let _ = writeln!(out, "#[allow(unused_variables, unused_mut, unused_parens)]");
+        let _ = writeln!(
+            out,
+            "#[allow(unused_variables, unused_mut, unused_parens, clippy::field_reassign_with_default)]"
+        );
         if props.is_empty() {
             let _ = writeln!(
                 out,
@@ -1054,6 +1110,7 @@ fn emit_components(
             loops: Vec::new(),
             props,
             dyn_loops_param: None,
+            dyn_props_param: None,
         };
         let mut emitter = BodyEmitter::new(out, protocol, analyzed, plugin, comp_id);
         emitter.emit_fragment_slice(comp_id, 0, 4, scope);
@@ -1076,7 +1133,10 @@ fn emit_entries(
         let Some(&slot) = analyzed.fragment_slots.get(entry_id) else {
             continue;
         };
-        let _ = writeln!(out, "#[allow(unused_variables, unused_mut, unused_parens)]");
+        let _ = writeln!(
+            out,
+            "#[allow(unused_variables, unused_mut, unused_parens, clippy::field_reassign_with_default)]"
+        );
         let _ = writeln!(
             out,
             "fn render_entry_{slot}<'state, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>) -> aot::Result<()> {{"
@@ -1112,7 +1172,7 @@ fn emit_entries(
                     rust_str_lit(&raw.value[..split])
                 );
                 emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
-                if analyzed.has_routes {
+                if analyzed.has_routes || analyzed.has_lazy {
                     let _ = writeln!(
                         out,
                         "    emit_active_route_and_shadow_styles(out, ctx, {})?;",
@@ -1130,8 +1190,15 @@ fn emit_entries(
             }
         } else {
             if !owns_css && !has_head_end && analyzed.has_style_closures {
+                if !analyzed.style_closures.contains_key(entry_id) {
+                    let msg =
+                        format!("component style closure metadata is missing root `{entry_id}`");
+                    let _ = writeln!(out, "    Err(aot::invariant_error({}))", rust_str_lit(&msg));
+                    let _ = writeln!(out, "}}\n");
+                    continue;
+                }
                 emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
-                if analyzed.has_routes {
+                if analyzed.has_routes || analyzed.has_lazy {
                     let _ = writeln!(
                         out,
                         "    emit_active_route_and_shadow_styles(out, ctx, {})?;",
@@ -1141,6 +1208,16 @@ fn emit_entries(
             }
             0
         };
+
+        if start_index == 0
+            && !track_shadow
+            && !has_head_end
+            && analyzed.shared_or_recursive_fragments.contains(entry_id)
+        {
+            let _ = writeln!(out, "    render_sub_{slot}(out, ctx, &[], &mut Vec::new())");
+            let _ = writeln!(out, "}}\n");
+            continue;
+        }
 
         let scope = LexicalScope::default();
         let mut emitter = BodyEmitter::new(out, protocol, analyzed, plugin, entry_id);
@@ -1155,9 +1232,10 @@ fn emit_entries(
 }
 
 fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: CodegenPlugin) {
+    let bytes_lit = rust_byte_str_lit(protocol_bytes);
     let _ = writeln!(
         out,
-        "#[allow(dead_code)]\nstatic STREAMING_PROTOCOL_BYTES: &[u8] = &{protocol_bytes:?};"
+        "#[allow(dead_code)]\nstatic STREAMING_PROTOCOL_BYTES: &[u8] = {bytes_lit};"
     );
     let _ = writeln!(
         out,
@@ -1242,9 +1320,10 @@ fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: Codege
 }
 
 fn emit_hydration_reads_cache(out: &mut String, reads_bytes: &[u8]) {
+    let bytes_lit = rust_byte_str_lit(reads_bytes);
     let _ = writeln!(
         out,
-        "#[allow(dead_code)]\nstatic HYDRATION_READS_BYTES: &[u8] = &{reads_bytes:?};"
+        "#[allow(dead_code)]\nstatic HYDRATION_READS_BYTES: &[u8] = {bytes_lit};"
     );
     let _ = writeln!(
         out,

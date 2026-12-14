@@ -135,3 +135,34 @@ pub fn is_style_root(protocol: &WebUIProtocol, root: &str) -> bool {
 pub fn component_owns_css_tree(component: &str, protocol: &WebUIProtocol) -> bool {
     crate::WebUIHandler::component_owns_css_tree(component, protocol)
 }
+
+/// Whether `href` is relative to the build asset base (canonical handler rule).
+#[must_use]
+pub fn is_base_relative(href: &str) -> bool {
+    crate::is_base_relative(href)
+}
+
+/// One parsed route-path segment produced by the canonical handler template parser.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RouteSegment {
+    Literal(String),
+    Param(String),
+    OptionalParam(String),
+    Splat(String),
+}
+
+/// Parse an authored route path template using the handler's canonical matcher parser.
+#[must_use]
+pub fn parse_route_segments(template: &str) -> Vec<RouteSegment> {
+    crate::route_matcher::parse_template(template)
+        .into_iter()
+        .map(|seg| match seg {
+            crate::route_matcher::SegmentPattern::Literal(v) => RouteSegment::Literal(v),
+            crate::route_matcher::SegmentPattern::Param(v) => RouteSegment::Param(v),
+            crate::route_matcher::SegmentPattern::OptionalParam(v) => {
+                RouteSegment::OptionalParam(v)
+            }
+            crate::route_matcher::SegmentPattern::Splat(v) => RouteSegment::Splat(v),
+        })
+        .collect()
+}

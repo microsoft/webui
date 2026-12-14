@@ -20,7 +20,9 @@ use webui_protocol::{
 use crate::analyze::{
     rust_str_lit, AnalyzedProtocol, AnalyzedRouteNode, LAZY_FLAG_HAS_LAZY, LAZY_FLAG_HAS_OUTLET,
 };
-use crate::emit_body::{emit_template_attr_fill, estimate_template_attr_cap, spaces};
+use crate::emit_body::{
+    dyn_props_arg_expr, emit_template_attr_fill, estimate_template_attr_cap, spaces,
+};
 use crate::emit_expr::{
     emit_condition_expr, emit_path_expr, CompiledCondition, LexicalLoopVar, LexicalScope,
 };
@@ -259,12 +261,12 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
                 if flags == LAZY_FLAG_HAS_OUTLET {
                     let _ = writeln!(
                         out,
-                        "        {slot}u32 => if !ctx.route_children.is_empty() {{ select_lazy_sub_{slot}(ctx, &[]) }} else {{ Ok(()) }},"
+                        "        {slot}u32 => if !ctx.route_children.is_empty() {{ select_lazy_sub_{slot}(ctx, &[], &mut Vec::new()) }} else {{ Ok(()) }},"
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "        {slot}u32 => select_lazy_sub_{slot}(ctx, &[]),"
+                        "        {slot}u32 => select_lazy_sub_{slot}(ctx, &[], &mut Vec::new()),"
                     );
                 }
             }
@@ -303,16 +305,17 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
         }
         let _ = writeln!(
             out,
-            "#[allow(dead_code, unused_variables, unused_mut, unused_parens)]"
+            "#[allow(dead_code, unused_variables, unused_mut, unused_parens, clippy::field_reassign_with_default)]"
         );
         let _ = writeln!(
             out,
-            "fn select_lazy_sub_{slot}<'state>(ctx: &mut LazySelectCtx<'_, 'state>, dyn_loops: &[(&str, aot::StateRef<'state>)]) -> aot::Result<()> {{"
+            "fn select_lazy_sub_{slot}<'scope, 'state: 'scope>(ctx: &mut LazySelectCtx<'_, 'state>, dyn_props: &[(&'static str, aot::PropValue<'scope>)], dyn_loops: &mut Vec<(&'static str, aot::StateRef<'scope>)>) -> aot::Result<()> {{"
         );
         let scope = LexicalScope {
             loops: Vec::new(),
             props: &[],
             dyn_loops_param: Some("dyn_loops"),
+            dyn_props_param: Some("dyn_props"),
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(sub_id, 4, scope);
@@ -336,7 +339,7 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
             .unwrap_or(&[]);
         let _ = writeln!(
             out,
-            "#[allow(dead_code, unused_variables, unused_mut, unused_parens)]"
+            "#[allow(dead_code, unused_variables, unused_mut, unused_parens, clippy::field_reassign_with_default)]"
         );
         if props.is_empty() {
             let _ = writeln!(
@@ -353,6 +356,7 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
             loops: Vec::new(),
             props,
             dyn_loops_param: None,
+            dyn_props_param: None,
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(comp_id, 4, scope);
@@ -371,17 +375,18 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
         }
         let _ = writeln!(
             out,
-            "#[allow(dead_code, unused_variables, unused_mut, unused_parens)]"
+            "#[allow(dead_code, unused_variables, unused_mut, unused_parens, clippy::field_reassign_with_default)]"
         );
         let _ = writeln!(
             out,
             "fn select_lazy_entry_{slot}<'state>(ctx: &mut LazySelectCtx<'_, 'state>) -> aot::Result<()> {{"
         );
-        let scope = LexicalScope {
-            loops: Vec::new(),
-            props: &[],
-            dyn_loops_param: None,
-        };
+        if analyzed.shared_or_recursive_fragments.contains(entry_id) {
+            let _ = writeln!(out, "    select_lazy_sub_{slot}(ctx, &[], &mut Vec::new())");
+            let _ = writeln!(out, "}}\n");
+            continue;
+        }
+        let scope = LexicalScope::default();
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(entry_id, 4, scope);
         let _ = writeln!(out, "    Ok(())");
@@ -1065,10 +1070,13 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                 if content_flags == LAZY_FLAG_HAS_OUTLET {
                     let _ = writeln!(
                         self.out,
-                        "{inner}if !ctx.route_children.is_empty() {{ select_lazy_sub_{cslot}(ctx, &[])?; }}"
+                        "{inner}if !ctx.route_children.is_empty() {{ select_lazy_sub_{cslot}(ctx, &[], &mut Vec::new())?; }}"
                     );
                 } else {
-                    let _ = writeln!(self.out, "{inner}select_lazy_sub_{cslot}(ctx, &[])?;");
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}select_lazy_sub_{cslot}(ctx, &[], &mut Vec::new())?;"
+                    );
                 }
             }
         }
@@ -1138,33 +1146,45 @@ fn emit_lazy_shared_sub_call(
     slot: usize,
     scope: &LexicalScope<'_>,
 ) {
+    let dp_expr = dyn_props_arg_expr(scope);
     if let Some(dyn_param) = scope.dyn_loops_param {
         if scope.loops.is_empty() {
-            let _ = writeln!(out, "{indent}select_lazy_sub_{slot}(ctx, {dyn_param})?;");
+            let _ = writeln!(
+                out,
+                "{indent}select_lazy_sub_{slot}(ctx, {dp_expr}, {dyn_param})?;"
+            );
         } else {
-            let _ = writeln!(out, "{indent}let mut __dl = {dyn_param}.to_vec();");
+            let _ = writeln!(out, "{indent}let __dl_saved = {dyn_param}.len();");
             for lv in &scope.loops {
                 let _ = writeln!(
                     out,
-                    "{indent}__dl.push(({}, {}));",
+                    "{indent}{dyn_param}.push(({}, {}));",
                     rust_str_lit(&lv.item_name),
                     lv.ref_ident
                 );
             }
-            let _ = writeln!(out, "{indent}select_lazy_sub_{slot}(ctx, &__dl)?;");
+            let _ = writeln!(
+                out,
+                "{indent}let __dl_res = select_lazy_sub_{slot}(ctx, {dp_expr}, {dyn_param});"
+            );
+            let _ = writeln!(out, "{indent}{dyn_param}.truncate(__dl_saved);");
+            let _ = writeln!(out, "{indent}__dl_res?;");
         }
     } else if scope.loops.is_empty() {
-        let _ = writeln!(out, "{indent}select_lazy_sub_{slot}(ctx, &[])?;");
+        let _ = writeln!(
+            out,
+            "{indent}select_lazy_sub_{slot}(ctx, {dp_expr}, &mut Vec::new())?;"
+        );
     } else {
         let pairs: Vec<String> = scope
             .loops
             .iter()
             .map(|lv| format!("({}, {})", rust_str_lit(&lv.item_name), lv.ref_ident))
             .collect();
+        let _ = writeln!(out, "{indent}let mut __dl = vec![{}];", pairs.join(", "));
         let _ = writeln!(
             out,
-            "{indent}select_lazy_sub_{slot}(ctx, &[{}])?;",
-            pairs.join(", ")
+            "{indent}select_lazy_sub_{slot}(ctx, {dp_expr}, &mut __dl)?;"
         );
     }
 }

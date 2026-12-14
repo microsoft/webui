@@ -72,16 +72,16 @@ fn render_runtime<S: StateSource + ?Sized>(
 
 fn assert_bytes_eq(label: &str, aot: &[u8], runtime: &[u8]) {
     if aot != runtime {
-        let aot_str = String::from_utf8_lossy(aot);
-        let rt_str = String::from_utf8_lossy(runtime);
         let first_diff = aot
             .iter()
             .zip(runtime.iter())
             .position(|(a, b)| a != b)
             .unwrap_or(aot.len().min(runtime.len()));
         let start = first_diff.saturating_sub(60);
-        let aot_slice = &aot_str[start.min(aot_str.len())..(first_diff + 120).min(aot_str.len())];
-        let rt_slice = &rt_str[start.min(rt_str.len())..(first_diff + 120).min(rt_str.len())];
+        let aot_window = &aot[start.min(aot.len())..(first_diff + 120).min(aot.len())];
+        let rt_window = &runtime[start.min(runtime.len())..(first_diff + 120).min(runtime.len())];
+        let aot_slice = String::from_utf8_lossy(aot_window);
+        let rt_slice = String::from_utf8_lossy(rt_window);
         panic!(
             "[{label}] BYTE PARITY MISMATCH at byte {first_diff} (aot len={}, runtime len={}):\n  AOT    : {aot_slice:?}\n  RUNTIME: {rt_slice:?}",
             aot.len(),
@@ -946,6 +946,287 @@ fn parity_partial_lazy_discovery_prunes_ssr_only_branches() {
         assert!(
             matches!(&aot_limit_err, HandlerError::Rendering(m) if m.contains("lazy-selection limit exceeded")),
             "expected AOT lazy-selection limit error for {n}x{n}, got {aot_limit_err:?}"
+        );
+    }
+}
+
+#[test]
+fn parity_direct_subfragment_entry_dispatch() {
+    let plain_state = json!({
+        "kind": "primary",
+        "show": true,
+        "msg": "Direct subfragment OK",
+        "items": [{ "name": "A" }, { "name": "B" }],
+        "it": { "name": "DirectItem" }
+    });
+
+    // 1. Plain protocol (empty style_closures): every ordinary subfragment (`if`, `for`, attr
+    // template) renders real HTML bytes directly and matches runtime byte-for-byte.
+    let plain_proto =
+        webui_protocol::WebUIProtocol::from_protobuf(fx::PLAIN_SUBFRAGS_PROTO).unwrap();
+    assert!(
+        plain_proto.style_closures.is_empty(),
+        "precondition: plain_subfrags must have empty style_closures"
+    );
+    let plain_sub_ids: Vec<&str> = plain_proto
+        .fragments
+        .keys()
+        .map(String::as_str)
+        .filter(|id| *id != "index.html")
+        .collect();
+    assert!(
+        plain_sub_ids.len() >= 3,
+        "precondition: plain_subfrags must have if, for, and attribute-template subfragments, got {plain_sub_ids:?}"
+    );
+    for sub_id in plain_sub_ids {
+        let opts = RenderOptions::new(sub_id, "/");
+        let rt = render_runtime(fx::PLAIN_SUBFRAGS_PROTO, false, &plain_state, &opts).unwrap();
+        let aot = fx::plain_subfrags::render_to_bytes(&plain_state, &opts).unwrap();
+        assert!(!aot.is_empty(), "subfragment {sub_id} must render content");
+        assert_bytes_eq(&format!("direct_subfragment_plain/{sub_id}"), &aot, &rt);
+    }
+
+    // 2. WebUI protocol (with style_closures): every ordinary subfragment matches runtime's
+    // exact result (missing-style-closure Invariant rather than MissingFragment).
+    let state = json!({
+        "isAdmin": true,
+        "count": 3,
+        "tier": "pro",
+        "groups": [
+            { "name": "Alpha", "items": [{ "label": "One", "active": true }] }
+        ],
+        "group": { "name": "DirectGroup", "items": [{ "label": "DirectItem", "active": true }] },
+        "item": { "label": "Leaf", "active": true }
+    });
+    let webui_proto = webui_protocol::WebUIProtocol::from_protobuf(fx::CONTROL_FLOW_PROTO).unwrap();
+    for sub_id in webui_proto
+        .fragments
+        .keys()
+        .map(String::as_str)
+        .filter(|id| *id != "index.html")
+    {
+        let opts = RenderOptions::new(sub_id, "/");
+        let rt = render_runtime(fx::CONTROL_FLOW_PROTO, true, &state, &opts);
+        let aot = fx::control_flow::render_to_bytes(&state, &opts);
+        match (rt, aot) {
+            (Ok(rt_bytes), Ok(aot_bytes)) => {
+                assert_bytes_eq(
+                    &format!("direct_subfragment_webui/{sub_id}"),
+                    &aot_bytes,
+                    &rt_bytes,
+                );
+            }
+            (Err(rt_err), Err(aot_err)) => {
+                assert_eq!(
+                    aot_err.to_string(),
+                    rt_err.to_string(),
+                    "subfragment {sub_id} error mismatch"
+                );
+            }
+            (rt_res, aot_res) => {
+                panic!("subfragment {sub_id} outcome mismatch: runtime={rt_res:?} aot={aot_res:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn parity_shared_recursive_repeat_over_prop_scope_and_lazy() {
+    let rt_proto = Protocol::from_protobuf(fx::SHARED_REPEAT_PROPS_PROTO).unwrap();
+    let opts = RenderOptions::new("index.html", "/");
+
+    for show_extra in [false, true] {
+        let state = json!({
+            "treeData": [
+                {
+                    "name": "root-1",
+                    "children": [
+                        { "name": "child-1a", "children": [{ "name": "grandchild-1a" }] },
+                        { "name": "child-1b" }
+                    ]
+                }
+            ],
+            "hostLabel": "PrimaryLabel",
+            "altLabel": "SecondaryLabel",
+            "label": "GLOBAL-LABEL-MUST-BE-SHADOWED",
+            "shadowed": "GLOBAL-SHADOW-MUST-BE-SHADOWED-BY-ABSENT-AND-VISIBLE-WHEN-UNSET",
+            "showExtra": show_extra,
+            "lazyNote": "NestedLazyNote"
+        });
+
+        let rt = render_runtime(fx::SHARED_REPEAT_PROPS_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::shared_repeat_props::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(
+            &format!("shared_repeat_props/html/show={show_extra}"),
+            &aot,
+            &rt,
+        );
+        let html = std::str::from_utf8(&aot).unwrap();
+        assert!(html.contains("data-label=\"PrimaryLabel\""));
+        assert!(html.contains("data-label=\"SecondaryLabel\""));
+        assert!(!html.contains("GLOBAL-LABEL-MUST-BE-SHADOWED"));
+        assert!(html.contains("grandchild-1a"));
+
+        let rt_partial = rt_proto
+            .render_partial(state.clone(), "index.html", "/", "")
+            .unwrap();
+        let aot_partial =
+            fx::shared_repeat_props::render_partial(&state, "index.html", "/", "").unwrap();
+        assert_bytes_eq(
+            &format!("shared_repeat_props/partial/show={show_extra}"),
+            aot_partial.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+        assert_eq!(aot_partial.contains("prop-lazy"), show_extra);
+    }
+}
+
+#[test]
+fn parity_route_free_outlet_compiles_and_renders_empty() {
+    let state = json!({});
+    let opts = RenderOptions::new("index.html", "/");
+    let rt = render_runtime(fx::ROUTE_FREE_OUTLET_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::route_free_outlet::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("route_free_outlet", &aot, &rt);
+    assert!(std::str::from_utf8(&aot)
+        .unwrap()
+        .contains("<main><!--wo--><!--/wo--></main>"));
+}
+
+#[test]
+fn parity_lazy_link_shadow_preloads_and_source_order() {
+    for show_lazy in [false, true] {
+        let state = json!({
+            "showFirst": true,
+            "showLazy": show_lazy,
+            "lazyText": "Lazy Shadow Active"
+        });
+        let opts = RenderOptions::new("index.html", "/");
+        let rt = render_runtime(fx::LAZY_LINK_SHADOW_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::lazy_link_shadow::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(&format!("lazy_link_shadow/show={show_lazy}"), &aot, &rt);
+        let html = std::str::from_utf8(&aot).unwrap();
+        let pos_a = html.find("ord-a.css").expect("ord-a preload missing");
+        let pos_b = html.find("ord-b.css").expect("ord-b preload missing");
+        assert!(pos_a < pos_b, "source order must place ord-a before ord-b");
+        assert_eq!(
+            html.contains(
+                "<link rel=\"preload\" as=\"style\" href=\"&#x2F;cdn&#x2F;lazy-shadow.css\">"
+            ),
+            show_lazy
+        );
+    }
+}
+
+#[test]
+fn parity_routed_lazy_preloads_nested_child_route_chain_and_client_deps() {
+    let raw_proto =
+        webui_protocol::WebUIProtocol::from_protobuf(fx::ROUTED_LAZY_DEPS_PROTO).unwrap();
+    assert!(
+        raw_proto
+            .client_fragments
+            .values()
+            .any(|f| !f.dependencies.is_empty()),
+        "precondition: deps-host must produce client_fragments with dependencies"
+    );
+
+    let rt_proto = Protocol::from_protobuf(fx::ROUTED_LAZY_DEPS_PROTO).unwrap();
+
+    // 1. Nested child-route component (`b-panel`) declaring another `<route>` (`c-leaf`)
+    // plus active lazy Shadow Link preload inside `c-leaf`.
+    for show_leaf_lazy in [false, true] {
+        let state = json!({
+            "showLeafLazy": show_leaf_lazy,
+            "leafMsg": "Deep Leaf"
+        });
+        let opts = RenderOptions::new("index.html", "/a/b/c");
+        let rt = render_runtime(fx::ROUTED_LAZY_DEPS_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::routed_lazy_deps::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(
+            &format!("routed_lazy_deps/abc/html/lazy={show_leaf_lazy}"),
+            &aot,
+            &rt,
+        );
+        assert_eq!(
+            std::str::from_utf8(&aot)
+                .unwrap()
+                .contains("<link rel=\"preload\" as=\"style\" href=\"leaf-lazy-s.css\">"),
+            show_leaf_lazy
+        );
+
+        let rt_partial = rt_proto
+            .render_partial(state.clone(), "index.html", "/a/b/c", "")
+            .unwrap();
+        let aot_partial =
+            fx::routed_lazy_deps::render_partial(&state, "index.html", "/a/b/c", "").unwrap();
+        assert_bytes_eq(
+            &format!("routed_lazy_deps/abc/partial/lazy={show_leaf_lazy}"),
+            aot_partial.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+        assert!(
+            aot_partial.contains("c-leaf"),
+            "partial chain must include nested child-route component c-leaf"
+        );
+    }
+
+    // 2. Active lazy region depending on a shared client-only fragment (`ClientFragmentData.dependencies`).
+    for (open_one, open_two) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = json!({
+            "openOne": open_one,
+            "openTwo": open_two,
+            "rowsOne": [{ "label": "r1" }],
+            "rowsTwo": [{ "label": "r2" }]
+        });
+        let opts = RenderOptions::new("index.html", "/deps");
+        let rt = render_runtime(fx::ROUTED_LAZY_DEPS_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::routed_lazy_deps::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(
+            &format!("routed_lazy_deps/deps/html/o1={open_one},o2={open_two}"),
+            &aot,
+            &rt,
+        );
+
+        let rt_partial = rt_proto
+            .render_partial(state.clone(), "index.html", "/deps", "")
+            .unwrap();
+        let aot_partial =
+            fx::routed_lazy_deps::render_partial(&state, "index.html", "/deps", "").unwrap();
+        assert_bytes_eq(
+            &format!("routed_lazy_deps/deps/partial/o1={open_one},o2={open_two}"),
+            aot_partial.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+    }
+}
+
+#[test]
+fn parity_routed_bundled_chunk_covered_closure_pruning() {
+    let raw_proto =
+        webui_protocol::WebUIProtocol::from_protobuf(fx::ROUTED_BUNDLED_CHUNKS_PROTO).unwrap();
+    assert!(
+        !raw_proto.style_chunks.is_empty(),
+        "precondition: routed_bundled_chunks must emit bundled style_chunks"
+    );
+
+    let rt_proto = Protocol::from_protobuf(fx::ROUTED_BUNDLED_CHUNKS_PROTO).unwrap();
+    let state = json!({});
+    let opts = RenderOptions::new("index.html", "/view");
+
+    let rt = render_runtime(fx::ROUTED_BUNDLED_CHUNKS_PROTO, true, &state, &opts).unwrap();
+    let aot = fx::routed_bundled_chunks::render_to_bytes(&state, &opts).unwrap();
+    assert_bytes_eq("routed_bundled_chunks/html", &aot, &rt);
+
+    for inv in ["", "01"] {
+        let rt_partial = rt_proto
+            .render_partial(state.clone(), "index.html", "/view", inv)
+            .unwrap();
+        let aot_partial =
+            fx::routed_bundled_chunks::render_partial(&state, "index.html", "/view", inv).unwrap();
+        assert_bytes_eq(
+            &format!("routed_bundled_chunks/partial/inv={inv}"),
+            aot_partial.as_bytes(),
+            rt_partial.as_bytes(),
         );
     }
 }

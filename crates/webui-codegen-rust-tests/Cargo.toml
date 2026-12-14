@@ -18,7 +18,6 @@ serde_json = { workspace = true }
 [build-dependencies]
 microsoft-webui = { path = "../webui", version = "3.5.1" }
 microsoft-webui-codegen-rust = { path = "../webui-codegen-rust", version = "3.5.1" }
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.1" }
 
 [dev-dependencies]
 criterion = { workspace = true }
