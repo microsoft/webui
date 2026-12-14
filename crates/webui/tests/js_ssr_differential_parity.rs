@@ -2889,3 +2889,161 @@ if (!s2.done) throw new Error("expected done");
         String::from_utf8_lossy(&out3.stderr)
     );
 }
+
+#[test]
+fn parity_canonical_utf8_object_key_order_unsorted_and_integer_keys() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>KeyOrder</title></head><body>
+  <div data-obj="{{obj}}">{{obj}}|{{{obj}}}</div>
+  <input type="text" value="{{obj}}" />
+  <order-card></order-card>
+</body></html>"#,
+        ),
+        (
+            "order-card.html",
+            r#"<template shadowrootmode="open"><p>{{obj.a}}|{{big.id}}</p></template>"#,
+        ),
+        (
+            "order-card.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class OrderCard extends WebUIElement {
+  @observable obj: Record<string, unknown> = {};
+  @observable big: Record<string, unknown> = {};
+}
+customElements.define("order-card", OrderCard);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    // Unsorted top-level and nested object keys with integer-like keys ("10", "2", "1"),
+    // BMP private-use ("\u{E000}") vs supplementary emoji ("\u{1F680}"), and a >2^53 integer.
+    let raw_state = concat!(
+        r#"{"z":9,"2":"two","10":"ten","#,
+        r#""obj":{"b":2,"2":"n2","10":"n10","\uD83D\uDE80":"rocket","\uE000":"pua","1":"n1","a":1},"#,
+        r#""big":{"z":1,"2":"b2","10":"b10","id":9007199254740993}}"#
+    );
+    let expected_obj_json =
+        "{\"1\":\"n1\",\"10\":\"n10\",\"2\":\"n2\",\"a\":1,\"b\":2,\"\u{E000}\":\"pua\",\"\u{1F680}\":\"rocket\"}";
+    let expected_big_json = "{\"10\":\"b10\",\"2\":\"b2\",\"id\":9007199254740993,\"z\":1}";
+
+    let rust_state: Value = serde_json::from_str(raw_state).unwrap();
+    let rust_html = fx.rust_render(&rust_state, &RenderOptions::new("index.html", "/"));
+    let rust_tape = webui_handler::OwnedJsonTape::parse_str(raw_state).expect("parse tape");
+    let mut tape_writer = StringWriter::default();
+    fx.handler()
+        .render(
+            &fx.protocol,
+            &rust_tape,
+            &RenderOptions::new("index.html", "/"),
+            &mut tape_writer,
+        )
+        .expect("rust tape render");
+    let rust_tape_html = tape_writer.0;
+    let rust_partial = fx
+        .protocol
+        .render_partial(rust_state, "index.html", "/", "")
+        .unwrap();
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "str", "stateString": raw_state },
+            { "kind": "render", "name": "bytes", "stateBytes": raw_state },
+            { "kind": "partial", "name": "partial-str", "stateString": raw_state, "entry": "index.html", "requestPath": "/", "inventory": "" },
+            { "kind": "partial", "name": "partial-bytes", "stateBytes": raw_state, "entry": "index.html", "requestPath": "/", "inventory": "" }
+        ]),
+    );
+
+    for (idx, label) in [(0, "string"), (1, "bytes")] {
+        let js_html = res[idx]["html"].as_str().unwrap();
+        assert!(
+            js_html.contains(expected_obj_json),
+            "JS raw binding ({label}) must sort object keys in UTF-8/code-point order: {js_html}"
+        );
+        assert!(
+            js_html.contains(&format!(
+                "\"big\":{expected_big_json},\"obj\":{expected_obj_json}"
+            )),
+            "JS #webui-data ({label}) must sort state keys in UTF-8/code-point order: {js_html}"
+        );
+        if !webui_handler::serde_json_preserves_order() {
+            assert_html_eq(
+                &format!("canonical key order render ({label})"),
+                js_html,
+                &rust_html,
+            );
+            assert_html_eq(
+                &format!("canonical key order tape render ({label})"),
+                js_html,
+                &rust_tape_html,
+            );
+        }
+    }
+    for (idx, label) in [(2, "string"), (3, "bytes")] {
+        let js_partial = res[idx]["json"].as_str().unwrap();
+        assert!(
+            js_partial.contains(&format!("\"big\":{expected_big_json},\"obj\":{expected_obj_json}")),
+            "JS renderPartial ({label}) must sort state keys in UTF-8/code-point order: {js_partial}"
+        );
+        assert_json_parity(
+            &format!("canonical key order partial ({label})"),
+            js_partial,
+            &rust_partial,
+        );
+    }
+}
+
+#[test]
+fn parity_inlined_light_dom_leaf_css_across_strategies() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{title}}</title></head><body>
+  <leaf-pill label="{{title}}"></leaf-pill>
+  <boundary name="b0"><leaf-pill label="{{extra}}"></leaf-pill></boundary>
+</body></html>"#,
+        ),
+        (
+            "leaf-pill.html",
+            r#"<template><span class="pill">{{label}}</span></template>"#,
+        ),
+        ("leaf-pill.css", ".pill { border-radius: 999px; }"),
+    ];
+
+    let state = json!({ "extra": "streamed", "title": "Inlined" });
+
+    for css in [CssStrategy::Link, CssStrategy::Style, CssStrategy::Module] {
+        let fx = CompiledFixture::build(
+            &files,
+            FixtureConfig {
+                css,
+                dom: DomStrategy::Light,
+                css_bundle: false,
+                plugin: Some(Plugin::WebUI),
+                asset_base: None,
+            },
+        );
+        let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+        let res = run_node_cases(
+            &fx.js_path,
+            &json!([{ "kind": "render", "name": format!("inlined-{css:?}"), "state": state }]),
+        );
+        assert_html_eq(
+            &format!("inlined Light-DOM leaf CSS ({css:?})"),
+            res[0]["html"].as_str().unwrap(),
+            &rust_html,
+        );
+    }
+}

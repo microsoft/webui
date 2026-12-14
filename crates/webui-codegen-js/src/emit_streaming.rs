@@ -269,19 +269,232 @@ function _strExpandTags(roots, reqPath) {
   }
   return out;
 }
-function _isKeySubset(base, cur) {
-  let bi = 0, ci = 0;
-  const delta = [];
-  while (ci < cur.length) {
-    if (bi === base.length) {
-      for (let k = ci; k < cur.length; k++) delta.push(cur[k]);
-      return delta;
-    }
-    if (cur[ci] < base[bi]) { delta.push(cur[ci]); ci++; }
-    else if (cur[ci] === base[bi]) { ci++; bi++; }
-    else return null;
+function _binHas(arr, key) {
+  let lo = 0, hi = arr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const cmp = _cmpKey(arr[mid], key);
+    if (cmp === 0) return true;
+    if (cmp < 0) lo = mid + 1;
+    else hi = mid - 1;
   }
-  return bi === base.length ? delta : null;
+  return false;
+}
+function _rsRecord(rs, k) {
+  if (rs.chgAll) return;
+  if (rs.chgKeys.indexOf(k) !== -1) return;
+  if (rs.chgKeys.length >= 32) { rs.chgAll = true; rs.chgKeys = []; return; }
+  rs.chgKeys.push(k);
+}
+function _rsChanged(rs, k) {
+  return rs.chgAll || rs.chgKeys.indexOf(k) !== -1;
+}
+function _walkValBytes(root, maxVisits, reqComplete) {
+  let total = 0, visits = 0;
+  const stack = [root];
+  while (stack.length > 0) {
+    const v = stack.pop();
+    visits++;
+    if (visits > maxVisits) return reqComplete ? null : total;
+    if (v === null || v === undefined) { total += 4; continue; }
+    const t = typeof v;
+    if (t === "boolean") { total += v ? 4 : 5; continue; }
+    if (t === "number" || t === "bigint") { total += reqComplete ? 24 : 1; continue; }
+    if (t === "string") { total += _enc(v).length + 2; continue; }
+    if (Array.isArray(v)) {
+      const len = v.length;
+      total += 2 + (len > 0 ? len - 1 : 0);
+      const rem = Math.max(0, maxVisits - (visits + stack.length));
+      if (reqComplete && len > rem) return null;
+      const lim = reqComplete ? len : Math.min(len, rem);
+      for (let i = 0; i < lim; i++) stack.push(v[i]);
+    } else if (t === "object") {
+      const ks = Object.keys(v);
+      let len = 0;
+      for (let i = 0; i < ks.length; i++) if (v[ks[i]] !== undefined) len++;
+      total += 2 + (len > 0 ? len - 1 : 0);
+      const rem = Math.max(0, maxVisits - (visits + stack.length));
+      if (reqComplete && len > rem) return null;
+      const lim = reqComplete ? len : Math.min(len, rem);
+      let pushed = 0;
+      for (let i = 0; i < ks.length && pushed < lim; i++) {
+        const k = ks[i];
+        if (v[k] === undefined) continue;
+        total += _enc(k).length + 3;
+        stack.push(v[k]);
+        pushed++;
+      }
+    }
+  }
+  return total;
+}
+function _estSavedBytes(k, v) {
+  const w = _walkValBytes(v, 4096, false);
+  return _enc(k).length + 4 + (w === null ? 0 : w);
+}
+function _boundExtraBytes(k, v) {
+  const w = _walkValBytes(v, 1024, true);
+  return w === null ? null : _enc(k).length + 4 + w;
+}
+function _ownerForTag(name) {
+  const cf = _CFRAG[name];
+  return cf ? cf.o : name;
+}
+function _ownersSubset(lhsTags, rhsTags, key) {
+  let needsLazy = false;
+  for (let i = 0; i < lhsTags.length; i++) {
+    const owner = _ownerForTag(lhsTags[i]);
+    const plan = _READS[owner];
+    if (!plan) continue;
+    let readsKey = false;
+    for (let j = 0; j < plan.r.length; j++) {
+      if (plan.r[j].k === key) { readsKey = true; break; }
+    }
+    if (!readsKey) continue;
+    if (plan.hl) needsLazy = true;
+    let found = false;
+    for (let j = 0; j < rhsTags.length; j++) {
+      if (_ownerForTag(rhsTags[j]) === owner) { found = true; break; }
+    }
+    if (!found) return null;
+  }
+  return needsLazy;
+}
+function _narrowShapeMatches(prevTags, curTags, key) {
+  if (prevTags.length === curTags.length && prevTags.every((t, i) => t === curTags[i])) return true;
+  const lp = _ownersSubset(prevTags, curTags, key);
+  if (lp === null) return false;
+  const lc = _ownersSubset(curTags, prevTags, key);
+  if (lc === null) return false;
+  if (!(lp || lc)) return true;
+  const prevLazy = prevTags.filter((t) => _CFRAG[t] && _CFRAG[t].e);
+  const curLazy = curTags.filter((t) => _CFRAG[t] && _CFRAG[t].e);
+  return prevLazy.length === curLazy.length && prevLazy.every((t, i) => t === curLazy[i]);
+}
+function _canReuseNarrow(rs, curNarrowTags, key) {
+  return _binHas(rs.narrow, key) && !_rsChanged(rs, key) && _narrowShapeMatches(rs.narrowTags, curNarrowTags, key);
+}
+function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curNarrowTags) {
+  if (rs.seq === null || !_isObj(s) || rs.chgAll) return null;
+  let objNonEmpty = false;
+  const sKeys = Object.keys(s);
+  for (let i = 0; i < sKeys.length; i++) { if (s[sKeys[i]] !== undefined) { objNonEmpty = true; break; } }
+  if (!objNonEmpty) return null;
+  if (!rs.full && rs.whole.length === 0 && rs.narrow.length === 0) return null;
+  if (reqFull) {
+    if (rs.full) {
+      if (rs.chgKeys.length === 0) return { seq: rs.seq, delta: null, resultFull: true, nextWhole: [] };
+      let hasUnchanged = false;
+      for (let i = 0; i < sKeys.length; i++) {
+        const k = sKeys[i];
+        if (k !== "$webui" && s[k] !== undefined && !_rsChanged(rs, k)) { hasUnchanged = true; break; }
+      }
+      if (!hasUnchanged) return null;
+      _sortKeys(rs.chgKeys);
+      return { seq: rs.seq, delta: _writeSelectedState(s, 1, rs.chgKeys, null), resultFull: true, nextWhole: [] };
+    }
+    const retained = [];
+    for (let i = 0; i < rs.whole.length; i++) {
+      const k = rs.whole[i];
+      if (k !== "$webui" && !_rsChanged(rs, k) && _h(s, k) && s[k] !== undefined) retained.push(k);
+    }
+    if (retained.length === 0) return null;
+    return { seq: rs.seq, delta: _writeSelectedState(s, 2, retained, null), resultFull: true, nextWhole: [] };
+  }
+  if (rs.full) {
+    if (reads !== null) return null;
+    for (let i = 0; i < rs.chgKeys.length; i++) {
+      if (!_binHas(curWhole, rs.chgKeys[i])) return null;
+    }
+    let savedBytes = 0, extraBytes = 0;
+    for (let i = 0; i < sKeys.length; i++) {
+      const k = sKeys[i];
+      if (k === "$webui" || s[k] === undefined) continue;
+      if (_binHas(curWhole, k)) {
+        if (!_rsChanged(rs, k)) savedBytes += _estSavedBytes(k, s[k]);
+      } else {
+        const eb = _boundExtraBytes(k, s[k]);
+        if (eb === null) return null;
+        extraBytes += eb;
+      }
+    }
+    if (savedBytes < 256 || savedBytes < extraBytes) return null;
+    const dk = [];
+    for (let i = 0; i < curWhole.length; i++) if (_rsChanged(rs, curWhole[i])) dk.push(curWhole[i]);
+    return { seq: rs.seq, delta: dk.length === 0 ? null : _writeSelectedState(s, 1, dk, null), resultFull: true, nextWhole: [] };
+  }
+  for (let i = 0; i < rs.narrow.length; i++) {
+    const nk = rs.narrow[i];
+    if (!_binHas(curWhole, nk) && !_binHas(curNarrowKeys, nk)) return null;
+  }
+  const prev = rs.whole, deltaKeys = [], nextWhole = [];
+  let pi = 0, ci = 0, reusedPresent = 0, extraBytes = 0, hasExtra = false;
+  while (pi < prev.length || ci < curWhole.length) {
+    const cmp = pi < prev.length ? (ci < curWhole.length ? _cmpKey(prev[pi], curWhole[ci]) : -1) : 1;
+    if (cmp < 0) {
+      const k = prev[pi++];
+      if (_rsChanged(rs, k) || _binHas(curNarrowKeys, k)) return null;
+      nextWhole.push(k);
+      if (_h(s, k) && s[k] !== undefined) {
+        hasExtra = true;
+        const eb = _boundExtraBytes(k, s[k]);
+        if (eb === null) return null;
+        extraBytes += eb;
+      }
+    } else if (cmp > 0) {
+      const k = curWhole[ci++];
+      deltaKeys.push(k);
+      nextWhole.push(k);
+    } else {
+      const k = curWhole[ci++];
+      pi++;
+      nextWhole.push(k);
+      if (_rsChanged(rs, k)) deltaKeys.push(k);
+      else if (_h(s, k) && s[k] !== undefined) reusedPresent++;
+    }
+  }
+  let savedBytes = 0;
+  if (hasExtra && reusedPresent > 0) {
+    const target = extraBytes > 256 ? extraBytes : 256;
+    let p2 = 0, c2 = 0;
+    while (p2 < prev.length && c2 < curWhole.length) {
+      const cmp = _cmpKey(prev[p2], curWhole[c2]);
+      if (cmp < 0) p2++;
+      else if (cmp > 0) c2++;
+      else {
+        const k = curWhole[c2++];
+        p2++;
+        if (_rsChanged(rs, k) || !_h(s, k) || s[k] === undefined) continue;
+        savedBytes += _estSavedBytes(k, s[k]);
+        if (savedBytes >= target) break;
+      }
+    }
+  }
+  let reusedNarrow = 0, remNarrow = 0;
+  for (let i = 0; i < curNarrowKeys.length; i++) {
+    const nk = curNarrowKeys[i];
+    if (_canReuseNarrow(rs, curNarrowTags, nk)) {
+      if (_h(s, nk) && s[nk] !== undefined) reusedNarrow++;
+    } else {
+      remNarrow++;
+    }
+  }
+  if (reusedPresent === 0 && reusedNarrow === 0) return null;
+  if (hasExtra && (savedBytes < 256 || savedBytes < extraBytes)) return null;
+  if (reads !== null && reusedNarrow > 0) {
+    const kept = [];
+    for (let i = 0; i < reads.keys.length; i++) {
+      const rk = reads.keys[i];
+      if (_canReuseNarrow(rs, curNarrowTags, rk)) delete reads.roots[rk];
+      else kept.push(rk);
+    }
+    reads.keys = kept;
+  }
+  const hasNarrowDelta = remNarrow > 0 && reads !== null && reads.keys.length > 0;
+  let delta = null;
+  if (hasNarrowDelta) delta = _writeSelectedState(s, 1, deltaKeys, reads);
+  else if (deltaKeys.length > 0) delta = _writeSelectedState(s, 1, deltaKeys, null);
+  return { seq: rs.seq, delta, resultFull: false, nextWhole };
 }
 function _strScriptOpen(ctx) {
   let s = '<script type="application/json" data-webui-boundary';
@@ -325,30 +538,28 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
 
     out.push_str(
         r#"  const hasNarrow = reads !== null;
-  const seq = st.nextSeq;
-  const canRef = _isObj(ctx.s) && Object.keys(ctx.s).length > 0 && st.lastStateSeq !== null
-    && st.lastStateRev === st.stateRev && (st.lastStateFull || st.lastStateKeys.length > 0);
-  let stateRef = null, stateDelta = null, stateJson = null;
-  if (canRef) {
-    if (hasNarrow || st.lastStateNarrow) {
-      if (hasNarrow && st.lastStateNarrow && allTags.length === st.lastStateKeys.length
-          && allTags.every((v, i) => v === st.lastStateKeys[i])) {
-        stateRef = st.lastStateSeq;
-      }
-    } else if (reqFull) {
-      stateRef = st.lastStateSeq;
-      if (!st.lastStateFull) {
-        stateDelta = _writeSelectedState(ctx.s, 2, st.lastStateKeys, null);
-      }
-    } else if (!st.lastStateFull) {
-      const diff = _isKeySubset(st.lastStateKeys, surf.keys);
-      if (diff !== null) {
-        stateRef = st.lastStateSeq;
-        if (diff.length > 0) stateDelta = _writeSelectedState(ctx.s, 1, diff, null);
-      }
+  const curNarrowKeys = hasNarrow ? reads.keys.slice() : [];
+  const curNarrowTags = [];
+  if (hasNarrow) {
+    for (let i = 0; i < allTags.length; i++) {
+      const nm = allTags[i], cf = _CFRAG[nm];
+      const rel = cf ? (cf.e || _h(_READS, cf.o)) : _h(_READS, nm);
+      if (rel) curNarrowTags.push(nm);
     }
+    _sortKeys(curNarrowTags);
+    let w = 0;
+    for (let i = 0; i < curNarrowTags.length; i++) {
+      if (i === 0 || curNarrowTags[i] !== curNarrowTags[i - 1]) curNarrowTags[w++] = curNarrowTags[i];
+    }
+    curNarrowTags.length = w;
   }
-  if (stateRef === null) {
+  const seq = st.nextSeq;
+  const planned = _planRangeStateRef(st.rs, ctx.s, surf.keys, reqFull, reads, curNarrowKeys, curNarrowTags);
+  let stateRef = null, stateDelta = null, stateJson = null;
+  if (planned !== null) {
+    stateRef = planned.seq;
+    stateDelta = planned.delta;
+  } else {
     stateJson = _writeSelectedState(ctx.s, surf.mode, surf.keys, reads);
   }
   let chainJson = [];
@@ -375,7 +586,17 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
   const styleRoots = firstCheckpoint ? [ctx.entryId].concat(newTmplTags) : newTmplTags;
   const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true);
   st.inlineStyleSrcs = [];
-  for (let i = 0; i < styles.resNames.length; i++) {
+"#,
+    );
+
+    if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
+        out.push_str(
+            "  _addStyleOnlyInlined(ctx, styles.resNames, cssHrefs, styleSpecs, deferredMods);\n",
+        );
+    }
+
+    out.push_str(
+        r#"  for (let i = 0; i < styles.resNames.length; i++) {
     const si = _SIDX[styles.resNames[i]];
     if (si !== undefined) _setBit(st.sentStyles, si);
   }
@@ -420,7 +641,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
         }
       }
       if (!uFull) {
-        const sorted = Array.from(keySet).sort();
+        const sorted = _sortKeys(Array.from(keySet));
         uKeys.length = 0;
         for (let i = 0; i < sorted.length; i++) uKeys.push(sorted[i]);
       } else {
@@ -430,11 +651,26 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     st.updatePlans[target] = { full: uFull, keys: uKeys, tags: allTags.slice() };
   }
 
-  st.lastStateSeq = seq;
-  st.lastStateRev = st.stateRev;
-  st.lastStateFull = reqFull;
-  st.lastStateNarrow = hasNarrow;
-  st.lastStateKeys = hasNarrow ? allTags.slice() : (reqFull ? [] : surf.keys.slice());
+  const rs = st.rs;
+  rs.seq = seq;
+  rs.chgAll = false;
+  rs.chgKeys = [];
+  if (planned !== null && planned.resultFull) {
+    rs.full = true;
+    rs.whole = [];
+    rs.narrow = [];
+    rs.narrowTags = [];
+  } else if (planned !== null) {
+    rs.full = false;
+    rs.whole = planned.nextWhole;
+    rs.narrow = hasNarrow ? curNarrowKeys : [];
+    rs.narrowTags = hasNarrow ? curNarrowTags : [];
+  } else {
+    rs.full = reqFull;
+    rs.whole = reqFull ? [] : surf.keys.slice();
+    rs.narrow = (!reqFull && hasNarrow) ? curNarrowKeys : [];
+    rs.narrowTags = (!reqFull && hasNarrow) ? curNarrowTags : [];
+  }
   st.capTags = [];
   st.capSeen = new Set();
   st.bootstrapSent = true;
@@ -1533,20 +1769,26 @@ function _jeq(a, b) {{
   return true;
 }}
 function _overlayState(cur, next, clone) {{
-  if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, changed: true }};
-  if (!_isObj(cur)) return {{ state: clone ? _cloneJson(next) : _copyOwnObj(next), changed: true }};
+  if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, changed: true, chgAll: true, chgKeys: [] }};
+  if (!_isObj(cur)) return {{ state: clone ? _cloneJson(next) : _copyOwnObj(next), changed: true, chgAll: true, chgKeys: [] }};
   const keys = Object.keys(next);
   let changed = false;
   const merged = _copyOwnObj(cur);
+  const chgKeys = [];
+  let chgAll = false;
   for (let i = 0; i < keys.length; i++) {{
     const k = keys[i], nv = next[k];
     if (nv === undefined) continue;
     if (!_h(cur, k) || !_jeq(cur[k], nv)) {{
       changed = true;
       _setOwn(merged, k, clone ? _cloneJson(nv) : nv);
+      if (!chgAll) {{
+        if (chgKeys.length >= 32) {{ chgAll = true; chgKeys.length = 0; }}
+        else chgKeys.push(k);
+      }}
     }}
   }}
-  return {{ state: merged, changed }};
+  return {{ state: merged, changed, chgAll, chgKeys }};
 }}
 export function streamResponse(options) {{
   const entryId = (options && options.entry) || _DEF_ENTRY;
@@ -1576,11 +1818,7 @@ export function streamResponse(options) {{
     nextSpanId: 0,
     nextSeq: 0,
     stateRev: 0,
-    lastStateSeq: null,
-    lastStateRev: 0,
-    lastStateFull: false,
-    lastStateNarrow: false,
-    lastStateKeys: [],
+    rs: {{ seq: null, full: false, whole: [], narrow: [], narrowTags: [], chgAll: false, chgKeys: [] }},
     bootstrapSent: false,
     bodyEnded: false,
     inventory: [],
@@ -1670,7 +1908,11 @@ export function streamResponse(options) {{
       ctx._so = _isObj(ctx.s);
       ctx.inj = inj;
       ctx.ab = ab;
-      if (ov.changed) st.stateRev++;
+      if (ov.changed) {{
+        st.stateRev++;
+        if (ov.chgAll) {{ st.rs.chgAll = true; st.rs.chgKeys = []; }}
+        else for (let i = 0; i < ov.chgKeys.length; i++) _rsRecord(st.rs, ov.chgKeys[i]);
+      }}
       const p = st.pending;
       st.pending = null;
       st.activeBoundary = p.instanceId;

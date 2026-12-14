@@ -286,7 +286,32 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
             "  if (ctx.vLight) { res += _writeVirtualStyle(ctx, false, ctx.vLight); ctx.vLight = \"\"; }\n",
         );
     }
-    if !analyzed.flags.has_routes && !analyzed.flags.has_lazy_if && !analyzed.flags.has_virtual {
+    if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
+        out.push_str(
+            r#"function _addStyleOnlyInlined(ctx, resNames, cssHrefs, styleSpecs, deferredMods) {
+  for (let i = 0; i < resNames.length; i++) {
+    const tag = resNames[i], c = _COMP[tag];
+    if (!c || !c.soi) continue;
+    if (_CSS_STRAT === 0 && c.href) {
+      if (cssHrefs.indexOf(c.href) === -1) cssHrefs.push(c.href);
+    } else if (_CSS_STRAT === 2 && c.muri) {
+      if (styleSpecs.indexOf(tag) === -1) styleSpecs.push(tag);
+      const idx = _CIDX[tag];
+      if ((idx === undefined || !_hasBit(ctx.rc, idx)) && !deferredMods.some((m) => m[0] === tag)) {
+        deferredMods.push([tag, c.muri]);
+      }
+    }
+  }
+}
+"#,
+        );
+    }
+
+    if !analyzed.flags.has_routes
+        && !analyzed.flags.has_lazy_if
+        && !analyzed.flags.has_virtual
+        && !(analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style)
+    {
         out.push_str(
             r#"  const plan = _getStaticPlan(ctx.entryId);
   const reach = plan.reach;
@@ -387,7 +412,18 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
   const styles = _collectStyleDelta(styleRoots, null, _CSS_STRAT === 1 ? ctx.bis : null, true);
-  const styleInv = _styleInvHex(styles.resNames);
+"#,
+        );
+        if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
+            out.push_str(
+                r#"  const defMods = [];
+  _addStyleOnlyInlined(ctx, styles.resNames, cssHrefs, styleSpecs, defMods);
+  for (let i = 0; i < defMods.length; i++) res += _emitCssModule(ctx, defMods[i][0]);
+"#,
+            );
+        }
+        out.push_str(
+            r#"  const styleInv = _styleInvHex(styles.resNames);
   const templatesJson = _buildBootstrapTemplatesJson(reach);
   const stateJson = _writeSelectedState(s, surf.mode, surf.keys, reads);
   res += '<script type="application/json" id="webui-data"';

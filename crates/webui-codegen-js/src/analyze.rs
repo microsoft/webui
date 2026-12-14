@@ -113,6 +113,7 @@ pub(crate) struct FeatureFlags {
     pub(crate) has_raw_bindings: bool,
     pub(crate) has_string_length: bool,
     pub(crate) has_style_escaping: bool,
+    pub(crate) has_style_only_inlined: bool,
 }
 
 /// Precomputed per-component metadata needed by codegen.
@@ -120,6 +121,7 @@ pub(crate) struct PreparedComponent<'a> {
     pub(crate) uses_shadow_dom: bool,
     pub(crate) is_interaction: bool,
     pub(crate) inert_ssr_only: bool,
+    pub(crate) style_only_inlined: bool,
     pub(crate) css_href: &'a str,
     pub(crate) escaped_css: String,
     pub(crate) css_needs_escape: bool,
@@ -425,8 +427,14 @@ fn build_component_index<'a>(protocol: &'a WebUIProtocol) -> BTreeMap<&'a str, u
     map
 }
 
+fn has_style_only_inlined_components(protocol: &WebUIProtocol) -> bool {
+    protocol.components.keys().any(|tag| {
+        !protocol.fragments.contains_key(tag) && protocol.component_style_resource(tag).is_some()
+    })
+}
+
 fn build_style_resource_index<'a>(protocol: &'a WebUIProtocol) -> BTreeMap<&'a str, u32> {
-    if protocol.style_chunks.is_empty() {
+    if protocol.style_chunks.is_empty() && !has_style_only_inlined_components(protocol) {
         return BTreeMap::new();
     }
     let mut sorted: Vec<&'a str> = protocol
@@ -489,6 +497,7 @@ fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
         has_hydration_reads: !protocol.hydration_reads.is_empty(),
         has_style_closures: !protocol.style_closures.is_empty(),
         has_component_assets: !protocol.component_asset_style_preloads.is_empty(),
+        has_style_only_inlined: has_style_only_inlined_components(protocol),
         ..FeatureFlags::default()
     };
 
@@ -607,6 +616,7 @@ fn build_prepared_components<'a>(
                 uses_shadow_dom: comp.uses_shadow_dom,
                 is_interaction,
                 inert_ssr_only: comp.inert_ssr_only,
+                style_only_inlined: !protocol.fragments.contains_key(tag),
                 css_href: comp.css_href.as_str(),
                 escaped_css,
                 css_needs_escape,

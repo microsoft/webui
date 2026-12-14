@@ -166,6 +166,14 @@ fn emit_component_table(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         out.push_str(if comp.is_interaction { "true" } else { "false" });
         out.push_str(",inert:");
         out.push_str(if comp.inert_ssr_only { "true" } else { "false" });
+        if analyzed.flags.has_style_only_inlined {
+            out.push_str(",soi:");
+            out.push_str(if comp.style_only_inlined {
+                "true"
+            } else {
+                "false"
+            });
+        }
         out.push_str(",href:");
         push_js_string(out, comp.css_href);
         out.push_str(",css:");
@@ -736,7 +744,7 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 
     out.push_str(
         r#"  const styles = _collectStyleDelta(needed, clientInv, null, false);
-  const sortedNeeded = needed.slice().sort();
+  const sortedNeeded = _sortKeys(needed.slice());
   let tmplJson = "{", tw = false;
   for (let i = 0; i < sortedNeeded.length; i++) {
     const tag = sortedNeeded[i];
@@ -755,7 +763,7 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
   const f = (k, v) => { out += (w ? "," : "") + '"' + k + '":' + v; w = true; };
   if (_BUILD_ID) f("buildId", JSON.stringify(_BUILD_ID));
   if (dedupTags.length > 0) f("cacheTags", JSON.stringify(dedupTags));
-  f("chain", JSON.stringify(chainArr));
+  f("chain", _json(chainArr));
   f("componentStyles", styles.json);
   f("inventory", JSON.stringify(_encInv(updatedInv)));
   f("path", JSON.stringify(requestPath));

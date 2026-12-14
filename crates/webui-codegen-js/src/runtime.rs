@@ -33,7 +33,6 @@ let _lv;
 const _B = typeof Buffer === "function" && typeof Bun === "undefined" ? Buffer : null;
 const _te = _B ? null : new TextEncoder();
 let _td = null;
-const _RAW_JSON = typeof JSON.rawJSON === "function" ? JSON.rawJSON : null;
 const _HAS_JSON_SRC = (() => {
   let ok = false;
   JSON.parse("1", (_k, _v, c) => { ok = !!(c && c.source === "1"); return 1; });
@@ -45,6 +44,35 @@ function _enc(s) { return _B ? _B.from(s) : _te.encode(s); }
 function _setOwn(dst, k, v) {
   if (k === "__proto__") Object.defineProperty(dst, k, { value: v, writable: true, enumerable: true, configurable: true });
   else dst[k] = v;
+}
+function _cmpKey(a, b) {
+  const na = a.length, nb = b.length, lim = na < nb ? na : nb;
+  for (let i = 0; i < lim; i++) {
+    let ca = a.charCodeAt(i), cb = b.charCodeAt(i);
+    if (ca !== cb) {
+      if (ca >= 0xd800 && ca <= 0xdbff && i + 1 < na) {
+        const lo = a.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) ca = 0x10000 + ((ca - 0xd800) << 10) + (lo - 0xdc00);
+      }
+      if (cb >= 0xd800 && cb <= 0xdbff && i + 1 < nb) {
+        const lo = b.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) cb = 0x10000 + ((cb - 0xd800) << 10) + (lo - 0xdc00);
+      }
+      return ca < cb ? -1 : 1;
+    }
+  }
+  return na - nb;
+}
+function _sortKeys(ks) {
+  const n = ks.length;
+  if (n < 2) return ks;
+  for (let i = 1; i < n; i++) {
+    if (_cmpKey(ks[i - 1], ks[i]) > 0) {
+      ks.sort(_cmpKey);
+      break;
+    }
+  }
+  return ks;
 }
 function _hasLongDigits(s) {
   let run = 0;
@@ -151,32 +179,37 @@ function _parseState(v) {
   }
   return v;
 }
-function _unwrapJson(v) {
-  return v !== null && typeof v === "object" && typeof v.toJSON === "function" ? v.toJSON() : v;
+function _unwrapJson(v, key) {
+  return v !== null && typeof v === "object" && typeof v.toJSON === "function" ? v.toJSON(key) : v;
 }
-function _jsonBigIter(root) {
-  const prim = (v) => {
-    const t = typeof v;
-    if (t === "bigint") return "" + v;
-    if (v === null || t === "boolean" || t === "number" || t === "string") return JSON.stringify(v);
-    return undefined;
-  };
-  root = _unwrapJson(root);
-  if (root === null || typeof root !== "object") return prim(root);
+function _json(root) {
+  root = _unwrapJson(root, "");
+  if (root === null) return "null";
+  const rt = typeof root;
+  if (rt === "string") return JSON.stringify(root);
+  if (rt === "number") return Number.isFinite(root) ? "" + root : "null";
+  if (rt === "boolean" || rt === "bigint") return "" + root;
+  if (rt !== "object") return undefined;
   let out = "";
   const stack = [];
+  const hasCycle = (obj) => {
+    for (let i = 0; i < stack.length; i++) if (stack[i].c === obj) return true;
+    return false;
+  };
   const pushVal = (v, inArr) => {
-    if (v === null || typeof v !== "object") {
-      const p = prim(v);
-      out += p === undefined ? (inArr ? "null" : "") : p;
-      return;
-    }
+    if (v === null) { out += "null"; return; }
+    const t = typeof v;
+    if (t === "string") { out += JSON.stringify(v); return; }
+    if (t === "number") { out += Number.isFinite(v) ? "" + v : "null"; return; }
+    if (t === "boolean" || t === "bigint") { out += "" + v; return; }
+    if (t !== "object") { if (inArr) out += "null"; return; }
+    if (hasCycle(v)) throw new TypeError("Converting circular structure to JSON");
     if (Array.isArray(v)) {
       out += "[";
       stack.push({ a: true, c: v, i: 0, first: true });
     } else {
       out += "{";
-      stack.push({ a: false, c: v, ks: Object.keys(v), i: 0, first: true });
+      stack.push({ a: false, c: v, ks: _sortKeys(Object.keys(v)), i: 0, first: true });
     }
   };
   pushVal(root, false);
@@ -185,11 +218,12 @@ function _jsonBigIter(root) {
     if (top.a) {
       if (top.i >= top.c.length) { out += "]"; stack.pop(); continue; }
       if (top.i > 0) out += ",";
-      pushVal(_unwrapJson(top.c[top.i++]), true);
+      const idx = top.i++;
+      pushVal(_unwrapJson(top.c[idx], "" + idx), true);
     } else {
       if (top.i >= top.ks.length) { out += "}"; stack.pop(); continue; }
       const k = top.ks[top.i++];
-      const v = _unwrapJson(top.c[k]);
+      const v = _unwrapJson(top.c[k], k);
       const t = typeof v;
       if (v === undefined || t === "function" || t === "symbol") continue;
       if (!top.first) out += ",";
@@ -199,19 +233,6 @@ function _jsonBigIter(root) {
     }
   }
   return out;
-}
-function _jsonBig(root) {
-  if (_RAW_JSON !== null) {
-    return JSON.stringify(root, (_k, x) => (typeof x === "bigint" ? _RAW_JSON("" + x) : x));
-  }
-  return _jsonBigIter(root);
-}
-function _json(v) {
-  if (typeof v === "bigint") return "" + v;
-  try { return JSON.stringify(v); } catch (e) {
-    if (e instanceof TypeError) return _jsonBig(v);
-    throw e;
-  }
 }
 function _isObj(v) { return v !== null && typeof v === "object" && !Array.isArray(v); }
 function _e(s) {
@@ -337,7 +358,7 @@ function _tr(v) {
   return true;
 }
 function _sj(s) { return s.indexOf("</") === -1 ? s : s.replaceAll("</", "<\\/"); }
-function _jstr(v) { return _sj(JSON.stringify(v)); }
+function _jstr(v) { return _sj(_json(v)); }
 "#,
     );
 
@@ -645,10 +666,11 @@ fn emit_style_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 }
 function _emitBatchImportmap(modules, nonce) {
   if (modules.length === 0) return "";
+  const sorted = modules.slice().sort((a, b) => _cmpKey(a[0], b[0]));
   let body = '{"imports":{';
-  for (let i = 0; i < modules.length; i++) {
+  for (let i = 0; i < sorted.length; i++) {
     if (i > 0) body += ",";
-    body += JSON.stringify(modules[i][0]) + ":" + JSON.stringify(modules[i][1]);
+    body += JSON.stringify(sorted[i][0]) + ":" + JSON.stringify(sorted[i][1]);
   }
   body += "}}";
   let t = '<script type="importmap"';
@@ -967,9 +989,8 @@ function _chainEntryJson(e) {
   if (e.ex) o.exact = true;
   if (e.inv && e.inv.length > 0) o.invalidates = e.inv;
   if (e.ka) o.keepAlive = true;
-  const pkeys = Object.keys(e.params);
+  const pkeys = _sortKeys(Object.keys(e.params));
   if (pkeys.length > 0) {
-    pkeys.sort();
     const po = Object.create(null);
     for (let i = 0; i < pkeys.length; i++) po[pkeys[i]] = e.params[pkeys[i]];
     o.params = po;
@@ -1017,7 +1038,7 @@ fn emit_hydration_read_helpers(out: &mut String) {
       if (roots[r.k]) roots[r.k].push({ plan, node: r.n });
     }
   }
-  const keys = Object.keys(roots).sort();
+  const keys = _sortKeys(Object.keys(roots));
   const compact = new Set();
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i], sels = roots[k];
@@ -1072,7 +1093,7 @@ function _shapeReads(val, initReads, includeLazy, compactLen) {
       if (!byKey[k]) byKey[k] = [];
       byKey[k].push({ p: r.p.slice(1), a: r.a, s: r.s });
     }
-    const ks = Object.keys(byKey).sort();
+    const ks = _sortKeys(Object.keys(byKey));
     let out = "{", first = true;
     for (let i = 0; i < ks.length; i++) {
       const k = ks[i];
@@ -1151,14 +1172,16 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     // Full state minus $webui
     if (!_isObj(s)) return _json(s);
     if (!_h(s, "$webui")) return _json(s);
-    const ks = Object.keys(s);
+    const ks = _sortKeys(Object.keys(s));
     let out = "{", first = true;
     for (let i = 0; i < ks.length; i++) {
       const k = ks[i];
-      if (k === "$webui" || s[k] === undefined) continue;
+      if (k === "$webui") continue;
+      const j = _json(s[k]);
+      if (j === undefined) continue;
       if (!first) out += ",";
       first = false;
-      out += JSON.stringify(k) + ":" + _json(s[k]);
+      out += JSON.stringify(k) + ":" + j;
     }
     return out + "}";
   }
@@ -1166,14 +1189,16 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     // FullExcept: all keys of s except `keys` and `$webui`
     if (!_isObj(s)) return "{}";
     const skip = new Set(keys);
-    const ks = Object.keys(s);
+    const ks = _sortKeys(Object.keys(s));
     let out = "{", first = true;
     for (let i = 0; i < ks.length; i++) {
       const k = ks[i];
-      if (k === "$webui" || skip.has(k) || s[k] === undefined) continue;
+      if (k === "$webui" || skip.has(k)) continue;
+      const j = _json(s[k]);
+      if (j === undefined) continue;
       if (!first) out += ",";
       first = false;
-      out += JSON.stringify(k) + ":" + _json(s[k]);
+      out += JSON.stringify(k) + ":" + j;
     }
     return out + "}";
   }
@@ -1184,10 +1209,12 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     let out = "{", first = true;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (k === "$webui" || !_h(s, k) || s[k] === undefined) continue;
+      if (k === "$webui" || !_h(s, k)) continue;
+      const j = _json(s[k]);
+      if (j === undefined) continue;
       if (!first) out += ",";
       first = false;
-      out += JSON.stringify(k) + ":" + _json(s[k]);
+      out += JSON.stringify(k) + ":" + j;
     }
     return out + "}";
   }
@@ -1199,20 +1226,23 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             r#"  let ai = 0, ni = 0, out = "{", first = true;
   while (ai < keys.length || ni < reads.keys.length) {
     let k, isNarrow = false;
-    if (ai < keys.length && (ni >= reads.keys.length || keys[ai] <= reads.keys[ni])) {
+    if (ai < keys.length && (ni >= reads.keys.length || _cmpKey(keys[ai], reads.keys[ni]) <= 0)) {
       k = keys[ai++];
     } else {
       k = reads.keys[ni++];
       isNarrow = true;
     }
     if (k === "$webui" || !_h(s, k) || s[k] === undefined) continue;
-    if (!first) out += ",";
-    first = false;
-    out += JSON.stringify(k) + ":";
     if (isNarrow) {
-      out += _shapeValue(s[k], reads.roots[k], reads.includeLazy, reads.compact.has(k));
+      if (!first) out += ",";
+      first = false;
+      out += JSON.stringify(k) + ":" + _shapeValue(s[k], reads.roots[k], reads.includeLazy, reads.compact.has(k));
     } else {
-      out += _json(s[k]);
+      const j = _json(s[k]);
+      if (j === undefined) continue;
+      if (!first) out += ",";
+      first = false;
+      out += JSON.stringify(k) + ":" + j;
     }
   }
   return out + "}";
@@ -1303,8 +1333,8 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
     }
     clMap[root] = ord;
   }
-  const clKeys = Object.keys(clMap).sort();
-  const resKeys = Object.keys(resMap).sort();
+  const clKeys = _sortKeys(Object.keys(clMap));
+  const resKeys = _sortKeys(Object.keys(resMap));
   let json = '{"closures":{';
   for (let i = 0; i < clKeys.length; i++) {
     if (i > 0) json += ",";
@@ -1372,7 +1402,7 @@ function _collectStateSurface(tags, isHydration) {
       return { mode: 0, keys: [] };
     }
   }
-  keys.sort();
+  _sortKeys(keys);
   const dedup = [];
   for (let i = 0; i < keys.length; i++) {
     if (i === 0 || keys[i] !== keys[i - 1]) dedup.push(keys[i]);
