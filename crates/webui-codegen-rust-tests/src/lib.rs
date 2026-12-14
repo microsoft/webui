@@ -3,6 +3,8 @@
 
 //! Compiled AOT fixture modules and shared benchmark state definitions.
 
+#![deny(rust_2024_compatibility)]
+
 use serde::Serialize;
 use serde_json::{json, Value};
 use webui_state::WebUIState;

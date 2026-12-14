@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use serde::ser::SerializeMap;
 use serde_json::{Map, Value};
 
 pub use crate::route_handler::RouteChainEntry;
@@ -16,7 +17,7 @@ use crate::route_handler::{
 };
 use crate::route_matcher::{compute_route_base, split_request_path, validate_param};
 use crate::{
-    HandlerError, KeyView, ProjectedState, ResponseWriter, Result, StateRef,
+    HandlerError, KeyView, ResponseWriter, Result, StateObjectRef, StateRef,
     StateWithoutReservedKey, STATE_INJECT_KEY,
 };
 
@@ -932,7 +933,7 @@ fn write_partial_state_json(
         return sink.write("{}");
     };
     if let Some(events) = narrow_reads {
-        events.write_json(scratch, state, KeyView::Borrowed(nav_keys))?;
+        events.write_partial_json(scratch, state, KeyView::Borrowed(nav_keys))?;
         let text =
             std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
         sink.write(text)?;
@@ -948,11 +949,48 @@ fn write_partial_state_json(
     write_serialized_raw(
         sink,
         scratch,
-        &ProjectedState {
-            value: state,
-            keys: KeyView::Borrowed(nav_keys),
+        &SortedProjectedState {
+            obj,
+            keys: nav_keys,
         },
     )
+}
+
+/// Borrowed serializer that always emits `keys` in sorted allowlist order
+/// (matching `route_handler::select_owned_state` even under `serde_json/preserve_order`)
+/// without deep-copying selected subtrees into `Value`.
+struct SortedProjectedState<'a> {
+    obj: StateObjectRef<'a>,
+    keys: &'a [&'static str],
+}
+
+impl serde::Serialize for SortedProjectedState<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut out = serializer.serialize_map(None)?;
+        if let Some(map) = self.obj.as_json_map() {
+            for &key in self.keys {
+                if key == STATE_INJECT_KEY {
+                    continue;
+                }
+                if let Some(value) = map.get(key) {
+                    out.serialize_entry(key, value)?;
+                }
+            }
+            return out.end();
+        }
+        for &key in self.keys {
+            if key == STATE_INJECT_KEY {
+                continue;
+            }
+            if let Some(value) = self.obj.get(key) {
+                out.serialize_entry(key, &value)?;
+            }
+        }
+        out.end()
+    }
 }
 
 fn write_serialized_raw<T: serde::Serialize + ?Sized>(

@@ -1917,9 +1917,9 @@ where
 /// is smaller: hydration keys with direct map lookup for wide states, or state
 /// entries with binary-search membership for compact states. Non-object states
 /// carry nothing hydratable and serialize as an empty object.
-pub(crate) struct ProjectedState<'a> {
-    pub(crate) value: StateRef<'a>,
-    pub(crate) keys: KeyView<'a>,
+struct ProjectedState<'a> {
+    value: StateRef<'a>,
+    keys: KeyView<'a>,
 }
 
 impl Serialize for ProjectedState<'_> {

@@ -1156,7 +1156,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "                FragEdge::Sub(__sid) | FragEdge::Lazy(__sid, _) => {{ __stack.push((__sid, __base.clone(), __targets_doc)); }}");
     let _ = writeln!(out, "                FragEdge::Route(__ridx) => {{");
-    let _ = writeln!(out, "                    if let (Some(__routes), Some((__midx, ref __m))) = (__info.route_group, &__best_route) {{");
+    let _ = writeln!(out, "                    if let (Some(__routes), Some((__midx, __m))) = (__info.route_group, &__best_route) {{");
     let _ = writeln!(out, "                        if *__midx == __ridx {{");
     let _ = writeln!(
         out,
@@ -1298,7 +1298,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "                FragEdge::Route(__ridx) => {{");
-    let _ = writeln!(out, "                    if let (Some(__routes), Some((__midx, ref __m))) = (__info.route_group, &__best_route) {{");
+    let _ = writeln!(out, "                    if let (Some(__routes), Some((__midx, __m))) = (__info.route_group, &__best_route) {{");
     let _ = writeln!(out, "                        if *__midx == __ridx {{");
     let _ = writeln!(
         out,
