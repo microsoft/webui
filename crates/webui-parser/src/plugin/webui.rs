@@ -196,16 +196,37 @@ impl WebUIParserPlugin {
             .any(|c| c.client_module.is_authored());
         for c in &self.components {
             let is_authored = c.client_module.is_authored();
-            let mut payload = generate_compiled_template_with_root_source(
+            let options = TemplatePayloadOptions {
+                owner: &c.tag_name,
+                shadow_dom: c.uses_shadow_dom,
+                emit_static_host: !is_authored,
+                compile_hydration_reads: has_authored_components,
+            };
+            let mut payload = match generate_compiled_template_with_root_source(
                 &c.template_html,
                 &c.root_event_source,
-                TemplatePayloadOptions {
-                    owner: &c.tag_name,
-                    shadow_dom: c.uses_shadow_dom,
-                    emit_static_host: !is_authored,
-                    compile_hydration_reads: has_authored_components,
-                },
-            )?;
+                options,
+            ) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    // Cold path: if inlining expanded `template_html`, re-compile
+                    // against the original authored source so diagnostics keep
+                    // exact authored lines, columns, and snippets.
+                    if c.template_html != c.root_event_source {
+                        generate_compiled_template_with_root_source(
+                            &c.root_event_source,
+                            &c.root_event_source,
+                            TemplatePayloadOptions {
+                                owner: &c.tag_name,
+                                shadow_dom: c.uses_shadow_dom,
+                                emit_static_host: !is_authored,
+                                compile_hydration_reads: has_authored_components,
+                            },
+                        )?;
+                    }
+                    return Err(err);
+                }
+            };
             append_render_policy(&mut payload.template_json, &c.render_policy);
             // The parser plugin performs no JavaScript/TypeScript analysis: it
             // cannot prove an authored component's exact reactive key set.

@@ -294,6 +294,41 @@ their boundaries explicit.
 
 Static-position bindings (text, attributes, events) do not have this problem. Their position relative to the static skeleton is fixed at compile time, so a pre-order element index is enough.
 
+### Compile-time inlining of pure Light-DOM scriptless leaves
+
+On one-shot builds with the WebUI plugin (excluding `--keep-client-templates`
+and pending projection manifests), `webui` and `webui-wasm` automatically run a
+bounded, iterative, all-or-nothing build-time inlining pass in `webui-parser`
+for pure Light-DOM scriptless leaf components (effective Light DOM, no authored
+`.ts`/`.js`, `component_modules`, or projection-manifest class, no CSS
+custom-property `--*` definitions, no `w-render`/`w-hydrate` work policy, no
+`<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/`<if lazy>`/
+named `<for id>`/virtual repeat/`@event`/`w-ref`). Direct low-level
+`HtmlParser` callers keep inlining disabled by default so consumers that do not
+forward style-only resources never lose leaf CSS. Split builds
+(`prepare_build` / `prepareBuild`, used by managed `webui app build` and
+`webui app dev`) and builds with `ProjectionManifestSource::Pending` skip this
+inlining pass before template compilation — even when no late manifest arrives
+at `finish()` — so standalone fragments and `TemplateMeta` remain intact if
+late class ownership is discovered during bundling; this is separate from
+SSR-only template elision (`--keep-client-templates`). Eligible leaves expand
+directly inside their preserved outer `<leaf-tag ...>` host element in
+enclosing component templates while stripping `:prop` bindings from the host
+opening tag and substituting host inputs into the parent's scope (preserving
+shadowed-absent forwarding, missing-field dotted fallback, evaluated-boolean
+boundaries, and `<for>` variable alpha-capture safety).
+
+Because `window.customElements` is global per tag name, eligibility is
+all-or-nothing across the build: if any call site is top-level in the entry
+document, inside `<boundary>`, a `<route>` target, a component-asset root,
+carries `w-*` attributes, would violate unpassed-root soundness, exceeds the
+size/depth budget, or would inline a `<for>`-owning component into an eagerly
+hydrating scripted parent (defeating dormant `StaticTemplateHost` deferral),
+the tag is not inlined anywhere. Fully inlined leaves emit no `TemplateMeta`
+and never call `customElements.define()`, while any paired `.css` file stays
+registered as a style-only resource in exact cascade order within its enclosing
+`style_closures` and CSS token analysis.
+
 ### Example
 
 Template:

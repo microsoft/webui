@@ -503,7 +503,7 @@ fn invalid_asset_base_option(error: AssetBaseError) -> WebUIError {
 /// invalid, or the protocol cannot be serialized.
 #[must_use = "BuildResult contains the compiled protocol and statistics"]
 pub fn build(options: BuildOptions) -> Result<BuildResult, WebUIError> {
-    prepare_build(options)?.finish(Vec::new())
+    prepared_build::prepare_build_for_build(options)?.finish(Vec::new())
 }
 
 /// Build a WebUI application and write output files to disk.
@@ -622,10 +622,49 @@ struct RawBuildOutput {
     token_count: usize,
     module_entry_srcs: Vec<String>,
     all_module_entry_srcs: Vec<String>,
+    /// Validated projection snapshot and physical artifact inventory loaded
+    /// before template parsing so compile-time inlining and finalization
+    /// always share one ownership snapshot while still re-checking artifact
+    /// bytes at finalization.
+    preloaded_projection: Option<projection::PreloadedProjection>,
 }
 
-/// Internal build logic shared by `build()` and `build_to_disk()`.
-fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIError> {
+fn configure_inlining_and_preload_projection(
+    parser: &mut HtmlParser,
+    options: &BuildOptions,
+    allow_late_manifests: bool,
+) -> Result<Option<projection::PreloadedProjection>, WebUIError> {
+    if options.plugin != Some(Plugin::WebUI)
+        || options.keep_client_templates
+        || allow_late_manifests
+    {
+        parser.set_inline_scriptless_light_dom(false);
+        return Ok(None);
+    }
+    parser.set_inline_scriptless_light_dom(true);
+    let preloaded = if !options.projection_manifests.is_empty() {
+        projection::load_and_merge_preloaded(&options.projection_manifests)?
+    } else {
+        None
+    };
+    let mut external_client_owned: Vec<String> = preloaded
+        .as_ref()
+        .map(|loaded| loaded.snapshot.components.keys().cloned().collect())
+        .unwrap_or_default();
+    external_client_owned.extend(options.component_modules.keys().cloned());
+    if !external_client_owned.is_empty() {
+        external_client_owned.sort_unstable();
+        external_client_owned.dedup();
+        parser.set_external_client_owned_tags(external_client_owned);
+    }
+    Ok(preloaded)
+}
+
+/// Internal build logic shared by `build()` and `prepare_build()`.
+fn build_protocol_inner(
+    options: &BuildOptions,
+    allow_late_manifests: bool,
+) -> Result<RawBuildOutput, WebUIError> {
     let projection_enabled = !options.projection_manifests.is_empty();
     if projection_enabled && options.plugin != Some(Plugin::WebUI) {
         return Err(projection::incompatible_plugin_error());
@@ -661,6 +700,11 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         }
         None => HtmlParser::with_options(parser_options),
     };
+    if !options.component_asset_roots.is_empty() {
+        parser.set_component_asset_roots(&options.component_asset_roots);
+    }
+    let preloaded_projection =
+        configure_inlining_and_preload_projection(&mut parser, options, allow_late_manifests)?;
     let discovery_plugin: Box<dyn DiscoveryPlugin> = match options.plugin {
         Some(Plugin::Fast | Plugin::FastV2 | Plugin::FastV3) => {
             Box::new(FastDiscoveryPlugin::new())
@@ -763,13 +807,22 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     let css_snapshot: Vec<(String, String)> = parser
         .component_registry()
         .get_all()
-        .filter(|component| parser.has_fragment(&component.tag_name))
+        .filter(|component| {
+            parser.has_fragment(&component.tag_name)
+                || parser.is_inlined_style_component(&component.tag_name)
+        })
         .filter_map(|component| {
             component
                 .css_content
                 .as_ref()
                 .map(|css| (component.tag_name.clone(), css.clone()))
         })
+        .collect();
+    let inlined_style_deps = parser.inlined_style_deps().clone();
+    let inlined_style_tags: HashSet<String> = css_snapshot
+        .iter()
+        .filter(|(tag, _)| parser.is_inlined_style_component(tag))
+        .map(|(tag, _)| tag.clone())
         .collect();
     let component_shadow_dom_usage: Vec<(String, bool)> = parser
         .component_shadow_dom_usage()
@@ -859,7 +912,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
     let mut emitted_names: HashSet<String> = HashSet::new();
     let mut bundle_inputs: Vec<(String, String)> = Vec::new();
     for (tag, css) in css_snapshot {
-        if !protocol.fragments.contains_key(&tag) {
+        if !protocol.fragments.contains_key(&tag) && !inlined_style_tags.contains(&tag) {
             continue;
         }
         if options.css_bundle {
@@ -883,7 +936,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
 
     // CSS order is load-bearing, so compute this independently from the sorted
     // component-asset reachability sets.
-    protocol.populate_style_closures(&[options.entry.as_str()]);
+    protocol.populate_style_closures_with_inlined(&[options.entry.as_str()], &inlined_style_deps);
 
     if options.css_bundle {
         // Chunks are planned from the closures above, so this has to run after
@@ -1019,6 +1072,7 @@ fn build_protocol_inner(options: &BuildOptions) -> Result<RawBuildOutput, WebUIE
         token_count,
         module_entry_srcs,
         all_module_entry_srcs,
+        preloaded_projection,
     })
 }
 

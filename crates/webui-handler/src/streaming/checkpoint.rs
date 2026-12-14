@@ -242,6 +242,15 @@ impl WebUIHandler {
                 sources.clear();
             }
         }
+        if context.has_style_only_inlined && context.css_strategy != CssStrategy::Style {
+            crate::collect_style_only_inlined_assets(
+                context.protocol,
+                context.css_strategy,
+                &context.rendered_components,
+                &component_styles,
+                (&mut css_hrefs, &mut style_specs, &mut deferred_css_modules),
+            );
+        }
         for resource in component_styles.resource_names() {
             let Some(&index) = context.style_resource_index.get(resource) else {
                 continue;
