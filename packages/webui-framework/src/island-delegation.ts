@@ -55,12 +55,12 @@ export interface IslandDelegationHandle {
 
 const WAKE = ['pointerdown', 'focusin', 'keydown', 'input', 'change', 'click'] as const;
 const OK = Promise.resolve();
-const noop = (): void => {};
 const replayed = new WeakSet<Event>();
 // Maps an exclusions Set to ref-counts per tag; key '' === 1 marks a delegator-created Set.
 const exclCounts = new WeakMap<Set<string>, Map<string, number>>();
 
 type Edit = [target: EventTarget, ev: Event, pending: number, ok: number];
+type OwnedEdit = [item: Edit, tags: Set<string>];
 
 const edits = new Set<Edit>();
 
@@ -104,11 +104,12 @@ export function installIslandDelegation(
   const reserved = new Set<string>();
   const ce = g.customElements;
 
-  for (const [raw, entry] of Object.entries(islands)) {
+  for (const raw of Object.keys(islands)) {
     const tag = raw.toLowerCase();
+    const entry = islands[raw];
     if (!ce?.get(tag)) pending.set(tag, typeof entry === 'function' ? { load: entry } : entry);
   }
-  if (!root || !pending.size) return { dispose: noop, wake: () => OK };
+  if (!root || !pending.size) return { dispose() {}, wake: () => OK };
 
   const bag = g.window && (g.window.__webui ??= {});
   let excl: Set<string> | undefined;
@@ -117,31 +118,31 @@ export function installIslandDelegation(
     const created = !bag.templateHostExclusions;
     excl = bag.templateHostExclusions ??= new Set();
     counts = exclCounts.get(excl) ?? (exclCounts.set(excl, counts = new Map()), counts);
-    if (created) counts.set('', 1);
+    if (created) bump(counts, '', 1);
   }
   let trig = 0;
-  for (const [tag, { on }] of pending) {
+  for (const [tag, spec] of pending) {
     if (counts && (counts.has(tag) || !excl!.has(tag))) {
       excl!.add(tag);
       bump(counts, tag, 1);
       reserved.add(tag);
     }
-    trig |= on === 'visible' ? 1 : on === 'idle' ? 2 : 0;
+    trig |= spec.on === 'visible' ? 1 : spec.on === 'idle' ? 2 : 0;
   }
 
   let disposed = false;
   let io: IntersectionObserver | undefined;
   let idleId = 0;
   const shadows = new Map<EventTarget, number>();
-  const owned = new Set<Edit>();
+  const owned = new Set<OwnedEdit>();
   const events: readonly string[] = options.events ? [...WAKE, ...options.events] : WAKE;
 
   const release = (tag: string): void => {
-    if (!reserved.delete(tag) || !excl || !counts || bump(counts, tag, -1)) return;
-    excl.delete(tag);
-    if (bag?.templateHostExclusions === excl && !excl.size && counts.has('')) {
-      delete bag.templateHostExclusions;
-      bag._rb?.();
+    if (!reserved.delete(tag) || bump(counts!, tag, -1)) return;
+    excl!.delete(tag);
+    if (bag!.templateHostExclusions === excl && !excl!.size && counts!.has('')) {
+      delete bag!.templateHostExclusions;
+      bag!._rb?.();
     }
   };
 
@@ -156,13 +157,14 @@ export function installIslandDelegation(
     }
   };
 
-  const loadTag = (key: string): Promise<void> => {
+  const loadTag = (raw: string): Promise<void> => {
+    const key = raw.toLowerCase();
     let p = inflight.get(key);
     const spec = !p && pending.get(key);
     if (!spec) return p ?? OK;
     p = OK
       .then(spec.load)
-      .then(() => (ce && !ce.get(key) ? ce.whenDefined(key) : undefined))
+      .then(() => ce?.get(key) || ce?.whenDefined(key))
       .then(
         () => {
           pending.delete(key);
@@ -187,7 +189,7 @@ export function installIslandDelegation(
     return p;
   };
 
-  const walkAncestors = (tags: Set<string>, start: Node | null): void => {
+  const walk = (start: Node | null, tags = new Set<string>()): Set<string> => {
     for (
       let n = start;
       n;
@@ -195,10 +197,12 @@ export function installIslandDelegation(
     ) {
       if (pending.has((n as Element).localName)) tags.add((n as Element).localName);
     }
+    return tags;
   };
 
-  const endEdit = (item: Edit, ok?: number): void => {
-    if (!owned.delete(item)) return;
+  const endEdit = (entry: OwnedEdit, ok?: number): void => {
+    const [item] = entry;
+    if (!owned.delete(entry)) return;
     if (ok) item[3] = 1;
     if (!--item[2]) {
       if (item[3]) {
@@ -225,7 +229,7 @@ export function installIslandDelegation(
       if (!shadow && node !== root && (node as Node | null)?.nodeType === 11) shadow = node as EventTarget;
       if (pending.has((node as Element | null)?.localName as string)) tags.add((node as Element).localName);
     }
-    if (shadow && path.at(-1) === shadow) walkAncestors(tags, shadow as Node);
+    if (shadow && path.at(-1) === shadow) walk(shadow as Node, tags);
     if (!tags.size) return;
     const target = path[0] ?? event.target;
     const type = event.type;
@@ -243,7 +247,10 @@ export function installIslandDelegation(
       else item = [target, clone, 0, 0];
       item[1] = clone;
       edits.add(item);
-      if (owned.has(item)) return;
+      if (
+        (!shadow || shadows.has(shadow)) &&
+        ![...tags].some((t) => ![...owned].some((e) => e[0] === item && e[1].has(t)))
+      ) return;
     }
     const load = loadChain(tags);
     if (shadow) {
@@ -254,9 +261,10 @@ export function installIslandDelegation(
       void load.then(drop, drop);
     }
     if (item) {
+      const entry: OwnedEdit = [item, tags];
       item[2]++;
-      owned.add(item);
-      void load.then(() => endEdit(item, 1), () => endEdit(item));
+      owned.add(entry);
+      void load.then(() => endEdit(entry, 1), () => endEdit(entry));
       return;
     }
     if (target && type === 'click') {
@@ -275,7 +283,7 @@ export function installIslandDelegation(
         return;
       }
     }
-    void load.catch(noop);
+    void load.catch(() => {});
   };
 
   for (const type of events) root.addEventListener(type, onEvent, true);
@@ -290,9 +298,7 @@ export function installIslandDelegation(
               for (const e of entries) {
                 if (e.isIntersecting) {
                   io?.unobserve(e.target);
-                  const tags = new Set<string>();
-                  walkAncestors(tags, e.target);
-                  void loadChain(tags).catch(noop);
+                  void loadChain(walk(e.target)).catch(() => {});
                 }
               }
             },
@@ -307,7 +313,7 @@ export function installIslandDelegation(
   if (trig & 2) {
     const run = (): void => {
       idleId = 0;
-      for (const [tag, { on }] of pending) if (on === 'idle') void loadTag(tag).catch(noop);
+      for (const [tag, spec] of pending) if (spec.on === 'idle') void loadTag(tag).catch(() => {});
     };
     idleId = g.requestIdleCallback
       ? g.requestIdleCallback(run, { timeout: 5000 })
@@ -319,9 +325,9 @@ export function installIslandDelegation(
       disposed = true;
       teardown();
       for (const tag of reserved) release(tag);
-      for (const item of owned) endEdit(item);
+      for (const entry of owned) endEdit(entry);
     },
-    wake: (tag) => loadTag(tag.toLowerCase()),
+    wake: loadTag,
   };
 }
 

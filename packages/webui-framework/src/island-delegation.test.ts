@@ -960,3 +960,160 @@ test('installIslandDelegation bounds pending subscriptions to one per control pe
     else Reflect.deleteProperty(globalThis, 'customElements');
   }
 });
+
+test('installIslandDelegation enrolls newly encountered island when a pending control moves before the first island settles', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  class FakeInputEvent extends Event {
+    readonly data: string | null;
+    constructor(type: string, init: EventInit & { data?: string | null } = {}) {
+      super(type, init);
+      this.data = init.data ?? null;
+    }
+  }
+
+  try {
+    const doc = new FakeNode('#document');
+    const islandA = new FakeNode('island-a');
+    const islandB = new FakeNode('island-b');
+    const control = Object.assign(new FakeNode('input'), {
+      ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+    });
+
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const gateA = new Promise<void>((r) => { releaseA = r; });
+    const gateB = new Promise<void>((r) => { releaseB = r; });
+    let loadsA = 0;
+    let loadsB = 0;
+    const receivedByB: Array<string | null> = [];
+
+    const handle = installIslandDelegation(
+      {
+        'island-a': async () => {
+          loadsA++;
+          await gateA;
+          defined.set('island-a', class {} as unknown as CustomElementConstructor);
+        },
+        'island-b': async () => {
+          loadsB++;
+          await gateB;
+          defined.set('island-b', class {} as unknown as CustomElementConstructor);
+          control.addEventListener('input', (e) => {
+            if (isIslandReplay(e)) receivedByB.push((e as FakeInputEvent).data);
+          });
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+
+    const fireUnder = (host: FakeNode, data: string): void => {
+      const ev = new FakeInputEvent('input', { bubbles: true, composed: true, data });
+      Object.defineProperty(ev, 'composedPath', { value: () => [control, host, doc] });
+      doc.dispatchEvent(ev);
+    };
+
+    // 1. Edit control under island A while A is loading.
+    fireUnder(islandA, 'under-a');
+    assert.equal(loadsA, 0);
+    await settle();
+    assert.equal(loadsA, 1);
+    assert.equal(loadsB, 0);
+
+    // 2. Move the same control under unloaded island B and emit a bubbling InputEvent before A settles.
+    fireUnder(islandB, 'under-b-1');
+    await settle();
+    assert.equal(loadsB, 1, 'newly encountered island B must be scheduled even when reusing control item');
+
+    // 3. Repeated edits on the same control while stationary under B must stay O(1) (no extra Promise reactions).
+    let extraThenCalls = 0;
+    const origThen = Promise.prototype.then;
+    Promise.prototype.then = (function (this: Promise<unknown>, ...args: unknown[]) {
+      extraThenCalls++;
+      return origThen.apply(this, args as Parameters<typeof origThen>);
+    }) as typeof origThen;
+    try {
+      for (let i = 2; i <= 15; i++) fireUnder(islandB, `under-b-${i}`);
+    } finally {
+      Promise.prototype.then = origThen;
+    }
+    assert.equal(extraThenCalls, 0, 'repeated edits under already-enrolled island B must not attach extra reactions');
+
+    // 4. Island A settles first — must NOT replay before B installs its handler!
+    releaseA();
+    await settle();
+    assert.deepEqual(receivedByB, [], 'must wait for newly enrolled island B before replaying');
+
+    // 5. Island B settles — latest edit replays once after B is ready!
+    releaseB();
+    await settle();
+    assert.deepEqual(receivedByB, ['under-b-15']);
+
+    handle.dispose();
+
+    // 6. Disposing a delegator while both A2 and B2 are pending releases both contributions cleanly.
+    const islandA2 = new FakeNode('island-a2');
+    const islandB2 = new FakeNode('island-b2');
+    const control2 = Object.assign(new FakeNode('input'), {
+      ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+    });
+    let releaseA2!: () => void;
+    let releaseB2!: () => void;
+    const gateA2 = new Promise<void>((r) => { releaseA2 = r; });
+    const gateB2 = new Promise<void>((r) => { releaseB2 = r; });
+    let releaseFreshB2!: () => void;
+    const freshGateB2 = new Promise<void>((r) => { releaseFreshB2 = r; });
+    let freshReplays = 0;
+
+    const hStale = installIslandDelegation(
+      { 'island-a2': () => gateA2, 'island-b2': () => gateB2 },
+      { root: doc as unknown as Document },
+    );
+    const fire2 = (host: FakeNode, data: string): void => {
+      const ev = new FakeInputEvent('input', { bubbles: true, composed: true, data });
+      Object.defineProperty(ev, 'composedPath', { value: () => [control2, host, doc] });
+      doc.dispatchEvent(ev);
+    };
+    fire2(islandA2, '1');
+    fire2(islandB2, '2');
+    hStale.dispose();
+
+    const hFresh = installIslandDelegation(
+      {
+        'island-b2': async () => {
+          await freshGateB2;
+          defined.set('island-b2', class {} as unknown as CustomElementConstructor);
+          control2.addEventListener('input', (e) => { if (isIslandReplay(e)) freshReplays++; });
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+    fire2(islandB2, '3');
+    releaseFreshB2();
+    await settle();
+    assert.equal(freshReplays, 1, 'disposing multi-island delegator released both A2 and B2 contributions');
+
+    releaseA2();
+    releaseB2();
+    await settle();
+    assert.equal(freshReplays, 1, 'late settlement of disposed multi-island loaders is a no-op');
+    hFresh.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});
