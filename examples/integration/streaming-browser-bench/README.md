@@ -42,7 +42,7 @@ and drives the DOM directly via `page.setContent` + `page.addScriptTag`:
 * the **ordinary** fixture imports `WebUIElement` from the framework default
   entry only;
 * the **streaming** fixture starts `startStreaming(...)` from
-  `streaming-runtime.ts` (the public `@microsoft/webui-framework/streaming.js`
+  `streaming-runtime.ts` (the public `@microsoft/webui-framework/streaming-runtime.js`
   coordinator entry) before the default entry.
 
 Each fixture exposes an idempotent `window.__defineBenchIsland()` that defines

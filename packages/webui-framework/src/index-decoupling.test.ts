@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 /**
  * Item 1 (separate streaming entry): the default `@microsoft/webui-framework`
  * entry must NOT pull the streaming coordinator into its graph. Streaming is
- * opt-in via the `@microsoft/webui-framework/streaming.js` subpath
+ * opt-in via the `@microsoft/webui-framework/streaming-runtime.js` subpath
  * (`streaming-runtime.ts`), so a non-streaming host never pays for the
  * coordinator.
  *
@@ -360,5 +360,23 @@ describe('default entry decoupling', () => {
       false,
       'the normal runtime entry must not reach ./form.js',
     );
+  });
+
+  test('exports startStreaming on ./streaming-runtime.js and removes legacy side-effect ./streaming.js', () => {
+    const pkgPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      exports: Record<string, { import?: { default?: string; types?: string } }>;
+    };
+    assert.equal(
+      Object.hasOwn(pkg.exports, './streaming.js'),
+      false,
+      'legacy side-effect ./streaming.js must not be exported so old bare imports fail loudly at build time',
+    );
+    assert.deepEqual(pkg.exports['./streaming-runtime.js'], {
+      import: {
+        types: './dist/streaming-runtime.d.ts',
+        default: './dist/streaming-runtime.js',
+      },
+    });
   });
 });

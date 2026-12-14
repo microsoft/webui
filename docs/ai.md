@@ -1315,7 +1315,7 @@ response. Out-of-order
 deferral uses native HTML `<template for>` on Chrome/Edge 150+ and an automatic
 lazy fallback (~1.4 KB brotli, O(1) observers) on Firefox/Safari. Start the
 browser streaming coordinator with pure-ESM `startStreaming(options?)` from
-`@microsoft/webui-framework/streaming.js` (~8 KB gzip, opting into
+`@microsoft/webui-framework/streaming-runtime.js` (~8 KB gzip, opting into
 `streaming/spans.js`, `streaming/styles.js`, or `streaming/static-hosts.js`
 only when needed), or a conditional `@microsoft/webui-framework/dpu-fallback.js`
 import for zero-JS scriptless HTML out-of-order streaming on Chrome/Edge 150+.

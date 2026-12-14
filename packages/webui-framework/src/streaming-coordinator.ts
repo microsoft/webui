@@ -246,7 +246,7 @@ function sortSentinels(list: Element[], desc = false): void {
   if (desc) list.reverse();
 }
 
-/** Order unconsumed sentinels by wire sequence when `streaming.js` loads late. */
+/** Order unconsumed sentinels by wire sequence when `startStreaming()` runs late. */
 export function sortInitialUpgradedQueue(): void {
   sortSentinels(queue);
 }

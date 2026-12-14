@@ -23,7 +23,8 @@ import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
  *
  * The component modules import `@microsoft/webui-framework`, which no longer
  * installs the streaming coordinator on its own. This entry imports
- * `@microsoft/webui-framework/streaming.js` first — before those
+ * `./streaming-init.js` (calling `startStreaming(...)` from
+ * `@microsoft/webui-framework/streaming-runtime.js`) first — before those
  * component side-effect imports — so the coordinator is installed and the
  * streaming gate is open before any authored `.define()` runs.
  */

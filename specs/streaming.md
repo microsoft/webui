@@ -148,7 +148,7 @@ pure-HTML scriptless out-of-order pages, browsers supporting native DPU require
 0 B of JavaScript and non-DPU browsers can conditionally import the standalone
 `@microsoft/webui-framework/dpu-fallback.js` leaf module (~1.4 KB brotli). For
 interactive streaming, applications start the coordinator with pure-ESM
-`startStreaming(options?)` from `@microsoft/webui-framework/streaming.js`
+`startStreaming(options?)` from `@microsoft/webui-framework/streaming-runtime.js`
 (opting into `streaming/spans.js`, `streaming/styles.js`, and
 `streaming/static-hosts.js` independently). In browsers without native
 `<template for>` (Firefox, Safari), the coordinator defines `<webui-hydrate>`
@@ -169,7 +169,7 @@ closing `</template>\n` (or `DOMContentLoaded` / terminal flush) before running
 never detach an open parser node. It attaches Declarative Shadow DOM (forwarding
 `shadowrootreferencetarget`) and revives scripts inside the adopted fragment,
 drains pending observer records ahead of subsequent top-level sentinels, and
-disconnects cleanly on terminal or halt. When `streaming.js` finishes loading
+disconnects cleanly on terminal or halt. When `streaming-runtime.js` finishes loading
 after out-of-order patches have already landed in the DOM, the initial
 synchronous upgrade batch is sorted by wire `recordSequence` in O(N) before
 draining so `stateRef` deltas resolve strictly in wire order. Checkpoints attach

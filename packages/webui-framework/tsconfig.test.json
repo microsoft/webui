@@ -18,7 +18,7 @@
       "@microsoft/webui-framework/lazy-hydration.js": ["./src/lazy-hydration-entry.ts"],
       "@microsoft/webui-framework/interaction-hydration.js": ["./src/interaction-hydration.ts"],
       "@microsoft/webui-framework/island-delegation.js": ["./src/island-delegation.ts"],
-      "@microsoft/webui-framework/streaming.js": ["./src/streaming-runtime.ts"],
+      "@microsoft/webui-framework/streaming-runtime.js": ["./src/streaming-runtime.ts"],
       "@microsoft/webui-framework/streaming/spans.js": ["./src/streaming-spans.ts"],
       "@microsoft/webui-framework/streaming/styles.js": ["./src/streaming-styles-entry.ts"],
       "@microsoft/webui-framework/streaming/static-hosts.js": ["./src/streaming-template-hosts.ts"],

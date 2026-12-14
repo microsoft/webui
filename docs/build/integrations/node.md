@@ -954,7 +954,7 @@ For a coordinator-only head script, follow the
 Configure script URLs through your existing asset handoff; the native
 `StreamingSession` does not depend on a bundler or read asset manifests.
 The application explicitly calls `startStreaming(options?)` from
-`@microsoft/webui-framework/streaming.js` in its own early entry and registers
+`@microsoft/webui-framework/streaming-runtime.js` in its own early entry and registers
 that entry with its bundler.
 Application registrations may load later, but are required before their
 components become interactive.

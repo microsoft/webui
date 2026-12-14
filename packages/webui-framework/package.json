@@ -113,7 +113,7 @@
         "default": "./dist/component-asset-runtime.js"
       }
     },
-    "./streaming.js": {
+    "./streaming-runtime.js": {
       "import": {
         "types": "./dist/streaming-runtime.d.ts",
         "default": "./dist/streaming-runtime.js"

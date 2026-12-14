@@ -6,7 +6,7 @@ streaming with minimal pure-ESM JavaScript budgets across all browsers.
 ## Routes
 
 - `/` — **Interactive Hybrid Out-of-Order Dashboard**: uses bare
-  `startStreaming()` (`@microsoft/webui-framework/streaming.js`, ~8 KB
+  `startStreaming()` (`@microsoft/webui-framework/streaming-runtime.js`, ~8 KB
   gzip, zero defines) + `startRuntime({ styles: lightLinkStyles })`. Flushes all
   4 `<fallback>` skeletons immediately, resolves slots in reverse order
   `[3 -> 2 -> 1 -> 0]` (including a scriptless pure-HTML slot and an `updatable`

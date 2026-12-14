@@ -238,7 +238,7 @@ opt into `streamingSpans`):
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { startStreaming } from '@microsoft/webui-framework/streaming.js';
+import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
 import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
 import './ntp-page.js';
 import './search-box.js';
@@ -301,12 +301,12 @@ and boundaries before or after a `<for>` are valid.
 
 The application must explicitly start the coordinator. To keep unrelated
 application code out of `<head>`, author a small pure-ESM entry using
-`startStreaming(options?)` from `@microsoft/webui-framework/streaming.js`:
+`startStreaming(options?)` from `@microsoft/webui-framework/streaming-runtime.js`:
 
 ```typescript
 // src/streaming.ts - lean pure-ESM entry (~8 KB gzip, zero defines)
 // Ideal for entry-document streaming and out-of-order Declarative Partial Updates
-import { startStreaming } from '@microsoft/webui-framework/streaming.js';
+import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
 
 startStreaming();
 ```
@@ -324,7 +324,7 @@ For applications that use all three capabilities, pass them explicitly:
 
 ```typescript
 // src/streaming.ts - full opt-in (~11 KB gzip)
-import { startStreaming } from '@microsoft/webui-framework/streaming.js';
+import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
 import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
 import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js';
 import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js';

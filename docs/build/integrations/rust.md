@@ -469,7 +469,7 @@ and the
 [`<boundary>` directive](/learn/directives/boundary) for the
 authoring and lifecycle contract. That application entry must start the
 coordinator with `startStreaming(options?)` from
-`@microsoft/webui-framework/streaming.js` before component registration
+`@microsoft/webui-framework/streaming-runtime.js` before component registration
 modules. The default framework entry does not include the streaming coordinator.
 
 At `start`, WebUI freezes only projected top-level keys required to continue,

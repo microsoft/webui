@@ -553,7 +553,7 @@ or run hydration again. Malformed, stale, truncated, or over-budget streams
 fail closed and release their scaffolding.
 
 The coordinator is an explicit application import
-(`@microsoft/webui-framework/streaming.js`), not globally injected into
+(`@microsoft/webui-framework/streaming-runtime.js`), not globally injected into
 framework modules. A stream-aware host owns pacing, flushing, backpressure,
 and cancellation. Rust can write directly through a flush-capable writer;
 language bindings return independently writable byte segments. Normal
