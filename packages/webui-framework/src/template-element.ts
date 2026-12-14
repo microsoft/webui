@@ -152,6 +152,12 @@ import type {
 // to the diagnostic module. That module's runtime code is reached solely through
 // the dynamic `import()` in `$checkHydrationMismatch`, which is what lets a
 // production bundler drop it (see the `__WEBUI_DEV__` note below).
+import {
+  enterFormHydration,
+  leaveFormHydration,
+  shouldPreserveFormEdit,
+  type FormHydrationState,
+} from './form-preservation.js';
 import type { MismatchContext } from './hydration-mismatch.js';
 
 // ── Development build flag ──────────────────────────────────────
@@ -547,6 +553,8 @@ export class TemplateElement extends HTMLElement {
   private $deferredSSR = false;
   declare private $ad: boolean | undefined;
   declare private $ssr: boolean | undefined;
+  /** Opt-in class-level form-preservation marker (set on `WebUIFormElement`). */
+  protected declare readonly $fc: 1 | undefined;
   /** True once a repeat produced an SSR item scope whose collection state is
    *  absent on the client. Only these instances need the per-binding
    *  scope-known walk; authored components never set this. */
@@ -2135,44 +2143,59 @@ function mountTemplate(
   }
 
   let deferredHydrationFinish = false;
+  let formState: FormHydrationState | undefined;
+  let formOk = false;
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) &&
+    isSSR && (meta.fc === 1 || host['$fc'] === 1)
+  ) {
+    formState = enterFormHydration(root, host, !reconnecting);
+  }
   hydrationStart();
   try {
-    if (!reconnecting) {
-      if (isSSR ? host['$shouldApplySSRBootstrapState']() : activeBootstrapState) {
-        host['$pb'](
-          isSSR ? (hasBoundaryState ? ssrState : window.__webui?.state) : activeBootstrapState,
-          isSSR && hasBoundaryState,
-        );
+    try {
+      if (!reconnecting) {
+        if (isSSR ? host['$shouldApplySSRBootstrapState']() : activeBootstrapState) {
+          host['$pb'](
+            isSSR ? (hasBoundaryState ? ssrState : window.__webui?.state) : activeBootstrapState,
+            isSSR && hasBoundaryState,
+          );
+        }
+        host['$dw'] = undefined;
+        host['$applyPendingParentState'](isSSR);
       }
-      host['$dw'] = undefined;
-      host['$applyPendingParentState'](isSSR);
-    }
 
-    if (isSSR) {
-      host['$root'] = host['$hydrate'](root, meta);
-    } else if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) && !meta.se) {
-      clientRoot = createStagingRoot(host.ownerDocument, meta);
-      host['$root'] = freshShadow && !hasInnerBindings(meta) && !meta.re && !meta.f &&
-          host['$usesDefaultFinalizer']()
-        ? STATIC_CLIENT_VIEW
-        : host['$wire'](clientRoot, meta);
-    } else {
-      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-        console.warn(meta.se
-          ? `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML (TemplateMeta.h) was elided from #webui-data. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`
-          : `[WebUI] <${host.localName}> was created client-side, but FEATURE_CLIENT_MOUNT is disabled in __WEBUI_FEATURES__.`);
+      if (isSSR) {
+        host['$root'] = host['$hydrate'](root, meta);
+      } else if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) && !meta.se) {
+        clientRoot = createStagingRoot(host.ownerDocument, meta);
+        host['$root'] = freshShadow && !hasInnerBindings(meta) && !meta.re && !meta.f &&
+            host['$usesDefaultFinalizer']()
+          ? STATIC_CLIENT_VIEW
+          : host['$wire'](clientRoot, meta);
+      } else {
+        if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+          console.warn(meta.se
+            ? `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML (TemplateMeta.h) was elided from #webui-data. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`
+            : `[WebUI] <${host.localName}> was created client-side, but FEATURE_CLIENT_MOUNT is disabled in __WEBUI_FEATURES__.`);
+        }
+        host['$root'] = STATIC_CLIENT_VIEW;
       }
-      host['$root'] = STATIC_CLIENT_VIEW;
-    }
 
-    host['$meta'] = meta;
-    host['$hydrated'] = host['$ready'] = true;
-    unblockRenderWork(host);
-    host['$syncAuthoredAttributes']();
-    if (isSSR && host['$deferredWrites']) replayDeferredWrites(host);
-    if (isSSR && reconnecting) {
-      invalidateRawValues(host['$root']);
-      host.$updateInstance(host['$root'], true);
+      host['$meta'] = meta;
+      host['$hydrated'] = host['$ready'] = true;
+      unblockRenderWork(host);
+      host['$syncAuthoredAttributes']();
+      if (isSSR && host['$deferredWrites']) replayDeferredWrites(host);
+      if (isSSR && reconnecting) {
+        invalidateRawValues(host['$root']);
+        host.$updateInstance(host['$root'], true);
+      }
+      formOk = true;
+    } finally {
+      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && formState !== undefined) {
+        leaveFormHydration(root, host, formState, formOk);
+      }
     }
 
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
@@ -2498,8 +2521,12 @@ function patchAttrAt(
   if (kind === ATTR_KIND_COMPLEX) return writeComplexProperty(el, name, value, replay);
   if (kind >= ATTR_KIND_PROP_STRING) {
     const next = isCond ? value : String(value ?? '');
-    if ((el as unknown as Record<string, unknown>)[name] !== next) {
-      (el as unknown as Record<string, unknown>)[name] = next;
+    const target = el as unknown as Record<string, unknown>;
+    if (target[name] !== next && !(
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) &&
+      shouldPreserveFormEdit(host, el, name)
+    )) {
+      target[name] = next;
     }
     return;
   }

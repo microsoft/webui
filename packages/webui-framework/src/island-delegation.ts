@@ -53,16 +53,35 @@ export interface IslandDelegationHandle {
   readonly wake: (tag: string) => Promise<void>;
 }
 
-const WAKE = ['pointerdown', 'focusin', 'keydown'] as const;
+const OK = Promise.resolve();
 const replayed = new WeakSet<Event>();
 // Maps an exclusions Set to ref-counts per tag; key '' === 1 marks a delegator-created Set.
 const exclCounts = new WeakMap<Set<string>, Map<string, number>>();
 
+type Edit = [target: EventTarget, ev: Event, pending: number, ok: number];
+type OwnedEdit = [item: Edit, tags: Set<string>];
+
+const edits = new Set<Edit>();
+
 type GlobalBag = { templateHostExclusions?: Set<string>; _rb?: () => void };
 
-function pushTag(tags: string[], pending: Map<string, IslandSpec>, node: unknown): void {
-  const tag = (node as Element | null)?.localName;
-  if (tag && pending.has(tag) && !tags.includes(tag)) tags.push(tag);
+const g = globalThis as unknown as {
+  document?: Document;
+  window?: { __webui?: GlobalBag };
+  customElements?: CustomElementRegistry;
+  IntersectionObserver?: typeof IntersectionObserver;
+  requestIdleCallback?: typeof requestIdleCallback;
+  cancelIdleCallback?: typeof cancelIdleCallback;
+  MouseEvent?: typeof MouseEvent;
+  PointerEvent?: typeof PointerEvent;
+  InputEvent?: typeof InputEvent;
+};
+
+function bump<K>(map: Map<K, number>, key: K, delta: number): number {
+  const next = (map.get(key) ?? 0) + delta;
+  if (next > 0) map.set(key, next);
+  else map.delete(key);
+  return next;
 }
 
 /** Return whether an event was replayed after per-island delegation hydrated its target. */
@@ -78,89 +97,69 @@ export function installIslandDelegation(
   islands: IslandMap,
   options: IslandDelegationOptions = {},
 ): IslandDelegationHandle {
-  const root: Document | Element | undefined =
-    options.root ?? (typeof document < 'u' ? document : undefined);
+  const root: Document | Element | undefined = options.root ?? g.document;
   const pending = new Map<string, IslandSpec>();
   const inflight = new Map<string, Promise<void>>();
   const reserved = new Set<string>();
-  const ce = typeof customElements < 'u' ? customElements : undefined;
+  const ce = g.customElements;
 
-  for (const [raw, entry] of Object.entries(islands)) {
+  for (const raw of Object.keys(islands)) {
     const tag = raw.toLowerCase();
+    const entry = islands[raw];
     if (!ce?.get(tag)) pending.set(tag, typeof entry === 'function' ? { load: entry } : entry);
   }
-  if (!root || !pending.size) return { dispose() {}, wake: () => Promise.resolve() };
+  if (!root || !pending.size) return { dispose() {}, wake: () => OK };
 
-  // Ref-count exclusions so overlapping delegators or external owners (e.g. router) stay intact.
-  const win = typeof window < 'u' ? (window as unknown as { __webui?: GlobalBag }) : undefined;
+  const bag = g.window && (g.window.__webui ??= {});
   let excl: Set<string> | undefined;
   let counts: Map<string, number> | undefined;
-  if (win) {
-    const bag = (win.__webui ??= {});
+  if (bag) {
     const created = !bag.templateHostExclusions;
-    excl = created ? (bag.templateHostExclusions = new Set()) : bag.templateHostExclusions!;
+    excl = bag.templateHostExclusions ??= new Set();
     counts = exclCounts.get(excl) ?? (exclCounts.set(excl, counts = new Map()), counts);
-    if (created) counts.set('', 1);
-    for (const tag of pending.keys()) {
-      const n = counts.get(tag) ?? 0;
-      if (!n && excl.has(tag)) continue;
-      excl.add(tag);
-      counts.set(tag, n + 1);
+    if (created) bump(counts, '', 1);
+  }
+  let trig = 0;
+  for (const [tag, spec] of pending) {
+    if (counts && (counts.has(tag) || !excl!.has(tag))) {
+      excl!.add(tag);
+      bump(counts, tag, 1);
       reserved.add(tag);
     }
+    trig |= spec.on === 'visible' ? 1 : spec.on === 'idle' ? 2 : 0;
   }
 
-  let disposed = false;
-  let listening = true;
-  let io: IntersectionObserver | undefined;
-  let idleId: number | undefined;
-  let idleTimer = false;
-  const events: readonly string[] = options.events?.length ? [...WAKE, ...options.events] : WAKE;
-
   const release = (tag: string): void => {
-    if (!reserved.delete(tag) || !excl || !counts) return;
-    const next = (counts.get(tag) ?? 1) - 1;
-    if (next > 0) {
-      counts.set(tag, next);
-      return;
-    }
-    counts.delete(tag);
-    excl.delete(tag);
-    const bag = win?.__webui;
-    if (bag?.templateHostExclusions === excl && !excl.size && counts.has('')) {
-      delete bag.templateHostExclusions;
-      bag._rb?.();
+    if (!reserved.delete(tag) || bump(counts!, tag, -1)) return;
+    excl!.delete(tag);
+    if (bag!.templateHostExclusions === excl && !excl!.size && counts!.has('')) {
+      delete bag!.templateHostExclusions;
+      bag!._rb?.();
     }
   };
 
-  const teardown = (): void => {
-    if (listening) {
-      listening = false;
-      for (const type of events) root.removeEventListener(type, onWake, true);
-      root.removeEventListener('click', onClick, true);
-    }
-    io?.disconnect();
-    io = undefined;
-    if (idleId !== undefined) {
-      if (idleTimer) clearTimeout(idleId);
-      else if (typeof cancelIdleCallback === 'function') cancelIdleCallback(idleId);
-      idleId = undefined;
-    }
-  };
+  let disposed = false;
+  let io: IntersectionObserver | undefined;
+  let idleId = 0;
+  const shadows = new Map<EventTarget, number>();
+  const owned = new Set<OwnedEdit>();
+  const events: readonly string[] = [
+    'pointerdown', 'focusin', 'keydown', 'input', 'change', 'click',
+    ...(options.events ?? []),
+  ];
 
-  const loadTag = (tag: string): Promise<void> => {
-    const key = tag.toLowerCase();
-    const hit = inflight.get(key);
-    if (hit) return hit;
-    const spec = pending.get(key);
-    if (!spec) return Promise.resolve();
-    const p = Promise.resolve()
+  const loadTag = (raw: string): Promise<void> => {
+    const key = raw.toLowerCase();
+    let p = inflight.get(key);
+    const spec = !p && pending.get(key);
+    if (!spec) return p ?? OK;
+    inflight.set(key, p = OK
       .then(spec.load)
-      .then(() => (ce && !ce.get(key) ? ce.whenDefined(key).then(() => {}) : undefined))
+      .then((): unknown => !ce?.get(key) && ce?.whenDefined(key))
       .then(
         () => {
-          pending.delete(key);
           inflight.delete(key);
+          pending.delete(key);
           release(key);
           if (!pending.size) teardown();
         },
@@ -170,118 +169,174 @@ export function installIslandDelegation(
           else queueMicrotask(() => { throw err; });
           throw err;
         },
-      );
-    inflight.set(key, p);
+      ));
     return p;
   };
 
-  const loadChain = (tags: readonly string[]): Promise<void> =>
-    tags.reduce((p, t) => p.then(() => loadTag(t)), Promise.resolve());
-
-  const matchChain = (event: Event): [string[], EventTarget | null] | undefined => {
-    const path = event.composedPath ? event.composedPath() : [event.target];
-    const tags: string[] = [];
-    for (let i = 0; i < path.length; i++) pushTag(tags, pending, path[i]);
-    return tags.length ? [tags.reverse(), path[0] ?? event.target] : undefined;
+  const loadChain = (tags: Set<string>): Promise<void> => {
+    let p = OK;
+    for (const t of [...tags].reverse()) p = p.then(() => loadTag(t));
+    return p;
   };
 
-  const onWake = (event: Event): void => {
-    const hit = listening ? matchChain(event) : undefined;
-    if (hit) void loadChain(hit[0]).catch(() => {});
+  const walk = (start: Node | null, tags = new Set<string>()): Set<string> => {
+    for (
+      let n = start;
+      n;
+      n = (n as Element).assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host : null)
+    ) {
+      if (pending.has((n as Element).localName)) tags.add((n as Element).localName);
+    }
+    return tags;
   };
 
-  const onClick = (event: Event): void => {
-    if (!listening || replayed.has(event)) return;
-    const hit = matchChain(event);
-    if (!hit) return;
-    const [tags, target] = hit;
-    const clone = target ? cloneClick(event, target) : null;
-    if (!target || !clone) {
-      void loadChain(tags).catch(() => {});
+  const endEdit = (entry: OwnedEdit, ok?: number): void => {
+    const [item] = entry;
+    if (!owned.delete(entry)) return;
+    if (ok) item[3] = 1;
+    if (!--item[2]) {
+      if (item[3]) {
+        void OK.then(() => {
+          for (const x of edits) {
+            if (!x[2]) {
+              edits.delete(x);
+              x[0].dispatchEvent(x[1]);
+            }
+          }
+        });
+      } else {
+        edits.delete(item);
+      }
+    }
+  };
+
+  const onEvent = (event: Event): void => {
+    if (disposed || !pending.size || replayed.has(event)) return;
+    const path = event.composedPath?.() ?? [event.target];
+    const tags = new Set<string>();
+    let shadow: EventTarget | undefined;
+    for (const node of path) {
+      if ((node as Node | null)?.nodeType === 11 && node !== root) shadow ??= node as EventTarget;
+      if (pending.has((node as Element | null)?.localName as string)) tags.add((node as Element).localName);
+    }
+    if (shadow && path.at(-1) === shadow) walk(shadow as Node, tags);
+    if (!tags.size) return;
+    const target = path[0] ?? event.target;
+    const type = event.type;
+    const view = (target as { ownerDocument?: Document | null } | null)?.ownerDocument?.defaultView as
+      | EventView
+      | null
+      | undefined;
+    let item: Edit | undefined;
+    if (target && (type === 'input' || type === 'change')) {
+      const IE = view?.InputEvent ?? g.InputEvent;
+      const clone = new (IE && event instanceof IE ? IE : Event)(type, event);
+      replayed.add(clone);
+      for (const x of edits) if (x[0] === target && x[1].type === type) item = x;
+      if (item) edits.delete(item);
+      else item = [target, clone, 0, 0];
+      item[1] = clone;
+      edits.add(item);
+      next: if (!shadow || shadows.has(shadow)) {
+        scan: for (const t of tags) {
+          for (const e of owned) if (e[0] === item && e[1].has(t)) continue scan;
+          break next;
+        }
+        return;
+      }
+    }
+    const load = loadChain(tags);
+    if (shadow) {
+      if (bump(shadows, shadow, 1) === 1) shadow.addEventListener('change', onEvent, true);
+      const drop = (): void => {
+        if (!bump(shadows, shadow, -1)) shadow.removeEventListener('change', onEvent, true);
+      };
+      void load.then(drop, drop);
+    }
+    if (item) {
+      const entry: OwnedEdit = [item, tags];
+      item[2]++;
+      owned.add(entry);
+      void load.then(() => endEdit(entry, 1), () => endEdit(entry));
       return;
     }
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    const replay = (): void => { if (!disposed) target.dispatchEvent(clone); };
-    void loadChain(tags).then(replay, replay);
+    if (target && type === 'click') {
+      const MC = view?.MouseEvent ?? g.MouseEvent;
+      if (
+        MC && event instanceof MC && event.cancelable && !event.defaultPrevented &&
+        !event.button && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+      ) {
+        const PC = view?.PointerEvent ?? g.PointerEvent;
+        const clone = new (PC && event instanceof PC ? PC : MC)(type, event);
+        replayed.add(clone);
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const replay = (): void => { if (!disposed) target.dispatchEvent(clone); };
+        void load.then(replay, replay);
+        return;
+      }
+    }
+    void load.catch(() => {});
   };
 
-  for (const type of events) root.addEventListener(type, onWake, true);
-  root.addEventListener('click', onClick, true);
+  for (const type of events) root.addEventListener(type, onEvent, true);
 
-  const visible = new Set<string>();
-  const idle: string[] = [];
-  for (const [tag, spec] of pending) {
-    if (spec.on === 'visible') visible.add(tag);
-    else if (spec.on === 'idle') idle.push(tag);
-  }
-
-  if (visible.size && typeof IntersectionObserver === 'function' && 'querySelectorAll' in root) {
-    const nodes: Element[] = [];
+  if (trig & 1 && g.IntersectionObserver && (root as Partial<Document>).querySelectorAll) {
     const stack: ParentNode[] = [root];
     while (stack.length) {
-      const all = stack.pop()!.querySelectorAll('*');
-      for (let i = 0; i < all.length; i++) {
-        const el = all[i];
-        if (visible.has(el.localName)) nodes.push(el);
+      for (const el of stack.pop()!.querySelectorAll('*')) {
+        if (pending.get(el.localName)?.on === 'visible') {
+          (io ??= new g.IntersectionObserver(
+            (entries) => {
+              for (const e of entries) {
+                if (e.isIntersecting) {
+                  io?.unobserve(e.target);
+                  void loadChain(walk(e.target)).catch(() => {});
+                }
+              }
+            },
+            { rootMargin: options.rootMargin ?? '200px' },
+          )).observe(el);
+        }
         if (el.shadowRoot) stack.push(el.shadowRoot);
       }
     }
-    if (nodes.length) {
-      io = new IntersectionObserver(
-        (entries) => {
-          for (const e of entries) {
-            if (!e.isIntersecting) continue;
-            io?.unobserve(e.target);
-            const tags: string[] = [];
-            for (let n: Node | null = e.target; n; n = (n as Element).assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host ?? null : null)) {
-              pushTag(tags, pending, n);
-            }
-            void loadChain(tags.length ? tags.reverse() : [e.target.localName]).catch(() => {});
-          }
-        },
-        { rootMargin: options.rootMargin ?? '200px' },
-      );
-      for (let i = 0; i < nodes.length; i++) io.observe(nodes[i]);
-    }
   }
 
-  if (idle.length) {
+  if (trig & 2) {
     const run = (): void => {
-      idleId = undefined;
-      for (const tag of idle) void loadTag(tag).catch(() => {});
+      idleId = 0;
+      for (const [tag, spec] of pending) if (spec.on === 'idle') void loadTag(tag).catch(() => {});
     };
-    if (typeof requestIdleCallback === 'function') idleId = requestIdleCallback(run, { timeout: 5000 });
-    else {
-      idleTimer = true;
-      idleId = setTimeout(run, 1) as unknown as number;
-    }
+    idleId = g.requestIdleCallback
+      ? g.requestIdleCallback(run, { timeout: 5000 })
+      : setTimeout(run, 1) as unknown as number;
   }
+
+  const teardown = (): void => {
+    for (const type of events) root.removeEventListener(type, onEvent, true);
+    for (const [s] of shadows) s.removeEventListener('change', onEvent, true);
+    shadows.clear();
+    io?.disconnect();
+    if (idleId) {
+      (g.requestIdleCallback ? g.cancelIdleCallback : clearTimeout)?.(idleId);
+      idleId = 0;
+    }
+  };
 
   return {
     dispose() {
       disposed = true;
       teardown();
-      for (const tag of [...reserved]) release(tag);
+      for (const tag of reserved) release(tag);
+      for (const entry of owned) endEdit(entry);
     },
     wake: loadTag,
   };
 }
 
-function cloneClick(event: Event, target: EventTarget): MouseEvent | null {
-  const view = (target as { ownerDocument?: Document | null }).ownerDocument?.defaultView as
-    | (Window & { MouseEvent?: typeof MouseEvent; PointerEvent?: typeof PointerEvent })
-    | null
-    | undefined;
-  const MC = view?.MouseEvent ?? (typeof MouseEvent === 'function' ? MouseEvent : undefined);
-  if (
-    !MC || !(event instanceof MC) || !event.cancelable || event.defaultPrevented ||
-    event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
-  ) {
-    return null;
-  }
-  const PC = view?.PointerEvent ?? (typeof PointerEvent === 'function' ? PointerEvent : undefined);
-  const clone = PC && event instanceof PC ? new PC('click', event) : new MC('click', event);
-  replayed.add(clone);
-  return clone;
-}
+type EventView = Window & {
+  MouseEvent?: typeof MouseEvent;
+  PointerEvent?: typeof PointerEvent;
+  InputEvent?: typeof InputEvent;
+};
