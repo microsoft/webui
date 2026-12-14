@@ -391,7 +391,7 @@ hosts use their matching NuGet runtime packages.
 Build a WebUI application from an app folder.
 
 ```bash
-webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--css-bundle] [--minify] [--plugin <NAME>] [--components <SOURCE>]... [--projection-manifest <PATH>]... [--emit-component-assets <TAGS>] [--modules-out <DIR>] [--component-module <TAG=SPECIFIER>]... [--metafile <PATH>] [--theme <VALUE>] [--asset-file-name-template <TEMPLATE>] [--asset-base <BASE>] [--legal-comments <MODE>]
+webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--css-bundle] [--minify] [--plugin <NAME>] [--components <SOURCE>]... [--projection-manifest <PATH>]... [--emit-component-assets <TAGS>] [--emit-js-ssr] [--modules-out <DIR>] [--component-module <TAG=SPECIFIER>]... [--metafile <PATH>] [--theme <VALUE>] [--asset-file-name-template <TEMPLATE>] [--asset-base <BASE>] [--legal-comments <MODE>]
 ```
 
 **Arguments:**
@@ -408,6 +408,7 @@ webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--
 | `--components <SOURCE>` | Additional component sources (npm packages or local paths). Repeatable. | *(none)* |
 | `--projection-manifest <PATH>` | Optional proof from a completed browser build, repeatable and WebUI plugin only. | derive state from component source |
 | `--emit-component-assets <TAGS>` | Comma-separated root component tags to compile as stable ESM inputs for the application bundler | *(none)* |
+| `--emit-js-ssr` | Emit a self-contained AOT JavaScript ESM SSR module (`<protocol>.ssr.mjs` and `<protocol>.ssr.d.mts`) compiled from the protocol IR. Works on Node, Bun, Deno, and edge runtimes with zero `eval` and no native addon. Supported for plain SSR and `--plugin webui`; aborts the build before writing outputs if the protocol contains `<if lazy>` or a virtualized `<for>` repeat (omit `--emit-js-ssr` and use native SSR for those templates). | *(off)* |
 | `--modules-out <DIR>` | Directory for generated bundler inputs: component assets, `lazy.webui.js`, and its declaration | `--out` |
 | `--component-module <TAG=SPECIFIER>` | Module that defines the custom element `TAG`, for components without a usable `.ts` or `.js` sibling. `lazy.webui.js` imports `SPECIFIER` verbatim, overriding a discovered sibling. Repeatable. | *(none)* |
 | `--metafile <PATH>` | Write the build metafile: the component asset graph in esbuild's format, a `lazyPacks` cost report, and bundler-agnostic `chunkGroups`. Written when the build emits component assets, lazy packs, or chunk groups. | *(none)* |

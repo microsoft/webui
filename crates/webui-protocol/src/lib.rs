@@ -985,19 +985,17 @@ impl WebUiProtocol {
 // ── Serialization / deserialization / validation ────────────────────────
 
 impl WebUiProtocol {
-    /// Validate that all fragment references point to existing fragment IDs.
-    fn validate_protocol(protocol: Self) -> Result<Self> {
-        CssStrategy::try_from(protocol.css_strategy).map_err(|_| {
-            ProtocolError::Validation(format!(
-                "unknown CSS strategy value: {}",
-                protocol.css_strategy
-            ))
+    /// Validate protocol invariants (CSS strategy, asset base, fragment/route
+    /// references, hydration read plans, and balanced boundary tapes).
+    pub fn validate(&self) -> Result<()> {
+        CssStrategy::try_from(self.css_strategy).map_err(|_| {
+            ProtocolError::Validation(format!("unknown CSS strategy value: {}", self.css_strategy))
         })?;
-        if !protocol.asset_base.is_empty() {
-            validate_asset_base(&protocol.asset_base)
+        if !self.asset_base.is_empty() {
+            validate_asset_base(&self.asset_base)
                 .map_err(|error| ProtocolError::Validation(error.to_string()))?;
         }
-        let fragments = &protocol.fragments;
+        let fragments = &self.fragments;
 
         let invalid_ref = fragments.iter().find_map(|(_, fragment_list)| {
             fragment_list
@@ -1052,8 +1050,8 @@ impl WebUiProtocol {
         if let Some(err) = invalid_ref {
             return Err(err);
         }
-        if !protocol.hydration_reads.is_empty() {
-            protocol.validate_hydration_reads()?;
+        if !self.hydration_reads.is_empty() {
+            self.validate_hydration_reads()?;
         }
 
         let mut declaration_ids = HashSet::new();
@@ -1099,6 +1097,12 @@ impl WebUiProtocol {
             }
         }
 
+        Ok(())
+    }
+
+    /// Validate that all fragment references point to existing fragment IDs.
+    fn validate_protocol(protocol: Self) -> Result<Self> {
+        protocol.validate()?;
         Ok(protocol)
     }
 

@@ -2374,6 +2374,7 @@ dependencies = [
  "libc",
  "log",
  "memchr",
+ "microsoft-webui-codegen-js",
  "microsoft-webui-discovery",
  "microsoft-webui-handler",
  "microsoft-webui-parser",
@@ -2423,6 +2424,15 @@ dependencies = [
  "tokio-stream",
  "toml 1.1.6+spec-1.1.0",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "microsoft-webui-codegen-js"
+version = "3.5.1"
+dependencies = [
+ "microsoft-webui-protocol",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -1,0 +1,24 @@
+[package]
+name = "microsoft-webui-codegen-js"
+description = "Ahead-of-time JavaScript ESM SSR backend code generator for WebUI protocols"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["webui", "ssr", "codegen", "esm", "javascript"]
+categories = ["web-programming", "template-engine", "compilers"]
+
+[lib]
+name = "webui_codegen_js"
+
+[dependencies]
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.1" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

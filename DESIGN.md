@@ -43,20 +43,31 @@ HTML/CSS + components       optional application JS/TS
           +------ build-time proof -----+
                          |
                protocol.bin + assets
-                         |
-     JSON state -> immutable Protocol -> Rust handler -> HTML / route partials
-                                                     |
-                                  optional browser framework + router
+                   |             \
+     JSON state -> Protocol       optional AOT JS SSR emitter (webui-codegen-js)
+                       |                            |
+                 Rust handler             self-contained *.ssr.mjs
+                       |                            |
+                       +--- HTML / route partials --+
+                                       |
+                      optional browser framework + router
 ```
 
 The **compiler** (`webui`, `webui-discovery`, `webui-parser`,
 `webui-protocol`, `webui-tokens`) owns source interpretation and the serialized
 artifact. The **handler** (`webui-handler`, `webui-state`,
 `webui-expressions`) owns request-scoped evaluation and output; it does not
-know how to find source files. The **browser** (`@microsoft/webui-framework`
-and, independently, `@microsoft/webui-delivery`) consumes compiler output and
-server HTML rather than compiling templates again. CLI, desktop, and language
-bindings are hosts around the same protocol and handler.
+know how to find source files. The optional **AOT JS SSR emitter**
+(`webui-codegen-js`) compiles the finalized `protocol.bin` IR at build time
+into a self-contained, zero-`eval` ESM renderer (`*.ssr.mjs` + `*.ssr.d.mts`)
+for JavaScript and edge hosts without requiring a native runtime addon; it
+preserves the protocol's build identity, CSS/style closures, state projection,
+and hydration/streaming wire contract while remaining an explicit build-time
+target outside runtime handler binaries. The **browser**
+(`@microsoft/webui-framework` and, independently, `@microsoft/webui-delivery`)
+consumes compiler output and server HTML rather than compiling templates again.
+CLI, desktop, and language bindings are hosts around the same protocol and
+handler.
 
 These are separable boundaries: an application can render without a router or
 browser runtime, and a host can load `protocol.bin` without shipping the

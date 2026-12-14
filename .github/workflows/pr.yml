@@ -78,6 +78,9 @@ jobs:
       - name: Test
         run: cargo xtask test
 
+      - name: Test AOT JS SSR strict byte parity
+        run: cargo test --locked -p microsoft-webui --test js_ssr_differential_parity
+
       - name: Test Linux multi-arch APT pinning
         run: python3 scripts/pin-linux-multiarch.test.py -v
 
