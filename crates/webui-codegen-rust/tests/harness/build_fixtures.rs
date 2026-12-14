@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use webui::{build, BuildOptions, CssStrategy, DomStrategy, Plugin};
+use webui::{BuildOptions, CssStrategy, DomStrategy, Plugin, build};
 use webui_codegen_rust::{Codegen, CodegenPlugin};
 
 struct FixtureSpec<'a> {
@@ -24,7 +24,7 @@ struct FixtureSpec<'a> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={}", file!());
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
     let fixtures_root = out_dir.join("fixture_src");
 

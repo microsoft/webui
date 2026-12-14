@@ -7,8 +7,8 @@
 
 use std::hint::black_box;
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use webui_codegen_rust_tests as fx;
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use webui_codegen_rust_parity as fx;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{JsonTapeBuf, Protocol, RenderOptions, ResponseWriter, WebUIHandler};
 

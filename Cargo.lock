@@ -5771,20 +5771,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "webui-codegen-rust-tests"
-version = "3.5.1"
-dependencies = [
- "criterion",
- "microsoft-webui",
- "microsoft-webui-codegen-rust",
- "microsoft-webui-handler",
- "microsoft-webui-protocol",
- "microsoft-webui-state",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "webui-rust-example"
 version = "0.1.0"
 dependencies = [

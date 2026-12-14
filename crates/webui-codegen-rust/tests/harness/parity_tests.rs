@@ -8,7 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
 use serde_json::json;
-use webui_codegen_rust_tests as fx;
+use webui_codegen_rust_parity as fx;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
     BoundaryMode, FlushWriter, HandlerError, JsonTapeBuf, MpaNavigationConfig, Protocol,
@@ -1088,9 +1088,11 @@ fn parity_route_free_outlet_compiles_and_renders_empty() {
     let rt = render_runtime(fx::ROUTE_FREE_OUTLET_PROTO, true, &state, &opts).unwrap();
     let aot = fx::route_free_outlet::render_to_bytes(&state, &opts).unwrap();
     assert_bytes_eq("route_free_outlet", &aot, &rt);
-    assert!(std::str::from_utf8(&aot)
-        .unwrap()
-        .contains("<main><!--wo--><!--/wo--></main>"));
+    assert!(
+        std::str::from_utf8(&aot)
+            .unwrap()
+            .contains("<main><!--wo--><!--/wo--></main>")
+    );
 }
 
 #[test]
