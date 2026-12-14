@@ -1029,6 +1029,10 @@ dependency and <code>--servedir</code> when it has no static assets.</p><code-bl
 <span class="hl-comment">#</span><span class="hl-comment"> Production build (add --minify to minify component .css files and &lt;style&gt; tags)</span><span class="hl-comment">
 </span>webui build ./src --out ./dist --plugin<span class="hl-keyword">=</span>webui --minify
 
+<span class="hl-comment">#</span><span class="hl-comment"> Optional: also emit a zero-addon AOT ESM SSR module (protocol.ssr.mjs + .d.mts)</span><span class="hl-comment">
+</span><span class="hl-comment">#</span><span class="hl-comment"> Note: rejects protocols with &lt;if lazy&gt; or virtualized &lt;for&gt; repeats; omit and use native SSR for those (see CLI reference).</span><span class="hl-comment">
+</span>webui build ./src --out ./dist --plugin<span class="hl-keyword">=</span>webui --emit-js-ssr
+
 <span class="hl-comment">#</span><span class="hl-comment"> Inspect the compiled protocol</span><span class="hl-comment">
 </span>webui inspect ./dist/protocol.bin
 </code></pre></code-block><p><code>webui serve</code> listens on IPv4 loopback on a nonzero <code>--port</code> (port 0 is
