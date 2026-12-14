@@ -3622,6 +3622,52 @@ describe('streaming coordinator pipeline', () => {
     }
   });
 
+  test('successful state updates avoid diagnostic tagName reads until a root fails', async () => {
+    const { applyStateUpdate } = await import('./streaming-state.js');
+    let tagReads = 0;
+    const received: Record<string, unknown>[] = [];
+    const okRoot = {
+      get tagName() {
+        tagReads++;
+        return 'LIVE-CARD';
+      },
+      setState(patch: Record<string, unknown>) {
+        received.push(patch);
+      },
+    } as unknown as Element;
+
+    assert.equal(applyStateUpdate(okRoot, { count: 1 }), null);
+    assert.deepEqual(received, [{ count: 1 }]);
+    assert.equal(tagReads, 0, 'successful update must not read or lowercase tagName');
+
+    const missingSetter = {
+      get tagName() {
+        tagReads++;
+        return 'NO-SETTER';
+      },
+    } as unknown as Element;
+    assert.equal(applyStateUpdate(missingSetter, { count: 2 }), '<no-setter> lacks setState()');
+    assert.equal(tagReads, 1);
+
+    const { messages, restore } = captureErrors();
+    try {
+      const throwingRoot = {
+        get tagName() {
+          tagReads++;
+          return 'BAD-CARD';
+        },
+        setState() {
+          throw new Error('boom');
+        },
+      } as unknown as Element;
+      assert.equal(applyStateUpdate(throwingRoot, { count: 3 }), null);
+      assert.equal(tagReads, 2);
+      assertLogged(messages, 'state update failed for <bad-card>: boom');
+    } finally {
+      restore();
+    }
+  });
+
   test('an element-cap breach aborts instead of partially committing', async () => {
     const roots: FakeElement[] = [];
     for (let i = 0; i < 10_001; i++) {

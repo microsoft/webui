@@ -19,6 +19,7 @@ import {
   nextWithinRoot,
   STREAMING_ENCLOSING_SPAN_ATTR,
   streamingErrorMessage,
+  tagOf,
 } from './streaming-dom.js';
 import {
   ACTIVATION_ACTIVATED,
@@ -130,10 +131,6 @@ export function configureStreamingFailureHandler(
 function fail(reason: string): void {
   if (failureHandler) failureHandler(reason);
   else throw new Error(reason);
-}
-
-function tagOf(el: Element): string {
-  return el.tagName.toLowerCase();
 }
 
 function outcomeFailure(tag: string, outcome: number): string | null {

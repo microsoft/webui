@@ -13,7 +13,7 @@
  * retained behind an undefined ancestor observes one collapsed patch.
  */
 
-import { streamingErrorMessage } from './streaming-dom.js';
+import { streamingErrorMessage, tagOf } from './streaming-dom.js';
 
 type StateRoot = Element & {
   setState?: (state: Record<string, unknown>) => void;
@@ -35,13 +35,12 @@ export function applyStateUpdate(
   patch: Record<string, unknown>,
 ): string | null {
   const root = el as StateRoot;
-  const tag = root.tagName.toLowerCase();
-  if (typeof root.setState !== 'function') return `<${tag}> lacks setState()`;
+  if (typeof root.setState !== 'function') return `<${tagOf(root)}> lacks setState()`;
   try {
     root.setState(patch);
   } catch (error) {
     console.error(
-      `[WebUI] streaming: state update failed for <${tag}>: ${streamingErrorMessage(error)}`,
+      `[WebUI] streaming: state update failed for <${tagOf(root)}>: ${streamingErrorMessage(error)}`,
     );
   }
   return null;

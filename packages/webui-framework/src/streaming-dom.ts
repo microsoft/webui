@@ -32,6 +32,11 @@ export function streamingErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Lowercase tag name helper for cold streaming diagnostics and tag lookups. */
+export function tagOf(el: Element): string {
+  return el.tagName.toLowerCase();
+}
+
 /** Root-local runtime BoundaryInstanceId and SpanInstanceId marker prefixes. */
 export const BOUNDARY_START_PREFIX = 'wb:';
 export const SPAN_START_PREFIX = 'ws:';
