@@ -83,7 +83,7 @@ export interface VirtualHostElement extends HTMLElement {
     container: ParentNode & Node,
   ): TemplateInstance | null;
   $updateInstance(instance: TemplateInstance, requireKnownState?: boolean): void;
-  $ur(binding: RepeatBinding): void;
+  $ur(binding: RepeatBinding, full?: boolean): void;
   $removeInstance(instance: TemplateInstance): void;
   $hydrate(
     ssrRoot: Node,

@@ -2609,6 +2609,10 @@ describe('TemplateElement — nested root structural block placement and movemen
       return this.childNodes[0] ?? null;
     }
 
+    get lastChild(): FakeNode | null {
+      return this.childNodes[this.childNodes.length - 1] ?? null;
+    }
+
     private relink(): void {
       for (let i = 0; i < this.childNodes.length; i++) {
         this.childNodes[i].parentNode = this;
@@ -3119,6 +3123,418 @@ describe('TemplateElement — nested root structural block placement and movemen
     assert.deepEqual(two.inst.nodes, [spanEl as unknown as Node, emEl as unknown as Node]);
     assert.equal(two.inst.repeats.length, 1);
     assert.equal(two.pushCalls, 0, 'two-node row with non-comment first node must use exact [first, second] literal');
+  });
+
+  test('scoped <for> updates skip outer-scope bindings and unchanged frozen rows, while outer roots and shared collection roots still update every row', () => {
+    const rowTextNodes: Array<{ data: string }> = [];
+    const themeTextNodes: Array<{ data: string }> = [];
+    let themeReads = 0;
+    let labelReads = 0;
+
+    type Row = { id: string; label: string };
+    // Read-counting spy returning a constant value (frozen rows must expose
+    // stable bound properties under the fs:1 contract).
+    const mkRow = (id: string, label: string): Row => {
+      const obj = { id };
+      Object.defineProperty(obj, 'label', {
+        enumerable: true,
+        get() { labelReads += 1; return label; },
+      });
+      return Object.freeze(obj) as Row;
+    };
+
+    const r0 = mkRow('a', 'Alpha');
+    const r1 = mkRow('b', 'Beta');
+    const r2 = mkRow('c', 'Gamma');
+
+    const rowBlock: TemplateBlockMeta = {
+      h: '<li><span></span><em></em></li>',
+      tx: [
+        [[1, 0], [1]], // row.label
+        [[2, 0], [2]], // theme
+      ],
+      fs: 1,
+      dp: { row: [0], theme: [1] },
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '<ul></ul>',
+      r: [[0, 'row', 0, [1, 0], 3]],
+      dp: { rows: [0], theme: [-1] },
+      p: ['rows', ['row', 'label'], 'theme', 'id'],
+      b: [rowBlock],
+    };
+
+    let currentTheme = 'light';
+    const observableSet = new Set(['rows', 'theme']);
+    const host = Object.assign(new TemplateElement(), { rows: [r0, r1, r2] });
+    Object.defineProperty(host, '$observableNames', { value: () => observableSet });
+    Object.defineProperty(host, 'theme', {
+      enumerable: true,
+      get() { themeReads += 1; return currentTheme; },
+    });
+    Object.defineProperty(host, '$meta', { value: meta });
+    Object.defineProperty(host, '$ready', { value: true, writable: true });
+    Object.defineProperty(host, '$hydrated', { value: true, writable: true });
+
+    const container = new FakeContainer();
+    const start = fakeNode(8, 'wr', 'wr');
+    container.insertBefore(start, null);
+
+    const makeRowInst = (row: Row): TemplateInstance => {
+      const nameNode = { nodeType: 3, data: row.label };
+      const themeNode = { nodeType: 3, data: currentTheme };
+      rowTextNodes.push(nameNode);
+      themeTextNodes.push(themeNode);
+      const li = fakeNode(1, row.id);
+      container.insertBefore(li, null);
+      return {
+        meta: rowBlock,
+        scope: { name: 'row', value: row, known: true },
+        container: container as unknown as ParentNode & Node,
+        nodes: [li as unknown as Node],
+        targets: [nameNode as unknown as Node, themeNode as unknown as Node],
+        conds: [],
+        repeats: [],
+      };
+    };
+
+    const rowInstances = [r0, r1, r2].map(makeRowInst);
+    const rootInst: TemplateInstance = {
+      meta,
+      container: container as unknown as ParentNode & Node,
+      nodes: [],
+      targets: [],
+      conds: [],
+      repeats: [{
+        collection: 'rows',
+        itemVar: 'row',
+        blockIndex: 0,
+        container: container as unknown as ParentNode & Node,
+        start: start as unknown as Comment,
+        owner: null as unknown as TemplateInstance,
+        instances: rowInstances,
+        synced: true,
+        keyState: {
+          path: 'id',
+          warned: false,
+          keys: ['a', 'b', 'c'],
+          nextKeys: [],
+          map: new Map(),
+        },
+      }],
+    };
+    rootInst.repeats[0].owner = rootInst;
+    Object.defineProperty(host, '$root', { value: rootInst, writable: true });
+
+    // Reset read counters after initial setup.
+    labelReads = 0;
+    themeReads = 0;
+
+    // 1. Edit single frozen row r1: r0 & r2 skip completely, r1 runs ONLY dp['row'] (zero theme reads!).
+    const r1Next = mkRow('b', 'Beta Updated');
+    host.rows = [r0, r1Next, r2];
+    host[REQUEST_UPDATE]('rows');
+    host[FLUSH_UPDATES]();
+
+    assert.equal(labelReads, 1, 'only the single edited frozen row should read row.label');
+    assert.equal(themeReads, 0, 'collection-only update must not re-evaluate outer-scope theme bindings');
+    assert.deepEqual(rowTextNodes.map((n) => n.data), ['Alpha', 'Beta Updated', 'Gamma']);
+    assert.deepEqual(themeTextNodes.map((n) => n.data), ['light', 'light', 'light']);
+
+    // 2. Outer root `theme` changes: ALL frozen rows update theme via dp['theme'] with zero row.label reads!
+    labelReads = 0;
+    themeReads = 0;
+    currentTheme = 'dark';
+    host[REQUEST_UPDATE]('theme');
+    host[FLUSH_UPDATES]();
+
+    assert.equal(themeReads, 3, 'outer root update must patch every row including frozen ones');
+    assert.equal(labelReads, 0, 'outer root update must not re-evaluate row.label bindings');
+    assert.deepEqual(themeTextNodes.map((n) => n.data), ['dark', 'dark', 'dark']);
+
+    // 3. Explicit full refresh (no path): updates BOTH row.label and theme on every row including frozen ones.
+    labelReads = 0;
+    themeReads = 0;
+    host[REQUEST_UPDATE]();
+    assert.equal(labelReads, 3, 'full refresh must re-evaluate row bindings on every row');
+    assert.equal(themeReads, 3, 'full refresh must re-evaluate outer bindings on every row');
+  });
+
+  test('collection root shared with row body still updates row outer bindings even when items are frozen', () => {
+    const r0 = Object.freeze({ id: 'a', name: 'One' });
+    const r1 = Object.freeze({ id: 'b', name: 'Two' });
+    const nameNodes = [{ nodeType: 3, data: 'One' }, { nodeType: 3, data: 'Two' }];
+    const themeNodes = [{ nodeType: 3, data: 'light' }, { nodeType: 3, data: 'light' }];
+
+    const rowBlock: TemplateBlockMeta = {
+      h: '<li><span></span><em></em></li>',
+      tx: [
+        [[1, 0], [1]], // row.name
+        [[2, 0], [2]], // state.theme
+      ],
+      fs: 1,
+      dp: { row: [0], state: [1] },
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '<ul></ul>',
+      r: [[0, 'row', 0, [1, 0], 3]],
+      // Compiler emits BOTH repeat sync (0) and child descent (-1) for shared root `state`.
+      dp: { state: [0, -1] },
+      p: [['state', 'rows'], ['row', 'name'], ['state', 'theme'], 'id'],
+      b: [rowBlock],
+    };
+
+    const host = Object.assign(new TemplateElement(), {
+      state: { rows: [r0, r1], theme: 'light' },
+    });
+    Object.defineProperty(host, '$meta', { value: meta });
+    Object.defineProperty(host, '$ready', { value: true, writable: true });
+    Object.defineProperty(host, '$hydrated', { value: true, writable: true });
+
+    const container = new FakeContainer();
+    const start = fakeNode(8, 'wr', 'wr');
+    container.insertBefore(start, null);
+    const instances: TemplateInstance[] = [r0, r1].map((row, i) => ({
+      meta: rowBlock,
+      scope: { name: 'row', value: row, known: true },
+      container: container as unknown as ParentNode & Node,
+      nodes: [fakeNode(1, row.id) as unknown as Node],
+      targets: [nameNodes[i] as unknown as Node, themeNodes[i] as unknown as Node],
+      conds: [],
+      repeats: [],
+    }));
+    const rootInst: TemplateInstance = {
+      meta,
+      container: container as unknown as ParentNode & Node,
+      nodes: [],
+      targets: [],
+      conds: [],
+      repeats: [{
+        collection: ['state', 'rows'],
+        itemVar: 'row',
+        blockIndex: 0,
+        container: container as unknown as ParentNode & Node,
+        start: start as unknown as Comment,
+        owner: null as unknown as TemplateInstance,
+        instances,
+        synced: true,
+        keyState: { path: 'id', warned: false, keys: ['a', 'b'], nextKeys: [], map: new Map() },
+      }],
+    };
+    rootInst.repeats[0].owner = rootInst;
+    Object.defineProperty(host, '$root', { value: rootInst, writable: true });
+
+    // Replace `state` with the EXACT SAME frozen rows and a new `state.theme`.
+    host.state = { rows: [r0, r1], theme: 'high-contrast' };
+    host[REQUEST_UPDATE]('state');
+    host[FLUSH_UPDATES]();
+
+    assert.deepEqual(nameNodes.map((n) => n.data), ['One', 'Two']);
+    assert.deepEqual(themeNodes.map((n) => n.data), ['high-contrast', 'high-contrast']);
+  });
+
+  test('deferred SSR activation replays primitive and frozen <for> writes against stale SSR DOM', () => {
+    const runDeferredCase = (
+      itemPath: string | readonly string[],
+      nextItems: unknown[],
+      expectedText: string,
+    ): void => {
+      const rowBlock: TemplateBlockMeta = {
+        h: '<li></li>',
+        l: [3, 1],
+        tx: [[[1, 0], [1]]],
+        fs: 1,
+      };
+      const meta: TemplateMeta = {
+        v: 8,
+        h: '<ul></ul>',
+        l: [3, 1],
+        r: [[0, 'item', 0, [1, 0]]],
+        dp: { items: [0] },
+        p: ['items', itemPath],
+        b: [rowBlock],
+        tr: ['items'],
+      };
+
+      const ul = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+      ul.nodeType = 1;
+      ul.localName = 'ul';
+      ul.label = 'ul';
+      ul.parentNode = null;
+      ul.nextSibling = null;
+      ul.remove = function () { this.parentNode?.removeChild(this); };
+
+      const wr = fakeNode(8, 'wr', 'wr');
+      const wi = fakeNode(8, 'wi', 'wi');
+      const li = new FakeContainer() as FakeContainer & FakeNode & { localName: string };
+      li.nodeType = 1;
+      li.localName = 'li';
+      li.label = 'li';
+      li.parentNode = null;
+      li.nextSibling = null;
+      li.remove = function () { this.parentNode?.removeChild(this); };
+      const ssrText = fakeNode(3, 'First', 'First');
+      li.insertBefore(ssrText, null);
+      const wrEnd = fakeNode(8, '/wr', '/wr');
+      for (const n of [wr, wi, li, wrEnd]) ul.insertBefore(n, null);
+
+      const host = new TemplateElement();
+      Object.assign(host, {
+        tagName: 'DEFERRED-LIST',
+        childNodes: [ul],
+        children: [ul],
+        isConnected: true,
+      });
+      Object.defineProperty(host, '$meta', { value: meta, writable: true });
+      Object.defineProperty(host, '$deferredSSR', { value: true, writable: true });
+      Object.defineProperty(host, '$ready', { value: true, writable: true });
+      Object.defineProperty(host, '$templateState', {
+        value: Object.assign(Object.create(null) as Record<string, unknown>, { items: nextItems }),
+        writable: true,
+      });
+      Object.defineProperty(host, '$deferredWrites', { value: new Set(['items']), writable: true });
+
+      (host as unknown as { $activateDeferredSSR(): void }).$activateDeferredSSR();
+      assert.equal(ssrText.data, expectedText);
+    };
+
+    runDeferredCase('item', ['Updated'], 'Updated');
+    runDeferredCase('item', [undefined], '');
+    runDeferredCase('item', new Array<string | undefined>(1), '');
+    runDeferredCase(['item', 'label'], [Object.freeze({ label: 'Frozen Updated' })], 'Frozen Updated');
+  });
+
+  test('unknown-to-known SSR repeat transition reconciles gated outer bindings and live-property rows reset edited DOM values', () => {
+    // 1. Unknown-to-known transition catches up outer `theme` updates that were gated while collection was missing.
+    const nameNode = { nodeType: 3, data: 'SSR Name' };
+    const themeNode = { nodeType: 3, data: 'light' };
+    const rowBlock: TemplateBlockMeta = {
+      h: '<li><span></span><em></em></li>',
+      tx: [[[1, 0], [1]], [[2, 0], [2]]],
+      fs: 1,
+      dp: { row: [0], theme: [1] },
+    };
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '<ul></ul>',
+      r: [[0, 'row', 0, [1, 0]]],
+      dp: { rows: [0], theme: [-1] },
+      p: ['rows', ['row', 'name'], 'theme'],
+      b: [rowBlock],
+    };
+    const obs = new Set(['rows', 'theme']);
+    const host = Object.assign(new TemplateElement(), { theme: 'light', rows: undefined as unknown });
+    Object.defineProperty(host, '$observableNames', { value: () => obs });
+    Object.defineProperty(host, '$meta', { value: meta, writable: true });
+    Object.defineProperty(host, '$ready', { value: true, writable: true });
+    Object.defineProperty(host, '$hydrated', { value: true, writable: true });
+    Object.defineProperty(host, '$us', { value: true, writable: true });
+
+    const container = new FakeContainer();
+    const start = fakeNode(8, 'wr', 'wr');
+    container.insertBefore(start, null);
+    const rowInst: TemplateInstance = {
+      meta: rowBlock,
+      scope: { name: 'row', value: undefined, known: false },
+      container: container as unknown as ParentNode & Node,
+      nodes: [fakeNode(1, 'li') as unknown as Node],
+      targets: [nameNode as unknown as Node, themeNode as unknown as Node],
+      conds: [],
+      repeats: [],
+    };
+    const rootInst: TemplateInstance = {
+      meta,
+      container: container as unknown as ParentNode & Node,
+      nodes: [],
+      targets: [],
+      conds: [],
+      repeats: [{
+        collection: 'rows',
+        itemVar: 'row',
+        blockIndex: 0,
+        container: container as unknown as ParentNode & Node,
+        start: start as unknown as Comment,
+        owner: null as unknown as TemplateInstance,
+        instances: [rowInst],
+        synced: false,
+      }],
+    };
+    rootInst.repeats[0].owner = rootInst;
+    Object.defineProperty(host, '$root', { value: rootInst, writable: true });
+
+    // Outer `theme` changes while row scope is unknown -> gated at SSR value 'light'.
+    host.theme = 'dark';
+    host[REQUEST_UPDATE]('theme');
+    host[FLUSH_UPDATES]();
+    assert.equal(themeNode.data, 'light');
+
+    // Collection arrives -> full row pass catches up BOTH `row.name` AND gated `theme`!
+    host.rows = [Object.freeze({ name: 'Live Name' })];
+    host[REQUEST_UPDATE]('rows');
+    host[FLUSH_UPDATES]();
+    assert.equal(nameNode.data, 'Live Name');
+    assert.equal(themeNode.data, 'dark');
+
+    // 2. Native live-property row (`:value`, absent `fs`) resets user-edited input.value when same primitive is reassigned.
+    const fakeInput = { nodeType: 1, value: '123' };
+    const inputBlock: TemplateBlockMeta = {
+      h: '<input>',
+      a: [['value', 4, 1]],
+      ag: [[1, 0, 1]],
+    };
+    const inputMeta: TemplateMeta = {
+      v: 8,
+      h: '<div></div>',
+      r: [[0, 'item', 0, [1, 0]]],
+      dp: { items: [0] },
+      p: ['items', 'item'],
+      b: [inputBlock],
+    };
+    const inputHost = Object.assign(new TemplateElement(), { items: ['123'] });
+    Object.defineProperty(inputHost, '$observableNames', { value: () => new Set(['items']) });
+    Object.defineProperty(inputHost, '$meta', { value: inputMeta, writable: true });
+    Object.defineProperty(inputHost, '$ready', { value: true, writable: true });
+    Object.defineProperty(inputHost, '$hydrated', { value: true, writable: true });
+    const inputContainer = new FakeContainer();
+    const inputStart = fakeNode(8, 'wr', 'wr');
+    inputContainer.insertBefore(inputStart, null);
+    const inputRow: TemplateInstance = {
+      meta: inputBlock,
+      scope: { name: 'item', value: '123', known: true },
+      container: inputContainer as unknown as ParentNode & Node,
+      nodes: [fakeInput as unknown as Node],
+      targets: [fakeInput as unknown as Node],
+      conds: [],
+      repeats: [],
+    };
+    const inputRoot: TemplateInstance = {
+      meta: inputMeta,
+      container: inputContainer as unknown as ParentNode & Node,
+      nodes: [],
+      targets: [],
+      conds: [],
+      repeats: [{
+        collection: 'items',
+        itemVar: 'item',
+        blockIndex: 0,
+        container: inputContainer as unknown as ParentNode & Node,
+        start: inputStart as unknown as Comment,
+        owner: null as unknown as TemplateInstance,
+        instances: [inputRow],
+        synced: true,
+      }],
+    };
+    inputRoot.repeats[0].owner = inputRoot;
+    Object.defineProperty(inputHost, '$root', { value: inputRoot, writable: true });
+
+    // Simulate user typing invalid text and validation handler reassigning the same primitive array.
+    fakeInput.value = 'invalid';
+    inputHost.items = ['123'];
+    inputHost[REQUEST_UPDATE]('items');
+    inputHost[FLUSH_UPDATES]();
+    assert.equal(fakeInput.value, '123');
   });
 
   test('empty-body flat conditional preserves its wc anchor across open/close/reopen cycles', () => {

@@ -39,10 +39,11 @@ setGlobal('HTMLElement', class extends EventTarget {});
 setGlobal('window', browser);
 setGlobal('document', page);
 setGlobal('customElements', { get: (): undefined => undefined });
-// Every pack is missing: speculative failures must stay silent.
+// Default responses are transient failures (HTTP 503): speculative failures stay silent.
+let defaultStatus = 503;
 setGlobal('fetch', async (url: string, init?: { priority?: string }): Promise<Response> => {
   requests.push({ url, priority: init?.priority });
-  return new Response('missing', { status: 404 });
+  return new Response('unavailable', { status: defaultStatus });
 });
 setGlobal('requestIdleCallback', (callback: () => void): number => idleCallbacks.push(callback));
 setGlobal('reportError', (error: unknown): void => { reported.push(error); });
@@ -193,6 +194,21 @@ test('$prefetch(path) selects regions whose condition reads that path or a path 
   requests.length = 0;
   host.$prefetch('missing');
   assert.deepEqual(requests, []);
+
+  // Terminal 404 prefetch failures stay silent and are not refetched on subsequent $prefetch calls.
+  defaultStatus = 404;
+  try {
+    const dead = component('prefetch-dead', owner('prefetch-dead', [[0, 4, ['open']]]));
+    requests.length = 0;
+    dead.$prefetch('open');
+    await tick();
+    dead.$prefetch('open');
+    await tick();
+    assert.equal(requests.length, 1, 'terminal 404 prefetch must not refetch');
+    assert.deepEqual(reported, []);
+  } finally {
+    defaultStatus = 503;
+  }
 });
 
 test('a compiled event binding passes its string literal to $prefetch', () => {
