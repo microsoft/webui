@@ -437,6 +437,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                             Some(Fragment::Outlet(_))
                             | Some(Fragment::Plugin(_))
                             | Some(Fragment::Boundary(_))
+                            | Some(Fragment::BoundaryEnd(_))
                             | None => {}
                         }
                     }
