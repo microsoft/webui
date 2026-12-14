@@ -1117,5 +1117,78 @@ DepsHost.define('deps-host');"#,
 </html>"#,
             )],
         },
+        // 23. Headless Link + Shadow + lazy + route (doctype_split preamble branch: active route preloads yes, reachable-Shadow preloads no)
+        FixtureSpec {
+            name: "headless_link_doctype",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<body>
+  <if condition="showLazy" lazy><hl-lazy-shadow></hl-lazy-shadow></if>
+  <route path="/r" component="hl-route-shadow" exact></route>
+</body>
+</html>"#,
+                ),
+                (
+                    "hl-lazy-shadow/hl-lazy-shadow.html",
+                    r#"<template shadowrootmode="open"><span class="hll">{{lazyText}}</span></template>"#,
+                ),
+                (
+                    "hl-lazy-shadow/hl-lazy-shadow.css",
+                    r#".hll { color: teal; }"#,
+                ),
+                (
+                    "hl-route-shadow/hl-route-shadow.html",
+                    r#"<template shadowrootmode="open"><div class="hlr">Routed</div></template>"#,
+                ),
+                (
+                    "hl-route-shadow/hl-route-shadow.css",
+                    r#".hlr { color: navy; }"#,
+                ),
+            ],
+        },
+        // 24. Bare headless Link + Shadow + lazy + route (no doctype and no `<head>`)
+        FixtureSpec {
+            name: "headless_link_bare",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<div class="bare">
+  <if condition="showLazy" lazy><hb-lazy-shadow></hb-lazy-shadow></if>
+  <route path="/r" component="hb-route-shadow" exact></route>
+</div>"#,
+                ),
+                (
+                    "hb-lazy-shadow/hb-lazy-shadow.html",
+                    r#"<template shadowrootmode="open"><span class="hbl">{{lazyText}}</span></template>"#,
+                ),
+                (
+                    "hb-lazy-shadow/hb-lazy-shadow.css",
+                    r#".hbl { color: olive; }"#,
+                ),
+                (
+                    "hb-route-shadow/hb-route-shadow.html",
+                    r#"<template shadowrootmode="open"><div class="hbr">Bare Routed</div></template>"#,
+                ),
+                (
+                    "hb-route-shadow/hb-route-shadow.css",
+                    r#".hbr { color: maroon; }"#,
+                ),
+            ],
+        },
     ]
 }

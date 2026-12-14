@@ -161,6 +161,20 @@ pub mod plain_subfrags {
 pub const PLAIN_SUBFRAGS_PROTO: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/plain_subfrags.protocol.bin"));
 
+pub mod headless_link_doctype {
+    include!(concat!(env!("OUT_DIR"), "/headless_link_doctype_aot.rs"));
+}
+pub const HEADLESS_LINK_DOCTYPE_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/headless_link_doctype.protocol.bin"
+));
+
+pub mod headless_link_bare {
+    include!(concat!(env!("OUT_DIR"), "/headless_link_bare_aot.rs"));
+}
+pub const HEADLESS_LINK_BARE_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/headless_link_bare.protocol.bin"));
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]

@@ -212,7 +212,7 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}\n");
 
-    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(out, "#[allow(dead_code, unused_variables)]");
     let _ = writeln!(
         out,
         "fn select_lazy_comp_by_name(ctx: &mut LazySelectCtx<'_, '_>, name: &str) -> aot::Result<()> {{"

@@ -1172,10 +1172,10 @@ fn emit_entries(
                     rust_str_lit(&raw.value[..split])
                 );
                 emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
-                if analyzed.has_routes || analyzed.has_lazy {
+                if analyzed.has_routes {
                     let _ = writeln!(
                         out,
-                        "    emit_active_route_and_shadow_styles(out, ctx, {})?;",
+                        "    emit_active_route_and_shadow_styles(out, ctx, {}, false)?;",
                         rust_str_lit(entry_id)
                     );
                 }
@@ -1198,10 +1198,10 @@ fn emit_entries(
                     continue;
                 }
                 emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
-                if analyzed.has_routes || analyzed.has_lazy {
+                if analyzed.has_routes {
                     let _ = writeln!(
                         out,
-                        "    emit_active_route_and_shadow_styles(out, ctx, {})?;",
+                        "    emit_active_route_and_shadow_styles(out, ctx, {}, false)?;",
                         rust_str_lit(entry_id)
                     );
                 }

@@ -1230,3 +1230,60 @@ fn parity_routed_bundled_chunk_covered_closure_pruning() {
         );
     }
 }
+
+#[test]
+fn parity_headless_link_omits_reachable_shadow_preloads_while_keeping_route_preloads() {
+    for show_lazy in [false, true] {
+        let state = json!({
+            "showLazy": show_lazy,
+            "lazyText": "Headless Lazy"
+        });
+        for path in ["/", "/r"] {
+            let opts = RenderOptions::new("index.html", path);
+
+            // 1. Doctype-split headless Link page
+            let rt_doc =
+                render_runtime(fx::HEADLESS_LINK_DOCTYPE_PROTO, true, &state, &opts).unwrap();
+            let aot_doc = fx::headless_link_doctype::render_to_bytes(&state, &opts).unwrap();
+            assert_bytes_eq(
+                &format!("headless_link_doctype/path={path},lazy={show_lazy}"),
+                &aot_doc,
+                &rt_doc,
+            );
+            let doc_html = std::str::from_utf8(&aot_doc).unwrap();
+            assert!(
+                !doc_html
+                    .contains("<link rel=\"preload\" as=\"style\" href=\"hl-lazy-shadow.css\">"),
+                "headless doctype page must not emit reachable-Shadow preload for lazy component"
+            );
+            assert_eq!(
+                doc_html
+                    .contains("<link rel=\"preload\" as=\"style\" href=\"hl-route-shadow.css\">"),
+                path == "/r",
+                "headless doctype page must still emit active-route Shadow preload when matched"
+            );
+
+            // 2. Bare (no doctype, no <head>) headless Link page
+            let rt_bare =
+                render_runtime(fx::HEADLESS_LINK_BARE_PROTO, true, &state, &opts).unwrap();
+            let aot_bare = fx::headless_link_bare::render_to_bytes(&state, &opts).unwrap();
+            assert_bytes_eq(
+                &format!("headless_link_bare/path={path},lazy={show_lazy}"),
+                &aot_bare,
+                &rt_bare,
+            );
+            let bare_html = std::str::from_utf8(&aot_bare).unwrap();
+            assert!(
+                !bare_html
+                    .contains("<link rel=\"preload\" as=\"style\" href=\"hb-lazy-shadow.css\">"),
+                "bare headless page must not emit reachable-Shadow preload for lazy component"
+            );
+            assert_eq!(
+                bare_html
+                    .contains("<link rel=\"preload\" as=\"style\" href=\"hb-route-shadow.css\">"),
+                path == "/r",
+                "bare headless page must still emit active-route Shadow preload when matched"
+            );
+        }
+    }
+}

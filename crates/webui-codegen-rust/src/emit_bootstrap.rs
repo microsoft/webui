@@ -246,7 +246,7 @@ pub(crate) fn emit_head_end_hook(
             let entry_lit = rust_str_lit(entry_id);
             let _ = writeln!(
                 out,
-                "{inner}emit_active_route_and_shadow_styles(out, ctx, {entry_lit})?;"
+                "{inner}emit_active_route_and_shadow_styles(out, ctx, {entry_lit}, true)?;"
             );
         } else if analyzed.css_strategy == CssStrategy::Link {
             if let Some(sb) = analyzed.static_entry_bootstraps.get(entry_id) {
@@ -880,16 +880,18 @@ fn emit_dynamic_style_helpers(
     let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}\n");
 
-    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(out, "#[allow(dead_code, unused_variables)]");
     let _ = writeln!(
         out,
-        "fn emit_active_route_and_shadow_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str) -> aot::Result<()> {{"
+        "fn emit_active_route_and_shadow_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str, include_reachable_shadow: bool) -> aot::Result<()> {{"
     );
     let _ = writeln!(
         out,
         "    let (__chain, __doc_targets) = collect_route_chain_for(entry_id, ctx.request_path, false);"
     );
-    let _ = writeln!(out, "    let mut __preloaded: Vec<u32> = Vec::new();");
+    if is_link {
+        let _ = writeln!(out, "    let mut __preloaded: Vec<u32> = Vec::new();");
+    }
     let _ = writeln!(
         out,
         "    for (__entry, __targets_doc) in __chain.iter().zip(__doc_targets.iter()) {{"
@@ -906,31 +908,33 @@ fn emit_dynamic_style_helpers(
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     if is_link {
+        let _ = writeln!(out, "    if include_reachable_shadow {{");
         if analyzed.has_lazy {
             let _ = writeln!(
                 out,
-                "    let __head_lazy = select_lazy_for_entry(entry_id, ctx.root, ctx.request_path)?;"
+                "        let __head_lazy = select_lazy_for_entry(entry_id, ctx.root, ctx.request_path)?;"
             );
             let _ = writeln!(
                 out,
-                "    let __reachable = collect_reachable_for(entry_id, ctx.request_path, &__head_lazy);"
+                "        let __reachable = collect_reachable_for(entry_id, ctx.request_path, &__head_lazy);"
             );
         } else {
             let _ = writeln!(
                 out,
-                "    let __reachable = collect_reachable_for(entry_id, ctx.request_path, &ctx.active_lazy_bits);"
+                "        let __reachable = collect_reachable_for(entry_id, ctx.request_path, &ctx.active_lazy_bits);"
             );
         }
-        let _ = writeln!(out, "    for &__cidx in &__reachable {{");
+        let _ = writeln!(out, "        for &__cidx in &__reachable {{");
         let _ = writeln!(
             out,
-            "        if let Some(__comp) = COMPONENTS.get(__cidx as usize) {{"
+            "            if let Some(__comp) = COMPONENTS.get(__cidx as usize) {{"
         );
-        let _ = writeln!(out, "            if __comp.uses_shadow_dom {{");
+        let _ = writeln!(out, "                if __comp.uses_shadow_dom {{");
         let _ = writeln!(
             out,
-            "                emit_shadow_preloads_for(out, ctx, __comp.name, &mut __preloaded)?;"
+            "                    emit_shadow_preloads_for(out, ctx, __comp.name, &mut __preloaded)?;"
         );
+        let _ = writeln!(out, "                }}");
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
@@ -1399,6 +1403,7 @@ fn emit_dynamic_body_end_fn(
     let proj_components = analyzed.initial_state_strategy == InitialStateStrategy::Components;
     let has_build_id = !protocol.build_id.is_empty();
 
+    let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(
         out,
         "fn emit_dynamic_body_end_bootstrap<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str) -> aot::Result<()> {{"
