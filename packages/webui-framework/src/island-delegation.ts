@@ -119,16 +119,15 @@ export function installIslandDelegation(
     counts = exclCounts.get(excl) ?? (exclCounts.set(excl, counts = new Map()), counts);
     if (created) counts.set('', 1);
   }
-  const visible = new Set<string>();
-  let hasIdle = false;
+  let trig = 0;
   for (const [tag, { on }] of pending) {
-    if (excl && counts && (counts.has(tag) || !excl.has(tag))) {
-      excl.add(tag);
+    if (counts && (counts.has(tag) || !excl!.has(tag))) {
+      excl!.add(tag);
       bump(counts, tag, 1);
       reserved.add(tag);
     }
-    if (on === 'visible') visible.add(tag);
-    else if (on === 'idle') hasIdle = true;
+    if (on === 'visible') trig |= 1;
+    else if (on === 'idle') trig |= 2;
   }
 
   let disposed = false;
@@ -137,16 +136,8 @@ export function installIslandDelegation(
   let idleId: number | undefined;
   const rIC = g.requestIdleCallback;
   const shadows = new Map<EventTarget, number>();
+  const owned = new Set<() => void>();
   const events: readonly string[] = options.events ? [...WAKE, ...options.events] : WAKE;
-
-  const pushTag = (tags: Set<string>, node: unknown): void => {
-    const tag = (node as Element | null)?.localName;
-    if (tag && pending.has(tag)) tags.add(tag);
-  };
-
-  const unwatch = (s: EventTarget, delta = -1): void => {
-    if (!bump(shadows, s, delta)) s.removeEventListener('change', onEvent, true);
-  };
 
   const release = (tag: string): void => {
     if (!reserved.delete(tag) || !excl || !counts || bump(counts, tag, -1)) return;
@@ -158,25 +149,20 @@ export function installIslandDelegation(
   };
 
   const teardown = (): void => {
-    if (listening) {
-      listening = false;
-      for (const type of events) root.removeEventListener(type, onEvent, true);
-    }
-    for (const [s, n] of shadows) unwatch(s, -n);
+    if (!listening) return;
+    listening = false;
+    for (const type of events) root.removeEventListener(type, onEvent, true);
+    for (const s of shadows.keys()) s.removeEventListener('change', onEvent, true);
+    shadows.clear();
     io?.disconnect();
-    io = undefined;
-    if (idleId) {
-      (rIC ? g.cancelIdleCallback : clearTimeout)?.(idleId);
-      idleId = undefined;
-    }
+    if (idleId) (rIC ? g.cancelIdleCallback : clearTimeout)?.(idleId);
   };
 
   const loadTag = (key: string): Promise<void> => {
-    const hit = inflight.get(key);
-    if (hit) return hit;
-    const spec = pending.get(key);
-    if (!spec) return OK;
-    const p = OK
+    let p = inflight.get(key);
+    const spec = !p && pending.get(key);
+    if (!spec) return p ?? OK;
+    p = OK
       .then(spec.load)
       .then(() => (ce && !ce.get(key) ? ce.whenDefined(key) : undefined))
       .then(
@@ -209,7 +195,8 @@ export function installIslandDelegation(
       n;
       n = (n as Element).assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host : null)
     ) {
-      pushTag(tags, n);
+      const tag = (n as Element).localName;
+      if (tag && pending.has(tag)) tags.add(tag);
     }
   };
 
@@ -220,7 +207,8 @@ export function installIslandDelegation(
     let shadow: EventTarget | undefined;
     for (const node of path) {
       if (!shadow && node !== root && (node as Node | null)?.nodeType === 11) shadow = node as EventTarget;
-      pushTag(tags, node);
+      const tag = (node as Element | null)?.localName;
+      if (tag && pending.has(tag)) tags.add(tag);
     }
     if (shadow && path[path.length - 1] === shadow) walkAncestors(tags, shadow as Node);
     if (!tags.size) return;
@@ -228,30 +216,50 @@ export function installIslandDelegation(
     const load = loadChain(tags);
     if (shadow) {
       if (bump(shadows, shadow, 1) === 1) shadow.addEventListener('change', onEvent, true);
-      const drop = (): void => unwatch(shadow);
+      const drop = (): void => {
+        if (!bump(shadows, shadow, -1)) shadow.removeEventListener('change', onEvent, true);
+      };
       void load.then(drop, drop);
     }
-    const clone = target ? cloneEvent(event, target) : null;
-    if (clone) {
-      if (event.type === 'click') {
+    const type = event.type;
+    const view = (target as { ownerDocument?: Document | null } | null)?.ownerDocument?.defaultView as
+      | EventView
+      | null
+      | undefined;
+    if (target && type === 'click') {
+      const MC = view?.MouseEvent ?? g.MouseEvent;
+      if (
+        MC && event instanceof MC && event.cancelable && !event.defaultPrevented &&
+        !event.button && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+      ) {
+        const PC = view?.PointerEvent ?? g.PointerEvent;
+        const clone = new (PC && event instanceof PC ? PC : MC)(type, event);
+        replayed.add(clone);
         event.preventDefault();
         event.stopImmediatePropagation();
-        const replay = (): void => { if (!disposed) target!.dispatchEvent(clone); };
+        const replay = (): void => { if (!disposed) target.dispatchEvent(clone); };
         void load.then(replay, replay);
-      } else {
-        let item: Edit | undefined;
-        for (const x of edits) if (x[0] === target && x[1].type === event.type) item = x;
-        if (!item) edits.add(item = [target!, clone, 0, 0]);
-        item[1] = clone;
-        item[2]++;
-        const end = (): void => {
-          if (!--item[2]) {
-            edits.delete(item);
-            if (item[3]) target!.dispatchEvent(item[1]);
-          }
-        };
-        void load.then(() => { if (!disposed) item[3] = 1; end(); }, end);
+        return;
       }
+    } else if (target && (type === 'input' || type === 'change')) {
+      const IE = view?.InputEvent ?? g.InputEvent;
+      const clone = new (IE && event instanceof IE ? IE : Event)(type, event);
+      replayed.add(clone);
+      let item: Edit | undefined;
+      for (const x of edits) if (x[0] === target && x[1].type === type) item = x;
+      if (!item) edits.add(item = [target, clone, 0, 0]);
+      item[1] = clone;
+      item[2]++;
+      const end = (ok?: unknown): void => {
+        if (!owned.delete(end)) return;
+        if (ok === replayed) item[3] = 1;
+        if (!--item[2]) {
+          edits.delete(item);
+          if (item[3]) void OK.then(() => target.dispatchEvent(item[1]));
+        }
+      };
+      owned.add(end);
+      void load.then(() => end(replayed), end);
       return;
     }
     void load.catch(noop);
@@ -259,11 +267,11 @@ export function installIslandDelegation(
 
   for (const type of events) root.addEventListener(type, onEvent, true);
 
-  if (visible.size && g.IntersectionObserver && (root as Partial<Document>).querySelectorAll) {
+  if (trig & 1 && g.IntersectionObserver && (root as Partial<Document>).querySelectorAll) {
     const stack: ParentNode[] = [root];
     while (stack.length) {
       for (const el of stack.pop()!.querySelectorAll('*')) {
-        if (visible.has(el.localName)) {
+        if (pending.get(el.localName)?.on === 'visible') {
           (io ??= new g.IntersectionObserver(
             (entries) => {
               for (const e of entries) {
@@ -271,7 +279,7 @@ export function installIslandDelegation(
                   io?.unobserve(e.target);
                   const tags = new Set<string>();
                   walkAncestors(tags, e.target);
-                  if (tags.size) void loadChain(tags).catch(noop);
+                  void loadChain(tags).catch(noop);
                 }
               }
             },
@@ -283,9 +291,8 @@ export function installIslandDelegation(
     }
   }
 
-  if (hasIdle) {
+  if (trig & 2) {
     const run = (): void => {
-      idleId = undefined;
       for (const [tag, { on }] of pending) if (on === 'idle') void loadTag(tag).catch(noop);
     };
     idleId = rIC
@@ -298,6 +305,7 @@ export function installIslandDelegation(
       disposed = true;
       teardown();
       for (const tag of reserved) release(tag);
+      for (const fn of owned) fn();
     },
     wake: (tag) => loadTag(tag.toLowerCase()),
   };
@@ -308,31 +316,3 @@ type EventView = Window & {
   PointerEvent?: typeof PointerEvent;
   InputEvent?: typeof InputEvent;
 };
-
-function cloneEvent(event: Event, target: EventTarget): Event | null {
-  const type = event.type;
-  const view = (target as { ownerDocument?: Document | null }).ownerDocument?.defaultView as
-    | EventView
-    | null
-    | undefined;
-  let Ctor: (new (type: string, init?: EventInit) => Event) | undefined;
-  if (type === 'click') {
-    const MC = view?.MouseEvent ?? g.MouseEvent;
-    if (
-      !MC || !(event instanceof MC) || !event.cancelable || event.defaultPrevented ||
-      event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
-    ) {
-      return null;
-    }
-    const PC = view?.PointerEvent ?? g.PointerEvent;
-    Ctor = PC && event instanceof PC ? PC : MC;
-  } else if (type === 'input' || type === 'change') {
-    const IE = view?.InputEvent ?? g.InputEvent;
-    Ctor = IE && event instanceof IE ? IE : Event;
-  } else {
-    return null;
-  }
-  const clone = new Ctor(type, event);
-  replayed.add(clone);
-  return clone;
-}

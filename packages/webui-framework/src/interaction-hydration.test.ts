@@ -497,3 +497,114 @@ test('replays edits in last-edit order, preserves InputEvent payload, and dedupl
     { target: 'A', data: 'z', inputType: 'insertCompositionText', isComposing: true, replayed: true },
   ]);
 });
+
+test('disposing a loading boundary releases its pending edit ownership immediately and ignores late settlement', async () => {
+  // 1. Nested boundaries: surviving inner settles first, then outer is disposed while its loader stays pending.
+  const outer = new FakeElement();
+  const inner = new FakeElement();
+  const inputA = new FakeElement();
+  const inputB = new FakeElement();
+
+  let releaseOuter!: () => void;
+  let releaseInner!: () => void;
+  const gateOuter = new Promise<void>((r) => { releaseOuter = r; });
+  const gateInner = new Promise<void>((r) => { releaseInner = r; });
+  const replayedOrder: string[] = [];
+
+  const disposeOuter = install(outer, () => gateOuter);
+  install(inner, async () => {
+    await gateInner;
+    inputA.addEventListener('input', (e) => { if (isInteractionReplay(e)) replayedOrder.push('A'); });
+    inputB.addEventListener('input', (e) => { if (isInteractionReplay(e)) replayedOrder.push('B'); });
+  });
+
+  const dispatchNested = (target: FakeElement): void => {
+    const ev = new Event('input', { bubbles: true, cancelable: true, composed: true });
+    Object.defineProperty(ev, 'composedPath', { value: () => [target, inner, outer] });
+    outer.dispatchEvent(ev);
+    inner.dispatchEvent(ev);
+  };
+
+  dispatchNested(inputA);
+  dispatchNested(inputB);
+  dispatchNested(inputA);
+
+  // Inner resolves first; replay waits while outer is still live.
+  releaseInner();
+  await settle();
+  assert.deepEqual(replayedOrder, []);
+
+  // Disposing outer releases only outer's pending counts so inner receives B -> A immediately.
+  disposeOuter();
+  await settle();
+  assert.deepEqual(replayedOrder, ['B', 'A']);
+
+  // Late settlement of the disposed outer loader must be a no-op (no duplicate replay).
+  releaseOuter();
+  await settle();
+  assert.deepEqual(replayedOrder, ['B', 'A']);
+
+  // 1b. Nested boundaries: outer is disposed BEFORE inner settles -> inner still replays once on settle.
+  const outer2 = new FakeElement();
+  const inner2 = new FakeElement();
+  const inputD = new FakeElement();
+  let releaseOuter2!: () => void;
+  let releaseInner2!: () => void;
+  const gateOuter2 = new Promise<void>((r) => { releaseOuter2 = r; });
+  const gateInner2 = new Promise<void>((r) => { releaseInner2 = r; });
+  let inner2Replays = 0;
+
+  const disposeOuter2 = install(outer2, () => gateOuter2);
+  install(inner2, async () => {
+    await gateInner2;
+    inputD.addEventListener('input', (e) => { if (isInteractionReplay(e)) inner2Replays++; });
+  });
+  const evD = new Event('input', { bubbles: true, cancelable: true, composed: true });
+  Object.defineProperty(evD, 'composedPath', { value: () => [inputD, inner2, outer2] });
+  outer2.dispatchEvent(evD);
+  inner2.dispatchEvent(evD);
+
+  disposeOuter2();
+  await settle();
+  assert.equal(inner2Replays, 0, 'must still wait for surviving inner boundary');
+
+  releaseInner2();
+  await settle();
+  assert.equal(inner2Replays, 1, 'surviving inner boundary replays immediately on settle');
+
+  releaseOuter2();
+  await settle();
+  assert.equal(inner2Replays, 1, 'late settlement of disposed outer2 loader is a no-op');
+
+  // 2. Single boundary disposed mid-load, then a fresh boundary installed on the same root
+  //    must not inherit the obsolete loader's pending wait.
+  const reusedRoot = new FakeElement();
+  const inputC = new FakeElement();
+  let releaseStale!: () => void;
+  let releaseFresh!: () => void;
+  const staleGate = new Promise<void>((r) => { releaseStale = r; });
+  const freshGate = new Promise<void>((r) => { releaseFresh = r; });
+  let freshReplays = 0;
+
+  const disposeStale = install(reusedRoot, () => staleGate);
+  const ev1 = new Event('input', { bubbles: true, cancelable: true, composed: true });
+  Object.defineProperty(ev1, 'composedPath', { value: () => [inputC, reusedRoot] });
+  reusedRoot.dispatchEvent(ev1);
+  disposeStale();
+
+  install(reusedRoot, async () => {
+    await freshGate;
+    inputC.addEventListener('input', (e) => { if (isInteractionReplay(e)) freshReplays++; });
+  });
+  const ev2 = new Event('input', { bubbles: true, cancelable: true, composed: true });
+  Object.defineProperty(ev2, 'composedPath', { value: () => [inputC, reusedRoot] });
+  reusedRoot.dispatchEvent(ev2);
+
+  releaseFresh();
+  await settle();
+  assert.equal(freshReplays, 1, 'fresh installation replays without waiting for disposed loader');
+
+  releaseStale();
+  await settle();
+  assert.equal(freshReplays, 1, 'late settlement of disposed loader is a no-op');
+});

@@ -703,3 +703,153 @@ test('installIslandDelegation replays edits in last-edit order, deduplicates ove
     else Reflect.deleteProperty(globalThis, 'customElements');
   }
 });
+
+test('installIslandDelegation releases pending edit ownership on dispose and ignores late settlement', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  try {
+    // 1. Overlapping delegators: surviving h2 finishes, then h1 is disposed while its loader is still pending.
+    const doc = new FakeNode('#document');
+    const island = new FakeNode('disposed-island');
+    const inputA = new FakeNode('input');
+    const inputB = new FakeNode('input');
+
+    let release1!: () => void;
+    let release2!: () => void;
+    const gate1 = new Promise<void>((r) => { release1 = r; });
+    const gate2 = new Promise<void>((r) => { release2 = r; });
+    const replayedOrder: string[] = [];
+
+    const h1 = installIslandDelegation(
+      { 'disposed-island': () => gate1 },
+      { root: doc as unknown as Document },
+    );
+    const h2 = installIslandDelegation(
+      {
+        'disposed-island': async () => {
+          await gate2;
+          defined.set('disposed-island', class {} as unknown as CustomElementConstructor);
+          inputA.addEventListener('input', (e) => { if (isIslandReplay(e)) replayedOrder.push('A'); });
+          inputB.addEventListener('input', (e) => { if (isIslandReplay(e)) replayedOrder.push('B'); });
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+
+    const fire = (target: FakeNode, host: FakeNode): void => {
+      const ev = new Event('input', { bubbles: true, composed: true });
+      Object.defineProperty(ev, 'composedPath', { value: () => [target, host, doc] });
+      doc.dispatchEvent(ev);
+    };
+
+    fire(inputA, island);
+    fire(inputB, island);
+    fire(inputA, island);
+
+    release2();
+    await settle();
+    assert.deepEqual(replayedOrder, [], 'waits while h1 is still active');
+
+    // Disposing h1 releases only h1's pending counts and triggers B -> A replay immediately.
+    h1.dispose();
+    await settle();
+    assert.deepEqual(replayedOrder, ['B', 'A']);
+
+    // Late settlement of h1's obsolete loader is a no-op.
+    release1();
+    await settle();
+    assert.deepEqual(replayedOrder, ['B', 'A']);
+    h2.dispose();
+
+    // 1b. Overlapping delegators: h1b disposed BEFORE surviving h2b settles -> h2b replays once on settle.
+    const island1b = new FakeNode('disposed-first-island');
+    const inputD = new FakeNode('input');
+    let release1b!: () => void;
+    let release2b!: () => void;
+    const gate1b = new Promise<void>((r) => { release1b = r; });
+    const gate2b = new Promise<void>((r) => { release2b = r; });
+    let replays1b = 0;
+
+    const h1b = installIslandDelegation(
+      { 'disposed-first-island': () => gate1b },
+      { root: doc as unknown as Document },
+    );
+    const h2b = installIslandDelegation(
+      {
+        'disposed-first-island': async () => {
+          await gate2b;
+          defined.set('disposed-first-island', class {} as unknown as CustomElementConstructor);
+          inputD.addEventListener('input', (e) => { if (isIslandReplay(e)) replays1b++; });
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+    fire(inputD, island1b);
+    h1b.dispose();
+    await settle();
+    assert.equal(replays1b, 0, 'waits for surviving h2b');
+
+    release2b();
+    await settle();
+    assert.equal(replays1b, 1, 'surviving h2b replays immediately on settle');
+
+    release1b();
+    await settle();
+    assert.equal(replays1b, 1, 'late settlement of disposed h1b is a no-op');
+    h2b.dispose();
+
+    // 2. Disposing a lone delegator mid-load and reinstalling on the same root must not inherit the stale wait.
+    const island2 = new FakeNode('reinstalled-island');
+    const inputC = new FakeNode('input');
+    let releaseStale!: () => void;
+    let releaseFresh!: () => void;
+    const staleGate = new Promise<void>((r) => { releaseStale = r; });
+    const freshGate = new Promise<void>((r) => { releaseFresh = r; });
+    let freshReplays = 0;
+
+    const hStale = installIslandDelegation(
+      { 'reinstalled-island': () => staleGate },
+      { root: doc as unknown as Document },
+    );
+    fire(inputC, island2);
+    hStale.dispose();
+
+    const hFresh = installIslandDelegation(
+      {
+        'reinstalled-island': async () => {
+          await freshGate;
+          defined.set('reinstalled-island', class {} as unknown as CustomElementConstructor);
+          inputC.addEventListener('input', (e) => { if (isIslandReplay(e)) freshReplays++; });
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+    fire(inputC, island2);
+
+    releaseFresh();
+    await settle();
+    assert.equal(freshReplays, 1, 'fresh delegator replays without waiting on disposed loader');
+
+    releaseStale();
+    await settle();
+    assert.equal(freshReplays, 1, 'late settlement of disposed loader is a no-op');
+    hFresh.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});

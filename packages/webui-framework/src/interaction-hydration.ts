@@ -124,6 +124,7 @@ export function installInteractionHydration(
   let listening = true;
   let disposed = false;
   let shadowChangeRoots: Set<EventTarget> | undefined;
+  let ownedEdits: Set<() => void> | undefined;
   const disposal: DisposalSlot = {};
   const dispose = createDisposer(disposal);
 
@@ -173,6 +174,10 @@ export function installInteractionHydration(
   disposal.callback = () => {
     disposed = true;
     remove();
+    if (ownedEdits) {
+      for (const cancel of ownedEdits) cancel();
+      ownedEdits = undefined;
+    }
   };
 
   const ensureLoaded = (): Promise<void> => {
@@ -223,14 +228,22 @@ export function installInteractionHydration(
       }
       item.pending++;
       pendingInteractionEdits.push(item);
+      const cancel = (): void => finish(false);
       const finish = (ok: boolean): void => {
-        if (ok && !disposed) item.ok = true;
-        if (--item.pending === 0 && !drainingInteractionEdits) {
-          drainingInteractionEdits = true;
-          queueMicrotask(drainInteractionEdits);
+        if (!ownedEdits?.delete(cancel)) return;
+        if (ok) item.ok = true;
+        if (--item.pending === 0) {
+          if (!item.ok) {
+            const deadIdx = pendingInteractionEdits.indexOf(item);
+            if (deadIdx >= 0) pendingInteractionEdits.splice(deadIdx, 1);
+          } else if (!drainingInteractionEdits) {
+            drainingInteractionEdits = true;
+            queueMicrotask(drainInteractionEdits);
+          }
         }
       };
-      void ensureLoaded().then(() => finish(true), () => finish(false));
+      (ownedEdits ??= new Set()).add(cancel);
+      void ensureLoaded().then(() => finish(true), cancel);
       return;
     }
     void ensureLoaded().catch(() => {});
