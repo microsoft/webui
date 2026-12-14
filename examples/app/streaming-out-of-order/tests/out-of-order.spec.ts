@@ -54,10 +54,17 @@ async function installObserverProbe(
       callbackCount: 0,
       recordsDelivered: 0,
       callbackTimeMs: 0,
+      jsPatchAdoptions: 0,
       firstPatchMs: -1,
       lastPatchMs: -1,
     };
     (window as unknown as { __dpuProbe: typeof stats }).__dpuProbe = stats;
+
+    const nativeAdoptNode = Document.prototype.adoptNode;
+    Document.prototype.adoptNode = function <T extends Node>(node: T): T {
+      stats.jsPatchAdoptions += 1;
+      return nativeAdoptNode.call(this, node) as T;
+    };
 
     const NativeMO = window.MutationObserver;
     window.MutationObserver = class ProbedMutationObserver extends NativeMO {
@@ -280,6 +287,7 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
           callbackCount: number;
           recordsDelivered: number;
           callbackTimeMs: number;
+          jsPatchAdoptions: number;
           firstPatchMs: number;
           lastPatchMs: number;
         };
@@ -322,6 +330,7 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
       observerInstances: result.probe.observerInstances,
       observerCallbacks: result.probe.callbackCount,
       observerTimeMs: Number(result.probe.callbackTimeMs.toFixed(2)),
+      jsPatchAdoptions: result.probe.jsPatchAdoptions,
       firstPatchMs: Number(result.probe.firstPatchMs.toFixed(1)),
       lastPatchMs: Number(result.probe.lastPatchMs.toFixed(1)),
       wallMs,
@@ -337,25 +346,28 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
   if (pure48.nativeDpu) {
     expect(pure48.jsRequests).toBe(0);
     expect(pure48.jsRawBytes).toBe(0);
+    expect(pure48.jsPatchAdoptions).toBe(0);
     expect(pure48.observerInstances).toBe(0);
     expect(pure48.observerCallbacks).toBe(0);
     expect(pure48.observerTimeMs).toBe(0);
   } else {
     expect(pure48.jsRequests).toBe(1);
+    expect(pure48.jsPatchAdoptions).toBe(48);
     expect(pure48.observerInstances).toBeGreaterThanOrEqual(1);
     // O(1) observer budget: body observer (+ at most one reused tail observer).
     expect(pure48.observerInstances).toBeLessThanOrEqual(2);
-    expect(pure48.observerCallbacks).toBeGreaterThan(0);
   }
 
   // 2) Pure-HTML 120-slot wire-speed burst measuring pure client patching overhead
   const pure120 = await runBench(`${browserName}`, 'pure', 120, 'burst', false);
   if (pure120.nativeDpu) {
     expect(pure120.jsRequests).toBe(0);
+    expect(pure120.jsPatchAdoptions).toBe(0);
     expect(pure120.observerInstances).toBe(0);
     expect(pure120.observerTimeMs).toBe(0);
   } else {
     expect(pure120.jsRequests).toBe(1);
+    expect(pure120.jsPatchAdoptions).toBe(120);
     expect(pure120.observerInstances).toBeGreaterThanOrEqual(1);
     expect(pure120.observerInstances).toBeLessThanOrEqual(2);
   }
@@ -364,14 +376,15 @@ test('multi-boundary reverse-order benchmark proves native DPU zero-JS / zero-ob
   const interactive48 = await runBench(`${browserName}`, 'interactive', 48, 'streamed', false);
   if (interactive48.nativeDpu) {
     expect(interactive48.dpuFallbackBrotli).toBe(0);
+    expect(interactive48.jsPatchAdoptions).toBe(0);
     expect(interactive48.observerInstances).toBe(0);
     expect(interactive48.observerCallbacks).toBe(0);
     expect(interactive48.observerTimeMs).toBe(0);
   } else {
     expect(interactive48.dpuFallbackBrotli).toBeGreaterThan(0);
+    expect(interactive48.jsPatchAdoptions).toBe(48);
     expect(interactive48.observerInstances).toBeGreaterThanOrEqual(1);
     // O(1) observer budget: watcher + body observer (+ at most one reused tail observer).
     expect(interactive48.observerInstances).toBeLessThanOrEqual(3);
-    expect(interactive48.observerCallbacks).toBeGreaterThan(0);
   }
 });
