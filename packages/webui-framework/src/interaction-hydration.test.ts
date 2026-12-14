@@ -608,3 +608,83 @@ test('disposing a loading boundary releases its pending edit ownership immediate
   await settle();
   assert.equal(freshReplays, 1, 'late settlement of disposed loader is a no-op');
 });
+
+test('bounds pending subscriptions to one per control per installation across repeated edits', async () => {
+  class FakeInputEvent extends Event {
+    readonly data: string | null;
+    constructor(type: string, init: EventInit & { data?: string | null } = {}) {
+      super(type, init);
+      this.data = init.data ?? null;
+    }
+  }
+
+  const outer = new FakeElement();
+  const inner = new FakeElement();
+  const sliderA = Object.assign(new FakeElement(), {
+    ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+  });
+  const sliderB = Object.assign(new FakeElement(), {
+    ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+  });
+
+  let releaseOuter!: () => void;
+  let releaseInner!: () => void;
+  const gateOuter = new Promise<void>((r) => { releaseOuter = r; });
+  const gateInner = new Promise<void>((r) => { releaseInner = r; });
+  const log: Array<{ target: string; data: string | null }> = [];
+
+  const disposeOuter = install(outer, () => gateOuter);
+  install(inner, async () => {
+    await gateInner;
+    sliderA.addEventListener('input', (e) => {
+      if (isInteractionReplay(e)) log.push({ target: 'A', data: (e as FakeInputEvent).data });
+    });
+    sliderB.addEventListener('input', (e) => {
+      if (isInteractionReplay(e)) log.push({ target: 'B', data: (e as FakeInputEvent).data });
+    });
+  });
+
+  const fire = (target: FakeElement, data: string): void => {
+    const ev = new FakeInputEvent('input', { bubbles: true, cancelable: true, composed: true, data });
+    Object.defineProperty(ev, 'composedPath', { value: () => [target, inner, outer] });
+    outer.dispatchEvent(ev);
+    inner.dispatchEvent(ev);
+  };
+
+  // First edit per control subscribes once per nested installation.
+  fire(sliderA, 'a0');
+  fire(sliderB, 'b0');
+
+  // Subsequent repeated edits (simulating range-thumb drag) must attach zero additional Promise reactions.
+  let extraThenCalls = 0;
+  const origThen = Promise.prototype.then;
+  Promise.prototype.then = (function (this: Promise<unknown>, ...args: unknown[]) {
+    extraThenCalls++;
+    return origThen.apply(this, args as Parameters<typeof origThen>);
+  }) as typeof origThen;
+  try {
+    for (let i = 1; i <= 25; i++) fire(sliderA, `a${i}`);
+    for (let i = 1; i <= 5; i++) fire(sliderB, `b${i}`);
+    for (let i = 26; i <= 40; i++) fire(sliderA, `a${i}`);
+  } finally {
+    Promise.prototype.then = origThen;
+  }
+
+  assert.equal(extraThenCalls, 0, 'repeated edits on pending controls must not attach extra Promise reactions');
+
+  // Disposing outer releases only outer's contribution; surviving inner replays B -> A with latest payloads.
+  releaseInner();
+  await settle();
+  assert.deepEqual(log, []);
+
+  disposeOuter();
+  await settle();
+  assert.deepEqual(log, [
+    { target: 'B', data: 'b5' },
+    { target: 'A', data: 'a40' },
+  ]);
+
+  releaseOuter();
+  await settle();
+  assert.equal(log.length, 2, 'late settlement of disposed outer loader is a no-op');
+});

@@ -126,17 +126,14 @@ export function installIslandDelegation(
       bump(counts, tag, 1);
       reserved.add(tag);
     }
-    if (on === 'visible') trig |= 1;
-    else if (on === 'idle') trig |= 2;
+    trig |= on === 'visible' ? 1 : on === 'idle' ? 2 : 0;
   }
 
   let disposed = false;
-  let listening = true;
   let io: IntersectionObserver | undefined;
-  let idleId: number | undefined;
-  const rIC = g.requestIdleCallback;
+  let idleId = 0;
   const shadows = new Map<EventTarget, number>();
-  const owned = new Set<() => void>();
+  const owned = new Set<Edit>();
   const events: readonly string[] = options.events ? [...WAKE, ...options.events] : WAKE;
 
   const release = (tag: string): void => {
@@ -149,13 +146,14 @@ export function installIslandDelegation(
   };
 
   const teardown = (): void => {
-    if (!listening) return;
-    listening = false;
     for (const type of events) root.removeEventListener(type, onEvent, true);
     for (const s of shadows.keys()) s.removeEventListener('change', onEvent, true);
     shadows.clear();
     io?.disconnect();
-    if (idleId) (rIC ? g.cancelIdleCallback : clearTimeout)?.(idleId);
+    if (idleId) {
+      (g.requestIdleCallback ? g.cancelIdleCallback : clearTimeout)?.(idleId);
+      idleId = 0;
+    }
   };
 
   const loadTag = (key: string): Promise<void> => {
@@ -195,24 +193,58 @@ export function installIslandDelegation(
       n;
       n = (n as Element).assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host : null)
     ) {
-      const tag = (n as Element).localName;
-      if (tag && pending.has(tag)) tags.add(tag);
+      if (pending.has((n as Element).localName)) tags.add((n as Element).localName);
+    }
+  };
+
+  const endEdit = (item: Edit, ok?: number): void => {
+    if (!owned.delete(item)) return;
+    if (ok) item[3] = 1;
+    if (!--item[2]) {
+      if (item[3]) {
+        void OK.then(() => {
+          for (const x of edits) {
+            if (!x[2]) {
+              edits.delete(x);
+              x[0].dispatchEvent(x[1]);
+            }
+          }
+        });
+      } else {
+        edits.delete(item);
+      }
     }
   };
 
   const onEvent = (event: Event): void => {
-    if (!listening || replayed.has(event)) return;
+    if (disposed || !pending.size || replayed.has(event)) return;
     const path = event.composedPath?.() ?? [event.target];
     const tags = new Set<string>();
     let shadow: EventTarget | undefined;
     for (const node of path) {
       if (!shadow && node !== root && (node as Node | null)?.nodeType === 11) shadow = node as EventTarget;
-      const tag = (node as Element | null)?.localName;
-      if (tag && pending.has(tag)) tags.add(tag);
+      if (pending.has((node as Element | null)?.localName as string)) tags.add((node as Element).localName);
     }
-    if (shadow && path[path.length - 1] === shadow) walkAncestors(tags, shadow as Node);
+    if (shadow && path.at(-1) === shadow) walkAncestors(tags, shadow as Node);
     if (!tags.size) return;
     const target = path[0] ?? event.target;
+    const type = event.type;
+    const view = (target as { ownerDocument?: Document | null } | null)?.ownerDocument?.defaultView as
+      | EventView
+      | null
+      | undefined;
+    let item: Edit | undefined;
+    if (target && (type === 'input' || type === 'change')) {
+      const IE = view?.InputEvent ?? g.InputEvent;
+      const clone = new (IE && event instanceof IE ? IE : Event)(type, event);
+      replayed.add(clone);
+      for (const x of edits) if (x[0] === target && x[1].type === type) item = x;
+      if (item) edits.delete(item);
+      else item = [target, clone, 0, 0];
+      item[1] = clone;
+      edits.add(item);
+      if (owned.has(item)) return;
+    }
     const load = loadChain(tags);
     if (shadow) {
       if (bump(shadows, shadow, 1) === 1) shadow.addEventListener('change', onEvent, true);
@@ -221,11 +253,12 @@ export function installIslandDelegation(
       };
       void load.then(drop, drop);
     }
-    const type = event.type;
-    const view = (target as { ownerDocument?: Document | null } | null)?.ownerDocument?.defaultView as
-      | EventView
-      | null
-      | undefined;
+    if (item) {
+      item[2]++;
+      owned.add(item);
+      void load.then(() => endEdit(item, 1), () => endEdit(item));
+      return;
+    }
     if (target && type === 'click') {
       const MC = view?.MouseEvent ?? g.MouseEvent;
       if (
@@ -241,26 +274,6 @@ export function installIslandDelegation(
         void load.then(replay, replay);
         return;
       }
-    } else if (target && (type === 'input' || type === 'change')) {
-      const IE = view?.InputEvent ?? g.InputEvent;
-      const clone = new (IE && event instanceof IE ? IE : Event)(type, event);
-      replayed.add(clone);
-      let item: Edit | undefined;
-      for (const x of edits) if (x[0] === target && x[1].type === type) item = x;
-      if (!item) edits.add(item = [target, clone, 0, 0]);
-      item[1] = clone;
-      item[2]++;
-      const end = (ok?: unknown): void => {
-        if (!owned.delete(end)) return;
-        if (ok === replayed) item[3] = 1;
-        if (!--item[2]) {
-          edits.delete(item);
-          if (item[3]) void OK.then(() => target.dispatchEvent(item[1]));
-        }
-      };
-      owned.add(end);
-      void load.then(() => end(replayed), end);
-      return;
     }
     void load.catch(noop);
   };
@@ -293,10 +306,11 @@ export function installIslandDelegation(
 
   if (trig & 2) {
     const run = (): void => {
+      idleId = 0;
       for (const [tag, { on }] of pending) if (on === 'idle') void loadTag(tag).catch(noop);
     };
-    idleId = rIC
-      ? rIC(run, { timeout: 5000 })
+    idleId = g.requestIdleCallback
+      ? g.requestIdleCallback(run, { timeout: 5000 })
       : setTimeout(run, 1) as unknown as number;
   }
 
@@ -305,7 +319,7 @@ export function installIslandDelegation(
       disposed = true;
       teardown();
       for (const tag of reserved) release(tag);
-      for (const fn of owned) fn();
+      for (const item of owned) endEdit(item);
     },
     wake: (tag) => loadTag(tag.toLowerCase()),
   };

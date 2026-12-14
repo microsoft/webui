@@ -853,3 +853,110 @@ test('installIslandDelegation releases pending edit ownership on dispose and ign
     else Reflect.deleteProperty(globalThis, 'customElements');
   }
 });
+
+test('installIslandDelegation bounds pending subscriptions to one per control per delegator across repeated edits', async () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedCustom = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  const defined = new Map<string, CustomElementConstructor>();
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: {} },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        whenDefined: async (tag: string) => defined.get(tag),
+      },
+    },
+  });
+
+  class FakeInputEvent extends Event {
+    readonly data: string | null;
+    constructor(type: string, init: EventInit & { data?: string | null } = {}) {
+      super(type, init);
+      this.data = init.data ?? null;
+    }
+  }
+
+  try {
+    const doc = new FakeNode('#document');
+    const island = new FakeNode('range-island');
+    const sliderA = Object.assign(new FakeNode('input'), {
+      ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+    });
+    const sliderB = Object.assign(new FakeNode('input'), {
+      ownerDocument: { defaultView: { MouseEvent: FakeMouseEvent, InputEvent: FakeInputEvent } },
+    });
+
+    let release1!: () => void;
+    let release2!: () => void;
+    const gate1 = new Promise<void>((r) => { release1 = r; });
+    const gate2 = new Promise<void>((r) => { release2 = r; });
+    const log: Array<{ target: string; data: string | null }> = [];
+
+    const h1 = installIslandDelegation(
+      { 'range-island': () => gate1 },
+      { root: doc as unknown as Document },
+    );
+    const h2 = installIslandDelegation(
+      {
+        'range-island': async () => {
+          await gate2;
+          defined.set('range-island', class {} as unknown as CustomElementConstructor);
+          sliderA.addEventListener('input', (e) => {
+            if (isIslandReplay(e)) log.push({ target: 'A', data: (e as FakeInputEvent).data });
+          });
+          sliderB.addEventListener('input', (e) => {
+            if (isIslandReplay(e)) log.push({ target: 'B', data: (e as FakeInputEvent).data });
+          });
+        },
+      },
+      { root: doc as unknown as Document },
+    );
+
+    const fire = (target: FakeNode, data: string): void => {
+      const ev = new FakeInputEvent('input', { bubbles: true, composed: true, data });
+      Object.defineProperty(ev, 'composedPath', { value: () => [target, island, doc] });
+      doc.dispatchEvent(ev);
+    };
+
+    fire(sliderA, 'a0');
+    fire(sliderB, 'b0');
+
+    let extraThenCalls = 0;
+    const origThen = Promise.prototype.then;
+    Promise.prototype.then = (function (this: Promise<unknown>, ...args: unknown[]) {
+      extraThenCalls++;
+      return origThen.apply(this, args as Parameters<typeof origThen>);
+    }) as typeof origThen;
+    try {
+      for (let i = 1; i <= 25; i++) fire(sliderA, `a${i}`);
+      for (let i = 1; i <= 5; i++) fire(sliderB, `b${i}`);
+      for (let i = 26; i <= 40; i++) fire(sliderA, `a${i}`);
+    } finally {
+      Promise.prototype.then = origThen;
+    }
+
+    assert.equal(extraThenCalls, 0, 'repeated edits on pending controls must not attach extra Promise reactions');
+
+    release2();
+    await settle();
+    assert.deepEqual(log, []);
+
+    h1.dispose();
+    await settle();
+    assert.deepEqual(log, [
+      { target: 'B', data: 'b5' },
+      { target: 'A', data: 'a40' },
+    ]);
+
+    release1();
+    await settle();
+    assert.equal(log.length, 2, 'late settlement of disposed delegator is a no-op');
+    h2.dispose();
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (savedCustom) Object.defineProperty(globalThis, 'customElements', savedCustom);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});
