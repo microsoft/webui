@@ -271,7 +271,7 @@ test('a mount waits for its pack even when its scripts arrive first', async () =
   assert.equal(mounts.length, 1);
 });
 
-test('a failed script rejects $whenRendered, raises lazyerror, and a retry loads only the scripts', async () => {
+test('a failed script rejects $whenRendered, raises lazyerror, does not retry on $whenRendered, and explicit reactivation loads only the scripts', async () => {
   const id = region(2);
   const url = '_webui/packs/test-shell.0002.json';
   const chart = deferredLoader('shell-chart');
@@ -286,7 +286,8 @@ test('a failed script rejects $whenRendered, raises lazyerror, and a retry loads
     requests.length = 0;
     mounts.length = 0;
     reported.length = 0;
-    host.$toggleCond(binding(id), 0);
+    const c = binding(id);
+    host.$toggleCond(c, 0);
     serve(id, url);
     const failure = new Error('chunk failed');
     chart.fail(failure);
@@ -298,15 +299,23 @@ test('a failed script rejects $whenRendered, raises lazyerror, and a retry loads
     assert.deepEqual([events[0].bubbles, events[0].composed, events[0].cancelable], [true, true, true]);
     assert.deepEqual(reported, [failure], 'an unhandled lazyerror is reported');
 
-    // A component that presents the error itself cancels the report.
+    // Observing completion never implicitly retries failed scripts.
+    await host.$whenRendered();
+    assert.equal(chart.calls, 1, '$whenRendered() must not implicitly retry failed scripts');
+    assert.equal(events.length, 1);
+    assert.equal(reported.length, 1);
+
+    // A component that presents the error itself cancels the report; explicit reactivation retries.
     host.addEventListener('lazyerror', event => event.preventDefault());
+    host.$toggleCond(c, 0);
+    assert.equal(chart.calls, 2, 'explicit reactivation retries the transient script failure');
     const retry = host.$whenRendered();
-    assert.equal(chart.calls, 2, '$whenRendered() retries the scripts');
     chart.fail(new Error('chunk failed again'));
     await assert.rejects(retry, /chunk failed again/);
     assert.equal(events.length, 2);
     assert.equal(reported.length, 1, 'a cancelled lazyerror is not reported');
 
+    host.$toggleCond(c, 0);
     const retried = host.$whenRendered();
     assert.equal(chart.calls, 3);
     chart.release();
@@ -373,29 +382,39 @@ test('a body that hydrates open loads its scripts at once, even while prerenderi
   assert.equal(menu.calls, 1);
 });
 
-test('hydrated body script failures raise lazyerror and $whenRendered() retries them', async () => {
+test('hydrated body script failures raise lazyerror once and are not retried by $whenRendered()', async () => {
   const id = region(5);
   browser.__webui.templates![id] = template(id);
   const toast = deferredLoader('shell-toast');
   registerGeneratedLazyScripts({ [id]: { 'shell-toast': toast.load } });
   const host = shell({ [id]: '_webui/packs/test-shell.0005.json' });
+  const ancestor = ownerHost('page-shell');
+  Object.defineProperty(ancestor, 'contains', { value: (other: unknown) => other === ancestor || other === host });
+  Object.defineProperty(host, 'parentNode', { value: ancestor });
   const errors: unknown[] = [];
   host.addEventListener('lazyerror', event => {
     errors.push((event as CustomEvent<{ error: unknown }>).detail.error);
-    event.preventDefault();
   });
+  reported.length = 0;
   host.$mount(template(id));
   const failure = new Error('toast chunk failed');
   toast.fail(failure);
   await tick();
   assert.deepEqual(errors, [failure]);
-  const retry = host.$whenRendered();
-  assert.equal(toast.calls, 2, '$whenRendered() retries the failed scripts');
-  toast.fail(new Error('toast chunk failed again'));
-  await assert.rejects(retry, /toast chunk failed again/);
-  assert.equal(errors.length, 2);
+  assert.deepEqual(reported, [failure]);
+
+  // Neither the host nor an ancestor $whenRendered() retries or re-reports the failed SSR hydration load.
+  await host.$whenRendered();
+  await ancestor.$whenRendered();
+  await ancestor.$whenRendered();
+  assert.equal(toast.calls, 1, 'failed hydrated body must not stay wedged in a retryable failure state');
+  assert.equal(errors.length, 1);
+  assert.equal(reported.length, 1);
+
+  // Explicit reactivation after a transient failure still retries and succeeds.
+  host.$toggleCond(binding(id), 0);
   const retried = host.$whenRendered();
-  assert.equal(toast.calls, 3);
+  assert.equal(toast.calls, 2);
   toast.release();
   await retried;
   assert.ok(defined.has('shell-toast'));
@@ -769,7 +788,7 @@ test('incomplete generated mappings reject explicitly when their region is neede
   assert.equal(calls, 0, 'unrelated loaders stay cold');
 });
 
-test('synchronous generated import errors reject $whenRendered and use the normal lazyerror path', async () => {
+test('synchronous generated import errors reject $whenRendered and recover on explicit reactivation', async () => {
   const id = region(104);
   const url = '_webui/packs/test-shell.0104.json';
   const failure = new Error('application loader failed synchronously');
@@ -787,16 +806,20 @@ test('synchronous generated import errors reject $whenRendered and use the norma
     event.preventDefault();
     errors.push((event as CustomEvent<{ error: unknown }>).detail.error);
   });
-  assert.doesNotThrow(() => host.$toggleCond(binding(id), 0));
+  const c = binding(id);
+  assert.doesNotThrow(() => host.$toggleCond(c, 0));
   serve(id, url);
   await assert.rejects(host.$whenRendered(), error => error === failure);
   assert.deepEqual(errors, [failure]);
   fail = false;
   await host.$whenRendered();
+  assert.equal(defined.has('sync-card'), false, '$whenRendered() must not implicitly retry');
+  host.$toggleCond(c, 0);
+  await host.$whenRendered();
   assert.ok(defined.has('sync-card'));
 });
 
-test('a fulfilled loader without a declaration is not cached as ready', async () => {
+test('a fulfilled loader without a declaration is cached as a terminal failure, never as ready', async () => {
   const id = region(105);
   let calls = 0;
   registerLazyScripts({ [id]: ['unfulfilled-card'] }, {
@@ -808,7 +831,387 @@ test('a fulfilled loader without a declaration is not cached as ready', async ()
   const retry = scripts.loadScripts(id);
   assert.ok(retry);
   await assert.rejects(retry, /Lazy module did not declare <unfulfilled-card>/);
-  assert.equal(calls, 2, 'failure does not become a permanent successful load');
+  assert.equal(calls, 1, 'terminal missing declaration does not re-invoke the loader');
+});
+
+test('rejected native ES module imports are terminal and reported at most once', async () => {
+  const cases: [ordinal: number, tag: string, error: Error][] = [
+    [107, 'native-chrome-card', new TypeError('Failed to fetch dynamically imported module: https://example.test/chunk.js')],
+    [108, 'native-firefox-card', new TypeError('error loading dynamically imported module: https://example.test/chunk.js')],
+    [109, 'native-safari-card', new TypeError('Importing a module script failed.')],
+    [110, 'native-syntax-card', new SyntaxError('Unexpected token <')],
+  ];
+  for (const [ordinal, tag, failure] of cases) {
+    const id = region(ordinal);
+    const url = `_webui/packs/test-shell.0${ordinal}.json`;
+    let calls = 0;
+    registerLazyScripts({ [id]: [tag] }, {
+      [tag]: () => {
+        calls++;
+        return Promise.reject(failure);
+      },
+    });
+    const host = shell({ [id]: url });
+    let lazyErrors = 0;
+    host.addEventListener('lazyerror', () => { lazyErrors++; });
+    reported.length = 0;
+    const c = binding(id);
+    host.$toggleCond(c, 0);
+    serve(id, url);
+    await assert.rejects(host.$whenRendered(), error => error === failure);
+    assert.equal(calls, 1);
+    assert.equal(lazyErrors, 1);
+    assert.equal(reported.length, 1);
+
+    // Subsequent $whenRendered() and explicit reopen must not re-invoke import() or re-report.
+    await host.$whenRendered();
+    const closed = binding(id, false);
+    c.meta = closed.meta;
+    host.$toggleCond(c, 0);
+    c.meta = binding(id, true).meta;
+    host.$toggleCond(c, 0);
+    await assert.rejects(host.$whenRendered(), error => error === failure);
+    assert.equal(calls, 1, `${tag} must not re-invoke rejected native import()`);
+    assert.equal(lazyErrors, 1, `${tag} must report lazyerror at most once`);
+    assert.equal(reported.length, 1, `${tag} must call reportError at most once`);
+  }
+});
+
+test('a module evaluation error rejecting with the same cached exception becomes terminal without re-reporting', async () => {
+  const id = region(111);
+  const url = '_webui/packs/test-shell.0111.json';
+  const cachedEvalError = new Error('top-level module evaluation failed');
+  let calls = 0;
+  registerLazyScripts({ [id]: ['eval-error-card'] }, {
+    'eval-error-card': () => {
+      calls++;
+      return Promise.reject(cachedEvalError);
+    },
+  });
+  const host = shell({ [id]: url });
+  let lazyErrors = 0;
+  host.addEventListener('lazyerror', () => { lazyErrors++; });
+  reported.length = 0;
+  const c = binding(id);
+  host.$toggleCond(c, 0);
+  serve(id, url);
+  await assert.rejects(host.$whenRendered(), error => error === cachedEvalError);
+  assert.equal(calls, 1);
+  assert.equal(lazyErrors, 1);
+  assert.equal(reported.length, 1);
+
+  // Explicit retry sees the identical cached rejection and promotes it to terminal without re-reporting.
+  host.$toggleCond(c, 0);
+  await assert.rejects(host.$whenRendered(), error => error === cachedEvalError);
+  assert.equal(calls, 2);
+  assert.equal(lazyErrors, 1, 'identical cached rejection must not re-dispatch lazyerror');
+  assert.equal(reported.length, 1, 'identical cached rejection must not re-invoke reportError');
+
+  // Further retries never call the loader again.
+  c.meta = binding(id, false).meta;
+  host.$toggleCond(c, 0);
+  c.meta = binding(id, true).meta;
+  host.$toggleCond(c, 0);
+  await assert.rejects(host.$whenRendered(), error => error === cachedEvalError);
+  assert.equal(calls, 2, 'promoted terminal error must not invoke loader again');
+  assert.equal(lazyErrors, 1);
+  assert.equal(reported.length, 1);
+});
+
+test('a terminal undefined script rejection deduplicates per owner and globally without affecting unrelated loads', async () => {
+  const brokenId = region(112);
+  const brokenUrl = '_webui/packs/test-shell.0112.json';
+  const healthyId = region(113);
+  const healthyUrl = '_webui/packs/test-shell.0113.json';
+  const transientId = region(114);
+  const transientUrl = '_webui/packs/test-shell.0114.json';
+  let calls = 0;
+  let transientCalls = 0;
+  registerLazyScripts({
+    [brokenId]: ['undef-error-card'],
+    [transientId]: ['transient-undef-card'],
+  }, {
+    'undef-error-card': () => {
+      calls++;
+      return Promise.reject(undefined);
+    },
+    'transient-undef-card': () => {
+      transientCalls++;
+      if (transientCalls === 1) return Promise.reject(undefined);
+      defined.set('transient-undef-card', class {});
+      return Promise.resolve();
+    },
+  });
+  const host = shell({
+    [brokenId]: brokenUrl,
+    [healthyId]: healthyUrl,
+    [transientId]: transientUrl,
+  });
+  host.$meta!.c = [[[[0], [0]], healthyId, [0, 0], 4]];
+  host.$meta!.p = ['open'];
+  const hostErrors: unknown[] = [];
+  host.addEventListener('lazyerror', event => {
+    hostErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  reported.length = 0;
+
+  const c = binding(brokenId);
+  host.$toggleCond(c, 0);
+  serve(brokenId, brokenUrl);
+  await assert.rejects(host.$whenRendered(), error => error === undefined);
+  assert.equal(calls, 1);
+  assert.deepEqual(hostErrors, [undefined]);
+  assert.deepEqual(reported, [undefined]);
+
+  // Close and reopen so the second identical `undefined` rejection promotes to terminal.
+  c.meta = binding(brokenId, false).meta;
+  host.$toggleCond(c, 0);
+  c.meta = binding(brokenId, true).meta;
+  host.$toggleCond(c, 0);
+  await assert.rejects(host.$whenRendered(), error => error === undefined);
+  assert.equal(calls, 2);
+  assert.deepEqual(hostErrors, [undefined], 'promoting identical primitive rejection does not re-dispatch lazyerror');
+  assert.deepEqual(reported, [undefined], 'promoting identical primitive rejection does not re-invoke reportError');
+
+  // Reopening a third and fourth time must not invoke the loader or re-report.
+  for (let i = 0; i < 2; i++) {
+    c.meta = binding(brokenId, false).meta;
+    host.$toggleCond(c, 0);
+    c.meta = binding(brokenId, true).meta;
+    host.$toggleCond(c, 0);
+    await assert.rejects(host.$whenRendered(), error => error === undefined);
+  }
+  assert.equal(calls, 2, 'cached primitive failure does not re-invoke loader');
+  assert.deepEqual(hostErrors, [undefined], 'cached primitive failure does not re-dispatch lazyerror on reopen');
+  assert.deepEqual(reported, [undefined], 'cached primitive failure does not re-invoke reportError on reopen');
+
+  // A second mounted owner still receives lazyerror once with the original `undefined` reason,
+  // while global uncanceled reportError remains deduplicated.
+  const secondHost = shell({ [brokenId]: brokenUrl });
+  const secondErrors: unknown[] = [];
+  secondHost.addEventListener('lazyerror', event => {
+    secondErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  const secondBinding = binding(brokenId);
+  secondHost.$toggleCond(secondBinding, 0);
+  await assert.rejects(secondHost.$whenRendered(), error => error === undefined);
+  assert.equal(calls, 2);
+  assert.deepEqual(secondErrors, [undefined], 'second owner receives lazyerror once with raw primitive reason');
+  assert.deepEqual(reported, [undefined], 'global reportError does not repeat for second owner');
+
+  secondBinding.meta = binding(brokenId, false).meta;
+  secondHost.$toggleCond(secondBinding, 0);
+  secondBinding.meta = binding(brokenId, true).meta;
+  secondHost.$toggleCond(secondBinding, 0);
+  await assert.rejects(secondHost.$whenRendered(), error => error === undefined);
+  assert.deepEqual(secondErrors, [undefined], 'second owner does not receive duplicate lazyerror on reopen');
+  assert.deepEqual(reported, [undefined]);
+
+  // Another script rejecting with `undefined` once remains transient and recovers on reopen.
+  const transientBinding = binding(transientId);
+  host.$toggleCond(transientBinding, 0);
+  serve(transientId, transientUrl);
+  await assert.rejects(host.$whenRendered(), error => error === undefined);
+  assert.equal(transientCalls, 1);
+  transientBinding.meta = binding(transientId, false).meta;
+  host.$toggleCond(transientBinding, 0);
+  transientBinding.meta = binding(transientId, true).meta;
+  host.$toggleCond(transientBinding, 0);
+  await host.$whenRendered();
+  assert.equal(transientCalls, 2);
+  assert.ok(defined.has('transient-undef-card'), 'unrelated tag rejecting once with undefined stays transient');
+
+  // Speculative prefetch and activation for an unrelated pack must still fetch and install normally.
+  requests.length = 0;
+  assert.doesNotThrow(() => host.$prefetch('open'));
+  assert.deepEqual(requests, [{ url: healthyUrl, priority: 'high' }]);
+  serve(healthyId, healthyUrl);
+  await tick();
+  assert.ok(browser.__webui.templates?.[healthyId], 'unrelated pack still loads and installs');
+});
+
+test('two tags sharing one cached module SyntaxError deduplicate notifications per owner and globally', async () => {
+  const firstId = region(115);
+  const firstUrl = '_webui/packs/test-shell.0115.json';
+  const secondId = region(116);
+  const secondUrl = '_webui/packs/test-shell.0116.json';
+  const sharedSyntaxError = new SyntaxError('Unexpected token in shared module facade');
+  let alphaCalls = 0;
+  let betaCalls = 0;
+  registerLazyScripts({
+    [firstId]: ['facade-alpha-card'],
+    [secondId]: ['facade-beta-card'],
+  }, {
+    'facade-alpha-card': () => { alphaCalls++; return Promise.reject(sharedSyntaxError); },
+    'facade-beta-card': () => { betaCalls++; return Promise.reject(sharedSyntaxError); },
+  });
+
+  const host = shell({ [firstId]: firstUrl, [secondId]: secondUrl });
+  const hostErrors: unknown[] = [];
+  host.addEventListener('lazyerror', event => {
+    hostErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  reported.length = 0;
+
+  const firstBinding = binding(firstId);
+  host.$toggleCond(firstBinding, 0);
+  serve(firstId, firstUrl);
+  await assert.rejects(host.$whenRendered(), error => error === sharedSyntaxError);
+  assert.equal(alphaCalls, 1);
+  assert.deepEqual(hostErrors, [sharedSyntaxError]);
+  assert.deepEqual(reported, [sharedSyntaxError]);
+
+  // Opening a second region on the same owner whose tag hits the same cached SyntaxError
+  // must not re-dispatch lazyerror or re-call reportError().
+  const secondBinding = binding(secondId);
+  host.$toggleCond(secondBinding, 0);
+  serve(secondId, secondUrl);
+  await assert.rejects(host.$whenRendered(), error => error === sharedSyntaxError);
+  assert.equal(betaCalls, 1);
+  assert.deepEqual(hostErrors, [sharedSyntaxError], 'same owner receives at most one lazyerror for shared module error');
+  assert.deepEqual(reported, [sharedSyntaxError], 'global reportError fires at most once for shared module error');
+
+  // Reopening either region on the same owner does not re-invoke loaders or re-report.
+  secondBinding.meta = binding(secondId, false).meta;
+  host.$toggleCond(secondBinding, 0);
+  secondBinding.meta = binding(secondId, true).meta;
+  host.$toggleCond(secondBinding, 0);
+  await assert.rejects(host.$whenRendered(), error => error === sharedSyntaxError);
+  assert.equal(betaCalls, 1, 'terminal per-tag failure stays cached');
+  assert.deepEqual(hostErrors, [sharedSyntaxError]);
+  assert.deepEqual(reported, [sharedSyntaxError]);
+
+  // A different mounted owner still receives its first lazyerror without repeating global reportError().
+  const otherHost = shell({ [secondId]: secondUrl });
+  const otherErrors: unknown[] = [];
+  otherHost.addEventListener('lazyerror', event => {
+    otherErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  const otherBinding = binding(secondId);
+  otherHost.$toggleCond(otherBinding, 0);
+  await assert.rejects(otherHost.$whenRendered(), error => error === sharedSyntaxError);
+  assert.equal(betaCalls, 1);
+  assert.deepEqual(otherErrors, [sharedSyntaxError], 'different owner still receives its first lazyerror');
+  assert.deepEqual(reported, [sharedSyntaxError], 'global reportError remains deduplicated across owners');
+
+  otherBinding.meta = binding(secondId, false).meta;
+  otherHost.$toggleCond(otherBinding, 0);
+  otherBinding.meta = binding(secondId, true).meta;
+  otherHost.$toggleCond(otherBinding, 0);
+  await assert.rejects(otherHost.$whenRendered(), error => error === sharedSyntaxError);
+  assert.deepEqual(otherErrors, [sharedSyntaxError], 'different owner does not receive duplicate lazyerror on reopen');
+  assert.deepEqual(reported, [sharedSyntaxError]);
+});
+
+test('a repeated NaN script rejection becomes terminal while differing rejection reasons stay retryable', async () => {
+  const nanId = region(117);
+  const nanUrl = '_webui/packs/test-shell.0117.json';
+  const controlId = region(118);
+  const controlUrl = '_webui/packs/test-shell.0118.json';
+  let nanCalls = 0;
+  const controlReasons: unknown[] = [Number.NaN, 'transient-string', 0, -0];
+  let controlCalls = 0;
+  registerLazyScripts({
+    [nanId]: ['nan-error-card'],
+    [controlId]: ['varying-reason-card'],
+  }, {
+    'nan-error-card': () => {
+      nanCalls++;
+      return Promise.reject(Number.NaN);
+    },
+    'varying-reason-card': () => {
+      const idx = controlCalls++;
+      if (idx < controlReasons.length) return Promise.reject(controlReasons[idx]);
+      defined.set('varying-reason-card', class {});
+      return Promise.resolve();
+    },
+  });
+
+  const host = shell({ [nanId]: nanUrl, [controlId]: controlUrl });
+  const hostErrors: unknown[] = [];
+  host.addEventListener('lazyerror', event => {
+    hostErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  reported.length = 0;
+
+  // Attempt 1: transient NaN rejection reports once.
+  const nanBinding = binding(nanId);
+  host.$toggleCond(nanBinding, 0);
+  serve(nanId, nanUrl);
+  await assert.rejects(host.$whenRendered(), error => Object.is(error, Number.NaN));
+  assert.equal(nanCalls, 1);
+  assert.equal(hostErrors.length, 1);
+  assert.ok(Object.is(hostErrors[0], Number.NaN));
+  assert.equal(reported.length, 1);
+  assert.ok(Object.is(reported[0], Number.NaN));
+
+  // Attempt 2: identical NaN rejection promotes to terminal via Object.is without re-reporting.
+  nanBinding.meta = binding(nanId, false).meta;
+  host.$toggleCond(nanBinding, 0);
+  nanBinding.meta = binding(nanId, true).meta;
+  host.$toggleCond(nanBinding, 0);
+  await assert.rejects(host.$whenRendered(), error => Object.is(error, Number.NaN));
+  assert.equal(nanCalls, 2);
+  assert.equal(hostErrors.length, 1, 'promoting repeated NaN rejection does not re-dispatch lazyerror');
+  assert.equal(reported.length, 1, 'promoting repeated NaN rejection does not re-invoke reportError');
+
+  // Attempts 3 and 4: cached terminal NaN failure never re-invokes loader or re-reports.
+  for (let i = 0; i < 2; i++) {
+    nanBinding.meta = binding(nanId, false).meta;
+    host.$toggleCond(nanBinding, 0);
+    nanBinding.meta = binding(nanId, true).meta;
+    host.$toggleCond(nanBinding, 0);
+    await assert.rejects(host.$whenRendered(), error => Object.is(error, Number.NaN));
+  }
+  assert.equal(nanCalls, 2, 'terminal NaN failure does not re-invoke loader');
+  assert.equal(hostErrors.length, 1, 'terminal NaN failure does not re-dispatch lazyerror on reopen');
+  assert.equal(reported.length, 1, 'terminal NaN failure does not re-invoke reportError on reopen');
+
+  // A second owner still receives lazyerror once with raw NaN while global reportError stays at 1.
+  const secondHost = shell({ [nanId]: nanUrl });
+  const secondErrors: unknown[] = [];
+  secondHost.addEventListener('lazyerror', event => {
+    secondErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  const secondBinding = binding(nanId);
+  secondHost.$toggleCond(secondBinding, 0);
+  await assert.rejects(secondHost.$whenRendered(), error => Object.is(error, Number.NaN));
+  assert.equal(nanCalls, 2);
+  assert.equal(secondErrors.length, 1);
+  assert.ok(Object.is(secondErrors[0], Number.NaN));
+  assert.equal(reported.length, 1);
+
+  // Control: differing rejection reasons (including NaN -> string -> +0 -> -0) stay transient and recover.
+  const controlHost = shell({ [controlId]: controlUrl });
+  const controlErrors: unknown[] = [];
+  controlHost.addEventListener('lazyerror', event => {
+    event.preventDefault();
+    controlErrors.push((event as CustomEvent<{ error: unknown }>).detail.error);
+  });
+  const controlBinding = binding(controlId);
+  controlHost.$toggleCond(controlBinding, 0);
+  serve(controlId, controlUrl);
+  for (let i = 0; i < controlReasons.length; i++) {
+    if (i > 0) {
+      controlBinding.meta = binding(controlId, false).meta;
+      controlHost.$toggleCond(controlBinding, 0);
+      controlBinding.meta = binding(controlId, true).meta;
+      controlHost.$toggleCond(controlBinding, 0);
+    }
+    await assert.rejects(controlHost.$whenRendered(), error => Object.is(error, controlReasons[i]));
+  }
+  assert.equal(controlCalls, controlReasons.length);
+  assert.equal(controlErrors.length, controlReasons.length, 'each distinct transient rejection dispatches lazyerror');
+  for (let i = 0; i < controlReasons.length; i++) {
+    assert.ok(Object.is(controlErrors[i], controlReasons[i]));
+  }
+  controlBinding.meta = binding(controlId, false).meta;
+  controlHost.$toggleCond(controlBinding, 0);
+  controlBinding.meta = binding(controlId, true).meta;
+  controlHost.$toggleCond(controlBinding, 0);
+  await controlHost.$whenRendered();
+  assert.equal(controlCalls, controlReasons.length + 1);
+  assert.ok(defined.has('varying-reason-card'), 'differing rejection reasons remain retryable until recovery');
 });
 
 test('a failed application resource preparation retries even after declaring its tag', async () => {

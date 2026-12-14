@@ -27,10 +27,11 @@ type LazyRegions = Readonly<Record<string, readonly string[]>>;
 type LazyScriptLoaders = Readonly<Record<string, LazyScriptLoader>>;
 
 type RegionScripts = readonly [tags: readonly string[], scripts: LazyScriptLoaders];
-
+/** `[error]` for a transient failure, `[error, rejectedPromise]` once terminal. */
+export type ScriptFailure = [error: unknown, rejected?: Promise<void>];
 const loaders = new Map<string, RegionScripts>();
-/** Settled successes are removed; `false` keeps a failed loader retryable even if it declared its tag. */
-const loads = new Map<string, Promise<void> | false>();
+/** Settled successes are removed; failures store `[error]` (transient) or `[error, rejected]` (terminal). */
+const loads = new Map<string, Promise<void> | ScriptFailure>();
 /** Development only: tags a region asked for, and tags already reported. */
 let requested: Set<string> | undefined;
 let warned: Set<string> | undefined;
@@ -46,36 +47,59 @@ export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): vo
   }
 }
 
-/** Load a region's custom elements; `undefined` when every one is already available. */
-export function loadScripts(region: string): Promise<unknown> | undefined {
+/**
+ * Load a region's custom elements; `undefined` when every one is already available.
+ * With `failure`, returns the stable failure box matching `failure.value` without
+ * starting new loads so primitive and object rejections classify and deduplicate cleanly.
+ */
+export function loadScripts(
+  region: string,
+  failure?: { readonly value: unknown },
+): Promise<unknown> | undefined {
   const entry = loaders.get(region);
   if (!entry) return;
   let waits: Promise<unknown>[] | undefined;
   for (const tag of entry[0]) {
+    const cur = loads.get(tag);
+    const prev = Array.isArray(cur) ? cur : undefined;
+    if (failure) {
+      if (prev && Object.is(prev[0], failure.value)) return prev as unknown as Promise<unknown>;
+      continue;
+    }
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
-    let loading = loads.get(tag);
-    if (loading === undefined && declared(tag)) continue;
+    if (!cur && declared(tag)) continue;
+    let loading = prev ? prev[1] : cur as Promise<void> | undefined;
     if (!loading) {
-      loads.set(tag, loading = startScript(tag, entry[1][tag]).then(
-        () => { loads.delete(tag); },
-        (error: unknown) => { loads.set(tag, false); throw error; },
-      ));
+      let missing = false;
+      loads.set(tag, loading = (async () => {
+        await entry[1][tag]?.();
+        if (!declared(tag)) {
+          missing = true;
+          fail(
+            `Lazy module did not declare <${tag}>.` +
+              (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+                ? ' Rebuild matching lazy.webui.js and component modules.'
+                : ''),
+          );
+        }
+        loads.delete(tag);
+      })().catch((error: unknown) => {
+        const box: ScriptFailure = prev && Object.is(prev[0], error) ? prev : [error];
+        if (
+          missing
+          || box === prev
+          || error instanceof SyntaxError
+          || (error instanceof TypeError && error.message.includes('module'))
+        ) {
+          box[1] = loading;
+        }
+        loads.set(tag, box);
+        throw error;
+      }));
     }
     (waits ??= []).push(loading);
   }
   return waits && Promise.all(waits);
-}
-
-async function startScript(tag: string, loader: LazyScriptLoader | undefined): Promise<void> {
-  await loader?.();
-  if (!declared(tag)) {
-    fail(
-      `Lazy module did not declare <${tag}>.` +
-        (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-          ? ' Rebuild matching lazy.webui.js and component modules.'
-          : ''),
-    );
-  }
 }
 
 function declared(tag: string): boolean {

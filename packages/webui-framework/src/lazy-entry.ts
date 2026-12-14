@@ -27,13 +27,11 @@ import {
   opened,
   prefetchRegions,
   resolve,
-  retryFailed,
   warmTemplatePack,
   watch,
 } from './lazy-runtime.js';
 import {
   installRenderCompletionRuntime,
-  installRenderTaskRetry,
   renderWork,
 } from './render-completion.js';
 import { evalCondition, TemplateElement } from './template-element.js';
@@ -59,7 +57,7 @@ declare module './template-element.js' {
      * `$prefetch('settings')` covers `settings.open`. Call it from the control
      * that opens a `lazy="demand"` region, for example
      * `@pointerenter="{$prefetch('settingsOpen')}"`. Failures are silent; the
-     * activation that follows retries and reports them.
+     * activation that follows surfaces them and retries transient failures.
      */
     $prefetch(path?: string): void;
   }
@@ -174,7 +172,6 @@ function waitLazyLinks(
 }
 
 installRenderCompletionRuntime();
-installRenderTaskRetry(retryFailed);
 window.__webuiPrefetchLazy = warmTemplatePack;
 installLazyResolver(resolve, (meta, instance) => {
   // A region body rendered by the server hydrates with its templates but not
