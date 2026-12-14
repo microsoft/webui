@@ -83,6 +83,9 @@ fn create_nested_lightdom_app() -> TempDir {
             r#"<input type="checkbox" :checked="{{todo.completed}}" aria-label="{{todo.statusLabel}}: {{todo.title}}" data-todo-id="{{todo.id}}">"#,
         ),
         ("todo-badge/todo-badge.html", "<!-- host owns label -->"),
+        ("todo-badge/todo-badge.css", "todo-badge { display: inline-block; }"),
+        ("todo-tag-list/todo-tag-list.css", "todo-tag-list span { margin: 0 2px; }"),
+        ("todo-button/todo-button.css", "todo-button button { cursor: pointer; }"),
         (
             "todo-tag-list/todo-tag-list.html",
             r#"<div aria-label="{{tagcountlabel}}"><for each="tag in tags"><span data-tag-id="{{tag.id}}" data-tone="{{tag.tone}}">{{tag.label}}</span></for></div>"#,
