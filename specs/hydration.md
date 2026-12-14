@@ -409,6 +409,7 @@ resources deliver the same metadata as JSON.
 | `lp` | Pack paths, relative to the asset base, for the lazy regions whose conditions this template contains, keyed by region identity. |
 | `lc` | Link builds only: for the same regions, the stylesheet paths, relative to the asset base, that each region's pack registers, in closure order without duplicates. Regions without any are left out, and the field is absent when none remain. The lazy runtime preloads them in parallel with the pack. |
 | `rf` | Compiler-owned refs `[name, elementIndex]`. Absence is proven empty; the renderer never scans attributes to reconstruct refs. |
+| `fc` | Present (`1`) when this section or a nested conditional/repeat block contains live form controls (`<input>`, `<textarea>`, `<select>`, `<option>`) or bindings on form-control properties (`value`, `checked`, `selected`, `indeterminate`). Absent on non-form templates so SSR hydration skips focus/selection snapshotting and pre-hydration edit checks with zero DOM reads. |
 
 Ref source attributes are compiler-only. Both SSR HTML and compiled template
 HTML omit `w-ref`; `rf` is the sole delivered ref-binding representation.

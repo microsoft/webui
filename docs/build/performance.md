@@ -59,10 +59,10 @@ enforces production bundle ceilings in CI (minified ESM with
 | Entry / mode | Runtime scope | CI enforcement |
 | --- | --- | --- |
 | Scriptless SSR page | No browser runtime required | Omit `@microsoft/webui-framework` on static pages |
-| Default buffered runtime (`startRuntime()` + `WebUIElement`) | Pure-ESM minimal core (~54 KB raw / ~19.2 KB gzip) with **0 B** CSS strategy runtime, **0 B** `static-host`, and **0 B** `render-completion` — sufficient out of the box for styleless apps and Light DOM SSR-only Link/Style pages | Tight raw (55 KB) and gzip (20 KB) startup ceilings and module exclusions enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
-| Opt-in capability composition (`startRuntime({ styles, staticHosts, renderCompletion })`) | Pure-ESM opt-in for only the CSS strategy your build uses (`lightLinkStyles`, `linkStyles`, `inlineStyles`, `moduleStyles`), dormant `staticHosts`, and `$whenRendered()` `renderCompletion` — tree-shakes in every bundler with zero defines | Per-strategy module exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` |
-| Template-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | 5-bit protocol-derived bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`) dropping unused `TemplateElement` subsystems automatically in `webui app build` or via `createRuntimeDefines()` in custom bundlers | Per-profile exclusions, gzip ceilings, and Rolldown DCE tests enforced in `bundle-boundaries.test.ts` and `treeshake_defines.rs` |
-| Per-island event delegation (`island-delegation.js`) | ~1.7 KB gzip global document-level event delegator (`installIslandDelegation()`) with zero framework core imports, zero `customElements.define()`, and zero `#webui-data` parse at page load; loads and replays clicks per interacted island | Raw/gzip ceilings and core-exclusion assertions enforced in `bundle-boundaries.test.ts` and `island-delegation.spec.ts` |
+| Default buffered runtime (`startRuntime()` + `WebUIElement`) | Pure-ESM minimal core (~54.7 KB raw / ~19.9 KB gzip) with **0 B** CSS strategy runtime, **0 B** `static-host`, and **0 B** `render-completion` - sufficient out of the box for styleless apps and Light DOM SSR-only Link/Style pages | Tight raw (55 KB) and gzip (20 KB) startup ceilings and module exclusions enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
+| Opt-in capability composition (`startRuntime({ styles, staticHosts, renderCompletion })`) | Pure-ESM opt-in for only the CSS strategy your build uses (`lightLinkStyles`, `linkStyles`, `inlineStyles`, `moduleStyles`), dormant `staticHosts`, and `$whenRendered()` `renderCompletion` - tree-shakes in every bundler with zero defines | Per-strategy module exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` |
+| Template-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | 6-bit protocol-derived bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`) dropping unused `TemplateElement` subsystems automatically in `webui app build` or via `createRuntimeDefines()` in custom bundlers | Per-profile exclusions, gzip ceilings, and Rolldown DCE tests enforced in `bundle-boundaries.test.ts` and `treeshake_defines.rs` |
+| Per-island event delegation (`island-delegation.js`) | ~1.8 KB gzip global document-level event delegator (`installIslandDelegation()`) with zero framework core imports, zero `customElements.define()`, and zero `#webui-data` parse at page load; loads and replays clicks and coalesced `input`/`change` edits per interacted island | Raw/gzip ceilings and core-exclusion assertions enforced in `bundle-boundaries.test.ts` and `island-delegation.spec.ts` |
 | Progressive streaming early bootstrap (`streaming-runtime.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing | Raw and gzip bootstrap ceilings enforced in `bundle-boundaries.test.ts` and `streaming-bootstrap.spec.ts` |
 | Optional `<if lazy>` runtime (`lazy.js`) | Added over the buffered runtime only when lazy template packs are used (automatically enabling `renderCompletion`), with no routing or unselected CSS dependency | Incremental and total Brotli ceilings enforced in `bundle-boundaries.test.ts` |
 | Component-assets startup (`--emit-component-assets`) | Startup graph for non-routed deferred UI; deferred component chunks load on demand | Startup and cold-chunk ceilings enforced in `examples/app/component-assets/tests/performance-budget.mjs` |
@@ -99,10 +99,11 @@ startRuntime({ styles: linkStyles, staticHosts });
 ```
 
 On top of pure-ESM capability selection, `webui app build` automatically derives
-a 5-bit `__WEBUI_FEATURES__` bitmask from the compiled protocol (`FOR`,
-`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`) and passes it to Rolldown
+a 6-bit `__WEBUI_FEATURES__` bitmask from the compiled protocol (`FOR`,
+`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`) and passes it to Rolldown
 so unused `TemplateElement` subsystems (`element/diff.ts`, raw `Range` patching,
-`$wire` cloning, streaming hooks, `<if>` conditions) are dead-code-eliminated.
+`$wire` cloning, streaming hooks, `<if>` conditions, pre-hydration form
+preservation) are dead-code-eliminated.
 For custom Vite, Rollup, Rolldown, or esbuild builds, pass
 `createRuntimeDefines()` from `@microsoft/webui/build.js` (or
 `@microsoft/webui/chunks.js`) into your bundler's `define` config:
@@ -117,9 +118,10 @@ const define = createRuntimeDefines(prepared);
 
 For content/feed pages with scattered interactive islands,
 `installIslandDelegation()` from `@microsoft/webui-framework/island-delegation.js`
-(also re-exported from `interaction-hydration.js`) ships a ~1.7 KB gzip
-document-level delegator with zero framework core code at startup — loading,
-hydrating (ancestor-first for nested islands), and replaying clicks per
+(also re-exported from `interaction-hydration.js`) ships a ~1.8 KB gzip
+document-level delegator with zero framework core code at startup - loading,
+hydrating (ancestor-first for nested islands), and replaying clicks and
+coalesced `input`/`change` edits per
 interacted island tag (plus optional `on: 'visible'` / `on: 'idle'` triggers).
 
 ### SSR-only template HTML elision & inert static hosts

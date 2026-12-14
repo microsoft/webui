@@ -100,8 +100,9 @@ discovery.
 
 - Visibility policies activate shortly before the component enters the
   viewport or immediately before interaction.
-- Interaction policy waits for pointer, focus, keyboard, or click intent and can
-  keep the component module graph out of startup JavaScript and heap.
+- Interaction policy waits for pointer, focus, keyboard, input, change, or click
+  intent and can keep the component module graph out of startup JavaScript and
+  heap.
 - Client-created components, successfully hydrated reconnects, and eager
   instance overrides mount eagerly.
 - `hydratedCallback()` is the cross-policy signal for work that requires
@@ -158,8 +159,12 @@ try {
 }
 ```
 
-Mouse hover can prefetch a route. Pointer-down, focus, and keyboard interaction
-start loading the application; an eligible click waits until it is ready.
+Mouse hover can prefetch a route. Pointer-down, focus, keyboard, `input`, and
+`change` interactions start loading the application; an eligible click waits
+until it is ready, while early `input` and `change` edits apply natively without
+cancellation and replay once in last-edit order (preserving `InputEvent` payload
+such as `data`, `inputType`, and `isComposing`, including non-composed `change`
+events inside open Shadow DOM) after the target listeners are ready.
 The component-definitions entry imports `startRuntime` from `runtime.js`, any
 required style/capability installers (for example `linkStyles` from
 `styles/link.js`), and its component modules, then calls
@@ -177,9 +182,35 @@ entering the visibility queue. See
 for syntax and usage constraints.
 
 Non-router apps can instead use the lower-level
-`installInteractionHydration({ load })` entry. Its `load()` promise must mean all
-target listeners are ready. Use `isInteractionReplay(event)` when ancestor
-capture work must distinguish the synthetic replay.
+`installInteractionHydration({ load })` entry (or `installIslandDelegation()`
+from `@microsoft/webui-framework/island-delegation.js` for per-island startup).
+Its `load()` promise must mean all target listeners are ready. Use
+`isInteractionReplay(event)` (or `isIslandReplay(event)`) when ancestor capture
+work must distinguish the synthetic replay.
+
+### Pre-hydration form edits and caret selection
+
+When a user interacts with native form controls (`<input>`, `<textarea>`,
+`<select>`, `<option>`) or `WebUIFormElement` controls before initial SSR
+hydration completes (such as under `w-hydrate="lazy"`, `w-hydrate="interaction"`,
+or `installIslandDelegation()`):
+
+- **Focused caret and selection:** If a text-selectable `<input>` or
+  `<textarea>` inside the hydrating component has focus, its active selection
+  range and direction are preserved across initial hydration in both Light DOM
+  and open Shadow DOM.
+- **User-edited controls:** Initial SSR hydration and queued pre-hydration state
+  replays do not overwrite controls the user already modified from their SSR
+  defaults (typed `<input>`/`<textarea>` values, toggled checkboxes, changed
+  radio groups including `form="..."` associations, and changed `<select>`
+  options). Untouched controls still receive queued initial updates, and normal
+  reactive updates after hydration continue to patch controls as usual.
+- **Early edit replay:** With `installInteractionHydration()` and
+  `installIslandDelegation()`, native `input` and `change` events wake hydration
+  without cancelling user input and dispatch one coalesced replay per control
+  and event type in last-edit order once the owning module finishes loading.
+- Components without form controls skip these checks completely during
+  hydration.
 
 ### Images in deferred components
 

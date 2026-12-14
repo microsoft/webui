@@ -160,6 +160,198 @@ startFixtureServer({
       send(200, js, 'application/javascript; charset=utf-8');
       return true;
     }
+    if (url.pathname === '/island-delegation/form.html') {
+      const data = JSON.stringify({
+        state: { query: 'Hello world', note: 'Alpha Beta', agree: false },
+        templates: {
+          'island-form': {
+            v: 8,
+            h: '',
+            l: [9, 0, 0, 0, 1],
+            p: ['query', 'note', 'agree'],
+            tx: [[[4, 0], [0]]],
+            a: [['value', 4, 0], ['value', 4, 1], ['checked', 5, [[0], [2]]]],
+            ag: [[1, 0, 1], [2, 1, 1], [3, 2, 1]],
+            eg: [
+              ['input', [['onQuery', [['e']], 1, 1], ['onNote', [['e']], 2, 1]]],
+              ['change', [['onAgree', [['e']], 3, 1]]],
+            ],
+            dp: { query: [0, 1], note: [2], agree: [3] },
+            tr: ['query', 'note', 'agree'],
+            fc: 1,
+          },
+        },
+      });
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Island Delegation Form</title></head><body>
+        <island-form>
+          <input id="df-query" type="text" value="Hello world">
+          <textarea id="df-note">Alpha Beta</textarea>
+          <input id="df-agree" type="checkbox">
+          <output id="df-mirror">Hello world</output>
+        </island-form>
+        <script type="application/json" id="webui-data">${data}</script>
+        <script type="module">
+          import { installIslandDelegation } from '/framework-dist/island-delegation.js';
+          let release;
+          window.__releaseFormIsland = () => release?.();
+          const gate = new Promise((r) => { release = r; });
+          installIslandDelegation({
+            'island-form': async () => {
+              await gate;
+              await import('/island-delegation/form.js');
+            },
+          });
+        </script>
+      </body></html>`;
+      send(200, html, 'text/html; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/form.js') {
+      const js = `
+        import { WebUIElement, observable } from '/framework-dist/index.js';
+        import { startRuntime } from '/framework-dist/runtime.js';
+        class IslandForm extends WebUIElement {
+          onQuery(e) { this.query = e.currentTarget.value; }
+          onNote(e) { this.note = e.currentTarget.value; }
+          onAgree(e) { this.agree = e.currentTarget.checked; }
+          resetQuery() { this.query = 'Cleared'; }
+        }
+        observable(IslandForm.prototype, 'query');
+        observable(IslandForm.prototype, 'note');
+        observable(IslandForm.prototype, 'agree');
+        IslandForm.define('island-form');
+        startRuntime();
+      `;
+      send(200, js, 'application/javascript; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/shadow-form.html') {
+      const data = JSON.stringify({
+        state: { committed: 'initial' },
+        templates: {
+          'island-shadow-form': {
+            v: 8,
+            h: '',
+            sd: 1,
+            l: [5, 0, 1],
+            p: ['committed'],
+            tx: [[[2, 0], [0]]],
+            a: [['value', 4, 0]],
+            ag: [[1, 0, 1]],
+            eg: [['change', [['onCommit', [['e']], 1, 1]]]],
+            dp: { committed: [0, 1] },
+            tr: ['committed'],
+            fc: 1,
+          },
+        },
+      });
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Shadow Island Change Replay</title></head><body>
+        <island-shadow-form>
+          <template shadowrootmode="open">
+            <input id="sf-input" type="text" value="initial">
+            <output id="sf-mirror">initial</output>
+          </template>
+        </island-shadow-form>
+        <button id="sf-outside" type="button">Outside</button>
+        <script type="application/json" id="webui-data">${data}</script>
+        <script type="module">
+          import { installIslandDelegation } from '/framework-dist/island-delegation.js';
+          let release;
+          window.__releaseShadowForm = () => release?.();
+          const gate = new Promise((r) => { release = r; });
+          installIslandDelegation({
+            'island-shadow-form': async () => {
+              await gate;
+              await import('/island-delegation/shadow-form.js');
+            },
+          });
+        </script>
+      </body></html>`;
+      send(200, html, 'text/html; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/shadow-form.js') {
+      const js = `
+        import { WebUIElement, observable } from '/framework-dist/index.js';
+        import { startRuntime } from '/framework-dist/runtime.js';
+        class IslandShadowForm extends WebUIElement {
+          onCommit(e) { this.committed = e.currentTarget.value; }
+        }
+        observable(IslandShadowForm.prototype, 'committed');
+        IslandShadowForm.define('island-shadow-form');
+        startRuntime();
+      `;
+      send(200, js, 'application/javascript; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/shadow-overlap.html') {
+      const data = JSON.stringify({
+        state: { count: 0, committed: 'initial' },
+        templates: {
+          'island-overlap-a': {
+            v: 8, h: '', l: [3, 1], p: ['count'], tx: [[[1, 0], [0]]],
+            dp: { count: [0] }, eg: [['click', [['inc', [], 1]]]], tr: ['count'],
+          },
+          'island-overlap-b': {
+            v: 8, h: '', l: [5, 0, 1], p: ['committed'], tx: [[[2, 0], [0]]],
+            a: [['value', 4, 0]], ag: [[1, 0, 1]],
+            eg: [['change', [['onCommit', [['e']], 1, 1]]]],
+            dp: { committed: [0, 1] }, tr: ['committed'], fc: 1,
+          },
+        },
+      });
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Shadow Overlap Replay</title></head><body>
+        <div id="so-shell">
+          <template shadowrootmode="open">
+            <island-overlap-a><button id="so-btn-a" type="button">0</button></island-overlap-a>
+            <island-overlap-b>
+              <input id="so-input-b" type="text" value="initial">
+              <output id="so-mirror-b">initial</output>
+            </island-overlap-b>
+          </template>
+        </div>
+        <button id="so-outside" type="button">Outside</button>
+        <script type="application/json" id="webui-data">${data}</script>
+        <script type="module">
+          import { installIslandDelegation } from '/framework-dist/island-delegation.js';
+          let releaseA, releaseB;
+          window.__releaseOverlapA = () => releaseA?.();
+          window.__releaseOverlapB = () => releaseB?.();
+          const gateA = new Promise((r) => { releaseA = r; });
+          const gateB = new Promise((r) => { releaseB = r; });
+          installIslandDelegation({
+            'island-overlap-a': async () => { await gateA; await import('/island-delegation/overlap-a.js'); },
+            'island-overlap-b': async () => { await gateB; await import('/island-delegation/overlap-b.js'); },
+          });
+        </script>
+      </body></html>`;
+      send(200, html, 'text/html; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/overlap-a.js') {
+      const js = `
+        import { WebUIElement, observable } from '/framework-dist/index.js';
+        import { startRuntime } from '/framework-dist/runtime.js';
+        class OverlapA extends WebUIElement { inc() { this.count = Number(this.count) + 1; } }
+        observable(OverlapA.prototype, 'count');
+        OverlapA.define('island-overlap-a');
+        startRuntime();
+      `;
+      send(200, js, 'application/javascript; charset=utf-8');
+      return true;
+    }
+    if (url.pathname === '/island-delegation/overlap-b.js') {
+      const js = `
+        import { WebUIElement, observable } from '/framework-dist/index.js';
+        import { startRuntime } from '/framework-dist/runtime.js';
+        class OverlapB extends WebUIElement { onCommit(e) { this.committed = e.currentTarget.value; } }
+        observable(OverlapB.prototype, 'committed');
+        OverlapB.define('island-overlap-b');
+        startRuntime();
+      `;
+      send(200, js, 'application/javascript; charset=utf-8');
+      return true;
+    }
     if (url.pathname.startsWith('/mpa-navigation/')) {
       const mpaMatch = url.pathname.match(/^\/mpa-navigation\/(plain|speculation)\/(page-a|page-b)$/);
       if (mpaMatch) {

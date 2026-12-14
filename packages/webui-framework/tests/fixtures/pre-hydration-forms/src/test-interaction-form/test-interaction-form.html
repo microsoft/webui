@@ -1,0 +1,15 @@
+<template w-hydrate="interaction">
+  <label>Interaction query
+    <input id="ix-query" type="text" :value="{{query}}" @input="{onQueryInput(e)}">
+  </label>
+  <label>Interaction note
+    <textarea id="ix-note" :value="{{note}}" @input="{onNoteInput(e)}"></textarea>
+  </label>
+  <label>Interaction commit
+    <input id="ix-commit" type="text" :value="{{commitText}}" @change="{onCommitChange(e)}">
+  </label>
+  <output id="ix-mirror">{{query}}</output>
+  <output id="ix-note-mirror">{{note}}</output>
+  <output id="ix-commit-mirror">{{commitText}}</output>
+  <button id="ix-reset" type="button" @click="{resetAll()}">Reset interaction</button>
+</template>

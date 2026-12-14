@@ -8,6 +8,7 @@ import {
   FEATURE_CLIENT_MOUNT,
   FEATURE_CONDITIONS,
   FEATURE_FOR,
+  FEATURE_FORMS,
   FEATURE_RAW_HTML,
   FEATURE_STREAMING,
 } from './features.js';
@@ -29,6 +30,7 @@ test('feature bitmask constants are unique powers of two covering FEATURE_ALL', 
     FEATURE_CLIENT_MOUNT,
     FEATURE_STREAMING,
     FEATURE_CONDITIONS,
+    FEATURE_FORMS,
   ];
   let combined = 0;
   for (const bit of bits) {
