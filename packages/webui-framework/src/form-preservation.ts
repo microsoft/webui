@@ -116,10 +116,10 @@ export function isUserEditedControl(el: Element, name: string): boolean {
   }
   if (tag === 'input' && name === 'checked') {
     const inp = el as HTMLInputElement;
-    let edited = inp.checked !== inp.defaultChecked;
-    if (inp.type !== 'radio' || !inp.name) return edited;
+    if (inp.type !== 'radio' || !inp.name) return inp.checked !== inp.defaultChecked;
     const hit = editCache?.get(inp);
     if (hit !== undefined) return hit;
+    let edited = inp.checked !== inp.defaultChecked;
     const form = inp.form;
     const list = form
       ? form.elements
@@ -133,7 +133,10 @@ export function isUserEditedControl(el: Element, name: string): boolean {
         }
       }
     }
-    if (preservingHost) for (const ri of group) (editCache ??= new Map()).set(ri, edited);
+    if (preservingHost) {
+      const cache = (editCache ??= new Map());
+      for (const ri of group) cache.set(ri, edited);
+    }
     return edited;
   }
   if (tag === 'option' && name === 'selected') {

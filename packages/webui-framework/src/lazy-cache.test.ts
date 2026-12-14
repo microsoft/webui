@@ -3,7 +3,8 @@
 
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import type { CondBinding, TemplateInstance } from './element/types.js';
+import type { CondSlot, TemplateInstance } from './element/types.js';
+import type { LazyCondHandle } from './lazy-runtime.js';
 import type { TemplateMeta } from './template-types.js';
 
 const id = 'cache-owner::lazy:@0';
@@ -36,10 +37,10 @@ Object.assign(globalThis, {
   }), { headers: { 'Content-Type': 'application/json' } }),
 });
 
-function releaseAtIdle(runtime: typeof import('./lazy-runtime.js'), binding: CondBinding): void {
-  binding.instance = {} as TemplateInstance;
-  runtime.opened(id, binding);
-  binding.instance = null;
+function releaseAtIdle(runtime: typeof import('./lazy-runtime.js'), handle: LazyCondHandle): void {
+  handle.owner.conds[handle.index] = { meta: { h: '' } } as TemplateInstance;
+  runtime.opened(id, handle);
+  handle.owner.conds[handle.index] = {} as Comment;
   runtime.disposed();
   for (const callback of idleCallbacks.splice(0)) callback();
 }
@@ -61,11 +62,10 @@ test('a released region the template cache still holds is revived and tracked wh
   const registry = browser.__webui.templates!;
   const template = registry[id];
   assert.ok(template);
-  const owner = { conds: [] as CondBinding[] } as unknown as TemplateInstance;
-  const binding = { blockIndex: id, owner, instance: null } as unknown as CondBinding;
-  owner.conds.push(binding);
+  const owner = { conds: [{} as Comment] as CondSlot[] } as unknown as TemplateInstance;
+  const handle = runtime.getLazyHandle(owner, 0, id);
 
-  releaseAtIdle(runtime, binding);
+  releaseAtIdle(runtime, handle);
   assert.equal(registry[id], undefined);
   assert.equal(browser.__webui.inventory, '00');
   assert.equal(runtime.resolve(id, 'cache-owner'), template, 'a lookup may use the weak copy');
@@ -74,7 +74,7 @@ test('a released region the template cache still holds is revived and tracked wh
   assert.equal(runtime.resolve(id, 'cache-owner', true), template);
   assert.equal(registry[id], template, 'mounting registers the same metadata again');
   assert.equal(browser.__webui.inventory, '02');
-  releaseAtIdle(runtime, binding);
+  releaseAtIdle(runtime, handle);
   assert.equal(registry[id], undefined, 'the revived region is tracked and released again');
   assert.equal(browser.__webui.inventory, '00');
 });

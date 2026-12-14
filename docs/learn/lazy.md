@@ -126,8 +126,10 @@ onPrimaryContentReady(): void {
 }
 ```
 
-Prefetch failures are silent. Opening the region retries the request and reports
-a failure.
+Prefetch failures are silent. Opening the region surfaces the failure (retrying
+transient failures, while terminal failures such as HTTP `404`/`410`, pack
+mismatches, or rejected native `import()` calls are reported without
+refetching).
 
 ## Set up the runtime
 
@@ -276,13 +278,14 @@ closeSettings(): void {
 }
 ```
 
-`$whenRendered()` waits for the affected rendering, including activated lazy
-regions and affected WebUI descendants. It rejects if a pack or script cannot
-be loaded. Calling it again, or setting the condition again, retries active
-regions. If the condition turns false before the pack arrives, the body is not
-rendered.
+`$whenRendered()` is strictly a render-completion observer: it waits for
+in-flight rendering, activated lazy regions, and affected WebUI descendants,
+and rejects if an in-flight pack or script load fails. Calling `$whenRendered()`
+again never retries failed regions or starts network or script work. If the
+condition turns false before the pack arrives, the body is not rendered.
 Closing a region also cancels its pending activation: a later failure does not
-raise `lazyerror` for that activation. Opening it again can retry the load.
+raise `lazyerror` for that activation. Opening it again can retry a transient
+failure.
 
 Where `AbortSignal.timeout` is supported, a lazy pack fetch times out after
 10 seconds. This deadline does not bound component script imports or
@@ -312,11 +315,22 @@ constructor() {
 }
 ```
 
-Setting the condition again, or awaiting `$whenRendered()`, retries the load.
-The framework invokes a failed code loader again; this does not evict the
-browser's module cache or guarantee that a failed native `import()` is fetched
-again. Recovery from a cached module failure may require a page reload or an
-application-owned recovery policy.
+Retries are explicit: reset the condition to `false` and set it to `true` again
+to retry a transient failure (such as HTTP `503`, a timeout, or an offline
+network error). Awaiting `$whenRendered()` never retries failed regions.
+
+Terminal failures - HTTP `404` or `410` pack responses, pack mismatches, missing
+script declarations, and native ES module `import()` fetch/parse failures - are
+not retried and are reported at most once per owner through `lazyerror` (and at
+most once globally through `reportError()` when uncanceled). If a lazy component
+module throws an ordinary evaluation error, the first failure stays retryable so
+an explicit reactivation invokes the loader once more (the browser does not
+refetch or re-evaluate a failed native module); receiving the identical cached
+error promotes the failure to terminal without re-reporting and stops further
+loader calls.
+Recovery from a terminal failure (such as stale assets after a deploy or a
+cached module failure) requires a page reload or an application-owned recovery
+policy.
 
 ## Initial server rendering
 

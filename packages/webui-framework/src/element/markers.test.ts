@@ -7,6 +7,9 @@ import {
   collectItemMarkers,
   findBlockEnd,
   findByOrdinal,
+  MARKER_NEED_COND,
+  MARKER_NEED_RAW,
+  MARKER_NEED_REPEAT,
   rangeChildAt,
   skipBlockRange,
   buildSSRIndex,
@@ -524,7 +527,7 @@ describe('buildSSRIndex', () => {
   function build(
     t: TreeNode,
     s: TreeNode,
-    markers = true,
+    markers: number | boolean = 7,
     first?: TreeNode,
     end?: TreeNode,
   ) {
@@ -544,7 +547,7 @@ describe('buildSSRIndex', () => {
     return buildSSRIndex(
       shape,
       s as unknown as Node,
-      markers,
+      typeof markers === 'boolean' ? (markers ? 7 : 0) : markers,
       first as unknown as ChildNode | undefined,
       end as unknown as Node | undefined,
     );
@@ -571,7 +574,7 @@ describe('buildSSRIndex', () => {
     Object.defineProperty(first, 'nextSibling', {
       get() { throw new Error('Text slot indexing must not scan siblings'); },
     });
-    const index = buildSSRIndex([1], root as unknown as Node, false, first as unknown as ChildNode);
+    const index = buildSSRIndex([1], root as unknown as Node, 0, first as unknown as ChildNode);
     assert.deepEqual(index, { elements: [root], conds: [], repeats: [], raws: [] });
   });
 
@@ -810,5 +813,88 @@ describe('buildSSRIndex', () => {
     assert.strictEqual(index.elements[0], ssr);
     assert.strictEqual(index.elements[1], firstA);
     assert.deepStrictEqual(index.conds, [firstCond, firstEnd], 'must not claim the next item marker');
+  });
+
+  test('3-bit needMarkers mask reuses shared empty arrays and skips stray marker kinds safely', () => {
+    const tpl = el('ROOT', el('DIV'));
+    const condStart = cmt('wc');
+    const condEnd = cmt('/wc');
+    const strayRepStart = cmt('wr');
+    const strayRepItem = cmt('wi');
+    const strayRepEnd = cmt('/wr');
+    const strayRawStart = cmt('w0');
+    const strayRawEnd = cmt('/w0');
+    const div = el('DIV');
+    const ssr = el(
+      'ROOT',
+      condStart, condEnd,
+      strayRepStart, strayRepItem, el('LI'), strayRepEnd,
+      strayRawStart, el('B'), strayRawEnd,
+      div,
+    );
+
+    const condOnly1 = build(tpl, ssr, MARKER_NEED_COND);
+    const condOnly2 = build(tpl, ssr, MARKER_NEED_COND);
+    assert.strictEqual(condOnly1.elements[1], div);
+    assert.deepStrictEqual(condOnly1.conds, [condStart, condEnd]);
+    assert.strictEqual(condOnly1.repeats, condOnly2.repeats, 'unused repeats array must reuse shared EMPTY');
+    assert.strictEqual(condOnly1.raws, condOnly2.raws, 'unused raws array must reuse shared EMPTY');
+    assert.deepStrictEqual(condOnly1.repeats, [], 'stray repeat marker must not mutate shared EMPTY');
+    assert.deepStrictEqual(condOnly1.raws, [], 'stray raw marker must not mutate shared EMPTY');
+
+    const rawOnly = build(tpl, ssr, MARKER_NEED_RAW);
+    assert.strictEqual(rawOnly.conds, condOnly1.repeats, 'unused conds reuses shared EMPTY');
+    assert.strictEqual(rawOnly.repeats, condOnly1.repeats);
+    assert.deepStrictEqual(rawOnly.raws, [[strayRawStart, strayRawEnd]]);
+
+    const repOnly = build(tpl, ssr, MARKER_NEED_REPEAT);
+    assert.strictEqual(repOnly.conds, condOnly1.repeats);
+    assert.strictEqual(repOnly.raws, condOnly1.raws);
+    assert.deepStrictEqual(repOnly.repeats, [{ start: strayRepStart, items: [strayRepItem], end: strayRepEnd }]);
+  });
+
+  test('scratch-stack traversal is re-entrant safe and unwinds cleanly on throw', () => {
+    const innerTpl = el('ROOT', el('P', el('EM')));
+    const innerEm = el('EM');
+    const innerP = el('P', innerEm);
+    const innerSsr = el('ROOT', innerP);
+
+    const outerTpl = el('ROOT', el('SECTION', el('SPAN')), el('FOOTER'));
+    const outerSpan = el('SPAN');
+    const outerSection = el('SECTION', outerSpan);
+    const outerFooter = el('FOOTER');
+    let innerResult: ReturnType<typeof build> | undefined;
+    // Trigger a nested buildSSRIndex while the outer walk is mid-descent.
+    const origFirstChild = outerSection.firstChild;
+    let reentered = false;
+    Object.defineProperty(outerSection, 'firstChild', {
+      get() {
+        if (!reentered) {
+          reentered = true;
+          innerResult = build(innerTpl, innerSsr, MARKER_NEED_COND);
+        }
+        return origFirstChild;
+      },
+    });
+    const outerSsr = el('ROOT', outerSection, outerFooter);
+
+    const outerResult = build(outerTpl, outerSsr, MARKER_NEED_COND);
+    assert.ok(innerResult, 'nested buildSSRIndex must have run');
+    assert.strictEqual(innerResult.elements[1], innerP);
+    assert.strictEqual(innerResult.elements[2], innerEm);
+    assert.strictEqual(outerResult.elements[1], outerSection);
+    assert.strictEqual(outerResult.elements[2], outerSpan);
+    assert.strictEqual(outerResult.elements[3], outerFooter);
+
+    // An exception mid-walk must unwind the shared stack so subsequent walks stay clean.
+    const badNode = el('SECTION');
+    Object.defineProperty(badNode, 'firstChild', {
+      get() { throw new Error('boom'); },
+    });
+    assert.throws(() => build(outerTpl, el('ROOT', badNode), MARKER_NEED_COND), /boom/);
+
+    const afterThrow = build(innerTpl, innerSsr, MARKER_NEED_COND);
+    assert.strictEqual(afterThrow.elements[1], innerP);
+    assert.strictEqual(afterThrow.elements[2], innerEm);
   });
 });

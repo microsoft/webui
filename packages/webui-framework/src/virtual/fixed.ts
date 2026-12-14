@@ -1332,13 +1332,13 @@ function installVirtualRuntime(): void {
     return res;
   };
 
-  proto.$ur = function (this: VirtualHostElement, binding) {
+  proto.$ur = function (this: VirtualHostElement, binding, full) {
     const st = bindingStates.get(binding);
     if (st !== undefined) {
       if (st) syncData(st);
       return;
     }
-    origUpdateRepeat.call(this, binding);
+    origUpdateRepeat.call(this, binding, full);
   };
 
   proto.$disposeInstance = function (this: VirtualHostElement, root, removeNodes, retain) {
@@ -1350,7 +1350,7 @@ function installVirtualRuntime(): void {
         if (st) disposeState(st);
         else { bindingStates.delete(rep); stack.push(...rep.instances); }
       }
-      for (const c of inst.conds) if (c.instance) stack.push(c.instance);
+      for (const slot of inst.conds) if (slot && 'meta' in slot) stack.push(slot);
     }
     origDisposeInstance.call(this, root, removeNodes, retain);
   };

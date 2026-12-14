@@ -24,10 +24,8 @@ use crate::{ResponseWriter, Result};
 pub fn encode_safe(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
 
-    // Fast path: find the first byte that needs escaping.
-    let first = bytes.iter().position(|&byte| needs_escape(byte));
-
-    let Some(pos) = first else {
+    // Fast path: SWAR 8-byte scan for the first byte that needs escaping.
+    let Some(pos) = find_first_escape(bytes) else {
         return Cow::Borrowed(input);
     };
 
@@ -38,24 +36,83 @@ pub fn encode_safe(input: &str) -> Cow<'_, str> {
     out.push_str(&input[..pos]);
 
     let mut start = pos;
-    for (i, &b) in bytes[pos..].iter().enumerate() {
-        let Some(replacement) = escaped_replacement(b) else {
-            continue;
+    let mut i = pos;
+    while i < bytes.len() {
+        let Some(rel) = find_first_escape(&bytes[i..]) else {
+            break;
         };
-        // Flush the unescaped run before this match.
-        out.push_str(&input[start..pos + i]);
-        out.push_str(replacement);
-        start = pos + i + 1;
+        let index = i + rel;
+        if let Some(replacement) = escaped_replacement(bytes[index]) {
+            if start < index {
+                out.push_str(&input[start..index]);
+            }
+            out.push_str(replacement);
+            start = index + 1;
+        }
+        i = index + 1;
     }
     // Flush any remaining unescaped tail.
-    out.push_str(&input[start..]);
+    if start < input.len() {
+        out.push_str(&input[start..]);
+    }
 
     Cow::Owned(out)
 }
 
-#[inline]
+/// Bitmask covering the 6 HTML-escaped ASCII bytes (`"`, `&`, `'`, `/`, `<`, `>`),
+/// all of which are strictly `< 64`.
+const ESCAPE_MASK: u64 = (1u64 << b'"')
+    | (1u64 << b'&')
+    | (1u64 << b'\'')
+    | (1u64 << b'/')
+    | (1u64 << b'<')
+    | (1u64 << b'>');
+
+#[inline(always)]
 const fn needs_escape(byte: u8) -> bool {
-    matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\'' | b'/')
+    byte < 64 && ((ESCAPE_MASK >> byte) & 1) != 0
+}
+
+#[inline(always)]
+const fn has_zero_byte(x: u64) -> bool {
+    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
+}
+
+#[inline(always)]
+const fn word_has_escape(w: u64) -> bool {
+    // All 6 escaped bytes have `(b & 0xC0) == 0`; if every byte in the 8-byte
+    // word has bit 6 or bit 7 set (ASCII letters, '_', non-ASCII UTF-8), skip immediately.
+    if !has_zero_byte(w & 0xC0C0_C0C0_C0C0_C0C0) {
+        return false;
+    }
+    has_zero_byte(w ^ 0x2626_2626_2626_2626) // '&'
+        | has_zero_byte(w ^ 0x3C3C_3C3C_3C3C_3C3C) // '<'
+        | has_zero_byte(w ^ 0x3E3E_3E3E_3E3E_3E3E) // '>'
+        | has_zero_byte(w ^ 0x2222_2222_2222_2222) // '"'
+        | has_zero_byte(w ^ 0x2727_2727_2727_2727) // '\''
+        | has_zero_byte(w ^ 0x2F2F_2F2F_2F2F_2F2F) // '/'
+}
+
+#[inline]
+fn find_first_escape(bytes: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        if word_has_escape(u64::from_ne_bytes(*chunk)) {
+            for (i, &b) in chunk.iter().enumerate() {
+                if needs_escape(b) {
+                    return Some(offset + i);
+                }
+            }
+        }
+        offset += 8;
+    }
+    for (i, &b) in tail.iter().enumerate() {
+        if needs_escape(b) {
+            return Some(offset + i);
+        }
+    }
+    None
 }
 
 #[inline]
@@ -72,42 +129,66 @@ const fn escaped_replacement(byte: u8) -> Option<&'static str> {
 }
 
 #[inline]
-fn escaped_chunks(input: &str, mut append: impl FnMut(&str)) {
-    let Some(first) = input.as_bytes().iter().position(|&byte| needs_escape(byte)) else {
-        append(input);
-        return;
-    };
+fn escaped_chunks_from(input: &str, first: usize, mut append: impl FnMut(&str)) {
+    let bytes = input.as_bytes();
     if first > 0 {
         append(&input[..first]);
     }
     let mut start = first;
-    for (offset, &byte) in input.as_bytes()[first..].iter().enumerate() {
-        let index = first + offset;
-        if let Some(replacement) = escaped_replacement(byte) {
+    let mut i = first;
+    while i < bytes.len() {
+        let Some(rel) = find_first_escape(&bytes[i..]) else {
+            break;
+        };
+        let index = i + rel;
+        if let Some(replacement) = escaped_replacement(bytes[index]) {
             if start < index {
                 append(&input[start..index]);
             }
             append(replacement);
             start = index + 1;
         }
+        i = index + 1;
     }
     if start < input.len() {
         append(&input[start..]);
     }
 }
 
+#[cold]
+#[inline(never)]
+fn append_escaped_to_string_slow(output: &mut String, input: &str, first: usize) {
+    output.reserve(input.len() + 8);
+    escaped_chunks_from(input, first, |chunk| output.push_str(chunk));
+}
+
+#[cold]
+#[inline(never)]
+fn append_escaped_to_bytes_slow(output: &mut Vec<u8>, input: &str, first: usize) {
+    output.reserve(input.len() + 8);
+    escaped_chunks_from(input, first, |chunk| {
+        output.extend_from_slice(chunk.as_bytes())
+    });
+}
+
 /// Append HTML-escaped text directly to a string using [`crate::encode_safe`]'s entity rules.
 #[doc(hidden)]
 #[inline]
 pub fn append_escaped_to_string(output: &mut String, input: &str) {
-    escaped_chunks(input, |chunk| output.push_str(chunk));
+    match find_first_escape(input.as_bytes()) {
+        None => output.push_str(input),
+        Some(first) => append_escaped_to_string_slow(output, input, first),
+    }
 }
 
 /// Append HTML-escaped text directly to a byte buffer using [`crate::encode_safe`]'s entity rules.
 #[doc(hidden)]
 #[inline]
 pub fn append_escaped_to_bytes(output: &mut Vec<u8>, input: &str) {
-    escaped_chunks(input, |chunk| output.extend_from_slice(chunk.as_bytes()));
+    match find_first_escape(input.as_bytes()) {
+        None => output.extend_from_slice(input.as_bytes()),
+        Some(first) => append_escaped_to_bytes_slow(output, input, first),
+    }
 }
 
 /// Emit a form value without losing carriage returns during HTML parsing.

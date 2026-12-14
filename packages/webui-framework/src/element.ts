@@ -116,11 +116,11 @@ function warnMissingLazyHydrationEntry(tag: string, policy: 1 | 2): void {
  * `$emit`. HTML-only components never reach this class.
  */
 export class WebUIElement extends TemplateElement {
-  private $lazyHydrationMode: LazyHydrationMode | undefined;
+  private $lm: LazyHydrationMode | undefined;
   // Only LIVE dispatches directly. Pending/flushing effects retain their
   // original old values, and disconnect clears LIVE without discarding them.
-  declare private $authoredPhase: number | undefined;
-  declare private $pendingPropertyChanges: Map<string, unknown> | undefined;
+  declare private $ap: number | undefined;
+  declare private $pc: Map<string, unknown> | undefined;
   declare private $preUpgradeProperties: Map<string, unknown> | undefined;
 
   constructor() {
@@ -147,50 +147,50 @@ export class WebUIElement extends TemplateElement {
   }
 
   override $destroy(): void {
-    if (this.$authoredPhase !== undefined) this.$authoredPhase &= ~AUTHORED_LIVE;
+    if (this.$ap !== undefined) this.$ap &= ~AUTHORED_LIVE;
     super.$destroy();
   }
 
   $recordPropertyChange(name: string, oldValue: unknown): void {
-    if (this.$authoredPhase === undefined) return;
-    const changes = this.$pendingPropertyChanges;
-    if ((this.$authoredPhase & AUTHORED_LIVE) && this.$canRunAuthoredEffects()) {
+    if (this.$ap === undefined) return;
+    const changes = this.$pc;
+    if ((this.$ap & AUTHORED_LIVE) && this.$canRunAuthoredEffects()) {
       if (changes?.has(name)) {
         oldValue = changes.get(name);
         changes.delete(name);
       }
       try {
-        this.$invokePropertyChange(name, oldValue);
+        invokePropertyChange(this, name, oldValue);
       } finally {
-        this.$releasePropertyChanges();
+        releasePropertyChanges(this);
       }
     } else {
-      const queued = changes ?? (this.$pendingPropertyChanges = new Map());
+      const queued = changes ?? (this.$pc = new Map());
       if (!queued.has(name)) queued.set(name, oldValue);
     }
   }
 
   protected override $reconcileAuthoredState(): boolean {
-    if (!this.$canRunAuthoredEffects()) return !this.$pendingPropertyChanges;
-    if (this.$authoredPhase === undefined) {
+    if (!this.$canRunAuthoredEffects()) return !this.$pc;
+    if (this.$ap === undefined) {
       const names = getObservableNames(this.constructor as Function);
       for (const name of names) {
         if (typeof (this as Record<string, unknown>)[`${name}Changed`] !== 'function') continue;
-        this.$authoredPhase = AUTHORED_LIVE;
+        this.$ap = AUTHORED_LIVE;
         if (Object.hasOwn(this, `_${name}`)) {
-          (this.$pendingPropertyChanges ??= new Map()).set(name, undefined);
+          (this.$pc ??= new Map()).set(name, undefined);
         }
       }
     }
-    if (this.$authoredPhase === undefined) return true;
-    this.$authoredPhase |= AUTHORED_LIVE;
-    if (this.$authoredPhase & AUTHORED_FLUSHING) return false;
-    if (this.$pendingPropertyChanges) this.$flushAuthoredChanges();
-    return !this.$pendingPropertyChanges;
+    if (this.$ap === undefined) return true;
+    this.$ap |= AUTHORED_LIVE;
+    if (this.$ap & AUTHORED_FLUSHING) return false;
+    if (this.$pc) flushAuthoredChanges(this);
+    return !this.$pc;
   }
 
   override [FLUSH_UPDATES](): void {
-    if (this.$pendingPropertyChanges) {
+    if (this.$pc) {
       this.$notifyHydrated();
       // Keep bindings queued until reconnect can deliver the deferred callbacks.
       if (!this.isConnected) return;
@@ -198,45 +198,9 @@ export class WebUIElement extends TemplateElement {
     super[FLUSH_UPDATES]();
   }
 
-  private $flushAuthoredChanges(): void {
-    const changes = this.$pendingPropertyChanges;
-    if (!changes || !this.$canRunAuthoredEffects()) return;
-    this.$authoredPhase = AUTHORED_LIVE | AUTHORED_FLUSHING;
-    try {
-      for (const [name, oldValue] of changes) {
-        if (!this.$canRunAuthoredEffects()) {
-          this.$authoredPhase &= ~AUTHORED_LIVE;
-          break;
-        }
-        changes.delete(name);
-        this.$invokePropertyChange(name, oldValue);
-      }
-    } finally {
-      this.$authoredPhase &= ~AUTHORED_FLUSHING;
-      this.$releasePropertyChanges();
-    }
-  }
-
-  private $invokePropertyChange(name: string, oldValue: unknown): void {
-    const value = (this as Record<string, unknown>)[name];
-    if (Object.is(oldValue, value)) return;
-    const callback = (this as Record<string, unknown>)[`${name}Changed`];
-    if (typeof callback === 'function') {
-      invokeRenderCallback(this, callback as (old: unknown, next: unknown) => void, oldValue, value);
-    }
-  }
-
-  private $releasePropertyChanges(): void {
-    const phase = this.$authoredPhase;
-    if (phase !== undefined && this.$pendingPropertyChanges?.size === 0 &&
-        !(phase & AUTHORED_FLUSHING)) {
-      this.$pendingPropertyChanges = undefined;
-    }
-  }
-
   protected override $shouldDeferSSRHydration(meta?: TemplateMeta): boolean {
-    this.$lazyHydrationMode = this.$resolveLazyHydrationMode(meta);
-    return this.$lazyHydrationMode !== undefined;
+    this.$lm = resolveLazyHydrationMode(this, meta);
+    return this.$lm !== undefined;
   }
 
   protected override $didDeferSSRHydration(): void {
@@ -247,7 +211,7 @@ export class WebUIElement extends TemplateElement {
       !this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
       this.$primeSSRStateForDeferral();
-      const mode = this.$lazyHydrationMode;
+      const mode = this.$lm;
       if (mode !== undefined) observeLazyHydration(this, mode);
     }
   }
@@ -255,7 +219,7 @@ export class WebUIElement extends TemplateElement {
   protected override $didDeferStreamedSSRHydration(
     state: Record<string, unknown> | undefined,
   ): void {
-    const mode = this.$lazyHydrationMode;
+    const mode = this.$lm;
     if (mode === undefined) {
       super.$didDeferStreamedSSRHydration(state);
       return;
@@ -267,52 +231,24 @@ export class WebUIElement extends TemplateElement {
     state?: Record<string, unknown>,
   ): void {
     if (isStreamedLazyActivation(this)) {
-      this.$lazyHydrationMode = undefined;
+      this.$lm = undefined;
       super.$activateDeferredSSRFromBoundary(state);
       return;
     }
-    const mode = this.$lazyHydrationMode ??
-      this.$resolveLazyHydrationMode(this.$currentTemplateMetadata());
+    const mode = this.$lm ??
+      resolveLazyHydrationMode(this, this.$currentTemplateMetadata());
     if (
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR) &&
       mode !== undefined
     ) {
-      this.$lazyHydrationMode = mode;
+      this.$lm = mode;
       observeStreamedLazyHydration(this, state, mode);
       return;
     }
-    this.$lazyHydrationMode = undefined;
+    this.$lm = undefined;
     super.$activateDeferredSSR(state);
-  }
-
-  /**
-   * Whether this SSR instance should defer to the viewport/interaction
-   * coordinator. Checks compact compiler metadata first, so an ordinary eager
-   * component returns without reading an attribute or touching the optional
-   * coordinator contract.
-   */
-  private $resolveLazyHydrationMode(
-    meta?: TemplateMeta,
-  ): LazyHydrationMode | undefined {
-    const policy = meta?.wp;
-    if (
-      policy !== LAZY_HYDRATION_VIEWPORT
-      && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY
-    ) return undefined;
-    if (
-      policy === LAZY_HYDRATION_CONTENT_VISIBILITY &&
-      this.getAttribute(RENDER_ATTR) === HYDRATE_EAGER
-    ) return undefined;
-    if (this.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER) return undefined;
-    if (!isLazyHydrationCoordinatorInstalled()) {
-      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-        warnMissingLazyHydrationEntry(this.tagName, policy);
-      }
-      return undefined;
-    }
-    return supportsLazyHydration() ? policy : undefined;
   }
 
   [LAZY_HYDRATION_ACTIVATE](
@@ -324,8 +260,8 @@ export class WebUIElement extends TemplateElement {
   }
 
   override disconnectedCallback(): void {
-    if (this.$authoredPhase !== undefined) this.$authoredPhase &= ~AUTHORED_LIVE;
-    if (this.$lazyHydrationMode !== undefined) {
+    if (this.$ap !== undefined) this.$ap &= ~AUTHORED_LIVE;
+    if (this.$lm !== undefined) {
       disconnectLazyHydration(this);
     }
     super.disconnectedCallback();
@@ -366,7 +302,7 @@ export class WebUIElement extends TemplateElement {
     elements: readonly (Node | undefined)[],
   ): void {
     if (meta.eg || (meta as TemplateMeta).re) {
-      this.$wireEvents(instance, meta, elements);
+      wireEvents(this, instance, meta, elements);
     }
     if (meta.rf) wireRefs(this as Record<string, unknown>, instance, meta, elements);
   }
@@ -374,66 +310,133 @@ export class WebUIElement extends TemplateElement {
   protected override $usesDefaultFinalizer(): boolean {
     return this.$finalize === interactiveFinalizer;
   }
-
-  private $wireEvents(
-    instance: TemplateInstance,
-    meta: TemplateBlockMeta,
-    elements: readonly (Node | undefined)[],
-  ): void {
-    const groups = meta.eg;
-    const rootEvents = (meta as TemplateMeta).re;
-    let capacity = rootEvents?.length ?? 0;
-    if (groups) {
-      for (let i = 0; i < groups.length; i++) capacity += groups[i][1].length;
-    }
-    if (capacity > 0) {
-      const listeners = new Array<TemplateEventListener>(capacity);
-      let count = 0;
-      if (groups) {
-        for (let i = 0; i < groups.length; i++) {
-          const [eventName, bindings] = groups[i];
-          for (let j = 0; j < bindings.length; j++) {
-            const [handlerName, args, target] = bindings[j];
-            const el = elements[target];
-            if (el && el.nodeType === 1) {
-              const listener = this.$addEvent(el, eventName, handlerName, args, instance.scope);
-              if (listener) listeners[count++] = listener;
-            }
-          }
-        }
-      }
-      // Only composed inner events reach these host listeners.
-      if (rootEvents) {
-        for (let i = 0; i < rootEvents.length; i++) {
-          const listener = this.$addEvent(this, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]);
-          if (listener) listeners[count++] = listener;
-        }
-      }
-      listeners.length = count;
-      instance.listeners = listeners;
-    }
-  }
-
-  /** Attach a direct listener for an event binding. */
-  private $addEvent(
-    target: EventTarget,
-    eventName: string,
-    handlerName: string,
-    args: CompiledEventArgs,
-    scope?: ScopeFrame,
-  ): BoundTemplateEvent | undefined {
-    const method = (this as Record<string, unknown>)[handlerName];
-    if (typeof method !== 'function') return;
-    const listener: BoundTemplateEvent = {
-      o: this, target, eventName, m: method as EventHandler, a: args, s: scope,
-      handleEvent: handleTemplateEvent,
-    };
-    target.addEventListener(eventName, listener);
-    return listener;
-  }
 }
 
 const interactiveFinalizer = WebUIElement.prototype['$finalize'];
+
+function flushAuthoredChanges(host: WebUIElement): void {
+  const changes = host['$pc'];
+  if (!changes || !host['$canRunAuthoredEffects']()) return;
+  host['$ap'] = AUTHORED_LIVE | AUTHORED_FLUSHING;
+  try {
+    for (const [name, oldValue] of changes) {
+      if (!host['$canRunAuthoredEffects']()) {
+        host['$ap'] &= ~AUTHORED_LIVE;
+        break;
+      }
+      changes.delete(name);
+      invokePropertyChange(host, name, oldValue);
+    }
+  } finally {
+    host['$ap'] &= ~AUTHORED_FLUSHING;
+    releasePropertyChanges(host);
+  }
+}
+
+function invokePropertyChange(host: WebUIElement, name: string, oldValue: unknown): void {
+  const rec = host as unknown as Record<string, unknown>;
+  const value = rec[name];
+  if (Object.is(oldValue, value)) return;
+  const callback = rec[`${name}Changed`];
+  if (typeof callback === 'function') {
+    invokeRenderCallback(host, callback as (old: unknown, next: unknown) => void, oldValue, value);
+  }
+}
+
+function releasePropertyChanges(host: WebUIElement): void {
+  const phase = host['$ap'];
+  if (phase !== undefined && host['$pc']?.size === 0 && !(phase & AUTHORED_FLUSHING)) {
+    host['$pc'] = undefined;
+  }
+}
+
+function resolveLazyHydrationMode(
+  host: WebUIElement,
+  meta?: TemplateMeta,
+): LazyHydrationMode | undefined {
+  const policy = meta?.wp;
+  if (
+    policy !== LAZY_HYDRATION_VIEWPORT
+    && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY
+  ) return undefined;
+  if (
+    policy === LAZY_HYDRATION_CONTENT_VISIBILITY &&
+    host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER
+  ) return undefined;
+  if (host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER) return undefined;
+  if (!isLazyHydrationCoordinatorInstalled()) {
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+      warnMissingLazyHydrationEntry(host.tagName, policy);
+    }
+    return undefined;
+  }
+  return supportsLazyHydration() ? policy : undefined;
+}
+
+function wireEvents(
+  host: WebUIElement,
+  instance: TemplateInstance,
+  meta: TemplateBlockMeta,
+  elements: readonly (Node | undefined)[],
+): void {
+  const groups = meta.eg;
+  const rootEvents = (meta as TemplateMeta).re;
+  let capacity = rootEvents?.length ?? 0;
+  if (groups) {
+    for (let i = 0; i < groups.length; i++) capacity += groups[i][1].length;
+  }
+  if (!capacity) return;
+  const listeners = capacity > 1 ? new Array<TemplateEventListener>(capacity) : undefined;
+  let count = 0;
+  if (groups) {
+    for (let i = 0; i < groups.length; i++) {
+      const [eventName, bindings] = groups[i];
+      for (let j = 0; j < bindings.length; j++) {
+        const [handlerName, args, target] = bindings[j];
+        const el = elements[target];
+        if (el && el.nodeType === 1) {
+          const listener = addEvent(host, el, eventName, handlerName, args, instance.scope);
+          if (listener) {
+            if (listeners) listeners[count++] = listener;
+            else instance.listeners = listener;
+          }
+        }
+      }
+    }
+  }
+  // Only composed inner events reach these host listeners.
+  if (rootEvents) {
+    for (let i = 0; i < rootEvents.length; i++) {
+      const listener = addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]);
+      if (listener) {
+        if (listeners) listeners[count++] = listener;
+        else instance.listeners = listener;
+      }
+    }
+  }
+  if (listeners && count) {
+    listeners.length = count;
+    instance.listeners = count === 1 ? listeners[0] : listeners;
+  }
+}
+
+function addEvent(
+  host: WebUIElement,
+  target: EventTarget,
+  eventName: string,
+  handlerName: string,
+  args: CompiledEventArgs,
+  scope?: ScopeFrame,
+): BoundTemplateEvent | undefined {
+  const method = (host as unknown as Record<string, unknown>)[handlerName];
+  if (typeof method !== 'function') return;
+  const listener: BoundTemplateEvent = {
+    o: host, target, eventName, m: method as EventHandler, a: args, s: scope,
+    handleEvent: handleTemplateEvent,
+  };
+  target.addEventListener(eventName, listener);
+  return listener;
+}
 
 function wireRefs(
   owner: Record<string, unknown>,
@@ -443,18 +446,17 @@ function wireRefs(
 ): void {
   const refs = meta.rf;
   if (!refs) return;
+  // Component roots retain their DOM; only removable views release refs.
+  const removable = !(meta as TemplateMeta).v || !!meta.f;
+  let tracked: (string | Node)[] | undefined;
   for (let i = 0; i < refs.length; i++) {
     const [name, target] = refs[i];
     const node = elements[target];
     if (!node || node.nodeType !== 1) continue;
     owner[name] = node;
-    // Component roots retain their DOM; only removable views release refs.
-    if (!(meta as TemplateMeta).v || meta.f) {
-      (instance.cleanups ??= []).push(removeNodes => {
-        if (removeNodes && owner[name] === node) owner[name] = undefined;
-      });
-    }
+    if (removable) (tracked ??= []).push(name, node);
   }
+  if (tracked) instance.refs = tracked;
 }
 
 function handleTemplateEvent(this: BoundTemplateEvent, event: Event): void {

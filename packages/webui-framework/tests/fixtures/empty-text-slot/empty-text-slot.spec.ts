@@ -161,8 +161,8 @@ for (const mode of ['hydrated', 'client-created'] as const) {
         for (const node of instance.nodes) {
           if (node.nodeType === 8 && !node.parentNode) detachedPositions++;
         }
-        for (const condition of instance.conds) {
-          if (condition.instance) pending.push(condition.instance);
+        for (const slot of instance.conds) {
+          if (slot && 'meta' in slot) pending.push(slot);
         }
         for (const repeat of instance.repeats) pending.push(...repeat.instances);
       }

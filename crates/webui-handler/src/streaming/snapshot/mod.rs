@@ -28,6 +28,7 @@ use self::overlay_view::TapeOverlayView;
 use self::project::{classify_tape_projection, project_tape_to_owned, TapeProjectionPlan};
 use super::session::SessionStateInput;
 use super::state::{overlay_full_state, overlay_full_state_owned, overlay_selected_state};
+use super::state_ref::ChangedStateKeys;
 use super::vm::ContinuationStatePlan;
 use crate::hydration_reads::SnapshotInput;
 use crate::{HandlerError, Result};
@@ -94,11 +95,13 @@ impl SessionState {
                     Ok(())
                 } else {
                     let mut frozen = Value::Object(Map::new());
+                    let mut ignored = ChangedStateKeys::default();
                     overlay_selected_json(
                         &mut frozen,
                         SnapshotInput::Borrowed(value),
                         plan,
                         route_callback,
+                        &mut ignored,
                     )?;
                     *self = Self::Json(frozen);
                     Ok(())
@@ -110,11 +113,13 @@ impl SessionState {
                     Ok(())
                 } else {
                     let mut frozen = Value::Object(Map::new());
+                    let mut ignored = ChangedStateKeys::default();
                     overlay_selected_json(
                         &mut frozen,
                         SnapshotInput::Owned(&mut value),
                         plan,
                         route_callback,
+                        &mut ignored,
                     )?;
                     *self = Self::Json(frozen);
                     Ok(())
@@ -186,21 +191,39 @@ impl SessionState {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn overlay(
         &mut self,
         state: SessionStateInput<'_>,
         plan: &ContinuationStatePlan,
         route_callback: bool,
     ) -> Result<bool> {
+        let mut changed_keys = ChangedStateKeys::default();
+        self.overlay_tracking(state, plan, route_callback, &mut changed_keys)
+    }
+
+    pub(crate) fn overlay_tracking(
+        &mut self,
+        state: SessionStateInput<'_>,
+        plan: &ContinuationStatePlan,
+        route_callback: bool,
+        changed_keys: &mut ChangedStateKeys,
+    ) -> Result<bool> {
         match self {
             #[cfg(feature = "streaming-tape")]
             Self::Tape(tape_state) => {
                 if tape_state.base_is_non_object() {
-                    return self.overlay_non_object_tape(state, plan);
+                    let changed = self.overlay_non_object_tape(state, plan)?;
+                    if changed {
+                        changed_keys.mark_all();
+                    }
+                    return Ok(changed);
                 }
-                tape_state.overlay(state, plan, route_callback)
+                tape_state.overlay_tracking(state, plan, route_callback, changed_keys)
             }
-            Self::Json(frozen) => overlay_into_json(frozen, state, plan, route_callback),
+            Self::Json(frozen) => {
+                overlay_into_json(frozen, state, plan, route_callback, changed_keys)
+            }
         }
     }
 
@@ -253,34 +276,42 @@ fn overlay_into_json(
     state: SessionStateInput<'_>,
     plan: &ContinuationStatePlan,
     route_callback: bool,
+    changed_keys: &mut ChangedStateKeys,
 ) -> Result<bool> {
     match state {
         SessionStateInput::Borrowed(value) => {
             if plan.requires_full_state {
-                Ok(overlay_full_state(frozen, value))
+                Ok(overlay_full_state(frozen, value, changed_keys))
             } else {
-                overlay_selected_json(frozen, SnapshotInput::Borrowed(value), plan, route_callback)
+                overlay_selected_json(
+                    frozen,
+                    SnapshotInput::Borrowed(value),
+                    plan,
+                    route_callback,
+                    changed_keys,
+                )
             }
         }
         SessionStateInput::Owned(mut value) => {
             if plan.requires_full_state {
-                Ok(overlay_full_state_owned(frozen, value))
+                Ok(overlay_full_state_owned(frozen, value, changed_keys))
             } else {
                 overlay_selected_json(
                     frozen,
                     SnapshotInput::Owned(&mut value),
                     plan,
                     route_callback,
+                    changed_keys,
                 )
             }
         }
         #[cfg(feature = "streaming-tape")]
         SessionStateInput::Tape(tape) => {
-            overlay_tape_into_json(frozen, tape.as_tape(), plan, route_callback)
+            overlay_tape_into_json(frozen, tape.as_tape(), plan, route_callback, changed_keys)
         }
         #[cfg(feature = "streaming-tape")]
         SessionStateInput::BorrowedTape(tape) => {
-            overlay_tape_into_json(frozen, tape, plan, route_callback)
+            overlay_tape_into_json(frozen, tape, plan, route_callback, changed_keys)
         }
     }
 }
@@ -290,11 +321,18 @@ fn overlay_selected_json(
     source: SnapshotInput<'_>,
     plan: &ContinuationStatePlan,
     route_callback: bool,
+    changed_keys: &mut ChangedStateKeys,
 ) -> Result<bool> {
     let target = frozen
         .as_object_mut()
         .ok_or_else(non_object_snapshot_error)?;
-    Ok(overlay_selected_state(target, source, plan, route_callback))
+    Ok(overlay_selected_state(
+        target,
+        source,
+        plan,
+        route_callback,
+        changed_keys,
+    ))
 }
 
 /// Zero-allocation borrowed view of [`SessionState`] for a single streaming step.
@@ -334,12 +372,13 @@ fn overlay_tape_into_json(
     tape_view: JsonTape<'_>,
     plan: &ContinuationStatePlan,
     route_callback: bool,
+    changed_keys: &mut ChangedStateKeys,
 ) -> Result<bool> {
     let Some(source) = tape_view.root().as_object() else {
         return Ok(false);
     };
     if plan.requires_full_state {
-        return Ok(overlay_full_tape_into_json(frozen, source));
+        return Ok(overlay_full_tape_into_json(frozen, source, changed_keys));
     }
     let target = frozen
         .as_object_mut()
@@ -354,6 +393,7 @@ fn overlay_tape_into_json(
             .is_some_and(|slot| StateRef::from_json_value(slot).value_equals(incoming));
         if !same {
             target.insert(key.to_string(), incoming.to_value());
+            changed_keys.record(key);
             changed = true;
         }
     }
@@ -376,6 +416,7 @@ fn overlay_tape_into_json(
                 root.snapshot_state_ref(incoming)
             };
             target.insert(root.key.to_string(), projected);
+            changed_keys.record(&root.key);
             changed = true;
         }
     }
@@ -386,10 +427,12 @@ fn overlay_tape_into_json(
 fn overlay_full_tape_into_json(
     frozen: &mut Value,
     source: webui_state::StateObjectRef<'_>,
+    changed_keys: &mut ChangedStateKeys,
 ) -> bool {
     let mut changed = false;
     if !frozen.is_object() {
         *frozen = Value::Object(Map::new());
+        changed_keys.mark_all();
         changed = true;
     }
     let Value::Object(target) = frozen else {
@@ -404,6 +447,7 @@ fn overlay_full_tape_into_json(
             .is_some_and(|slot| StateRef::from_json_value(slot).value_equals(incoming));
         if !same {
             target.insert(key.to_owned(), incoming.to_value());
+            changed_keys.record(key);
             changed = true;
         }
     }

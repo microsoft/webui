@@ -221,6 +221,18 @@ impl<'a> ReadSelection<'a> {
         self.roots.contains_key(key)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    pub(crate) fn root_keys(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.roots.keys().copied()
+    }
+
+    pub(crate) fn retain_roots(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.roots.retain(|&key, _| keep(key));
+    }
+
     pub(crate) fn paths_for(&self, key: &str) -> Result<Option<EventPaths<'a>>> {
         self.roots
             .get(key)
