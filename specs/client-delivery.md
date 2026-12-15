@@ -38,8 +38,10 @@ guides; `DESIGN.md` owns the high-level browser boundaries.
   before the first response.
 - Progressive HTML coordination is a separate opt-in graph. It shares template
   and style data contracts, not route-state framing or navigation cancellation.
-- The delivery package has two task entries: routing and shared resources.
-  Their pure named exports do not install features; private
+- The delivery package has two tasks: routing and shared resources. The
+  `router/preload.js` subpath exports the same intent policy as `router.js`
+  without a static dependency on the navigation engine. Their pure named
+  exports do not install features; private
   implementation-file layout is not the public API.
 
 The framework's side-effect allowlist retains every explicit installer,

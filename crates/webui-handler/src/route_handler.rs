@@ -11,17 +11,15 @@
 use crate::{route_matcher, route_renderer, HandlerError, StateSelection};
 use memchr::memchr2;
 use route_matcher::CompiledRouteIndex;
-use serde::de::{DeserializeSeed, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::Serialize;
-use serde_json::{value::RawValue, Map, Value};
+use serde_json::{Map, Value};
 
 mod event_json;
 mod raw_json;
 use crate::hydration_reads::{self, ReadSelection};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
 use webui_protocol::{
     web_ui_fragment::Fragment, ComponentAssetStylePreload, CssStrategy, StateProjectionMode,
@@ -1611,7 +1609,7 @@ pub(crate) fn build_style_escape_and_ineligible_resources(
     (escape, ineligible.into_boxed_slice())
 }
 
-/// Maximum total string bytes retained for prepared Shadow style tags per protocol.
+/// Maximum total string bytes retained for prepared Shadow markup per protocol.
 const PREPARED_SHADOW_STYLE_LIMIT: usize = 64 * 1024;
 
 /// Static markup for a single unbundled Shadow stylesheet.
@@ -1620,7 +1618,35 @@ pub(crate) struct PreparedShadowStyle {
     pub(crate) style_resource_index: u32,
     pub(crate) inline_source_eligible: bool,
     pub(crate) tag: Box<str>,
-    pub(crate) html: Box<str>,
+    markup: Box<str>,
+    style: std::ops::Range<usize>,
+}
+
+impl PreparedShadowStyle {
+    pub(crate) fn style_html(&self) -> &str {
+        &self.markup[self.style.clone()]
+    }
+
+    pub(crate) fn static_link_body(&self) -> Option<&str> {
+        (self.style.len() != self.markup.len()).then_some(&self.markup)
+    }
+}
+
+// A static Shadow leaf has no bindings, nested hosts or boundary work. Only
+// fold a link for the leaf's own CSS tree; other hooks need runtime checks.
+fn static_link_shell<'a>(protocol: &'a WebUIProtocol, tag: &str) -> Option<(&'a str, &'a str)> {
+    let [open, hook, close] = protocol.fragments.get(tag)?.fragments.as_slice() else {
+        return None;
+    };
+    let (Fragment::Raw(open), Fragment::Signal(hook), Fragment::Raw(close)) = (
+        open.fragment.as_ref()?,
+        hook.fragment.as_ref()?,
+        close.fragment.as_ref()?,
+    ) else {
+        return None;
+    };
+    (crate::structural_signal_value(hook)?.strip_prefix("shadow_styles:")? == tag)
+        .then_some((&open.value, &close.value))
 }
 
 /// Prepare the tag for roots that own their entire unbundled closure.
@@ -1673,7 +1699,16 @@ fn prepare_shadow_styles(
         if estimate > html_budget {
             return Box::default();
         }
-        let mut html = String::with_capacity(estimate);
+        let (open, close) = if strategy == CssStrategy::Link {
+            static_link_shell(protocol, tag)
+                .filter(|(open, close)| open.len() + close.len() <= html_budget - estimate)
+                .unwrap_or_default()
+        } else {
+            ("", "")
+        };
+        let mut html = String::with_capacity(estimate + open.len() + close.len());
+        html.push_str(open);
+        let start = html.len();
         if strategy == CssStrategy::Link {
             crate::append_component_style_link_to_string(&mut html, base, resource, tag);
         } else {
@@ -1683,6 +1718,8 @@ fn prepare_shadow_styles(
             html.push_str(resource);
             html.push_str("</style>");
         }
+        let style = start..html.len();
+        html.push_str(close);
         let Some(remaining) = html_budget.checked_sub(html.len()) else {
             return Box::default();
         };
@@ -1695,7 +1732,8 @@ fn prepare_shadow_styles(
             style_resource_index: resource_index,
             inline_source_eligible,
             tag: Box::from(tag.as_str()),
-            html: html.into_boxed_str(),
+            markup: html.into_boxed_str(),
+            style,
         });
     }
     prepared.sort_unstable_by_key(|style| style.component_index);
@@ -2161,12 +2199,9 @@ fn serialize_partial_response(
     state_json: &str,
     state_selection: &NavigationState<'_>,
 ) -> Result<String, HandlerError> {
-    if let Some(events) = &state_selection.events {
-        return serialize_event_partial(response, state_json, &state_selection.whole, events);
-    }
-    let state = select_raw_state(state_json, &state_selection.whole)?;
+    let state = select_raw_state(state_json, state_selection)?;
     let response = PartialResponseWithState::new(response, state)?;
-    serde_json::to_string(&response).map_err(|error| partial_serialize_error(&error.to_string()))
+    event_json::serialize(response, state_selection.events.as_ref())
 }
 
 fn validate_json(json: &str) -> Result<(), HandlerError> {
@@ -2175,20 +2210,6 @@ fn validate_json(json: &str) -> Result<(), HandlerError> {
 
 fn validate_json_inner(json: &str) -> serde_json::Result<()> {
     raw_json::validate_json(json)
-}
-
-struct ValidJson;
-
-impl<'de> DeserializeSeed<'de> for ValidJson {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value: &RawValue = serde::Deserialize::deserialize(deserializer)?;
-        raw_json::validate_literals(value).map_err(serde::de::Error::custom)
-    }
 }
 
 struct PartialResponseWithState<State> {
@@ -2219,106 +2240,25 @@ impl<State: Serialize> Serialize for PartialResponseWithState<State> {
     }
 }
 
-pub(crate) struct ProjectedRawState<'de> {
-    entries: Vec<(Cow<'de, str>, &'de RawValue)>,
+// Every span has passed the same syntax, depth, Unicode and number checks.
+enum SelectedRawState<'de> {
+    Full(&'de str),
+    Keys(Vec<(Cow<'de, str>, &'de str)>),
 }
 
-pub(crate) enum SelectedRawState<'de> {
-    Full(&'de RawValue),
-    Keys(ProjectedRawState<'de>),
-}
-impl Serialize for SelectedRawState<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        match self {
-            Self::Full(state) => state.serialize(serializer),
-            Self::Keys(state) => state.serialize(serializer),
-        }
-    }
-}
-
-impl Serialize for ProjectedRawState<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
-        for (key, value) in &self.entries {
-            map.serialize_entry(key.as_ref(), value)?;
-        }
-        map.end()
-    }
-}
-
-fn serialize_event_partial(
-    response: Value,
-    state_json: &str,
-    selection: &StateSelection<'_>,
-    events: &ReadSelection<'_>,
-) -> Result<String, HandlerError> {
-    let StateSelection::Keys(whole) = selection else {
-        return Err(unexpected_key_id_selection());
-    };
-    let raw = project_raw_state(state_json, whole.len(), |key| {
-        whole.binary_search(&key).is_ok() || events.contains(key)
-    })?;
-    let response = PartialResponseWithState::new(response, raw)?;
-    event_json::serialize(response, events)
-}
-
-fn project_raw_state<'de>(
+fn select_raw_state<'de>(
     state_json: &'de str,
-    capacity: usize,
-    contains: impl Fn(&str) -> bool,
-) -> Result<ProjectedRawState<'de>, HandlerError> {
-    let is_object = state_json
-        .as_bytes()
-        .iter()
-        .find(|byte| !byte.is_ascii_whitespace())
-        .is_some_and(|byte| *byte == b'{');
-    if !is_object {
-        validate_json(state_json)?;
-        return Ok(ProjectedRawState {
-            entries: Vec::new(),
-        });
-    }
-
-    let mut deserializer = serde_json::Deserializer::from_str(state_json);
-    let mut state = serde::Deserializer::deserialize_map(
-        &mut deserializer,
-        ProjectedRawStateVisitor { capacity, contains },
-    )
-    .and_then(|state| {
-        deserializer.end()?;
-        Ok(state)
-    })
-    .map_err(|error| invalid_state_json(&error.to_string()))?;
-    state.entries.sort_unstable_by(|left, right| {
-        left.0.as_ref().as_bytes().cmp(right.0.as_ref().as_bytes())
-    });
-    Ok(state)
-}
-
-pub(crate) fn select_raw_state<'de>(
-    state_json: &'de str,
-    selection: &StateSelection<'_>,
+    selection: &NavigationState<'_>,
 ) -> Result<SelectedRawState<'de>, HandlerError> {
-    let state_keys = match selection {
+    let state_keys = match &selection.whole {
         StateSelection::Full => {
-            // The reserved inject key carries host HTML, never application
-            // state, so it must not reach the client here either. The
-            // candidate probe keeps the overwhelmingly common case - no
-            // reserved key - on the zero-copy passthrough.
-            if contains_reserved_state_key(state_json) {
-                return strip_reserved_raw_state(state_json).map(SelectedRawState::Keys);
+            if !contains_reserved_state_key(state_json) {
+                validate_json(state_json)?;
+                return Ok(SelectedRawState::Full(state_json.trim_ascii()));
             }
-            return serde_json::from_str::<&RawValue>(state_json)
-                .map(SelectedRawState::Full)
-                .map_err(|error| invalid_state_json(&error.to_string()));
+            None
         }
-        StateSelection::Keys(keys) => keys.as_slice(),
+        StateSelection::Keys(keys) => Some(keys.as_slice()),
         // Key-ID projections are produced only by the streaming continuation,
         // which serializes through `write_selected_state` and never reaches
         // partial navigation's raw-JSON projection.
@@ -2328,10 +2268,33 @@ pub(crate) fn select_raw_state<'de>(
             return Err(unexpected_key_id_selection());
         }
     };
-    project_raw_state(state_json, state_keys.len(), |key| {
-        state_keys.binary_search(&key).is_ok()
+    let mut entries: Vec<(Cow<'de, str>, &'de str)> =
+        Vec::with_capacity(state_keys.map_or(0, |keys| keys.len()));
+    raw_json::visit_object(state_json, |key, raw| {
+        if key == crate::STATE_INJECT_KEY {
+            return;
+        }
+        if let Some(keys) = state_keys {
+            if keys.binary_search(&key.as_ref()).is_err()
+                && !selection
+                    .events
+                    .as_ref()
+                    .is_some_and(|events| events.contains(&key))
+            {
+                return;
+            }
+            if let Some((_, value)) = entries.iter_mut().find(|(name, _)| *name == key) {
+                *value = raw;
+                return;
+            }
+        }
+        entries.push((key, raw));
     })
-    .map(SelectedRawState::Keys)
+    .map_err(|error| invalid_state_json(&error.to_string()))?;
+    if state_keys.is_some() {
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    }
+    Ok(SelectedRawState::Keys(entries))
 }
 
 /// Detect literal or Unicode-escaped spellings of the top-level reserved key.
@@ -2438,131 +2401,6 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
-    }
-}
-
-/// Re-emit a raw state object with the reserved inject key removed.
-fn strip_reserved_raw_state(state_json: &str) -> Result<ProjectedRawState<'_>, HandlerError> {
-    let mut deserializer = serde_json::Deserializer::from_str(state_json);
-    let projected = ReservedFilteredRawStateSeed
-        .deserialize(&mut deserializer)
-        .map_err(|error| invalid_state_json(&error.to_string()))?;
-    deserializer
-        .end()
-        .map_err(|error| invalid_state_json(&error.to_string()))?;
-    Ok(projected)
-}
-
-struct ReservedFilteredRawStateSeed;
-
-impl<'de> DeserializeSeed<'de> for ReservedFilteredRawStateSeed {
-    type Value = ProjectedRawState<'de>;
-
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_map(ReservedFilteredRawStateVisitor)
-    }
-}
-
-struct ReservedFilteredRawStateVisitor;
-
-impl<'de> Visitor<'de> for ReservedFilteredRawStateVisitor {
-    type Value = ProjectedRawState<'de>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut entries: Vec<(Cow<'de, str>, &'de RawValue)> = Vec::new();
-        while let Some(key) = map.next_key_seed(BorrowedString)? {
-            if key.as_ref() == crate::STATE_INJECT_KEY {
-                map.next_value_seed(ValidJson)?;
-                continue;
-            }
-            let value: &'de RawValue = map.next_value()?;
-            validate_json_inner(value.get()).map_err(serde::de::Error::custom)?;
-            entries.push((key, value));
-        }
-        Ok(ProjectedRawState { entries })
-    }
-}
-
-struct ProjectedRawStateVisitor<F> {
-    capacity: usize,
-    contains: F,
-}
-
-impl<'de, F: Fn(&str) -> bool> Visitor<'de> for ProjectedRawStateVisitor<F> {
-    type Value = ProjectedRawState<'de>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut entries: Vec<(Cow<'de, str>, &'de RawValue)> = Vec::with_capacity(self.capacity);
-        while let Some(key) = map.next_key_seed(BorrowedString)? {
-            if key.as_ref() == crate::STATE_INJECT_KEY || !(self.contains)(&key) {
-                map.next_value_seed(ValidJson)?;
-                continue;
-            }
-
-            let value: &'de RawValue = map.next_value()?;
-            validate_json_inner(value.get()).map_err(serde::de::Error::custom)?;
-            if let Some(entry) = entries
-                .iter_mut()
-                .find(|(existing, _)| existing.as_ref() == key.as_ref())
-            {
-                *entry = (key, value);
-            } else {
-                entries.push((key, value));
-            }
-        }
-        Ok(ProjectedRawState { entries })
-    }
-}
-
-struct BorrowedString;
-
-impl<'de> DeserializeSeed<'de> for BorrowedString {
-    type Value = Cow<'de, str>;
-
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_str(BorrowedStringVisitor)
-    }
-}
-
-struct BorrowedStringVisitor;
-
-impl<'de> Visitor<'de> for BorrowedStringVisitor {
-    type Value = Cow<'de, str>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a string")
-    }
-
-    fn visit_borrowed_str<E>(self, value: &'de str) -> std::result::Result<Self::Value, E> {
-        Ok(Cow::Borrowed(value))
-    }
-
-    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
-        Ok(Cow::Owned(value.to_owned()))
-    }
-
-    fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
-        Ok(Cow::Owned(value))
     }
 }
 
@@ -5049,6 +4887,40 @@ mod tests {
             .unwrap();
         let parsed: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(parsed["state"], serde_json::json!({"value": 2}));
+    }
+
+    #[test]
+    fn partial_state_borrows_values_and_validates_the_entire_document() {
+        let prepared = prepared_partial_protocol(&["b", "a"]);
+        let full = prepared_full_state_partial_protocol();
+        let json = r#"  { "b": 0, "unused":[{},null], "a": "},\"[", "\u0062": { "n": 1e2 } } "#;
+        let result = prepared
+            .render_partial_json(json, "index.html", "/", "")
+            .unwrap();
+        assert!(
+            result.contains(r#""state":{"a":"},\"[","b":{ "n": 1e2 }}"#),
+            "{result}"
+        );
+
+        for input in [
+            r#"{"a":0,}"#,
+            r#"{"a":1} null"#,
+            r#"{"a":1,"\uD800":0}"#,
+            r#"{"a":1,"unused":[0,]}"#,
+            r#"{"a":1,"unused":{"b":"\u+041"}}"#,
+            r#"{"a":1,"unused":[1e999]}"#,
+            r#"{"$webui":false,"a":01}"#,
+        ] {
+            for protocol in [&prepared, &full] {
+                assert!(
+                    matches!(
+                        protocol.render_partial_json(input, "index.html", "/", ""),
+                        Err(HandlerError::InvalidState(_))
+                    ),
+                    "{input}"
+                );
+            }
+        }
     }
 
     #[test]

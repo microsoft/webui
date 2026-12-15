@@ -10,6 +10,7 @@ npm install @microsoft/webui-delivery
 | Entry | Use |
 | --- | --- |
 | `router.js` | Server-authoritative navigation and optional route policies |
+| `router/preload.js` | Prepare link intent before dynamically importing `router.js` |
 | `resources.js` | Shared JSON/NDJSON transport and resource registration |
 
 Lazy `<if lazy>` regions do not use this package: the build emits their
@@ -51,8 +52,10 @@ With WebUI Light DOM and `--css link`, navigation waits for the destination's
 document stylesheets; revisits reuse loaded sheets without a host workaround.
 Application component modules load on demand. Calling `start()` again while
 active is an error; use `destroy()` before restarting. Do not mutate loader maps
-after startup. For pre-hydration intent loading, call a preload policy's
-`prepare()` before activation and pass the same policy to `start()`.
+after startup. For pre-hydration intent loading, statically import `routePreload`
+from `@microsoft/webui-delivery/router/preload.js` so the router can stay in a
+separate chunk. Call the policy's `prepare()` before activation and pass it to
+`start()` after `import('@microsoft/webui-delivery/router.js')`.
 
 `navigationCache({ maxBytes })` defaults to a 4 MiB estimated decoded-data
 budget in addition to its entry limit. This is not exact heap usage. It covers

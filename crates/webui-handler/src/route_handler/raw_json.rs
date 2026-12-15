@@ -1,40 +1,86 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use memchr::{memchr, memchr2, memchr2_iter};
-use serde_json::value::RawValue;
+use memchr::{memchr, memchr2};
+use std::borrow::Cow;
 
 const MAX_JSON_DEPTH: usize = 128;
 
-/// Single-pass, zero-allocation, iterative RFC 8259 JSON validator.
-///
-/// Enforces finite `f64` number limits, strict UTF-16 surrogate pairs, no
-/// unescaped control characters, and a 128-level container nesting cap matching
-/// `serde_json`'s default recursion limit.
 pub(super) fn validate_json(json: &str) -> serde_json::Result<()> {
     let bytes = json.as_bytes();
-    let mut stack = ContainerStack::new();
+    let end = scan_value(json, skip_ws(bytes, 0), 0)?;
+    finish(bytes, end)
+}
+
+// Validate every member, including discarded values, as we find its bounds.
+// Do not ask serde to walk a second time just to borrow the original spelling.
+pub(super) fn visit_object<'a>(
+    json: &'a str,
+    mut visit: impl FnMut(Cow<'a, str>, &'a str),
+) -> serde_json::Result<()> {
+    let bytes = json.as_bytes();
     let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return validate_json(json);
+    }
+    i = skip_ws(bytes, i + 1);
+    if bytes.get(i) == Some(&b'}') {
+        return finish(bytes, i + 1);
+    }
+    loop {
+        let (after_key, start) = scan_object_key_colon(json, i)?;
+        let name = &json[i + 1..after_key - 1];
+        let key = if name.contains('\\') {
+            Cow::Owned(serde_json::from_str(&json[i..after_key])?)
+        } else {
+            Cow::Borrowed(name)
+        };
+        let end = scan_value(json, start, 1)?;
+        visit(key, &json[start..end]);
+        i = skip_ws(bytes, end);
+        match bytes.get(i) {
+            Some(b',') => i = skip_ws(bytes, i + 1),
+            Some(b'}') => return finish(bytes, i + 1),
+            _ => return Err(invalid_value()),
+        }
+    }
+}
+
+fn finish(bytes: &[u8], end: usize) -> serde_json::Result<()> {
+    if skip_ws(bytes, end) != bytes.len() {
+        return Err(invalid_value());
+    }
+    Ok(())
+}
+
+fn scan_value(json: &str, mut i: usize, outer_depth: usize) -> serde_json::Result<usize> {
+    let bytes = json.as_bytes();
+    let mut stack = ContainerStack {
+        bits: [0; 2],
+        depth: outer_depth,
+    };
 
     loop {
         match bytes.get(i) {
             Some(&b'"') => i = scan_string(json, i)?,
             Some(&b'{') => {
+                stack.push(true)?;
                 i = skip_ws(bytes, i + 1);
                 if bytes.get(i) == Some(&b'}') {
+                    stack.pop();
                     i += 1;
                 } else {
-                    stack.push(true)?;
-                    i = scan_object_key_colon(json, i)?;
+                    i = scan_object_key_colon(json, i)?.1;
                     continue;
                 }
             }
             Some(&b'[') => {
+                stack.push(false)?;
                 i = skip_ws(bytes, i + 1);
                 if bytes.get(i) == Some(&b']') {
+                    stack.pop();
                     i += 1;
                 } else {
-                    stack.push(false)?;
                     continue;
                 }
             }
@@ -46,19 +92,15 @@ pub(super) fn validate_json(json: &str) -> serde_json::Result<()> {
         }
 
         loop {
-            i = skip_ws(bytes, i);
-            let Some(is_obj) = stack.top() else {
-                return if i == bytes.len() {
-                    Ok(())
-                } else {
-                    Err(invalid_value())
-                };
+            let Some(is_obj) = stack.top(outer_depth) else {
+                return Ok(i);
             };
+            i = skip_ws(bytes, i);
             match bytes.get(i) {
                 Some(&b',') => {
                     i = skip_ws(bytes, i + 1);
                     if is_obj {
-                        i = scan_object_key_colon(json, i)?;
+                        i = scan_object_key_colon(json, i)?.1;
                     }
                     break;
                 }
@@ -83,14 +125,6 @@ struct ContainerStack {
 
 impl ContainerStack {
     #[inline]
-    const fn new() -> Self {
-        Self {
-            bits: [0; 2],
-            depth: 0,
-        }
-    }
-
-    #[inline]
     fn push(&mut self, is_object: bool) -> serde_json::Result<()> {
         if self.depth >= MAX_JSON_DEPTH {
             return Err(recursion_limit_exceeded());
@@ -107,7 +141,10 @@ impl ContainerStack {
     }
 
     #[inline]
-    fn top(&self) -> Option<bool> {
+    fn top(&self, outer_depth: usize) -> Option<bool> {
+        if self.depth == outer_depth {
+            return None;
+        }
         let idx = self.depth.checked_sub(1)?;
         Some((self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0)
     }
@@ -130,16 +167,17 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 }
 
 #[inline]
-fn scan_object_key_colon(json: &str, start: usize) -> serde_json::Result<usize> {
+fn scan_object_key_colon(json: &str, start: usize) -> serde_json::Result<(usize, usize)> {
     let bytes = json.as_bytes();
     if bytes.get(start) != Some(&b'"') {
         return Err(invalid_value());
     }
-    let after_key = skip_ws(bytes, scan_string(json, start)?);
-    if bytes.get(after_key) != Some(&b':') {
+    let after_key = scan_string(json, start)?;
+    let colon = skip_ws(bytes, after_key);
+    if bytes.get(colon) != Some(&b':') {
         return Err(invalid_value());
     }
-    Ok(skip_ws(bytes, after_key + 1))
+    Ok((after_key, skip_ws(bytes, colon + 1)))
 }
 
 /// Byte lookup table marking bytes that terminate a plain JSON string span
@@ -257,117 +295,6 @@ fn recursion_limit_exceeded() -> serde_json::Error {
     serde::de::Error::custom("JSON nesting depth exceeded")
 }
 
-pub(super) fn validate_literals(value: &RawValue) -> serde_json::Result<()> {
-    let json = value.get();
-    let bytes = json.as_bytes();
-    validate_unicode(json)?;
-    if !needs_number_check(bytes) {
-        return Ok(());
-    }
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        match bytes[cursor] {
-            b'"' => cursor = string_end(bytes, cursor)?,
-            b'-' | b'0'..=b'9' => {
-                let start = cursor;
-                let mut exponent = false;
-                while cursor < bytes.len()
-                    && matches!(
-                        bytes[cursor],
-                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
-                    )
-                {
-                    exponent |= matches!(bytes[cursor], b'e' | b'E');
-                    cursor += 1;
-                }
-                // RawValue already proved the grammar. Without an exponent,
-                // fewer than 309 bytes cannot exceed the finite f64 range.
-                if exponent || cursor - start >= 309 {
-                    serde_json::from_str::<f64>(&json[start..cursor])?;
-                }
-            }
-            _ => cursor += 1,
-        }
-    }
-    Ok(())
-}
-
-fn needs_number_check(bytes: &[u8]) -> bool {
-    // Without a complete aligned 64-digit block, every digit run is at
-    // most 126 digits. Even a two-digit exponent then remains safely finite.
-    if bytes
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .any(|chunk| chunk.iter().all(u8::is_ascii_digit))
-    {
-        return true;
-    }
-    // Reduce exponent candidates in one pass rather than restarting a
-    // search at every 'e' in ordinary string contents. The non-short-circuiting
-    // reduction lets the compiler vectorize this conservative preflight.
-    // String contents may trigger the full check but cannot bypass it.
-    let candidates = bytes.windows(2).fold(0u8, |found, pair| {
-        found
-            | u8::from(
-                matches!(pair[0], b'e' | b'E') & matches!(pair[1], b'0'..=b'9' | b'+' | b'-'),
-            )
-    });
-    candidates != 0 && has_large_exponent(bytes)
-}
-
-fn has_large_exponent(bytes: &[u8]) -> bool {
-    // Unicode escapes such as \u1E00 are not large exponents. Retain the
-    // precise check on this less common path, without scanning every ordinary
-    // 'e' on the overwhelmingly common no-candidate path.
-    for position in memchr2_iter(b'e', b'E', bytes) {
-        if position == 0 || !bytes[position - 1].is_ascii_digit() {
-            continue;
-        }
-        let mut start = position + 1;
-        if bytes
-            .get(start)
-            .is_some_and(|byte| matches!(byte, b'-' | b'+'))
-        {
-            start += 1;
-        }
-        if bytes
-            .get(start..start + 3)
-            .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn validate_unicode(json: &str) -> serde_json::Result<()> {
-    let bytes = json.as_bytes();
-    let mut cursor = 0;
-    while let Some(offset) = memchr(b'\\', &bytes[cursor..]) {
-        cursor += offset;
-        if bytes[cursor + 1] != b'u' {
-            cursor += 2;
-            continue;
-        }
-        let unit = unicode_unit(json, cursor + 2)?;
-        cursor += 6;
-        match unit {
-            0xD800..=0xDBFF => {
-                if bytes.get(cursor..cursor + 2) != Some(b"\\u")
-                    || !matches!(unicode_unit(json, cursor + 2)?, 0xDC00..=0xDFFF)
-                {
-                    return Err(invalid_unicode());
-                }
-                cursor += 6;
-            }
-            0xDC00..=0xDFFF => return Err(invalid_unicode()),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 #[inline]
 fn hex_nibble(byte: u8) -> Option<u16> {
     match byte {
@@ -455,7 +382,7 @@ fn string_end(bytes: &[u8], start: usize) -> serde_json::Result<usize> {
     ))
 }
 
-// Delimit one value inside an already validated RawValue. The grammar has
+// Delimit one value inside an already validated JSON span. The grammar has
 // established matching delimiters, so even a discarded nested object only
 // needs a depth counter, not a fresh serde deserializer or nesting stack.
 pub(super) fn take_validated<'a>(input: &mut &'a str) -> serde_json::Result<&'a str> {
@@ -518,8 +445,9 @@ pub(super) fn validated_key<'a>(
 }
 
 #[cold]
+#[inline(never)]
 fn invalid_value() -> serde_json::Error {
-    serde::de::Error::custom("unexpected token in validated JSON value")
+    serde::de::Error::custom("unexpected token in JSON value")
 }
 
 #[cold]
@@ -531,6 +459,22 @@ fn invalid_unicode() -> serde_json::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_scan_borrows_exact_spans_and_counts_the_root_in_the_depth_limit(
+    ) -> serde_json::Result<()> {
+        let input = r#" { "label" : [ "a,b", {"n":-0.0e+5} ] , "\u0061" : true } "#;
+        let mut fields = Vec::new();
+        visit_object(input, |name, value| fields.push((name, value)))?;
+        assert!(matches!(fields[0].0, Cow::Borrowed("label")));
+        assert_eq!(fields[0].1, r#"[ "a,b", {"n":-0.0e+5} ]"#);
+        assert_eq!(fields[1], (Cow::Borrowed("a"), "true"));
+        for depth in [127, 128] {
+            let json = format!(r#"{{"key":{}0{}}}"#, "[".repeat(depth), "]".repeat(depth));
+            assert_eq!(visit_object(&json, |_, _| {}).is_ok(), depth == 127);
+        }
+        Ok(())
+    }
 
     #[test]
     fn validated_string_byte_count_matches_serde_for_plain_and_escaped_unicode(

@@ -55,6 +55,13 @@ const entries = {
   progressiveWithStyles: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; startStreaming({ styles: streamingStyles });`,
   dpuFallback: `import { installDpuFallback } from '@microsoft/webui-framework/dpu-fallback.js'; installDpuFallback();`,
   jsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; new WebUIRouter().start();`,
+  interactionRouter: `
+    import { routePreload } from '@microsoft/webui-delivery/router/preload.js';
+    const preload = routePreload({ onIntent: async () => {
+      const { WebUIRouter, navigationCache } = await import('@microsoft/webui-delivery/router.js');
+      new WebUIRouter().start({ cache: navigationCache(), preload });
+    } });
+    preload.prepare();`,
   ndjsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson() });`,
   fullRouter: `import { WebUIRouter, navigationCache, routeActions, routePreload, routeBoundaries, viewTransitions, routeDiagnostics } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson(), cache: navigationCache(), actions: routeActions(), preload: routePreload(), boundaries: routeBoundaries, transitions: viewTransitions, diagnostics: routeDiagnostics });`,
   resources: `export { fetchComponentTemplates, readJsonPartial } from '@microsoft/webui-delivery/resources.js';`,
@@ -297,6 +304,17 @@ test('JSON-only routing excludes streaming and unselected policies from all emit
     'diagnostics.js',
   ]);
   assert.ok(json.totalBytes < full.totalBytes * 0.9, 'lean routing should exclude at least 10% of the full dependency graph');
+});
+
+test('preparing intent before hydration keeps navigation out of the initial graph', async () => {
+  const app = await bundle('interactionRouter');
+  excludes(app.initialInputs, [
+    'router-core.js', 'route-element.js', 'chain.js', 'cache.js', 'actions.js',
+    'route-links.js', 'view-transitions.js', 'ndjson-reader.js',
+  ]);
+  assert.ok([...app.initialInputs].some(input => input.endsWith('/prepared-preload.js')));
+  assert.ok([...app.inputs].some(input => input.endsWith('/router-core.js')));
+  assert.ok(app.initialGzip < 6_000, `intent startup: ${app.initialGzip} bytes gzip`);
 });
 
 test('NDJSON routing adds only the partial reader, not unrelated router policies', async () => {
@@ -657,6 +675,7 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   // Delivery entrypoints
   '@microsoft/webui-delivery/resources.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 7 },
   '@microsoft/webui-delivery/router.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
+  '@microsoft/webui-delivery/router/preload.js': { maxWaterfallDepth: 4, maxChainDepth: 5, maxModules: 7 },
 };
 
 async function measureStaticEsmImportGraph(specifier: string): Promise<EsmImportGraphMetrics> {

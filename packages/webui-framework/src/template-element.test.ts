@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES, REQUEST_UPDATE } from './render-scheduler.js';
+import { FLUSH_UPDATES, RENDER_PENDING, REQUEST_UPDATE } from './render-scheduler.js';
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import type { TemplateBlockMeta, TemplateMeta } from './template.js';
@@ -1277,6 +1277,11 @@ describe('TemplateElement.connectedCallback — streamed-host (data-ws) deferral
       assert.equal(warned, false, 'a marked streamed host must never warn about in-flight metadata');
       assert.equal((el as unknown as { $deferredSSR: boolean }).$deferredSSR, true);
       assert.equal((el as unknown as { $ready: boolean }).$ready, true);
+      assert.equal(el.$hydratedFromSSR, true);
+      assert.equal(el['$hydrated'], false);
+      for (const key of ['$root', '$templateState', '$dirtyPaths', '$mountPhase', RENDER_PENDING]) {
+        assert.equal(Object.hasOwn(el, key), false, `dormant host allocated ${String(key)}`);
+      }
       // The marker stays until the boundary activates the instance.
       assert.equal((el as unknown as { hasAttribute(n: string): boolean }).hasAttribute('data-ws'), true);
     } finally {

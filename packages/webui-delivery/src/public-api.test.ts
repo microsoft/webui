@@ -8,10 +8,10 @@ import { test } from 'node:test';
 import type { RouterConfig } from '@microsoft/webui-delivery/router.js';
 import type { PartialTransport } from '@microsoft/webui-delivery/resources.js';
 
-test('delivery has two task entrypoints and no compatibility facade', () => {
+test('delivery exposes two tasks, a split router preload entry and no compatibility facade', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(manifest.name, '@microsoft/webui-delivery');
-  assert.deepEqual(Object.keys(manifest.exports).sort(), ['./resources.js', './router.js']);
+  assert.deepEqual(Object.keys(manifest.exports).sort(), ['./resources.js', './router.js', './router/preload.js']);
   for (const entry of [
     '@microsoft/webui-delivery', '@microsoft/webui-delivery/core.js',
     '@microsoft/webui-delivery/preload.js', '@microsoft/webui-delivery/lazy-ndjson.js',
@@ -25,7 +25,10 @@ test('importing public delivery APIs does not construct or start a router', asyn
   let listeners = 0;
   t.mock.method(window, 'addEventListener', () => { listeners++; });
   t.mock.method(document, 'addEventListener', () => { listeners++; });
+  const intent = await import('@microsoft/webui-delivery/router/preload.js');
+  assert.deepEqual(Object.keys(intent), ['routePreload']);
   const api = await import('@microsoft/webui-delivery/router.js');
+  assert.equal(intent.routePreload, api.routePreload);
   assert.equal(typeof api.WebUIRouter, 'function');
   assert.equal(typeof api.parseQuery, 'function');
   assert.equal(Reflect.has(api, 'Router'), false);

@@ -541,16 +541,16 @@ const HYDRATION_NOTIFIED = 2;
  * reachable runtime.
  */
 export class TemplateElement extends HTMLElement {
-  private $root: TemplateInstance | null = null;
+  declare private $root: TemplateInstance | null;
   private $meta?: TemplateMeta;
   declare private $rf: Set<TemplateBlockMeta> | undefined;
-  private $ready = false;
-  private $hydrated = false;
+  declare private $ready: boolean;
+  declare private $hydrated: boolean;
   declare private $dm: boolean | undefined;
   declare private $rs: boolean | undefined;
   /** Retained across teardown so reconnect is never mistaken for fresh SSR. */
-  private $mountPhase = 0;
-  private $deferredSSR = false;
+  declare private $mountPhase: number | undefined;
+  declare private $deferredSSR: boolean;
   declare private $ad: boolean | undefined;
   declare private $ssr: boolean | undefined;
   /** Opt-in class-level form-preservation marker (set on `WebUIFormElement`). */
@@ -559,12 +559,12 @@ export class TemplateElement extends HTMLElement {
    *  absent on the client. Only these instances need the per-binding
    *  scope-known walk; authored components never set this. */
   declare private $us: boolean | undefined;
-  private $templateState: Record<string, unknown> | null = null;
+  declare private $templateState: Record<string, unknown> | undefined;
   declare private $pr: Set<string> | undefined;
   declare private $ds: Record<string, unknown> | undefined;
   declare private $dw: Set<string> | undefined;
-  private $dirtyPaths: string | Set<string> | null = null;
-  [RENDER_PENDING] = 0;
+  declare private $dirtyPaths: string | Set<string> | null | undefined;
+  declare [RENDER_PENDING]?: number;
   /** 1-based slot in `pendingDestroy` while disconnected teardown is queued (`0` = none). */
   declare private $dq: number | undefined;
   /** Observable paths written while connected but before hydration finished
@@ -588,6 +588,14 @@ export class TemplateElement extends HTMLElement {
     | null
     | undefined;
 
+  // Preserve the initial lifecycle values without allocating an own slot on
+  // each dormant host. Only primitive defaults are inherited.
+  static {
+    const host = this.prototype;
+    host.$root = null;
+    host.$ready = host.$hydrated = host.$deferredSSR = false;
+  }
+
   /**
    * Whether this instance's initial mount hydrated existing server-rendered DOM.
    *
@@ -602,7 +610,7 @@ export class TemplateElement extends HTMLElement {
    * mount to avoid double-fetching immediately after SSR hydration.
    */
   get $hydratedFromSSR(): boolean {
-    return !!this.$ssr;
+    return this.$ssr || this.$deferredSSR;
   }
 
   /** Internal single-key state hook used by compiled parent-to-child bindings. */
@@ -641,7 +649,7 @@ export class TemplateElement extends HTMLElement {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       if (!this.$deferredSSR) {
         if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
-        this.$ssr = this.$deferredSSR = this.$ready = true;
+        this.$deferredSSR = this.$ready = true;
       }
       const meta = templateMeta(this);
       if (!meta) {
@@ -700,7 +708,7 @@ export class TemplateElement extends HTMLElement {
   // ── Lifecycle ─────────────────────────────────────────────────
 
   connectedCallback(): void {
-    this.$dq = 0;
+    this.$dq &&= 0;
     if (this.$deferredSSR || (this.$hydrated && this.$root)) {
       restoreConnection(this);
       return;
@@ -726,7 +734,7 @@ export class TemplateElement extends HTMLElement {
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
-      this.$ssr = this.$deferredSSR = this.$ready = true;
+      this.$deferredSSR = this.$ready = true;
       if (resumeStreamingRoot?.(this)) return;
       this.$didDeferSSRHydration();
       return;
@@ -818,6 +826,7 @@ export class TemplateElement extends HTMLElement {
     if (!this.$root) {
       detachDeferredAncestor(this, true);
       drainDeferredDescendants(this);
+      if (this.$deferredSSR) this.$ssr = true;
       this.$deferredSSR = false;
       this.$deferredWrites = undefined;
       return;
@@ -2069,13 +2078,19 @@ function activateDeferredSSRWithState(
   if (!meta) return;
   host['$deferredSSR'] = host['$ready'] = false;
   host['$guardUnknownState'] = true;
-  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) host['$pw'] = undefined;
-  const wasActivating = host['$ad'];
-  host['$ad'] = true;
-  try {
+  // The boundary handoff has already been captured. Only the development
+  // repeat-mismatch diagnostic needs to know we're inside a deferred mount.
+  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+    host['$pw'] = undefined;
+    const wasActivating = host['$ad'];
+    host['$ad'] = true;
+    try {
+      host['$mount'](meta, true, state, hasBoundaryState);
+    } finally {
+      host['$ad'] = wasActivating;
+    }
+  } else {
     host['$mount'](meta, true, state, hasBoundaryState);
-  } finally {
-    host['$ad'] = wasActivating;
   }
 }
 
@@ -2093,7 +2108,7 @@ function mountTemplate(
     ? host.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit)
     : null);
   const resetClientShadow = host['$rs'];
-  host['$rs'] = false;
+  host['$rs'] &&= false;
   const remountStructuralTemplate = reconnecting && !!(meta.c?.length || meta.r?.length);
 
   let root: ShadowRoot | HTMLElement = host;

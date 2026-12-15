@@ -1425,6 +1425,9 @@ The default is JSON-only. Configure selected policies once in `start()`:
 `router.js`. Preload requires a configured cache. There is no singleton or
 second constructor configuration. Do not mutate configuration while running;
 destroy before restarting.
+For interaction-deferred routing, statically import `routePreload` from
+`@microsoft/webui-delivery/router/preload.js`, call `prepare()` on the policy,
+and pass that same policy to `start()` after dynamically importing `router.js`.
 See [selecting router capabilities](/build/routing#selecting-router-capabilities)
 for the import/configuration pairs.
 Navigation caching defaults to a 4 MiB estimated decoded-data budget.

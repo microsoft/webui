@@ -18,6 +18,12 @@
         "default": "./dist/router.js"
       }
     },
+    "./router/preload.js": {
+      "import": {
+        "types": "./dist/router-preload.d.ts",
+        "default": "./dist/router-preload.js"
+      }
+    },
     "./resources.js": {
       "import": {
         "types": "./dist/resources-entry.d.ts",

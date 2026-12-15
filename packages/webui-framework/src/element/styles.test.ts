@@ -28,6 +28,7 @@ import {
 } from './inline-styles.js';
 import { installModuleStylesRuntime, setCssModuleLoaderForTests } from './module-styles.js';
 import { setLinkGuardHook } from './link-styles.js';
+import { targetStates } from './style-common.js';
 
 installLinkStylesRuntime();
 installInlineStylesRuntime();
@@ -192,6 +193,25 @@ function styles(closures: Record<string, string[]>): ComponentStyles {
 }
 
 describe('component style resources', () => {
+  test('a claimed single-resource Shadow root stays compact until another closure needs it', () => {
+    const document = fakeDocument();
+    const root = fakeShadow(document);
+    const parent = root as unknown as FakeParent;
+    const host = new FakeElement() as unknown as HTMLElement;
+    const marker = new FakeElement('style');
+    marker.setAttribute('data-webui-resource', 'first');
+    parent.appendChild(marker);
+    registerComponentStyles(styles({ first: ['first'], next: ['first', 'second'] }), document);
+    installMountedComponentStyles('first', root, host, 0);
+    installMountedComponentStyles('first', root, host, 0);
+    assert.equal(targetStates.get(root), 'first');
+    installComponentStyles('next', root);
+    installMountedComponentStyles('first', root, host, 0);
+    assert.equal(typeof targetStates.get(root), 'object');
+    assert.equal(parent.firstElementChild, marker);
+    assert.deepEqual(parent.children.map(el => el.getAttribute('data-webui-resource')), ['first', 'second']);
+  });
+
   test('lazy installation appends missing resources after eager shared rules and completes synchronously', () => {
     const document = fakeDocument();
     const host = new FakeElement() as unknown as HTMLElement;
