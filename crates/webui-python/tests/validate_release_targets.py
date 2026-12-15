@@ -212,7 +212,7 @@ def _validate_component_governance_isolation(pipeline: str) -> None:
 def _validate_azure_release_jobs() -> None:
     pipeline = _read(AZURE_PIPELINE_SOURCE)
     _validate_component_governance_isolation(pipeline)
-    linux = _job_block(pipeline, "BuildLinuxAssets", "BuildLinuxDesktop")
+    linux = _job_block(pipeline, "BuildLinuxAssets", "BuildMacOSAssets")
     macos = _job_block(pipeline, "BuildMacOSAssets", "BuildWindowsAssets")
     windows = _job_block(pipeline, "BuildWindowsAssets", "AssembleRelease")
     portable = _read(Path(".ado/build-linux-portable.sh"))

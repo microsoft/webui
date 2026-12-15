@@ -54,11 +54,6 @@ pub enum CliError {
         path: String,
     },
 
-    /// The desktop sidecar backend could not be launched.
-    DesktopBinaryNotFound {
-        /// The binary name or path that failed to launch.
-        binary: String,
-    },
     /// The WebUI Press sidecar could not be launched.
     PressBinaryNotFound {
         /// The binary name or path that failed to launch.
@@ -80,9 +75,6 @@ impl fmt::Display for CliError {
                 write!(f, "Invalid --allowed-host value: {host}")
             }
             CliError::EntryReadFailed { path } => write!(f, "Failed to read entry file: {path}"),
-            CliError::DesktopBinaryNotFound { binary } => {
-                write!(f, "Desktop sidecar backend not found: {binary}")
-            }
             CliError::PressBinaryNotFound { binary } => {
                 write!(f, "Press sidecar backend not found: {binary}")
             }
@@ -111,9 +103,6 @@ impl CliError {
             CliError::EntryReadFailed { .. } => {
                 "Use --entry <file> to specify a different entry file"
             }
-            CliError::DesktopBinaryNotFound { .. } => {
-                "Run npm install @microsoft/webui-desktop (with optional dependencies), or set WEBUI_DESKTOP_BINARY to a matching webui-desktop executable"
-            }
             CliError::PressBinaryNotFound { .. } => {
                 "Run npm install @microsoft/webui-press (with optional dependencies), or set WEBUI_PRESS_BINARY_PATH to a matching webui-press executable"
             }
@@ -130,7 +119,6 @@ impl CliError {
             | CliError::StateFileNotFound { .. }
             | CliError::ServeDirNotFound { .. }
             | CliError::EntryReadFailed { .. }
-            | CliError::DesktopBinaryNotFound { .. }
             | CliError::PressBinaryNotFound { .. } => 66,
             // A required service (the port) is unavailable → EX_UNAVAILABLE.
             CliError::PortInUse { .. } => 69,

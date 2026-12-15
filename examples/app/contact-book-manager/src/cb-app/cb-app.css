@@ -9,21 +9,10 @@
   min-height: 100vh;
 }
 
-.app-shell[data-mode="desktop"] {
-  height: 100vh;
-  height: 100dvh;
-  min-height: 0;
-  overflow: hidden;
-}
-
 .layout {
   display: flex;
   flex: 1;
   min-height: 0;
-}
-
-.app-shell[data-mode="desktop"] .layout {
-  overflow: hidden;
 }
 
 .content {

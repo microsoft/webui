@@ -16,7 +16,6 @@
 //! - `publish/toolchains/` - native CLI/checker archives and SHA-256 sidecars
 //! - `publish/go/`      - source-only Go module proxy for offline release testing
 
-use crate::desktop_deployment;
 use crate::node_addons::{self, Addons};
 use crate::release_version::ReleaseVersion;
 use crate::util::{build_command, run_command, run_command_quiet};
@@ -39,7 +38,6 @@ struct PlatformEntry {
     triple: &'static str,
     npm_package: &'static str,
     press_npm_package: &'static str,
-    desktop_npm_package: &'static str,
     nuget_rid: &'static str,
     ffi_lib: &'static str,
     node_addon: &'static str,
@@ -55,7 +53,6 @@ const PLATFORMS: &[PlatformEntry] = &[
         triple: "x86_64-unknown-linux-gnu",
         npm_package: "webui-linux-x64",
         press_npm_package: "webui-press-linux-x64",
-        desktop_npm_package: "webui-desktop-linux-x64",
         nuget_rid: "linux-x64",
         ffi_lib: "libwebui_ffi.so",
         node_addon: "libwebui_node.so",
@@ -67,7 +64,6 @@ const PLATFORMS: &[PlatformEntry] = &[
         triple: "aarch64-unknown-linux-gnu",
         npm_package: "webui-linux-arm64",
         press_npm_package: "webui-press-linux-arm64",
-        desktop_npm_package: "webui-desktop-linux-arm64",
         nuget_rid: "linux-arm64",
         ffi_lib: "libwebui_ffi.so",
         node_addon: "libwebui_node.so",
@@ -79,7 +75,6 @@ const PLATFORMS: &[PlatformEntry] = &[
         triple: "x86_64-pc-windows-msvc",
         npm_package: "webui-win32-x64",
         press_npm_package: "webui-press-win32-x64",
-        desktop_npm_package: "webui-desktop-win32-x64",
         nuget_rid: "win-x64",
         ffi_lib: "webui_ffi.dll",
         node_addon: "webui_node.dll",
@@ -91,7 +86,6 @@ const PLATFORMS: &[PlatformEntry] = &[
         triple: "aarch64-pc-windows-msvc",
         npm_package: "webui-win32-arm64",
         press_npm_package: "webui-press-win32-arm64",
-        desktop_npm_package: "webui-desktop-win32-arm64",
         nuget_rid: "win-arm64",
         ffi_lib: "webui_ffi.dll",
         node_addon: "webui_node.dll",
@@ -103,7 +97,6 @@ const PLATFORMS: &[PlatformEntry] = &[
         triple: "x86_64-apple-darwin",
         npm_package: "webui-darwin-x64",
         press_npm_package: "webui-press-darwin-x64",
-        desktop_npm_package: "webui-desktop-darwin-x64",
         nuget_rid: "osx-x64",
         ffi_lib: "libwebui_ffi.dylib",
         node_addon: "libwebui_node.dylib",
@@ -115,7 +108,6 @@ const PLATFORMS: &[PlatformEntry] = &[
         triple: "aarch64-apple-darwin",
         npm_package: "webui-darwin-arm64",
         press_npm_package: "webui-press-darwin-arm64",
-        desktop_npm_package: "webui-desktop-darwin-arm64",
         nuget_rid: "osx-arm64",
         ffi_lib: "libwebui_ffi.dylib",
         node_addon: "libwebui_node.dylib",
@@ -216,7 +208,6 @@ struct StageOptions {
 enum BuildMode {
     Full,
     NativeOnly,
-    PortableOnly,
     PythonOnly,
 }
 
@@ -227,10 +218,6 @@ impl BuildMode {
 
     fn includes_python(self) -> bool {
         matches!(self, Self::Full | Self::PythonOnly)
-    }
-
-    fn includes_desktop(self) -> bool {
-        matches!(self, Self::Full | Self::NativeOnly)
     }
 }
 
@@ -244,20 +231,17 @@ struct BuildOptions {
 
 // ── Public entry point ──────────────────────────────────────────────────
 
-/// Build and stage native release artifacts for one target triple.
-///
-/// Usage: `cargo xtask publish-build --target <triple> [--profile release|debug] [--output <dir>]`
 /// Build and stage one target's release artifacts.
 ///
-/// Usage: `cargo xtask publish-build --target <triple> [--profile release|debug] [--output <dir>] [--native-only|--python-only|--portable-only]`
+/// Usage: `cargo xtask publish-build --target <triple> [--profile release|debug] [--output <dir>] [--native-only|--python-only]`
 ///
 /// Produces the native binaries (CLI, FFI library, Node addon) *and* the
 /// `microsoft-webui` wheel for that target, so one command covers a release
 /// leg. The two mode flags exist for a single reason: Linux wheels must be
 /// linked against an old glibc inside a `manylinux` container, while the native
-/// binaries build on the host. Those legs run `--native-only` on the host and
-/// `--python-only` in the container; every other target uses one full run.
-/// Linux can use `--portable-only` to omit the separately built desktop sidecar.
+/// binaries build inside the portable Linux container. Those legs run
+/// `--native-only` and `--python-only` separately; every other target uses one
+/// full run.
 pub fn run_build(args: &[String]) -> ExitCode {
     let root = match std::env::current_dir() {
         Ok(path) => path,
@@ -820,7 +804,6 @@ fn parse_build_options(args: &[String]) -> Result<BuildOptions, String> {
             }
             "--native-only" => mode = set_build_mode(mode, BuildMode::NativeOnly)?,
             "--python-only" => mode = set_build_mode(mode, BuildMode::PythonOnly)?,
-            "--portable-only" => mode = set_build_mode(mode, BuildMode::PortableOnly)?,
             argument => return Err(format!("unknown publish-build argument: {argument}")),
         }
         i += 1;
@@ -828,10 +811,6 @@ fn parse_build_options(args: &[String]) -> Result<BuildOptions, String> {
 
     let target_triple =
         target_triple.ok_or_else(|| "publish-build requires one --target".to_string())?;
-
-    if mode == BuildMode::PortableOnly && !target_triple.ends_with("-linux-gnu") {
-        return Err("--portable-only requires a Linux target".to_string());
-    }
 
     Ok(BuildOptions {
         target_triple,
@@ -843,20 +822,13 @@ fn parse_build_options(args: &[String]) -> Result<BuildOptions, String> {
 
 fn set_build_mode(current: BuildMode, requested: BuildMode) -> Result<BuildMode, String> {
     if current != BuildMode::Full && current != requested {
-        return Err(
-            "cannot combine --native-only and --python-only or --portable-only".to_string(),
-        );
+        return Err("cannot combine --native-only and --python-only".to_string());
     }
-
     Ok(requested)
 }
 
 fn build_native_target(root: &Path, options: &BuildOptions) -> Result<Addons, String> {
-    let args = native_build_args(
-        &options.target_triple,
-        &options.profile,
-        options.mode.includes_desktop(),
-    )?;
+    let args = native_build_args(&options.target_triple, &options.profile)?;
     run_command("cargo", &args, Some(root))?;
     node_addons::build_for(
         root,
@@ -878,24 +850,14 @@ fn stage_build_artifacts(
     let build_dir = node_addons::target_directory(root)?
         .join(platform.triple)
         .join(&options.profile);
-    if !stage_platform_artifacts(
-        root,
-        platform,
-        &build_dir,
-        addons,
-        options.mode.includes_desktop(),
-    ) {
+    if !stage_platform(root, platform, &build_dir, addons) {
         return Err("failed to stage native artifacts".to_string());
     }
     Ok(())
 }
 
-fn native_build_args<'a>(
-    triple: &'a str,
-    profile: &str,
-    include_desktop: bool,
-) -> Result<Vec<&'a str>, String> {
-    let mut args = Vec::with_capacity(19);
+fn native_build_args<'a>(triple: &'a str, profile: &str) -> Result<Vec<&'a str>, String> {
+    let mut args = Vec::with_capacity(11);
     args.push("build");
     match profile {
         "release" => args.push("--release"),
@@ -911,14 +873,6 @@ fn native_build_args<'a>(
         "-p",
         "microsoft-webui-press",
     ]);
-    if include_desktop {
-        args.extend_from_slice(&[
-            "-p",
-            "microsoft-webui-desktop",
-            "--features",
-            "microsoft-webui-desktop/cli",
-        ]);
-    }
     Ok(args)
 }
 
@@ -961,12 +915,6 @@ fn export_target(
                     .join(platform.press_npm_package),
             ),
             (
-                root.join("packages").join(platform.desktop_npm_package),
-                safe_output_root
-                    .join("packages")
-                    .join(platform.desktop_npm_package),
-            ),
-            (
                 root.join("dotnet")
                     .join("runtimes")
                     .join(platform.nuget_rid),
@@ -976,11 +924,6 @@ fn export_target(
                     .join(platform.nuget_rid),
             ),
         ] {
-            if !mode.includes_desktop()
-                && source == root.join("packages").join(platform.desktop_npm_package)
-            {
-                continue;
-            }
             clean_directory(&destination)?;
             copy_directory_contents(&source, &destination)?;
         }
@@ -1242,16 +1185,6 @@ fn stage_platform(
     build_dir: &Path,
     addons: &Addons,
 ) -> bool {
-    stage_platform_artifacts(root, platform, build_dir, addons, true)
-}
-
-fn stage_platform_artifacts(
-    root: &Path,
-    platform: &PlatformEntry,
-    build_dir: &Path,
-    addons: &Addons,
-    include_desktop: bool,
-) -> bool {
     let mut ok = true;
 
     if let Err(error) = sdk::stage(root, platform, build_dir)
@@ -1293,32 +1226,6 @@ fn stage_platform_artifacts(
         dest_name: press_binary,
         label: "npm press cli",
     });
-
-    let desktop_binary = desktop_cli_binary(platform);
-    let desktop_dir = root
-        .join("packages")
-        .join(platform.desktop_npm_package)
-        .join("bin");
-    if include_desktop {
-        ok &= stage_file(&CopySpec {
-            src: &build_dir.join(desktop_binary),
-            dest_dir: &desktop_dir,
-            dest_name: desktop_binary,
-            label: "npm desktop cli",
-        });
-    }
-    if include_desktop && platform.cli_binary.ends_with(".exe") {
-        for name in
-            std::iter::once(desktop_deployment::BOOTSTRAP_DLL).chain(desktop_deployment::NOTICES)
-        {
-            ok &= stage_file(&CopySpec {
-                src: &build_dir.join(name),
-                dest_dir: &desktop_dir,
-                dest_name: name,
-                label: "npm desktop runtime",
-            });
-        }
-    }
 
     // npm: independent handler and compiler addons, in the same platform package.
     for (source, destination) in [
@@ -1362,14 +1269,6 @@ fn press_cli_binary(platform: &PlatformEntry) -> &'static str {
     }
 }
 
-fn desktop_cli_binary(platform: &PlatformEntry) -> &'static str {
-    if platform.cli_binary.ends_with(".exe") {
-        "webui-desktop.exe"
-    } else {
-        "webui-desktop"
-    }
-}
-
 // ── Phase 2: npm packaging ──────────────────────────────────────────────
 
 /// Run `pnpm pack` in each `packages/*` directory and move tarballs to `publish/npm/`.
@@ -1378,12 +1277,7 @@ fn pack_npm_tarballs(root: &Path) -> Result<(), String> {
     let npm_out = root.join("publish").join("npm");
 
     // Build packages that have build scripts first
-    for pkg_name in &[
-        "webui",
-        "webui-framework",
-        "webui-delivery",
-        "webui-desktop",
-    ] {
+    for pkg_name in &["webui", "webui-framework", "webui-delivery"] {
         let pkg_dir = packages_dir.join(pkg_name);
         if !pkg_dir.join("package.json").exists() {
             continue;
@@ -1633,10 +1527,7 @@ fn pack_rust_crates(root: &Path) -> Result<(), String> {
     args.push("--allow-dirty");
 
     crate::native_assets::stage(root)?;
-    crate::desktop_assets::stage_built_assets(root)?;
-    crate::desktop_assets::with_packaged_assets(root, || {
-        run_command_quiet("cargo", &args, None).map_err(|e| format!("cargo package failed: {e}"))
-    })?;
+    run_command_quiet("cargo", &args, None).map_err(|e| format!("cargo package failed: {e}"))?;
 
     for crate_name in &publishable {
         eprintln!(
@@ -2080,21 +1971,9 @@ fn validate_release_artifact_counts(root: &Path, version: &str) -> Result<(), St
         .python_version();
     validate_artifact_count(
         count_files_with_extension(&publish.join("npm"), "tgz"),
-        23,
+        16,
         "npm packages",
     )?;
-    for platform in PLATFORMS {
-        let tarball = publish.join("npm").join(format!(
-            "microsoft-{}-{version}.tgz",
-            platform.desktop_npm_package
-        ));
-        if !tarball.is_file() {
-            return Err(format!(
-                "missing desktop npm artifact {}",
-                tarball.display()
-            ));
-        }
-    }
     validate_rust_release_artifacts(root, version)?;
     validate_artifact_count(
         count_files_with_extension(&publish.join("nuget"), "nupkg"),
@@ -2339,13 +2218,8 @@ mod tests {
                 platform.cli_binary,
                 platform.node_addon,
                 press_cli_binary(platform),
-                desktop_cli_binary(platform),
                 "webui_ffi.dll.lib",
-                desktop_deployment::BOOTSTRAP_DLL,
-            ]
-            .into_iter()
-            .chain(desktop_deployment::NOTICES)
-            {
+            ] {
                 fs::write(build.join(name), format!("{}:{name}", platform.triple))?;
             }
             assert!(stage_platform(root.path(), platform, &build, &addons));
@@ -2423,15 +2297,13 @@ mod tests {
                 ])
             );
             for profile in ["debug", "release"] {
-                for desktop in [false, true] {
-                    let args = native_build_args(platform.triple, profile, desktop)?;
-                    assert!(!args
-                        .windows(2)
-                        .any(|pair| pair == ["-p", "microsoft-webui-node"]));
-                    // Node variants are built by their own invocations, never
-                    // unified into the multi-package native build.
-                    assert!(!args.iter().any(|arg| arg.contains("node-build")));
-                }
+                let args = native_build_args(platform.triple, profile)?;
+                assert!(!args
+                    .windows(2)
+                    .any(|pair| pair == ["-p", "microsoft-webui-node"]));
+                // Node variants are built by their own invocations, never
+                // unified into the multi-package native build.
+                assert!(!args.iter().any(|arg| arg.contains("node-build")));
             }
         }
         Ok(())
@@ -2453,7 +2325,6 @@ mod tests {
             platform.node_addon,
             platform.cli_binary,
             press_cli_binary(platform),
-            desktop_cli_binary(platform),
         ] {
             fs::write(build.join(name), "host artifact").expect("host artifact");
         }
@@ -2744,124 +2615,32 @@ mod tests {
 
     #[test]
     fn native_build_args_map_debug_to_cargo_dev_profile() {
-        let args = native_build_args("x86_64-unknown-linux-gnu", "debug", true)
+        let args = native_build_args("x86_64-unknown-linux-gnu", "debug")
             .expect("debug profile should be supported");
 
         assert_eq!(args[0], "build");
         assert!(!args.contains(&"--profile"));
         assert!(!args.contains(&"--release"));
-        assert!(args
+        let packages: Vec<_> = args
             .windows(2)
-            .any(|pair| pair == ["-p", "microsoft-webui-desktop"]));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair == ["--features", "microsoft-webui-desktop/cli"]));
+            .filter_map(|pair| (pair[0] == "-p").then_some(pair[1]))
+            .collect();
+        assert_eq!(
+            packages,
+            [
+                "microsoft-webui-cli",
+                "microsoft-webui-ffi",
+                "microsoft-webui-press",
+            ]
+        );
     }
 
     #[test]
     fn native_build_args_map_release_to_release_flag() {
-        let args = native_build_args("x86_64-unknown-linux-gnu", "release", true)
+        let args = native_build_args("x86_64-unknown-linux-gnu", "release")
             .expect("release profile should be supported");
 
         assert!(args.contains(&"--release"));
-    }
-
-    #[test]
-    fn portable_builds_exclude_desktop_and_python() {
-        for platform in PLATFORMS
-            .iter()
-            .filter(|p| p.triple.ends_with("-linux-gnu"))
-        {
-            let options = parse_build(&["--target", platform.triple, "--portable-only"])
-                .expect("portable build should parse");
-            assert!(options.mode.includes_native());
-            assert!(!options.mode.includes_python());
-            assert!(!options.mode.includes_desktop());
-            let args = native_build_args(platform.triple, "release", false)
-                .expect("portable arguments should build");
-            let packages: Vec<_> = args
-                .windows(2)
-                .filter_map(|pair| (pair[0] == "-p").then_some(pair[1]))
-                .collect();
-            assert_eq!(
-                packages,
-                [
-                    "microsoft-webui-cli",
-                    "microsoft-webui-ffi",
-                    "microsoft-webui-press",
-                ]
-            );
-            assert!(!args.contains(&"--features"));
-            assert!(parse_build(&[
-                "--target",
-                platform.triple,
-                "--portable-only",
-                "--python-only"
-            ])
-            .is_err());
-        }
-        for target in ["x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
-            assert!(parse_build(&["--target", target, "--portable-only"]).is_err());
-        }
-    }
-
-    #[test]
-    fn portable_staging_and_export_need_no_desktop_binary() {
-        for platform in PLATFORMS
-            .iter()
-            .filter(|p| p.triple.ends_with("-linux-gnu"))
-        {
-            let root = tempfile::TempDir::new().expect("workspace should be created");
-            let output = tempfile::TempDir::new().expect("export root should be created");
-            let build = root
-                .path()
-                .join("target")
-                .join(platform.triple)
-                .join("release");
-            fs::create_dir_all(&build).expect("build directory");
-            sdk::tests::fixture(root.path(), platform);
-            for name in [
-                platform.cli_binary,
-                platform.ffi_lib,
-                platform.node_addon,
-                "webui-press",
-            ] {
-                fs::write(build.join(name), "portable").expect("portable fixture");
-            }
-            let options = parse_build(&["--target", platform.triple, "--portable-only"])
-                .expect("portable build should parse");
-            let addons = resolve_addons(&root.path().join("target"), platform, "release");
-            fs::create_dir_all(addons.builder.parent().expect("compiler directory"))
-                .expect("compiler directory");
-            fs::write(&addons.builder, "compiler").expect("compiler fixture");
-            stage_build_artifacts(root.path(), &options, &addons).expect("portable staging");
-            export_target(root.path(), output.path(), platform.triple, options.mode)
-                .expect("portable export");
-            let packages = output.path().join("packages");
-            assert!(packages
-                .join(platform.npm_package)
-                .join("bin/webui")
-                .is_file());
-            assert!(packages
-                .join(platform.npm_package)
-                .join("webui.node")
-                .is_file());
-            assert!(packages
-                .join(platform.npm_package)
-                .join("webui-build.node")
-                .is_file());
-            assert!(packages
-                .join(platform.press_npm_package)
-                .join("bin/webui-press")
-                .is_file());
-            assert!(output
-                .path()
-                .join("dotnet/runtimes")
-                .join(platform.nuget_rid)
-                .join("native/libwebui_ffi.so")
-                .is_file());
-            assert!(!packages.join(platform.desktop_npm_package).exists());
-        }
     }
 
     #[test]
@@ -2870,7 +2649,6 @@ mod tests {
             triple: "aarch64-apple-darwin",
             npm_package: "webui-darwin-arm64",
             press_npm_package: "webui-press-darwin-arm64",
-            desktop_npm_package: "webui-desktop-darwin-arm64",
             nuget_rid: "osx-arm64",
             ffi_lib: "libwebui_ffi.dylib",
             node_addon: "libwebui_node.dylib",
@@ -2880,7 +2658,6 @@ mod tests {
         };
         assert_eq!(native_binary_name(&p), "webui-darwin-arm64");
         assert_eq!(press_cli_binary(&p), "webui-press");
-        assert_eq!(desktop_cli_binary(&p), "webui-desktop");
     }
 
     #[test]
@@ -2889,7 +2666,6 @@ mod tests {
             triple: "x86_64-pc-windows-msvc",
             npm_package: "webui-win32-x64",
             press_npm_package: "webui-press-win32-x64",
-            desktop_npm_package: "webui-desktop-win32-x64",
             nuget_rid: "win-x64",
             ffi_lib: "webui_ffi.dll",
             node_addon: "webui_node.dll",
@@ -2899,51 +2675,6 @@ mod tests {
         };
         assert_eq!(native_binary_name(&p), "webui-win32-x64.exe");
         assert_eq!(press_cli_binary(&p), "webui-press.exe");
-        assert_eq!(desktop_cli_binary(&p), "webui-desktop.exe");
-    }
-
-    #[test]
-    fn stages_windows_desktop_binary_with_bootstrap_and_notices() {
-        let root = tempfile::tempdir().expect("staging workspace");
-        let build_dir = root.path().join("build");
-        fs::create_dir_all(&build_dir).expect("build directory");
-        let platform = PLATFORMS
-            .iter()
-            .find(|platform| platform.triple == "aarch64-pc-windows-msvc")
-            .expect("Windows ARM64 target");
-        sdk::tests::fixture(root.path(), platform);
-        fs::write(build_dir.join("webui_ffi.dll.lib"), "import").expect("import library");
-        for name in [
-            platform.ffi_lib,
-            platform.node_addon,
-            platform.cli_binary,
-            press_cli_binary(platform),
-            desktop_cli_binary(platform),
-            desktop_deployment::BOOTSTRAP_DLL,
-        ]
-        .into_iter()
-        .chain(desktop_deployment::NOTICES)
-        {
-            fs::write(build_dir.join(name), name).expect("build artifact");
-        }
-        let addons = Addons {
-            runtime: build_dir.join(platform.node_addon),
-            builder: root.path().join("node-build").join(platform.node_addon),
-        };
-        fs::create_dir_all(addons.builder.parent().expect("compiler directory"))
-            .expect("compiler directory");
-        fs::write(&addons.builder, "compiler").expect("compiler fixture");
-        assert!(stage_platform(root.path(), platform, &build_dir, &addons));
-        let staged = root.path().join("packages/webui-desktop-win32-arm64/bin");
-        for name in std::iter::once(desktop_cli_binary(platform))
-            .chain(std::iter::once(desktop_deployment::BOOTSTRAP_DLL))
-            .chain(desktop_deployment::NOTICES)
-        {
-            assert_eq!(
-                fs::read_to_string(staged.join(name)).expect("staged desktop artifact"),
-                name
-            );
-        }
     }
 
     #[test]
@@ -3108,7 +2839,7 @@ mod tests {
         let root = tempfile::TempDir::new().expect("root should be created");
         let publish = root.path().join("publish");
         for (directory, extension, count) in [
-            ("npm", "tgz", 17),
+            ("npm", "tgz", 16),
             ("nuget", "nupkg", 8),
             ("nuget", "snupkg", 2),
             ("standalone", "bin", 20),
@@ -3121,7 +2852,6 @@ mod tests {
             }
         }
         write_crate_release_fixtures(root.path(), "3.1.2-hotfix.4");
-        write_desktop_npm_fixtures(&publish.join("npm"), "3.1.2-hotfix.4");
         write_python_release_fixtures(&publish.join("python"), "3.1.2.post4");
         write_binding_release_fixtures(root.path(), "3.1.2-hotfix.4");
 
@@ -3285,8 +3015,7 @@ mod tests {
             fs::create_dir_all(root.path().join("publish").join(directory))
                 .expect("publish directory should be created");
         }
-        write_numbered_files(root.path().join("publish/npm"), 17, "tgz");
-        write_desktop_npm_fixtures(&root.path().join("publish/npm"), "3.1.2");
+        write_numbered_files(root.path().join("publish/npm"), 16, "tgz");
         write_crate_release_fixtures(root.path(), "3.1.2");
         write_numbered_files(root.path().join("publish/nuget"), 8, "nupkg");
         write_numbered_files(root.path().join("publish/nuget"), 2, "snupkg");
@@ -3321,8 +3050,7 @@ mod tests {
             fs::create_dir_all(root.path().join("publish").join(directory))
                 .expect("publish directory should be created");
         }
-        write_numbered_files(root.path().join("publish/npm"), 16, "tgz");
-        write_desktop_npm_fixtures(&root.path().join("publish/npm"), "1.2.3");
+        write_numbered_files(root.path().join("publish/npm"), 15, "tgz");
         write_crate_release_fixtures(root.path(), "1.2.3");
         write_numbered_files(root.path().join("publish/nuget"), 8, "nupkg");
         write_numbered_files(root.path().join("publish/nuget"), 2, "snupkg");
@@ -3331,28 +3059,7 @@ mod tests {
         let error = validate_release_artifact_counts(root.path(), "1.2.3")
             .expect_err("missing npm package should fail validation");
 
-        assert!(error.contains("expected 23 npm packages, found 22"));
-    }
-
-    #[test]
-    fn validate_release_artifact_counts_rejects_missing_desktop_target() {
-        let root = tempfile::TempDir::new().expect("root should be created");
-        let npm = root.path().join("publish/npm");
-        fs::create_dir_all(&npm).expect("npm directory");
-        write_numbered_files(npm.clone(), 18, "tgz");
-        for platform in &PLATFORMS[1..] {
-            fs::write(
-                npm.join(format!(
-                    "microsoft-{}-1.2.3.tgz",
-                    platform.desktop_npm_package
-                )),
-                "desktop",
-            )
-            .expect("desktop fixture");
-        }
-        let error = validate_release_artifact_counts(root.path(), "1.2.3")
-            .expect_err("missing target must fail even when npm count matches");
-        assert!(error.contains("webui-desktop-linux-x64"), "{error}");
+        assert!(error.contains("expected 16 npm packages, found 15"));
     }
 
     #[test]
@@ -3392,19 +3099,6 @@ mod tests {
         for name in discover_publishable_crates(root).expect("publishable crate inventory") {
             fs::write(output.join(format!("{name}-{version}.crate")), "crate")
                 .expect("crate artifact fixture");
-        }
-    }
-
-    fn write_desktop_npm_fixtures(directory: &Path, version: &str) {
-        for platform in PLATFORMS {
-            fs::write(
-                directory.join(format!(
-                    "microsoft-{}-{version}.tgz",
-                    platform.desktop_npm_package
-                )),
-                "desktop",
-            )
-            .expect("desktop fixture");
         }
     }
 
@@ -3490,8 +3184,6 @@ mod tests {
             .expect("package directory should be created");
         fs::create_dir_all(root.path().join("packages/webui-press-linux-x64/bin"))
             .expect("press package directory should be created");
-        fs::create_dir_all(root.path().join("packages/webui-desktop-linux-x64/bin"))
-            .expect("desktop package directory should be created");
         fs::create_dir_all(root.path().join("dotnet/runtimes/linux-x64/native"))
             .expect("runtime directory should be created");
         fs::write(root.path().join("publish/native/webui-linux-x64"), "cli")
@@ -3507,12 +3199,6 @@ mod tests {
             "press",
         )
         .expect("press package fixture should be written");
-        fs::write(
-            root.path()
-                .join("packages/webui-desktop-linux-x64/bin/webui-desktop"),
-            "desktop",
-        )
-        .expect("desktop package fixture should be written");
         fs::write(
             root.path()
                 .join("dotnet/runtimes/linux-x64/native/libwebui_ffi.so"),
@@ -3543,10 +3229,6 @@ mod tests {
         assert!(output
             .path()
             .join("packages/webui-press-linux-x64/bin/webui-press")
-            .is_file());
-        assert!(output
-            .path()
-            .join("packages/webui-desktop-linux-x64/bin/webui-desktop")
             .is_file());
         assert!(output
             .path()

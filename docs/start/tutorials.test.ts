@@ -126,11 +126,10 @@ test('package-manager command tabs render and switch across the documentation', 
     ['start/add-interactivity', 2],
     ['start/todo-app', 2],
     ['learn/how-it-works', 1],
-    ['build/desktop', 2],
     ['build/hydration', 0],
     ['build/routing', 1],
     ['build/integrations/node', 1],
-    ['reference/cli', 3],
+    ['reference/cli', 2],
     ['reference/webui-press', 1],
   ] as const;
   for (const [pathname, count] of pages) {

@@ -81,33 +81,6 @@ jobs:
       - name: Test AOT JS SSR strict byte parity
         run: cargo test --locked -p microsoft-webui --test js_ssr_differential_parity
 
-      - name: Test Linux multi-arch APT pinning
-        run: python3 scripts/pin-linux-multiarch.test.py -v
-
-      - name: Check packaged desktop dependencies
-        run: |
-          python3 - <<'PY'
-          import subprocess
-          forbidden = {
-              "microsoft-webui", "microsoft-webui-parser",
-              "microsoft-webui-discovery", "tokio", "rayon", "clap",
-          }
-          native = {"gtk4", "webkit6", "objc2", "webview2-com", "windows"}
-          for package, excluded in [
-              ("contact-book-desktop", forbidden),
-              ("microsoft-webui-desktop", forbidden | native),
-          ]:
-              tree = subprocess.check_output([
-                  "cargo", "tree", "-p", package,
-                  "--no-default-features", "--edges", "normal,build",
-                  "--prefix", "none", "--format", "{p}",
-              ], text=True)
-              packages = {line.split()[0] for line in tree.splitlines() if line}
-              unexpected = packages & excluded
-              if unexpected:
-                  raise SystemExit(f"{package} includes unwanted dependencies: " + ", ".join(sorted(unexpected)))
-          PY
-
   # ── Phase 2: Build (Linux + macOS + Windows) ────────────────────────
   build-linux:
     name: Build (Linux)
@@ -124,15 +97,9 @@ jobs:
           rust-targets: wasm32-unknown-unknown
           install-wasm-pack: 'true'
 
-      - name: Install desktop contract browsers
-        run: pnpm exec playwright install --with-deps chromium firefox webkit
-
-      - name: Desktop release-consumer contracts (before example generation)
-        run: cargo xtask desktop-acceptance
-
       - name: Build workspace and examples
         run: |
-          cargo build --workspace --exclude xtask --features microsoft-webui-desktop/cli,contact-book-desktop/source
+          cargo build --workspace --exclude xtask
           cargo xtask build-examples
 
       - name: Test native Go binding
@@ -141,49 +108,10 @@ jobs:
       - name: Test native Dart binding
         run: cargo xtask test-dart
 
-      - name: Install native IPC test display
-        run: sudo apt-get install -y -qq apparmor dbus-x11 xvfb xauth
-
-      - name: Fetch native IPC test dependencies
-        run: cargo fetch --locked
-
-      - name: Test Linux local-server journeys
-        run: |
-          # Allow only this test binary to create WebKitGTK sandbox namespaces.
-          # Keep both AppArmor's global restriction and WebKit's sandbox enabled.
-          profile=crates/webui-desktop/tests/fixtures/linux-local-server/linux-apparmor
-          sudo apparmor_parser -r "$profile"
-          trap 'sudo apparmor_parser -R "$profile"' EXIT
-          GDK_BACKEND=x11 GTK_A11Y=none xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
-            cargo test -p microsoft-webui-desktop --no-default-features \
-              --features local-server,application-ipc \
-              --test linux_local_server -- --ignored --format=pretty
-
-      - name: Test release native IPC source/package and no-IPC
-        run: |
-          # Allow only fixture executables to create WebKitGTK sandbox namespaces.
-          # Keep both AppArmor's global restriction and WebKit's sandbox enabled.
-          profile=crates/webui-desktop/tests/fixtures/native-ipc/linux-apparmor
-          sudo apparmor_parser -r "$profile"
-          trap 'sudo apparmor_parser -R "$profile"' EXIT
-          GDK_BACKEND=x11 xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
-            cargo xtask native-ipc --timeout 60
-
-      - name: Upload native IPC results
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: native-ipc-linux
-          path: |
-            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/result.json
-            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/*.log
-          include-hidden-files: true
-          retention-days: 7
-
   build-macos:
     name: Build (macOS)
     # Use Apple Silicon (M2 Pro, 5 vCPU + GPU, 14 GB RAM) instead of the
-    # deprecated Intel x64 runner for faster native Rust/LTO/WKWebView builds.
+    # deprecated Intel x64 runner for faster native Rust builds.
     runs-on: macos-latest-xlarge
     needs: lint
     steps:
@@ -197,15 +125,9 @@ jobs:
           install-wasm-pack: 'true'
           save-rust-cache: 'false'
 
-      - name: Install desktop contract browsers
-        run: pnpm exec playwright install --with-deps chromium firefox webkit
-
-      - name: Desktop release-consumer contracts (before example generation)
-        run: cargo xtask desktop-acceptance
-
       - name: Build workspace and examples
         run: |
-          cargo build --workspace --exclude xtask --features microsoft-webui-desktop/cli,contact-book-desktop/source
+          cargo build --workspace --exclude xtask
           cargo xtask build-examples
 
       - name: Test native dev-server shutdown
@@ -216,73 +138,6 @@ jobs:
 
       - name: Test native Dart binding
         run: cargo xtask test-dart
-
-      - name: Test native desktop SDK
-        run: |
-          cargo test -p microsoft-webui-desktop --no-default-features --features native
-          cargo bench -p microsoft-webui-desktop --features native --bench macos_response --profile dev -- --test
-
-      - name: Test opt-in macOS native services
-        run: |
-          # Serialize AppKit NSPasteboard/native-service tests on one thread,
-          # matching the Windows native services suite in xtask/src/desktop_tests.rs.
-          cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-picker,native-dialogs,native-clipboard,application-ipc,startup-failure --lib -- --test-threads=1
-          cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-capture,native-dialogs --lib capture_only_owner_revoke_discards_png_before_native_close_wake
-
-      - name: Fetch native IPC test dependencies
-        run: cargo fetch --locked
-
-      - name: Test release native IPC source/package and no-IPC
-        run: cargo xtask native-ipc --timeout 60
-
-      - name: Upload native IPC results
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: native-ipc-macos
-          path: |
-            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/result.json
-            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/*.log
-          include-hidden-files: true
-          retention-days: 7
-
-  native-ipc-macos-x64:
-    name: Native IPC (macOS x64)
-    # Preserve Intel x86_64 coverage for the opt-in macOS native services tests
-    # and WKWebView source, packaged, and no-IPC flows while Build (macOS) runs
-    # on Apple Silicon.
-    runs-on: macos-latest-large
-    needs: lint
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/build
-        with:
-          skip-build: 'true'
-          save-rust-cache: 'false'
-
-      - name: Test opt-in macOS native services
-        run: |
-          cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-picker,native-dialogs,native-clipboard,application-ipc,startup-failure --lib -- --test-threads=1
-          cargo test --locked -p microsoft-webui-desktop --no-default-features --features native-capture,native-dialogs --lib capture_only_owner_revoke_discards_png_before_native_close_wake
-
-      - name: Build desktop CLI and fetch native IPC test dependencies
-        run: |
-          cargo build --locked -p microsoft-webui-desktop --no-default-features --features cli --bin webui-desktop
-          cargo fetch --locked
-
-      - name: Test release native IPC source/package and no-IPC
-        run: cargo xtask native-ipc --timeout 60
-
-      - name: Upload native IPC results
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: native-ipc-macos-x64
-          path: |
-            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/result.json
-            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/*.log
-          include-hidden-files: true
-          retention-days: 7
 
   build-windows:
     name: Build (Windows)
@@ -299,53 +154,13 @@ jobs:
           install-wasm-pack: 'true'
           save-rust-cache: 'false'
 
-      - name: Install Windows App Runtime 1.8
-        shell: pwsh
-        run: |
-          $minimum = [version]'8000.946.1701.0'
-          function Get-CompatibleRuntime {
-            Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 |
-              Where-Object { $_.Architecture -eq 'X64' -and [version]$_.Version -ge $minimum }
-          }
-          if (-not (Get-CompatibleRuntime)) {
-            $installer = Join-Path $env:RUNNER_TEMP 'windowsappruntimeinstall-1.8.260804001-x64.exe'
-            Invoke-WebRequest `
-              -Uri 'https://aka.ms/windowsappsdk/1.8/1.8.260804001/windowsappruntimeinstall-x64.exe' `
-              -OutFile $installer
-            $expected = 'D20630D3078EA1514FB2D1FBE827254F04AF49D86502ACE8ECFDA626A8631192'
-            if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $expected) {
-              throw 'Windows App Runtime 1.8 installer SHA-256 mismatch'
-            }
-            $signature = Get-AuthenticodeSignature $installer
-            if ($signature.Status -ne 'Valid' -or
-                $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation') {
-              throw 'Windows App Runtime 1.8 installer signature is not valid'
-            }
-            & $installer --quiet
-            if ($LASTEXITCODE -ne 0) {
-              throw "Windows App Runtime 1.8 installer failed with exit code $LASTEXITCODE"
-            }
-          }
-          if (-not (Get-CompatibleRuntime)) {
-            throw 'Windows App Runtime 1.8 x64 (at least 8000.946.1701.0) is not registered for the CI user'
-          }
-
-      - name: Install desktop contract browsers
-        run: pnpm exec playwright install --with-deps chromium firefox webkit
-
-      - name: Desktop release-consumer contracts (before example generation)
-        run: cargo xtask desktop-acceptance
-
       - name: Build workspace and examples
         run: |
-          cargo build --workspace --exclude xtask --features microsoft-webui-desktop/cli,contact-book-desktop/source
+          cargo build --workspace --exclude xtask
           cargo xtask build-examples
 
       - name: Test native dev-server shutdown
         run: cargo test -p microsoft-webui-dev-server -p microsoft-webui-cli -p microsoft-webui-press
-
-      - name: Test Windows desktop isolation
-        run: cargo test -p xtask windows_desktop
 
       - name: Test native Go binding
         run: cargo xtask test-go
@@ -353,66 +168,46 @@ jobs:
       - name: Test native Dart binding
         run: cargo xtask test-dart
 
-      - name: Fetch native IPC test dependencies
-        run: cargo fetch --locked
-
-      - name: Test release native IPC source/package and no-IPC
-        run: cargo xtask native-ipc --timeout 60
-
-      - name: Upload native IPC results
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: native-ipc-windows
-          path: |
-            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/result.json
-            crates/webui-desktop/tests/fixtures/native-ipc/.runs/**/*.log
-          include-hidden-files: true
-          retention-days: 7
-
-  desktop-npm-native:
-    name: Desktop npm native (${{ matrix.platform.target }})
+  npm-native:
+    name: Native npm packages (${{ matrix.platform.target }})
     runs-on: ${{ matrix.platform.os }}
     needs: lint
     strategy:
       fail-fast: false
       matrix:
         platform:
-          # Ubuntu 24.04 is required to match Chromium and the release build baseline.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, package: webui-desktop-linux-x64, consumer: true, profile: release }
-          # Match the release pipeline's AMD64-to-ARM64 cross-build path.
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04, package: webui-desktop-linux-arm64, consumer: false, profile: release }
-          - { target: x86_64-apple-darwin, os: macos-latest-large, package: webui-desktop-darwin-x64, consumer: true }
-          - { target: aarch64-apple-darwin, os: macos-latest, package: webui-desktop-darwin-arm64, consumer: true }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, package: webui-desktop-win32-x64, consumer: true }
-          - { target: aarch64-pc-windows-msvc, os: windows-latest, package: webui-desktop-win32-arm64, consumer: false }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, platform: linux-x64, consumer: true, profile: release }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest, platform: linux-arm64, consumer: false, profile: release }
+          - { target: x86_64-apple-darwin, os: macos-latest-large, platform: darwin-x64, consumer: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, platform: darwin-arm64, consumer: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, platform: win32-x64, consumer: true }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, platform: win32-arm64, consumer: false }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/build
         with:
           skip-build: 'true'
           rust-targets: ${{ matrix.platform.target }}
-          install-linux-desktop-dependencies: ${{ matrix.platform.target != 'aarch64-unknown-linux-gnu' }}
           save-rust-cache: 'false'
 
-      - name: Cross-check opt-in Windows ARM64 native services
-        if: matrix.platform.target == 'aarch64-pc-windows-msvc'
-        run: cargo check --locked --target aarch64-pc-windows-msvc -p microsoft-webui-desktop --no-default-features --features native-picker,native-dialogs,native-clipboard,application-ipc,startup-failure --lib
-
-      - name: Build and export native package
+      - name: Build and export native packages
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            source scripts/setup-linux-desktop-target.sh "${{ matrix.platform.target }}"
+          if [[ "${{ matrix.platform.target }}" == "aarch64-unknown-linux-gnu" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+            export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
           fi
           cargo xtask publish-build --target "${{ matrix.platform.target }}" \
             --profile "${{ matrix.platform.profile || 'debug' }}" --native-only --output "$WEBUI_NATIVE_EXPORT_ROOT"
         env:
-          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/desktop-native-${{ matrix.platform.package }}
+          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/npm-native-${{ matrix.platform.platform }}
 
-      - name: Build and export Windows native package
+      - name: Build and export Windows native packages
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -420,14 +215,13 @@ jobs:
             --profile debug --native-only --output "$env:WEBUI_NATIVE_EXPORT_ROOT"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         env:
-          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/desktop-native-${{ matrix.platform.package }}
+          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/npm-native-${{ matrix.platform.platform }}
 
       - name: Verify staged and exported npm platform artifacts
         shell: bash
         run: |
           set -euo pipefail
-          platform="${NATIVE_PACKAGE#webui-desktop-}"
-          for name in "$NATIVE_PACKAGE" "webui-$platform"; do
+          for name in "webui-$NATIVE_PLATFORM" "webui-press-$NATIVE_PLATFORM"; do
             package="packages/$name"
             pnpm --dir "$package" pack --pack-destination "$WEBUI_NATIVE_EXPORT_ROOT"
             while IFS= read -r file; do
@@ -437,10 +231,10 @@ jobs:
           done
           version="$(jq -r .version packages/webui/package.json | tr -d '\r')"
           node scripts/validate-node-packages.mjs \
-            "$WEBUI_NATIVE_EXPORT_ROOT/microsoft-webui-$platform-$version.tgz"
+            "$WEBUI_NATIVE_EXPORT_ROOT/microsoft-webui-$NATIVE_PLATFORM-$version.tgz"
         env:
-          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/desktop-native-${{ matrix.platform.package }}
-          NATIVE_PACKAGE: ${{ matrix.platform.package }}
+          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/npm-native-${{ matrix.platform.platform }}
+          NATIVE_PLATFORM: ${{ matrix.platform.platform }}
 
       - name: Verify fresh native CLI consumer
         if: matrix.platform.consumer
@@ -448,11 +242,9 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --filter @microsoft/webui build
-          pnpm --filter @microsoft/webui-desktop build
           project="$(mktemp -d)"
           version="$(jq -r .version packages/webui/package.json | tr -d '\r')"
-          platform="${NATIVE_PACKAGE#webui-desktop-}"
-          for name in webui "webui-$platform" webui-press "webui-press-$platform" webui-desktop "$NATIVE_PACKAGE"; do
+          for name in webui "webui-$NATIVE_PLATFORM" webui-press "webui-press-$NATIVE_PLATFORM"; do
             pnpm --dir "packages/$name" pack --pack-destination "$project"
           done
           powershell=""
@@ -461,39 +253,22 @@ jobs:
           cd "$project"
           printf '{"private":true}\n' > package.json
           npm install --offline --omit=optional --no-audit --no-fund \
-            "./microsoft-webui-$version.tgz" "./microsoft-webui-$platform-$version.tgz" \
-            "./microsoft-webui-press-$version.tgz" "./microsoft-webui-press-$platform-$version.tgz"
+            "./microsoft-webui-$version.tgz" "./microsoft-webui-$NATIVE_PLATFORM-$version.tgz" \
+            "./microsoft-webui-press-$version.tgz" "./microsoft-webui-press-$NATIVE_PLATFORM-$version.tgz"
           node "$node_smoke"
           cli="./node_modules/@microsoft/webui/bin/webui"
           if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
-          unset WEBUI_BINARY_PATH WEBUI_DESKTOP_BINARY WEBUI_PRESS_BINARY_PATH
-          if PATH=/usr/bin:/bin "$cli" desktop init ./app 2>missing.log; then
-            echo "Desktop support unexpectedly available" >&2
-            exit 1
-          else
-            test "$?" -eq 66
-          fi
-          grep -q 'npm install @microsoft/webui-desktop' missing.log
-          npm install --offline --omit=optional --no-audit --no-fund \
-            "./microsoft-webui-desktop-$version.tgz" "./microsoft-$NATIVE_PACKAGE-$version.tgz"
+          unset WEBUI_BINARY_PATH WEBUI_PRESS_BINARY_PATH
           export PATH=/usr/bin:/bin
           if command -v node; then echo "Node is still on PATH" >&2; exit 1; fi
-          "$cli" desktop init ./app
           "$cli" press --version
           if [[ "$RUNNER_OS" == Windows ]]; then
             "$powershell" -NoProfile -Command "& ./node_modules/.bin/webui.cmd press --version; exit \$LASTEXITCODE"
-            "$powershell" -NoProfile -Command "& ./node_modules/.bin/webui.cmd desktop build ./app/src --out ./bundle; exit \$LASTEXITCODE"
-            target=windows-portable
           else
             ./node_modules/.bin/webui press --version
-            ./node_modules/.bin/webui desktop build ./app/src --out ./bundle
-            target=linux-portable
-            if [[ "$RUNNER_OS" == macOS ]]; then target=macos-app; fi
           fi
-          test -s ./bundle/protocol.bin
-          "$cli" desktop package ./bundle --target "$target" --out ./packages
         env:
-          NATIVE_PACKAGE: ${{ matrix.platform.package }}
+          NATIVE_PLATFORM: ${{ matrix.platform.platform }}
 
   # ── Phase 3: E2E (Ubuntu, after Linux build) ───────────────────────
   e2e:
@@ -561,8 +336,6 @@ jobs:
         with:
           shared-cache-key: ubuntu-build
           skip-build: 'true'
-          install-linux-desktop-dependencies: 'false'
-          generate-desktop-assets: 'false'
           save-rust-cache: 'false'
 
       - name: Build docs
@@ -585,8 +358,6 @@ jobs:
         with:
           skip-build: 'true'
           shared-cache-key: ubuntu-build
-          install-linux-desktop-dependencies: 'false'
-          generate-desktop-assets: 'false'
           save-rust-cache: 'false'
           dotnet: '8.0.x'
 
@@ -678,7 +449,6 @@ jobs:
         with:
           skip-build: 'true'
           rust-targets: ${{ matrix.platform.target }}
-          generate-desktop-assets: 'false'
           save-rust-cache: 'false'
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -803,8 +573,6 @@ jobs:
         with:
           skip-build: 'true'
           shared-cache-key: ubuntu-build
-          install-linux-desktop-dependencies: 'false'
-          generate-desktop-assets: 'false'
           save-rust-cache: 'false'
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -836,8 +604,8 @@ jobs:
       - test
       - build-linux
       - build-macos
-      - native-ipc-macos-x64
       - build-windows
+      - npm-native
       - e2e
       - wasm
       - docs

@@ -5,11 +5,6 @@ mod build_examples;
 mod build_wasm;
 mod cargo_artifacts;
 mod dart_tests;
-mod desktop_acceptance;
-mod desktop_assets;
-#[path = "../../crates/webui-desktop/runtime/deployment.rs"]
-mod desktop_deployment;
-mod desktop_tests;
 mod dev;
 mod e2e;
 mod e2e_approve;
@@ -17,7 +12,6 @@ mod go_tests;
 mod hotfix;
 mod license_headers;
 mod native_assets;
-mod native_ipc;
 mod native_sdk_test_support;
 mod native_toolchain;
 mod native_toolchain_command;
@@ -28,10 +22,6 @@ mod publish;
 mod release_version;
 mod util;
 mod version;
-#[cfg(feature = "windows-app-sdk-tools")]
-mod windows_app_sdk;
-#[cfg(windows)]
-mod windows_desktop;
 mod windows_local;
 
 use std::process::ExitCode;
@@ -69,11 +59,8 @@ fn main() -> ExitCode {
     }
 
     match task {
-        #[cfg(feature = "windows-app-sdk-tools")]
-        Some("windows-app-sdk-bindings") => windows_app_sdk::run(args.get(2)),
         Some("check") => check(),
-        Some("desktop-assets") => desktop_assets::run(),
-        Some("package-check") => match desktop_assets::package_check() {
+        Some("package-check") => match native_assets::package_check() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("package check failed: {error}");
@@ -81,9 +68,9 @@ fn main() -> ExitCode {
             }
         },
         Some("fmt") => run_steps(&[Step::FMT]),
-        Some("clippy") => with_desktop_assets(|| run_steps(&[Step::CLIPPY])),
+        Some("clippy") => run_steps(&[Step::CLIPPY]),
         Some("deny") => run_steps(&[Step::DENY]),
-        Some("test") => with_desktop_assets(|| run_steps(&[Step::TEST])),
+        Some("test") => run_steps(&[Step::TEST]),
         Some("test-go") => match go_tests::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -98,16 +85,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("test-desktop") => with_desktop_assets(|| run_steps(&[Step::TEST_DESKTOP])),
-        Some("desktop-acceptance") => with_desktop_assets(|| match desktop_acceptance::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("desktop acceptance failed: {error}");
-                ExitCode::FAILURE
-            }
-        }),
-        Some("native-ipc") => with_desktop_assets(|| native_ipc::run(&args[2..])),
-        Some("build") => with_desktop_assets(|| run_steps(&[Step::BUILD, Step::BUILD_EXAMPLES])),
+        Some("build") => run_steps(&[Step::BUILD, Step::BUILD_EXAMPLES]),
         Some("build-examples") => run_steps(&[Step::BUILD_EXAMPLES]),
         Some("build-wasm") => match args.get(2).map(|s| s.as_str()) {
             None => run_steps(&[Step::BUILD_WASM]),
@@ -118,11 +96,11 @@ fn main() -> ExitCode {
             }
         },
         Some("docs") => run_steps(&[Step::DOCS]),
-        Some("bench") => with_desktop_assets(|| {
+        Some("bench") => {
             let target = args.get(2).map(|s| s.as_str());
             let extra_args: Vec<&str> = args.iter().skip(3).map(String::as_str).collect();
             bench(target, &extra_args)
-        }),
+        }
         Some("run") => {
             let integration = args.get(2).map(|s| s.as_str());
             let app = args.get(3).map(|s| s.as_str());
@@ -201,17 +179,13 @@ fn usage() -> ExitCode {
         "Usage: cargo xtask <COMMAND>\n\n\
          Commands:\n  \
            check   Run all checks (fmt, clippy, deny, test, build, bench validate, docs)\n  \
-           desktop-assets  Build desktop browser assets into target/ for Cargo consumers\n  \
-           package-check  Build transient desktop assets and verify all Cargo packages\n  \
+           package-check  Stage native CLI assets and verify all Cargo packages\n  \
            fmt     Check formatting\n  \
            clippy  Run clippy lints\n  \
            deny    Run cargo-deny license/advisory checks\n  \
            test    Run all tests\n  \
            test-go  Run native Go binding race tests and vet with a compiled fixture\n  \
            test-dart  Run native Dart binding format, analyzer, FFI, and standalone SDK consumer tests\n  \
-           test-desktop  Run desktop SDK feature combinations and isolated Windows native tests\n  \
-           desktop-acceptance  Run desktop SDK, binding, and browser contracts\n  \
-           native-ipc [--timeout SECONDS] [--fail-fast] [--plan darwin|win32|linux]  Run native IPC source/package and no-IPC contracts\n  \
            build   Build the workspace\n  \
            build-examples  Build all example integrations and apps\n  \
            build-node-addons [--release] [-- COMMAND [ARG...]]  Build Node addons and optionally run a command with their paths\n  \
@@ -228,7 +202,7 @@ fn usage() -> ExitCode {
            e2e-approve [run-id]  Download CI screenshot baselines and apply locally\n  \
            version (<semver> | --check)  Update or verify versions across workspace manifests and bindings\n  \
            hotfix <commit> <oldest-tag> [--dry-run] [--support-commit <commit>]  Backport a commit and publish incremented hotfix branches\n  \
-           publish-build --target <triple> [--profile release|debug] [--output <dir>] [--native-only|--python-only|--portable-only]  Build, stage, and optionally export one target's native artifacts and Python wheel\n  \
+           publish-build --target <triple> [--profile release|debug] [--output <dir>] [--native-only|--python-only]  Build, stage, and optionally export one target's native artifacts and Python wheel\n  \
            sdk-stage [--target <triple|all>]  Stage already-built SDK and Go module artifacts without publishing\n  \
            toolchain-stage --target <triple> --cli <built-cli> (--checker-package <native.tgz> | --acquire-checker) [--checker-dir <dir>]  Stage a frozen-checksum native toolchain without publishing\n  \
            toolchain-stage --validate-release  Validate all six standalone toolchain archive/checksum pairs without executing target binaries\n  \
@@ -707,14 +681,6 @@ fn bench_node_addon(save: Option<String>, compare: Option<String>) -> ExitCode {
 fn check() -> ExitCode {
     let total_start = Instant::now();
 
-    if let Err(error) = desktop_assets::generate() {
-        eprintln!(
-            "  {} Desktop browser asset generation failed: {error}",
-            console::style("✘").red().bold(),
-        );
-        return ExitCode::FAILURE;
-    }
-
     // Phase 1: Sequential lint checks (fail-fast)
     eprintln!("\n{} Phase 1 — lint", console::style("▸").cyan().bold());
     if run_steps(&[
@@ -751,17 +717,6 @@ fn check() -> ExitCode {
         console::style(format!("({total:.1}s)")).dim(),
     );
     ExitCode::SUCCESS
-}
-
-fn with_desktop_assets(action: impl FnOnce() -> ExitCode) -> ExitCode {
-    if let Err(error) = desktop_assets::generate() {
-        eprintln!(
-            "  {} Desktop browser asset generation failed: {error}",
-            console::style("✘").red().bold(),
-        );
-        return ExitCode::FAILURE;
-    }
-    action()
 }
 
 // ── Proto generation ────────────────────────────────────────────────────
@@ -814,9 +769,6 @@ struct Step {
     run: fn() -> Result<(), String>,
 }
 
-const DESKTOP_DEV_FEATURES: &str =
-    "microsoft-webui-desktop/cli,microsoft-webui-desktop/application-ipc,contact-book-desktop/source";
-
 impl Step {
     const LICENSE_HEADERS: Self = Self {
         name: "license-headers",
@@ -839,15 +791,7 @@ impl Step {
             ensure_rustup_component("clippy")?;
             run_command_quiet(
                 "cargo",
-                &[
-                    "clippy",
-                    "--workspace",
-                    "--features",
-                    DESKTOP_DEV_FEATURES,
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
+                &["clippy", "--workspace", "--", "-D", "warnings"],
                 None,
             )?;
             let target_dir = node_addons::target_directory(&workspace_root()?)?;
@@ -874,7 +818,7 @@ impl Step {
         name: "test",
         run: || {
             let go_available = go_tests::available()?;
-            let mut args = vec!["test", "--workspace", "--features", DESKTOP_DEV_FEATURES];
+            let mut args = vec!["test", "--workspace"];
             if !go_available {
                 eprintln!(
                     "    {} Skipping Go-dependent tests: Go is not on PATH. Install Go 1.25+ and a cgo C compiler to run them.",
@@ -902,59 +846,15 @@ impl Step {
                     "scripts/validate-node-packages.test.mjs",
                 ],
                 None,
-            )?;
-            desktop_tests::run()?;
-            run_command_quiet(
-                "pnpm",
-                &["--filter", "@microsoft/webui-desktop", "test"],
-                None,
-            )?;
-            run_command_quiet(
-                "node",
-                &[
-                    "--test",
-                    "crates/webui-desktop-build/tests/support/target-output.test.mjs",
-                ],
-                None,
-            )?;
-            run_command_quiet(
-                "node",
-                &["crates/webui-desktop-build/tests/run-rust.mjs"],
-                None,
-            )?;
-            run_command_quiet(
-                "node",
-                &["crates/webui-desktop-build/tests/run-typescript.mjs"],
-                None,
-            )?;
-            run_command_quiet(
-                "node",
-                &[
-                    "packages/webui-desktop/scripts/stage-rust-assets.mjs",
-                    "--check",
-                    "target/webui-desktop-assets/ipc",
-                ],
-                None,
             )
         },
-    };
-    const TEST_DESKTOP: Self = Self {
-        name: "test (desktop feature matrix)",
-        run: desktop_tests::run,
     };
     const BUILD: Self = Self {
         name: "build",
         run: || {
             run_command_quiet(
                 "cargo",
-                &[
-                    "build",
-                    "--workspace",
-                    "--exclude",
-                    "xtask",
-                    "--features",
-                    DESKTOP_DEV_FEATURES,
-                ],
+                &["build", "--workspace", "--exclude", "xtask"],
                 None,
             )
         },

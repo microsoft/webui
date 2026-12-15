@@ -116,50 +116,7 @@
   font-weight: bold;
 }
 
-:host([mode="desktop"]) {
-  position: static;
-}
-
-:host([mode="desktop"]) .header {
-  box-sizing: border-box;
-  min-height: var(--webui-titlebar-height, 48px);
-  padding-block: 0;
-  padding-inline-start: calc(var(--webui-titlebar-inset-start, 0px) + var(--spacing-xxl));
-  padding-inline-end: calc(var(--webui-titlebar-inset-end, 0px) + var(--spacing-xxl));
-  user-select: none;
-}
-
-:host([mode="desktop"]) .header-left {
-  min-width: 0;
-}
-
-:host([mode="desktop"]) .title {
-  font-size: var(--font-size-l);
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-:host([mode="desktop"]) .header-actions {
-  padding-block: 0;
-}
-
-:host([mode="desktop"]) .search-input {
-  min-height: 38px;
-  padding-block: var(--spacing-s);
-  line-height: 20px;
-  user-select: text;
-}
-
-:host([mode="desktop"]) .add-btn {
-  box-sizing: border-box;
-  min-height: 40px;
-  padding: var(--spacing-s) var(--spacing-l);
-  line-height: 20px;
-}
-
-:host(:not([mode="desktop"])) .title::before { content: '\1F4C7 '; }
+.title::before { content: '\1F4C7 '; }
 
 @media (max-width: 768px) {
   .header {
@@ -183,32 +140,6 @@
 
   .add-btn {
     padding-inline: var(--spacing-l);
-  }
-}
-
-@media (max-width: 800px) {
-  :host([mode="desktop"]) .header {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0;
-    padding: 0;
-  }
-
-  :host([mode="desktop"]) .header-left {
-    grid-column: 1;
-    grid-row: 1;
-    display: flex;
-    align-items: center;
-    min-height: var(--webui-titlebar-height, 48px);
-    padding-inline-start: calc(var(--webui-titlebar-inset-start, 0px) + var(--spacing-l));
-    padding-inline-end: calc(var(--webui-titlebar-inset-end, 0px) + var(--spacing-l));
-  }
-
-  :host([mode="desktop"]) .header-actions {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    gap: var(--spacing-m);
-    padding: 0 var(--spacing-l) var(--spacing-m);
   }
 }
 

@@ -8,15 +8,14 @@
   @form-save="{onFormSaveEvent(e)}"
   @form-cancel="{onFormCancel()}"
 >
-  <div class="app-shell" data-mode="{{mode}}">
+  <div class="app-shell">
     <a class="skip-link" href="#main-content" @click="{onSkipToContent(e)}">Skip to content</a>
-    <cb-header mode="{{mode}}" search-query="{{searchQuery}}"></cb-header>
+    <cb-header search-query="{{searchQuery}}"></cb-header>
 
     <div class="layout">
       <cb-sidebar
         role="navigation"
         aria-label="Contacts"
-        ?data-desktop="{{mode == 'desktop'}}"
         page="{{page}}"
         active-group="{{activeGroup}}"
         total-contacts="{{totalContacts}}"

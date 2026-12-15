@@ -278,8 +278,6 @@ fn ensure_example_deps() -> Result<(), String> {
             "@microsoft/webui-framework",
             "--filter",
             "@microsoft/webui-delivery",
-            "--filter",
-            "@microsoft/webui-desktop",
             "run",
             "build",
         ],

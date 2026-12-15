@@ -25,7 +25,6 @@
   "/guide/concepts/routing/": "/build/routing/",
   "/guide/concepts/hydration/": "/build/hydration/",
   "/guide/concepts/performance/": "/build/performance/",
-  "/guide/concepts/desktop/": "/build/desktop/",
   "/guide/serverless-architecture/": "/build/serverless-architecture/",
   "/guide/integrations/": "/build/integrations/",
   "/guide/integrations/rust/": "/build/integrations/rust/",
