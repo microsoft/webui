@@ -309,7 +309,7 @@ See the [AI authoring reference](/ai) for more detail.
 
 <span id="add-what-your-app-needs"></span>
 
-## Add the optional browser runtime
+### Add the optional browser runtime
 
 Static SSR pages need no browser JavaScript. When a page needs client-side
 interactivity or progressive streaming, install `@microsoft/webui-framework` at

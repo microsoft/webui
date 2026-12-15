@@ -353,7 +353,7 @@ fn cart_response(
 #[cfg(test)]
 mod tests {
     use super::configure_app;
-    use crate::app::{test_state, test_state_with_css};
+    use crate::app::test_state;
     use crate::cart;
     use actix_web::body::to_bytes;
     use actix_web::http::{header, StatusCode};
@@ -458,13 +458,9 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn category_partial_in_module_mode_emits_authored_and_dormant_styles() {
-        let app = test::init_service(
-            App::new()
-                .app_data(test_state_with_css(webui::CssStrategy::Module))
-                .configure(configure_app),
-        )
-        .await;
+    async fn category_partial_emits_authored_and_dormant_link_styles() {
+        let app =
+            test::init_service(App::new().app_data(test_state()).configure(configure_app)).await;
 
         let request = TestRequest::with_uri("/search/shirts")
             .insert_header((header::ACCEPT, "application/json"))
@@ -494,32 +490,21 @@ mod tests {
             Err(error) => panic!("{error}"),
         };
 
+        assert_eq!(json["componentStyles"]["strategy"], "link");
         for tag in ["mp-product-card", "mp-product-grid", "mp-page-search"] {
             let resource = &style_resources[tag];
-            assert_eq!(resource["kind"], "module", "{tag}: {resource}");
-            assert_eq!(resource["specifier"], tag, "{tag}: {resource}");
-            assert!(
-                resource["css"].as_str().is_some_and(|css| !css.is_empty()),
-                "module partials should carry {tag} CSS in componentStyles: {resource}"
-            );
+            assert_eq!(resource["kind"], "link", "{tag}: {resource}");
+            assert_eq!(resource["href"], format!("{tag}.css"), "{tag}: {resource}");
         }
         assert!(
-            !combined_templates.contains(r#""mp-product-grid":"data:text/css,"#),
-            "template metadata should not embed module CSS importmap entries: {combined_templates}"
-        );
-        assert!(
             !combined_templates.contains(r#"<link rel="stylesheet" href="/mp-product-grid.css""#),
-            "module partials must not ship link-mode product-grid templates: {combined_templates}"
-        );
-        assert!(
-            !combined_templates.contains(r#"<link rel="stylesheet" href="/mp-page-search.css""#),
-            "module partials must not ship link-mode page-search templates: {combined_templates}"
+            "template metadata should register component link CSS in componentStyles, not template HTML: {combined_templates}"
         );
     }
 
     #[actix_web::test]
-    async fn module_mode_about_page_includes_cart_panel_style() {
-        let state = test_state_with_css(webui::CssStrategy::Module);
+    async fn about_page_includes_cart_panel_link_style_and_csp_nonces() {
+        let state = test_state();
         let app = test::init_service(App::new().app_data(state).configure(configure_app)).await;
 
         let request = TestRequest::with_uri("/about").to_request();
@@ -556,33 +541,14 @@ mod tests {
 
         // mp-cart-panel is a non-route sibling inside mp-app whose FNV-1a hash
         // collides with mp-app (both map to bit 218). The inventory filter must
-        // not drop it due to this collision. The CSS is emitted via a
-        // <script type="importmap"> tag in the component's light DOM during SSR.
+        // not drop it due to this collision.
         assert!(
-            html.contains(r#"<script type="importmap""#),
-            "SSR output should contain at least one inline <script type=\"importmap\"> tag: {html}"
-        );
-        assert!(
-            html.contains(r#""mp-cart-panel":"data:text/css,"#),
-            "mp-cart-panel CSS module should be registered via importmap in SSR output for /about"
+            html.contains(
+                r#"<link rel="stylesheet" href="mp-cart-panel.css" data-webui-resource="mp-cart-panel" data-webui-strategy="link">"#
+            ),
+            "mp-cart-panel link stylesheet should be emitted in SSR output for /about"
         );
 
-        // Locate the <script type="importmap"> tag that registers mp-cart-panel
-        // and verify it carries a CSP nonce matching the response's
-        // Content-Security-Policy header. Strict `script-src 'nonce-...'`
-        // policies require this nonce on every importmap script.
-        let cart_panel_entry = r#""mp-cart-panel":"data:text/css,"#;
-        let entry_pos = html
-            .find(cart_panel_entry)
-            .expect("mp-cart-panel importmap entry located above");
-        let tag_start = html[..entry_pos]
-            .rfind("<script")
-            .expect("importmap entry must be inside a <script> tag");
-        let tag_end = tag_start
-            + html[tag_start..]
-                .find('>')
-                .expect("opening <script> tag must terminate");
-        let cart_panel_tag = &html[tag_start..=tag_end];
         let expected_nonce_attr = format!(r#"nonce="{nonce}""#);
         assert!(
             html.contains(&format!(
@@ -595,11 +561,6 @@ mod tests {
                 r#"<link rel="modulepreload" href="index.js" data-webui-ssr-preload="script" {expected_nonce_attr}>"#
             )),
             "the entry preload must retain the same module-graph authorization"
-        );
-        assert!(
-            cart_panel_tag.contains(&expected_nonce_attr),
-            "mp-cart-panel <script type=\"importmap\"> tag should carry the response CSP nonce \
-             (expected `{expected_nonce_attr}` in `{cart_panel_tag}`)"
         );
     }
 

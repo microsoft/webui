@@ -24,19 +24,14 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
-    pub(crate) fn load(
-        app_root: &Path,
-        css: webui::CssStrategy,
-        css_bundle: bool,
-        base_path: &str,
-    ) -> Result<Self> {
-        let frontend = FrontendRuntime::load(app_root, css, css_bundle)?;
+    pub(crate) fn load(app_root: &Path, css_bundle: bool, base_path: &str) -> Result<Self> {
+        let frontend = FrontendRuntime::load(app_root, css_bundle)?;
         Self::with_frontend(app_root, base_path, frontend)
     }
 
     #[cfg(test)]
-    fn load_for_tests(app_root: &Path, css: webui::CssStrategy, base_path: &str) -> Result<Self> {
-        let frontend = FrontendRuntime::load_for_tests(app_root, css)?;
+    fn load_for_tests(app_root: &Path, base_path: &str) -> Result<Self> {
+        let frontend = FrontendRuntime::load_for_tests(app_root)?;
         Self::with_frontend(app_root, base_path, frontend)
     }
 
@@ -103,15 +98,10 @@ impl AppState {
 
 #[cfg(test)]
 pub(crate) fn test_state() -> actix_web::web::Data<AppState> {
-    test_state_with_css(webui::CssStrategy::Link)
-}
-
-#[cfg(test)]
-pub(crate) fn test_state_with_css(css: webui::CssStrategy) -> actix_web::web::Data<AppState> {
     let app_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("server crate should live under the app directory");
-    let state = match AppState::load_for_tests(app_root, css, "/") {
+    let state = match AppState::load_for_tests(app_root, "/") {
         Ok(state) => state,
         Err(error) => panic!("Failed to build the commerce WebUI protocol: {error:#}"),
     };

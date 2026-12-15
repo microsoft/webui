@@ -83,7 +83,7 @@ test.describe('SSR pages', () => {
 // ── Client-side navigation ───────────────────────────────────────
 
 test.describe('client-side navigation', () => {
-  test('product navigation preserves module CSS under the document CSP', async ({ page }) => {
+  test('product navigation preserves component CSS under the document CSP', async ({ page }) => {
     const response = await page.goto('/');
     await expect(page.locator('mp-app')).toHaveJSProperty('$ready', true);
     const errors: string[] = [];
@@ -112,9 +112,14 @@ test.describe('client-side navigation', () => {
       const host = tag === 'mp-page-product'
         ? page.locator(tag)
         : page.locator('mp-page-product').locator(tag).first();
-      await expect.poll(() => host.evaluate(element =>
-        element.shadowRoot?.adoptedStyleSheets.some(sheet => sheet.cssRules.length > 0) ?? false,
-      ), { message: `${tag} must adopt its module stylesheet after soft navigation` }).toBe(true);
+      await expect.poll(() => host.evaluate(element => {
+        const root = element.shadowRoot;
+        if (!root) return false;
+        const hasAdopted = root.adoptedStyleSheets.some(sheet => sheet.cssRules.length > 0);
+        const hasLoadedLink = Array.from(root.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'))
+          .some(link => (link.sheet?.cssRules.length ?? 0) > 0);
+        return hasAdopted || hasLoadedLink;
+      }), { message: `${tag} must apply its link stylesheet after soft navigation` }).toBe(true);
     }
     expect(errors).toEqual([]);
   });

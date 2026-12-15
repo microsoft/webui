@@ -25,18 +25,17 @@ pub struct FrontendRuntime {
 }
 
 impl FrontendRuntime {
-    pub fn load(app_root: &Path, css: CssStrategy, css_bundle: bool) -> Result<Self> {
-        Self::load_with_projection(app_root, css, css_bundle, true)
+    pub fn load(app_root: &Path, css_bundle: bool) -> Result<Self> {
+        Self::load_with_projection(app_root, css_bundle, true)
     }
 
     #[cfg(test)]
-    pub(crate) fn load_for_tests(app_root: &Path, css: CssStrategy) -> Result<Self> {
-        Self::load_with_projection(app_root, css, false, false)
+    pub(crate) fn load_for_tests(app_root: &Path) -> Result<Self> {
+        Self::load_with_projection(app_root, false, false)
     }
 
     fn load_with_projection(
         app_root: &Path,
-        css: CssStrategy,
         css_bundle: bool,
         use_projection_manifest: bool,
     ) -> Result<Self> {
@@ -54,7 +53,7 @@ impl FrontendRuntime {
         let build_result = build(BuildOptions {
             app_dir,
             entry: "index.html".to_string(),
-            css,
+            css: CssStrategy::Link,
             css_bundle,
             plugin: Some(Plugin::WebUI),
             minify: true,

@@ -23,7 +23,6 @@ use clap::Parser;
 use crate::app::AppState;
 use crate::security::security_headers;
 use crate::server::configure_app;
-use webui::CssStrategy;
 
 #[derive(Debug, Parser)]
 #[command(name = "marketplace-api")]
@@ -31,12 +30,8 @@ struct ApiArgs {
     #[arg(long, default_value_t = 3004)]
     port: u16,
 
-    /// CSS delivery strategy: link, style, or module.
-    #[arg(long, default_value = "link")]
-    css: String,
-
     /// Group component stylesheets into per-tree bundles, splitting shared
-    /// sheets into their own chunk. Not supported with `--css module`.
+    /// sheets into their own chunk.
     #[arg(long)]
     css_bundle: bool,
 
@@ -49,17 +44,9 @@ struct ApiArgs {
 fn main() -> Result<()> {
     let args = ApiArgs::parse();
     let port = args.port;
-    let css = match args.css.as_str() {
-        "link" => CssStrategy::Link,
-        "style" => CssStrategy::Style,
-        "module" => CssStrategy::Module,
-        other => {
-            anyhow::bail!("Unknown CSS strategy: {other}. Use \"link\", \"style\", or \"module\".")
-        }
-    };
     let app_root = std::env::current_dir().context("Failed to determine commerce app directory")?;
 
-    let app_state = AppState::load(&app_root, css, args.css_bundle, &args.base_path)?;
+    let app_state = AppState::load(&app_root, args.css_bundle, &args.base_path)?;
 
     eprintln!(
         "Commerce server: {} products, {} images ({} variants)",
@@ -109,8 +96,7 @@ mod tests {
         let commerce_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .context("commerce server crate must have a parent directory")?;
-        let app_state =
-            crate::app::AppState::load(commerce_root, webui::CssStrategy::Module, false, "/")?;
+        let app_state = crate::app::AppState::load(commerce_root, false, "/")?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let server = build_server(listener, web::Data::new(app_state))?;

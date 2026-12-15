@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
+import { linkStyles } from '../../../src/styles/link.js';
 import { staticHosts } from '../../../src/static-hosts.js';
 import {
   installInteractionHydration,
@@ -9,7 +10,7 @@ import {
 } from '../../../src/interaction-hydration.js';
 import { WebUIElement } from '../../../src/index.js';
 
-startRuntime({ staticHosts });
+startRuntime({ styles: linkStyles, staticHosts });
 
 class TestInteraction extends WebUIElement {}
 

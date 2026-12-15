@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 /**
  * WebUI Store — WebUI Framework hydration + client-side routing.
@@ -27,7 +27,7 @@ import '#organisms/mp-category-nav/mp-category-nav.js';
 import '#organisms/mp-filter-list/mp-filter-list.js';
 import '#organisms/mp-product-card/mp-product-card.js';
 
-startRuntime({ styles: moduleStyles, staticHosts });
+startRuntime({ styles: linkStyles, staticHosts });
 
 // Listen for the framework's global hydration-complete event.
 // NOTE: ES module imports are hoisted, so hydration may complete before
