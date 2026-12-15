@@ -221,7 +221,7 @@ test('installation keeps first-page setup separate from deep integrations', asyn
     'Native toolchain #', 'Choose a backend #',
     'AI coding agents #', 'Next steps #', 'Installation policies #',
   ]);
-  for (const host of ['rust', 'node', 'dotnet', 'python', 'ffi', 'wasm']) {
+  for (const host of ['rust', 'node', 'dotnet', 'go', 'dart', 'ffi', 'wasm']) {
     await expect(content.locator(`a[href="/webui/build/integrations/${host}"]`).first()).toBeVisible();
   }
   await expect(content.locator('a[href="/webui/start/first-page"]')).toBeVisible();

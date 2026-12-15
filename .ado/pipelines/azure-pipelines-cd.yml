@@ -208,14 +208,10 @@ extends:
             TargetFolder: $(Build.SourcesDirectory)/publish_artifacts_crates
             CleanTargetFolder: true
 
-      - job: StagePythonAndStandalone
-        displayName: Stage Python, standalone toolchain/SDK, and Go artifacts
+      - job: StageStandalone
+        displayName: Stage standalone toolchain/SDK and Go artifacts
         templateContext:
           outputs:
-          - output: pipelineArtifact
-            targetPath: '$(Build.SourcesDirectory)/publish_artifacts_python'
-            artifactName: unsigned_python_packages
-            displayName: Publish unsigned Python packages
           - output: pipelineArtifact
             targetPath: '$(Build.SourcesDirectory)/publish_artifacts_standalone'
             artifactName: standalone_release_assets
@@ -240,10 +236,6 @@ extends:
             RELEASE_BUILD_ID: $(resources.pipeline.releaseBuild.runID)
 
         - download: releaseBuild
-          artifact: unsigned_python_packages
-          displayName: Download unsigned Python packages
-
-        - download: releaseBuild
           artifact: standalone_release_assets
           displayName: Download standalone release assets
         - download: releaseBuild
@@ -258,14 +250,6 @@ extends:
           artifact: go_module_proxy
           displayName: Download Go module proxy
           condition: and(succeeded(), eq(variables['distributions.goAvailable'], 'true'))
-
-        - task: CopyFiles@2
-          displayName: Stage Python packages
-          inputs:
-            SourceFolder: $(Pipeline.Workspace)/releaseBuild/unsigned_python_packages
-            Contents: '**'
-            TargetFolder: $(Build.SourcesDirectory)/publish_artifacts_python
-            CleanTargetFolder: true
 
         - task: CopyFiles@2
           displayName: Stage standalone release assets
@@ -338,7 +322,7 @@ extends:
           releaseMakeLatest: $[ stageDependencies.SignArtifacts.SignNuGet.outputs['release.releaseMakeLatest'] ]
           releaseAddChangelog: $[ stageDependencies.SignArtifacts.SignNuGet.outputs['release.releaseAddChangelog'] ]
           npmDistTag: $[ stageDependencies.SignArtifacts.SignNuGet.outputs['release.npmDistTag'] ]
-          distributionAssets: $[ stageDependencies.SignArtifacts.StagePythonAndStandalone.outputs['distributions.releaseAssets'] ]
+          distributionAssets: $[ stageDependencies.SignArtifacts.StageStandalone.outputs['distributions.releaseAssets'] ]
         jobs:
         - job: PublishGitHub
           displayName: Publish GitHub Release
@@ -353,9 +337,6 @@ extends:
             - input: pipelineArtifact
               artifactName: unsigned_crate_packages
               targetPath: $(Build.SourcesDirectory)/publish_artifacts_crates
-            - input: pipelineArtifact
-              artifactName: unsigned_python_packages
-              targetPath: $(Build.SourcesDirectory)/publish_artifacts_python
             - input: pipelineArtifact
               artifactName: signed_nuget_packages
               targetPath: $(Build.ArtifactStagingDirectory)/publish_artifacts_nuget
@@ -382,7 +363,6 @@ extends:
                 $(Build.SourcesDirectory)/publish_artifacts_npm/*
                 $(Build.ArtifactStagingDirectory)/publish_artifacts_nuget/*
                 $(Build.SourcesDirectory)/publish_artifacts_crates/*
-                $(Build.SourcesDirectory)/publish_artifacts_python/*
                 $(Build.SourcesDirectory)/publish_artifacts_standalone/*
                 $(distributionAssets)
               assetUploadMode: replace

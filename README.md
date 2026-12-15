@@ -9,7 +9,7 @@
 - **High-throughput Rust SSR:** Compiled templates execute natively in Rust with no server-side JavaScript engine, JIT warmup, or garbage-collection pauses. Production hosts load and index `protocol.bin` once, share it immutably across requests, and render directly from borrowed state; see the JSON-driven [official benchmarks](https://microsoft.github.io/webui/reference/benchmarks/) and the [performance guide](https://microsoft.github.io/webui/build/performance).
 - **Low-overhead streaming SSR:** Incremental, backpressured `StreamingResponse` and `<boundary>` streaming flush completed chunks directly to the transport without buffering entire documents or cloning full state trees, keeping streaming throughput high and memory bounded alongside a separate lightweight early streaming bootstrap.
 - **Low memory on server and browser:** Native Rust rendering borrows state and bounds streaming continuations to keep server RSS low. In the browser, Light DOM (`--dom light`), scriptless HTML-only islands (no browser JavaScript required), automatic build-time state projection, deferred hydration, exact-capacity tracking arrays, and shared `EventListenerObject` dispatch keep JavaScript heap and renderer private memory low.
-- **Compiled templates & language agnostic:** HTML and CSS compile once into `protocol.bin` with structured JSON diagnostics (`--format json`), rendered from Rust, Node/Bun, .NET/C#, Python, Go, Dart, WebAssembly, or C FFI.
+- **Compiled templates & language agnostic:** HTML and CSS compile once into `protocol.bin` with structured JSON diagnostics (`--format json`), rendered from Rust, Node/Bun, .NET/C#, Go, Dart, WebAssembly, or C FFI (including Python via `ctypes`).
 - **Light DOM and Shadow DOM with flexible CSS:** Build with open Declarative Shadow DOM (default) or global Light DOM (`--dom light`, or bare `<template>` wrappers with explicit `<template shadowrootmode="open">` islands). Choose `--css link`, `style`, or `module`, group compatible stylesheets with `--css-bundle`, and use native `@layer` and CSS custom property themes (`--theme`).
 - **Layered hydration, lazy packs, and component assets:** Keep static components scriptless (no browser JavaScript required). Defer offscreen work with `w-hydrate="lazy"` and `w-render="lazy"`, defer shells until use with `w-hydrate="interaction"`, split conditional templates into static packs with `<if lazy>`, or emit bundler-owned deferred components with `--emit-component-assets`.
 - **Fine-grained client state and projection:** `@observable` and `@attr` drive targeted, microtask-batched DOM updates with `<property>Changed()` hooks and `$whenRendered()`. Automatic build-time state projection (plus `compileProjection()` for external bundlers) narrows initial payloads, and components compose cleanly with framework-agnostic external stores.
@@ -37,14 +37,6 @@ dotnet add package Microsoft.WebUI
 
 The NuGet package restores platform-specific `Microsoft.WebUI.Runtime.*` native assets transitively. Azure release validation retains unsigned npm tarballs, unsigned crate archives, signed NuGet packages, and a standalone asset folder containing direct-download native binaries and WASM files as pipeline artifacts. Production runs also attach all four artifact sets to the GitHub Release. Signed `.nupkg` and `.snupkg` files are used for manual NuGet.org publishing.
 NuGet metadata uses `Authors=Microsoft`, the `Microsoft` package owner, a stable project URL, the SPDX `MIT` license expression with license acceptance required, release notes links, discoverability tags, and the required `© Microsoft Corporation. All rights reserved.` copyright notice. NuGet.org publishing is not automatic. Before publishing, staged packages and Authenticode-signable contents must be signed with a Microsoft certificate through the approved signing process.
-
-For Python server-side bindings:
-
-```bash
-pip install ./microsoft_webui-<version>-cp311-abi3-<platform>.whl
-```
-
-`microsoft-webui` is a native PyO3 binding (not `ctypes`) for CPython 3.11+, distributed as prebuilt wheels for Windows, macOS, and manylinux on x86_64 and ARM64, plus one sdist. It is runtime-only: render `webui build` output, but don't compile templates from Python.
 
 ## Learn
 
@@ -149,7 +141,7 @@ For contribution policy, issue guidelines, and the current pull request policy, 
 ## Project layout
 
 ```text
-crates/      Rust crates for the CLI, parser, handler, protocol, FFI, Python bindings, and integrations
+crates/      Rust crates for the CLI, parser, handler, protocol, FFI, and integrations
 packages/    npm packages for the CLI, WebUI Framework, router, and platform binaries
 dotnet/      .NET bindings, runtime packages, and global tool packaging
 go/          Go native C-ABI server-side rendering binding

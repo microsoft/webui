@@ -13,7 +13,7 @@ structure, rendering, and deployment.
 | [Routing](/build/routing/) | Nested routes, navigation, loaders, and actions |
 | [Hydration](/build/hydration/) | Connecting browser behavior to server-rendered HTML |
 | [Performance](/build/performance/) | Measuring and reducing application work |
-| [Backend integrations](/build/integrations/) | Rendering with Rust, Node/Bun, Python, .NET, C, or WASM |
+| [Backend integrations](/build/integrations/) | Rendering with Rust, Node/Bun, Go, .NET, Dart, C/FFI, or WASM |
 | [Service-worker rendering](/build/serverless-architecture/) | Browser-hosted rendering and caching |
 
 For release bundles and hosting responsibilities, see

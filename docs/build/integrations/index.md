@@ -18,9 +18,8 @@ Choose an integration with a compatible runtime and native target:
 | [Node.js and Bun](./node) | `@microsoft/webui` on npm; requires its platform-specific native addon |
 | [Go](./go) | `github.com/microsoft/webui/go/v3` with cgo and a matching native SDK |
 | [.NET](./dotnet) | `Microsoft.WebUI` NuGet package with matching native runtime packages |
-| [Python](./python) | Native `microsoft-webui` wheels and source distribution on GitHub Releases; not yet on PyPI |
 | [Dart](./dart) | `package:microsoft_webui` via Pub `git:` (`path: dart`) with `dart:ffi` Native Assets and a matching standalone native SDK; not yet on pub.dev |
-| [C / FFI](./ffi) | Use the shared library's C ABI directly; includes Python `ctypes` examples |
+| [C / FFI](./ffi) | Use the shared library's C ABI directly (including Python `ctypes` and other C-ABI hosts) |
 | [WebAssembly](./wasm) | Generated handler-only, parser-only, or combined bundles for browser-hosted use |
 | [Electron](./electron) | Repository example: render a prebuilt app once and serve it through a custom protocol |
 | [Tauri](./tauri) | Repository example: a Rust snapshot viewer, not a full application backend |
@@ -28,7 +27,7 @@ Choose an integration with a compatible runtime and native target:
 ## How Handlers Work
 
 1. Load `protocol.bin` once at host startup.
-2. Reuse the loaded `Protocol` (or Python `Renderer`) with fresh JSON state and
+2. Reuse the loaded `Protocol` with fresh JSON state and
    render options for each request.
 3. Send the returned HTML, or drive a streaming session while honoring transport
    backpressure.

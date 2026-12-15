@@ -11,8 +11,8 @@ result with its designated function. Your host must support the target's
 native library and ABI; this does not require a JavaScript SSR engine.
 
 Prefer the official [Go module](./go), managed
-[Microsoft.WebUI package](./dotnet), or native [Python package](./python)
-for those languages. Direct FFI and `ctypes` examples below illustrate
+[Microsoft.WebUI package](./dotnet), or [Dart package](./dart)
+for those languages. Direct FFI and Python `ctypes` examples below illustrate
 the lower-level ownership contract.
 
 ## Standalone native SDK
@@ -479,75 +479,184 @@ webui_handler_destroy(handler);
 
 Pass `NULL` for no plugin (equivalent to `webui_handler_create`). See [Plugins](/reference/plugins/) for the available identifiers.
 
-## Python
+## Python (`ctypes`)
 
-Most Python applications should use the `microsoft-webui` package
-instead of using this FFI directly — it is a native PyO3 binding (not a
-`ctypes` wrapper) with a `Renderer` facade, typed `bytes`/`str` returns, and a
-host-driven `StreamingSession`. See [Python](./python) for installation and
-examples.
+Python hosts can call the prebuilt `webui-sdk` shared library directly with the
+standard library's `ctypes` module - no pip package or Rust toolchain is
+required. Download the release-matched `webui-sdk-<version>-<platform>.tar.gz`
+archive from [GitHub Releases](https://github.com/microsoft/webui/releases) (or
+build `cargo build -p microsoft-webui-ffi --release`) and point `ctypes.CDLL`
+at `lib/libwebui_ffi.so`, `lib/libwebui_ffi.dylib`, or `lib/webui_ffi.dll`.
 
-### Advanced fallback: `ctypes`
-
-If no Python wheel covers your environment, `ctypes` is an alternative when
-you can build or obtain a compatible native library. It does not establish
-support for every Python interpreter or target. No extra pip package is
-needed, but you own memory management, argument marshalling, and thread safety.
+`ctypes.CDLL` releases the GIL on every native call, so worker threads can
+share one `WebUIRenderer` concurrently. Calls remain synchronous on the calling
+thread; ASGI hosts (FastAPI, Starlette) should offload `render()` and streaming
+steps with `asyncio.to_thread()` or `anyio.to_thread.run_sync()`.
 
 ```python
+from __future__ import annotations
+
 import ctypes
+import json
+from ctypes import POINTER, Structure, c_char_p, c_size_t, c_ubyte, c_void_p
 from pathlib import Path
-from ctypes import c_char_p, c_size_t, c_uint8, c_void_p, POINTER
+from typing import Any
 
-lib = ctypes.cdll.LoadLibrary("./target/debug/libwebui_ffi.dylib")  # or .so / .dll
 
-lib.webui_protocol_create.argtypes = [POINTER(c_uint8), c_size_t]
-lib.webui_protocol_create.restype = c_void_p
-lib.webui_protocol_destroy.argtypes = [c_void_p]
-lib.webui_handler_create.restype = c_void_p
-lib.webui_handler_destroy.argtypes = [c_void_p]
-lib.webui_handler_render.argtypes = [
-    c_void_p, c_void_p, c_char_p, c_char_p, c_char_p
-]
-lib.webui_handler_render.restype = c_void_p
-lib.webui_render_bytes.argtypes = [c_void_p, POINTER(c_size_t)]
-lib.webui_render_bytes.restype = POINTER(c_uint8)
-lib.webui_render_free.argtypes = [c_void_p]
-lib.webui_render_free.restype = None
-lib.webui_last_error.restype = c_char_p
+class _RenderOptions(Structure):
+    _fields_ = [
+        ("entry_id", c_char_p),
+        ("request_path", c_char_p),
+        ("nonce", c_char_p),
+    ]
 
-protocol_bytes = Path("dist/protocol.bin").read_bytes()
-buffer = (c_uint8 * len(protocol_bytes)).from_buffer_copy(protocol_bytes)
-protocol = lib.webui_protocol_create(buffer, len(protocol_bytes))
-handler = lib.webui_handler_create()
 
-ptr = lib.webui_handler_render(
-    handler,
-    protocol,
-    b'{"title":"Groceries"}',
-    b"index.html",
-    b"/",
-)
+class WebUIRenderer:
+    """Minimal reusable Python wrapper over libwebui_ffi."""
 
-if ptr is None or ptr == 0:
-    print("Error:", lib.webui_last_error().decode("utf-8"))
-else:
-    try:
-        length = c_size_t()
-        data = lib.webui_render_bytes(ptr, ctypes.byref(length))
-        if not data:
-            raise RuntimeError(lib.webui_last_error().decode("utf-8"))
-        print(ctypes.string_at(data, length.value).decode("utf-8"))
-    finally:
-        lib.webui_render_free(ptr)
+    def __init__(
+        self,
+        library_path: str | Path,
+        protocol_path: str | Path,
+        plugin: str | None = "webui",
+    ) -> None:
+        lib = ctypes.CDLL(str(library_path))
+        lib.webui_handler_create_with_plugin.argtypes = [c_char_p]
+        lib.webui_handler_create_with_plugin.restype = c_void_p
+        lib.webui_handler_destroy.argtypes = [c_void_p]
+        lib.webui_handler_destroy.restype = None
+        lib.webui_protocol_create.argtypes = [POINTER(c_ubyte), c_size_t]
+        lib.webui_protocol_create.restype = c_void_p
+        lib.webui_protocol_destroy.argtypes = [c_void_p]
+        lib.webui_protocol_destroy.restype = None
+        lib.webui_handler_render_with_options.argtypes = [
+            c_void_p, c_void_p, c_char_p, POINTER(_RenderOptions),
+        ]
+        lib.webui_handler_render_with_options.restype = c_void_p
+        lib.webui_render_bytes.argtypes = [c_void_p, POINTER(c_size_t)]
+        lib.webui_render_bytes.restype = POINTER(c_ubyte)
+        lib.webui_render_free.argtypes = [c_void_p]
+        lib.webui_render_free.restype = None
+        lib.webui_protocol_render_partial.argtypes = [
+            c_void_p, c_char_p, c_char_p, c_char_p, c_char_p,
+        ]
+        lib.webui_protocol_render_partial.restype = c_void_p
+        lib.webui_protocol_tokens.argtypes = [c_void_p]
+        lib.webui_protocol_tokens.restype = c_void_p
+        lib.webui_free.argtypes = [c_void_p]
+        lib.webui_free.restype = None
+        lib.webui_last_error.argtypes = []
+        lib.webui_last_error.restype = c_char_p
+        self._lib = lib
 
-lib.webui_protocol_destroy(protocol)
-lib.webui_handler_destroy(handler)
+        plugin_arg = plugin.encode("utf-8") if plugin else None
+        self._handler = lib.webui_handler_create_with_plugin(plugin_arg)
+        protocol_bytes = Path(protocol_path).read_bytes()
+        buf = (c_ubyte * len(protocol_bytes)).from_buffer_copy(protocol_bytes)
+        self._protocol = lib.webui_protocol_create(buf, len(protocol_bytes))
+        if not self._handler or not self._protocol:
+            self.close()
+            raise RuntimeError(self._last_error() or "failed to initialize WebUI")
+
+    def _last_error(self) -> str | None:
+        err = self._lib.webui_last_error()
+        return err.decode("utf-8") if err else None
+
+    def render(
+        self,
+        state: dict[str, Any] | bytes | str,
+        *,
+        entry: str = "index.html",
+        request_path: str = "/",
+        nonce: str | None = None,
+    ) -> bytes:
+        state_bytes = (
+            state
+            if isinstance(state, bytes)
+            else state.encode("utf-8")
+            if isinstance(state, str)
+            else json.dumps(state, separators=(",", ":")).encode("utf-8")
+        )
+        opts = _RenderOptions(
+            entry.encode("utf-8"),
+            request_path.encode("utf-8"),
+            nonce.encode("utf-8") if nonce is not None else None,
+        )
+        handle = self._lib.webui_handler_render_with_options(
+            self._handler, self._protocol, state_bytes, ctypes.byref(opts)
+        )
+        if not handle:
+            raise RuntimeError(self._last_error() or "render failed")
+        try:
+            length = c_size_t()
+            data = self._lib.webui_render_bytes(handle, ctypes.byref(length))
+            if not data:
+                raise RuntimeError(self._last_error() or "failed to read render bytes")
+            return ctypes.string_at(data, length.value)
+        finally:
+            self._lib.webui_render_free(handle)
+
+    def render_partial(
+        self,
+        state: dict[str, Any] | bytes | str,
+        *,
+        entry: str = "index.html",
+        request_path: str = "/",
+        inventory: str = "",
+    ) -> bytes:
+        state_bytes = (
+            state
+            if isinstance(state, bytes)
+            else state.encode("utf-8")
+            if isinstance(state, str)
+            else json.dumps(state, separators=(",", ":")).encode("utf-8")
+        )
+        ptr = self._lib.webui_protocol_render_partial(
+            self._protocol,
+            state_bytes,
+            entry.encode("utf-8"),
+            request_path.encode("utf-8"),
+            inventory.encode("utf-8"),
+        )
+        if not ptr:
+            raise RuntimeError(self._last_error() or "render_partial failed")
+        try:
+            return ctypes.string_at(ptr)
+        finally:
+            self._lib.webui_free(ptr)
+
+    def close(self) -> None:
+        if getattr(self, "_protocol", None):
+            self._lib.webui_protocol_destroy(self._protocol)
+            self._protocol = None
+        if getattr(self, "_handler", None):
+            self._lib.webui_handler_destroy(self._handler)
+            self._handler = None
+
+    def __enter__(self) -> WebUIRenderer:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+with WebUIRenderer("./sdk/lib/libwebui_ffi.so", "dist/protocol.bin") as renderer:
+    html_bytes = renderer.render({"title": "Groceries"}, request_path="/")
 ```
 
-> **Why `c_void_p`?** The returned pointer is an opaque document handle, not
-> a C string. Read it through `webui_render_bytes` and copy exactly the
-> returned length before destroying the handle.
+> **Ownership rules for `ctypes`:** Always set `restype = c_void_p` on handle
+> and heap-string functions (defaulting to `c_int` truncates 64-bit pointers).
+> Release full-document handles with `webui_render_free`, strings from
+> `webui_protocol_*` with `webui_free`, and never free borrowed pointers from
+> `webui_last_error` or `webui_streaming_step_view_t`. For progressive
+> streaming, bind the `webui_streaming_session_*` functions and the flat
+> `webui_streaming_step_view_t` struct documented above (copying any borrowed
+> slices with `ctypes.string_at(ptr, length)` before the next session call).
+
+If you prefer a compiled native Python extension over `ctypes`, you can build a
+custom PyO3 module with `maturin` directly against the published
+[`microsoft-webui-handler`](https://crates.io/crates/microsoft-webui-handler)
+crate on crates.io.
 
 ## Go
 

@@ -687,7 +687,6 @@ mod tests {
 
         assert!(build.contains("- hotfix/*"));
         assert!(build.contains(r#"refs/heads/hotfix/v${release_version}"#));
-        assert!(build.contains(r#": "${PYTHON_VERSION:?PYTHON_VERSION is required}""#));
         assert!(build.contains("- stage: ValidateHotfix"));
         assert!(build.contains("cargo xtask check"));
         assert!(build.contains("eq(dependencies.PrepareRelease.result, 'Succeeded')"));
@@ -732,9 +731,221 @@ mod tests {
 
         assert!(cd.contains("- job: SignNuGet"));
         assert!(cd.contains("- job: StageNpmAndCrates"));
-        assert!(cd.contains("- job: StagePythonAndStandalone"));
+        assert!(cd.contains("- job: StageStandalone"));
         assert!(cd.contains(
             "releaseTag: $[ stageDependencies.SignArtifacts.SignNuGet.outputs['release.releaseTag'] ]"
         ));
+    }
+
+    fn strip_yaml_comments(source: &str) -> String {
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn stage_blocks(source: &str) -> Vec<(&str, &str)> {
+        let mut starts = Vec::new();
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            if let Some(rest) = line.strip_prefix("- stage:") {
+                starts.push((rest.trim(), offset));
+            }
+            offset += line.len();
+        }
+        assert!(!starts.is_empty(), "could not locate stage definitions");
+        starts
+            .iter()
+            .enumerate()
+            .map(|(index, &(name, start))| {
+                let end = starts
+                    .get(index + 1)
+                    .map_or(source.len(), |&(_, next)| next);
+                (name, &source[start..end])
+            })
+            .collect()
+    }
+
+    fn split_stage_header_and_jobs<'a>(stage_name: &str, stage: &'a str) -> (&'a str, &'a str) {
+        let marker = "\n  jobs:\n";
+        let Some((header, jobs)) = stage.split_once(marker) else {
+            panic!("stage {stage_name} is missing a jobs section");
+        };
+        (header, jobs)
+    }
+
+    fn has_skip_cg_directive(source: &str) -> bool {
+        source.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("skipComponentGovernanceDetection:")
+                || trimmed.contains("variable=skipComponentGovernanceDetection")
+        })
+    }
+
+    fn has_skip_cg_true_assignment(source: &str) -> bool {
+        source.lines().any(|line| {
+            matches!(
+                line.trim(),
+                "skipComponentGovernanceDetection: 'true'"
+                    | "skipComponentGovernanceDetection: true"
+            )
+        })
+    }
+
+    fn assert_cache_assignments(source: &str, key: &str, expected: &str) {
+        let prefix = format!("{key}:");
+        let self_ref = format!("$({key})");
+        for line in source.lines() {
+            if let Some(value) = line.trim().strip_prefix(&prefix) {
+                let value = value.trim();
+                assert!(
+                    value == expected || value == self_ref,
+                    "{key} must be {expected:?} (outside Pipeline.Workspace), found {value:?}"
+                );
+            }
+        }
+    }
+
+    fn has_workspace_cache_path(source: &str) -> bool {
+        const WORKSPACE_VARS: [&str; 3] = [
+            "$(Pipeline.Workspace)",
+            "$(Agent.BuildDirectory)",
+            "$(Build.SourcesDirectory)",
+        ];
+        source.lines().any(|line| {
+            WORKSPACE_VARS.iter().any(|var| line.contains(var))
+                && (line.contains("/.cargo")
+                    || line.contains("\\.cargo")
+                    || line.contains("/.pnpm-store")
+                    || line.contains("\\.pnpm-store"))
+        })
+    }
+
+    fn job_block<'a>(source: &'a str, job: &str, next_job: &str) -> &'a str {
+        let start_marker = format!("  - job: {job}");
+        let end_marker = format!("  - job: {next_job}");
+        let start = source
+            .find(&start_marker)
+            .unwrap_or_else(|| panic!("could not locate job {job}"));
+        let end = source[start + start_marker.len()..]
+            .find(&end_marker)
+            .map(|offset| start + start_marker.len() + offset)
+            .unwrap_or_else(|| panic!("could not locate next job {next_job}"));
+        &source[start..end]
+    }
+
+    #[test]
+    fn release_pipelines_isolate_component_governance_and_caches() {
+        let build = strip_yaml_comments(include_str!(
+            "../../.ado/pipelines/azure-pipelines-build.yml"
+        ));
+        let cd = strip_yaml_comments(include_str!("../../.ado/pipelines/azure-pipelines-cd.yml"));
+        let stages = stage_blocks(&build);
+
+        let Some((_, prepare)) = stages.iter().find(|&&(name, _)| name == "PrepareRelease") else {
+            panic!("missing PrepareRelease stage");
+        };
+        assert!(prepare.contains("ComponentGovernanceComponentDetection@0"));
+        assert!(prepare.contains("sourceScanPath: $(Build.SourcesDirectory)"));
+        assert!(
+            !has_skip_cg_directive(prepare),
+            "PrepareRelease must not disable Component Governance"
+        );
+
+        let expected_cargo_cache = "$(Agent.TempDirectory)/.cargo";
+        let expected_pnpm_store = "$(Agent.TempDirectory)/.pnpm-store";
+        for required_stage in ["ValidateHotfix", "BuildArtifacts"] {
+            let (_, stage) = stages
+                .iter()
+                .find(|&&(name, _)| name == required_stage)
+                .unwrap_or_else(|| panic!("missing {required_stage} stage"));
+            let (header, _) = split_stage_header_and_jobs(required_stage, stage);
+            assert!(header.contains(&format!("CARGO_CACHE_HOME: {expected_cargo_cache}")));
+            assert!(header.contains(&format!("PNPM_STORE_PATH: {expected_pnpm_store}")));
+        }
+
+        for &(name, stage) in &stages {
+            if name == "PrepareRelease" {
+                continue;
+            }
+            let (header, jobs) = split_stage_header_and_jobs(name, stage);
+            assert!(
+                has_skip_cg_true_assignment(header),
+                "non-source stage {name} must set stage-level skipComponentGovernanceDetection: 'true'"
+            );
+            assert!(
+                !has_skip_cg_directive(jobs),
+                "stage {name} jobs must not override skipComponentGovernanceDetection"
+            );
+        }
+
+        assert_cache_assignments(&build, "CARGO_CACHE_HOME", expected_cargo_cache);
+        assert_cache_assignments(&build, "PNPM_STORE_PATH", expected_pnpm_store);
+        assert!(
+            !has_workspace_cache_path(&build),
+            "build pipeline must keep package caches outside Pipeline.Workspace"
+        );
+        assert!(
+            !has_workspace_cache_path(&cd),
+            "CD pipeline must keep package caches outside Pipeline.Workspace"
+        );
+        assert!(
+            !cd.contains("CARGO_CACHE_HOME"),
+            "CD pipeline must not configure CARGO_CACHE_HOME or unpack crates"
+        );
+    }
+
+    #[test]
+    fn release_pipelines_preserve_portable_linux_build_contract() {
+        let build =
+            include_str!("../../.ado/pipelines/azure-pipelines-build.yml").replace("\r\n", "\n");
+        let linux = job_block(&build, "BuildLinuxAssets", "BuildMacOSAssets");
+        let portable = include_str!("../../.ado/build-linux-portable.sh").replace("\r\n", "\n");
+        let dockerfile = include_str!("../../.ado/portable-linux.Dockerfile").replace("\r\n", "\n");
+
+        assert!(
+            !linux.contains("vmImage:"),
+            "Linux release builds must use the 1ES pool rather than a standard Microsoft-hosted agent"
+        );
+        for snippet in [
+            "    pool:\n      name: OneESPool\n      demands:\n      - ImageOverride -equals HostedPoolLinuxImage\n",
+            "-f .ado/portable-linux.Dockerfile -t webui-portable-linux .ado",
+            "--user \"$(id -u):$(id -g)\"",
+            "-w /io webui-portable-linux bash .ado/build-linux-portable.sh",
+            "-e TARGET_TRIPLE -e ARTIFACT_NAME -e RELEASE_VERSION -e SOURCE_DATE_EPOCH",
+            "-v \"$CARGO_CACHE_HOME/registry/cache:/cargo-cache\"",
+            "-v \"$BUILD_ARTIFACT_STAGING_DIRECTORY:/out\"",
+        ] {
+            assert!(
+                linux.contains(snippet),
+                "BuildLinuxAssets missing portable Linux contract snippet: {snippet}"
+            );
+        }
+
+        for snippet in [
+            "export CARGO_TARGET_DIR=/tmp/webui-target",
+            "sha256sum --check --strict -",
+            "\"$rustup_init\" -y --profile minimal --default-toolchain none",
+            "--cli \"$CARGO_TARGET_DIR/$TARGET_TRIPLE/release/webui\"",
+            "GLIBC_2.35",
+        ] {
+            assert!(
+                portable.contains(snippet),
+                ".ado/build-linux-portable.sh missing portable Linux contract snippet: {snippet}"
+            );
+        }
+
+        for snippet in [
+            "FROM ubuntu:22.04@sha256:",
+            "FROM golang:1.25.0-bookworm@sha256:",
+            "COPY --from=go /usr/local/go /opt/go",
+            "gcc-aarch64-linux-gnu g++-aarch64-linux-gnu",
+        ] {
+            assert!(
+                dockerfile.contains(snippet),
+                ".ado/portable-linux.Dockerfile missing portable Linux contract snippet: {snippet}"
+            );
+        }
     }
 }
