@@ -2423,8 +2423,12 @@ function updateRoot(
   let stack: TemplateInstance[] | undefined;
   for (let instance: TemplateInstance | undefined = root; instance; instance = stack?.pop()) {
     const meta = instance.meta;
+    if (gated && instance.scope && !scopeIsKnown(instance.scope)) continue;
     const dp = meta.dp;
-    if (!dp || (gated && instance.scope && !scopeIsKnown(instance.scope))) continue;
+    if (!dp) {
+      if (instance !== root) host.$updateInstance(instance, requireKnown);
+      continue;
+    }
     const textLen = meta.tx?.length ?? 0;
     const attrEnd = instance.targets.length;
     const condLen = instance.conds.length;
@@ -2525,9 +2529,7 @@ function patchAttrAt(
     if (target[name] !== next && !(
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) &&
       shouldPreserveFormEdit(host, el, name)
-    )) {
-      target[name] = next;
-    }
+    )) target[name] = next;
     return;
   }
   const text = isCond ? value ? '' : null : value == null ? null : String(value);

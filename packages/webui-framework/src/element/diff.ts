@@ -64,24 +64,38 @@ export function seedHydratedRepeatKeys(
  * transitions, rows with native live-property item bindings (absent `fs`), and
  * retries after a failed update always reconcile.
  */
+// Classify `meta.dp[itemVar]` once per repeat sync:
+// `0` = `dp` missing `itemVar` (force full), `1` = non-empty `dp[itemVar]`,
+// `2` = empty `dp[itemVar]` (skip scoped), `3` = no `dp` (allow `fs` skip, full on flush).
+function dpKind(meta: TemplateInstance['meta'] | undefined, itemVar: string): number {
+  const dp = meta?.dp;
+  return !dp ? 3 : !Object.hasOwn(dp, itemVar) ? 0 : dp[itemVar].length ? 1 : 2;
+}
+
 function rebindRow(
   instance: TemplateInstance,
   item: unknown,
   rep: RepeatBinding,
-  full?: boolean,
+  full: boolean | undefined,
+  m0: TemplateInstance['meta'] | undefined,
+  k0: number,
 ): void {
   const scope = instance.scope;
   if (!scope) return;
   const partial = rep.partial || undefined;
-  const { dp, fs } = instance.meta;
-  const mode: 1 | 2 = full || !scope.known || (dp && !Object.hasOwn(dp, rep.itemVar)) ? 2 : 1;
+  const meta = instance.meta;
+  const fs = meta.fs;
+  const kind = meta === m0 ? k0 : dpKind(meta, rep.itemVar);
+  const mode: 1 | 2 = full || !scope.known || !kind ? 2 : 1;
   if (
     mode > 1
-    || scope.u
-    || !fs
-    || !scope.partial !== !partial
-    || !Object.is(scope.value, item)
-    || (item && (typeof item === 'object' || typeof item === 'function') && (fs !== 1 || !Object.isFrozen(item)))
+    || (kind !== 2 && (
+      scope.u
+      || !fs
+      || !scope.partial !== !partial
+      || !Object.is(scope.value, item)
+      || (item && (typeof item === 'object' || typeof item === 'function') && (fs !== 1 || !Object.isFrozen(item)))
+    ))
   ) {
     if (mode > (scope.u ?? 0)) scope.u = mode;
   }
@@ -98,10 +112,7 @@ function flushRow(
   const scope = instance.scope;
   const mode = scope ? scope.u : 2;
   if (!mode) return;
-  const dp = mode < 2 ? instance.meta.dp : undefined;
-  if (!dp || dp[rep.itemVar].length) {
-    host.$updateInstance(instance, rep.partial || undefined, dp && rep.itemVar);
-  }
+  host.$updateInstance(instance, rep.partial || undefined, mode < 2 && instance.meta.dp ? rep.itemVar : undefined);
   if (scope) scope.u = 0;
 }
 
@@ -171,10 +182,8 @@ export function parentAcrossShadow(node: Node): Node | null {
 
 /** Cross-realm ShadowRoot-safe ancestry check (`nodeType === 11` + `.host`). */
 export function containsAcrossShadow(ancestor: Node, descendant: Node | null): boolean {
-  let cur: Node | null = descendant;
-  while (cur) {
+  for (let cur = descendant; cur; cur = parentAcrossShadow(cur)) {
     if (cur === ancestor) return true;
-    cur = parentAcrossShadow(cur);
   }
   return false;
 }
@@ -182,21 +191,19 @@ export function containsAcrossShadow(ancestor: Node, descendant: Node | null): b
 /** Progressive `ParentNode.prototype.moveBefore()` with focus-preserving `insertBefore` fallback. */
 export function moveNodeBefore(container: ParentNode & Node, node: Node, ref: Node | null): void {
   if (node.parentNode === container && node.nextSibling === ref) return;
-  const parent = container as ParentNode & { moveBefore?: (n: Node, r: Node | null) => void };
-  if (typeof parent.moveBefore === 'function' && node.isConnected && container.isConnected) {
+  const connected = node.isConnected;
+  const mb = (container as ParentNode & { moveBefore?: (n: Node, r: Node | null) => void }).moveBefore;
+  if (connected && typeof mb === 'function' && container.isConnected) {
     try {
-      parent.moveBefore(node, ref);
+      mb.call(container, node, ref);
       return;
-    } catch {
-      // Fall through to insertBefore.
-    }
+    } catch { /* fall through to insertBefore */ }
   }
-  let active = node.isConnected && node.nodeType === 1
-    ? deepActiveElement(node.ownerDocument)
-    : null;
+  const doc = connected && node.nodeType === 1 ? node.ownerDocument : null;
+  let active = doc ? deepActiveElement(doc) : null;
   if (active && !containsAcrossShadow(node, active)) active = null;
   container.insertBefore(node, ref);
-  if (active?.isConnected && deepActiveElement(active.ownerDocument) !== active) {
+  if (active?.isConnected && deepActiveElement(doc) !== active) {
     (active as HTMLElement).focus?.({ preventScroll: true });
   }
 }
@@ -208,7 +215,7 @@ export function moveInstanceBefore(
   instance: TemplateInstance,
 ): Node | null {
   const nodes = instance.nodes;
-  if (nodes.length === 0) return null;
+  if (!nodes.length) return null;
   const first = nodes[0];
   const last = lastInstanceNode(instance)!;
   if (first === ref || (first.parentNode === container && last.nextSibling === ref)) return last;
@@ -230,10 +237,12 @@ function syncPositional(
   const instances = rep.instances;
   const oldLength = instances.length;
   const reuseCount = Math.min(oldLength, items.length);
+  const m0 = instances[0]?.meta;
+  const k0 = dpKind(m0, rep.itemVar);
   let nextCount = reuseCount;
 
   for (let i = 0; i < reuseCount; i++) {
-    rebindRow(instances[i], items[i], rep, full);
+    rebindRow(instances[i], items[i], rep, full, m0, k0);
   }
   for (let i = reuseCount; i < items.length; i++) {
     const instance = host.$createBlockInstance(
@@ -351,11 +360,13 @@ function reconcileByKey(
   const nextKeys = state.nextKeys;
   const oldLen = instances.length;
   const newLen = items.length;
+  const m0 = instances[0]?.meta;
+  const k0 = dpKind(m0, rep.itemVar);
 
   // 1. Skip common prefix (identical keys already in order at the start).
   let start = 0;
   while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) {
-    rebindRow(instances[start], items[start], rep, full);
+    rebindRow(instances[start], items[start], rep, full, m0, k0);
     start++;
   }
 
@@ -363,7 +374,7 @@ function reconcileByKey(
   let oldEnd = oldLen;
   let newEnd = newLen;
   while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
-    rebindRow(instances[--oldEnd], items[--newEnd], rep, full);
+    rebindRow(instances[--oldEnd], items[--newEnd], rep, full, m0, k0);
   }
 
   const suffixLen = oldLen - oldEnd;
@@ -375,7 +386,7 @@ function reconcileByKey(
   let moved = false;
   let ref: Node | null = null;
 
-  if (midNewLen === 0) {
+  if (!midNewLen) {
     // Pure middle/head deletion: zero Map ops, zero DOM moves.
     for (let i = start; i < oldEnd; i++) {
       host.$removeInstance(instances[i]);
@@ -384,7 +395,7 @@ function reconcileByKey(
   } else {
     // Capture the anchor immediately after the middle range before any removals or moves.
     for (let i = oldEnd; i < oldLen; i++) {
-      if (instances[i].nodes.length > 0) {
+      if (instances[i].nodes.length) {
         ref = instances[i].nodes[0];
         break;
       }
@@ -406,7 +417,7 @@ function reconcileByKey(
       if (oldIdx !== undefined) {
         map.delete(key);
         instance = instances[oldIdx];
-        rebindRow(instance, items[i], rep, full);
+        rebindRow(instance, items[i], rep, full, m0, k0);
         if (oldIdx < maxOld) moved = true;
         else maxOld = oldIdx;
         sources[midCount] = oldIdx + 1;
@@ -432,7 +443,7 @@ function reconcileByKey(
   }
 
   const nextCount = start + midCount + suffixLen;
-  if (suffixLen > 0 && start + midCount !== oldEnd) {
+  if (suffixLen && start + midCount !== oldEnd) {
     if (nextCount > oldLen) instances.length = nextCount;
     instances.copyWithin(start + midCount, oldEnd, oldLen);
   }
@@ -444,17 +455,17 @@ function reconcileByKey(
   nextKeys.length = nextCount;
 
   // Place newly created and non-LIS moved middle instances backward before `ref`.
-  if (midCount > 0) {
+  if (midCount) {
     const lis = moved ? computeLis(sources!, midCount) : undefined;
     let lisIdx = lis ? lis.length - 1 : -1;
     for (let i = midCount - 1; i >= 0; i--) {
       const instance = instances[start + i];
       if (lisIdx >= 0 && i === lis![lisIdx]) {
         lisIdx--;
-      } else if (moved || sources![i] === 0) {
+      } else if (moved || !sources![i]) {
         host.$insertInstanceBefore(ref, container, instance);
       }
-      if (instance.nodes.length > 0) ref = instance.nodes[0];
+      if (instance.nodes.length) ref = instance.nodes[0];
     }
   }
 

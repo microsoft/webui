@@ -164,12 +164,6 @@ function invalidState(element: Element, reason: string): DOMException {
   );
 }
 
-function unqueueTask(task: RenderTask): void {
-  const tasks = pendingTasks?.get(task.element);
-  if (!tasks?.delete(task)) return;
-  if (!tasks.size) pendingTasks?.delete(task.element);
-}
-
 export function unblockRenderWork(element: Element): void {
   if (blocked) untrackWeakElement(blocked, element);
 }
@@ -190,9 +184,8 @@ export function startRenderTask(element: Element): RenderTask {
 
 export function enterRenderTask(task: RenderTask): Set<Completion> | undefined {
   const state = renderState;
-  if (!state) return undefined;
-  const previous = state.active;
-  if (!observingRender || !pendingTasks?.get(task.element)?.has(task)) return previous;
+  const previous = state?.active;
+  if (!state || !observingRender || !pendingTasks?.get(task.element)?.has(task)) return previous;
   state.prune(task.element, task);
   state.active = state.observers.get(task);
   return previous;
@@ -219,7 +212,8 @@ function endRenderTask(
   cancel: boolean,
   error?: { readonly value: unknown },
 ): void {
-  unqueueTask(task);
+  const tasks = pendingTasks?.get(task.element);
+  if (tasks?.delete(task) && !tasks.size) pendingTasks!.delete(task.element);
   const state = renderState;
   const observers = state?.observers.get(task);
   if (!state || !observers) return;

@@ -188,7 +188,8 @@ impl Protocol {
         };
         let component_index = build_component_index(&protocol);
         let has_style_only_inlined = has_style_only_inlined_components(&protocol);
-        let style_resource_index = build_style_resource_index(&protocol);
+        let style_resource_index =
+            build_style_resource_index_with_inlined(&protocol, has_style_only_inlined);
         let effective_style_index = if style_resource_index.is_empty() {
             &component_index
         } else {
@@ -1566,7 +1567,14 @@ fn has_style_only_inlined_components(protocol: &WebUIProtocol) -> bool {
 
 /// Build the exact resource-ID index used by streaming style deduplication.
 pub(crate) fn build_style_resource_index(protocol: &WebUIProtocol) -> HashMap<String, u32> {
-    if protocol.style_chunks.is_empty() && !has_style_only_inlined_components(protocol) {
+    build_style_resource_index_with_inlined(protocol, has_style_only_inlined_components(protocol))
+}
+
+fn build_style_resource_index_with_inlined(
+    protocol: &WebUIProtocol,
+    has_style_only_inlined: bool,
+) -> HashMap<String, u32> {
+    if protocol.style_chunks.is_empty() && !has_style_only_inlined {
         return HashMap::new();
     }
     let mut sorted: Vec<&str> = protocol
@@ -2188,10 +2196,7 @@ fn validate_json(json: &str) -> Result<(), HandlerError> {
 }
 
 fn validate_json_inner(json: &str) -> serde_json::Result<()> {
-    let mut deserializer = serde_json::Deserializer::from_str(json);
-    ValidJson
-        .deserialize(&mut deserializer)
-        .and_then(|_| deserializer.end())
+    raw_json::validate_json(json)
 }
 
 struct ValidJson;

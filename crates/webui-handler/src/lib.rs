@@ -1049,6 +1049,9 @@ impl RenderFragmentIndex {
         // arena from repeatedly reallocating and copying as it is filled.
         let mut attr_names = String::with_capacity(total_fragments * 8);
         let mut route_presence = vec![0u64; ids.len().div_ceil(64)];
+        // Stack cache for `component_owns_css_tree` (0 = unknown, 1 = false, 2 = true)
+        // avoids repeated style-closure hash lookups with zero heap allocation.
+        let mut owns_css_tree_cache = [0u8; 64];
 
         for (slot, id) in ids.iter().enumerate() {
             // Record counts are bounded by the compiled graph, well inside u32.
@@ -1093,7 +1096,20 @@ impl RenderFragmentIndex {
                                 .unwrap_or(NO_PREPARED_SHADOW_STYLE)
                         };
                         let mut detail = u32::from(slot) | COMPONENT_CSS_TREE_KNOWN_BIT;
-                        if WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol) {
+                        let owns_css_tree = if let Some(cached) =
+                            owns_css_tree_cache.get_mut(comp_idx as usize)
+                        {
+                            if *cached == 0 {
+                                *cached = 1 + u8::from(WebUIHandler::component_owns_css_tree(
+                                    &component.fragment_id,
+                                    protocol,
+                                ));
+                            }
+                            *cached == 2
+                        } else {
+                            WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol)
+                        };
+                        if owns_css_tree {
                             detail |= COMPONENT_OWNS_CSS_TREE_BIT;
                         }
                         (comp_idx, detail)
