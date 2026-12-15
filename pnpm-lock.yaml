@@ -442,25 +442,6 @@ importers:
         specifier: 'catalog:'
         version: 7.0.2
 
-  examples/app/native-services:
-    dependencies:
-      '@microsoft/webui-framework':
-        specifier: workspace:*
-        version: link:../../../packages/webui-framework
-    devDependencies:
-      '@microsoft/webui-examples-theme':
-        specifier: workspace:*
-        version: link:../../../packages/webui-examples-theme
-      '@playwright/test':
-        specifier: 'catalog:'
-        version: 1.63.0
-      esbuild:
-        specifier: 'catalog:'
-        version: 0.28.2
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
-
   examples/app/routes:
     devDependencies:
       '@microsoft/webui':
@@ -749,49 +730,6 @@ importers:
       urlpattern-polyfill:
         specifier: 'catalog:'
         version: 10.1.0
-
-  packages/webui-desktop:
-    devDependencies:
-      '@types/node':
-        specifier: 'catalog:'
-        version: 26.5.1
-      esbuild:
-        specifier: 'catalog:'
-        version: 0.28.2
-      typescript:
-        specifier: 'catalog:'
-        version: 7.0.2
-    optionalDependencies:
-      '@microsoft/webui-desktop-darwin-arm64':
-        specifier: workspace:*
-        version: link:../webui-desktop-darwin-arm64
-      '@microsoft/webui-desktop-darwin-x64':
-        specifier: workspace:*
-        version: link:../webui-desktop-darwin-x64
-      '@microsoft/webui-desktop-linux-arm64':
-        specifier: workspace:*
-        version: link:../webui-desktop-linux-arm64
-      '@microsoft/webui-desktop-linux-x64':
-        specifier: workspace:*
-        version: link:../webui-desktop-linux-x64
-      '@microsoft/webui-desktop-win32-arm64':
-        specifier: workspace:*
-        version: link:../webui-desktop-win32-arm64
-      '@microsoft/webui-desktop-win32-x64':
-        specifier: workspace:*
-        version: link:../webui-desktop-win32-x64
-
-  packages/webui-desktop-darwin-arm64: {}
-
-  packages/webui-desktop-darwin-x64: {}
-
-  packages/webui-desktop-linux-arm64: {}
-
-  packages/webui-desktop-linux-x64: {}
-
-  packages/webui-desktop-win32-arm64: {}
-
-  packages/webui-desktop-win32-x64: {}
 
   packages/webui-examples-theme: {}
 

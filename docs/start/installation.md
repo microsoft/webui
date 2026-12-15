@@ -312,7 +312,7 @@ See the [AI authoring reference](/ai) for more detail.
 
 - [Browser interaction](/start/add-interactivity): add the optional component runtime.
 - [Routing](/build/routing): add client-side navigation.
-- [Desktop apps](/build/desktop): run your app in a native system webview.
+- [Language integrations](/build/integrations/): embed the renderer in your backend.
 
 ## Installation policies
 

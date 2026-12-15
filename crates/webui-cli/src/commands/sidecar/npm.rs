@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn resolves_native_sidecars_in_hoisted_and_nested_installs() -> Result<()> {
-        for sidecar in [Sidecar::Desktop, Sidecar::Press] {
+        for sidecar in [Sidecar::Press] {
             let temp = tempfile::tempdir()?;
             let root = fs::canonicalize(temp.path())?;
             assert_eq!(sidecar_near(sidecar, &root)?, None);

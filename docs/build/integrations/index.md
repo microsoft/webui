@@ -25,9 +25,6 @@ Choose an integration with a compatible runtime and native target:
 | [Electron](./electron) | Repository example: render a prebuilt app once and serve it through a custom protocol |
 | [Tauri](./tauri) | Repository example: a Rust snapshot viewer, not a full application backend |
 
-For the native WebUI desktop SDK rather than an Electron or Tauri example, see
-[Desktop Apps](/build/desktop).
-
 ## How Handlers Work
 
 1. Load `protocol.bin` once at host startup.

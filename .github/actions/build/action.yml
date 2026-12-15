@@ -1,5 +1,5 @@
 name: Build WebUI
-description: Shared build steps for WebUI — installs protoc, GTK/WebKitGTK on Linux, Rust, optional wasm-pack, Node.js, pnpm, and optionally .NET, Go, or Dart.
+description: Shared build steps for WebUI — installs protoc, Rust, optional wasm-pack, Node.js, pnpm, and optionally .NET, Go, or Dart.
 
 inputs:
   shared-cache-key:
@@ -46,14 +46,6 @@ inputs:
     description: Skip cargo build and build-examples steps
     required: false
     default: 'false'
-  install-linux-desktop-dependencies:
-    description: Install host GTK4 and WebKitGTK development packages on Linux
-    required: false
-    default: 'true'
-  generate-desktop-assets:
-    description: Build desktop browser assets into target/ for Cargo desktop consumers
-    required: false
-    default: 'true'
 
 runs:
   using: composite
@@ -64,16 +56,6 @@ runs:
       run: |
         Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE"
         Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
-
-    - name: Install Linux desktop dependencies
-      if: runner.os == 'Linux' && inputs.install-linux-desktop-dependencies == 'true'
-      shell: bash
-      # GTK4 and WebKitGTK 6.0 back the Linux desktop backend in
-      # microsoft-webui-desktop's native feature, used by the desktop example.
-      # Workspace validation enables that feature and needs their dev packages.
-      run: |
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq libgtk-4-dev libwebkitgtk-6.0-dev
 
     - name: Install protoc (Linux)
       if: runner.os == 'Linux'
@@ -323,15 +305,10 @@ runs:
         cp dart/pubspec.yaml "$RUNNER_TEMP/dart-pub-bootstrap/pubspec.yaml"
         (cd "$RUNNER_TEMP/dart-pub-bootstrap" && dart pub get)
 
-    - name: Generate desktop browser assets
-      if: inputs.generate-desktop-assets == 'true'
-      shell: bash
-      run: cargo xtask desktop-assets
-
     - name: Build workspace
       if: inputs.skip-build != 'true'
       shell: bash
-      run: cargo build --workspace --exclude xtask --features microsoft-webui-desktop/cli,contact-book-desktop/source
+      run: cargo build --workspace --exclude xtask
 
     - name: Build examples
       if: inputs.skip-build != 'true'

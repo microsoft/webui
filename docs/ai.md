@@ -47,7 +47,6 @@ Do not substitute the latest website for a missing guide.
 | Large virtualized lists or 2D grids | [Virtualized lists and grids](/learn/directives/virtual) |
 | Progressive streaming | [Boundary rules](/learn/directives/boundary) and [streaming integration](/build/hydration#progressive-streaming-hydration) |
 | Routing or separately loaded component assets | [Routing](/build/routing) or [static component assets](/learn/interactivity#loading-static-component-assets) |
-| Desktop apps, native capabilities, or IPC | [Desktop guide](/build/desktop) |
 | Markdown sites built with WebUI Press | [Press reference](/reference/webui-press) |
 | Server bindings or custom build pipelines | [Integrations](/build/integrations/) and the [CLI reference](/reference/cli/) |
 
@@ -1793,20 +1792,6 @@ code, source location, snippet, and a `help:` fix. Branch on the `code`, never
 the message. `--format json` emits one JSON object per error, starter browser
 build warning, state-projection fallback warning, `lazy-static-import-defeat`
 warning, or `native-control-attribute` warning on stdout.
-
-### Desktop apps
-
-Desktop is optional; the same UI composition rules apply inside its webview.
-Before adding a native host or packaging an app, read the
-[desktop guide](/build/desktop) and [desktop CLI](/reference/cli/#webui-desktop).
-Use matching package versions and enable only the capabilities needed.
-
-Native host authority is not automatically renderer authority. For an existing
-HTTP app, read the [local-server contract](/build/desktop#existing-http-application):
-loopback alone is not authentication. For renderer-to-host calls, follow
-[message passing](/build/desktop#message-passing) with explicit grants and
-document-scoped lifetimes. Check each capability's platform and security limits
-in the guide rather than assuming browser access or cross-platform support.
 
 ### External component discovery
 

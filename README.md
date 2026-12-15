@@ -78,13 +78,12 @@ Common commands:
 | `cargo xtask check` | Run the full repository quality gate before commits |
 | `cargo xtask fmt` | Check formatting |
 | `cargo xtask clippy` | Run clippy lints |
-| `cargo xtask test` | Run Rust workspace, WebUI Node package, Go and Dart bindings, release-tag, and desktop contract tests |
+| `cargo xtask test` | Run Rust workspace, WebUI Node package, Go and Dart bindings, and release-tag tests |
 | `cargo xtask test-go` | Check Go formatting, run native race tests and vet, and verify an external SDK consumer |
 | `cargo xtask test-dart` | Check Dart formatting, run static analysis and native FFI tests, and verify a standalone CLI SDK consumer |
 | `cargo xtask e2e` | Run browser end-to-end suites |
 | `cargo xtask build` | Build the workspace and examples |
-| `cargo xtask desktop-assets` | Build desktop browser assets into ignored target output |
-| `cargo xtask package-check` | Generate transient assets and verify Cargo package archives |
+| `cargo xtask package-check` | Stage native CLI assets and verify Cargo package archives |
 | `cargo xtask dev <app>` | Run an example app in development mode |
 | `cargo xtask bench <target>` | Run benchmarks |
 | `cargo xtask build-windows-local` | Manually build and stage Windows MSVC artifacts on macOS |

@@ -60,7 +60,7 @@ output="/out/$ARTIFACT_NAME"
 cargo +"$rust_toolchain" xtask publish-build \
   --target "$TARGET_TRIPLE" \
   --profile release \
-  --portable-only \
+  --native-only \
   --output "$output"
 
 # Audit each exact staged Cargo artifact, including the separate compiler addon.

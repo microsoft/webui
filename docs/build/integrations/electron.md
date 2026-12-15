@@ -70,9 +70,6 @@ scheme is not itself a security boundary.
 The host source is in
 [`examples/integration/electron/`](https://github.com/microsoft/webui/tree/main/examples/integration/electron).
 
-For a native system-webview host with route state and typed IPC, see
-[Desktop Apps](/build/desktop).
-
 ## Performance Notes
 
 - The native addon renders the page synchronously at startup, rather than on

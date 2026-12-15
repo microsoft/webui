@@ -22,8 +22,6 @@ pub enum Commands {
     App(app::AppArgs),
     /// Build a WebUI application from an app folder
     Build(build::BuildArgs),
-    /// Run WebUI desktop tooling through the desktop sidecar backend
-    Desktop(sidecar::SidecarArgs),
     /// Build and serve sites through the native WebUI Press sidecar
     Press(sidecar::SidecarArgs),
     /// Inspect a protocol.bin file and output JSON to stdout

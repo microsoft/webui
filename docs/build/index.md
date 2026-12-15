@@ -14,7 +14,6 @@ structure, rendering, and deployment.
 | [Hydration](/build/hydration/) | Connecting browser behavior to server-rendered HTML |
 | [Performance](/build/performance/) | Measuring and reducing application work |
 | [Backend integrations](/build/integrations/) | Rendering with Rust, Node/Bun, Python, .NET, C, or WASM |
-| [Desktop apps](/build/desktop/) | Running a WebUI application in a native window |
 | [Service-worker rendering](/build/serverless-architecture/) | Browser-hosted rendering and caching |
 
 For release bundles and hosting responsibilities, see
