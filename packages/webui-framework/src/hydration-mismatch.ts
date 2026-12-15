@@ -114,13 +114,39 @@ export function instanceDisagreesWithDom(
   while (stack.length > 0) {
     const instance = stack.pop()!;
     const meta = instance.meta;
-    const dp = meta.dp;
-    if (!dp || !Object.hasOwn(dp, changedRoot)) continue;
-    const entry = dp[changedRoot];
     const paths = (instance.fragment ?? ctx.ownerMeta)?.p;
     const textLen = meta.tx?.length ?? 0;
-    const attrEnd = textLen + (meta.a?.length ?? 0);
+    const attrLen = meta.a?.length ?? 0;
     const condLen = meta.c?.length ?? 0;
+    const dp = meta.dp;
+    if (!dp) {
+      if (instance === root) continue;
+      // Single-root, repeat-free `<if>` subtrees omit `dp`; mirror `updateRoot`'s
+      // fallback by checking every binding on the reached child instance.
+      for (let i = 0; i < textLen; i++) {
+        if (textDiffersFromDom(instance, i, paths, ctx)) return true;
+      }
+      for (let i = 0; i < attrLen; i++) {
+        const el = instance.targets[textLen + i] as Element | undefined;
+        const attr = meta.a![i];
+        if (el && attr && attrDiffersFromDom(el, attr, paths, instance.scope, ctx)) return true;
+      }
+      for (let ci = 0; ci < condLen; ci++) {
+        if (ci < instance.conds.length) {
+          const s = instance.conds[ci];
+          const child = s && 'meta' in s ? s : undefined;
+          if (condDiffersFromDom(meta.c![ci][0], child !== undefined, instance.scope, paths, ctx)) return true;
+          if (child) stack.push(child);
+        }
+      }
+      for (let ri = 0; ri < instance.repeats.length; ri++) {
+        if (repeatDiffersFromDom(instance.repeats[ri], ctx)) return true;
+      }
+      continue;
+    }
+    if (!Object.hasOwn(dp, changedRoot)) continue;
+    const entry = dp[changedRoot];
+    const attrEnd = textLen + attrLen;
     const condEnd = attrEnd + condLen;
     const condDescEnd = condEnd + condLen;
 

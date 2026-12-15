@@ -143,30 +143,8 @@ impl Protocol {
 
     fn new_with_style_metadata(
         mut protocol: WebUIProtocol,
-        mut style_metadata_error: Option<String>,
+        style_metadata_error: Option<String>,
     ) -> Self {
-        if style_metadata_error.is_none() {
-            for (tag, component) in &protocol.components {
-                if !component.template_json.is_empty() {
-                    if let Err(error) = validate_json_inner(&component.template_json) {
-                        style_metadata_error = Some(format!(
-                            "failed to parse template metadata for {tag}: {error}"
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-        if style_metadata_error.is_none() {
-            for (id, fragment) in &protocol.client_fragments {
-                if let Err(error) = validate_json_inner(&fragment.template_json) {
-                    style_metadata_error = Some(format!(
-                        "failed to parse template metadata for {id}: {error}"
-                    ));
-                    break;
-                }
-            }
-        }
         let css_strategy = protocol.css_strategy();
         let component_asset_style_preloads =
             std::mem::take(&mut protocol.component_asset_style_preloads);
@@ -4522,8 +4500,9 @@ mod tests {
         assert_eq!(prepared.tokens(), ["colorBrand"]);
     }
 
-    fn assert_client_fragment_metadata_validation(component_template: Option<&str>) {
-        for (template_json, valid) in [
+    #[test]
+    fn runtime_json_validation_rejects_malformed_and_non_finite_literals() {
+        for (json, valid) in [
             (r#"{"h":"<p>Body</p>","v":8}"#, true),
             ("", false),
             (r#"{"h":"<p>Body</p>","v":8"#, false),
@@ -4536,58 +4515,43 @@ mod tests {
                 true,
             ),
             (r#"{"h":"<p>Body</p>","v":"\uD800"}"#, false),
+            (r#"{"h":"<p>Body</p>","v":"\u+041"}"#, false),
             (r#"{"h":"<p>Body</p>","v":"\uD83D\uDE00"}"#, true),
         ] {
-            let mut document = WebUIProtocol::default();
-            if let Some(template_json) = component_template {
-                document.components.insert(
-                    "app-shell".to_string(),
-                    webui_protocol::ComponentData {
-                        template_json: template_json.to_string(),
-                        ..Default::default()
-                    },
-                );
-            }
-            document.client_fragments.insert(
-                "app-shell::lazy:@0".to_string(),
-                webui_protocol::ClientFragmentData {
-                    owner: "app-shell".to_string(),
-                    entry: true,
-                    template_json: template_json.to_string(),
-                    ..Default::default()
-                },
+            assert_eq!(
+                validate_json_inner(json).is_ok(),
+                valid,
+                "validation mismatch for {json:?}"
             );
-
-            let prepared = Protocol::new(document);
-            let result = prepared.ensure_style_metadata();
-            if valid {
-                assert!(result.is_ok(), "{template_json:?}: {result:?}");
-            } else {
-                assert!(
-                    matches!(result, Err(HandlerError::Invariant(_))),
-                    "{template_json:?}: {result:?}"
-                );
-            }
-            assert!(prepared
-                .template_metadata_cache
-                .read()
-                .is_ok_and(|cache| cache.is_empty()));
         }
     }
 
     #[test]
-    fn protocol_validates_client_fragments_without_components() {
-        assert_client_fragment_metadata_validation(None);
-    }
+    fn protocol_trusts_build_template_metadata_without_eager_parsing() {
+        let mut document = WebUIProtocol::default();
+        document.components.insert(
+            "app-shell".to_string(),
+            webui_protocol::ComponentData {
+                template_json: r#"{"h":"<main></main>","v":8}"#.to_string(),
+                ..Default::default()
+            },
+        );
+        document.client_fragments.insert(
+            "app-shell::lazy:@0".to_string(),
+            webui_protocol::ClientFragmentData {
+                owner: "app-shell".to_string(),
+                entry: true,
+                template_json: r#"{"h":"<p>Body</p>","v":8}"#.to_string(),
+                ..Default::default()
+            },
+        );
 
-    #[test]
-    fn protocol_validates_client_fragments_without_component_templates() {
-        assert_client_fragment_metadata_validation(Some(""));
-    }
-
-    #[test]
-    fn protocol_validates_client_fragments_with_component_templates() {
-        assert_client_fragment_metadata_validation(Some(r#"{"h":"<main></main>","v":8}"#));
+        let prepared = Protocol::new(document);
+        assert!(prepared.ensure_style_metadata().is_ok());
+        assert!(prepared
+            .template_metadata_cache
+            .read()
+            .is_ok_and(|cache| cache.is_empty()));
     }
 
     #[test]

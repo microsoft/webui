@@ -368,10 +368,29 @@ fn validate_unicode(json: &str) -> serde_json::Result<()> {
     Ok(())
 }
 
+#[inline]
+fn hex_nibble(byte: u8) -> Option<u16> {
+    match byte {
+        b'0'..=b'9' => Some(u16::from(byte - b'0')),
+        b'a'..=b'f' => Some(u16::from(byte - b'a' + 10)),
+        b'A'..=b'F' => Some(u16::from(byte - b'A' + 10)),
+        _ => None,
+    }
+}
+
 fn unicode_unit(json: &str, start: usize) -> serde_json::Result<u16> {
-    json.get(start..start + 4)
-        .and_then(|hex| u16::from_str_radix(hex, 16).ok())
-        .ok_or_else(invalid_unicode)
+    let Some(bytes) = json.as_bytes().get(start..start + 4) else {
+        return Err(invalid_unicode());
+    };
+    let (Some(h0), Some(h1), Some(h2), Some(h3)) = (
+        hex_nibble(bytes[0]),
+        hex_nibble(bytes[1]),
+        hex_nibble(bytes[2]),
+        hex_nibble(bytes[3]),
+    ) else {
+        return Err(invalid_unicode());
+    };
+    Ok((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
 }
 
 // Number of decoded UTF-8 bytes in a validated, quoted string. Plain spans
@@ -595,6 +614,8 @@ mod tests {
             "\"raw\nnewline\"",
             "\"raw\x00nul\"",
             "\"\\x41\"",
+            "\"\\u+041\"",
+            "\"\\u-041\"",
             "\"\\uD800\"",
             "\"\\uDC00\"",
             "\"\\uD800\\u0041\"",
