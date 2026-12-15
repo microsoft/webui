@@ -138,7 +138,7 @@ import {
   installInteractionHydration,
   wakeInteractionHydration,
 } from '@microsoft/webui-framework/interaction-hydration.js';
-import { routePreload } from '@microsoft/webui-delivery/router.js';
+import { routePreload } from '@microsoft/webui-delivery/router/preload.js';
 
 const preload = routePreload({ onIntent: () => wakeInteractionHydration() });
 const disposeHydration = installInteractionHydration({
@@ -159,6 +159,8 @@ try {
 }
 ```
 
+Use `router/preload.js` for the static import and keep `router.js` behind
+`import()` so the bundler can defer navigation code until activation.
 Mouse hover can prefetch a route. Pointer-down, focus, keyboard, `input`, and
 `change` interactions start loading the application; an eligible click waits
 until it is ready, while early `input` and `change` edits apply natively without

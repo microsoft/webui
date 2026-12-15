@@ -218,6 +218,27 @@ impl TapeMember {
     }
 
     #[inline]
+    pub(crate) fn key_equals_len(
+        self,
+        input_bytes: &[u8],
+        unescaped_bytes: &[u8],
+        key: &[u8],
+        raw_len: u32,
+    ) -> bool {
+        let flag = self.key_len_and_flag;
+        if (flag & KEY_LEN_MASK) != raw_len {
+            return false;
+        }
+        let source = if flag == raw_len {
+            input_bytes
+        } else {
+            unescaped_bytes
+        };
+        let start = self.key_start as usize;
+        source.get(start..start + key.len()) == Some(key)
+    }
+
+    #[inline]
     pub(crate) fn key_str<'a>(self, input: &'a str, unescaped: &'a str) -> &'a str {
         let start = self.key_start as usize;
         let len = self.key_len();
@@ -707,15 +728,6 @@ impl<'a> TapeObj<'a> {
     }
 
     #[inline]
-    fn with_header(self, header_index: u32) -> Self {
-        match self {
-            Self::Borrowed(tape, _) => Self::Borrowed(tape, header_index),
-            #[cfg(feature = "owned-tape-ref")]
-            Self::Owned(tape, _) => Self::Owned(tape, header_index),
-        }
-    }
-
-    #[inline]
     fn node_ref(self, node_index: u32) -> StateRef<'a> {
         match self {
             Self::Borrowed(tape, _) => tape.node_ref(node_index),
@@ -806,39 +818,23 @@ impl<'a> TapeObj<'a> {
     #[inline]
     pub(crate) fn find_value_node(self, key: &str) -> Option<u32> {
         let (input, arena, header_index) = self.parts();
-        let header = arena.objects.get(header_index as usize).copied()?;
-        let start = header.members_start as usize;
-        let len = header.len as usize;
-        let members = arena.members.get(start..start + len)?;
-        let flags = header.index_mask_and_flags;
-        let mask = flags & OBJ_INDEX_MASK;
-        if mask == 0 && (flags & (OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS)) == 0 {
-            let unescaped = arena.unescaped.as_str();
-            let key_len = key.len();
-            for member in members {
-                if member.key_len() == key_len && member.key_str(input, unescaped) == key {
-                    return Some(member.value_node);
-                }
-            }
-            return None;
-        }
-        if (flags & (OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS)) != 0 {
-            return find_value_node_binary_search(input, arena, header, members, key);
-        }
-        find_value_node_hashed(input, arena, header, members, key)
+        find_value_node_in(input, arena, header_index, key)
     }
 
     #[inline]
     pub(crate) fn lookup_dotted_path(self, path: &str) -> Option<StateRef<'a>> {
-        let (_, arena, _) = self.parts();
+        let (input, arena, header_index) = self.parts();
         let mut parts = path.split('.');
         let first = parts.next()?;
-        let mut node_idx = self.find_value_node(first)?;
+        let mut node_idx = find_value_node_in(input, arena, header_index, first)?;
+        if first.len() == path.len() {
+            return Some(self.node_ref(node_idx));
+        }
         for part in parts {
             let node = arena.nodes.get(node_idx as usize)?;
             match node.kind {
-                TapeKind::Object(header_index) => {
-                    node_idx = self.with_header(header_index).find_value_node(part)?;
+                TapeKind::Object(next_header) => {
+                    node_idx = find_value_node_in(input, arena, next_header, part)?;
                 }
                 TapeKind::Array { len, .. } if part == "length" => {
                     return Some(StateRef::uint(u64::from(len)));
@@ -918,6 +914,33 @@ impl<'a> TapeObj<'a> {
     }
 }
 
+const OBJ_INDEXED_FLAGS: u32 = OBJ_INDEX_MASK | OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS;
+
+#[inline]
+fn find_value_node_in(input: &str, arena: &TapeArena, header_index: u32, key: &str) -> Option<u32> {
+    let header = arena.objects.get(header_index as usize).copied()?;
+    let start = header.members_start as usize;
+    let len = header.len as usize;
+    let members = arena.members.get(start..start + len)?;
+    let flags = header.index_mask_and_flags;
+    if (flags & OBJ_INDEXED_FLAGS) == 0 {
+        let key_bytes = key.as_bytes();
+        let raw_len = u32::try_from(key_bytes.len()).ok()?;
+        let input_bytes = input.as_bytes();
+        let unescaped_bytes = arena.unescaped.as_bytes();
+        for member in members {
+            if member.key_equals_len(input_bytes, unescaped_bytes, key_bytes, raw_len) {
+                return Some(member.value_node);
+            }
+        }
+        return None;
+    }
+    if (flags & (OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS)) != 0 {
+        return find_value_node_binary_search(input, arena, header, members, key);
+    }
+    find_value_node_hashed(input, arena, header, members, key)
+}
+
 #[inline(never)]
 fn find_value_node_hashed(
     input: &str,
@@ -926,18 +949,21 @@ fn find_value_node_hashed(
     members: &[TapeMember],
     key: &str,
 ) -> Option<u32> {
-    let unescaped = arena.unescaped.as_str();
+    let key_bytes = key.as_bytes();
+    let raw_len = u32::try_from(key_bytes.len()).ok()?;
+    let input_bytes = input.as_bytes();
+    let unescaped_bytes = arena.unescaped.as_bytes();
     let mask = (header.index_mask_and_flags & OBJ_INDEX_MASK) as usize;
     let index_start = header.index_start as usize;
     let slots = arena.index_slots.get(index_start..index_start + mask + 1)?;
-    let mut slot = (hash_key_bytes(key.as_bytes()) as usize) & mask;
+    let mut slot = (hash_key_bytes(key_bytes) as usize) & mask;
     for _ in 0..=MAX_HASH_PROBES {
         let entry = slots[slot];
         if entry == EMPTY_INDEX_SLOT {
             return None;
         }
         if let Some(member) = members.get(entry as usize) {
-            if member.key_len() == key.len() && member.key_str(input, unescaped) == key {
+            if member.key_equals_len(input_bytes, unescaped_bytes, key_bytes, raw_len) {
                 return Some(member.value_node);
             }
         }
@@ -1178,5 +1204,78 @@ fn push_tape_node(
                 .unwrap_or("");
             serde_json::to_writer(&mut *out, s)
         }
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use crate::{find_in_state_ref, StateKind};
+
+    fn as_i64(r: Option<StateRef<'_>>) -> Option<i64> {
+        match r?.kind() {
+            StateKind::Int(v) => Some(v),
+            StateKind::Uint(v) => i64::try_from(v).ok(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn lookup_dotted_path_handles_fast_single_dotted_escaped_utf8_and_hashed_objects() {
+        // Object with > LINEAR_OBJECT_MAX (16) keys exercises both linear and hashed lookup paths,
+        // plus escaped keys and multi-byte UTF-8 keys.
+        let mut raw = String::from(
+            r#"{"title":"hi","nested":{"leaf":{"count":42},"café":"ok","a\"b":"quoted"},"#,
+        );
+        for i in 0..20 {
+            raw.push_str(&format!(r#""k{i}":{i},"#));
+        }
+        raw.push_str(r#""tail":"end"}"#);
+
+        let mut buf = JsonTapeBuf::new();
+        let tape = buf.parse(&raw).expect("valid JSON");
+        let root = tape.root();
+        assert_eq!(
+            find_in_state_ref("title", root).and_then(StateRef::as_str),
+            Some("hi"),
+            "single-segment fast path"
+        );
+        assert_eq!(
+            as_i64(find_in_state_ref("nested.leaf.count", root)),
+            Some(42)
+        );
+        assert_eq!(
+            find_in_state_ref("nested.café", root).and_then(StateRef::as_str),
+            Some("ok")
+        );
+        assert_eq!(
+            find_in_state_ref(r#"nested.a"b"#, root).and_then(StateRef::as_str),
+            Some("quoted")
+        );
+        assert_eq!(as_i64(find_in_state_ref("k19", root)), Some(19));
+        assert_eq!(
+            find_in_state_ref("tail", root).and_then(StateRef::as_str),
+            Some("end")
+        );
+        assert!(find_in_state_ref("missing", root).is_none());
+        assert!(find_in_state_ref("nested.leaf.missing", root).is_none());
+        assert!(find_in_state_ref("title.child", root).is_none());
+
+        let owned = OwnedJsonTape::from_string(raw).expect("valid owned JSON");
+        let owned_tape = owned.as_tape();
+        let owned_root = owned_tape.root();
+        assert_eq!(
+            as_i64(find_in_state_ref("nested.leaf.count", owned_root)),
+            Some(42)
+        );
+        assert_eq!(
+            find_in_state_ref("nested.café", owned_root).and_then(StateRef::as_str),
+            Some("ok")
+        );
+        assert_eq!(
+            find_in_state_ref(r#"nested.a"b"#, owned_root).and_then(StateRef::as_str),
+            Some("quoted")
+        );
+        assert_eq!(as_i64(find_in_state_ref("k19", owned_root)), Some(19));
     }
 }

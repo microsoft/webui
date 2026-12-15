@@ -188,8 +188,7 @@ export function prepareRegisteredLinkStyles(
   templates: Record<string, TemplateMeta>,
 ): Promise<void> | undefined {
   let pending: Promise<void>[] | undefined;
-  for (const name in templates) {
-    if (!Object.hasOwn(templates, name)) continue;
+  for (const name of Object.keys(templates)) {
     const ready = prepareTemplateLinkStyles(templates[name]);
     if (ready) (pending ??= []).push(ready);
   }
@@ -837,11 +836,7 @@ function hasDocumentStylesheetPreload(href: string): boolean {
 function hasDefaultPreloadAttributes(
   descriptor: TemplateStylesheetDescriptor,
 ): boolean {
-  return (
-    descriptor.co === null &&
-    descriptor.int.length === 0 &&
-    descriptor.rp.length === 0
-  );
+  return descriptor.co === null && !descriptor.int && !descriptor.rp;
 }
 
 function fallbackResults(
@@ -866,12 +861,9 @@ function unsupportedLinkReason(
     return cause && `${cause} requires native link`;
   }
   return (
-    inl ||
-    dis ||
-    !!ttl ||
-    uns ||
-    (!!typ && typ.toLowerCase() !== 'text/css') ||
-    (!!rp && !isReferrerPolicy(rp))
+    inl || dis || ttl || uns ||
+    (typ && typ.toLowerCase() !== 'text/css') ||
+    (rp && !isReferrerPolicy(rp))
   ) ? 'native' : undefined;
 }
 

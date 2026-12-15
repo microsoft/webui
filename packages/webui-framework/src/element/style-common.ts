@@ -150,7 +150,7 @@ export function collectStyleLinkHrefs(
   if (styles.strategy !== 'link') return undefined;
   const installed = resident?.();
   let hrefs: Set<string> | undefined;
-  for (const id in styles.resources) {
+  for (const id of Object.keys(styles.resources)) {
     const resource = styles.resources[id];
     if (resource.kind === 'link' && !installed?.has(id)) (hrefs ??= new Set()).add(resource.href);
   }

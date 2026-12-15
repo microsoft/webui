@@ -6,19 +6,20 @@
 // (including duplicates). Whole leaves keep their original JSON spelling.
 use super::{
     invalid_state_json, partial_serialize_error, raw_json, HandlerError, PartialResponseWithState,
-    ProjectedRawState, ReadSelection,
+    ReadSelection, SelectedRawState,
 };
-use serde_json::{value::RawValue, Result};
+use serde_json::Result;
 use std::collections::BTreeMap;
 use webui_protocol::HydrationReadField;
 
 // Write into the final response buffer: even a whole object/string selected
 // deep inside an event argument needs no intermediate JSON string or Value.
 pub(super) fn serialize(
-    response: PartialResponseWithState<ProjectedRawState<'_>>,
-    events: &ReadSelection<'_>,
+    response: PartialResponseWithState<SelectedRawState<'_>>,
+    events: Option<&ReadSelection<'_>>,
 ) -> std::result::Result<String, HandlerError> {
-    let mut out = vec![b'{'];
+    let mut out = Vec::with_capacity(512);
+    out.push(b'{');
     let write_error = |error: serde_json::Error| partial_serialize_error(&error.to_string());
     for (key, value) in &response.response {
         serde_json::to_writer(&mut out, key).map_err(write_error)?;
@@ -26,19 +27,33 @@ pub(super) fn serialize(
         serde_json::to_writer(&mut out, value).map_err(write_error)?;
         out.push(b',');
     }
-    out.extend_from_slice(br#""state":{"#);
-    for (i, (key, raw)) in response.state.entries.into_iter().enumerate() {
+    out.extend_from_slice(br#""state":"#);
+    let entries = match response.state {
+        SelectedRawState::Full(raw) => {
+            out.extend_from_slice(raw.as_bytes());
+            out.push(b'}');
+            return String::from_utf8(out)
+                .map_err(|error| partial_serialize_error(&error.to_string()));
+        }
+        SelectedRawState::Keys(entries) => entries,
+    };
+    out.push(b'{');
+    for (i, (key, raw)) in entries.into_iter().enumerate() {
         if i != 0 {
             out.push(b',');
         }
         serde_json::to_writer(&mut out, &key).map_err(write_error)?;
         out.push(b':');
-        match events.paths_for(&key)? {
+        match events
+            .map(|reads| reads.paths_for(&key))
+            .transpose()?
+            .flatten()
+        {
             Some(plan) if !plan.paths.is_empty() => {
                 project(raw, &plan.paths, plan.compact_lengths, &mut out)
                     .map_err(|error| invalid_state_json(&error.to_string()))?;
             }
-            _ => out.extend_from_slice(raw.get().as_bytes()),
+            _ => out.extend_from_slice(raw.as_bytes()),
         }
     }
     out.extend_from_slice(b"}}");
@@ -67,7 +82,7 @@ enum Shape<'de> {
 }
 
 fn project(
-    raw: &RawValue,
+    raw: &str,
     paths: &[&[HydrationReadField]],
     compact: bool,
     out: &mut Vec<u8>,
@@ -92,7 +107,7 @@ fn project(
             parent = child;
         }
     }
-    scan(raw.get(), &mut slots, compact)?;
+    scan(raw, &mut slots, compact)?;
     emit(&slots, out)
 }
 
@@ -291,10 +306,9 @@ mod tests {
         let length_path = std::slice::from_ref(&length);
         let other_path = std::slice::from_ref(&other);
         let render = |text: &str, paths: &[&[HydrationReadField]], compact| -> Result<Vec<u8>> {
-            let raw = serde_json::from_str::<&RawValue>(text)?;
-            raw_json::validate_literals(raw)?;
+            raw_json::validate_json(text)?;
             let mut out = Vec::new();
-            project(raw, paths, compact, &mut out)?;
+            project(text, paths, compact, &mut out)?;
             Ok(out)
         };
         let long = format!(r#""{}""#, r#"\ud83d\ude42"#.repeat(1024));

@@ -128,6 +128,7 @@ pub(super) struct PlannedStateRef {
     pub(super) record_sequence: usize,
     pub(super) delta: StateRefDelta,
     pub(super) result_full: bool,
+    pub(super) keep_whole_keys: bool,
 }
 
 /// Plan whether the current range record can reference the immediately
@@ -192,9 +193,11 @@ pub(super) fn commit_range_state(
             history.narrow_keys.clear();
             history.narrow_tags.clear();
         }
-        Some(_) => {
+        Some(plan) => {
             history.full = false;
-            std::mem::swap(&mut history.whole_keys, &mut history.next_whole_keys);
+            if !plan.keep_whole_keys {
+                std::mem::swap(&mut history.whole_keys, &mut history.next_whole_keys);
+            }
             history.next_whole_keys.clear();
             history.narrow_keys.clear();
             history.narrow_tags.clear();
@@ -282,6 +285,7 @@ fn plan_to_full(
                 record_sequence: sequence,
                 delta: StateRefDelta::Empty,
                 result_full: true,
+                keep_whole_keys: false,
             });
         }
         let mut has_unchanged = false;
@@ -298,6 +302,7 @@ fn plan_to_full(
             record_sequence: sequence,
             delta: StateRefDelta::ChangedKeyNames,
             result_full: true,
+            keep_whole_keys: false,
         });
     }
 
@@ -322,6 +327,7 @@ fn plan_to_full(
         record_sequence: sequence,
         delta: StateRefDelta::FullExceptRetained,
         result_full: true,
+        keep_whole_keys: false,
     })
 }
 
@@ -386,6 +392,7 @@ fn plan_from_full_to_projected(
         record_sequence: sequence,
         delta,
         result_full: true,
+        keep_whole_keys: false,
     })
 }
 
@@ -396,6 +403,28 @@ fn plan_projected_to_projected(
     sequence: usize,
     hydration_reads: &mut Option<ReadSelection<'_>>,
 ) -> Option<PlannedStateRef> {
+    // Fast path: identical projected whole-key set with no narrow keys and no
+    // dirty mutations since the prior record — short-circuit on the first key
+    // present in `state_obj` without merging or copying `whole_keys`.
+    if history.changed_keys.is_empty()
+        && history.narrow_keys.is_empty()
+        && history.cur_narrow_keys.is_empty()
+        && history.whole_keys.as_slice() == input.state_key_ids
+    {
+        let has_reused = history.whole_keys.iter().any(|&id| {
+            input
+                .reachability
+                .hydration_key(id)
+                .is_some_and(|key| state_obj.contains_key(key))
+        });
+        return has_reused.then_some(PlannedStateRef {
+            record_sequence: sequence,
+            delta: StateRefDelta::Empty,
+            result_full: false,
+            keep_whole_keys: true,
+        });
+    }
+
     // Never leak an unrequested partial narrow key from the prior record.
     for &nk in &history.narrow_keys {
         if input.state_key_ids.binary_search(&nk).is_err()
@@ -467,6 +496,7 @@ fn plan_projected_to_projected(
         record_sequence: sequence,
         delta,
         result_full: false,
+        keep_whole_keys: false,
     })
 }
 
@@ -835,5 +865,58 @@ mod tests {
         // Small complete extra value fits inside the budget and returns an upper bound.
         let small = json!({"a": [1, 2, "ok"]});
         assert!(walk_value_bytes(StateRef::from_json_value(&small), 1_024, true).is_some());
+    }
+
+    #[test]
+    fn projected_to_projected_unchanged_key_set_fast_path_preserves_history() {
+        let mut protocol = WebUIProtocol::default();
+        protocol.components.insert(
+            "x-card".to_string(),
+            webui_protocol::ComponentData {
+                hydration_keys: vec!["items".to_string()],
+                ..Default::default()
+            },
+        );
+        let handler = crate::Protocol::new(protocol);
+        let reachability = handler.component_reachability();
+        let items_id = reachability.state_key_id("items").expect("interned key");
+        let state_val = json!({ "items": [1, 2, 3], "other": "ignored" });
+        let state_ref = StateRef::from_json_value(&state_val);
+        let state_obj = state_ref.as_object().expect("object");
+
+        let mut history = RangeStateHistory::default();
+        history.record_sequence = Some(1);
+        history.whole_keys.push(items_id);
+
+        let key_ids = [items_id];
+        let input = RangeStateInput {
+            protocol: handler.protocol(),
+            reachability,
+            state: state_ref,
+            checkpoint_tags: &[],
+            state_key_ids: &key_ids,
+            requires_full_state: false,
+        };
+        let mut reads = None;
+        let plan = plan_projected_to_projected(&mut history, &input, state_obj, 1, &mut reads)
+            .expect("unchanged exact-key-set fast path should plan a delta ref");
+        assert!(plan.keep_whole_keys);
+        assert!(matches!(plan.delta, StateRefDelta::Empty));
+        assert!(!plan.result_full);
+
+        // Committing the planned checkpoint must preserve `whole_keys` across consecutive boundaries.
+        commit_range_state(&mut history, 2, &input, Some(plan), false);
+        assert_eq!(history.whole_keys.as_slice(), &[items_id]);
+        assert_eq!(history.record_sequence, Some(2));
+        assert!(!history.full);
+
+        // Once a key mutates, the fast path must not claim an Empty delta.
+        history.changed_keys.record("items");
+        let dirty_plan =
+            plan_projected_to_projected(&mut history, &input, state_obj, 2, &mut reads);
+        assert!(
+            dirty_plan.is_none() || !dirty_plan.as_ref().is_some_and(|p| p.keep_whole_keys),
+            "mutated key must bypass the unchanged fast path"
+        );
     }
 }

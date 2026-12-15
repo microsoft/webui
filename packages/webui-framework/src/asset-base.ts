@@ -16,7 +16,7 @@ let documentBase: string | undefined;
 let base: string | undefined;
 /** Each document's asset base meta, read once. */
 const published = new WeakMap<Document, string | undefined>();
-const resolvedStyles = new WeakMap<object, { base: string | undefined; path: string; href: string }>();
+const resolvedStyles = new WeakMap<object, readonly [string | undefined, string, string]>();
 
 /**
  * Resolve a compiler-emitted, base-relative asset path to an absolute URL.
@@ -35,11 +35,10 @@ export function resolveAsset(path: string, owner?: Document, stylesheet?: object
       configured = value;
       documentBase = baseURI;
     }
-    if (!stylesheet) return new URL(path, base).href;
-    const cached = resolvedStyles.get(stylesheet);
-    if (cached && cached.base === base && cached.path === path) return cached.href;
+    const cached = stylesheet && resolvedStyles.get(stylesheet);
+    if (cached && cached[0] === base && cached[1] === path) return cached[2];
     const href = new URL(path, base).href;
-    resolvedStyles.set(stylesheet, { base, path, href });
+    if (stylesheet) resolvedStyles.set(stylesheet, [base, path, href]);
     return href;
   } catch {
     return path;

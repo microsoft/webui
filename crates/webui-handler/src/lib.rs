@@ -1008,6 +1008,7 @@ pub(crate) struct RenderFragmentIndex {
     attr_names: Box<str>,
     /// One bit per fragment list: does it contain a route fragment?
     route_presence: Box<[u64]>,
+    has_virtual_repeats: bool,
 }
 
 /// A [`RenderFragmentIndex`] bound to the protocol document for one render.
@@ -1049,6 +1050,10 @@ impl RenderFragmentIndex {
         // arena from repeatedly reallocating and copying as it is filled.
         let mut attr_names = String::with_capacity(total_fragments * 8);
         let mut route_presence = vec![0u64; ids.len().div_ceil(64)];
+        let mut has_virtual_repeats = false;
+        // Stack cache for `component_owns_css_tree` (0 = unknown, 1 = false, 2 = true)
+        // avoids repeated style-closure hash lookups with zero heap allocation.
+        let mut owns_css_tree_cache = [0u8; 64];
 
         for (slot, id) in ids.iter().enumerate() {
             // Record counts are bounded by the compiled graph, well inside u32.
@@ -1062,6 +1067,10 @@ impl RenderFragmentIndex {
                 let inner = fragment.fragment.as_ref();
                 if matches!(inner, Some(Fragment::Route(_))) {
                     has_routes = true;
+                }
+                if matches!(inner, Some(Fragment::ForLoop(repeat)) if repeat.virtual_config.is_some())
+                {
+                    has_virtual_repeats = true;
                 }
                 let target = fragment_target_id(fragment)
                     .and_then(|target| slots.get(target).copied())
@@ -1093,7 +1102,20 @@ impl RenderFragmentIndex {
                                 .unwrap_or(NO_PREPARED_SHADOW_STYLE)
                         };
                         let mut detail = u32::from(slot) | COMPONENT_CSS_TREE_KNOWN_BIT;
-                        if WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol) {
+                        let owns_css_tree = if let Some(cached) =
+                            owns_css_tree_cache.get_mut(comp_idx as usize)
+                        {
+                            if *cached == 0 {
+                                *cached = 1 + u8::from(WebUIHandler::component_owns_css_tree(
+                                    &component.fragment_id,
+                                    protocol,
+                                ));
+                            }
+                            *cached == 2
+                        } else {
+                            WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol)
+                        };
+                        if owns_css_tree {
                             detail |= COMPONENT_OWNS_CSS_TREE_BIT;
                         }
                         (comp_idx, detail)
@@ -1133,6 +1155,7 @@ impl RenderFragmentIndex {
             ranges: ranges.into_boxed_slice(),
             attr_names: attr_names.into_boxed_str(),
             route_presence: route_presence.into_boxed_slice(),
+            has_virtual_repeats,
         }
     }
 
@@ -1710,7 +1733,9 @@ fn recycle_borrowed_scope<'protocol, 'state>(
     pool: &mut Vec<BorrowedScope<'protocol, 'state>>,
     mut scope: BorrowedScope<'protocol, 'state>,
 ) {
-    if pool.len() < SCOPE_POOL_CAP {
+    // Only the spill buffer has capacity worth retaining. Pooling inline
+    // bindings would allocate and copy the entire scope for each sibling.
+    if scope.overflow.capacity() != 0 && pool.len() < SCOPE_POOL_CAP {
         scope.clear();
         pool.push(scope);
     }
@@ -3928,7 +3953,7 @@ impl WebUIHandler {
                                 style.style_resource_index,
                             );
                         }
-                        context.writer.write(&style.html)?;
+                        context.writer.write(style.style_html())?;
                         active.static_closure_emitted = true;
                         return Ok(());
                     }
@@ -4155,6 +4180,16 @@ impl WebUIHandler {
             .prepared_shadow_styles
             .get(usize::from(target.shadow_style_slot))
         {
+            if let Some(body) = style.static_link_body() {
+                if context.state_inject.asset_base.is_none()
+                    && context.plugin_hooks & PLUGIN_HOOK_SCOPE == 0
+                {
+                    context.component_attrs.clear();
+                    context.component_borrowed_attrs.clear();
+                    context.collecting_component_attrs = false;
+                    return context.writer.write(body);
+                }
+            }
             context.shadow_style_roots.push(ShadowStyleRoot::new(
                 style.component_index,
                 target.shadow_style_slot,
@@ -4283,9 +4318,11 @@ impl WebUIHandler {
                 "Shadow component `{component}` lost its active style root"
             ))
         })?;
-        context
-            .virtual_ssr
-            .trim_shadow_stack(context.shadow_style_roots.len());
+        if context.render_fragments.index.has_virtual_repeats {
+            context
+                .virtual_ssr
+                .trim_shadow_stack(context.shadow_style_roots.len());
+        }
         Ok(())
     }
 
@@ -4571,7 +4608,10 @@ impl WebUIHandler {
         };
 
         if let Some(root) = structural_value.strip_prefix("shadow_styles:") {
-            context.virtual_ssr.push_shadow_root();
+            // A Light descendant may contribute virtual CSS to this root.
+            if context.render_fragments.index.has_virtual_repeats {
+                context.virtual_ssr.push_shadow_root();
+            }
             return self.process_shadow_style_signal(root, context);
         }
 
@@ -6013,6 +6053,27 @@ mod tests {
             Some(3),
             "synthetic length resolves as a zero-allocation Copy StateRef::Uint"
         );
+    }
+
+    #[test]
+    fn borrowed_scope_pool_only_retains_spill_storage() {
+        let mut pool = Vec::new();
+        let mut scope = BorrowedScope::default();
+        scope.insert("name", BorrowedScopeValue::Absent);
+        recycle_borrowed_scope(&mut pool, scope);
+        assert_eq!(pool.capacity(), 0);
+
+        let mut wide = take_borrowed_scope(&mut pool);
+        for name in ["a", "b", "c", "d", "e"] {
+            wide.insert(name, BorrowedScopeValue::Absent);
+        }
+        let capacity = wide.overflow.capacity();
+        assert!(capacity > 0);
+        recycle_borrowed_scope(&mut pool, wide);
+        let reused = take_borrowed_scope(&mut pool);
+        assert_eq!(reused.overflow.capacity(), capacity);
+        assert!(reused.get("a").is_none());
+        assert!(reused.get("e").is_none());
     }
 
     #[test]
@@ -15657,6 +15718,75 @@ mod tests {
         // Payload paths stay base-relative: the base appears exactly once.
         assert_eq!(data.matches("cdn.example.com").count(), 1, "{data}");
         assert!(data.contains(r#""light-nav.css""#), "{data}");
+    }
+
+    #[test]
+    fn static_shadow_leaf_keeps_its_style_separate_for_direct_entry() -> Result<()> {
+        let protocol = Protocol::new(asset_base_protocol("/assets/"));
+        let [style] = protocol.prepared_shadow_styles() else {
+            panic!("expected a single prepared leaf");
+        };
+        let body = style.static_link_body().expect("static link leaf");
+        assert!(body.contains(style.style_html()));
+        let mut writer = TestWriter::new();
+        WebUIHandler::new().render(
+            &protocol,
+            &test_json!({}),
+            &RenderOptions::new("shadow-card", "/"),
+            &mut writer,
+        )?;
+        assert_eq!(writer.get_content(), body);
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_root_keeps_virtual_css_from_a_light_descendant() -> Result<()> {
+        let mut document = asset_base_protocol("");
+        let card = document
+            .fragments
+            .get_mut("shadow-card")
+            .expect("shadow root");
+        card.fragments.truncate(2);
+        card.fragments.extend([
+            WebUIFragment::raw("<light-list>"),
+            WebUIFragment::component("light-list"),
+            WebUIFragment::raw("</light-list>"),
+            structural_fragment("shadow_virtual_styles"),
+            WebUIFragment::raw("</template>"),
+        ]);
+        document.components.entry("light-list".into()).or_default();
+        document.fragments.insert(
+            "light-list".into(),
+            FragmentList {
+                fragments: vec![WebUIFragment::for_loop_with_virtual(
+                    "item",
+                    "items",
+                    "row",
+                    Some(webui_protocol::VirtualRepeatConfig {
+                        mode: webui_protocol::VirtualMode::Fixed as i32,
+                        row_size: 44.0,
+                        ..Default::default()
+                    }),
+                )],
+                ..Default::default()
+            },
+        );
+        document.fragments.insert(
+            "row".into(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>row</div>")],
+                ..Default::default()
+            },
+        );
+        document.populate_style_closures(&["index.html"]);
+        let html = render_with_webui_plugin(&document, &test_json!({"items": vec![1; 50]}))?;
+        let body = html
+            .split_once("</template>")
+            .expect("closed Shadow root")
+            .0;
+        assert!(body.contains("data-webui-resource=\"webui-virtual-ssr\""));
+        assert!(body.contains("block-size:440px"));
+        Ok(())
     }
 
     #[test]

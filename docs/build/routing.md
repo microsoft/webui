@@ -341,8 +341,12 @@ When serving Link-mode partials, `PartialNavigation::preload_link_header()`
 HTTP header for delta route stylesheets so early preload warming can begin as
 soon as response headers arrive.
 
-For interaction-deferred apps, create the same `routePreload({ onIntent })`
-policy and call its `prepare()` method before activation. It listens to both
+For interaction-deferred apps, import `routePreload` from
+`@microsoft/webui-delivery/router/preload.js` and dynamically import
+`@microsoft/webui-delivery/router.js` on activation. Importing the same entry
+both statically and dynamically can put the entire router in the initial bundle.
+Create `routePreload({ onIntent })` and call `prepare()` before activation
+([example](/build/hydration#interaction-triggered-application-hydration)). It listens to both
 `pointermove` and `focusin`, starts one bounded JSON prefetch (and honors `Link`
 preload headers) without loading the router or a stream decoder. Pass that policy
 and a configured cache to `router.start()` to adopt the request without another
