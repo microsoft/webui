@@ -76,7 +76,7 @@ the authored component graph and router until interaction. The compiler marks
 the rendered root. Compose
 `@microsoft/webui-framework/interaction-hydration.js` with the
 framework-agnostic `routePreload()` policy from
-`@microsoft/webui-delivery/router.js`. Its `prepare()` method can prefetch one
+`@microsoft/webui-delivery/router/preload.js`. Its `prepare()` method can prefetch one
 hovered route partial, then activate components and router without refetching.
 
 Use this only once in the active document, on a component with a matching

@@ -523,6 +523,47 @@ fn collect_repeat_item_vars(meta: &TemplateMeta, section_count: usize) -> Vec<Op
     repeat_item_var
 }
 
+fn count_bits_at_least_two(bits: &[u64]) -> bool {
+    let mut total = 0u32;
+    for &word in bits {
+        total = total.saturating_add(word.count_ones());
+        if total >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_has_descendant_repeat(meta: &TemplateMeta, section_count: usize) -> Vec<bool> {
+    let mut has_repeat: Vec<bool> = (0..section_count)
+        .map(|idx| !section_at(meta, idx).repeats.is_empty())
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for s_idx in 0..section_count {
+            if has_repeat[s_idx] {
+                continue;
+            }
+            for &(_, block_idx) in &section_at(meta, s_idx).conditionals {
+                let child_idx = block_idx + 1;
+                if child_idx < section_count && has_repeat[child_idx] {
+                    has_repeat[s_idx] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    has_repeat
+}
+
+struct CondDpContext<'a> {
+    needs: &'a [Vec<u64>],
+    reachable: &'a [Vec<u64>],
+    has_descendant_repeat: &'a [bool],
+}
+
 fn compute_emit_dp(
     meta: &TemplateMeta,
     interns: &RootInterner<'_>,
@@ -533,6 +574,12 @@ fn compute_emit_dp(
     let section_count = reachable.len();
     let mut emit_dp = vec![false; section_count];
     emit_dp[0] = true;
+    let has_descendant_repeat = compute_has_descendant_repeat(meta, section_count);
+    let cond_ctx = CondDpContext {
+        needs,
+        reachable,
+        has_descendant_repeat: &has_descendant_repeat,
+    };
 
     for s_idx in 1..section_count {
         if let Some(item_var) = repeat_item_var[s_idx] {
@@ -550,7 +597,7 @@ fn compute_emit_dp(
         changed = false;
         for s_idx in 0..section_count {
             let section = section_at(meta, s_idx);
-            changed |= propagate_cond_emit_dp(section, reachable, &mut emit_dp, s_idx);
+            changed |= propagate_cond_emit_dp(section, &cond_ctx, &mut emit_dp, s_idx);
             if !emit_dp[s_idx]
                 && repeat_needs_parent_dp(section, interns, needs, &reachable[s_idx], &emit_dp)
             {
@@ -564,7 +611,7 @@ fn compute_emit_dp(
 
 fn propagate_cond_emit_dp(
     section: &TemplateSectionMeta,
-    reachable: &[Vec<u64>],
+    ctx: &CondDpContext<'_>,
     emit_dp: &mut [bool],
     s_idx: usize,
 ) -> bool {
@@ -575,11 +622,21 @@ fn propagate_cond_emit_dp(
         if child_idx >= section_count {
             continue;
         }
-        if emit_dp[s_idx] && !emit_dp[child_idx] && has_any_bit(&reachable[child_idx]) {
+        // A conditional subtree whose bindings all depend on a single root and
+        // contains no nested repeats needs no `dp` map: parent `dp[root]` only
+        // descends when that root changes, so `$updateInstance` updates every
+        // binding directly without redundant per-block `dp` metadata.
+        let child_needs_dp =
+            count_bits_at_least_two(&ctx.needs[child_idx]) || ctx.has_descendant_repeat[child_idx];
+        if emit_dp[s_idx]
+            && !emit_dp[child_idx]
+            && child_needs_dp
+            && has_any_bit(&ctx.reachable[child_idx])
+        {
             emit_dp[child_idx] = true;
             changed = true;
         }
-        if emit_dp[child_idx] && !emit_dp[s_idx] && has_any_bit(&reachable[s_idx]) {
+        if emit_dp[child_idx] && !emit_dp[s_idx] && has_any_bit(&ctx.reachable[s_idx]) {
             emit_dp[s_idx] = true;
             changed = true;
         }
@@ -907,8 +964,18 @@ mod tests {
             json.contains(r#""dp":{"show":[0],"both":[3],"secret":[-1]}"#),
             "{json}"
         );
-        assert!(json.contains(r#""dp":{"secret":[0]}"#), "{json}");
-        assert!(json.contains(r#""dp":{"both":[0]}"#), "{json}");
+        // Single-root repeat-free `<if>` children omit redundant `dp` maps;
+        // `updateRoot` reconciles them directly via `$updateInstance`.
+        assert!(!json.contains(r#""dp":{"secret":[0]}"#), "{json}");
+        assert!(!json.contains(r#""dp":{"both":[0]}"#), "{json}");
+
+        // Multi-root `<if>` children still emit `dp` so unrelated root writes stay targeted.
+        let multi = r#"<div><if condition="show"><span>{{a}}</span><em>{{b}}</em></if></div>"#;
+        let multi_json = generate_compiled_template("test-cond-multi", multi).unwrap();
+        assert!(
+            multi_json.contains(r#""dp":{"a":[0],"b":[1]}"#),
+            "{multi_json}"
+        );
     }
 
     #[test]

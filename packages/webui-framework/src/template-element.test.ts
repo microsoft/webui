@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES, REQUEST_UPDATE } from './render-scheduler.js';
+import { FLUSH_UPDATES, RENDER_PENDING, REQUEST_UPDATE } from './render-scheduler.js';
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import type { TemplateBlockMeta, TemplateMeta } from './template.js';
@@ -1277,6 +1277,11 @@ describe('TemplateElement.connectedCallback — streamed-host (data-ws) deferral
       assert.equal(warned, false, 'a marked streamed host must never warn about in-flight metadata');
       assert.equal((el as unknown as { $deferredSSR: boolean }).$deferredSSR, true);
       assert.equal((el as unknown as { $ready: boolean }).$ready, true);
+      assert.equal(el.$hydratedFromSSR, true);
+      assert.equal(el['$hydrated'], false);
+      for (const key of ['$root', '$templateState', '$dirtyPaths', '$mountPhase', RENDER_PENDING]) {
+        assert.equal(Object.hasOwn(el, key), false, `dormant host allocated ${String(key)}`);
+      }
       // The marker stays until the boundary activates the instance.
       assert.equal((el as unknown as { hasAttribute(n: string): boolean }).hasAttribute('data-ws'), true);
     } finally {
@@ -3886,4 +3891,63 @@ describe('coalesced disconnectedCallback teardown and bounded background disposa
       else Reflect.deleteProperty(globalThis, 'scheduler');
     }
   });
+});
+
+test('updateRoot descends into single-root dp-less conditional subtrees', () => {
+  const innerMeta: TemplateBlockMeta = {
+    h: '',
+    tx: [[[0, 0], [0]]],
+  };
+  const outerMeta: TemplateBlockMeta = {
+    h: '',
+    tx: [[[0, 0], [0]]],
+    c: [[[() => true, [0]], 1, [0, 0]]],
+  };
+  const rootMeta: TemplateMeta = {
+    v: TEMPLATE_META_VERSION,
+    h: '',
+    c: [[[() => true, [0]], 0, [0, 0]]],
+    dp: { count: [0, -1] },
+    p: ['count'],
+    b: [outerMeta, innerMeta],
+  };
+
+  const outerText = { nodeType: 3, data: '0' } as unknown as Text;
+  const innerText = { nodeType: 3, data: '0' } as unknown as Text;
+  const innerInst: TemplateInstance = {
+    meta: innerMeta,
+    container: null,
+    nodes: [innerText],
+    targets: [innerText],
+    conds: [],
+    repeats: [],
+  };
+  const outerInst: TemplateInstance = {
+    meta: outerMeta,
+    container: null,
+    nodes: [outerText],
+    targets: [outerText],
+    conds: [innerInst],
+    repeats: [],
+  };
+  const rootInst: TemplateInstance = {
+    meta: rootMeta,
+    container: null,
+    nodes: [],
+    targets: [],
+    conds: [outerInst],
+    repeats: [],
+  };
+  const host = Object.assign(new TemplateElement(), { count: 7 });
+  Object.defineProperties(host, {
+    $meta: { value: rootMeta },
+    $ready: { value: true },
+    $root: { value: rootInst },
+    $observableNames: { value: () => new Set(['count']) },
+  });
+
+  host[REQUEST_UPDATE]('count');
+  host[FLUSH_UPDATES]();
+  assert.equal(outerText.data, '7', 'dp-less single-root outer conditional updates on root dirty flush');
+  assert.equal(innerText.data, '7', 'nested dp-less conditional updates via $updateInstance descent');
 });

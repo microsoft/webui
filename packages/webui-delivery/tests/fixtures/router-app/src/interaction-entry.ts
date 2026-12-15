@@ -5,9 +5,7 @@ import {
   installInteractionHydration,
   wakeInteractionHydration,
 } from '@microsoft/webui-framework/interaction-hydration.js';
-import {
-  routePreload,
-} from '@microsoft/webui-delivery/router.js';
+import { routePreload } from '@microsoft/webui-delivery/router/preload.js';
 import { routerConfig } from './router-config';
 
 let activation: Promise<void> | undefined;

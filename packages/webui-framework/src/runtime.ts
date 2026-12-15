@@ -24,21 +24,20 @@ declare const __WEBUI_DEV__: boolean;
 
 function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void {
   const cat = styles as ComponentStyles | undefined;
-  const s = cat?.strategy;
+  const c = cat?.strategy?.[0];
   const closures = cat?.closures;
-  if (s && closures) {
-    for (const tag in closures) {
-      if (!closures[tag]?.length) continue;
-      const m = t?.[tag];
-      const i = s === 'module' ? 3 : m?.sd && s === 'link' ? 1 : (m && (m.sd || m.h)) || installedStyleCaps ? (s === 'style' ? 2 : s === 'link' ? 0 : -1) : -1;
-      if (i >= 0 && !(installedStyleCaps & (1 << i))) {
-        let hint = '';
-        if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-          const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
-          hint = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
-        }
-        fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${hint}.`);
+  if (!c || !closures) return;
+  for (const tag in closures) {
+    if (!closures[tag]?.length) continue;
+    const m = t?.[tag];
+    const i = c === 'm' ? 3 : c === 'l' && m?.sd ? 1 : m?.sd || m?.h || installedStyleCaps ? (c === 's' ? 2 : c === 'l' ? 0 : -1) : -1;
+    if (i >= 0 && !(installedStyleCaps & (1 << i))) {
+      let h = '';
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
+        h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
       }
+      fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
     }
   }
 }
@@ -98,11 +97,8 @@ export interface RuntimeOptions {
 export function startRuntime(options?: RuntimeOptions): void {
   const styles = options?.styles;
   if (styles) {
-    if (Array.isArray(styles)) {
-      for (let i = 0; i < styles.length; i++) styles[i]();
-    } else {
-      (styles as StyleInstaller)();
-    }
+    if (Array.isArray(styles)) for (const s of styles) s();
+    else (styles as StyleInstaller)();
   }
   options?.renderCompletion?.();
   installTemplateRegistry();

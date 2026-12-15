@@ -38,11 +38,10 @@ export function resolveAsset(path: string, owner?: Document, stylesheet?: object
       configured = value;
       documentBase = baseURI;
     }
-    if (!stylesheet) return new URL(path, base).href;
-    const cached = resolvedStyles.get(stylesheet);
+    const cached = stylesheet && resolvedStyles.get(stylesheet);
     if (cached && cached[0] === base && cached[1] === path) return cached[2];
     const href = new URL(path, base).href;
-    resolvedStyles.set(stylesheet, [base, path, href]);
+    if (stylesheet) resolvedStyles.set(stylesheet, [base, path, href]);
     return href;
   } catch {
     return path;

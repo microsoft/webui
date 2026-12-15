@@ -80,13 +80,8 @@ type Released = readonly [bit: number | undefined, template: WeakRef<TemplateMet
  */
 type Armed = readonly [region: string, url: string, trigger: number, styles?: readonly string[]];
 
-const INTENT = 1;
-const EAGER = 3;
-const DEMAND = 4;
 const INTENT_EVENTS = 'pointerover,focusin,touchstart,pointerdown'.split(',');
 const LISTEN = { capture: true, passive: true };
-/** Matches the delivery request deadline. */
-const PACK_TIMEOUT_MS = 10_000;
 const noop = (): void => {};
 function mapEntry<K extends object, V>(map: WeakMap<K, V>, key: K, create: () => V): V;
 function mapEntry<K, V>(map: Map<K, V>, key: K, create: () => V): V;
@@ -134,8 +129,8 @@ const terminal = new WeakSet<object>();
 const notified = new WeakMap<object, WeakSet<object>>();
 /** Intent, idle, and eager prefetch queues, keyed by owner tag (intent) or trigger code. */
 const queues = new Map<string | number, Map<string, Armed>>();
-let listening = false;
-let releasing = false;
+let listening: boolean | undefined;
+let releasing: boolean | undefined;
 
 /** Ensure hosts with in-flight lazy activations settle at the microtask checkpoint on disconnect. */
 export function disconnectPending(host: LazyHost): void {
@@ -173,14 +168,15 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
 /** Reuse a released region template that is still alive instead of refetching it. */
 function revive(id: string): TemplateMeta | undefined {
   const entry = released.get(id);
+  if (!entry) return;
   released.delete(id);
-  const template = entry?.[1].deref();
-  if (template) {
-    const runtime = window.__webui ??= {};
-    (runtime.templates ??= {})[id] = template;
-    registered.set(id, [entry![0], runtime.inventoryEpoch]);
-    writeBit(runtime, entry![0], true);
-  }
+  const template = entry[1].deref();
+  if (!template) return;
+  const bit = entry[0];
+  const runtime = window.__webui ??= {};
+  (runtime.templates ??= {})[id] = template;
+  registered.set(id, [bit, runtime.inventoryEpoch]);
+  writeBit(runtime, bit, true);
   return template;
 }
 
@@ -232,32 +228,34 @@ export function installing(url: string): boolean {
 /** Fetch and register a pack's missing templates; resolves once they can mount. */
 async function install(region: string, url: string, priority: Priority): Promise<void> {
   const response = await fetch(resolveAsset(url), {
-    priority, signal: AbortSignal.timeout?.(PACK_TIMEOUT_MS),
+    priority, signal: AbortSignal.timeout?.(10_000),
   } as RequestInit);
   if (!response.ok) {
     if (response.status === 404 || response.status === 410) terminal.add(loads.get(url)!);
-    fail(`Pack ${url} failed with HTTP ${response.status}.`);
+    fail(`Lazy region pack ${url} failed with HTTP ${response.status}.`);
   }
   const pack = await response.json() as TemplatePack;
   if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) mismatch(url, region);
   const runtime = window.__webui ??= {};
   const epoch = runtime.inventoryEpoch;
   const registry = getTemplateRegistry();
-  const templates = pack.templates ?? {};
+  const templates = pack.templates;
   const stale = unready.get(url);
   let fresh: Record<string, TemplateMeta> | undefined;
-  let freshIds: string[] | undefined;
-  for (const id in templates) {
-    const t = templates[id];
-    if (
-      !stale?.has(id)
-      && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
-    ) continue;
-    (fresh ??= {})[id] = t;
-    (freshIds ??= []).push(id);
-    if (priority === 'low') speculativeTemplates.add(t);
+  const freshIds = new Set<string>();
+  if (templates) {
+    for (const id of Object.keys(templates)) {
+      const t = templates[id];
+      if (
+        !stale?.has(id)
+        && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
+      ) continue;
+      (fresh ??= {})[id] = t;
+      freshIds.add(id);
+      if (priority === 'low') speculativeTemplates.add(t);
+    }
   }
-  unready.set(url, new Set(freshIds));
+  unready.set(url, freshIds);
   const waits: PromiseLike<unknown>[] = [];
   if (fresh) {
     installTemplateRegistry();
@@ -331,6 +329,11 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
  * failures are reported at most once per owner (and globally for uncanceled
  * fallback reporting) and never left in a retryable state.
  */
+function dropPending(host: LazyHost, entries: Map<ActivationKey, Activation>, key: ActivationKey): void {
+  entries.delete(key);
+  if (!entries.size) pending.delete(host);
+}
+
 function track(
   host: LazyHost,
   key: ActivationKey,
@@ -349,8 +352,7 @@ function track(
   queueRenderTask(entry);
   const done = (error?: { readonly value: unknown }): void => {
     if (entries.get(key) !== entry) return;
-    entries.delete(key);
-    if (!entries.size) pending.delete(host);
+    dropPending(host, entries, key);
     hydrating.delete(entry);
     const before = enterRenderTask(entry);
     try {
@@ -396,8 +398,7 @@ export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefi
   const entries = pending.get(host);
   const entry = entries?.get(handle);
   if (!entry) return;
-  entries!.delete(handle);
-  if (!entries!.size) pending.delete(host);
+  dropPending(host, entries!, handle);
   cancelRenderTask(entry);
 }
 
@@ -422,10 +423,9 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
     } else if (!within(key.owner, root)) {
       continue;
     }
-    entries.delete(key);
+    dropPending(host, entries, key);
     cancelRenderTask(entry);
   }
-  if (!entries.size) pending.delete(host);
 }
 
 /** Join upgrades inside an SSR-open fragment to its existing lazy work. */
@@ -460,9 +460,8 @@ export function blockOwner(meta: TemplateBlockMeta): TemplateMeta | undefined {
   if ((meta as TemplateMeta).lp && !armable.has(meta)) {
     armable.set(meta, undefined);
     regions(meta as TemplateMeta, (block, [, region, , trigger], url, styles) => {
-      if (trigger && trigger !== DEMAND) {
-        (mapEntry(armable, block, () => []) as Armed[]).push([region as string, url, trigger, styles]);
-      }
+      if (!trigger || trigger === 4 /* DEMAND */) return;
+      (mapEntry(armable, block, () => []) as Armed[]).push([region as string, url, trigger, styles]);
     });
   }
   const triggered = armable.get(meta);
@@ -478,8 +477,7 @@ function regions(
   const packs = template?.lp;
   if (!packs) return;
   forEachBlock(template, block => {
-    if (!block.c) return;
-    for (const cond of block.c) {
+    if (block.c) for (const cond of block.c) {
       const url = packs[cond[1]];
       if (url) visit(block, cond, url, template.lc?.[cond[1]]);
     }
@@ -525,7 +523,7 @@ function arm(list: readonly Armed[]): void {
   for (const armed of list) {
     const [region, url, trigger] = armed;
     if (resolve(region)) continue;
-    const isIntent = trigger === INTENT;
+    const isIntent = trigger === 1 /* INTENT */;
     if (!isIntent && backgroundBlocked(region)) continue;
     if (isIntent && !listening) {
       listening = true;
@@ -537,15 +535,10 @@ function arm(list: readonly Armed[]): void {
     if (!queue) {
       queues.set(key, queue = new Map());
       const flush = (): void => flushQueue(key, true);
-      if (isIntent) {
-        for (let f = document.activeElement; f; f = f.shadowRoot?.activeElement ?? null) {
-          if (f.closest(key as string)) { afterLoad(flush); break; }
-        }
-      } else if (trigger === EAGER) {
-        setTimeout(flush, 0);
-      } else {
-        afterLoad(flush);
-      }
+      let focused: Element | null | undefined = isIntent ? document.activeElement : null;
+      while (focused && !focused.closest(key as string)) focused = focused.shadowRoot?.activeElement;
+      if (trigger === 3 /* EAGER */) setTimeout(flush, 0);
+      else if (!isIntent || focused) afterLoad(flush);
     }
     queue.set(url, armed);
   }
@@ -620,19 +613,20 @@ function releaseInactive(): void {
     // Closing or disposing a view clears its slot from an active TemplateInstance.
     for (const ref of handles) {
       const h = ref.deref();
-      const s = h?.owner.conds[h.index];
-      if (!s || !('meta' in s)) handles.delete(ref);
+      if (!(h?.owner.conds[h.index] as TemplateInstance | undefined)?.meta) handles.delete(ref);
     }
     if (handles.size) continue;
     views.delete(region);
     const record = registered.get(region);
+    if (!record) continue;
     registered.delete(region);
-    const template = record && runtime?.templates?.[region];
+    const [bit, epoch] = record;
+    const template = runtime?.templates?.[region];
     // Template collection already reset this epoch's registry and inventory.
-    if (!template || record[1] !== runtime!.inventoryEpoch) continue;
+    if (!template || epoch !== runtime!.inventoryEpoch) continue;
     delete runtime!.templates![region];
-    released.set(region, [record[0], new WeakRef(template)]);
-    writeBit(runtime!, record[0], false);
+    released.set(region, [bit, new WeakRef(template)]);
+    writeBit(runtime!, bit, false);
   }
 }
 

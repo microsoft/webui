@@ -396,12 +396,20 @@ function installStyles(
       return undefined;
     }
   }
+  const singleShadow = mounting && closure?.length === 1 && closure[0] === rootId &&
+    !isDocument(target) && typeof targetStates.get(target) !== 'object';
   const claimed = mounting && host && catalog.resources.size !== 0
     ? claimSsrComponentStyles(host, target, catalog, flags)
     : undefined;
   // An empty own closure can still need SSR Module resources from its CSS tree.
   if (!closure || (mounting && closure.length === 0 && catalog.resources.size === 0)) return undefined;
   const state = claimed ?? targetStyleState(target, catalog);
+  // Match the fresh-root representation after claiming one complete SSR
+  // resource. Module markers and previously active roots retain their state.
+  if (singleShadow && state.i === rootId && !state.me) {
+    targetStates.set(target, rootId);
+    return undefined;
+  }
   if (hasCompactId(state.c, rootId)) {
     state.dl?.record(host, closure);
     return undefined;

@@ -13,21 +13,6 @@ import {
 
 declare const __WEBUI_DEV__: boolean;
 
-export function failMissingStyle(tag: string, strategy?: string, shadow?: unknown): never {
-  let hint = '';
-  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-    const pair = strategy === 'module'
-      ? ['moduleStyles', 'module']
-      : strategy === 'style'
-        ? ['inlineStyles', 'style']
-        : strategy === 'link'
-          ? shadow ? ['linkStyles', 'link'] : ['lightLinkStyles', 'light-link']
-          : undefined;
-    if (pair) hint = ` (import { ${pair[0]} } from '@microsoft/webui-framework/styles/${pair[1]}.js')`;
-  }
-  fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${hint}.`);
-}
-
 export type LazyLinkWaiter = (
   links: readonly HTMLLinkElement[],
   onError: (link: HTMLLinkElement) => void,
@@ -120,7 +105,15 @@ export function requireComponentStyleRuntime(
   if (componentStyleRuntime && (!meta.sd || installedStyleCaps !== 1)) return componentStyleRuntime;
   const links = containsTemplateLinks(meta);
   if (links || hasCatalogStyleWork(tag, ownerDocument, ssrLight && !componentStyleRuntime)) {
-    failMissingStyle(tag, links ? 'link' : (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles?.strategy, meta.sd);
+    let h = '';
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+      const s = links ? 'link' : (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles?.strategy;
+      h = s === 'module' ? " (import { moduleStyles } from '@microsoft/webui-framework/styles/module.js')"
+        : s === 'style' ? " (import { inlineStyles } from '@microsoft/webui-framework/styles/style.js')"
+        : s === 'link' ? (meta.sd ? " (import { linkStyles } from '@microsoft/webui-framework/styles/link.js')" : " (import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js')")
+        : '';
+    }
+    fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
   }
   return componentStyleRuntime;
 }

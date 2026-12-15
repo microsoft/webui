@@ -276,6 +276,66 @@ describe('instanceDisagreesWithDom', () => {
     const root = makeInstance({ h: '' });
     assert.equal(instanceDisagreesWithDom(root, 'value', makeCtx()), false);
   });
+
+  test('descends into single-root dp-less conditional children and nested dp-less blocks', () => {
+    const innerMeta: TemplateBlockMeta = {
+      h: '',
+      tx: [[[0, 0], [0]]],
+    };
+    const outerMeta: TemplateBlockMeta = {
+      h: '',
+      tx: [[[0, 0], [0]]],
+      a: [['data-secret', ATTR_KIND_ATTRIBUTE, 0]],
+      c: [[cond((r) => Boolean(r(0))), 1, [0, 0]]],
+    };
+    const rootMeta: TemplateMeta = {
+      v: 8,
+      h: '',
+      c: [[cond((r) => Boolean(r(1))), 0, [0, 0]]],
+      dp: { show: [0], secret: [-1] },
+      p: ['secret', 'show'],
+      b: [outerMeta, innerMeta],
+    };
+
+    const innerText = { data: 'ssr' } as unknown as CharacterData;
+    const outerText = { data: 'ssr' } as unknown as CharacterData;
+    const outerAttrs: Record<string, string> = { 'data-secret': 'ssr' };
+    const outerEl = fakeEl(outerAttrs);
+    const inner = makeInstance(innerMeta, [innerText]);
+    const outer = makeInstance(outerMeta, [outerText, outerEl], [inner]);
+    const root = makeInstance(rootMeta, [], [outer]);
+
+    // Matching SSR DOM does not warn.
+    assert.equal(
+      instanceDisagreesWithDom(root, 'secret', makeCtx({ show: true, secret: 'ssr' }, 'ssr', rootMeta)),
+      false,
+    );
+    // Diverged text in a dp-less child warns.
+    assert.equal(
+      instanceDisagreesWithDom(root, 'secret', makeCtx({ show: true, secret: 'changed' }, 'changed', rootMeta)),
+      true,
+    );
+    // Diverged attr in a dp-less child warns even when text agrees.
+    outerText.data = 'changed';
+    innerText.data = 'changed';
+    assert.equal(
+      instanceDisagreesWithDom(root, 'secret', makeCtx({ show: true, secret: 'changed' }, 'changed', rootMeta)),
+      true,
+    );
+    // Diverged nested dp-less conditional child warns even when outer text & attr agree.
+    outerAttrs['data-secret'] = 'changed';
+    innerText.data = 'ssr';
+    assert.equal(
+      instanceDisagreesWithDom(root, 'secret', makeCtx({ show: true, secret: 'changed' }, 'changed', rootMeta)),
+      true,
+    );
+    // When inner text also matches, no mismatch is reported.
+    innerText.data = 'changed';
+    assert.equal(
+      instanceDisagreesWithDom(root, 'secret', makeCtx({ show: true, secret: 'changed' }, 'changed', rootMeta)),
+      false,
+    );
+  });
 });
 
 // ── formatHydrationMismatch ─────────────────────────────────────

@@ -7,7 +7,7 @@ export const RENDER = Symbol('render');
 export const RENDER_PENDING = Symbol('render.pending');
 
 export interface RenderTarget extends Element {
-  [RENDER_PENDING]: number;
+  [RENDER_PENDING]?: number;
   [RENDER](): void;
 }
 

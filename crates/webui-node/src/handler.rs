@@ -54,6 +54,140 @@ const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 /// Initial capacity for the thread-local N-API UTF-8 string scratch buffer.
 /// Sized for single-pass copying of small/medium JSON payloads without a length pre-scan.
 const INITIAL_JSON_SCRATCH_CAP: usize = 4096;
+/// Stack capacity for short UTF-8 arguments (`entry`, `requestPath`) crossing N-API.
+const SMALL_UTF8_STACK_CAP: usize = 128;
+
+/// Stack-backed short UTF-8 string extractor avoiding heap allocation on the
+/// common `entry` and `requestPath` arguments of hot N-API render calls.
+pub enum SmallUtf8Input {
+    Stack {
+        buf: [u8; SMALL_UTF8_STACK_CAP],
+        len: usize,
+    },
+    Heap(String),
+}
+
+impl SmallUtf8Input {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Stack { buf, len } => {
+                // SAFETY: `SmallUtf8Input::Stack` is only constructed from
+                // `napi_get_value_string_utf8`, which initializes `buf[..*len]` with valid UTF-8.
+                #[expect(
+                    unsafe_code,
+                    reason = "Stack buffer bytes were validated as UTF-8 by napi_get_value_string_utf8 at construction"
+                )]
+                unsafe {
+                    std::str::from_utf8_unchecked(&buf[..*len])
+                }
+            }
+            Self::Heap(text) => text.as_str(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        unsafe_code,
+        reason = "Fallback heap UTF-8 extraction requires String::from_napi_value"
+    )]
+    unsafe fn from_napi_heap(
+        env: napi::sys::napi_env,
+        napi_val: napi::sys::napi_value,
+    ) -> napi::Result<Self> {
+        // SAFETY: Fallback to standard heap String extraction for strings >= 124 UTF-8 bytes.
+        let owned = unsafe { String::from_napi_value(env, napi_val) }?;
+        Ok(Self::Heap(owned))
+    }
+
+    #[cfg(test)]
+    fn from_test_str(text: &str) -> Self {
+        if text.len().saturating_add(4) < SMALL_UTF8_STACK_CAP {
+            let mut buf = [0u8; SMALL_UTF8_STACK_CAP];
+            buf[..text.len()].copy_from_slice(text.as_bytes());
+            Self::Stack {
+                buf,
+                len: text.len(),
+            }
+        } else {
+            Self::Heap(text.to_owned())
+        }
+    }
+}
+
+impl TypeName for SmallUtf8Input {
+    fn type_name() -> &'static str {
+        "string"
+    }
+
+    fn value_type() -> napi::ValueType {
+        napi::ValueType::String
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "N-API string type validation requires napi_typeof"
+)]
+impl ValidateNapiValue for SmallUtf8Input {
+    unsafe fn validate(
+        env: napi::sys::napi_env,
+        napi_val: napi::sys::napi_value,
+    ) -> napi::Result<napi::sys::napi_value> {
+        let mut value_type = 0;
+        // SAFETY: `env` and `napi_val` are valid N-API handles supplied by the runtime.
+        let status = unsafe { napi::sys::napi_typeof(env, napi_val, &mut value_type) };
+        if status != napi::sys::Status::napi_ok {
+            return Err(NapiError::new(
+                napi::Status::from(status),
+                "Failed to inspect string argument type",
+            ));
+        }
+        if value_type != napi::sys::ValueType::napi_string {
+            return Err(NapiError::new(
+                napi::Status::StringExpected,
+                "Expected a string",
+            ));
+        }
+        Ok(ptr::null_mut())
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "Single-pass stack UTF-8 extraction requires napi_get_value_string_utf8"
+)]
+impl FromNapiValue for SmallUtf8Input {
+    unsafe fn from_napi_value(
+        env: napi::sys::napi_env,
+        napi_val: napi::sys::napi_value,
+    ) -> napi::Result<Self> {
+        let mut buf = [0u8; SMALL_UTF8_STACK_CAP];
+        let mut written = 0usize;
+        // SAFETY: `buf` has length `SMALL_UTF8_STACK_CAP` (> 5) and `napi_val` is validated as a JS string.
+        let status = unsafe {
+            napi::sys::napi_get_value_string_utf8(
+                env,
+                napi_val,
+                buf.as_mut_ptr().cast::<c_char>(),
+                SMALL_UTF8_STACK_CAP,
+                &mut written,
+            )
+        };
+        if status != napi::sys::Status::napi_ok {
+            return Err(NapiError::new(
+                napi::Status::from(status),
+                "Failed to read string argument",
+            ));
+        }
+        if written.saturating_add(4) < SMALL_UTF8_STACK_CAP {
+            return Ok(Self::Stack { buf, len: written });
+        }
+        // SAFETY: `env` and `napi_val` are valid N-API string handles.
+        unsafe { Self::from_napi_heap(env, napi_val) }
+    }
+}
 
 thread_local! {
     static THREAD_JSON_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -477,11 +611,11 @@ impl Protocol {
     pub fn render(
         &self,
         state_json: StateJsonInput<'_>,
-        entry: String,
-        request_path: String,
+        entry: SmallUtf8Input,
+        request_path: SmallUtf8Input,
     ) -> napi::Result<Buffer> {
         let state_str = state_json.as_utf8_str()?;
-        let options = RenderOptions::new(&entry, &request_path);
+        let options = RenderOptions::new(entry.as_str(), request_path.as_str());
         with_parsed_tape(state_str, |tape| self.render_buffer(tape, &options))
     }
 
@@ -507,11 +641,12 @@ impl Protocol {
     pub fn render_prepared(
         &self,
         state: &PreparedState,
-        entry: String,
-        request_path: String,
+        entry: SmallUtf8Input,
+        request_path: SmallUtf8Input,
     ) -> napi::Result<Buffer> {
-        let options = RenderOptions::new(&entry, &request_path);
-        self.render_buffer(state.tape.as_ref(), &options)
+        let options = RenderOptions::new(entry.as_str(), request_path.as_str());
+        let tape = state.tape.as_tape();
+        self.render_buffer(&tape, &options)
     }
 
     /// Render a prepared state snapshot overlaid with a small per-request JSON patch.
@@ -520,12 +655,13 @@ impl Protocol {
         &self,
         state: &PreparedState,
         patch_json: StateJsonInput<'_>,
-        entry: String,
-        request_path: String,
+        entry: SmallUtf8Input,
+        request_path: SmallUtf8Input,
     ) -> napi::Result<Buffer> {
         let patch_str = patch_json.as_utf8_str()?;
-        let options = RenderOptions::new(&entry, &request_path);
-        let base_obj = state.tape.root().as_object().ok_or_else(|| {
+        let options = RenderOptions::new(entry.as_str(), request_path.as_str());
+        let base_tape = state.tape.as_tape();
+        let base_obj = base_tape.root().as_object().ok_or_else(|| {
             NapiError::new(
                 napi::Status::InvalidArg,
                 "State JSON error: PreparedState root must be a JSON object to apply a patch",
@@ -539,7 +675,7 @@ impl Protocol {
                 )
             })?;
             if patch_obj.is_empty() {
-                return self.render_buffer(state.tape.as_ref(), &options);
+                return self.render_buffer(&base_tape, &options);
             }
             let patched = PatchedStateObject::new(base_obj, patch_obj);
             self.render_buffer(&patched, &options)
@@ -551,15 +687,15 @@ impl Protocol {
     pub fn render_stream(
         &self,
         state_json: StateJsonInput<'_>,
-        entry: String,
-        request_path: String,
+        entry: SmallUtf8Input,
+        request_path: SmallUtf8Input,
         on_chunk: Function<String>,
     ) -> napi::Result<()> {
         // `on_chunk` runs arbitrary JavaScript while the tape borrows `state_str`.
         // Copy Buffer input into Rust-owned storage before parsing so callback
         // mutations to the caller's JS Buffer cannot alias or invalidate `&str`.
         let owned_json = state_json.into_owned_utf8()?;
-        let options = RenderOptions::new(&entry, &request_path);
+        let options = RenderOptions::new(entry.as_str(), request_path.as_str());
         with_parsed_tape(&owned_json, |tape| {
             render_to_callback(&self.handler, &self.inner, tape, &options, &on_chunk)
         })
@@ -570,13 +706,18 @@ impl Protocol {
     pub fn render_partial(
         &self,
         state_json: StateJsonInput<'_>,
-        entry_id: String,
-        request_path: String,
-        inventory_hex: String,
+        entry_id: SmallUtf8Input,
+        request_path: SmallUtf8Input,
+        inventory_hex: SmallUtf8Input,
     ) -> napi::Result<String> {
         let state_str = state_json.as_utf8_str()?;
         self.inner
-            .render_partial_json(state_str, &entry_id, &request_path, &inventory_hex)
+            .render_partial_json(
+                state_str,
+                entry_id.as_str(),
+                request_path.as_str(),
+                inventory_hex.as_str(),
+            )
             .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
     }
 
@@ -1035,10 +1176,10 @@ fn callback_writer_error() -> HandlerError {
     HandlerError::Writer("Node chunk callback failed".to_owned())
 }
 
-fn render_to_callback<S: StateSource + ?Sized>(
+fn render_to_callback(
     handler: &WebUIHandler,
     protocol: &HandlerProtocol,
-    state: &S,
+    state: &dyn StateSource,
     options: &RenderOptions<'_>,
     on_chunk: &Function<String>,
 ) -> napi::Result<()> {
@@ -1083,8 +1224,8 @@ mod tests {
         let render = |plugin: &str| {
             Protocol::new(Buffer::from(bytes.clone()), Some(plugin.to_string()))?.render(
                 StateJsonInput::Owned(r#"{"name":"WebUI"}"#.to_string()),
-                "index.html".to_string(),
-                "/".to_string(),
+                SmallUtf8Input::from_test_str("index.html"),
+                SmallUtf8Input::from_test_str("/"),
             )
         };
         assert_eq!(render("fast")?.as_ref(), render("fast-v2")?.as_ref());
@@ -1152,13 +1293,13 @@ mod tests {
         let patched_html = protocol.render_prepared_with_patch(
             &prepared,
             StateJsonInput::Borrowed(patch_json.as_bytes()),
-            "index.html".to_string(),
-            "/".to_string(),
+            SmallUtf8Input::from_test_str("index.html"),
+            SmallUtf8Input::from_test_str("/"),
         )?;
         let full_html = protocol.render(
             StateJsonInput::Borrowed(full_json.as_bytes()),
-            "index.html".to_string(),
-            "/".to_string(),
+            SmallUtf8Input::from_test_str("index.html"),
+            SmallUtf8Input::from_test_str("/"),
         )?;
         assert_eq!(patched_html.as_ref(), full_html.as_ref());
 
@@ -1166,11 +1307,14 @@ mod tests {
         let empty_patched = protocol.render_prepared_with_patch(
             &prepared,
             StateJsonInput::Borrowed(b"{}"),
-            "index.html".to_string(),
-            "/".to_string(),
+            SmallUtf8Input::from_test_str("index.html"),
+            SmallUtf8Input::from_test_str("/"),
         )?;
-        let unpatched =
-            protocol.render_prepared(&prepared, "index.html".to_string(), "/".to_string())?;
+        let unpatched = protocol.render_prepared(
+            &prepared,
+            SmallUtf8Input::from_test_str("index.html"),
+            SmallUtf8Input::from_test_str("/"),
+        )?;
         assert_eq!(empty_patched.as_ref(), unpatched.as_ref());
 
         // Non-object patch must return InvalidArg.
@@ -1178,8 +1322,8 @@ mod tests {
             .render_prepared_with_patch(
                 &prepared,
                 StateJsonInput::Borrowed(b"[1,2]"),
-                "index.html".to_string(),
-                "/".to_string(),
+                SmallUtf8Input::from_test_str("index.html"),
+                SmallUtf8Input::from_test_str("/"),
             )
             .err()
             .expect("array patch should fail");
@@ -1296,15 +1440,16 @@ mod tests {
         let first = protocol
             .render(
                 StateJsonInput::Owned(r#"{"name":"First"}"#.to_string()),
-                "index.html".to_string(),
-                "/".to_string(),
+                SmallUtf8Input::from_test_str("index.html"),
+                SmallUtf8Input::from_test_str("/"),
             )
             .expect("first render should succeed");
+        let long_path = format!("/{}", "segment/".repeat(24));
         let second = protocol
             .render(
                 StateJsonInput::Owned(r#"{"name":"世界"}"#.to_string()),
-                "index.html".to_string(),
-                "/".to_string(),
+                SmallUtf8Input::from_test_str("index.html"),
+                SmallUtf8Input::from_test_str(&long_path),
             )
             .expect("second render should succeed");
 
