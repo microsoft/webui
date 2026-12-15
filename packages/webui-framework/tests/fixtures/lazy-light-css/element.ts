@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { lightLinkStyles } from '../../../src/styles/light-link.js';
 import { inlineStyles } from '../../../src/styles/style.js';
 import { staticHosts } from '../../../src/static-hosts.js';
 import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
@@ -12,7 +11,7 @@ registerGeneratedLazyScripts({
   'test-css-owner::lazy:@0': [],
   'test-css-owner::lazy:@1': [],
 }, {});
-startRuntime({ styles: [lightLinkStyles, inlineStyles], staticHosts });
+startRuntime({ styles: inlineStyles, staticHosts });
 
 export class CssOwner extends WebUIElement {
   @observable open = false;

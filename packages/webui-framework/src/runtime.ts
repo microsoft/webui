@@ -64,7 +64,7 @@ export type StyleInstaller = () => void;
 /** Composable opt-in capabilities for {@link startRuntime}. */
 export interface RuntimeOptions {
   /**
-   * Component stylesheet strategy matching your build's `--css` / `--dom` flags:
+   * Single component stylesheet strategy matching your build's `--css` / `--dom` flags:
    * - `linkStyles` (`@microsoft/webui-framework/styles/link.js`) — Shadow + Light `<link>`
    * - `lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js`) — Light-only `<link>`
    * - `inlineStyles` (`@microsoft/webui-framework/styles/style.js`) — `--css style`
@@ -72,7 +72,7 @@ export interface RuntimeOptions {
    *
    * Omit for styleless apps or Light DOM SSR-only apps whose CSS is owned by `<head>`.
    */
-  styles?: StyleInstaller | readonly StyleInstaller[];
+  styles?: StyleInstaller;
   /**
    * Dormant scriptless custom-element host runtime (`staticHosts` from
    * `@microsoft/webui-framework/static-hosts.js`).
@@ -95,11 +95,7 @@ export interface RuntimeOptions {
  * tree-shaken by standard ES module bundlers with zero extra configuration.
  */
 export function startRuntime(options?: RuntimeOptions): void {
-  const styles = options?.styles;
-  if (styles) {
-    if (Array.isArray(styles)) for (const s of styles) s();
-    else (styles as StyleInstaller)();
-  }
+  options?.styles?.();
   options?.renderCompletion?.();
   installTemplateRegistry();
   installHydrationLifecycle();

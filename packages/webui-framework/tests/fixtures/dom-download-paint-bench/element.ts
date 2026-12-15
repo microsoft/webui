@@ -220,7 +220,10 @@ if (!customElements.get('perf-paint-mark')) {
   customElements.define('perf-paint-mark', PerfPaintMark);
 }
 
-startRuntime({ styles: [linkStyles, inlineStyles], renderCompletion });
+startRuntime({
+  styles: location.pathname.includes('-style/') ? inlineStyles : linkStyles,
+  renderCompletion,
+});
 
 export class TestPaintCard extends WebUIElement {
   @attr cid = '';

@@ -3,7 +3,6 @@
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 import { observable, WebUIElement } from '@microsoft/webui-framework';
@@ -23,4 +22,4 @@ class PagesShell extends WebUIElement {
   }
 }
 PagesShell.define('pages-shell');
-startRuntime({ styles: [linkStyles, inlineStyles], staticHosts, renderCompletion });
+startRuntime({ styles: linkStyles, staticHosts, renderCompletion });

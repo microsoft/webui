@@ -67,8 +67,8 @@ test('pure-ESM startRuntime installs only opted-in style, static-host, and rende
     for (const installer of [lightLinkStyles, linkStyles, inlineStyles, moduleStyles, staticHosts, renderCompletion]) {
       assert.equal(typeof installer, 'function');
     }
-    startRuntime({ styles: [lightLinkStyles, inlineStyles], renderCompletion });
-    assert.ok(componentStyleRuntime, 'selected strategy installers compose cleanly on one shared style runtime');
+    startRuntime({ styles: inlineStyles, renderCompletion });
+    assert.ok(componentStyleRuntime, 'selected strategy installer activates the style runtime');
     assert.equal(typeof window.__webuiRegisterComponentStyles, 'function');
   } finally {
     for (const [name, desc] of [

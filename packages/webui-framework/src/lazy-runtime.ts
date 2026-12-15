@@ -80,7 +80,6 @@ type Released = readonly [bit: number | undefined, template: WeakRef<TemplateMet
  */
 type Armed = readonly [region: string, url: string, trigger: number, styles?: readonly string[]];
 
-const INTENT_EVENTS = 'pointerover,focusin,touchstart,pointerdown'.split(',');
 const LISTEN = { capture: true, passive: true };
 const noop = (): void => {};
 function mapEntry<K extends object, V>(map: WeakMap<K, V>, key: K, create: () => V): V;
@@ -245,14 +244,13 @@ async function install(region: string, url: string, priority: Priority): Promise
   const freshIds = new Set<string>();
   if (templates) {
     for (const id of Object.keys(templates)) {
-      const t = templates[id];
       if (
         !stale?.has(id)
         && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
       ) continue;
-      (fresh ??= {})[id] = t;
+      (fresh ??= {})[id] = templates[id];
       freshIds.add(id);
-      if (priority === 'low') speculativeTemplates.add(t);
+      if (priority === 'low') speculativeTemplates.add(templates[id]);
     }
   }
   unready.set(url, freshIds);
@@ -292,10 +290,9 @@ function mismatch(url: string, region: string): never {
   unready.delete(url);
   terminal.add(loads.get(url)!);
   fail(
-    `${url} is not the template pack for lazy region "${region}".` +
-      (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? ' Serve packs from the same build as the page.'
-        : ''),
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
+      : `${url} != "${region}"`,
   );
 }
 
@@ -560,7 +557,9 @@ export function watch(host: Element): void {
 }
 
 function listen(target: EventTarget): void {
-  for (const type of INTENT_EVENTS) target.addEventListener(type, onIntent, LISTEN);
+  for (const type of ['pointerover', 'focusin', 'touchstart', 'pointerdown']) {
+    target.addEventListener(type, onIntent, LISTEN);
+  }
 }
 
 /** Prefetch the waiting regions of every owner on the event path. */

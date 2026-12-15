@@ -5,35 +5,42 @@ import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
 import type { ComponentStyles } from '../src/types.js';
 
-let script: string;
+const scripts: Partial<Record<ComponentStyles['strategy'], string>> = {};
+const styleImports: Record<ComponentStyles['strategy'], readonly [string, string]> = {
+  link: ['linkStyles', '@microsoft/webui-framework/styles/link.js'],
+  style: ['inlineStyles', '@microsoft/webui-framework/styles/style.js'],
+  module: ['moduleStyles', '@microsoft/webui-framework/styles/module.js'],
+};
+
 test.beforeAll(async () => {
-  const bundle = await build({
-    stdin: { contents: `
-      import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-      import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-      import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
-      import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
-      import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
-      import { registerTemplateData } from '@microsoft/webui-framework/templates.js';
-      import { WebUIRouter, routeBoundaries, routePreload, navigationCache } from '@microsoft/webui-delivery/router.js';
-      startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts });
-      const router = new WebUIRouter();
-      router.start({ cache: navigationCache({ staleTime: 60000 }), preload: routePreload(), boundaries: routeBoundaries });
-      window.router = router;
-      window.registerPanel = () => {
-        registerTemplateData({'late-panel': { v: 8, h: '<i class="probe">Panel</i>', th: 1 }}, {
-          version: 1, strategy: 'link', closures: { 'late-panel': ['shell', 'panel'] },
-          resources: { panel: { kind: 'link', href: '/r/panel.css' } },
-        });
-      };
-      window.mountPanel = () => {
-        window.registerPanel();
-        document.querySelector('page-a').append(document.createElement('late-panel'));
-      };
-    `, resolveDir: process.cwd() },
-    bundle: true, write: false, format: 'esm', supported: { 'import-attributes': true },
-  });
-  script = bundle.outputFiles[0].text;
+  for (const strategy of ['link', 'style', 'module'] as const) {
+    const [fn, spec] = styleImports[strategy];
+    const bundle = await build({
+      stdin: { contents: `
+        import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+        import { ${fn} } from '${spec}';
+        import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+        import { registerTemplateData } from '@microsoft/webui-framework/templates.js';
+        import { WebUIRouter, routeBoundaries, routePreload, navigationCache } from '@microsoft/webui-delivery/router.js';
+        startRuntime({ styles: ${fn}, staticHosts });
+        const router = new WebUIRouter();
+        router.start({ cache: navigationCache({ staleTime: 60000 }), preload: routePreload(), boundaries: routeBoundaries });
+        window.router = router;
+        window.registerPanel = () => {
+          registerTemplateData({'late-panel': { v: 8, h: '<i class="probe">Panel</i>', th: 1 }}, {
+            version: 1, strategy: 'link', closures: { 'late-panel': ['shell', 'panel'] },
+            resources: { panel: { kind: 'link', href: '/r/panel.css' } },
+          });
+        };
+        window.mountPanel = () => {
+          window.registerPanel();
+          document.querySelector('page-a').append(document.createElement('late-panel'));
+        };
+      `, resolveDir: process.cwd() },
+      bundle: true, write: false, format: 'esm', supported: { 'import-attributes': true },
+    });
+    scripts[strategy] = bundle.outputFiles[0].text;
+  }
 });
 
 const colors = { a: 'red', b: 'blue', c: 'green', broken: 'purple', slow: 'gold' };
@@ -77,7 +84,7 @@ async function fixture(page: Page, strategy: ComponentStyles['strategy'], {
   const data = { ...initial, documentLinkRoot: strategy === 'link' ? 'my-entry.html' : undefined };
   await page.route('**/r/**', async route => {
     const path = new URL(route.request().url()).pathname.slice(3);
-    if (path === 'app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
+    if (path === 'app.js') return route.fulfill({ contentType: 'text/javascript', body: scripts[strategy]! });
     if (path.endsWith('.css')) {
       requests.push(path);
       if (hold[path]) await hold[path];
