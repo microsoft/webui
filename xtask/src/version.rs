@@ -15,22 +15,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const PYTHON_CARGO_PACKAGE: &str = "microsoft-webui-python";
-
 // ── Target model ────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
 enum VersionFormat {
     Release,
-    Python,
-    PythonCargo,
     Dart,
 }
 
 struct VersionValues {
     release: String,
-    python: String,
-    python_cargo: String,
     dart: String,
     npm_dist_tag: String,
 }
@@ -39,8 +33,6 @@ impl VersionValues {
     fn new(parsed: ReleaseVersion) -> Self {
         Self {
             release: parsed.to_string(),
-            python: parsed.python_version(),
-            python_cargo: parsed.python_cargo_version(),
             dart: parsed.dart_version(),
             npm_dist_tag: parsed.npm_dist_tag(),
         }
@@ -49,8 +41,6 @@ impl VersionValues {
     fn get(&self, format: VersionFormat) -> &str {
         match format {
             VersionFormat::Release => &self.release,
-            VersionFormat::Python => &self.python,
-            VersionFormat::PythonCargo => &self.python_cargo,
             VersionFormat::Dart => &self.dart,
         }
     }
@@ -68,19 +58,10 @@ enum UpdateStrategy {
     PackageJson,
     /// Replace first-party package versions in `Cargo.lock`.
     CargoLock,
-    /// Update one crate manifest's package and first-party dependency versions.
-    CrateManifest {
-        package_format: Option<VersionFormat>,
-    },
+    /// Update one crate manifest's first-party dependency versions.
+    CrateManifest,
     /// Replace `<Version>…</Version>` in a .NET `Directory.Build.props`.
     DotnetProps,
-    /// Replace PEP 621 project version metadata in `pyproject.toml`.
-    Pyproject(VersionFormat),
-    /// Replace a string constant in a Rust source file.
-    RustConst {
-        name: &'static str,
-        format: VersionFormat,
-    },
     /// Replace the public Go binding's release version.
     GoVersion,
     /// Replace column-0 `version:` in `dart/pubspec.yaml`.
@@ -139,35 +120,6 @@ fn discover_targets(root: &Path) -> Vec<VersionTarget> {
         });
     }
 
-    // Python uses a PEP 440 post release for SemVer hotfix prereleases.
-    let pyproject = root
-        .join("crates")
-        .join("webui-python")
-        .join("pyproject.toml");
-    if pyproject.exists() {
-        targets.push(VersionTarget {
-            path: pyproject,
-            strategy: UpdateStrategy::Pyproject(VersionFormat::Python),
-            required: true,
-        });
-    }
-    let python_version_source = root
-        .join("crates")
-        .join("webui-python")
-        .join("src")
-        .join("version.rs");
-    if python_version_source.exists() {
-        targets.push(VersionTarget {
-            path: python_version_source,
-            strategy: UpdateStrategy::RustConst {
-                name: "PYTHON_PACKAGE_VERSION",
-                format: VersionFormat::Python,
-            },
-            required: true,
-        });
-    }
-
-    // crates/*/Cargo.toml - inter-crate dependencies and Python package metadata.
     let go_version = root.join("go/version.go");
     if go_version.exists() {
         targets.push(VersionTarget {
@@ -195,12 +147,11 @@ fn discover_targets(root: &Path) -> Vec<VersionTarget> {
         });
     }
 
-    let python_cargo_manifest = root.join("crates").join("webui-python").join("Cargo.toml");
+    // crates/*/Cargo.toml - inter-crate dependency versions.
     for toml in find_crate_cargo_tomls(root) {
-        let package_format = (toml == python_cargo_manifest).then_some(VersionFormat::PythonCargo);
         targets.push(VersionTarget {
             path: toml,
-            strategy: UpdateStrategy::CrateManifest { package_format },
+            strategy: UpdateStrategy::CrateManifest,
             required: false,
         });
     }
@@ -257,25 +208,13 @@ fn execute_update(
             &versions.npm_dist_tag,
             mode,
         ),
-        UpdateStrategy::CargoLock => update_cargo_lock_versions(
-            &target.path,
-            &versions.release,
-            &versions.python_cargo,
-            mode,
-        ),
-        UpdateStrategy::CrateManifest { package_format } => update_crate_manifest(
-            &target.path,
-            package_format.map(|format| versions.get(format)),
-            &versions.release,
-            mode,
-        ),
+        UpdateStrategy::CargoLock => {
+            update_cargo_lock_versions(&target.path, &versions.release, mode)
+        }
+        UpdateStrategy::CrateManifest => {
+            update_crate_dep_versions(&target.path, &versions.release, mode)
+        }
         UpdateStrategy::DotnetProps => update_dotnet_version(&target.path, &versions.release, mode),
-        UpdateStrategy::Pyproject(format) => {
-            update_pyproject_version(&target.path, versions.get(*format), mode)
-        }
-        UpdateStrategy::RustConst { name, format } => {
-            update_rust_string_const(&target.path, name, versions.get(*format), mode)
-        }
         UpdateStrategy::GoVersion => update_quoted_const(
             &target.path,
             "const Version = \"",
@@ -357,7 +296,6 @@ fn update_toml_section_version(
 fn update_cargo_lock_versions(
     path: &Path,
     release_version: &str,
-    python_cargo_version: &str,
     mode: RunMode,
 ) -> Result<TargetOutcome, String> {
     let content =
@@ -376,11 +314,9 @@ fn update_cargo_lock_versions(
             .strip_prefix("name = \"")
             .and_then(|value| value.strip_suffix('"'))
         {
-            package_version = match name {
-                PYTHON_CARGO_PACKAGE => Some(python_cargo_version),
-                _ if name.starts_with("microsoft-webui") => Some(release_version),
-                _ => None,
-            };
+            package_version = name
+                .starts_with("microsoft-webui")
+                .then_some(release_version);
         }
 
         if let Some(version) = package_version.filter(|_| trimmed.starts_with("version = \"")) {
@@ -498,35 +434,6 @@ fn update_crate_dep_versions(
     }
 
     Ok(TargetOutcome { matched, drifted })
-}
-
-fn update_crate_manifest(
-    path: &Path,
-    package_version: Option<&str>,
-    dependency_version: &str,
-    mode: RunMode,
-) -> Result<TargetOutcome, String> {
-    let package_outcome = match package_version {
-        Some(version) => {
-            let outcome = update_toml_section_version(path, "[package]", version, mode)?;
-            if !outcome.matched {
-                return Err(format!(
-                    "Could not find [package].version in {}",
-                    path.display()
-                ));
-            }
-            outcome
-        }
-        None => TargetOutcome {
-            matched: false,
-            drifted: false,
-        },
-    };
-    let dependencies_outcome = update_crate_dep_versions(path, dependency_version, mode)?;
-    Ok(TargetOutcome {
-        matched: package_outcome.matched || dependencies_outcome.matched,
-        drifted: package_outcome.drifted || dependencies_outcome.drifted,
-    })
 }
 
 /// Replace the value of the first occurrence of a JSON field in raw content.
@@ -708,63 +615,6 @@ fn update_dotnet_version(
     })
 }
 
-/// Update the PEP 621 version in the Python package's `pyproject.toml`.
-fn update_pyproject_version(
-    path: &Path,
-    version: &str,
-    mode: RunMode,
-) -> Result<TargetOutcome, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let newline = detect_newline(&content);
-    let mut result = String::with_capacity(content.len());
-    let mut in_project = false;
-    let mut matched = false;
-    let mut drifted = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[project]" {
-            in_project = true;
-        } else if trimmed.starts_with('[') {
-            in_project = false;
-        }
-
-        if in_project
-            && !matched
-            && (trimmed.starts_with("version = ") || trimmed == r#"dynamic = ["version"]"#)
-        {
-            matched = true;
-            let expected_line = format!("version = \"{version}\"");
-            if line != expected_line {
-                drifted = true;
-            }
-            result.push_str(&expected_line);
-            result.push_str(newline);
-        } else {
-            result.push_str(line);
-            result.push_str(newline);
-        }
-    }
-
-    if mode == RunMode::Write && matched && drifted {
-        fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    }
-
-    Ok(TargetOutcome { matched, drifted })
-}
-
-/// Update a `pub(crate) const NAME: &str = "value";` declaration.
-fn update_rust_string_const(
-    path: &Path,
-    name: &str,
-    version: &str,
-    mode: RunMode,
-) -> Result<TargetOutcome, String> {
-    let prefix = format!("pub(crate) const {name}: &str = \"");
-    update_quoted_const(path, &prefix, '"', version, mode)
-}
-
 fn update_quoted_const(
     path: &Path,
     prefix: &str,
@@ -906,90 +756,6 @@ fn read_toml_section_version(path: &Path, section: &str) -> Result<String, Strin
         "Could not find version in {section} of {}",
         path.display()
     ))
-}
-
-/// Return the PEP 440 package version after verifying Python metadata is synchronized.
-pub(crate) fn python_package_version(root: &Path, release_version: &str) -> Result<String, String> {
-    let release = ReleaseVersion::parse(release_version)
-        .ok_or_else(|| format!("Unsupported release version `{release_version}`"))?;
-    let expected = release.python_version();
-    let expected_cargo = release.python_cargo_version();
-    let cargo_path = root.join("crates").join("webui-python").join("Cargo.toml");
-    let cargo_version = read_toml_section_version(&cargo_path, "[package]")?;
-    if cargo_version != expected_cargo {
-        return Err(format!(
-            "{} has version {cargo_version}, expected {expected_cargo}.\n  help: run `cargo xtask \
-             version {release_version}`",
-            cargo_path.display()
-        ));
-    }
-
-    let pyproject_path = root
-        .join("crates")
-        .join("webui-python")
-        .join("pyproject.toml");
-    let configured = read_pyproject_version(&pyproject_path)?;
-    if configured != expected {
-        return Err(format!(
-            "{} has version {configured}, expected {expected}.\n  help: run `cargo xtask version \
-             {release_version}`",
-            pyproject_path.display()
-        ));
-    }
-
-    let source_path = root
-        .join("crates")
-        .join("webui-python")
-        .join("src")
-        .join("version.rs");
-    let exposed = read_rust_string_const(&source_path, "PYTHON_PACKAGE_VERSION")?;
-    if exposed != expected {
-        return Err(format!(
-            "{} exposes version {exposed}, expected {expected}.\n  help: run `cargo xtask version \
-             {release_version}`",
-            source_path.display()
-        ));
-    }
-    Ok(expected)
-}
-
-fn read_pyproject_version(path: &Path) -> Result<String, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let mut in_project = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[project]" {
-            in_project = true;
-        } else if trimmed.starts_with('[') {
-            in_project = false;
-        } else if in_project {
-            if let Some(value) = quoted_assignment(trimmed, "version") {
-                return Ok(value.to_string());
-            }
-        }
-    }
-    Err(format!(
-        "Could not find [project].version in {}",
-        path.display()
-    ))
-}
-
-fn read_rust_string_const(path: &Path, name: &str) -> Result<String, String> {
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let prefix = format!("pub(crate) const {name}: &str = \"");
-    let Some(start) = content.find(&prefix) else {
-        return Err(format!("Could not find {name} in {}", path.display()));
-    };
-    let value_start = start + prefix.len();
-    let Some(end) = content[value_start..].find('"') else {
-        return Err(format!(
-            "Could not find the closing quote for {name} in {}",
-            path.display()
-        ));
-    };
-    Ok(content[value_start..value_start + end].to_string())
 }
 
 fn quoted_assignment<'a>(line: &'a str, name: &str) -> Option<&'a str> {
@@ -1297,23 +1063,18 @@ version = "0.1.0"
 [[package]]
 name = "microsoft-webui-handler"
 version = "0.0.1"
-
-[[package]]
-name = "microsoft-webui-python"
-version = "0.0.1"
 "#,
         )
         .unwrap();
 
         assert!(
-            update_cargo_lock_versions(&lock, "0.0.1-hotfix.1", "0.0.1-post.1", RunMode::Write)
+            update_cargo_lock_versions(&lock, "0.0.1-hotfix.1", RunMode::Write)
                 .unwrap()
                 .matched
         );
 
         let content = fs::read_to_string(&lock).unwrap();
         assert_eq!(content.matches("version = \"0.0.1-hotfix.1\"").count(), 2);
-        assert!(content.contains("name = \"microsoft-webui-python\"\nversion = \"0.0.1-post.1\""));
         assert!(content.contains("name = \"serde\"\nversion = \"1.0.0\""));
         assert!(content.contains("name = \"xtask\"\nversion = \"0.1.0\""));
     }
@@ -1395,27 +1156,6 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
     }
 
     #[test]
-    fn test_update_pyproject_version_replaces_dynamic_version() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let pyproject = dir.path().join("pyproject.toml");
-        fs::write(
-            &pyproject,
-            "[build-system]\nrequires = []\n\n[project]\nname = \"test\"\ndynamic = [\"version\"]\n",
-        )
-        .unwrap();
-
-        assert!(
-            update_pyproject_version(&pyproject, "1.2.3.post4", RunMode::Write)
-                .unwrap()
-                .matched
-        );
-
-        let content = fs::read_to_string(&pyproject).unwrap();
-        assert!(content.contains("version = \"1.2.3.post4\""));
-        assert!(!content.contains("dynamic = [\"version\"]"));
-    }
-
-    #[test]
     fn bumps_the_go_binding_with_the_workspace_release_version() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -1485,12 +1225,12 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
     }
 
     #[test]
-    fn test_update_workspace_maps_python_hotfix_version() {
+    fn test_update_workspace_maps_hotfix_versions() {
         let dir = tempfile::TempDir::new().unwrap();
-        let python_root = dir.path().join("crates").join("webui-python");
+        let crate_root = dir.path().join("crates").join("webui-ffi");
         let press_root = dir.path().join("packages").join("webui-press");
         let npm_root = dir.path().join("packages").join("webui-delivery");
-        fs::create_dir_all(python_root.join("src")).unwrap();
+        fs::create_dir_all(&crate_root).unwrap();
         fs::create_dir_all(&press_root).unwrap();
         fs::create_dir_all(&npm_root).unwrap();
         fs::write(
@@ -1499,19 +1239,9 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
         )
         .unwrap();
         fs::write(
-            python_root.join("pyproject.toml"),
-            "[project]\nname = \"test\"\nversion = \"1.2.3\"\n",
-        )
-        .unwrap();
-        fs::write(
-            python_root.join("Cargo.toml"),
-            "[package]\nname = \"microsoft-webui-python\"\nversion = \"1.2.3\"\n\n[dependencies]\n\
+            crate_root.join("Cargo.toml"),
+            "[package]\nname = \"microsoft-webui-ffi\"\nversion.workspace = true\n\n[dependencies]\n\
              microsoft-webui-handler = { path = \"../webui-handler\", version = \"1.2.3\" }\n",
-        )
-        .unwrap();
-        fs::write(
-            python_root.join("src").join("version.rs"),
-            "pub(crate) const PYTHON_PACKAGE_VERSION: &str = \"1.2.3\";\n",
         )
         .unwrap();
         fs::write(
@@ -1527,21 +1257,13 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
 
         let updated = update_workspace(dir.path(), "1.2.3-hotfix.4").unwrap();
 
-        assert_eq!(updated.len(), 6);
+        assert_eq!(updated.len(), 4);
         assert!(fs::read_to_string(dir.path().join("Cargo.toml"))
             .unwrap()
             .contains("version = \"1.2.3-hotfix.4\""));
-        let python_cargo = fs::read_to_string(python_root.join("Cargo.toml")).unwrap();
-        assert!(python_cargo.contains("version = \"1.2.3-post.4\""));
-        assert!(python_cargo.contains(r#"version = "=1.2.3-hotfix.4""#));
-        assert!(fs::read_to_string(python_root.join("pyproject.toml"))
+        assert!(fs::read_to_string(crate_root.join("Cargo.toml"))
             .unwrap()
-            .contains("version = \"1.2.3.post4\""));
-        assert!(
-            fs::read_to_string(python_root.join("src").join("version.rs"))
-                .unwrap()
-                .contains("PYTHON_PACKAGE_VERSION: &str = \"1.2.3.post4\"")
-        );
+            .contains(r#"version = "=1.2.3-hotfix.4""#));
         let npm: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(npm_root.join("package.json")).unwrap())
                 .unwrap();
@@ -1552,10 +1274,6 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
                 .unwrap();
         assert_eq!(press_npm["version"], "1.2.3-hotfix.4");
         assert_eq!(press_npm["publishConfig"]["tag"], "hotfix-1.2.3");
-        assert_eq!(
-            python_package_version(dir.path(), "1.2.3-hotfix.4"),
-            Ok("1.2.3.post4".to_string())
-        );
     }
 
     #[test]
@@ -1582,38 +1300,12 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
     }
 
     #[test]
-    fn test_python_package_version_rejects_mismatched_metadata() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let python_root = dir.path().join("crates").join("webui-python");
-        fs::create_dir_all(python_root.join("src")).unwrap();
-        fs::write(
-            python_root.join("pyproject.toml"),
-            "[project]\nversion = \"1.2.3\"\n",
-        )
-        .unwrap();
-        fs::write(
-            python_root.join("Cargo.toml"),
-            "[package]\nversion = \"1.2.3-post.1\"\n",
-        )
-        .unwrap();
-        fs::write(
-            python_root.join("src").join("version.rs"),
-            "pub(crate) const PYTHON_PACKAGE_VERSION: &str = \"1.2.3\";\n",
-        )
-        .unwrap();
-
-        let error = python_package_version(dir.path(), "1.2.3-hotfix.1").unwrap_err();
-        assert!(error.contains("run `cargo xtask version 1.2.3-hotfix.1`"));
-    }
-
-    #[test]
     fn check_workspace_detects_drift_across_bindings_without_mutating_files() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("dart/lib/src")).unwrap();
         fs::create_dir_all(root.join("go")).unwrap();
         fs::create_dir_all(root.join("dotnet")).unwrap();
-        fs::create_dir_all(root.join("crates/webui-python/src")).unwrap();
         fs::create_dir_all(root.join("packages/webui-delivery")).unwrap();
 
         fs::write(
@@ -1644,21 +1336,6 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
         fs::write(
             root.join("dotnet/Directory.Build.props"),
             "<Project><PropertyGroup><Version>3.5.1</Version></PropertyGroup></Project>\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("crates/webui-python/pyproject.toml"),
-            "[project]\nname = \"microsoft-webui\"\nversion = \"3.5.1\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("crates/webui-python/Cargo.toml"),
-            "[package]\nname = \"microsoft-webui-python\"\nversion = \"3.5.1\"\n\n[dependencies]\nmicrosoft-webui-handler = { path = \"../webui-handler\", version = \"3.5.1\" }\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("crates/webui-python/src/version.rs"),
-            "pub(crate) const PYTHON_PACKAGE_VERSION: &str = \"3.5.1\";\n",
         )
         .unwrap();
         fs::write(
@@ -1695,7 +1372,7 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
             stale_dart_ver
         );
 
-        // Hotfix bump synchronizes every ecosystem format (+hotfix.N, .postN, -post.N, hotfix-X.Y.Z).
+        // Hotfix bump synchronizes every ecosystem format (+hotfix.N, hotfix-X.Y.Z).
         update_workspace(root, "3.5.1-hotfix.2").unwrap();
         assert_eq!(check_workspace(root), Ok("3.5.1-hotfix.2".to_string()));
     }

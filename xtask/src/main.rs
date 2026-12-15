@@ -202,7 +202,7 @@ fn usage() -> ExitCode {
            e2e-approve [run-id]  Download CI screenshot baselines and apply locally\n  \
            version (<semver> | --check)  Update or verify versions across workspace manifests and bindings\n  \
            hotfix <commit> <oldest-tag> [--dry-run] [--support-commit <commit>]  Backport a commit and publish incremented hotfix branches\n  \
-           publish-build --target <triple> [--profile release|debug] [--output <dir>] [--native-only|--python-only]  Build, stage, and optionally export one target's native artifacts and Python wheel\n  \
+           publish-build --target <triple> [--profile release|debug] [--output <dir>]  Build, stage, and optionally export one target's native artifacts\n  \
            sdk-stage [--target <triple|all>]  Stage already-built SDK and Go module artifacts without publishing\n  \
            toolchain-stage --target <triple> --cli <built-cli> (--checker-package <native.tgz> | --acquire-checker) [--checker-dir <dir>]  Stage a frozen-checksum native toolchain without publishing\n  \
            toolchain-stage --validate-release  Validate all six standalone toolchain archive/checksum pairs without executing target binaries\n  \

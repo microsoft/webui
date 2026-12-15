@@ -263,10 +263,9 @@ integration:
 | Rust | [Build and render with the Rust API](/build/integrations/rust) |
 | Node.js and Bun | [Use the native addon](/build/integrations/node) |
 | .NET | [Integrate with ASP.NET](/build/integrations/dotnet) |
-| Python | [Integrate with WSGI or ASGI](/build/integrations/python) |
 | Go | [Use the native Go binding](/build/integrations/go) |
 | Dart | [Use the native Dart binding](/build/integrations/dart) |
-| C and other languages | [Use the C ABI](/build/integrations/ffi) |
+| C, Python, and other languages | [Use the C ABI](/build/integrations/ffi) |
 | WebAssembly | [Render in a browser host](/build/integrations/wasm) |
 
 For Node hosts, `@microsoft/webui` provides rendering APIs.

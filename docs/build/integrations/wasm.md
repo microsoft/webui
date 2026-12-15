@@ -150,7 +150,7 @@ returns only the occurrence and checkpoint so it can be enqueued immediately.
 `advance` returns the following parent or tail bytes. An update is valid
 between `resume` and `advance`. The
 final step's `Uint8Array` includes tail and terminal bytes. The contract is
-identical on Node, Python, C, and .NET.
+identical on Node, C FFI, .NET, Go, and Dart.
 
 The example above shows step ordering, not a bounded transport adapter.
 For large responses, also handle stream cancellation and consumer backpressure;

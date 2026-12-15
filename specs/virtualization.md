@@ -3,7 +3,7 @@
 This internal reference defines the complete, single-phase contract for
 build-time-planned, strictly tree-shakeable virtualized lists and uniform 2D
 grids across `webui-parser`, `webui-protocol`, `webui-projection`,
-`webui-handler`, native host bindings (Rust, C FFI, Go, Python, .NET, Node,
+`webui-handler`, native host bindings (Rust, C FFI, Go, .NET, Dart, Node,
 WASM), and `@microsoft/webui-framework/virtual/*`.
 
 [DESIGN.md](../DESIGN.md) owns the overarching system boundaries;
@@ -1020,7 +1020,7 @@ or from a streaming checkpoint):
      `ResizeObserver` and applies at most one batched anchor-preserving
      adjustment on the first measurement frame.
 
-### Cross-host contract (Rust, C FFI, Go, Python, .NET, Node, WASM)
+### Cross-host contract (Rust, C FFI, Go, .NET, Dart, Node, WASM)
 
 All windowed SSR logic, spacer sizing, `VirtualSeedV1` emission, and field
 projection execute inside `webui-handler` behind the existing host render entry
@@ -1029,7 +1029,7 @@ points. Sparse windowing uses plain JSON state (`items` slice + `total` +
 Consequently:
 
 - **Zero** new host FFI RPCs, streaming cursor callbacks, or host-side cache
-  layers are added to C FFI, Go, Python, .NET, Node, or WASM bindings.
+  layers are added to C FFI, Go, .NET, Dart, Node, or WASM bindings.
 - Every host binding produces byte-identical SSR HTML, spacer rules,
   `VirtualSeedV1`, and projected bootstrap state for identical protocol + JSON
   inputs.
@@ -1140,7 +1140,7 @@ virtualization into `main`:
 
 ### 2. Cross-host conformance and randomized geometry/rebase oracle
 
-- Canonical cross-host fixtures run across **Rust, Go, Python, and .NET** hosts
+- Canonical cross-host fixtures run across **Rust, C FFI, Go, Dart, and .NET** hosts
   and verify byte-identical SSR HTML, spacer rules, `VirtualSeedV1`, and
   field-projected bootstrap state across fixed, measured, end-anchored, sparse,
   sticky, and 2D grid templates.
@@ -1237,5 +1237,5 @@ Measured and gated separately (never combined into one opaque memory number):
 | Windowed SSR, nonce spacer styles, `VirtualSeedV1` | `crates/webui-handler/src/plugin/webui.rs`, [specs/hydration.md](hydration.md) |
 | Tree-shakeable 4-subpath browser runtime | `packages/webui-framework/src/template-types.ts`, `packages/webui-framework/src/element/diff.ts`, `packages/webui-framework/src/virtual/{fixed,measured,grid,rail}.ts` |
 | Decoupling & bundle-budget gates | `packages/webui-framework/src/index-decoupling.test.ts`, `packages/webui-delivery/src/bundle-boundaries.test.ts` |
-| Cross-host bindings | Rust (`crates/webui/`), C FFI (`crates/webui-ffi/`), Go, Python (`crates/webui-python/`), .NET, Node (`crates/webui-node/`) |
+| Cross-host bindings | Rust (`crates/webui/`), C FFI (`crates/webui-ffi/`), Go, Dart, .NET, Node (`crates/webui-node/`) |
 | Public docs & AI reference | `docs/ai.md`, planned `docs/learn/directives/virtual.md` |

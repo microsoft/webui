@@ -72,13 +72,6 @@ impl ReleaseVersion {
         self.major == other.major && self.minor == other.minor && self.patch == other.patch
     }
 
-    pub(crate) fn python_version(self) -> String {
-        match self.hotfix {
-            Some(number) => format!("{}.{}.{}.post{number}", self.major, self.minor, self.patch),
-            None => self.to_string(),
-        }
-    }
-
     pub(crate) fn go_version(self) -> Option<String> {
         match self.hotfix {
             Some(number) => Some(format!(
@@ -88,13 +81,6 @@ impl ReleaseVersion {
                 self.patch.checked_add(1)?
             )),
             None => Some(self.to_string()),
-        }
-    }
-
-    pub(crate) fn python_cargo_version(self) -> String {
-        match self.hotfix {
-            Some(number) => format!("{}.{}.{}-post.{number}", self.major, self.minor, self.patch),
-            None => self.to_string(),
         }
     }
 
@@ -173,22 +159,6 @@ mod tests {
                 "{invalid} should be rejected"
             );
         }
-    }
-
-    #[test]
-    fn maps_hotfix_to_pep_440_post_release() {
-        assert_eq!(
-            ReleaseVersion::parse("1.2.3-hotfix.4").map(ReleaseVersion::python_version),
-            Some("1.2.3.post4".to_string())
-        );
-        assert_eq!(
-            ReleaseVersion::parse("1.2.3").map(ReleaseVersion::python_version),
-            Some("1.2.3".to_string())
-        );
-        assert_eq!(
-            ReleaseVersion::parse("1.2.3-hotfix.4").map(ReleaseVersion::python_cargo_version),
-            Some("1.2.3-post.4".to_string())
-        );
     }
 
     #[test]

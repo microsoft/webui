@@ -48,12 +48,10 @@ stages:
             }
           ' Cargo.toml)
 
-          python_version="$release_version"
           stable_tag=
           if [[ "$release_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             expected_branch=refs/heads/main
           elif [[ "$release_version" =~ ^((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-hotfix\.([1-9][0-9]*)$ ]]; then
-            python_version="${BASH_REMATCH[1]}.post${BASH_REMATCH[5]}"
             expected_branch="refs/heads/hotfix/v${release_version}"
             stable_tag="v${BASH_REMATCH[1]}"
           else
@@ -114,7 +112,6 @@ stages:
 
           echo "##vso[build.updatebuildnumber]${release_tag}-build-${BUILD_BUILDID}"
           echo "##vso[task.setvariable variable=releaseVersion;isOutput=true]${release_version}"
-          echo "##vso[task.setvariable variable=pythonVersion;isOutput=true]${python_version}"
           echo "##vso[task.setvariable variable=releaseTag;isOutput=true]${release_tag}"
           echo "##vso[task.setvariable variable=releaseCommit;isOutput=true]${release_commit}"
           echo "##vso[task.setvariable variable=sourceDateEpoch;isOutput=true]${source_date_epoch}"
@@ -211,7 +208,6 @@ stages:
     releaseTag: $[ stageDependencies.PrepareRelease.SelectRelease.outputs['release.releaseTag'] ]
     releaseCommit: $[ stageDependencies.PrepareRelease.SelectRelease.outputs['release.releaseCommit'] ]
     releaseVersion: $[ stageDependencies.PrepareRelease.SelectRelease.outputs['release.releaseVersion'] ]
-    pythonVersion: $[ stageDependencies.PrepareRelease.SelectRelease.outputs['release.pythonVersion'] ]
     sourceDateEpoch: $[ stageDependencies.PrepareRelease.SelectRelease.outputs['release.sourceDateEpoch'] ]
     CARGO_CACHE_HOME: $(Agent.TempDirectory)/.cargo
     PNPM_STORE_PATH: $(Agent.TempDirectory)/.pnpm-store
@@ -258,13 +254,9 @@ stages:
         LinuxX64:
           targetTriple: x86_64-unknown-linux-gnu
           artifactName: stage-linux-x64
-          manylinuxCrossImage: messense/manylinux2014-cross:x86_64@sha256:13670ccc63c35e072661938181c046243c01d7bca7976b3914177fb9b162998d
-          pythonNativeTest: 'true'
         LinuxArm64:
           targetTriple: aarch64-unknown-linux-gnu
           artifactName: stage-linux-arm64
-          manylinuxCrossImage: messense/manylinux2014-cross:aarch64@sha256:32c92568ebee8db53e0598c21bcd06a6dd1649d45d507646a8a49313c50325f8
-          pythonNativeTest: 'false'
     pool:
       name: OneESPool
       demands:
@@ -272,10 +264,6 @@ stages:
     steps:
     - checkout: self
       clean: true
-    - task: UsePythonVersion@0
-      displayName: Use Python 3.11
-      inputs:
-        versionSpec: '3.11'
     - task: Cache@2
       displayName: Restore Cargo crate downloads
       inputs:
@@ -318,28 +306,6 @@ stages:
         TARGET_TRIPLE: $(targetTriple)
         RELEASE_VERSION: $(releaseVersion)
         SOURCE_DATE_EPOCH: $(sourceDateEpoch)
-    - task: Bash@3
-      displayName: Build Python wheel ($(targetTriple))
-      inputs:
-        targetType: inline
-        workingDirectory: '$(Build.SourcesDirectory)'
-        script: |
-          set -euo pipefail
-          # Wheel build policy lives in xtask (publish-python); this only
-          # supplies the pinned old-glibc environment it must run inside.
-          docker run --rm --platform linux/amd64 \
-            -e SOURCE_DATE_EPOCH \
-            -v "$(pwd)":/io \
-            -v "${BUILD_ARTIFACT_STAGING_DIRECTORY}:/out" \
-            -w /io "$MANYLINUX_CROSS_IMAGE" \
-            bash crates/webui-python/scripts/build-manylinux-wheel.sh \
-              "$TARGET_TRIPLE" "/out/$ARTIFACT_NAME"
-      env:
-        ARTIFACT_NAME: $(artifactName)
-        BUILD_ARTIFACT_STAGING_DIRECTORY: $(Build.ArtifactStagingDirectory)
-        MANYLINUX_CROSS_IMAGE: $(manylinuxCrossImage)
-        SOURCE_DATE_EPOCH: $(sourceDateEpoch)
-        TARGET_TRIPLE: $(targetTriple)
     - template: templates/publish-stage-artifact.yml
       parameters:
         targetPath: '$(Build.ArtifactStagingDirectory)/$(artifactName)'
@@ -352,11 +318,9 @@ stages:
         MacOSArm64:
           targetTriple: aarch64-apple-darwin
           artifactName: stage-macos-arm64
-          pythonNativeTest: 'false'
         MacOSX64:
           targetTriple: x86_64-apple-darwin
           artifactName: stage-macos-x64
-          pythonNativeTest: 'true'
     pool:
       vmImage: macOS-latest
     steps:
@@ -366,10 +330,6 @@ stages:
       displayName: Use Go 1.25
       inputs:
         version: '1.25.0'
-    - task: UsePythonVersion@0
-      displayName: Use Python 3.11
-      inputs:
-        versionSpec: '3.11'
     - task: Cache@2
       displayName: Restore Cargo crate downloads
       inputs:
@@ -397,7 +357,6 @@ stages:
             brew install protobuf
           fi
           rustup toolchain install 1.100.0 --profile minimal --target "$TARGET_TRIPLE"
-          python3.11 -m pip install --upgrade "maturin==1.14.1"
 
           CARGO_HOME="$CARGO_CACHE_HOME" cargo +1.100.0 xtask publish-build \
             --target "$TARGET_TRIPLE" \
@@ -429,11 +388,9 @@ stages:
         WindowsX64:
           targetTriple: x86_64-pc-windows-msvc
           artifactName: stage-windows-x64
-          pythonNativeTest: 'true'
         WindowsArm64:
           targetTriple: aarch64-pc-windows-msvc
           artifactName: stage-windows-arm64
-          pythonNativeTest: 'false'
     pool:
       vmImage: windows-latest
     steps:
@@ -443,10 +400,6 @@ stages:
       displayName: Use Go 1.25
       inputs:
         version: '1.25.0'
-    - task: UsePythonVersion@0
-      displayName: Use Python 3.11
-      inputs:
-        versionSpec: '3.11'
     - task: Cache@2
       displayName: Restore Cargo crate downloads
       # A failed post-job cache save must not block release assembly.
@@ -504,7 +457,6 @@ stages:
           }
 
           rustup toolchain install 1.100.0 --profile minimal --target $env:TARGET_TRIPLE
-          python -m pip install --upgrade "maturin==1.14.1"
 
           $env:CARGO_HOME = $env:CARGO_CACHE_HOME
           cargo +1.100.0 xtask publish-build `
@@ -531,18 +483,6 @@ stages:
         targetPath: '$(Build.ArtifactStagingDirectory)/$(artifactName)'
         artifactName: $(artifactName)
 
-  # Microsoft-hosted pools have no ARM64 Linux or Windows vmImage, and
-  # macOS-latest is Intel x64, so the ARM64 wheels built above can only be
-  # cross-compiled on those hosted pools, never genuinely executed there.
-  # Each of the following three jobs is a compile-time template conditional:
-  # if the matching pool parameter is set, it downloads the pre-built wheel
-  # and smoke-tests it on real matching hardware; otherwise it hard-fails
-  # with actionable guidance instead of silently skipping the test or
-  # claiming the wheel was validated when it was not.
-  # The configured self-hosted pool's agent must already have a Python 3.11
-  # interpreter on PATH (as `python3.11` on Linux/macOS, `python` on
-  # Windows) - UsePythonVersion@0 is not used here because its tool cache
-  # is not guaranteed to be provisioned on arbitrary self-hosted agents.
   - job: AssembleRelease
     displayName: Assemble release packages
     dependsOn:
@@ -665,10 +605,6 @@ stages:
       inputs:
         packageType: sdk
         version: 9.x
-    - task: UsePythonVersion@0
-      displayName: Use Python 3.11
-      inputs:
-        versionSpec: '3.11'
     - task: Bash@3
       displayName: Generate release artifacts
       inputs:
@@ -677,7 +613,6 @@ stages:
         script: |
           set -euo pipefail
           : "${RELEASE_VERSION:?RELEASE_VERSION is required}"
-          : "${PYTHON_VERSION:?PYTHON_VERSION is required}"
           : "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is required}"
           sudo apt-get update -q
           sudo apt-get install -y -q protobuf-compiler
@@ -686,9 +621,6 @@ stages:
           export PATH="$PNPM_HOME/bin:$PATH"
           curl -fsSL https://get.pnpm.io/install.sh | env PNPM_VERSION=12.26.0 PNPM_HOME="$PNPM_HOME" sh -
           pnpm install --frozen-lockfile --store-dir "$PNPM_STORE_PATH"
-          # Needed for the `cargo xtask publish-stage --pack-only` sdist step
-          # below; the six pre-built wheels were already downloaded above.
-          python3.11 -m pip install --upgrade "maturin==1.14.1"
           # Versioned package archives are outputs, not reusable compilation artifacts.
           rm -rf target/package
           trap 'rm -rf target/package' EXIT
@@ -703,18 +635,9 @@ stages:
           proxy_archive="webui-go-proxy-${RELEASE_VERSION}.tar.gz"
           tar -czf "$AGENT_TEMPDIRECTORY/$proxy_archive" -C publish/go github.com
           mv "$AGENT_TEMPDIRECTORY/$proxy_archive" "publish/go/$proxy_archive"
-          python crates/webui-python/tests/validate_artifacts.py \
-            "publish/python/microsoft_webui-${PYTHON_VERSION}-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl" \
-            "publish/python/microsoft_webui-${PYTHON_VERSION}-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl" \
-            "publish/python/microsoft_webui-${PYTHON_VERSION}-cp311-abi3-win_amd64.whl" \
-            "publish/python/microsoft_webui-${PYTHON_VERSION}-cp311-abi3-win_arm64.whl" \
-            "publish/python/microsoft_webui-${PYTHON_VERSION}-cp311-abi3-macosx_10_12_x86_64.whl" \
-            "publish/python/microsoft_webui-${PYTHON_VERSION}-cp311-abi3-macosx_11_0_arm64.whl" \
-            "publish/python/microsoft_webui-${PYTHON_VERSION}.tar.gz"
       env:
         PNPM_STORE_PATH: $(PNPM_STORE_PATH)
         RELEASE_VERSION: $(releaseVersion)
-        PYTHON_VERSION: $(pythonVersion)
         SOURCE_DATE_EPOCH: $(sourceDateEpoch)
     - task: Bash@3
       displayName: Write release metadata
@@ -743,11 +666,6 @@ stages:
       inputs:
         targetPath: '$(Build.SourcesDirectory)/publish/crates'
         artifactName: unsigned_crate_packages
-    - task: PublishPipelineArtifact@1
-      displayName: Upload unsigned Python packages
-      inputs:
-        targetPath: '$(Build.SourcesDirectory)/publish/python'
-        artifactName: unsigned_python_packages
     - task: PublishPipelineArtifact@1
       displayName: Upload NuGet signing input
       inputs:

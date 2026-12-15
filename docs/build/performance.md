@@ -297,7 +297,7 @@ the live JSON-driven [benchmark page](/reference/benchmarks/): keeping
 rendering inside Rust removes host-boundary serialization and JS runtime heap
 overhead while delivering identical browser HTML and client memory behavior.
 
-Node, Bun, Python, .NET, and Go bindings remain useful when backend
+Node, Bun, .NET, Go, and Dart bindings remain useful when backend
 integration cost matters more than removing a host boundary. Measure cold and
 warm requests, including data access and serialization, with the deployment
 host you intend to run. A native renderer does not eliminate your host's own
