@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# Tauri uses GTK3 on Linux; keep its dependencies separate from the SDK's GTK4.
+# Keep Tauri's isolated workspace dependencies and audit policy separate from the main WebUI workspace.
 [workspace]
 members = ["."]
 resolver = "2"

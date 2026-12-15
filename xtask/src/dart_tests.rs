@@ -5,7 +5,9 @@ use crate::native_sdk_test_support::{
     build_native_test_artifacts, checked, stage_and_verify_standalone_sdk, BuiltNativeTestArtifacts,
 };
 use crate::util::build_command;
-use std::ffi::{OsStr, OsString};
+#[cfg(any(not(windows), test))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

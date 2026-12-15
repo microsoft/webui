@@ -33,7 +33,7 @@ test('standalone builds and client watchers prepare the projection addon', async
     const { scripts } = JSON.parse(await readFile(manifest, 'utf8'));
     const buildSteps = scripts.build.split(' && ');
     assert.equal(buildSteps[0], 'pnpm run build:deps', app);
-    // The E2E and desktop callers can still build a client with prepared dependencies.
+    // The E2E callers can still build a client with prepared dependencies.
     const client = scripts['build:client'];
     assert.match(client, /^node \S*build-client\.mjs$/, app);
     assert.ok(buildSteps.indexOf(

@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::util::{run_command_quiet, workspace_root};
+
 #[path = "../../crates/webui-cli/resources/build_support.rs"]
 mod resources;
 
@@ -20,4 +22,22 @@ pub(crate) fn stage(root: &Path) -> Result<(), String> {
     )
     .map_err(|error| format!("cannot stage native CLI resources: {error}"))?;
     Ok(())
+}
+
+pub(crate) fn package_check() -> Result<(), String> {
+    let root = workspace_root()?;
+    stage(&root)?;
+    run_command_quiet(
+        "cargo",
+        &[
+            "package",
+            "-p",
+            "microsoft-webui*",
+            "--no-verify",
+            "--locked",
+            "--allow-dirty",
+        ],
+        None,
+    )
+    .map_err(|error| format!("cargo package failed: {error}"))
 }

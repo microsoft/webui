@@ -19,28 +19,24 @@ const WEBUI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sidecar {
-    Desktop,
     Press,
 }
 
 impl Sidecar {
     fn binary(self) -> &'static str {
         match self {
-            Self::Desktop => "webui-desktop",
             Self::Press => "webui-press",
         }
     }
 
     fn override_env(self) -> &'static str {
         match self {
-            Self::Desktop => "WEBUI_DESKTOP_BINARY",
             Self::Press => "WEBUI_PRESS_BINARY_PATH",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Desktop => "Desktop",
             Self::Press => "Press",
         }
     }
@@ -114,9 +110,6 @@ fn run(sidecar: Sidecar, args: &SidecarArgs) -> Result<()> {
     }
 
     Err(match sidecar {
-        Sidecar::Desktop => CliError::DesktopBinaryNotFound {
-            binary: display_binary,
-        },
         Sidecar::Press => CliError::PressBinaryNotFound {
             binary: display_binary,
         },
@@ -136,27 +129,13 @@ fn try_installed_sidecar(sidecar: Sidecar, args: &SidecarArgs) -> Result<bool> {
     Ok(false)
 }
 
-fn has_format_arg(args: &[OsString]) -> bool {
-    args.iter().any(|arg| {
-        arg.to_str()
-            .is_some_and(|value| value == "--format" || value.starts_with("--format="))
-    })
-}
-
-fn append_sidecar_args(command: &mut Command, args: &SidecarArgs) {
-    if matches!(output::format(), output::OutputFormat::Json) && !has_format_arg(&args.args) {
-        command.arg("--format").arg("json");
-    }
-    command.args(&args.args);
-}
-
 fn try_sidecar_binary(sidecar: Sidecar, binary: &OsStr, args: &SidecarArgs) -> Result<bool> {
     if !verify_sidecar_version(sidecar, Command::new(binary), sidecar_path(binary))? {
         return Ok(false);
     }
 
     let mut command = Command::new(binary);
-    append_sidecar_args(&mut command, args);
+    command.args(&args.args);
     run_optional_command(&mut command)
 }
 
@@ -171,7 +150,7 @@ fn try_workspace_sidecar(sidecar: Sidecar, root: &Path, args: &SidecarArgs) -> R
     }
 
     let mut command = workspace_sidecar_command(sidecar, root);
-    append_sidecar_args(&mut command, args);
+    command.args(&args.args);
     run_optional_command(&mut command)
 }
 
@@ -182,20 +161,13 @@ fn workspace_sidecar_command(sidecar: Sidecar, root: &Path) -> Command {
         .arg("--manifest-path")
         .arg(root.join("Cargo.toml"))
         .arg("-p")
-        .arg(format!("microsoft-{}", sidecar.binary()));
-    if sidecar == Sidecar::Desktop {
-        command.args(["--features", "cli"]);
-    }
-    command.args(["--bin", sidecar.binary(), "--"]);
+        .arg(format!("microsoft-{}", sidecar.binary()))
+        .args(["--bin", sidecar.binary(), "--"]);
     command
 }
 
 fn verify_sidecar_version(sidecar: Sidecar, mut command: Command, path: PathBuf) -> Result<bool> {
-    command.arg(if sidecar == Sidecar::Desktop {
-        "--webui-version"
-    } else {
-        "--version"
-    });
+    command.arg("--version");
     match command.output() {
         Ok(output) if sidecar_version_matches(sidecar, output.status.success(), &output.stdout) => {
             Ok(true)
@@ -215,7 +187,6 @@ fn sidecar_version_matches(sidecar: Sidecar, status_success: bool, stdout: &[u8]
         && std::str::from_utf8(stdout).is_ok_and(|version| {
             let version = version.trim();
             match sidecar {
-                Sidecar::Desktop => version == WEBUI_VERSION,
                 Sidecar::Press => version.strip_prefix("webui-press ") == Some(WEBUI_VERSION),
             }
         })
@@ -304,11 +275,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_sidecar_explicitly_enables_sdk_cli_feature() {
+    fn workspace_sidecar_runs_press_binary() {
         let root = Path::new("workspace");
-        let command = workspace_sidecar_command(Sidecar::Desktop, root);
-        let args: Vec<_> = command.get_args().map(OsStr::to_os_string).collect();
-        assert_eq!(command.get_program(), OsStr::new("cargo"));
+        let press = workspace_sidecar_command(Sidecar::Press, root);
+        let args: Vec<_> = press.get_args().map(OsStr::to_os_string).collect();
+        assert_eq!(press.get_program(), OsStr::new("cargo"));
         assert_eq!(
             args,
             [
@@ -316,31 +287,16 @@ mod tests {
                 OsString::from("--manifest-path"),
                 root.join("Cargo.toml").into_os_string(),
                 OsString::from("-p"),
-                OsString::from("microsoft-webui-desktop"),
-                OsString::from("--features"),
-                OsString::from("cli"),
+                OsString::from("microsoft-webui-press"),
                 OsString::from("--bin"),
-                OsString::from("webui-desktop"),
+                OsString::from("webui-press"),
                 OsString::from("--"),
             ]
         );
-        let press = workspace_sidecar_command(Sidecar::Press, root);
-        assert!(!press.get_args().any(|arg| arg == "--features"));
-        assert!(press.get_args().any(|arg| arg == "microsoft-webui-press"));
     }
 
     #[test]
     fn accepts_matching_sidecar_version() {
-        assert!(sidecar_version_matches(
-            Sidecar::Desktop,
-            true,
-            WEBUI_VERSION.as_bytes()
-        ));
-        assert!(sidecar_version_matches(
-            Sidecar::Desktop,
-            true,
-            format!("{WEBUI_VERSION}\n").as_bytes()
-        ));
         assert!(sidecar_version_matches(
             Sidecar::Press,
             true,
@@ -355,31 +311,28 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_sidecar_version_with_actionable_diagnostic() {
-        let path = PathBuf::from("/tools/webui-desktop");
+        let path = PathBuf::from("/tools/webui-press");
         assert!(!sidecar_version_matches(
-            Sidecar::Desktop,
+            Sidecar::Press,
             true,
-            b"0.0.28\n"
+            b"webui-press 0.0.28\n"
         ));
 
-        let diagnostic = sidecar_version_skew_error(Sidecar::Desktop, path, b"0.0.28\n");
+        let diagnostic = sidecar_version_skew_error(Sidecar::Press, path, b"webui-press 0.0.28\n");
         assert_eq!(
             diagnostic,
             format!(
-                "Desktop sidecar version mismatch: found webui-desktop at /tools/webui-desktop (reported version: 0.0.28), but webui is version {WEBUI_VERSION}.\nhelp: Set WEBUI_DESKTOP_BINARY to a matching executable, or reinstall @microsoft/webui-desktop."
+                "Press sidecar version mismatch: found webui-press at /tools/webui-press (reported version: webui-press 0.0.28), but webui is version {WEBUI_VERSION}.\nhelp: Set WEBUI_PRESS_BINARY_PATH to a matching executable, or reinstall @microsoft/webui-press."
             )
         );
     }
 
     #[test]
     fn rejects_sidecar_without_version_query_support() {
-        assert!(!sidecar_version_matches(Sidecar::Desktop, false, b""));
+        assert!(!sidecar_version_matches(Sidecar::Press, false, b""));
 
-        let diagnostic = sidecar_version_skew_error(
-            Sidecar::Desktop,
-            PathBuf::from("/tools/webui-desktop"),
-            b"",
-        );
+        let diagnostic =
+            sidecar_version_skew_error(Sidecar::Press, PathBuf::from("/tools/webui-press"), b"");
         assert!(diagnostic.contains("reported version: unavailable"));
         assert!(diagnostic.contains("help:"));
     }

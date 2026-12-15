@@ -36,7 +36,7 @@ state rules change.
 | Progressive responses | Boundaries around independently ready content | [Streaming](https://github.com/microsoft/webui/tree/main/examples/app/streaming) |
 | A native backend | A Rust service rendering a complete commerce application | [Commerce](https://github.com/microsoft/webui/tree/main/examples/app/commerce) |
 | Browser-hosted rendering | A service worker loading a compiled artifact and rendering public state with WASM | [Service worker](https://github.com/microsoft/webui/tree/main/examples/app/service-worker) |
-| A desktop application | A native window, components, and host-side application state | [Contact book](https://github.com/microsoft/webui/tree/main/examples/app/contact-book-manager) |
+| Full CRUD application | Atomic Design components, client routing, and a Node API backend | [Contact book](https://github.com/microsoft/webui/tree/main/examples/app/contact-book-manager) |
 
 Repository examples use the workspace toolchain. Follow each example's README
 and package scripts; they may need additional prerequisites beyond the first

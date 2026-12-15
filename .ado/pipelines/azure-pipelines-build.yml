@@ -183,7 +183,7 @@ stages:
         script: |
           set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler libgtk-4-dev libwebkitgtk-6.0-dev
+          sudo apt-get install -y -q protobuf-compiler
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
           export PNPM_HOME="$HOME/.local/share/pnpm"
@@ -343,41 +343,6 @@ stages:
     - template: templates/publish-stage-artifact.yml
       parameters:
         targetPath: '$(Build.ArtifactStagingDirectory)/$(artifactName)'
-        artifactName: $(artifactName)
-
-  - job: BuildLinuxDesktop
-    displayName: Build Linux desktop release asset
-    strategy:
-      matrix:
-        LinuxX64:
-          targetTriple: x86_64-unknown-linux-gnu
-          artifactName: stage-desktop-linux-x64
-        LinuxArm64:
-          targetTriple: aarch64-unknown-linux-gnu
-          artifactName: stage-desktop-linux-arm64
-    pool:
-      # Ubuntu 24.04 is required to match Chromium's build baseline.
-      # Match desktop-npm-native in .github/workflows/pr.yml.
-      vmImage: ubuntu-24.04
-    steps:
-    - checkout: self
-      clean: true
-    - task: Bash@3
-      displayName: Build desktop $(targetTriple)
-      inputs:
-        targetType: inline
-        script: |
-          set -euo pipefail
-          source scripts/setup-linux-desktop-target.sh "$TARGET_TRIPLE"
-          rustup toolchain install 1.100.0 --profile minimal --target "$TARGET_TRIPLE"
-          CARGO_HOME="$CARGO_CACHE_HOME" cargo +1.100.0 build --locked --release \
-            --target "$TARGET_TRIPLE" -p microsoft-webui-desktop \
-            --features microsoft-webui-desktop/cli
-      env:
-        TARGET_TRIPLE: $(targetTriple)
-    - template: templates/publish-stage-artifact.yml
-      parameters:
-        targetPath: '$(Build.SourcesDirectory)/target/$(targetTriple)/release/webui-desktop'
         artifactName: $(artifactName)
 
   - job: BuildMacOSAssets
@@ -583,7 +548,6 @@ stages:
     dependsOn:
     - BuildWasmAssets
     - BuildLinuxAssets
-    - BuildLinuxDesktop
     - BuildMacOSAssets
     - BuildWindowsAssets
     # A retried producer publishes a new immutable artifact. Select its exact
@@ -593,8 +557,6 @@ stages:
       wasmArtifact: $[ dependencies.BuildWasmAssets.outputs['stageArtifact.name'] ]
       linuxX64Artifact: $[ dependencies.BuildLinuxAssets.outputs['LinuxX64.stageArtifact.name'] ]
       linuxArm64Artifact: $[ dependencies.BuildLinuxAssets.outputs['LinuxArm64.stageArtifact.name'] ]
-      desktopLinuxX64Artifact: $[ dependencies.BuildLinuxDesktop.outputs['LinuxX64.stageArtifact.name'] ]
-      desktopLinuxArm64Artifact: $[ dependencies.BuildLinuxDesktop.outputs['LinuxArm64.stageArtifact.name'] ]
       macosArm64Artifact: $[ dependencies.BuildMacOSAssets.outputs['MacOSArm64.stageArtifact.name'] ]
       macosX64Artifact: $[ dependencies.BuildMacOSAssets.outputs['MacOSX64.stageArtifact.name'] ]
       windowsX64Artifact: $[ dependencies.BuildWindowsAssets.outputs['WindowsX64.stageArtifact.name'] ]
@@ -629,8 +591,6 @@ stages:
             "stage-wasm": "$(wasmArtifact)",
             "stage-linux-x64": "$(linuxX64Artifact)",
             "stage-linux-arm64": "$(linuxArm64Artifact)",
-            "stage-desktop-linux-x64": "$(desktopLinuxX64Artifact)",
-            "stage-desktop-linux-arm64": "$(desktopLinuxArm64Artifact)",
             "stage-macos-arm64": "$(macosArm64Artifact)",
             "stage-macos-x64": "$(macosX64Artifact)",
             "stage-windows-x64": "$(windowsX64Artifact)",
@@ -672,18 +632,6 @@ stages:
         buildType: current
         artifactName: $(linuxArm64Artifact)
         targetPath: $(Build.SourcesDirectory)
-    - task: DownloadPipelineArtifact@2
-      displayName: Download Linux x64 desktop binary
-      inputs:
-        buildType: current
-        artifactName: $(desktopLinuxX64Artifact)
-        targetPath: $(Build.SourcesDirectory)/packages/webui-desktop-linux-x64/bin
-    - task: DownloadPipelineArtifact@2
-      displayName: Download Linux arm64 desktop binary
-      inputs:
-        buildType: current
-        artifactName: $(desktopLinuxArm64Artifact)
-        targetPath: $(Build.SourcesDirectory)/packages/webui-desktop-linux-arm64/bin
     - task: DownloadPipelineArtifact@2
       displayName: Download macOS arm64 release asset
       inputs:
