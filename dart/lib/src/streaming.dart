@@ -16,12 +16,12 @@ import 'third_party/webui_ffi.g.dart';
 const int _streamingSessionExternalSizeBytes = 16384;
 const int _maxUint32 = 0xFFFFFFFF;
 
-// Single 8-byte aligned out-parameter slot (`sizeOf<Double>() == 8`, which is
-// `>= sizeOf<UintPtr>()` and `>= sizeOf<Uint32>()` on both 64-bit and 32-bit
-// ABIs). Because `outNumberPtr`, `outLenPtr`, and `outU32Ptr` are read
-// sequentially and never alias simultaneously, sharing offset `[0 .. 8)` keeps
-// `statePtr = base + 8` strictly 8-byte aligned for 64-bit word copies.
-const int _stepOutSlotBytes = 8;
+// 8-byte aligned out-parameter slot sizes placed at offset 0 of `_scratch`
+// so the following NUL-terminated JSON payload stays 8-byte aligned for
+// 64-bit word copies.
+final int _stepOutSlotBytes = (sizeOf<webui_streaming_step_view_t>() + 7) & ~7;
+final int _updateOutSlotBytes =
+    ((sizeOf<Pointer<Uint8>>() + sizeOf<UintPtr>()) + 7) & ~7;
 
 final NativeFinalizer _streamingSessionFinalizer = NativeFinalizer(
   Native.addressOf<
@@ -129,6 +129,7 @@ final class BoundaryDescriptor {
     required this.owner,
     required this.name,
     required this.key,
+    this.deferrable = false,
   });
 
   /// Runtime occurrence ID (`uint32`) within the active streaming session.
@@ -146,6 +147,11 @@ final class BoundaryDescriptor {
   /// Optional evaluated key on `<boundary key="...">`.
   final BoundaryKey key;
 
+  /// Whether this occurrence may be deferred out of order via
+  /// [WebUIStreamingSession.advance] and later resolved via
+  /// [WebUIStreamingSession.resume] or [WebUIStreamingSession.resumeCurrent].
+  final bool deferrable;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -154,15 +160,18 @@ final class BoundaryDescriptor {
           other.declarationId == declarationId &&
           other.owner == owner &&
           other.name == name &&
-          other.key == key);
+          other.key == key &&
+          other.deferrable == deferrable);
 
   @override
-  int get hashCode => Object.hash(instanceId, declarationId, owner, name, key);
+  int get hashCode =>
+      Object.hash(instanceId, declarationId, owner, name, key, deferrable);
 
   @override
   String toString() =>
       'BoundaryDescriptor(instanceId: $instanceId, '
-      'declarationId: $declarationId, owner: $owner, name: $name, key: $key)';
+      'declarationId: $declarationId, owner: $owner, name: $name, key: $key, '
+      'deferrable: $deferrable)';
 }
 
 /// Async callback resolving state for a suspended `<boundary>` in
@@ -237,21 +246,21 @@ final class WebUIStreamingSession implements Finalizable {
     final maxBytes = _stepOutSlotBytes + preparedState.bytes.length + 1;
     final base = _scratch.acquire(maxBytes);
     try {
+      final outStepPtr = base.cast<webui_streaming_step_view_t>();
       final (statePtr, _) = _writePreparedStreamingState(
         base,
         maxBytes,
         _stepOutSlotBytes,
         preparedState,
       );
-      final stepPtr = webui_streaming_session_start(_session, statePtr);
-      if (stepPtr == nullptr) {
+      if (!webui_streaming_session_start(_session, statePtr, outStepPtr)) {
         throwLastWebUIError(
           'webui_streaming_session_start',
           entryId: _entryId,
           requestPath: _requestPath,
         );
       }
-      return _consumeAndDestroyStep(stepPtr, base);
+      return _readStepView(outStepPtr.ref);
     } finally {
       _scratch.releaseIfTemporary(base);
     }
@@ -278,46 +287,91 @@ final class WebUIStreamingSession implements Finalizable {
     final maxBytes = _stepOutSlotBytes + preparedState.bytes.length + 1;
     final base = _scratch.acquire(maxBytes);
     try {
+      final outStepPtr = base.cast<webui_streaming_step_view_t>();
       final (statePtr, _) = _writePreparedStreamingState(
         base,
         maxBytes,
         _stepOutSlotBytes,
         preparedState,
       );
-      final stepPtr = webui_streaming_session_resume(
+      if (!webui_streaming_session_resume(
         _session,
         instanceId,
         statePtr,
         nativeMode,
-      );
-      if (stepPtr == nullptr) {
+        outStepPtr,
+      )) {
         throwLastWebUIError(
           'webui_streaming_session_resume',
           entryId: _entryId,
           requestPath: _requestPath,
         );
       }
-      return _consumeAndDestroyStep(stepPtr, base);
+      return _readStepView(outStepPtr.ref);
     } finally {
       _scratch.releaseIfTemporary(base);
     }
   }
 
-  /// Advances rendering after [resume] to the next `<boundary>` occurrence or
-  /// terminal completion.
+  /// Commits pending or deferred `uint32` [instanceId] (`0..0xFFFFFFFF`)
+  /// against the session's retained state in [mode].
+  ///
+  /// Throws a [RangeError] if [instanceId] is outside `0..0xFFFFFFFF`.
+  WebUIStreamingStep resumeCurrent(
+    int instanceId, {
+    BoundaryMode mode = BoundaryMode.finalMode,
+  }) {
+    _ensureOpen();
+    RangeError.checkValueInInterval(instanceId, 0, _maxUint32, 'instanceId');
+
+    final nativeMode = switch (mode) {
+      BoundaryMode.finalMode => WEBUI_BOUNDARY_MODE_FINAL,
+      BoundaryMode.updatable => WEBUI_BOUNDARY_MODE_UPDATABLE,
+    };
+    final base = _scratch.acquire(_stepOutSlotBytes);
+    try {
+      final outStepPtr = base.cast<webui_streaming_step_view_t>();
+      if (!webui_streaming_session_resume_current(
+        _session,
+        instanceId,
+        nativeMode,
+        outStepPtr,
+      )) {
+        throwLastWebUIError(
+          'webui_streaming_session_resume_current',
+          entryId: _entryId,
+          requestPath: _requestPath,
+        );
+      }
+      return _readStepView(outStepPtr.ref);
+    } finally {
+      _scratch.releaseIfTemporary(base);
+    }
+  }
+
+  /// Number of deferred `<boundary>` occurrences still awaiting [resume] or
+  /// [resumeCurrent].
+  int get deferredCount {
+    _ensureOpen();
+    return webui_streaming_session_deferred_count(_session);
+  }
+
+  /// Advances past a committed boundary, defers a pending deferrable boundary
+  /// out of order, or emits the terminal record once all deferred boundaries
+  /// have resumed.
   WebUIStreamingStep advance() {
     _ensureOpen();
     final base = _scratch.acquire(_stepOutSlotBytes);
     try {
-      final stepPtr = webui_streaming_session_advance(_session);
-      if (stepPtr == nullptr) {
+      final outStepPtr = base.cast<webui_streaming_step_view_t>();
+      if (!webui_streaming_session_advance(_session, outStepPtr)) {
         throwLastWebUIError(
           'webui_streaming_session_advance',
           entryId: _entryId,
           requestPath: _requestPath,
         );
       }
-      return _consumeAndDestroyStep(stepPtr, base);
+      return _readStepView(outStepPtr.ref);
     } finally {
       _scratch.releaseIfTemporary(base);
     }
@@ -333,34 +387,31 @@ final class WebUIStreamingSession implements Finalizable {
     final preparedPatch = prepareRenderStateUtf8(patch);
     _ensureOpen();
 
-    final maxBytes = _stepOutSlotBytes + preparedPatch.bytes.length + 1;
+    final maxBytes = _updateOutSlotBytes + preparedPatch.bytes.length + 1;
     final base = _scratch.acquire(maxBytes);
     try {
-      final outLenPtr = base.cast<UintPtr>();
+      final outBytesPtr = base.cast<Pointer<Uint8>>();
+      final outLenPtr = (base + sizeOf<Pointer<Uint8>>()).cast<UintPtr>();
       final (patchPtr, _) = _writePreparedStreamingState(
         base,
         maxBytes,
-        _stepOutSlotBytes,
+        _updateOutSlotBytes,
         preparedPatch,
       );
-      final outPtr = webui_streaming_session_update(
+      if (!webui_streaming_session_update(
         _session,
         instanceId,
         patchPtr,
+        outBytesPtr,
         outLenPtr,
-      );
-      if (outPtr == nullptr) {
+      )) {
         throwLastWebUIError(
           'webui_streaming_session_update',
           entryId: _entryId,
           requestPath: _requestPath,
         );
       }
-      try {
-        return copyBorrowedBytes(outPtr.cast<Uint8>(), outLenPtr.value);
-      } finally {
-        webui_free(outPtr);
-      }
+      return copyBorrowedBytes(outBytesPtr.value, outLenPtr.value);
     } finally {
       _scratch.releaseIfTemporary(base);
     }
@@ -379,136 +430,45 @@ final class WebUIStreamingSession implements Finalizable {
     webui_streaming_session_destroy(session);
   }
 
-  // Copies step HTML bytes and optional boundary metadata out of `stepPtr` and
-  // destroys `stepPtr` unconditionally. Any C-ABI failure reads thread-local
-  // `webui_last_error()` synchronously *before* `webui_streaming_step_destroy`
-  // runs in `finally` (which could otherwise clear the TLS error slot).
-  WebUIStreamingStep _consumeAndDestroyStep(
-    Pointer<webui_streaming_step_t> stepPtr,
-    Pointer<Uint8> outSlotBase,
-  ) {
-    final outNumberPtr = outSlotBase.cast<Double>();
-    final outLenPtr = outSlotBase.cast<UintPtr>();
-    final outU32Ptr = outSlotBase.cast<Uint32>();
-
-    String? errorOperation;
-    String? errorMessage;
-
-    void recordFailure(String operation, [String? explicitMessage]) {
-      errorOperation = operation;
-      errorMessage = explicitMessage ?? readLastWebUIErrorMessage();
+  // Copies HTML chunk bytes and optional boundary metadata from the flat
+  // C step view populated in-place by the single native transition call.
+  WebUIStreamingStep _readStepView(webui_streaming_step_view_t view) {
+    final chunkBytes = copyBorrowedBytes(view.bytes, view.bytes_len);
+    if (!view.has_boundary) {
+      return WebUIStreamingStep(bytes: chunkBytes, done: view.done);
     }
-
-    try {
-      final bytesPtr = webui_streaming_step_bytes(stepPtr, outLenPtr);
-      if (bytesPtr == nullptr) {
-        recordFailure('webui_streaming_step_bytes');
-      } else {
-        final chunkBytes = copyBorrowedBytes(bytesPtr, outLenPtr.value);
-        final isDone = webui_streaming_step_done(stepPtr);
-        final hasBoundary = webui_streaming_step_has_boundary(stepPtr);
-        if (!hasBoundary) {
-          return WebUIStreamingStep(bytes: chunkBytes, done: isDone);
-        }
-
-        if (!webui_streaming_step_boundary_instance_id(stepPtr, outU32Ptr)) {
-          recordFailure('webui_streaming_step_boundary_instance_id');
-        } else {
-          final instanceId = outU32Ptr.value;
-          if (!webui_streaming_step_boundary_declaration_id(
-            stepPtr,
-            outU32Ptr,
-          )) {
-            recordFailure('webui_streaming_step_boundary_declaration_id');
-          } else {
-            final declarationId = outU32Ptr.value;
-            final ownerPtr = webui_streaming_step_boundary_owner(
-              stepPtr,
-              outLenPtr,
-            );
-            if (ownerPtr == nullptr) {
-              recordFailure('webui_streaming_step_boundary_owner');
-            } else {
-              final owner = decodeBorrowedUtf8(ownerPtr, outLenPtr.value);
-              final namePtr = webui_streaming_step_boundary_name(
-                stepPtr,
-                outLenPtr,
-              );
-              if (namePtr == nullptr) {
-                recordFailure('webui_streaming_step_boundary_name');
-              } else {
-                final name = decodeBorrowedUtf8(namePtr, outLenPtr.value);
-                if (!webui_streaming_step_boundary_key_type(
-                  stepPtr,
-                  outU32Ptr,
-                )) {
-                  recordFailure('webui_streaming_step_boundary_key_type');
-                } else {
-                  final keyType = outU32Ptr.value;
-                  BoundaryKey? parsedKey;
-                  switch (keyType) {
-                    case WEBUI_BOUNDARY_KEY_NONE:
-                      parsedKey = const NoBoundaryKey();
-                    case WEBUI_BOUNDARY_KEY_STRING:
-                      final keyStrPtr =
-                          webui_streaming_step_boundary_key_string(
-                            stepPtr,
-                            outLenPtr,
-                          );
-                      if (keyStrPtr == nullptr) {
-                        recordFailure(
-                          'webui_streaming_step_boundary_key_string',
-                        );
-                      } else {
-                        parsedKey = StringBoundaryKey(
-                          decodeBorrowedUtf8(keyStrPtr, outLenPtr.value),
-                        );
-                      }
-                    case WEBUI_BOUNDARY_KEY_NUMBER:
-                      if (!webui_streaming_step_boundary_key_number(
-                        stepPtr,
-                        outNumberPtr,
-                      )) {
-                        recordFailure(
-                          'webui_streaming_step_boundary_key_number',
-                        );
-                      } else {
-                        parsedKey = NumberBoundaryKey(outNumberPtr.value);
-                      }
-                    default:
-                      recordFailure(
-                        'webui_streaming_step_boundary_key_type',
-                        'Unknown boundary key discriminator: $keyType',
-                      );
-                  }
-                  if (parsedKey != null) {
-                    return WebUIStreamingStep(
-                      bytes: chunkBytes,
-                      done: isDone,
-                      boundary: BoundaryDescriptor(
-                        instanceId: instanceId,
-                        declarationId: declarationId,
-                        owner: owner,
-                        name: name,
-                        key: parsedKey,
-                      ),
-                    );
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    } finally {
-      webui_streaming_step_destroy(stepPtr);
-    }
-
-    throw WebUIException(
-      operation: errorOperation ?? 'webui_streaming_step',
-      message: errorMessage ?? unknownNativeWebUIError,
-      entryId: _entryId,
-      requestPath: _requestPath,
+    final owner = decodeBorrowedUtf8(
+      view.boundary_owner,
+      view.boundary_owner_len,
+    );
+    final name = decodeBorrowedUtf8(view.boundary_name, view.boundary_name_len);
+    final BoundaryKey parsedKey = switch (view.boundary_key_type) {
+      WEBUI_BOUNDARY_KEY_NONE => const NoBoundaryKey(),
+      WEBUI_BOUNDARY_KEY_STRING => StringBoundaryKey(
+        decodeBorrowedUtf8(
+          view.boundary_key_string,
+          view.boundary_key_string_len,
+        ),
+      ),
+      WEBUI_BOUNDARY_KEY_NUMBER => NumberBoundaryKey(view.boundary_key_number),
+      final unknown => throw WebUIException(
+        operation: 'webui_streaming_step_view',
+        message: 'Unknown boundary key discriminator: $unknown',
+        entryId: _entryId,
+        requestPath: _requestPath,
+      ),
+    };
+    return WebUIStreamingStep(
+      bytes: chunkBytes,
+      done: view.done,
+      boundary: BoundaryDescriptor(
+        instanceId: view.boundary_instance_id,
+        declarationId: view.boundary_declaration_id,
+        owner: owner,
+        name: name,
+        key: parsedKey,
+        deferrable: view.boundary_deferrable,
+      ),
     );
   }
 }

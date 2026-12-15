@@ -272,9 +272,12 @@ await request.response.close();
 
 ### Pull-based `WebUIStreamingSession` (`openStream`)
 
-For fine-grained control - including `BoundaryMode.updatable` slots and live
-in-stream `session.update(instanceId, patchState)` patches before `advance()` - open
-a pull-based `WebUIStreamingSession` directly inside `try` / `finally`:
+For fine-grained control - including `BoundaryMode.updatable` slots, live
+in-stream `session.update(instanceId, patchState)` patches, `resumeCurrent()`
+against retained state, and hybrid out-of-order deferral via `advance()` when
+`boundary.deferrable` is `true` (polling `session.deferredCount` until all
+deferred boundaries resolve before the final `advance()`) - open a pull-based
+`WebUIStreamingSession` directly inside `try` / `finally`:
 
 ```dart
 response.bufferOutput = false;

@@ -1,0 +1,72 @@
+metric-card {
+  display: block;
+}
+
+.metric-card {
+  background: var(--color-white);
+  border: 1px solid var(--color-neutral-200);
+  border-radius: var(--border-radius-l);
+  padding: var(--spacing-l);
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-s);
+  box-shadow: var(--shadow-s);
+}
+
+.metric-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-s);
+}
+
+.metric-heading {
+  margin: 0;
+  font-size: var(--font-size-l);
+  font-weight: 600;
+  color: var(--color-neutral-950);
+}
+
+.metric-badge {
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: var(--border-radius-pill);
+  background: var(--color-brand-light);
+  color: var(--color-brand-primary);
+}
+
+.metric-value {
+  margin: 0;
+  font-size: var(--font-size-3xl);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-neutral-950);
+}
+
+.metric-note {
+  margin: 0;
+  font-size: var(--font-size-m);
+  color: var(--color-neutral-500);
+}
+
+.metric-footer {
+  margin-top: var(--spacing-xs);
+}
+
+.ack-btn {
+  appearance: none;
+  border: 1px solid var(--color-neutral-300);
+  background: var(--color-neutral-100);
+  color: var(--color-neutral-950);
+  border-radius: var(--border-radius-s);
+  padding: 6px 12px;
+  font: inherit;
+  font-size: var(--font-size-s);
+  cursor: pointer;
+}
+
+.ack-btn:hover {
+  border-color: var(--color-brand-primary);
+}

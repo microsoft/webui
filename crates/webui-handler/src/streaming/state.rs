@@ -47,65 +47,29 @@ impl RecordCapture {
     }
 }
 
-pub(crate) struct StreamingRenderState<'data> {
+pub(crate) struct StreamingRenderState<'data, 'progress> {
     pub(super) component_reachability: &'data route_handler::ComponentReachabilityIndex,
-    pub(crate) check_root_openings: bool,
-    pub(super) head_marker_emitted: bool,
-    pub(super) active_boundary: Option<u32>,
-    pub(super) current_span: Option<u32>,
-    pub(super) pending_span_host: Option<u32>,
     pub(super) pending_root: Option<PendingStreamingRoot<'data>>,
-    pub(super) generated_root_ready: bool,
-    pub(super) next_record_sequence: usize,
-    /// Changes only when a host overlay changes the retained render snapshot.
-    pub(super) state_revision: usize,
-    /// Previous range record state keys and per-key dirty tracker for `stateRef`.
-    pub(super) range_state: RangeStateHistory,
-    pub(super) bootstrap_sent: bool,
-    pub(super) body_ended: bool,
-    pub(super) inventory: Vec<u8>,
-    pub(super) inventory_delta: Vec<u8>,
-    pub(super) inventory_hex: String,
-    /// Dedup bitset for template metadata and style closures already delivered.
-    /// Kept separate from `inventory`: reachable-but-unrendered descendants
-    /// receive metadata but must not be reported as rendered DOM.
-    pub(super) template_inventory: Vec<u8>,
-    /// Dedup bitset for style resource definitions already delivered. A resource
-    /// can arrive transitively through an earlier root's closure before its own
-    /// template or closure is emitted.
-    pub(super) style_resource_inventory: Vec<u8>,
-    style_source_scope: bool,
-    /// Bitset of style resource indices already marked with `data-ws-style`
-    /// anywhere in this streaming response (across open spans and boundaries).
-    /// Prevents a later nested boundary or span from emitting a duplicate
-    /// source marker for a resource already claimed by an active open span.
-    pub(super) emitted_style_sources: Vec<u8>,
-    /// Bitset of style resource indices emitted with `data-ws-style` in the
-    /// active boundary or span. Indexed by `style_resource_index` so open spans
-    /// can retain them across host steps with O(1) lookups.
-    pub(super) inline_style_sources: Vec<u8>,
-    /// Unique component indexes rendered since the previous checkpoint, in
-    /// render order. Storing the startup-built index rather than the tag string
-    /// keeps capture allocation-free, lets every consumer skip the
-    /// `component_index` hash lookup it would otherwise repeat, and leaves this
-    /// vector free of any borrow so a host-owned session can retain it across
-    /// calls. The vector is cleared after commit while retaining capacity for
-    /// the next checkpoint.
-    pub(super) checkpoint_tags: Vec<u32>,
-    pub(super) checkpoint_walk_roots: Vec<(u32, Option<Box<str>>)>,
-    pub(super) checkpoint_seen: Vec<u8>,
-    pub(super) checkpoint_needs_expansion: bool,
-    /// Interned hydration key IDs for the record being committed.
-    ///
-    /// Integers instead of borrowed keys: the buffer outlives every semantic
-    /// step in [`StreamingProgress`], so a checkpoint or update never allocates
-    /// a fresh projection scratch.
-    pub(super) state_key_ids: Vec<u32>,
     pub(super) template_tag_scratch: Vec<&'data str>,
     pub(super) css_href_scratch: Vec<&'data str>,
     pub(super) style_spec_scratch: Vec<&'data str>,
-    pub(super) reachability_stack: Vec<u32>,
-    pub(super) update_plans: Vec<Option<StateUpdatePlan>>,
+    pub(super) progress: &'progress mut StreamingProgress,
+}
+
+impl std::ops::Deref for StreamingRenderState<'_, '_> {
+    type Target = StreamingProgress;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.progress
+    }
+}
+
+impl std::ops::DerefMut for StreamingRenderState<'_, '_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.progress
+    }
 }
 
 pub(super) struct StateUpdatePlan {
@@ -116,7 +80,7 @@ pub(super) struct StateUpdatePlan {
 
 /// Owned state retained between calls by borrowed and host-owned sessions.
 pub(crate) struct StreamingProgress {
-    check_root_openings: bool,
+    pub(crate) check_root_openings: bool,
     pub(super) head_marker_emitted: bool,
     pub(super) active_boundary: Option<u32>,
     pub(super) current_span: Option<u32>,
@@ -126,10 +90,13 @@ pub(crate) struct StreamingProgress {
     pub(super) state_revision: usize,
     pub(super) range_state: RangeStateHistory,
     pub(super) bootstrap_sent: bool,
+    pub(super) body_inject_emitted: bool,
     pub(super) body_ended: bool,
     pub(super) inventory: Vec<u8>,
     pub(super) inventory_delta: Vec<u8>,
     pub(super) inventory_hex: String,
+    pub(super) style_inventory_bits: Vec<u8>,
+    pub(super) style_inventory_hex: String,
     pub(super) template_inventory: Vec<u8>,
     pub(super) style_resource_inventory: Vec<u8>,
     style_source_scope: bool,
@@ -164,10 +131,13 @@ impl StreamingProgress {
             state_revision: 0,
             range_state: RangeStateHistory::default(),
             bootstrap_sent: false,
+            body_inject_emitted: false,
             body_ended: false,
             inventory: vec![0; inventory_bytes],
             inventory_delta: vec![0; inventory_bytes],
             inventory_hex: String::with_capacity(inventory_bytes * 2),
+            style_inventory_bits: Vec::new(),
+            style_inventory_hex: String::new(),
             template_inventory: vec![0; inventory_bytes],
             style_resource_inventory: vec![0; style_inventory_bytes],
             style_source_scope: true,
@@ -182,80 +152,10 @@ impl StreamingProgress {
             update_plans: Vec::new(),
         }
     }
-}
 
-impl<'data> StreamingRenderState<'data> {
-    pub(crate) fn from_progress(
-        progress: StreamingProgress,
-        component_reachability: &'data route_handler::ComponentReachabilityIndex,
-    ) -> Self {
-        Self {
-            component_reachability,
-            check_root_openings: progress.check_root_openings,
-            pending_root: None,
-            // Borrowed template/CSS scratch starts empty: only a record that
-            // delivers first-time component metadata ever fills it, so a
-            // steady-state step allocates nothing here.
-            template_tag_scratch: Vec::new(),
-            css_href_scratch: Vec::new(),
-            style_spec_scratch: Vec::new(),
-            head_marker_emitted: progress.head_marker_emitted,
-            active_boundary: progress.active_boundary,
-            current_span: progress.current_span,
-            pending_span_host: progress.pending_span_host,
-            generated_root_ready: progress.generated_root_ready,
-            next_record_sequence: progress.next_record_sequence,
-            state_revision: progress.state_revision,
-            range_state: progress.range_state,
-            bootstrap_sent: progress.bootstrap_sent,
-            body_ended: progress.body_ended,
-            inventory: progress.inventory,
-            inventory_delta: progress.inventory_delta,
-            inventory_hex: progress.inventory_hex,
-            template_inventory: progress.template_inventory,
-            style_resource_inventory: progress.style_resource_inventory,
-            style_source_scope: progress.style_source_scope,
-            emitted_style_sources: progress.emitted_style_sources,
-            inline_style_sources: progress.inline_style_sources,
-            checkpoint_tags: progress.checkpoint_tags,
-            checkpoint_walk_roots: progress.checkpoint_walk_roots,
-            checkpoint_seen: progress.checkpoint_seen,
-            checkpoint_needs_expansion: progress.checkpoint_needs_expansion,
-            state_key_ids: progress.state_key_ids,
-            reachability_stack: progress.reachability_stack,
-            update_plans: progress.update_plans,
-        }
-    }
-
-    pub(crate) fn into_progress(self) -> StreamingProgress {
-        StreamingProgress {
-            check_root_openings: self.check_root_openings,
-            head_marker_emitted: self.head_marker_emitted,
-            active_boundary: self.active_boundary,
-            current_span: self.current_span,
-            pending_span_host: self.pending_span_host,
-            generated_root_ready: self.generated_root_ready,
-            next_record_sequence: self.next_record_sequence,
-            state_revision: self.state_revision,
-            range_state: self.range_state,
-            bootstrap_sent: self.bootstrap_sent,
-            body_ended: self.body_ended,
-            inventory: self.inventory,
-            inventory_delta: self.inventory_delta,
-            inventory_hex: self.inventory_hex,
-            template_inventory: self.template_inventory,
-            style_resource_inventory: self.style_resource_inventory,
-            style_source_scope: self.style_source_scope,
-            emitted_style_sources: self.emitted_style_sources,
-            inline_style_sources: self.inline_style_sources,
-            checkpoint_tags: self.checkpoint_tags,
-            checkpoint_walk_roots: self.checkpoint_walk_roots,
-            checkpoint_seen: self.checkpoint_seen,
-            checkpoint_needs_expansion: self.checkpoint_needs_expansion,
-            state_key_ids: self.state_key_ids,
-            reachability_stack: self.reachability_stack,
-            update_plans: self.update_plans,
-        }
+    #[inline]
+    pub(crate) fn restore_style_source_scope(&mut self, previous: bool) {
+        self.style_source_scope = previous;
     }
 
     pub(crate) fn swap_capture(&mut self, capture: &mut RecordCapture) {
@@ -293,8 +193,9 @@ impl<'data> StreamingRenderState<'data> {
     }
 
     #[inline]
-    pub(crate) fn restore_style_source_scope(&mut self, previous: bool) {
-        self.style_source_scope = previous;
+    #[must_use]
+    pub(crate) fn style_source_scope(&self) -> bool {
+        self.style_source_scope
     }
 
     #[inline]
@@ -315,8 +216,6 @@ impl<'data> StreamingRenderState<'data> {
         if route_handler::has_component(ineligible, index) {
             return false;
         }
-        // A definition already delivered by an earlier record won't be in
-        // this delta. The first record has no such definitions to check.
         if self.bootstrap_sent
             && route_handler::has_component(&self.style_resource_inventory, index)
         {
@@ -328,6 +227,23 @@ impl<'data> StreamingRenderState<'data> {
         route_handler::set_component(&mut self.emitted_style_sources, index);
         route_handler::set_component(&mut self.inline_style_sources, index);
         true
+    }
+}
+
+impl<'data, 'progress> StreamingRenderState<'data, 'progress> {
+    #[inline]
+    pub(crate) fn new(
+        progress: &'progress mut StreamingProgress,
+        component_reachability: &'data route_handler::ComponentReachabilityIndex,
+    ) -> Self {
+        Self {
+            component_reachability,
+            pending_root: None,
+            template_tag_scratch: Vec::new(),
+            css_href_scratch: Vec::new(),
+            style_spec_scratch: Vec::new(),
+            progress,
+        }
     }
 }
 
@@ -348,7 +264,7 @@ pub(super) fn require_streaming_head_start(
 
 pub(super) fn increment_streaming_record_sequence(
     signal: &str,
-    streaming: &mut StreamingRenderState<'_>,
+    streaming: &mut StreamingRenderState<'_, '_>,
 ) -> Result<()> {
     streaming.next_record_sequence =
         streaming

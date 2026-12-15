@@ -31,6 +31,8 @@ pub(super) const ACCEPT: &str = "application/x-webui-stream, application/json";
 const VERSION: u8 = 2;
 const MAX_RECORD_BYTES: usize = 2_000_000;
 const MAX_PRECOMMIT_BYTES: usize = 4_000_000;
+const MAX_QUEUED_DEFERRED_OPS: usize = 1024;
+const MAX_QUEUED_DEFERRED_BYTES: usize = MAX_PRECOMMIT_BYTES;
 const INITIAL_RECORD_CAPACITY: usize = 4 * 1024;
 
 pub(super) struct StateDefaults {
@@ -91,11 +93,16 @@ enum ApiStreamCommand {
         version: u8,
         state: Value,
     },
+    Defer {
+        boundary: ApiBoundaryTarget,
+    },
     Resume {
         boundary: ApiBoundaryTarget,
         #[serde(default)]
         mode: ApiBoundaryMode,
-        state: Value,
+        #[serde(default, deserialize_with = "deserialize_present_value")]
+        #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+        state: Option<Value>,
     },
     Update {
         boundary: ApiBoundaryTarget,
@@ -106,9 +113,11 @@ enum ApiStreamCommand {
 impl ApiStreamCommand {
     fn prepare(&mut self, defaults: &StateDefaults, record: usize) -> Result<(), ApiStreamError> {
         match self {
-            Self::Start { state, .. } | Self::Resume { state, .. } => {
-                defaults.apply_record(state, record)
-            }
+            Self::Start { state, .. } => defaults.apply_record(state, record),
+            Self::Resume {
+                state: Some(state), ..
+            } => defaults.apply_record(state, record),
+            Self::Defer { .. } | Self::Resume { state: None, .. } => Ok(()),
             Self::Update { state, .. } if !state.is_object() => {
                 Err(ApiStreamError::StateMustBeObject { record })
             }
@@ -126,6 +135,7 @@ impl ApiStreamCommand {
     const fn name(&self) -> &'static str {
         match self {
             Self::Start { .. } => "start",
+            Self::Defer { .. } => "defer",
             Self::Resume { .. } => "resume",
             Self::Update { .. } => "update",
         }
@@ -162,6 +172,13 @@ impl ApiBoundaryTarget {
 enum ApiBoundaryKey {
     String(String),
     Number(serde_json::Number),
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_boundary_key<'de, D>(deserializer: D) -> Result<Option<ApiBoundaryKey>, D::Error>
@@ -267,6 +284,22 @@ enum RendererError {
         expected: String,
     },
     #[error(
+        "WebUI API stream record {record} defers {received}, but the current cursor is {expected}; echo the pending boundary owner, name, and typed key exactly"
+    )]
+    DeferMismatch {
+        record: usize,
+        received: String,
+        expected: String,
+    },
+    #[error(
+        "WebUI API stream record {record} defers {target}, which cannot be deferred out of order; resume it in-order instead"
+    )]
+    NotDeferrable { record: usize, target: String },
+    #[error(
+        "WebUI API stream record {record} resumes {target}, which matches multiple deferred occurrences; add a stable <boundary key> and include its typed value"
+    )]
+    AmbiguousResume { record: usize, target: String },
+    #[error(
         "WebUI API stream record {record} updates {target}, but no matching occurrence was committed as updatable; target an earlier resume with the same owner, name, and typed key"
     )]
     UpdateNotCommitted { record: usize, target: String },
@@ -289,6 +322,10 @@ enum RendererError {
         record: usize,
         command: &'static str,
     },
+    #[error(
+        "WebUI API stream record {record} exceeds the queued deferred limit ({MAX_QUEUED_DEFERRED_OPS} operations or {MAX_QUEUED_DEFERRED_BYTES} bytes) while waiting for a pending non-deferrable boundary; resume the pending boundary before sending more deferred resumes or updates"
+    )]
+    QueuedDeferredLimitExceeded { record: usize },
     #[error("WebUI streaming session returned an unfinished step without a boundary descriptor")]
     MissingDescriptor,
 }
@@ -371,6 +408,7 @@ struct CommandDecoder {
 
 struct ApiStreamRecord {
     index: usize,
+    bytes_len: usize,
     command: ApiStreamCommand,
 }
 
@@ -398,12 +436,14 @@ impl CommandDecoder {
 
     fn decode(&mut self, encoded: EncodedRecord) -> Result<ApiStreamRecord, ApiStreamError> {
         let record = encoded.index;
+        let bytes_len = encoded.bytes.len();
         let mut command = serde_json::from_slice::<ApiStreamCommand>(&encoded.bytes)
             .map_err(|source| ApiStreamError::InvalidJson { record, source })?;
         self.validate_order(&command, record)?;
         command.prepare(&self.state_defaults, record)?;
         Ok(ApiStreamRecord {
             index: record,
+            bytes_len,
             command,
         })
     }
@@ -656,8 +696,7 @@ fn run_renderer(
             return Err(error.into());
         }
     };
-    let mut committed = Vec::with_capacity(8);
-    let mut status = match first {
+    let status = match first {
         Some(ApiStreamRecord {
             command: ApiStreamCommand::Start { state, .. },
             ..
@@ -679,65 +718,330 @@ fn run_renderer(
             return Err(error);
         }
     };
+    let mut driver = StreamDriver {
+        response,
+        status,
+        needs_advance: false,
+        deferred: Vec::new(),
+        queued_deferred: Vec::new(),
+        queued_deferred_bytes: 0,
+        committed: Vec::with_capacity(8),
+    };
     let _ = ready.send(Ok(()));
 
     loop {
         let Some(record) = receive_command(&mut commands, &mut decoder)? else {
-            advance_committed_cursor(&mut response, &mut status)?;
-            if status.done {
-                return Ok(());
-            }
-            return Err(RendererError::Truncated {
-                pending: pending_descriptor(&status)?,
-            });
+            return driver.finish();
         };
-        if status.done {
+        if driver.status.done {
             return Err(RendererError::CommandAfterDone {
                 record: record.index,
                 command: record.command.name(),
             });
         }
 
+        let meta = RecordMeta {
+            index: record.index,
+            bytes_len: record.bytes_len,
+        };
         match record.command {
             ApiStreamCommand::Start { .. } => {
                 return Err(RendererError::DuplicateStart {
                     record: record.index,
                 });
             }
+            ApiStreamCommand::Defer { boundary } => {
+                driver.defer(&boundary, record.index)?;
+            }
             ApiStreamCommand::Resume {
                 boundary,
                 mode,
                 state,
             } => {
-                advance_committed_cursor(&mut response, &mut status)?;
-                if status.done {
-                    return Err(RendererError::CommandAfterDone {
-                        record: record.index,
-                        command: "resume",
-                    });
-                }
-                let pending = status
-                    .boundary
-                    .as_ref()
-                    .ok_or(RendererError::MissingDescriptor)?;
-                if !boundary.matches(pending) {
-                    return Err(RendererError::ResumeMismatch {
-                        record: record.index,
-                        received: format_target(&boundary),
-                        expected: format_descriptor(pending),
-                    });
-                }
-                let descriptor = pending.clone();
-                let mode = BoundaryMode::from(mode);
-                status = response.resume(descriptor.instance_id, state, mode)?;
-                committed.push(CommittedBoundary { descriptor, mode });
+                driver.resume(boundary, BoundaryMode::from(mode), state, meta)?;
             }
             ApiStreamCommand::Update { boundary, state } => {
-                let instance_id = resolve_update(&committed, &boundary, record.index)?;
-                response.update(instance_id, &state)?;
+                driver.update(&boundary, state, meta)?;
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct RecordMeta {
+    index: usize,
+    bytes_len: usize,
+}
+
+#[cold]
+#[inline(never)]
+fn queued_deferred_limit_exceeded(record: usize) -> RendererError {
+    RendererError::QueuedDeferredLimitExceeded { record }
+}
+
+enum QueuedDeferredOp {
+    Resume {
+        descriptor: BoundaryDescriptor,
+        state: Option<Value>,
+        mode: BoundaryMode,
+    },
+    Update {
+        instance_id: BoundaryInstanceId,
+        state: Value,
+    },
+}
+
+struct StreamDriver<'a> {
+    response: StreamingResponse<'a, StreamingWriter>,
+    status: StreamStatus,
+    needs_advance: bool,
+    deferred: Vec<BoundaryDescriptor>,
+    queued_deferred: Vec<QueuedDeferredOp>,
+    queued_deferred_bytes: usize,
+    committed: Vec<CommittedBoundary>,
+}
+
+impl StreamDriver<'_> {
+    fn push_queued_deferred(
+        &mut self,
+        op: QueuedDeferredOp,
+        meta: RecordMeta,
+    ) -> Result<(), RendererError> {
+        let next_bytes = self.queued_deferred_bytes.saturating_add(meta.bytes_len);
+        if self.queued_deferred.len() >= MAX_QUEUED_DEFERRED_OPS
+            || next_bytes > MAX_QUEUED_DEFERRED_BYTES
+        {
+            return Err(queued_deferred_limit_exceeded(meta.index));
+        }
+        self.queued_deferred_bytes = next_bytes;
+        self.queued_deferred.push(op);
+        Ok(())
+    }
+
+    fn flush_queued_deferred(&mut self) -> Result<(), RendererError> {
+        if self.status.done || self.status.boundary.is_some() || self.queued_deferred.is_empty() {
+            return Ok(());
+        }
+        self.queued_deferred_bytes = 0;
+        for op in std::mem::take(&mut self.queued_deferred) {
+            match op {
+                QueuedDeferredOp::Resume {
+                    descriptor,
+                    state,
+                    mode,
+                } => {
+                    self.status =
+                        resume_descriptor(&mut self.response, descriptor.instance_id, state, mode)?;
+                    self.committed.push(CommittedBoundary { descriptor, mode });
+                }
+                QueuedDeferredOp::Update { instance_id, state } => {
+                    self.response.update(instance_id, &state)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn defer_remaining_deferrable(&mut self) -> Result<(), RendererError> {
+        while let Some(pending) = self.status.boundary.as_ref() {
+            if !pending.deferrable {
+                break;
+            }
+            self.deferred.push(pending.clone());
+            self.status = self.response.advance()?;
+        }
+        Ok(())
+    }
+
+    fn advance_committed_cursor(&mut self) -> Result<(), RendererError> {
+        // A following resume, defer, or backend EOF is the implicit advance control.
+        // Updates stay ahead of that point so they can target the just-committed
+        // occurrence before its separately flushed parent segment is rendered.
+        if self.needs_advance && !self.status.done {
+            self.needs_advance = false;
+            self.status = self.response.advance()?;
+            self.flush_queued_deferred()?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), RendererError> {
+        self.advance_committed_cursor()?;
+        if let Some(pending) = self.deferred.first() {
+            return Err(RendererError::Truncated {
+                pending: format_descriptor(pending),
+            });
+        }
+        self.flush_queued_deferred()?;
+        if !self.status.done && self.status.boundary.is_none() {
+            self.status = self.response.advance()?;
+        }
+        if self.status.done {
+            return Ok(());
+        }
+        Err(RendererError::Truncated {
+            pending: pending_descriptor(&self.status)?,
+        })
+    }
+
+    fn defer(&mut self, boundary: &ApiBoundaryTarget, record: usize) -> Result<(), RendererError> {
+        self.advance_committed_cursor()?;
+        if self.status.done {
+            return Err(RendererError::CommandAfterDone {
+                record,
+                command: "defer",
+            });
+        }
+        let pending = self
+            .status
+            .boundary
+            .as_ref()
+            .ok_or(RendererError::MissingDescriptor)?;
+        if !boundary.matches(pending) {
+            return Err(RendererError::DeferMismatch {
+                record,
+                received: format_target(boundary),
+                expected: format_descriptor(pending),
+            });
+        }
+        if !pending.deferrable {
+            return Err(RendererError::NotDeferrable {
+                record,
+                target: format_descriptor(pending),
+            });
+        }
+        self.deferred.push(pending.clone());
+        self.status = self.response.advance()?;
+        self.flush_queued_deferred()?;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        boundary: &ApiBoundaryTarget,
+        state: Value,
+        meta: RecordMeta,
+    ) -> Result<(), RendererError> {
+        let (instance_id, queued) =
+            resolve_update_target(&self.committed, &self.queued_deferred, boundary, meta.index)?;
+        if queued {
+            self.push_queued_deferred(QueuedDeferredOp::Update { instance_id, state }, meta)?;
+        } else {
+            self.response.update(instance_id, &state)?;
+        }
+        Ok(())
+    }
+
+    fn resume(
+        &mut self,
+        boundary: ApiBoundaryTarget,
+        mode: BoundaryMode,
+        state: Option<Value>,
+        meta: RecordMeta,
+    ) -> Result<(), RendererError> {
+        let record = meta.index;
+        self.advance_committed_cursor()?;
+        if self.status.done {
+            return Err(RendererError::CommandAfterDone {
+                record,
+                command: "resume",
+            });
+        }
+
+        if let Some(descriptor) = take_deferred_match(&mut self.deferred, &boundary, record)? {
+            self.defer_remaining_deferrable()?;
+            if self.status.boundary.is_none() {
+                self.flush_queued_deferred()?;
+                self.status =
+                    resume_descriptor(&mut self.response, descriptor.instance_id, state, mode)?;
+                self.committed.push(CommittedBoundary { descriptor, mode });
+            } else {
+                self.push_queued_deferred(
+                    QueuedDeferredOp::Resume {
+                        descriptor,
+                        state,
+                        mode,
+                    },
+                    meta,
+                )?;
+            }
+            return Ok(());
+        }
+
+        loop {
+            let Some(pending) = self.status.boundary.as_ref() else {
+                if self.deferred.is_empty() && self.queued_deferred.is_empty() {
+                    self.status = self.response.advance()?;
+                    if self.status.done {
+                        return Err(RendererError::CommandAfterDone {
+                            record,
+                            command: "resume",
+                        });
+                    }
+                }
+                let expected = self
+                    .deferred
+                    .first()
+                    .map(format_descriptor)
+                    .ok_or(RendererError::MissingDescriptor)?;
+                return Err(RendererError::ResumeMismatch {
+                    record,
+                    received: format_target(&boundary),
+                    expected,
+                });
+            };
+            if boundary.matches(pending) {
+                let descriptor = pending.clone();
+                self.status =
+                    resume_descriptor(&mut self.response, descriptor.instance_id, state, mode)?;
+                self.needs_advance = !self.status.done;
+                self.committed.push(CommittedBoundary { descriptor, mode });
+                return Ok(());
+            }
+            if !pending.deferrable {
+                return Err(RendererError::ResumeMismatch {
+                    record,
+                    received: format_target(&boundary),
+                    expected: format_descriptor(pending),
+                });
+            }
+            self.deferred.push(pending.clone());
+            self.status = self.response.advance()?;
+            self.flush_queued_deferred()?;
+        }
+    }
+}
+
+fn resume_descriptor(
+    response: &mut StreamingResponse<'_, StreamingWriter>,
+    instance_id: BoundaryInstanceId,
+    state: Option<Value>,
+    mode: BoundaryMode,
+) -> Result<StreamStatus, HandlerError> {
+    match state {
+        Some(state) => response.resume(instance_id, state, mode),
+        None => response.resume_current(instance_id, mode),
+    }
+}
+
+fn take_deferred_match(
+    deferred: &mut Vec<BoundaryDescriptor>,
+    target: &ApiBoundaryTarget,
+    record: usize,
+) -> Result<Option<BoundaryDescriptor>, RendererError> {
+    let mut matched_index = None;
+    for (index, descriptor) in deferred.iter().enumerate() {
+        if target.matches(descriptor) {
+            if matched_index.is_some() {
+                return Err(RendererError::AmbiguousResume {
+                    record,
+                    target: format_target(target),
+                });
+            }
+            matched_index = Some(index);
+        }
+    }
+    Ok(matched_index.map(|index| deferred.remove(index)))
 }
 
 fn receive_command(
@@ -750,36 +1054,33 @@ fn receive_command(
         .transpose()
 }
 
-fn advance_committed_cursor(
-    response: &mut StreamingResponse<'_, StreamingWriter>,
-    status: &mut StreamStatus,
-) -> Result<(), RendererError> {
-    // A following resume (or backend EOF) is the implicit advance control.
-    // Updates stay ahead of that point so they can target the just-committed
-    // occurrence before its separately flushed parent segment is rendered.
-    if !status.done && status.boundary.is_none() {
-        *status = response.advance()?;
-    }
-    Ok(())
-}
-
 struct CommittedBoundary {
     descriptor: BoundaryDescriptor,
     mode: BoundaryMode,
 }
 
-fn resolve_update(
+fn resolve_update_target(
     committed: &[CommittedBoundary],
+    queued_deferred: &[QueuedDeferredOp],
     target: &ApiBoundaryTarget,
     record: usize,
-) -> Result<BoundaryInstanceId, RendererError> {
+) -> Result<(BoundaryInstanceId, bool), RendererError> {
+    let entries = committed
+        .iter()
+        .map(|b| (&b.descriptor, b.mode, false))
+        .chain(queued_deferred.iter().filter_map(|op| match op {
+            QueuedDeferredOp::Resume {
+                descriptor, mode, ..
+            } => Some((descriptor, *mode, true)),
+            QueuedDeferredOp::Update { .. } => None,
+        }));
     let mut updatable = None;
     let mut final_match = false;
-    for boundary in committed {
-        if !target.matches(&boundary.descriptor) {
+    for (descriptor, mode, is_queued) in entries {
+        if !target.matches(descriptor) {
             continue;
         }
-        if boundary.mode == BoundaryMode::Final {
+        if mode == BoundaryMode::Final {
             final_match = true;
             continue;
         }
@@ -789,10 +1090,10 @@ fn resolve_update(
                 target: format_target(target),
             });
         }
-        updatable = Some(boundary.descriptor.instance_id);
+        updatable = Some((descriptor.instance_id, is_queued));
     }
-    if let Some(instance_id) = updatable {
-        return Ok(instance_id);
+    if let Some(matched) = updatable {
+        return Ok(matched);
     }
     let target = format_target(target);
     if final_match {
@@ -800,6 +1101,15 @@ fn resolve_update(
     } else {
         Err(RendererError::UpdateNotCommitted { record, target })
     }
+}
+
+#[cfg(test)]
+fn resolve_update(
+    committed: &[CommittedBoundary],
+    target: &ApiBoundaryTarget,
+    record: usize,
+) -> Result<BoundaryInstanceId, RendererError> {
+    resolve_update_target(committed, &[], target, record).map(|(id, _)| id)
 }
 
 fn pending_descriptor(status: &webui::StreamStatus) -> Result<String, RendererError> {
@@ -1159,22 +1469,72 @@ mod tests {
                     version: VERSION,
                     ..
                 },
-                index: 0
+                index: 0,
+                ..
             }
         ));
         assert!(matches!(
             decoder.decode(receiver.recv().await.unwrap()).unwrap(),
             ApiStreamRecord {
                 command: ApiStreamCommand::Resume { .. },
-                index: 1
+                index: 1,
+                ..
             }
         ));
         assert!(matches!(
             decoder.decode(receiver.recv().await.unwrap()).unwrap(),
             ApiStreamRecord {
                 command: ApiStreamCommand::Update { .. },
-                index: 2
+                index: 2,
+                ..
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn resume_distinguishes_omitted_object_and_explicit_null_state() {
+        let chunks = tokio_stream::iter([Ok(Bytes::from_static(
+            br#"{"type":"start","version":2,"state":{"base":1}}
+{"type":"resume","boundary":{"owner":"index.html","name":"a"}}
+{"type":"resume","boundary":{"owner":"index.html","name":"b"},"state":{"count":2}}
+{"type":"resume","boundary":{"owner":"index.html","name":"c"},"state":null}
+"#,
+        ))]);
+        let (sender, mut receiver) = mpsc::channel(4);
+        ingest(chunks, sender).await.unwrap();
+        let mut decoder = CommandDecoder::new(defaults());
+
+        assert!(matches!(
+            decoder
+                .decode(receiver.recv().await.unwrap())
+                .unwrap()
+                .command,
+            ApiStreamCommand::Start { .. }
+        ));
+        assert!(matches!(
+            decoder
+                .decode(receiver.recv().await.unwrap())
+                .unwrap()
+                .command,
+            ApiStreamCommand::Resume { state: None, .. }
+        ));
+        assert!(matches!(
+            decoder
+                .decode(receiver.recv().await.unwrap())
+                .unwrap()
+                .command,
+            ApiStreamCommand::Resume {
+                state: Some(Value::Object(_)),
+                ..
+            }
+        ));
+        let err = decoder
+            .decode(receiver.recv().await.unwrap())
+            .err()
+            .unwrap_or_else(|| panic!("explicit null resume state was accepted"));
+        assert!(matches!(
+            err,
+            ApiStreamError::StateMustBeObject { record: 3 }
         ));
     }
 
@@ -1233,6 +1593,7 @@ mod tests {
             owner: Arc::from("feed-list"),
             name: Arc::from("row"),
             key: Some(BoundaryKey::Number(7.into())),
+            deferrable: false,
         };
         let mut matching = target("feed-list", "row");
         matching.key = Some(ApiBoundaryKey::Number(7.into()));
@@ -1261,7 +1622,7 @@ mod tests {
             ApiStreamCommand::Resume {
                 boundary: target("index.html", "content"),
                 mode: ApiBoundaryMode::Updatable,
-                state: serde_json::json!({}),
+                state: Some(serde_json::json!({})),
             },
             ApiStreamCommand::Update {
                 boundary: target("index.html", "content"),
@@ -1270,7 +1631,7 @@ mod tests {
             ApiStreamCommand::Resume {
                 boundary: target("index.html", "tail"),
                 mode: ApiBoundaryMode::Final,
-                state: serde_json::json!({}),
+                state: Some(serde_json::json!({})),
             },
         ];
         let (result, segments) = run_commands(
@@ -1334,7 +1695,7 @@ mod tests {
             ApiStreamCommand::Resume {
                 boundary: target("index.html", "content"),
                 mode: ApiBoundaryMode::Final,
-                state: serde_json::json!({}),
+                state: Some(serde_json::json!({})),
             },
         ];
         let (result, segments) =
@@ -1378,7 +1739,7 @@ mod tests {
             ApiStreamCommand::Resume {
                 boundary: target("wrong-owner", "content"),
                 mode: ApiBoundaryMode::Final,
-                state: serde_json::json!({}),
+                state: Some(serde_json::json!({})),
             },
         ];
         let (result, _) = run_commands(valid_streaming_config(Vec::new(), &["content"]), commands);
@@ -1408,12 +1769,12 @@ mod tests {
             ApiStreamCommand::Resume {
                 boundary: target("index.html", "content"),
                 mode: ApiBoundaryMode::Final,
-                state: serde_json::json!({}),
+                state: Some(serde_json::json!({})),
             },
             ApiStreamCommand::Resume {
                 boundary: target("index.html", "content"),
                 mode: ApiBoundaryMode::Final,
-                state: serde_json::json!({}),
+                state: Some(serde_json::json!({})),
             },
         ];
         let (result, _) = run_commands(valid_streaming_config(Vec::new(), &["content"]), commands);
@@ -1424,6 +1785,416 @@ mod tests {
                 command: "resume"
             })
         ));
+    }
+
+    fn deferrable_streaming_config(boundary_names: &[&str]) -> RenderConfig {
+        use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentBoundary};
+
+        let mut fragments = Vec::with_capacity(boundary_names.len() * 3 + 8);
+        fragments.extend([
+            WebUIFragment::raw("<html><head>"),
+            structural("head_start"),
+            structural("head_end"),
+            WebUIFragment::raw("</head><body>"),
+            structural("body_start"),
+        ]);
+        for (declaration_id, name) in boundary_names.iter().enumerate() {
+            let declaration_id = u32::try_from(declaration_id)
+                .unwrap_or_else(|_| panic!("test boundary ID does not fit u32"));
+            fragments.push(WebUIFragment {
+                fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                    declaration_id,
+                    owner_fragment_id: "index.html".to_owned(),
+                    name: (*name).to_owned(),
+                    key: None,
+                    may_repeat: false,
+                    fallback_fragment_id: String::new(),
+                    deferrable: true,
+                }))),
+            });
+            fragments.push(WebUIFragment::raw(format!(
+                "<section data-boundary=\"{name}\">"
+            )));
+            fragments.push(WebUIFragment::signal(*name, false));
+            fragments.push(WebUIFragment::raw("</section>"));
+            fragments.push(WebUIFragment::boundary_end(declaration_id));
+        }
+        fragments.extend([
+            WebUIFragment::raw("<footer data-page-tail>tail</footer>"),
+            structural("body_end"),
+            WebUIFragment::raw("</body></html>"),
+        ]);
+        let document = WebUIProtocol::new(HashMap::from([(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments,
+                contains_boundary: !boundary_names.is_empty(),
+            },
+        )]));
+        render_config(document)
+    }
+
+    #[test]
+    fn renderer_supports_explicit_defer_reverse_resume_and_resume_current() {
+        let commands = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({ "slow": "initial-slow", "fast": "initial-fast" }),
+            },
+            ApiStreamCommand::Defer {
+                boundary: target("index.html", "slow"),
+            },
+            ApiStreamCommand::Defer {
+                boundary: target("index.html", "fast"),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "fast"),
+                mode: ApiBoundaryMode::Final,
+                state: None,
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "slow"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "slow": "resolved-slow" })),
+            },
+        ];
+        let (result, segments) =
+            run_commands(deferrable_streaming_config(&["slow", "fast"]), commands);
+        result.unwrap_or_else(|error| panic!("DPU renderer failed: {error}"));
+        let html = String::from_utf8(join_segments(&segments))
+            .unwrap_or_else(|error| panic!("invalid UTF-8: {error}"));
+        assert!(html.contains(r#"<?marker name="wb0">"#), "html: {html}");
+        assert!(html.contains(r#"<?marker name="wb1">"#), "html: {html}");
+        assert!(
+            html.contains(
+                r#"<template for="wb1"><section data-boundary="fast">initial-fast</section></template>"#
+            ),
+            "html: {html}"
+        );
+        assert!(
+            html.contains(
+                r#"<template for="wb0"><section data-boundary="slow">resolved-slow</section></template>"#
+            ),
+            "html: {html}"
+        );
+        let fast_pos = html.find(r#"<template for="wb1">"#).unwrap();
+        let slow_pos = html.find(r#"<template for="wb0">"#).unwrap();
+        assert!(fast_pos < slow_pos);
+    }
+
+    #[test]
+    fn renderer_auto_defers_when_out_of_order_resume_targets_later_deferrable_boundary() {
+        let commands = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({ "slow": "s0", "fast": "f0" }),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "fast"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "fast": "f1" })),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "slow"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "slow": "s1" })),
+            },
+        ];
+        let (result, segments) =
+            run_commands(deferrable_streaming_config(&["slow", "fast"]), commands);
+        result.unwrap_or_else(|error| panic!("auto-defer renderer failed: {error}"));
+        let html = String::from_utf8(join_segments(&segments))
+            .unwrap_or_else(|error| panic!("invalid UTF-8: {error}"));
+        assert!(html.contains(r#"<?marker name="wb0">"#), "html: {html}");
+        assert!(html.contains(r#"<section data-boundary="fast">f1</section>"#));
+        assert!(html.contains(
+            r#"<template for="wb0"><section data-boundary="slow">s1</section></template>"#
+        ));
+    }
+
+    #[test]
+    fn renderer_resumes_deferred_boundary_while_later_deferrable_or_non_deferrable_boundaries_remain(
+    ) {
+        // Case 1: 3 deferrable boundaries (A, B, C) — backend resumes B (auto-deferring A),
+        // then resumes A while C is still pending, then resumes C.
+        let commands = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({ "a": "a0", "b": "b0", "c": "c0" }),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "b"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "b": "b1" })),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "a"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "a": "a1" })),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "c"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "c": "c1" })),
+            },
+        ];
+        let (result, segments) =
+            run_commands(deferrable_streaming_config(&["a", "b", "c"]), commands);
+        result.unwrap_or_else(|error| panic!("3-boundary out-of-order resume failed: {error}"));
+        let html = String::from_utf8(join_segments(&segments))
+            .unwrap_or_else(|error| panic!("invalid UTF-8: {error}"));
+        assert!(html.contains(r#"<?marker name="wb0">"#), "html: {html}");
+        assert!(html.contains(r#"<section data-boundary="b">b1</section>"#));
+        assert!(html.contains(r#"<?marker name="wb2">"#), "html: {html}");
+        let a_patch = html
+            .find(r#"<template for="wb0"><section data-boundary="a">a1</section></template>"#)
+            .expect("a patch");
+        let c_patch = html
+            .find(r#"<template for="wb2"><section data-boundary="c">c1</section></template>"#)
+            .expect("c patch");
+        assert!(a_patch < c_patch, "a should flush before c: {html}");
+
+        // Case 2: deferrable `slow` followed by non-deferrable `inner` —
+        // backend defers `slow`, resumes+updates `slow` while `inner` is still
+        // pending, then resumes `inner`.
+        use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentBoundary};
+        let mixed_doc = WebUIProtocol::new(HashMap::from([(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    structural("head_start"),
+                    structural("head_end"),
+                    WebUIFragment::raw("</head><body>"),
+                    structural("body_start"),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                            declaration_id: 0,
+                            owner_fragment_id: "index.html".to_owned(),
+                            name: "slow".to_owned(),
+                            key: None,
+                            may_repeat: false,
+                            fallback_fragment_id: String::new(),
+                            deferrable: true,
+                        }))),
+                    },
+                    WebUIFragment::raw("<p>"),
+                    WebUIFragment::signal("slow", false),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::boundary_end(0),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                            declaration_id: 1,
+                            owner_fragment_id: "index.html".to_owned(),
+                            name: "inner".to_owned(),
+                            key: None,
+                            may_repeat: false,
+                            fallback_fragment_id: String::new(),
+                            deferrable: false,
+                        }))),
+                    },
+                    WebUIFragment::raw("<p>"),
+                    WebUIFragment::signal("inner", false),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::boundary_end(1),
+                    structural("body_end"),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: true,
+            },
+        )]));
+        let mixed_commands = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({ "slow": "s0", "inner": "i0" }),
+            },
+            ApiStreamCommand::Defer {
+                boundary: target("index.html", "slow"),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "slow"),
+                mode: ApiBoundaryMode::Updatable,
+                state: Some(serde_json::json!({ "slow": "s1" })),
+            },
+            ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "slow": "s2" }),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "inner"),
+                mode: ApiBoundaryMode::Final,
+                state: Some(serde_json::json!({ "inner": "i1" })),
+            },
+        ];
+        let (mixed_result, mixed_segments) = run_commands(render_config(mixed_doc), mixed_commands);
+        mixed_result.unwrap_or_else(|error| {
+            panic!("mixed deferred + non-deferrable stream failed: {error}")
+        });
+        let mixed_html = String::from_utf8(join_segments(&mixed_segments))
+            .unwrap_or_else(|error| panic!("invalid UTF-8: {error}"));
+        assert!(
+            mixed_html.contains(r#"<?marker name="wb0">"#),
+            "{mixed_html}"
+        );
+        let inner_pos = mixed_html.find("<p>i1</p>").expect("inline inner boundary");
+        let slow_pos = mixed_html
+            .find(r#"<template for="wb0">"#)
+            .expect("queued slow patch flushed at body_end");
+        let update_pos = mixed_html
+            .find(r#"{"slow":"s2"}"#)
+            .expect("queued update flushed after slow patch");
+        assert!(
+            inner_pos < slow_pos && slow_pos < update_pos,
+            "{mixed_html}"
+        );
+    }
+
+    #[test]
+    fn renderer_bounds_queued_deferred_updates_by_count_and_bytes() {
+        use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentBoundary};
+        let make_mixed_doc = || {
+            WebUIProtocol::new(HashMap::from([(
+                "index.html".to_owned(),
+                FragmentList {
+                    fragments: vec![
+                        WebUIFragment::raw("<html><head>"),
+                        structural("head_start"),
+                        structural("head_end"),
+                        WebUIFragment::raw("</head><body>"),
+                        structural("body_start"),
+                        WebUIFragment {
+                            fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                                declaration_id: 0,
+                                owner_fragment_id: "index.html".to_owned(),
+                                name: "slow".to_owned(),
+                                key: None,
+                                may_repeat: false,
+                                fallback_fragment_id: String::new(),
+                                deferrable: true,
+                            }))),
+                        },
+                        WebUIFragment::raw("<p>"),
+                        WebUIFragment::signal("slow", false),
+                        WebUIFragment::raw("</p>"),
+                        WebUIFragment::boundary_end(0),
+                        WebUIFragment {
+                            fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                                declaration_id: 1,
+                                owner_fragment_id: "index.html".to_owned(),
+                                name: "inner".to_owned(),
+                                key: None,
+                                may_repeat: false,
+                                fallback_fragment_id: String::new(),
+                                deferrable: false,
+                            }))),
+                        },
+                        WebUIFragment::raw("<p>"),
+                        WebUIFragment::signal("inner", false),
+                        WebUIFragment::raw("</p>"),
+                        WebUIFragment::boundary_end(1),
+                        structural("body_end"),
+                        WebUIFragment::raw("</body></html>"),
+                    ],
+                    contains_boundary: true,
+                },
+            )]))
+        };
+
+        // Count cap: 1 queued deferred resume + MAX_QUEUED_DEFERRED_OPS updates exceeds cap.
+        let mut count_cmds = Vec::with_capacity(MAX_QUEUED_DEFERRED_OPS + 3);
+        count_cmds.push(ApiStreamCommand::Start {
+            version: VERSION,
+            state: serde_json::json!({ "slow": "s0", "inner": "i0" }),
+        });
+        count_cmds.push(ApiStreamCommand::Defer {
+            boundary: target("index.html", "slow"),
+        });
+        count_cmds.push(ApiStreamCommand::Resume {
+            boundary: target("index.html", "slow"),
+            mode: ApiBoundaryMode::Updatable,
+            state: Some(serde_json::json!({ "slow": "s1" })),
+        });
+        for i in 0..MAX_QUEUED_DEFERRED_OPS {
+            count_cmds.push(ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "n": i }),
+            });
+        }
+        let (count_res, _) = run_commands(render_config(make_mixed_doc()), count_cmds);
+        assert!(matches!(
+            count_res,
+            Err(RendererError::QueuedDeferredLimitExceeded {
+                record
+            }) if record == MAX_QUEUED_DEFERRED_OPS + 2
+        ));
+
+        // Aggregate byte cap: 3 large (~1.5 MB each) updates stay under MAX_RECORD_BYTES
+        // individually, but exceed MAX_QUEUED_DEFERRED_BYTES (4 MB) in aggregate.
+        let big = "x".repeat(1_500_000);
+        let byte_cmds = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({ "slow": "s0", "inner": "i0" }),
+            },
+            ApiStreamCommand::Defer {
+                boundary: target("index.html", "slow"),
+            },
+            ApiStreamCommand::Resume {
+                boundary: target("index.html", "slow"),
+                mode: ApiBoundaryMode::Updatable,
+                state: Some(serde_json::json!({ "slow": "s1" })),
+            },
+            ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "a": big }),
+            },
+            ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "b": big }),
+            },
+            ApiStreamCommand::Update {
+                boundary: target("index.html", "slow"),
+                state: serde_json::json!({ "c": big }),
+            },
+        ];
+        let (byte_res, _) = run_commands(render_config(make_mixed_doc()), byte_cmds);
+        assert!(matches!(
+            byte_res,
+            Err(RendererError::QueuedDeferredLimitExceeded { record: 5 })
+        ));
+    }
+
+    #[test]
+    fn renderer_rejects_defer_on_non_deferrable_boundary_and_unresumed_deferred_eof() {
+        let non_deferrable = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({}),
+            },
+            ApiStreamCommand::Defer {
+                boundary: target("index.html", "content"),
+            },
+        ];
+        let (result, _) = run_commands(
+            valid_streaming_config(Vec::new(), &["content"]),
+            non_deferrable,
+        );
+        assert!(matches!(
+            result,
+            Err(RendererError::NotDeferrable { record: 1, .. })
+        ));
+
+        let unresumed = vec![
+            ApiStreamCommand::Start {
+                version: VERSION,
+                state: serde_json::json!({}),
+            },
+            ApiStreamCommand::Defer {
+                boundary: target("index.html", "slow"),
+            },
+        ];
+        let (result, _) = run_commands(deferrable_streaming_config(&["slow"]), unresumed);
+        assert!(matches!(result, Err(RendererError::Truncated { .. })));
     }
 
     #[test]
@@ -1446,6 +2217,7 @@ mod tests {
             owner: Arc::from("row-list"),
             name: Arc::from("row"),
             key: None,
+            deferrable: false,
         };
         let committed = vec![
             CommittedBoundary {
@@ -1639,11 +2411,17 @@ mod tests {
                 })
                 .unwrap();
             match record.command {
-                ApiStreamCommand::Start { state, .. } | ApiStreamCommand::Resume { state, .. } => {
+                ApiStreamCommand::Start { state, .. }
+                | ApiStreamCommand::Resume {
+                    state: Some(state), ..
+                } => {
                     assert_eq!(state, serde_json::json!({ "basePath": "/app", "id": "42" }));
                 }
                 ApiStreamCommand::Update { state, .. } => {
                     assert_eq!(state, serde_json::json!({}));
+                }
+                ApiStreamCommand::Defer { .. } | ApiStreamCommand::Resume { state: None, .. } => {
+                    panic!("unexpected command in defaults test");
                 }
             }
         }

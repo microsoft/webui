@@ -23,14 +23,11 @@ use webui_ffi::{
     webui_last_error, webui_protocol_create, webui_protocol_destroy, webui_protocol_render_partial,
     webui_protocol_tokens, webui_render_bytes, webui_render_free, webui_render_options_t,
     webui_streaming_session_advance, webui_streaming_session_create,
-    webui_streaming_session_destroy, webui_streaming_session_resume, webui_streaming_session_start,
-    webui_streaming_session_update, webui_streaming_step_boundary_declaration_id,
-    webui_streaming_step_boundary_instance_id, webui_streaming_step_boundary_key_number,
-    webui_streaming_step_boundary_key_string, webui_streaming_step_boundary_key_type,
-    webui_streaming_step_boundary_name, webui_streaming_step_boundary_owner,
-    webui_streaming_step_bytes, webui_streaming_step_destroy, webui_streaming_step_done,
-    webui_streaming_step_has_boundary, WEBUI_BOUNDARY_KEY_NONE, WEBUI_BOUNDARY_KEY_NUMBER,
-    WEBUI_BOUNDARY_KEY_STRING, WEBUI_BOUNDARY_MODE_FINAL, WEBUI_BOUNDARY_MODE_UPDATABLE,
+    webui_streaming_session_deferred_count, webui_streaming_session_destroy,
+    webui_streaming_session_resume, webui_streaming_session_resume_current,
+    webui_streaming_session_start, webui_streaming_session_update, webui_streaming_step_view_t,
+    WEBUI_BOUNDARY_KEY_NONE, WEBUI_BOUNDARY_KEY_NUMBER, WEBUI_BOUNDARY_KEY_STRING,
+    WEBUI_BOUNDARY_MODE_FINAL, WEBUI_BOUNDARY_MODE_UPDATABLE,
 };
 use webui_protocol::{
     FragmentList, InitialStateStrategy, StateProjectionMode, WebUIFragment, WebUIProtocol,
@@ -1271,7 +1268,7 @@ fn build_streaming_protocol() -> Vec<u8> {
                     41,
                     "index.html",
                     "string-row",
-                    Some("{{string_key}}".to_string()),
+                    Some("string_key".to_string()),
                 ),
                 WebUIFragment::raw("<p id=\"first\">"),
                 WebUIFragment::signal("first_label", false),
@@ -1284,7 +1281,7 @@ fn build_streaming_protocol() -> Vec<u8> {
                     42,
                     "index.html",
                     "number-row",
-                    Some("{{number_key}}".to_string()),
+                    Some("number_key".to_string()),
                 ),
                 WebUIFragment::raw("<p id=\"second\">"),
                 WebUIFragment::signal("second_label", false),
@@ -1347,43 +1344,41 @@ fn build_boundary_free_protocol() -> Vec<u8> {
     .expect("boundary-free protocol must serialize")
 }
 
-unsafe fn take_allocated_bytes(ptr: *mut std::os::raw::c_char, len: usize) -> String {
-    assert!(
-        !ptr.is_null(),
-        "streaming call failed: {}",
-        last_error_string().unwrap_or_else(|| "<none>".to_string())
-    );
-    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
-    let chunk = String::from_utf8(bytes.to_vec()).expect("streaming bytes must be UTF-8");
-    webui_free(ptr);
-    chunk
+fn empty_step_view() -> webui_streaming_step_view_t {
+    webui_streaming_step_view_t {
+        bytes: std::ptr::null(),
+        bytes_len: 0,
+        boundary_owner: std::ptr::null(),
+        boundary_owner_len: 0,
+        boundary_name: std::ptr::null(),
+        boundary_name_len: 0,
+        boundary_key_string: std::ptr::null(),
+        boundary_key_string_len: 0,
+        boundary_key_number: 0.0,
+        boundary_instance_id: 0,
+        boundary_declaration_id: 0,
+        boundary_key_type: WEBUI_BOUNDARY_KEY_NONE,
+        done: false,
+        has_boundary: false,
+        boundary_deferrable: false,
+    }
 }
 
-unsafe fn step_bytes(step: *const c_void) -> String {
-    let mut len = usize::MAX;
-    let ptr = webui_streaming_step_bytes(step, &mut len);
-    assert!(
-        !ptr.is_null(),
-        "step byte access failed: {}",
-        last_error_string().unwrap_or_else(|| "<none>".to_string())
-    );
+unsafe fn borrowed_bytes_string(ptr: *const u8, len: usize) -> String {
+    if len == 0 {
+        return String::new();
+    }
+    assert!(!ptr.is_null(), "non-empty borrowed slice had null pointer");
     String::from_utf8(std::slice::from_raw_parts(ptr, len).to_vec())
-        .expect("streaming step bytes must be UTF-8")
+        .expect("borrowed bytes must be UTF-8")
 }
 
-unsafe fn borrowed_step_string(
-    step: *const c_void,
-    getter: unsafe extern "C" fn(*const c_void, *mut usize) -> *const std::os::raw::c_char,
-) -> String {
-    let mut len = usize::MAX;
-    let ptr = getter(step, &mut len);
-    assert!(
-        !ptr.is_null(),
-        "descriptor string access failed: {}",
-        last_error_string().unwrap_or_else(|| "<none>".to_string())
-    );
-    String::from_utf8(std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec())
-        .expect("descriptor string must be UTF-8")
+unsafe fn borrowed_c_str_len(ptr: *const std::os::raw::c_char, len: usize) -> String {
+    borrowed_bytes_string(ptr.cast::<u8>(), len)
+}
+
+unsafe fn step_bytes(step: &webui_streaming_step_view_t) -> String {
+    borrowed_bytes_string(step.bytes, step.bytes_len)
 }
 
 unsafe fn open_streaming_session(handler: *mut c_void, protocol: *mut c_void) -> *mut c_void {
@@ -1410,58 +1405,46 @@ fn streaming_session_discovers_typed_boundaries_resumes_updates_advances_and_com
         )
         .unwrap();
 
-        let first_step = webui_streaming_session_start(session, state.as_ptr());
-        assert!(!first_step.is_null());
-        assert!(!webui_streaming_step_done(first_step));
+        let mut step = empty_step_view();
+        assert!(webui_streaming_session_start(
+            session,
+            state.as_ptr(),
+            &mut step
+        ));
+        assert!(!step.done);
         assert!(last_error_string().is_none());
-        assert!(webui_streaming_step_has_boundary(first_step));
-
-        let mut first_id = u32::MAX;
-        let mut declaration_id = u32::MAX;
-        let mut key_type = u32::MAX;
-        assert!(webui_streaming_step_boundary_instance_id(
-            first_step,
-            &mut first_id
-        ));
-        assert!(webui_streaming_step_boundary_declaration_id(
-            first_step,
-            &mut declaration_id
-        ));
-        assert!(webui_streaming_step_boundary_key_type(
-            first_step,
-            &mut key_type
-        ));
+        assert!(step.has_boundary);
+        let first_id = step.boundary_instance_id;
         assert_eq!(first_id, 0);
-        assert_eq!(declaration_id, 41);
-        assert_eq!(key_type, WEBUI_BOUNDARY_KEY_STRING);
+        assert_eq!(step.boundary_declaration_id, 41);
+        assert_eq!(step.boundary_key_type, WEBUI_BOUNDARY_KEY_STRING);
         assert_eq!(
-            borrowed_step_string(first_step, webui_streaming_step_boundary_owner),
+            borrowed_c_str_len(step.boundary_owner, step.boundary_owner_len),
             "index.html"
         );
         assert_eq!(
-            borrowed_step_string(first_step, webui_streaming_step_boundary_name),
+            borrowed_c_str_len(step.boundary_name, step.boundary_name_len),
             "string-row"
         );
         assert_eq!(
-            borrowed_step_string(first_step, webui_streaming_step_boundary_key_string),
+            borrowed_c_str_len(step.boundary_key_string, step.boundary_key_string_len),
             "alpha\0omega"
         );
 
-        let mut document = step_bytes(first_step);
+        let mut document = step_bytes(&step);
         assert!(!document.contains("id=\"first\""), "start step: {document}");
-        webui_streaming_step_destroy(first_step);
 
-        let first_commit = webui_streaming_session_resume(
+        assert!(webui_streaming_session_resume(
             session,
             first_id,
             state.as_ptr(),
             WEBUI_BOUNDARY_MODE_UPDATABLE,
-        );
-        assert!(!first_commit.is_null());
-        assert!(!webui_streaming_step_done(first_commit));
-        assert!(!webui_streaming_step_has_boundary(first_commit));
+            &mut step,
+        ));
+        assert!(!step.done);
+        assert!(!step.has_boundary);
         assert!(last_error_string().is_none());
-        let first_bytes = step_bytes(first_commit);
+        let first_bytes = step_bytes(&step);
         assert!(
             first_bytes.contains("id=\"first\""),
             "resume step: {first_bytes}"
@@ -1483,43 +1466,48 @@ fn streaming_session_discovers_typed_boundaries_resumes_updates_advances_and_com
             "resume included document tail: {first_bytes}"
         );
         document.push_str(&first_bytes);
-        webui_streaming_step_destroy(first_commit);
 
         let patch = CString::new(r#"{"count":2}"#).unwrap();
+        let mut untouched_ptr: *const u8 = std::ptr::null();
         let mut untouched_len = usize::MAX;
-        assert!(webui_streaming_session_update(
+        assert!(!webui_streaming_session_update(
             session,
             first_id,
             std::ptr::null(),
+            &mut untouched_ptr,
             &mut untouched_len
-        )
-        .is_null());
+        ));
         assert_eq!(untouched_len, usize::MAX);
         assert!(last_error_string()
             .unwrap_or_default()
             .contains("patch_json"));
+        assert!(!webui_streaming_session_update(
+            session,
+            first_id,
+            patch.as_ptr(),
+            &mut untouched_ptr,
+            std::ptr::null_mut()
+        ));
+        assert!(last_error_string().unwrap_or_default().contains("out_len"));
+
+        let mut update_ptr: *const u8 = std::ptr::null();
+        let mut update_len = usize::MAX;
         assert!(webui_streaming_session_update(
             session,
             first_id,
             patch.as_ptr(),
-            std::ptr::null_mut()
-        )
-        .is_null());
-        assert!(last_error_string().unwrap_or_default().contains("out_len"));
-
-        let mut update_len = usize::MAX;
-        let update =
-            webui_streaming_session_update(session, first_id, patch.as_ptr(), &mut update_len);
-        let update = take_allocated_bytes(update, update_len);
+            &mut update_ptr,
+            &mut update_len
+        ));
+        let update = borrowed_bytes_string(update_ptr, update_len);
         assert!(update.contains(r#""count":2"#), "update: {update}");
         document.push_str(&update);
 
-        let second_discovery = webui_streaming_session_advance(session);
-        assert!(!second_discovery.is_null());
-        assert!(!webui_streaming_step_done(second_discovery));
-        assert!(webui_streaming_step_has_boundary(second_discovery));
+        assert!(webui_streaming_session_advance(session, &mut step));
+        assert!(!step.done);
+        assert!(step.has_boundary);
         assert!(last_error_string().is_none());
-        let between_bytes = step_bytes(second_discovery);
+        let between_bytes = step_bytes(&step);
         assert!(
             between_bytes.contains("between-boundaries"),
             "advance step: {between_bytes}"
@@ -1534,46 +1522,26 @@ fn streaming_session_discovers_typed_boundaries_resumes_updates_advances_and_com
         );
         document.push_str(&between_bytes);
 
-        let mut second_id = u32::MAX;
-        declaration_id = u32::MAX;
-        key_type = u32::MAX;
-        assert!(webui_streaming_step_boundary_instance_id(
-            second_discovery,
-            &mut second_id
-        ));
-        assert!(webui_streaming_step_boundary_declaration_id(
-            second_discovery,
-            &mut declaration_id
-        ));
-        assert!(webui_streaming_step_boundary_key_type(
-            second_discovery,
-            &mut key_type
-        ));
+        let second_id = step.boundary_instance_id;
         assert_eq!(second_id, 1);
-        assert_eq!(declaration_id, 42);
-        assert_eq!(key_type, WEBUI_BOUNDARY_KEY_NUMBER);
+        assert_eq!(step.boundary_declaration_id, 42);
+        assert_eq!(step.boundary_key_type, WEBUI_BOUNDARY_KEY_NUMBER);
         assert_eq!(
-            borrowed_step_string(second_discovery, webui_streaming_step_boundary_name),
+            borrowed_c_str_len(step.boundary_name, step.boundary_name_len),
             "number-row"
         );
-        let mut number_key = f64::NAN;
-        assert!(webui_streaming_step_boundary_key_number(
-            second_discovery,
-            &mut number_key
-        ));
-        assert_eq!(number_key, 7.0);
-        webui_streaming_step_destroy(second_discovery);
+        assert_eq!(step.boundary_key_number, 7.0);
 
-        let second_commit = webui_streaming_session_resume(
+        assert!(webui_streaming_session_resume(
             session,
             second_id,
             state.as_ptr(),
             WEBUI_BOUNDARY_MODE_FINAL,
-        );
-        assert!(!second_commit.is_null());
-        assert!(!webui_streaming_step_done(second_commit));
-        assert!(!webui_streaming_step_has_boundary(second_commit));
-        let second_bytes = step_bytes(second_commit);
+            &mut step,
+        ));
+        assert!(!step.done);
+        assert!(!step.has_boundary);
+        let second_bytes = step_bytes(&step);
         assert!(
             second_bytes.contains("id=\"second\""),
             "resume step: {second_bytes}"
@@ -1591,14 +1559,12 @@ fn streaming_session_discovers_typed_boundaries_resumes_updates_advances_and_com
             "resume completed the document: {second_bytes}"
         );
         document.push_str(&second_bytes);
-        webui_streaming_step_destroy(second_commit);
 
-        let final_step = webui_streaming_session_advance(session);
-        assert!(!final_step.is_null());
-        assert!(webui_streaming_step_done(final_step));
-        assert!(!webui_streaming_step_has_boundary(final_step));
+        assert!(webui_streaming_session_advance(session, &mut step));
+        assert!(step.done);
+        assert!(!step.has_boundary);
         assert!(last_error_string().is_none());
-        let tail_bytes = step_bytes(final_step);
+        let tail_bytes = step_bytes(&step);
         assert!(
             tail_bytes.contains("tail-after-boundaries"),
             "final advance step: {tail_bytes}"
@@ -1608,7 +1574,6 @@ fn streaming_session_discovers_typed_boundaries_resumes_updates_advances_and_com
             "final advance step: {tail_bytes}"
         );
         document.push_str(&tail_bytes);
-        webui_streaming_step_destroy(final_step);
 
         assert!(document.starts_with("<!DOCTYPE html>"));
         assert!(document.contains("first"));
@@ -1622,7 +1587,7 @@ fn streaming_session_discovers_typed_boundaries_resumes_updates_advances_and_com
 }
 
 #[test]
-fn streaming_step_accessors_reject_null_output_pointers() {
+fn streaming_step_rejects_null_output_pointer() {
     let proto_bytes = build_unkeyed_streaming_protocol();
     unsafe {
         let handler = webui_handler_create();
@@ -1630,15 +1595,17 @@ fn streaming_step_accessors_reject_null_output_pointers() {
         let session = open_streaming_session(handler, protocol);
 
         let empty = CString::new("{}").unwrap();
-        let step = webui_streaming_session_start(session, empty.as_ptr());
-        assert!(!step.is_null());
-
-        assert!(webui_streaming_step_bytes(step, std::ptr::null_mut()).is_null());
-        assert!(last_error_string().unwrap_or_default().contains("out_len"));
-        assert!(webui_streaming_step_boundary_owner(step, std::ptr::null_mut()).is_null());
-        assert!(last_error_string().unwrap_or_default().contains("out_len"));
-
-        webui_streaming_step_destroy(step);
+        assert!(!webui_streaming_session_start(
+            session,
+            empty.as_ptr(),
+            std::ptr::null_mut()
+        ));
+        assert!(last_error_string().unwrap_or_default().contains("out_step"));
+        assert!(!webui_streaming_session_advance(
+            session,
+            std::ptr::null_mut()
+        ));
+        assert!(last_error_string().unwrap_or_default().contains("out_step"));
 
         webui_streaming_session_destroy(session);
         webui_protocol_destroy(protocol);
@@ -1655,26 +1622,17 @@ fn streaming_step_reports_an_unkeyed_boundary_unambiguously() {
         let session = open_streaming_session(handler, protocol);
 
         let empty = CString::new("{}").unwrap();
-        let step = webui_streaming_session_start(session, empty.as_ptr());
-        assert!(!step.is_null());
-        let mut key_type = u32::MAX;
-        assert!(webui_streaming_step_boundary_key_type(step, &mut key_type));
-        assert_eq!(key_type, WEBUI_BOUNDARY_KEY_NONE);
-
-        let mut len = usize::MAX;
-        assert!(webui_streaming_step_boundary_key_string(step, &mut len).is_null());
-        assert_eq!(len, usize::MAX);
-        assert!(last_error_string()
-            .unwrap_or_default()
-            .contains("not a string"));
-
-        let mut number = 12.0;
-        assert!(!webui_streaming_step_boundary_key_number(step, &mut number));
-        assert_eq!(number, 12.0);
-        assert!(last_error_string()
-            .unwrap_or_default()
-            .contains("not a number"));
-        webui_streaming_step_destroy(step);
+        let mut step = empty_step_view();
+        assert!(webui_streaming_session_start(
+            session,
+            empty.as_ptr(),
+            &mut step
+        ));
+        assert!(step.has_boundary);
+        assert_eq!(step.boundary_key_type, WEBUI_BOUNDARY_KEY_NONE);
+        assert!(step.boundary_key_string.is_null());
+        assert_eq!(step.boundary_key_string_len, 0);
+        assert_eq!(step.boundary_key_number, 0.0);
 
         webui_streaming_session_destroy(session);
         webui_protocol_destroy(protocol);
@@ -1691,63 +1649,62 @@ fn streaming_session_rejects_out_of_order_calls_without_poisoning() {
         let session = open_streaming_session(handler, protocol);
 
         let empty = CString::new("{}").unwrap();
-        let first = webui_streaming_session_start(session, empty.as_ptr());
-        assert!(!first.is_null());
-        let mut instance_id = u32::MAX;
-        assert!(webui_streaming_step_boundary_instance_id(
-            first,
-            &mut instance_id
+        let mut step = empty_step_view();
+        assert!(webui_streaming_session_start(
+            session,
+            empty.as_ptr(),
+            &mut step
         ));
-        webui_streaming_step_destroy(first);
+        let instance_id = step.boundary_instance_id;
+        assert!(!step.boundary_deferrable);
 
-        assert!(webui_streaming_session_advance(session).is_null());
-        assert!(last_error_string()
-            .unwrap_or_default()
-            .contains("no committed boundary"));
-
-        assert!(webui_streaming_session_resume(
+        assert!(!webui_streaming_session_resume(
             session,
             instance_id,
             std::ptr::null(),
-            WEBUI_BOUNDARY_MODE_FINAL
-        )
-        .is_null());
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step,
+        ));
         assert!(last_error_string()
             .unwrap_or_default()
             .contains("state_json"));
 
-        let rejected =
-            webui_streaming_session_resume(session, 99, empty.as_ptr(), WEBUI_BOUNDARY_MODE_FINAL);
-        assert!(rejected.is_null());
+        assert!(!webui_streaming_session_resume(
+            session,
+            99,
+            empty.as_ptr(),
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step,
+        ));
         let error = last_error_string().unwrap_or_default();
         assert!(error.contains("stale"), "error: {error}");
 
-        let commit = webui_streaming_session_resume(
+        assert!(webui_streaming_session_resume(
             session,
             instance_id,
             empty.as_ptr(),
             WEBUI_BOUNDARY_MODE_FINAL,
-        );
-        assert!(!commit.is_null());
-        assert!(!webui_streaming_step_done(commit));
-        assert!(!webui_streaming_step_has_boundary(commit));
-        webui_streaming_step_destroy(commit);
+            &mut step,
+        ));
+        assert!(!step.done);
+        assert!(!step.has_boundary);
 
-        let final_step = webui_streaming_session_advance(session);
-        assert!(!final_step.is_null());
-        assert!(webui_streaming_step_done(final_step));
-        assert!(!webui_streaming_step_has_boundary(final_step));
+        assert!(webui_streaming_session_advance(session, &mut step));
+        assert!(step.done);
+        assert!(!step.has_boundary);
         assert!(last_error_string().is_none());
-        webui_streaming_step_destroy(final_step);
 
-        let after = webui_streaming_session_start(session, empty.as_ptr());
-        assert!(after.is_null());
+        assert!(!webui_streaming_session_start(
+            session,
+            empty.as_ptr(),
+            &mut step
+        ));
         let error = last_error_string().unwrap_or_default();
         assert!(
             error.contains("completed") || error.contains("started"),
             "error: {error}"
         );
-        assert!(webui_streaming_session_advance(session).is_null());
+        assert!(!webui_streaming_session_advance(session, &mut step));
         assert!(last_error_string()
             .unwrap_or_default()
             .contains("completed"));
@@ -1767,23 +1724,18 @@ fn streaming_session_boundary_free_start_completes() {
         let session = open_streaming_session(handler, protocol);
 
         let empty = CString::new("{}").unwrap();
-        let step = webui_streaming_session_start(session, empty.as_ptr());
-        assert!(!step.is_null());
-        assert!(webui_streaming_step_done(step));
-        assert!(!webui_streaming_step_has_boundary(step));
-        let html = step_bytes(step);
-        assert!(html.contains("<p>complete</p>"));
-
-        let mut untouched = 77u32;
-        assert!(!webui_streaming_step_boundary_instance_id(
-            step,
-            &mut untouched
+        let mut step = empty_step_view();
+        assert!(webui_streaming_session_start(
+            session,
+            empty.as_ptr(),
+            &mut step
         ));
-        assert_eq!(untouched, 77);
-        assert!(last_error_string()
-            .unwrap_or_default()
-            .contains("no pending boundary"));
-        webui_streaming_step_destroy(step);
+        assert!(step.done);
+        assert!(!step.has_boundary);
+        assert!(step.boundary_owner.is_null());
+        assert!(step.boundary_name.is_null());
+        let html = step_bytes(&step);
+        assert!(html.contains("<p>complete</p>"));
 
         webui_streaming_session_destroy(session);
         webui_protocol_destroy(protocol);
@@ -1798,23 +1750,33 @@ fn streaming_session_rejects_invalid_state_json() {
         let handler = webui_handler_create();
         let protocol = prepare_protocol(&proto_bytes);
         let session = open_streaming_session(handler, protocol);
+        let mut step = empty_step_view();
 
-        assert!(webui_streaming_session_start(session, std::ptr::null()).is_null());
+        assert!(!webui_streaming_session_start(
+            session,
+            std::ptr::null(),
+            &mut step
+        ));
         assert!(last_error_string()
             .unwrap_or_default()
             .contains("state_json"));
 
         let broken = CString::new("{not json").unwrap();
-        let step = webui_streaming_session_start(session, broken.as_ptr());
-        assert!(step.is_null());
+        assert!(!webui_streaming_session_start(
+            session,
+            broken.as_ptr(),
+            &mut step
+        ));
         let error = last_error_string().unwrap_or_default();
         assert!(error.contains("state_json"), "error: {error}");
 
         let empty = CString::new("{}").unwrap();
-        let recovered = webui_streaming_session_start(session, empty.as_ptr());
-        assert!(!recovered.is_null());
+        assert!(webui_streaming_session_start(
+            session,
+            empty.as_ptr(),
+            &mut step
+        ));
         assert!(last_error_string().is_none());
-        webui_streaming_step_destroy(recovered);
 
         webui_streaming_session_destroy(session);
         webui_protocol_destroy(protocol);
@@ -1826,8 +1788,9 @@ fn streaming_session_rejects_invalid_state_json() {
 fn streaming_session_null_arguments_are_safe() {
     unsafe {
         let empty = CString::new("{}").unwrap();
+        let mut step = empty_step_view();
+        let mut out_bytes: *const u8 = std::ptr::null();
         let mut len = usize::MAX;
-        let mut value = u32::MAX;
 
         assert!(webui_streaming_session_create(
             std::ptr::null_mut(),
@@ -1836,59 +1799,68 @@ fn streaming_session_null_arguments_are_safe() {
             std::ptr::null()
         )
         .is_null());
-        assert!(webui_streaming_session_start(std::ptr::null_mut(), empty.as_ptr()).is_null());
-        assert!(webui_streaming_session_advance(std::ptr::null_mut()).is_null());
+        assert!(!webui_streaming_session_start(
+            std::ptr::null_mut(),
+            empty.as_ptr(),
+            &mut step
+        ));
+        assert!(!webui_streaming_session_advance(
+            std::ptr::null_mut(),
+            &mut step
+        ));
         assert!(last_error_string()
             .unwrap_or_default()
             .contains("session_ptr"));
-        assert!(webui_streaming_session_resume(
+        assert!(!webui_streaming_session_resume(
             std::ptr::null_mut(),
             0,
             empty.as_ptr(),
-            WEBUI_BOUNDARY_MODE_FINAL
-        )
-        .is_null());
-        assert!(
-            webui_streaming_session_update(std::ptr::null_mut(), 0, empty.as_ptr(), &mut len)
-                .is_null()
-        );
-        assert!(webui_streaming_session_update(
-            std::ptr::null_mut(),
-            0,
-            empty.as_ptr(),
-            std::ptr::null_mut()
-        )
-        .is_null());
-
-        assert!(webui_streaming_step_bytes(std::ptr::null(), &mut len).is_null());
-        assert!(!webui_streaming_step_done(std::ptr::null()));
-        assert!(!webui_streaming_step_has_boundary(std::ptr::null()));
-        assert!(!webui_streaming_step_boundary_instance_id(
-            std::ptr::null(),
-            &mut value
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step,
         ));
-        assert!(webui_streaming_step_boundary_name(std::ptr::null(), &mut len).is_null());
-        assert!(!webui_streaming_step_boundary_key_type(
-            std::ptr::null(),
-            &mut value
+        assert!(!webui_streaming_session_resume_current(
+            std::ptr::null_mut(),
+            0,
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step,
+        ));
+        assert!(!webui_streaming_session_update(
+            std::ptr::null_mut(),
+            0,
+            empty.as_ptr(),
+            &mut out_bytes,
+            &mut len
+        ));
+        assert!(!webui_streaming_session_update(
+            std::ptr::null_mut(),
+            0,
+            empty.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut()
         ));
         assert!(last_error_string().is_some());
 
         webui_streaming_session_destroy(std::ptr::null_mut());
-        webui_streaming_step_destroy(std::ptr::null_mut());
 
         let proto_bytes = build_unkeyed_streaming_protocol();
         let handler = webui_handler_create();
         let protocol = prepare_protocol(&proto_bytes);
         let session = open_streaming_session(handler, protocol);
-        let step = webui_streaming_session_start(session, empty.as_ptr());
-        assert!(!step.is_null());
-        let rejected = webui_streaming_session_resume(session, 0, empty.as_ptr(), 99);
-        assert!(rejected.is_null());
+        assert!(webui_streaming_session_start(
+            session,
+            empty.as_ptr(),
+            &mut step
+        ));
+        assert!(!webui_streaming_session_resume(
+            session,
+            0,
+            empty.as_ptr(),
+            99,
+            &mut step
+        ));
         assert!(last_error_string()
             .unwrap_or_default()
             .contains("invalid boundary mode"));
-        webui_streaming_step_destroy(step);
         webui_streaming_session_destroy(session);
         webui_protocol_destroy(protocol);
         webui_handler_destroy(handler);
@@ -1905,35 +1877,150 @@ fn streaming_session_applies_the_handler_nonce() {
         let session = open_streaming_session(handler, protocol);
 
         let empty = CString::new("{}").unwrap();
-        let first = webui_streaming_session_start(session, empty.as_ptr());
-        assert!(!first.is_null());
-        let mut instance_id = u32::MAX;
-        assert!(webui_streaming_step_boundary_instance_id(
-            first,
-            &mut instance_id
+        let mut step = empty_step_view();
+        assert!(webui_streaming_session_start(
+            session,
+            empty.as_ptr(),
+            &mut step
         ));
-        let mut document = step_bytes(first);
-        webui_streaming_step_destroy(first);
+        let instance_id = step.boundary_instance_id;
+        let mut document = step_bytes(&step);
 
-        let commit = webui_streaming_session_resume(
+        assert!(webui_streaming_session_resume(
             session,
             instance_id,
             empty.as_ptr(),
             WEBUI_BOUNDARY_MODE_FINAL,
-        );
-        assert!(!commit.is_null());
-        assert!(!webui_streaming_step_done(commit));
-        assert!(!webui_streaming_step_has_boundary(commit));
-        document.push_str(&step_bytes(commit));
-        webui_streaming_step_destroy(commit);
+            &mut step,
+        ));
+        assert!(!step.done);
+        assert!(!step.has_boundary);
+        document.push_str(&step_bytes(&step));
 
-        let final_step = webui_streaming_session_advance(session);
-        assert!(!final_step.is_null());
-        assert!(webui_streaming_step_done(final_step));
-        document.push_str(&step_bytes(final_step));
-        webui_streaming_step_destroy(final_step);
+        assert!(webui_streaming_session_advance(session, &mut step));
+        assert!(step.done);
+        document.push_str(&step_bytes(&step));
 
         assert!(document.contains("abc123"), "document: {document}");
+
+        webui_streaming_session_destroy(session);
+        webui_protocol_destroy(protocol);
+        webui_handler_destroy(handler);
+    }
+}
+
+#[test]
+fn streaming_session_defers_and_resumes_out_of_order_across_ffi() {
+    use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentBoundary};
+
+    let fragments = HashMap::from([
+        (
+            "boundary_fallback_0".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("wait0")],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!doctype html><html><head>"),
+                    structural_fragment("head_start"),
+                    structural_fragment("head_end"),
+                    WebUIFragment::raw("</head><body>"),
+                    structural_fragment("body_start"),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                            declaration_id: 0,
+                            owner_fragment_id: "index.html".to_string(),
+                            name: "first".to_string(),
+                            key: None,
+                            may_repeat: false,
+                            fallback_fragment_id: "boundary_fallback_0".to_string(),
+                            deferrable: true,
+                        }))),
+                    },
+                    WebUIFragment::raw("<p>"),
+                    WebUIFragment::signal("a", false),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::boundary_end(0),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                            declaration_id: 1,
+                            owner_fragment_id: "index.html".to_string(),
+                            name: "second".to_string(),
+                            key: None,
+                            may_repeat: false,
+                            fallback_fragment_id: String::new(),
+                            deferrable: true,
+                        }))),
+                    },
+                    WebUIFragment::raw("<p>"),
+                    WebUIFragment::signal("b", false),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::boundary_end(1),
+                    structural_fragment("body_end"),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: true,
+            },
+        ),
+    ]);
+    let proto_bytes = WebUIProtocol::new(fragments)
+        .to_protobuf()
+        .expect("dpu protocol must serialize");
+    unsafe {
+        let handler = webui_handler_create();
+        let protocol = prepare_protocol(&proto_bytes);
+        let session = open_streaming_session(handler, protocol);
+        let initial = CString::new(r#"{"a":"alpha","b":"beta"}"#).unwrap();
+        let mut step = empty_step_view();
+
+        assert!(webui_streaming_session_start(
+            session,
+            initial.as_ptr(),
+            &mut step
+        ));
+        let id0 = step.boundary_instance_id;
+        assert!(step.boundary_deferrable);
+
+        // Defer boundary 0 via advance() -> discovers boundary 1.
+        assert!(webui_streaming_session_advance(session, &mut step));
+        assert!(step_bytes(&step).contains(r#"<?start name="wb0">wait0<?end>"#));
+        assert_eq!(webui_streaming_session_deferred_count(session), 1);
+        let id1 = step.boundary_instance_id;
+
+        // Defer boundary 1 -> flushes to body_end.
+        assert!(webui_streaming_session_advance(session, &mut step));
+        assert!(!step.done);
+        assert!(!step.has_boundary);
+        assert!(step_bytes(&step).contains(r#"<?marker name="wb1">"#));
+        assert_eq!(webui_streaming_session_deferred_count(session), 2);
+
+        // Resume boundary 1 first via resume_current(), then boundary 0 via resume().
+        assert!(webui_streaming_session_resume_current(
+            session,
+            id1,
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step
+        ));
+        assert!(step_bytes(&step).contains(r#"<template for="wb1"><p>beta</p></template>"#));
+        assert_eq!(webui_streaming_session_deferred_count(session), 1);
+
+        let override_a = CString::new(r#"{"a":"ALPHA"}"#).unwrap();
+        assert!(webui_streaming_session_resume(
+            session,
+            id0,
+            override_a.as_ptr(),
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step,
+        ));
+        assert!(step_bytes(&step).contains(r#"<template for="wb0"><p>ALPHA</p></template>"#));
+        assert_eq!(webui_streaming_session_deferred_count(session), 0);
+
+        assert!(webui_streaming_session_advance(session, &mut step));
+        assert!(step.done);
 
         webui_streaming_session_destroy(session);
         webui_protocol_destroy(protocol);

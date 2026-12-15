@@ -212,3 +212,50 @@ pub(super) fn keyed_instance_limit_error(limit: usize) -> HandlerError {
 pub(super) fn malformed_span_signal_error(signal: &str, reason: &str) -> HandlerError {
     streaming_boundary_error(signal, reason)
 }
+
+#[cold]
+#[inline(never)]
+pub(super) fn boundary_not_deferrable_error(declaration_id: u32) -> HandlerError {
+    streaming_boundary_error(
+        "advance",
+        &format!(
+            "boundary declaration {declaration_id} is not marked deferrable (it may sit inside a \
+             ShadowRoot or enclosing component span, or come from a protocol compiled without \
+             deferral metadata); call resume() in order, or rebuild with the boundary in an \
+             entry-document HTML parent"
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn deferred_boundary_requires_body_end_error(instance_id: u32) -> HandlerError {
+    streaming_boundary_error(
+        "resume",
+        &format!(
+            "deferred boundary instance {instance_id} cannot be resumed before the shell reaches \
+             body_end; call advance() to finish flushing the shell first"
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn unresolved_deferred_boundaries_error(remaining: usize) -> HandlerError {
+    streaming_boundary_error(
+        "advance",
+        &format!(
+            "{remaining} deferred boundary occurrence(s) have not been resumed yet; call resume() \
+             or resume_current() for every deferred occurrence before advancing to terminal"
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn duplicate_boundary_commit_error(instance_id: u32) -> HandlerError {
+    streaming_boundary_error(
+        "resume",
+        &format!("boundary instance {instance_id} was already committed"),
+    )
+}

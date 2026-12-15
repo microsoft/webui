@@ -24,6 +24,7 @@ fn main() -> std::io::Result<()> {
             "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
         );
         config.boxed("webui.WebUIFragmentFor.virtual_config");
+        config.boxed("webui.WebUIFragment.fragment.boundary");
         for name in [
             "HydrationReadPlan",
             "HydrationReadNode",

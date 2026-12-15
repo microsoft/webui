@@ -1,0 +1,27 @@
+{
+  "name": "streaming-out-of-order-example",
+  "version": "0.0.0",
+  "type": "module",
+  "private": true,
+  "webuiProjectionManifest": "./dist/webui-projection.json",
+  "scripts": {
+    "build": "pnpm run build:deps && node ../../native-build.mjs client ./build-client.mjs",
+    "build:deps": "pnpm --filter @microsoft/webui --filter @microsoft/webui-framework run build",
+    "build:client": "node ./build-client.mjs",
+    "start:client": "pnpm run build:deps && node ../../native-build.mjs client ./build-client.mjs --watch",
+    "start:server": "node ../../native-build.mjs client ./server/index.mjs --port 3024",
+    "start": "cargo xtask dev streaming-out-of-order",
+    "test": "playwright test",
+    "test:update-snapshots": "playwright test --update-snapshots"
+  },
+  "devDependencies": {
+    "@microsoft/webui": "workspace:*",
+    "@microsoft/webui-examples-theme": "workspace:*",
+    "@microsoft/webui-framework": "workspace:*",
+    "@playwright/test": "catalog:",
+    "@types/node": "catalog:",
+    "esbuild": "catalog:",
+    "tslib": "catalog:",
+    "typescript": "catalog:"
+  }
+}

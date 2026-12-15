@@ -14,15 +14,13 @@ import {
   markBoundaryCommitted,
   markBoundaryPending,
 } from './lifecycle.js';
-import {
-  activateRootsBetween,
-} from './streaming-activation.js';
 import { applyBoundaryBootstrap } from './streaming-bootstrap.js';
 import {
   abandonDeferredDocumentRoots,
   abandonDeferredRange,
 } from './streaming-cleanup.js';
 import {
+  activateRootsBetween,
   abandonPendingWaiters,
   configureStreamingFailureHandler,
   elementHasPendingStateForTests,
@@ -34,16 +32,15 @@ import {
 import type { PendingBoundaryUpdates, SpanBypass } from './streaming-deferred.js';
 import {
   findBoundaryScript,
+  findCommentBefore,
   findRangeEndMarkerByPrefix,
-  findRangeStartMarkerByPrefix,
-  markerlessRecordViolation,
   removeBoundaryScaffolding,
-  resolveBoundaryRange,
-  resolveSpanRange,
+  resolveMarkerRange,
   streamingErrorMessage,
+  throwStreamingError,
 } from './streaming-dom.js';
-import type { HydrationRange } from './streaming-dom.js';
 import {
+  isPlainObject,
   parseBoundaryEnvelope,
   RECORD_KIND_FINAL_CHECKPOINT,
   RECORD_KIND_SPAN_COMPLETION,
@@ -60,17 +57,12 @@ import {
   clearRangeState,
   resolveRangeState,
 } from './streaming-record-state.js';
-import {
-  abandonOpenSpans,
-  completeSpan,
-  hasOpenSpans,
-  openSpanCountForTests,
-  prepareSpanCompletion,
-  registerEnclosingSpans,
-  spanHostFor,
-} from './streaming-spans.js';
+import { streamingHooks } from './streaming-hooks.js';
+import { pendingCatalogStyles } from './element/style-catalog-contract.js';
 
-const MAX_QUEUED_BOUNDARIES = 512;
+const MAX_BOUNDARY_OCCURRENCES = 512;
+const MAX_QUEUED_RECORDS = 512;
+const MAX_REPLAY_RECORDS = 4096;
 const MAX_UPDATABLE_BOUNDARIES = 128;
 const MAX_RETAINED_UPDATE_ROOTS = 50_000;
 const BOUNDARY_HYDRATED_EVENT = 'webui:boundary-hydrated';
@@ -84,18 +76,75 @@ const SPAN_MARK_PREFIX = 'webui:span:';
 const perf = (globalThis as { performance?: Performance }).performance;
 
 const queue: Element[] = [];
+const replay: Element[] = [];
+/** 64-byte bitset tracking committed BoundaryInstanceIds (0..511) for O(1) out-of-order checks. */
+const committedBoundaries = new Uint32Array(MAX_BOUNDARY_OCCURRENCES >>> 5);
 let queueHead = 0;
 let pumpScheduled = false;
 /** True only while a time-sliced drain is yielding between boundaries. */
 let slicedDrainActive = false;
 let halted = false;
 let nextExpectedRecordSequence = 0;
-let nextExpectedBoundaryInstanceId = 0;
 let terminalCommitted = false;
 let pendingTerminalSequence: number | null = null;
 let terminalValidationScheduled = false;
 let coordinatorGeneration = 0;
 let retainedUpdateRoots = 0;
+let dpuFallback: readonly [(flush?: boolean) => void, (() => void)?] | null = null;
+/** 0 = running, 1 = paused (draining gap-free updates), 2 = paused and blocked on head. */
+let dpuPaused = 0;
+let parserCompleted = false;
+
+function clearDpuFallback(flush?: boolean): void {
+  dpuFallback?.[0](flush);
+  dpuFallback = null;
+  dpuPaused = 0;
+}
+
+function admitReplay(): void {
+  while (replay.length && queue.length - queueHead < MAX_QUEUED_RECORDS) {
+    queue.push(replay.pop()!);
+  }
+}
+
+function scheduleDrain(): void {
+  if (!pumpScheduled && dpuPaused < 2) {
+    pumpScheduled = true;
+    queueMicrotask(drainQueue);
+  }
+}
+
+function finishDrain(): void {
+  compactReplay();
+  if (dpuPaused) return;
+  queue.length = queueHead = 0;
+  scheduleTerminalValidation();
+  checkParserCompletion();
+}
+
+/** Configure teardown/flush hooks and optional pause state for the lazy non-DPU fallback. */
+export function configureDpuFallback(
+  hooks: readonly [(flush?: boolean) => void, (() => void)?] | null,
+  paused?: boolean,
+): boolean {
+  if (halted || terminalCommitted) {
+    hooks?.[0]();
+    return false;
+  }
+  dpuFallback = hooks;
+  if (paused !== undefined && !(dpuPaused = paused ? dpuPaused || 1 : 0)) {
+    compactReplay();
+    if (queueHead < queue.length) replay.push(...queue.slice(queueHead)), queue.length = queueHead = 0;
+    if (replay.length) sortSentinels(replay, true), admitReplay();
+    if (queueHead < queue.length || parserCompleted) scheduleDrain();
+  }
+  return true;
+}
+
+/** Halt streaming from an asynchronous fallback load failure. */
+export function failStreamingCoordinator(error: unknown): void {
+  if (!halted) fail(streamingErrorMessage(error));
+}
 
 type UpdatableBoundary = PendingBoundaryUpdates;
 
@@ -110,508 +159,279 @@ export function enqueueStreamingSentinel(sentinel: Element): void {
     abandonDeferredDocumentRoots();
     return;
   }
-  if (queue.length - queueHead >= MAX_QUEUED_BOUNDARIES) {
-    failBoundary(
-      sentinel,
-      `queued boundary count exceeds ${MAX_QUEUED_BOUNDARIES}`,
-    );
+  // Flush any parsed `<template for>` patches ahead of a following top-level
+  // sentinel (`update()` or `terminal`) that arrived in the same chunk.
+  dpuFallback?.[1]?.();
+  if (halted) return;
+  const buffered = dpuPaused || replay.length;
+  const cap = buffered ? MAX_REPLAY_RECORDS : MAX_QUEUED_RECORDS;
+  if ((buffered ? replay.length : queue.length - queueHead) >= cap) {
+    failBoundary(sentinel, `queued boundaries exceed ${cap}`, true);
     return;
   }
-  queue.push(sentinel);
-  if (!pumpScheduled) {
-    pumpScheduled = true;
-    queueMicrotask(drainQueue);
-  }
+  if (buffered && !dpuPaused) replay.unshift(sentinel);
+  else (buffered ? replay : queue).push(sentinel);
+  scheduleDrain();
 }
 
-/**
- * Drain the queue.
- *
- * The default is a single uninterrupted pass: it finishes hydration soonest
- * and keeps `webui:hydration-complete` early, which is the right trade for the
- * common case where boundaries arrive spread across the response.
- *
- * Setting `window.__WEBUI_STREAMING_SLICE_MS__` to a positive millisecond
- * budget opts into a time-sliced drain instead. That matters when an
- * intermediary coalesces the response and every boundary lands in one chunk —
- * precisely the single long hydration task streaming exists to avoid. It costs
- * total hydration time and delays the last boundary's interactivity, so it is
- * opt-in rather than the default.
- */
-function drainQueue(): void {
-  const budget = sliceBudgetMs();
-  if (budget > 0) {
-    void drainSliced(budget);
-    return;
-  }
-  pumpScheduled = false;
-  while (queueHead < queue.length) {
-    const sentinel = queue[queueHead];
+let pausedIdx = 0;
+
+function compactReplay(): void {
+  if (pausedIdx && !halted) replay.splice(0, pausedIdx);
+  pausedIdx = 0;
+}
+
+function stepDrain(): boolean {
+  if (halted) return false;
+  const inReplay = dpuPaused && queueHead >= queue.length;
+  const list = inReplay ? replay : queue;
+  const head = inReplay ? pausedIdx : queueHead;
+  if (head >= list.length) return false;
+  const sentinel = list[head];
+  if (!dpuPaused) {
     queueHead++;
-    if (!halted) processSentinel(sentinel);
+    admitReplay();
   }
-  queue.length = 0;
-  queueHead = 0;
-  scheduleTerminalValidation();
+  if (!processSentinel(sentinel)) return !(dpuPaused = 2);
+  if (dpuPaused && !halted) {
+    if (inReplay) pausedIdx++;
+    else if (++queueHead === queue.length) queue.length = queueHead = 0;
+  }
+  return true;
 }
 
-/** Opt-in millisecond slice budget; `0` keeps the batched drain. */
-function sliceBudgetMs(): number {
+function drainQueue(): void {
   const raw = (window as unknown as { __WEBUI_STREAMING_SLICE_MS__?: unknown })
     .__WEBUI_STREAMING_SLICE_MS__;
-  return typeof raw === 'number' && raw > 0 ? raw : 0;
-}
-
-function nowMs(): number {
-  return perf ? perf.now() : Date.now();
-}
-
-/**
- * Hand the frame back after each `budget` of commit work.
- *
- * A microtask per boundary would not help — the whole microtask checkpoint
- * drains before the renderer regains control — so this yields with
- * `scheduler.yield()` (or a task) to actually release the main thread.
- *
- * `pumpScheduled` stays true for the whole pass so a sentinel enqueued during
- * a yield joins this drain instead of starting a second, interleaved one. It
- * also keeps `validatePendingTerminal` deferring until the queue is truly
- * drained, so a sliced drain cannot settle the terminal early.
- */
-async function drainSliced(budget: number): Promise<void> {
-  const generation = coordinatorGeneration;
-  slicedDrainActive = true;
-  let deadline = nowMs() + budget;
-  while (queueHead < queue.length) {
-    const sentinel = queue[queueHead];
-    queueHead++;
-    if (!halted) processSentinel(sentinel);
-    if (nowMs() >= deadline) {
-      await yieldToRenderer();
-      // A reset or a fresh document during the yield abandons this pass.
-      if (generation !== coordinatorGeneration) {
-        slicedDrainActive = false;
-        return;
-      }
-      deadline = nowMs() + budget;
+  if (typeof raw === 'number' && raw > 0) {
+    const generation = coordinatorGeneration;
+    const now = (): number => perf?.now() ?? Date.now();
+    let deadline = now() + raw;
+    if (stepDrain()) {
+      slicedDrainActive = true;
+      void (async () => {
+        do {
+          if (now() >= deadline) {
+            compactReplay();
+            await ((globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler?.yield?.()
+              ?? new Promise<void>((r) => setTimeout(r, 0)));
+            if (generation !== coordinatorGeneration) return void (slicedDrainActive = false);
+            deadline = now() + raw;
+          }
+        } while (stepDrain());
+        slicedDrainActive = pumpScheduled = false;
+        finishDrain();
+      })();
+      return;
     }
   }
-  slicedDrainActive = false;
   pumpScheduled = false;
-  queue.length = 0;
-  queueHead = 0;
-  scheduleTerminalValidation();
+  while (stepDrain());
+  finishDrain();
 }
 
-function yieldToRenderer(): Promise<void> {
-  const scheduler = (globalThis as {
-    scheduler?: { yield?: () => Promise<void> };
-  }).scheduler;
-  if (scheduler?.yield) return scheduler.yield();
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, 0);
-  });
+function sortSentinels(list: Element[], desc = false): void {
+  if (list.length < 2) return;
+  const m = new Map<Element, number>();
+  let prev = -1;
+  let ordered = true;
+  for (const el of list) {
+    const t = findBoundaryScript(el)?.textContent;
+    const n = t ? parseInt(t.slice(t.indexOf('[') + 1), 10) : -1;
+    const s = n >= 0 ? n : 1e9;
+    if (s < prev) ordered = false;
+    m.set(el, (prev = s));
+  }
+  if (!ordered) list.sort((a, b) => m.get(a)! - m.get(b)!);
+  if (desc) list.reverse();
+}
+
+/** Order unconsumed sentinels by wire sequence when `startStreaming()` runs late. */
+export function sortInitialUpgradedQueue(): void {
+  sortSentinels(queue);
 }
 
 function fail(reason: string): void {
   halted = true;
+  clearDpuFallback();
+  committedBoundaries.fill(0);
   console.error(`[WebUI] streaming hydration halted: ${reason}.`);
   // Abort before balancing waiters so malformed streams never dispatch the
   // successful completion event while their failure cleanup drains.
   abortStreamingGate();
   abandonPendingWaiters();
-  abandonOpenSpans();
+  streamingHooks.spans?.[3]();
   clearUpdatableBoundaries();
   clearRangeState();
-  if (typeof window !== 'undefined' && window.__webui) {
-    delete (window.__webui as Record<string, unknown>).virtualSeeds;
-  }
+  delete (window as { __webui?: { virtualSeeds?: unknown } }).__webui?.virtualSeeds;
   settlePendingTerminal(false);
-  for (let i = queueHead; i < queue.length; i++) {
-    discardRejectedBoundary(queue[i]);
-  }
-  queue.length = 0;
-  queueHead = 0;
+  while (queueHead < queue.length) discardRejectedBoundary(queue[queueHead++]);
+  for (const el of replay) discardRejectedBoundary(el);
+  queue.length = queueHead = replay.length = pausedIdx = 0;
   abandonDeferredDocumentRoots();
 }
 
-function failBoundary(sentinel: Element, reason: string): void {
+function failBoundary(sentinel: Element, reason: string, force?: boolean): boolean {
+  if (dpuPaused && !force) return false;
   discardRejectedBoundary(sentinel);
   fail(reason);
+  return true;
 }
 
 function discardRejectedBoundary(sentinel: Element): void {
   const scriptEl = findBoundaryScript(sentinel);
-  let endMarker: Comment | null = null;
-  let startMarker: Comment | null = null;
-  if (scriptEl) {
-    endMarker = findRangeEndMarkerByPrefix(scriptEl);
-    if (endMarker) startMarker = findRangeStartMarkerByPrefix(endMarker);
-  }
-  if (startMarker && endMarker) {
-    abandonDeferredRange(startMarker, endMarker);
-  }
-  removeBoundaryScaffolding(
-    sentinel,
-    scriptEl,
-    startMarker,
-    endMarker,
-  );
+  const endMarker = scriptEl ? findRangeEndMarkerByPrefix(scriptEl) : null;
+  const startMarker = endMarker ? findCommentBefore(endMarker, endMarker.data.slice(1)) : null;
+  if (startMarker) abandonDeferredRange(startMarker, endMarker!);
+  removeBoundaryScaffolding(sentinel, scriptEl, startMarker, endMarker);
 }
 
-function processSentinel(sentinel: Element): void {
-  if (terminalCommitted) {
-    failBoundary(
-      sentinel,
-      'boundary arrived after the terminal streaming record',
-    );
-    return;
-  }
+function processSentinel(sentinel: Element): boolean {
+  if (terminalCommitted) return failBoundary(sentinel, 'record after terminal');
 
   const scriptEl = findBoundaryScript(sentinel);
-  if (!scriptEl) {
-    failBoundary(
-      sentinel,
-      'missing boundary payload script before <webui-hydrate>',
-    );
-    return;
-  }
+  if (!scriptEl) return failBoundary(sentinel, 'missing boundary script');
 
   const parsed = parseBoundaryEnvelope(scriptEl.textContent ?? '');
-  if (!parsed.ok) {
-    failBoundary(sentinel, parsed.reason);
-    return;
-  }
+  if (!parsed.ok) return failBoundary(sentinel, parsed.reason);
 
   const [sequence, kind, target, payload] = parsed.envelope;
   if (sequence !== nextExpectedRecordSequence) {
-    failBoundary(
-      sentinel,
-      `expected streaming record sequence ${nextExpectedRecordSequence}, received ${sequence}`,
-    );
-    return;
+    return failBoundary(sentinel, `expected sequence ${nextExpectedRecordSequence}, got ${sequence}`);
   }
 
-  if (kind === RECORD_KIND_STATE_UPDATE || kind === RECORD_KIND_TERMINAL) {
+  if (kind === RECORD_KIND_STATE_UPDATE || (!dpuPaused && kind === RECORD_KIND_TERMINAL)) {
     const terminal = kind === RECORD_KIND_TERMINAL;
-    const violation = markerlessRecordViolation(
-      scriptEl,
-      terminal ? 'terminal' : 'state update',
-    );
-    if (violation) {
-      failBoundary(sentinel, violation);
-      return;
+    if (findRangeEndMarkerByPrefix(scriptEl)) {
+      return failBoundary(sentinel, `${terminal ? 'terminal' : 'state update'} must be markerless`);
     }
     if (terminal) {
-      if (hasOpenSpans()) {
-        failBoundary(
-          sentinel,
-          'terminal record arrived before every component span completed',
-        );
-        return;
-      }
+      if (streamingHooks.spans?.[4]()) return failBoundary(sentinel, 'terminal with open spans');
       nextExpectedRecordSequence++;
-      commitTerminal(sequence, sentinel, scriptEl);
-      return;
+      markBoundaryPending();
+      clearDpuFallback(true);
+      removeBoundaryScaffolding(sentinel, scriptEl);
+      terminalCommitted = true;
+      pendingTerminalSequence = sequence;
+      clearRangeState();
+      clearUpdatableBoundaries(true);
+      scheduleTerminalValidation();
+      return true;
     }
     const boundary = updatableBoundaries.get(target);
-    if (!boundary) {
-      failBoundary(
-        sentinel,
-        `state update targets boundary ${target}, which is not committed as updatable`,
-      );
-      return;
-    }
+    if (!boundary) return failBoundary(sentinel, `boundary ${target} is not updatable`);
+    if (dpuPaused && !isPlainObject(payload)) return false;
     nextExpectedRecordSequence++;
-    commitStateUpdate(
-      boundary,
-      payload as Record<string, unknown>,
-      target,
-      sequence,
-      sentinel,
-      scriptEl,
-    );
-    return;
-  }
-
-  if (kind === RECORD_KIND_SPAN_COMPLETION) {
-    const resolved = resolveSpanRange(scriptEl, target);
-    if (!resolved.ok) {
-      failRangeResolution(sentinel, scriptEl, resolved);
-      return;
+    try {
+      if (boundary[3]) {
+        Object.assign(
+          boundary[4] ??= Object.create(null) as Record<string, unknown>,
+          payload as Record<string, unknown>,
+        );
+      }
+      for (const root of boundary[0]) {
+        const err = applyStateUpdate(root, payload as Record<string, unknown>);
+        if (err) throwStreamingError(err);
+      }
+      notifyCommit(`${BOUNDARY_MARK_PREFIX}${target}${UPDATE_MARK_SUFFIX}`, sequence, 'update');
+    } catch (error) {
+      fail(`update ${target}: ${streamingErrorMessage(error)}`);
+    } finally {
+      removeBoundaryScaffolding(sentinel, scriptEl);
     }
-    nextExpectedRecordSequence++;
-    commitRecord(
-      true,
-      payload as SpanCompletionPayload,
-      resolved.range,
-      sequence,
-      target,
-      false,
-      sentinel,
-      scriptEl,
-    );
-    return;
+    return true;
+  }
+  if (dpuPaused) return false;
+
+  const isSpan = kind === RECORD_KIND_SPAN_COMPLETION;
+  if (!isSpan && kind !== RECORD_KIND_FINAL_CHECKPOINT && kind !== RECORD_KIND_UPDATABLE_CHECKPOINT) {
+    return failBoundary(sentinel, `unsupported streaming record kind ${kind}`);
+  }
+  const word = target >>> 5;
+  const bit = 1 << (target & 31);
+  if (!isSpan) {
+    if ((target >>> 0) !== target || target >= MAX_BOUNDARY_OCCURRENCES) {
+      return failBoundary(sentinel, `invalid boundary instance ${target}`);
+    }
+    if (committedBoundaries[word] & bit) {
+      return failBoundary(sentinel, `duplicate boundary instance ${target}`);
+    }
+  }
+  const range = resolveMarkerRange(scriptEl, target, isSpan);
+  if (typeof range[0] === 'string') {
+    const [reason, truncatedStart] = range as readonly [string, Comment | null | false];
+    if (truncatedStart === false) discardRejectedBoundary(sentinel);
+    else {
+      if (truncatedStart) abandonDeferredRange(truncatedStart, scriptEl);
+      removeBoundaryScaffolding(sentinel, scriptEl, truncatedStart);
+    }
+    fail(reason);
+    return true;
   }
 
-  if (
-    kind !== RECORD_KIND_FINAL_CHECKPOINT &&
-    kind !== RECORD_KIND_UPDATABLE_CHECKPOINT
-  ) {
-    failBoundary(sentinel, `unsupported streaming record kind ${kind}`);
-    return;
-  }
-
-  if (target !== nextExpectedBoundaryInstanceId) {
-    failBoundary(
-      sentinel,
-      `expected boundary instance ${nextExpectedBoundaryInstanceId}, received ${target}`,
-    );
-    return;
-  }
-  const resolved = resolveBoundaryRange(scriptEl, target);
-  if (!resolved.ok) {
-    failRangeResolution(sentinel, scriptEl, resolved);
-    return;
-  }
-
+  const [rangeStart, rangeEnd] = range as readonly [Comment, Comment];
   nextExpectedRecordSequence++;
-  nextExpectedBoundaryInstanceId++;
-  commitRecord(
-    false,
-    payload as BoundaryBootstrap,
-    resolved.range,
-    sequence,
-    target,
-    kind === RECORD_KIND_UPDATABLE_CHECKPOINT,
-    sentinel,
-    scriptEl,
-  );
-}
-
-/**
- * Run one range-hydrating record inside the shared commit shell.
- *
- * Checkpoints and span completions differ only in what they hydrate; the
- * lifecycle accounting, failure policy, scaffold removal, and commit
- * notification are identical, so they are written once here. The body is
- * selected by a numeric op rather than a callback so a commit still allocates
- * nothing, and both the mark and the failure message are built only on the
- * path that actually needs them.
- */
-function commitRecord(
-  span: boolean,
-  payload: BoundaryBootstrap | SpanCompletionPayload,
-  range: HydrationRange,
-  sequence: number,
-  target: number,
-  updatable: boolean,
-  sentinel: Element,
-  scriptEl: Element,
-): void {
+  if (!isSpan) committedBoundaries[word] |= bit;
+  const updatable = kind === RECORD_KIND_UPDATABLE_CHECKPOINT;
   markBoundaryPending();
   let committed = false;
   try {
-    const state = resolveRangeState(payload, sequence);
-    if (span) {
-      hydrateSpanCompletion(payload as SpanCompletionPayload, state, range, target);
+    const state = resolveRangeState(payload as BoundaryBootstrap | SpanCompletionPayload, sequence);
+    const spans = streamingHooks.spans;
+    const noSpans = 'spans disabled';
+    let bypass: SpanBypass | undefined;
+    let boundary: UpdatableBoundary | undefined;
+    if (isSpan) {
+      const invalid = spans ? spans[1](target, range as readonly [Comment, Comment]) : noSpans;
+      if (invalid) throwStreamingError(invalid);
     } else {
-      hydrateCheckpoint(
-        payload as BoundaryBootstrap,
-        state,
-        range,
-        target,
-        updatable,
-      );
+      const enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
+      if (enclosing !== undefined && rangeStart.parentNode) {
+        const res = spans ? spans[0](rangeStart.parentNode, enclosing) : noSpans;
+        if (typeof res === 'string') throwStreamingError(res);
+        bypass = res;
+      }
+      if (updatable) boundary = [[], true, 0, 0];
+    }
+    applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range as readonly [Comment, Comment]);
+    activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
+    if (isSpan) {
+      spans![2](target);
+    } else if (boundary) {
+      if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
+        throwStreamingError(`updatable boundaries exceed ${MAX_UPDATABLE_BOUNDARIES}`);
+      }
+      if (retainedUpdateRoots + boundary[2] > MAX_RETAINED_UPDATE_ROOTS) {
+        throwStreamingError(`retained roots exceed ${MAX_RETAINED_UPDATE_ROOTS}`);
+      }
+      retainedUpdateRoots += boundary[2];
+      updatableBoundaries.set(target, boundary);
     }
     committed = true;
   } catch (error) {
-    const detail = streamingErrorMessage(error);
     fail(
-      span
-        ? `error completing span ${target}: ${detail}`
-        : `error committing boundary ${sequence}: ${detail}`,
+      `${isSpan ? 'span' : 'boundary'} ${isSpan ? target : sequence}: ${streamingErrorMessage(error)}`,
     );
   } finally {
-    removeBoundaryScaffolding(
-      sentinel,
-      scriptEl,
-      range.start,
-      range.end,
-    );
+    removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
     if (committed) {
       notifyCommit(
-        `${span ? SPAN_MARK_PREFIX : BOUNDARY_MARK_PREFIX}${target}`,
+        `${isSpan ? SPAN_MARK_PREFIX : BOUNDARY_MARK_PREFIX}${target}`,
         sequence,
-        span ? 'span' : 'checkpoint',
+        isSpan ? 'span' : 'checkpoint',
       );
     }
     markBoundaryCommitted(false);
   }
-}
-
-function hydrateCheckpoint(
-  bootstrap: BoundaryBootstrap,
-  state: Record<string, unknown> | undefined,
-  range: HydrationRange,
-  target: number,
-  updatable: boolean,
-): void {
-  let bypass: SpanBypass | undefined;
-  const enclosing = bootstrap.enclosingSpanInstanceId;
-  if (enclosing !== undefined && range.start?.parentNode) {
-    const invalid = registerEnclosingSpans(range.start.parentNode, enclosing);
-    if (invalid) throw new Error(invalid);
-    // Resolved once per boundary, never per root: the activation walk compares
-    // this element by identity, so `TemplateElement` never sees a span
-    // attribute name and the always-shipped bundle never carries one.
-    const host = spanHostFor(enclosing);
-    if (host) bypass = { id: String(enclosing), host };
-  }
-  applyBoundaryBootstrap(bootstrap, range);
-  if (range.start && range.end) {
-    const boundary: UpdatableBoundary | undefined = updatable
-      ? newUpdatableBoundary()
-      : undefined;
-    activateRootsBetween(
-      range.start,
-      range.end,
-      state,
-      boundary,
-      bypass,
-    );
-    if (boundary) retainUpdatableBoundary(target, boundary);
-  } else if (updatable) {
-    retainUpdatableBoundary(target, newUpdatableBoundary());
-  }
-}
-
-function newUpdatableBoundary(): UpdatableBoundary {
-  return { roots: [], active: true, retained: 0, pendingRoots: 0 };
-}
-
-function hydrateSpanCompletion(
-  payload: SpanCompletionPayload,
-  state: Record<string, unknown> | undefined,
-  range: HydrationRange,
-  target: number,
-): void {
-  const invalid = prepareSpanCompletion(target, range);
-  if (invalid) throw new Error(invalid);
-  applyBoundaryBootstrap(payload, range);
-  // `prepareSpanCompletion` already rejected a markerless range.
-  activateRootsBetween(range.start!, range.end!, state);
-  completeSpan(target);
-}
-
-function failRangeResolution(
-  sentinel: Element,
-  scriptEl: Element,
-  resolved: Exclude<
-    ReturnType<typeof resolveBoundaryRange>,
-    { readonly ok: true }
-  >,
-): void {
-  if (!resolved.truncated) {
-    failBoundary(sentinel, resolved.reason);
-    return;
-  }
-  if (resolved.start) abandonDeferredRange(resolved.start, scriptEl);
-  removeBoundaryScaffolding(
-    sentinel,
-    scriptEl,
-    resolved.start,
-    null,
-  );
-  fail(resolved.reason);
-}
-
-function retainUpdatableBoundary(
-  target: number,
-  boundary: UpdatableBoundary,
-): void {
-  if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
-    throw new Error(
-      `updatable boundary count exceeds ${MAX_UPDATABLE_BOUNDARIES}`,
-    );
-  }
-  if (
-    retainedUpdateRoots + boundary.retained >
-    MAX_RETAINED_UPDATE_ROOTS
-  ) {
-    throw new Error(
-      `retained update root count exceeds ${MAX_RETAINED_UPDATE_ROOTS}`,
-    );
-  }
-  retainedUpdateRoots += boundary.retained;
-  updatableBoundaries.set(target, boundary);
-}
-
-function commitStateUpdate(
-  boundary: UpdatableBoundary,
-  patch: Record<string, unknown>,
-  target: number,
-  sequence: number,
-  sentinel: Element,
-  scriptEl: Element,
-): void {
-  try {
-    if (boundary.pendingRoots > 0) {
-      if (boundary.patch) {
-        Object.assign(boundary.patch, patch);
-      } else {
-        boundary.patch = Object.assign(
-          Object.create(null) as Record<string, unknown>,
-          patch,
-        );
-      }
-    }
-    for (let i = 0; i < boundary.roots.length; i++) {
-      const root = boundary.roots[i];
-      if (!applyStateUpdate(root, patch)) {
-        throw new Error(
-          `<${
-            root.tagName.toLowerCase()
-          }> activated without a setState() method`,
-        );
-      }
-    }
-    notifyCommit(
-      `${BOUNDARY_MARK_PREFIX}${target}${UPDATE_MARK_SUFFIX}`,
-      sequence,
-      'update',
-    );
-  } catch (error) {
-    fail(
-      `error applying state update to boundary ${target}: ${
-        streamingErrorMessage(error)
-      }`,
-    );
-  } finally {
-    removeBoundaryScaffolding(sentinel, scriptEl, null, null);
-  }
-}
-
-function commitTerminal(
-  sequence: number,
-  sentinel: Element,
-  scriptEl: Element,
-): void {
-  markBoundaryPending();
-  removeBoundaryScaffolding(sentinel, scriptEl, null, null);
-  terminalCommitted = true;
-  pendingTerminalSequence = sequence;
-  clearRangeState();
-  clearUpdatableBoundaries(true);
-  scheduleTerminalValidation();
+  return true;
 }
 
 function clearUpdatableBoundaries(preservePendingPatches = false): void {
   for (const boundary of updatableBoundaries.values()) {
-    boundary.active = false;
-    boundary.roots.length = 0;
-    if (!preservePendingPatches || boundary.pendingRoots === 0) {
-      boundary.patch = undefined;
+    boundary[1] = false;
+    boundary[0].length = 0;
+    if (!preservePendingPatches || boundary[3] === 0) {
+      boundary[4] = undefined;
     }
   }
   updatableBoundaries.clear();
@@ -634,45 +454,26 @@ function clearUpdatableBoundaries(preservePendingPatches = false): void {
  */
 function notifyCommit(mark: string, sequence: number, kind: string): void {
   perf?.mark(mark);
-  if (
-    (window as unknown as { __WEBUI_STREAMING_DEBUG__?: boolean })
-      .__WEBUI_STREAMING_DEBUG__ !== true
-  ) {
-    return;
+  if ((window as unknown as { __WEBUI_STREAMING_DEBUG__?: boolean }).__WEBUI_STREAMING_DEBUG__ === true) {
+    window.dispatchEvent(
+      new CustomEvent(BOUNDARY_HYDRATED_EVENT, {
+        detail: { sequence, terminal: kind === 'terminal', kind },
+      }),
+    );
   }
-  window.dispatchEvent(
-    new CustomEvent(BOUNDARY_HYDRATED_EVENT, {
-      detail: { sequence, terminal: kind === 'terminal', kind },
-    }),
-  );
 }
 
 function scheduleTerminalValidation(): void {
-  if (
-    pendingTerminalSequence === null ||
-    terminalValidationScheduled ||
-    // A sliced drain yields on macrotasks, but this validation reschedules
-    // itself on a microtask while the queue is non-empty. Arming it mid-drain
-    // would spin the microtask checkpoint forever and starve the yield. The
-    // drain arms it once, after the queue is drained.
-    slicedDrainActive
-  ) {
-    return;
-  }
+  if (pendingTerminalSequence === null || terminalValidationScheduled || slicedDrainActive) return;
   terminalValidationScheduled = true;
   const generation = coordinatorGeneration;
-  queueMicrotask(() => validatePendingTerminal(generation));
-}
-
-function validatePendingTerminal(generation: number): void {
-  if (generation !== coordinatorGeneration) return;
-  terminalValidationScheduled = false;
-  if (pendingTerminalSequence === null) return;
-  if (pumpScheduled || queueHead < queue.length) {
-    scheduleTerminalValidation();
-    return;
-  }
-  settlePendingTerminal(!halted);
+  queueMicrotask(() => {
+    if (generation !== coordinatorGeneration) return;
+    terminalValidationScheduled = false;
+    if (pendingTerminalSequence === null) return;
+    if (pumpScheduled || queueHead < queue.length || replay.length) scheduleTerminalValidation();
+    else settlePendingTerminal(!halted);
+  });
 }
 
 function settlePendingTerminal(success: boolean): void {
@@ -685,49 +486,40 @@ function settlePendingTerminal(success: boolean): void {
 
 /** Install the one-shot parser-completion guard for a truncated stream. */
 export function installStreamingTruncationGuard(): void {
-  if (typeof document === 'undefined') return;
-  const generation = coordinatorGeneration;
+  if (typeof document > 'u') return;
+  const g = coordinatorGeneration;
+  const run = (): void => {
+    if (g !== coordinatorGeneration) return;
+    parserCompleted = true;
+    checkParserCompletion();
+  };
   if (document.readyState === 'loading') {
-    document.addEventListener(
-      'DOMContentLoaded',
-      () => onDomContentLoaded(generation),
-      { once: true },
-    );
+    document.addEventListener('DOMContentLoaded', run, { once: true });
   } else {
-    queueMicrotask(() => onDomContentLoaded(generation));
+    queueMicrotask(run);
   }
 }
 
-function onDomContentLoaded(generation: number): void {
-  if (generation !== coordinatorGeneration) return;
-  if (halted) {
-    abandonDeferredDocumentRoots();
-    return;
-  }
-  if (terminalCommitted) return;
-  fail(
-    'response ended at DOMContentLoaded before the terminal streaming boundary committed (truncated stream)',
-  );
+function checkParserCompletion(): void {
+  if (!parserCompleted || dpuPaused || slicedDrainActive || pumpScheduled || queueHead < queue.length || replay.length) return;
+  if (halted) abandonDeferredDocumentRoots();
+  else if (!terminalCommitted) fail('truncated stream before terminal');
 }
 
 /** Reset coordinator singletons and invalidate queued promise reactions. */
 export function resetStreamingCoordinatorStateForTests(): void {
   resetDeferredActivationForTests();
-  abandonOpenSpans();
+  streamingHooks.spans?.[3]();
   settlePendingTerminal(false);
   clearUpdatableBoundaries();
   clearRangeState();
+  if (pendingCatalogStyles) pendingCatalogStyles.length = 0;
   coordinatorGeneration++;
-  queue.length = 0;
-  queueHead = 0;
-  pumpScheduled = false;
-  slicedDrainActive = false;
-  halted = false;
-  nextExpectedRecordSequence = 0;
-  nextExpectedBoundaryInstanceId = 0;
-  terminalCommitted = false;
+  clearDpuFallback();
+  committedBoundaries.fill(0);
+  queue.length = queueHead = replay.length = pausedIdx = nextExpectedRecordSequence = 0;
+  pumpScheduled = slicedDrainActive = halted = terminalCommitted = terminalValidationScheduled = parserCompleted = false;
   pendingTerminalSequence = null;
-  terminalValidationScheduled = false;
 }
 
 export function isStreamingHaltedForTests(): boolean {
@@ -738,9 +530,12 @@ export function streamingRetentionStateForTests(): readonly [number, number] {
   return [updatableBoundaries.size, retainedUpdateRoots];
 }
 
+export function openSpanCountForTests(): number {
+  return streamingHooks.spans?.[4]() ?? 0;
+}
+
 export {
   elementHasPendingStateForTests,
-  openSpanCountForTests,
   pendingBarrierRootCountForTests,
   pendingTagWaiterCountForTests,
   pendingUndefinedRootCountForTests,

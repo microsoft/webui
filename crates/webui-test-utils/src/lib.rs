@@ -489,12 +489,6 @@ pub fn assert_fragment_list(
                 FragmentMatcher::Boundary { name, declaration },
             ) => {
                 assert_eq!(
-                    boundary.phase(),
-                    webui_protocol::BoundaryPhase::Start,
-                    "Fragment[{}]: expected a boundary start marker",
-                    i
-                );
-                assert_eq!(
                     boundary.name, *name,
                     "Fragment[{}]: boundary name mismatch",
                     i
@@ -505,15 +499,12 @@ pub fn assert_fragment_list(
                     i
                 );
             }
-            (Some(Fragment::Boundary(boundary)), FragmentMatcher::BoundaryEnd { declaration }) => {
+            (
+                Some(Fragment::BoundaryEnd(declaration_id)),
+                FragmentMatcher::BoundaryEnd { declaration },
+            ) => {
                 assert_eq!(
-                    boundary.phase(),
-                    webui_protocol::BoundaryPhase::End,
-                    "Fragment[{}]: expected a boundary end marker",
-                    i
-                );
-                assert_eq!(
-                    boundary.declaration_id, *declaration,
+                    *declaration_id, *declaration,
                     "Fragment[{}]: boundary declaration mismatch",
                     i
                 );
@@ -554,11 +545,12 @@ fn format_fragment(frag: &webui_protocol::WebUIFragment) -> String {
         }
         Some(Fragment::Outlet(_)) => "outlet".to_string(),
         Some(Fragment::Boundary(boundary)) => format!(
-            "boundary(name={:?}, phase={:?}, declaration={})",
-            boundary.name,
-            boundary.phase(),
-            boundary.declaration_id
+            "boundary(name={:?}, declaration={})",
+            boundary.name, boundary.declaration_id
         ),
+        Some(Fragment::BoundaryEnd(declaration_id)) => {
+            format!("boundary_end(declaration={declaration_id})")
+        }
         None => "None".to_string(),
     }
 }

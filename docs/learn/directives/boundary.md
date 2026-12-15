@@ -47,14 +47,23 @@ Do not add an outer boundary around `<ntp-page>`: boundaries cannot nest.
 `resume` writes through the checkpoint; `advance` writes the following parent
 content.
 
-Load the coordinator before component registrations:
+Load the coordinator before component registrations using
+`startStreaming(options?)` from `@microsoft/webui-framework/streaming-runtime.js` so
+unused spans, inline-style, and static-host code tree-shake cleanly (pure-HTML
+scriptless out-of-order pages can use only a conditional
+`@microsoft/webui-framework/dpu-fallback.js` import for 0 B JS on Chrome/Edge
+150+):
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import '@microsoft/webui-framework/streaming.js';
+import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
+import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
 import './ntp-page.js';
 import './search-box.js';
 
+// `streamingSpans` is required when <boundary> is declared inside a component
+// like <ntp-page>; omit it for entry-document-only boundaries.
+startStreaming({ spans: streamingSpans });
 startRuntime();
 ```
 
@@ -83,7 +92,7 @@ boundaries before or after a `<for>` are valid.
 The host receives the next occurrence as:
 
 ```text
-{ instanceId, declarationId, owner, name, key }
+{ instanceId, declarationId, owner, name, key, deferrable }
 ```
 
 - `instanceId` identifies this occurrence in one response.
@@ -92,9 +101,37 @@ The host receives the next occurrence as:
 - `name` is unique only within that owner.
 - `key` distinguishes multiple static occurrences of one component-owned
   declaration when required.
+- `deferrable` is `true` when the boundary sits in an entry-document HTML
+  parent (outside ShadowRoots and enclosing component spans) and can be
+  deferred out of order via `advance()` and later resolved via
+  `resume()` / `resume_current()` (`resumeCurrent()`).
 
-Use `owner`, `name`, and `key` to decide what state to load. Pass `instanceId`
-back to the session.
+### Optional fallback markup for out-of-order boundaries
+
+Place an optional direct `<fallback>` child inside `<boundary>` to render
+placeholder HTML when the host defers the boundary with `advance()`:
+
+```html
+<boundary name="hero">
+  <fallback>
+    <div class="skeleton">Loading {{sectionTitle}}...</div>
+  </fallback>
+  <hero-card></hero-card>
+</boundary>
+```
+
+- When deferred with `advance()`, WebUI emits the rendered `<fallback>` inside
+  a Declarative Partial Updates placeholder and flushes the rest of the page
+  shell immediately. Without `<fallback>`, deferring emits an empty marker
+  placeholder.
+- When resumed immediately in order (or rendered without streaming),
+  `<fallback>` is skipped with zero overhead.
+- `<fallback>` may contain static HTML, `{{bindings}}`, `<if>`, and `<for>`,
+  but not nested `<boundary>`, `<fallback>`, `<route>`, `<outlet>`, `<if lazy>`,
+  or WebUI component hosts.
+- Add the boolean `defer` attribute (`<boundary name="hero" defer>`) when you
+  want build-time verification that a fallback-free boundary is placed in a
+  deferrable Document HTML parent.
 
 ### Keys for multiple static callsites
 
@@ -119,28 +156,22 @@ body are rejected.
 
 ## Drive the response
 
-Every host binding exposes the same four operations:
+Every host binding exposes the same operations:
 
 | Operation | Result |
 |---|---|
 | `start(state)` | Bytes through the first occurrence, or a completed step |
-| `resume(instanceId, state, mode)` | Bytes for only the pending occurrence through its checkpoint |
-| `advance()` | Following parent bytes through the next occurrence or completion |
-| `update(instanceId, patch)` | State-only bytes for a committed updatable occurrence |
+| `resume(instanceId, state, mode)` | Bytes for only the targeted occurrence (inline in-order or out-of-order `<template for>` patch) |
+| `resume_current(instanceId, mode)` / `resumeCurrent(instanceId, mode)` | Same as `resume`, reusing retained state without a state overlay |
+| `advance()` | After a committed occurrence: next parent bytes; on a pending deferrable occurrence: emits its placeholder, parks it, and flushes onward; at `body_end` once all deferred occurrences resumed: emits terminal and closes `</body></html>` |
+| `update(instanceId, patch)` | State-only bytes for a committed updatable occurrence (in-order or out-of-order) |
+| `deferred_count()` / `deferredCount()` | Number of deferred occurrences still awaiting `resume` |
 
-`start`, `resume`, and `advance` return bytes, `done`, and an optional
-descriptor. Interpret each step in this order:
+### In-order streaming
 
-| Step state | Required action |
-|---|---|
-| descriptor present | Call `resume` with that descriptor's `instanceId` |
-| no descriptor and `done` is false | Call `advance` |
-| `done` is true | The response is complete |
-
-Write and flush each returned step before waiting for more data. `resume`
-contains only the pending occurrence; `advance` continues through the next
-occurrence or the end of the response. A completed step already includes the
-remaining document bytes.
+Write and flush each returned step before waiting for more data. Calling
+`resume` while a boundary is pending streams it directly inline with zero
+`<template for>` overhead:
 
 ```rust
 let mut response =
@@ -163,9 +194,68 @@ while !step.done {
 }
 ```
 
-`update` is also valid after a boundary-only `resume` and before its matching
+### Hybrid out-of-order streaming
+
+When slow data should not block painting the rest of the shell or fast
+boundaries, call `advance()` on a pending `deferrable` boundary to emit its
+placeholder and park it, then call `resume()` or `resume_current()` in whatever
+order backend work finishes once the shell reaches `body_end`:
+
+```typescript
+const session = protocol.streamResponse({ requestPath: req.url });
+const inFlight = new Map<
+  number,
+  Promise<{ id: number; state: Record<string, unknown> }>
+>();
+
+let step = session.start(shellState);
+res.write(step.bytes);
+
+// Flush the full shell and kick off slow deferrable boundary fetches in parallel:
+while (!step.done && step.boundary) {
+  const b = step.boundary;
+  if (b.deferrable) {
+    inFlight.set(
+      b.instanceId,
+      loadBoundary(b).then((state) => ({ id: b.instanceId, state })),
+    );
+    step = session.advance(); // emits placeholder, parks b, flushes onward
+    res.write(step.bytes);
+  } else {
+    // Component-owned and ShadowRoot boundaries stream inline in-order:
+    const state = await loadBoundary(b);
+    step = session.resume(b.instanceId, state, 'final');
+    res.write(step.bytes);
+    step = session.advance();
+    res.write(step.bytes);
+  }
+}
+
+// Resolve deferred boundaries in any completion order:
+while (inFlight.size > 0) {
+  const { id, state } = await Promise.race(inFlight.values());
+  inFlight.delete(id);
+  step = session.resume(id, state, 'final');
+  res.write(step.bytes);
+}
+
+// Emit terminal and close </body></html>:
+if (!step.done) {
+  step = session.advance();
+  res.write(step.bytes);
+}
+res.end();
+```
+
+You can mix both modes in the same response: call `resume()` immediately for
+fast or cached boundaries (inline, zero patching overhead) and `advance()` for
+slow boundaries (deferred, patched out of order at the tail of `<body>`).
+Scriptless pure-HTML deferred boundaries omit `<script>` and `<webui-hydrate>`
+scaffolding altogether.
+
+`update` is also valid after a boundary-only `resume` and before the next
 `advance`. This lets the host flush a checkpoint, emit a state-only patch, and
-then continue the parent.
+then continue the parent or close the stream.
 
 ### Final or updatable
 
@@ -190,7 +280,9 @@ overlays that frozen parent state. Resolution order remains:
 
 ## Authoring rules
 
-- `name` is required, static, non-empty, and unique within its owner.
+- `name` is required, static, non-empty, and unique within its owner. Supported
+  `<boundary>` attributes are `name`, `key`, and boolean `defer`
+  (`invalid-boundary-attribute`).
 - Authored boundaries cannot contain another boundary, directly or through a
   component or runtime branch.
 - A boundary-bearing subtree reached from a `<for>` body is rejected with
@@ -198,8 +290,23 @@ overlays that frozen parent state. Resolution order remains:
   after one.
 - A component-owned declaration reached from multiple static callsites in one
   entry traversal requires `key`.
-- Do not place a boundary in component host children, raw or inert elements,
-  authored `<template>`, or table/select foster-parenting contexts.
+- Do not place a boundary in component host children, `<svg>` / `<math>` foreign
+  content, raw or inert elements, authored `<template>`, or table/select
+  foster-parenting contexts.
+- Out-of-order deferral (`advance()` on a pending boundary, `<fallback>`, or
+  `defer`) requires an entry-document HTML parent outside ShadowRoots and
+  enclosing component spans (entry `<body>`, entry `<if>`, or inline
+  Document-scoped `<route>` content). Authoring `<fallback>` or `defer`
+  directly or transitively inside a ShadowRoot or enclosing component template
+  fails the build with `boundary-not-deferrable` so enclosing component spans
+  always hydrate only after their boundary DOM is present. Boundaries inside
+  ShadowRoots or component templates without `<fallback>` or `defer` remain
+  valid for in-order `resume()`. Shadow DOM and Light DOM components *inside*
+  an entry-document `<boundary>` are fully supported for out-of-order
+  streaming.
+- `<fallback>` must be a single, attribute-free direct child of `<boundary>`
+  (`invalid-boundary-fallback`) and cannot contain component hosts, routes,
+  outlets, lazy `<if>`, or nested boundaries.
 - Never author `<webui-hydrate>` or the `data-ws*` attributes. WebUI owns them.
 
 Invalid authoring fails the build with a stable diagnostic and actionable help.

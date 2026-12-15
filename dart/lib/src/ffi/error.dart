@@ -52,7 +52,7 @@ final class WebUIException implements Exception {
 /// suspension points. Callers must therefore read `webui_last_error()` in the
 /// same synchronous frame immediately after a C-ABI failure—before any `await`
 /// or subsequent native cleanup (`webui_render_free`,
-/// `webui_streaming_step_destroy`, `webui_streaming_session_destroy`, or
+/// `webui_streaming_session_destroy`, or
 /// `webui_handler_set_nonce`) mutates that OS thread's TLS error slot.
 ///
 /// The returned `const char*` is owned by Rust thread-local storage and must

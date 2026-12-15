@@ -517,7 +517,7 @@ fn out_of_order_steps_are_rejected_without_poisoning() {
     );
     let mut session = new_session(protocol, "/");
 
-    // advance before any commit is an ordering error, and writes nothing.
+    // advance before start is an ordering error, and writes nothing.
     assert!(session
         .advance()
         .unwrap_err()
@@ -525,11 +525,16 @@ fn out_of_order_steps_are_rejected_without_poisoning() {
         .contains("start must be called before this operation"));
 
     let first = session.start(&test_json!({})).unwrap().boundary.unwrap();
+    // Resuming the wrong instance ID is rejected without poisoning.
     assert!(session
-        .advance()
+        .resume(
+            BoundaryInstanceId::from_raw(99),
+            &test_json!({}),
+            BoundaryMode::Final,
+        )
         .unwrap_err()
         .to_string()
-        .contains("no committed boundary to advance past"));
+        .contains("stale or does not match"));
 
     let committed = session
         .resume(first.instance_id, &test_json!({}), BoundaryMode::Final)

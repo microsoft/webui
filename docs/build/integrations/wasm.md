@@ -137,8 +137,10 @@ const body = new ReadableStream({
 | Member | Description |
 |--------|-------------|
 | `start(stateJson)` | Return `{ bytes, done, boundary? }` through the first occurrence or terminal |
-| `resume(instanceId, stateJson, mode?)` | Return only the pending occurrence's bytes through its checkpoint |
-| `advance()` | Return following parent bytes through the next occurrence or terminal |
+| `resume(instanceId, stateJson, mode?)` | Return only the targeted occurrence's bytes (inline in-order or out-of-order `<template for>` patch) |
+| `resumeCurrent(instanceId, mode?)` | Commit a pending or deferred occurrence against retained state |
+| `advance()` | Return following parent bytes after a commit, defer a pending `deferrable` occurrence with its placeholder, or emit terminal once all deferred occurrences have resumed |
+| `deferredCount()` | Return the number of deferred occurrences still awaiting resume |
 | `update(instanceId, patchJson)` | Return projected state bytes for an updatable occurrence |
 
 Descriptors contain `instanceId`, `declarationId`, `owner`, `name`, and an

@@ -98,6 +98,19 @@ export function setImportMapContent(
   }), view);
 }
 
+/** @internal Copy validated JSON into an inert import map script under Trusted Types. */
+export function setImportMapJson(
+  script: HTMLScriptElement,
+  json: string,
+  view: Window | null,
+): void {
+  if (script.type !== 'importmap') {
+    throw new TypeError('[WebUI] CSS data requires a script with type="importmap".');
+  }
+  JSON.parse(json);
+  setScriptContent(script, json, view);
+}
+
 function setScriptContent(script: HTMLScriptElement, source: string, view: Window | null): void {
   const policy = getDocumentPolicy(view);
   script.textContent = policy?.createScript(source, compilerCapability) as string & TrustedValue ?? source;

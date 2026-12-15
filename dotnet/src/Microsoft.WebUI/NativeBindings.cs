@@ -90,28 +90,27 @@ internal static class NativeBindings
     }
 
     /// <summary>
-    /// SafeHandle wrapper for one owned native streaming step.
+    /// Blittable layout matching <c>webui_streaming_step_view_t</c> in <c>webui_ffi.h</c>.
+    /// Uses <see cref="byte"/> for C99 <c>bool</c> fields so P/Invoke requires zero marshaling.
     /// </summary>
-    internal sealed class WebUIStreamingStepSafeHandle : SafeHandle
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct WebuiStreamingStepView
     {
-        internal WebUIStreamingStepSafeHandle()
-            : base(IntPtr.Zero, ownsHandle: true)
-        {
-        }
-
-        internal WebUIStreamingStepSafeHandle(IntPtr handle)
-            : this()
-        {
-            SetHandle(handle);
-        }
-
-        public override bool IsInvalid => handle == IntPtr.Zero;
-
-        protected override bool ReleaseHandle()
-        {
-            webui_streaming_step_destroy_raw(handle);
-            return true;
-        }
+        public IntPtr Bytes;
+        public nuint BytesLen;
+        public IntPtr BoundaryOwner;
+        public nuint BoundaryOwnerLen;
+        public IntPtr BoundaryName;
+        public nuint BoundaryNameLen;
+        public IntPtr BoundaryKeyString;
+        public nuint BoundaryKeyStringLen;
+        public double BoundaryKeyNumber;
+        public uint BoundaryInstanceId;
+        public uint BoundaryDeclarationId;
+        public uint BoundaryKeyType;
+        public byte Done;
+        public byte HasBoundary;
+        public byte BoundaryDeferrable;
     }
 
     static NativeBindings()
@@ -209,84 +208,47 @@ internal static class NativeBindings
     private static extern void webui_streaming_session_destroy_raw(IntPtr sessionPtr);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_start")]
-    private static extern IntPtr webui_streaming_session_start_raw(
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool webui_streaming_session_start_raw(
         WebUIStreamingSessionSafeHandle sessionPtr,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string stateJson);
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string stateJson,
+        out WebuiStreamingStepView outStep);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_resume")]
-    private static extern IntPtr webui_streaming_session_resume_raw(
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool webui_streaming_session_resume_raw(
         WebUIStreamingSessionSafeHandle sessionPtr,
         uint instanceId,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string stateJson,
-        uint mode);
+        uint mode,
+        out WebuiStreamingStepView outStep);
 
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_advance")]
-    private static extern IntPtr webui_streaming_session_advance_raw(
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_resume_current")]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool webui_streaming_session_resume_current_raw(
+        WebUIStreamingSessionSafeHandle sessionPtr,
+        uint instanceId,
+        uint mode,
+        out WebuiStreamingStepView outStep);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_deferred_count")]
+    private static extern nuint webui_streaming_session_deferred_count_raw(
         WebUIStreamingSessionSafeHandle sessionPtr);
 
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr webui_streaming_session_update(
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_advance")]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool webui_streaming_session_advance_raw(
+        WebUIStreamingSessionSafeHandle sessionPtr,
+        out WebuiStreamingStepView outStep);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_session_update")]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool webui_streaming_session_update_raw(
         WebUIStreamingSessionSafeHandle sessionPtr,
         uint instanceId,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string patchJson,
+        out IntPtr outBytes,
         out nuint outLen);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "webui_streaming_step_destroy")]
-    private static extern void webui_streaming_step_destroy_raw(IntPtr stepPtr);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr webui_streaming_step_bytes(
-        WebUIStreamingStepSafeHandle stepPtr,
-        out nuint outLen);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool webui_streaming_step_done(
-        WebUIStreamingStepSafeHandle stepPtr);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool webui_streaming_step_has_boundary(
-        WebUIStreamingStepSafeHandle stepPtr);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool webui_streaming_step_boundary_instance_id(
-        WebUIStreamingStepSafeHandle stepPtr,
-        out uint instanceId);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool webui_streaming_step_boundary_declaration_id(
-        WebUIStreamingStepSafeHandle stepPtr,
-        out uint declarationId);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr webui_streaming_step_boundary_owner(
-        WebUIStreamingStepSafeHandle stepPtr,
-        out nuint outLen);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr webui_streaming_step_boundary_name(
-        WebUIStreamingStepSafeHandle stepPtr,
-        out nuint outLen);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool webui_streaming_step_boundary_key_type(
-        WebUIStreamingStepSafeHandle stepPtr,
-        out uint keyType);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr webui_streaming_step_boundary_key_string(
-        WebUIStreamingStepSafeHandle stepPtr,
-        out nuint outLen);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static extern bool webui_streaming_step_boundary_key_number(
-        WebUIStreamingStepSafeHandle stepPtr,
-        out double value);
 
     internal static WebUIStreamingSessionSafeHandle CreateStreamingSession(
         WebUIHandlerSafeHandle handler,
@@ -302,34 +264,43 @@ internal static class NativeBindings
         return new WebUIStreamingSessionSafeHandle(handle);
     }
 
-    internal static WebUIStreamingStepSafeHandle StartStreamingSession(
+    internal static bool StartStreamingSession(
         WebUIStreamingSessionSafeHandle session,
-        string stateJson)
-    {
-        IntPtr handle = webui_streaming_session_start_raw(session, stateJson);
-        return new WebUIStreamingStepSafeHandle(handle);
-    }
+        string stateJson,
+        out WebuiStreamingStepView outStep) =>
+        webui_streaming_session_start_raw(session, stateJson, out outStep);
 
-    internal static WebUIStreamingStepSafeHandle ResumeStreamingSession(
+    internal static bool ResumeStreamingSession(
         WebUIStreamingSessionSafeHandle session,
         uint instanceId,
         string stateJson,
-        uint mode)
-    {
-        IntPtr handle = webui_streaming_session_resume_raw(
-            session,
-            instanceId,
-            stateJson,
-            mode);
-        return new WebUIStreamingStepSafeHandle(handle);
-    }
+        uint mode,
+        out WebuiStreamingStepView outStep) =>
+        webui_streaming_session_resume_raw(session, instanceId, stateJson, mode, out outStep);
 
-    internal static WebUIStreamingStepSafeHandle AdvanceStreamingSession(
-        WebUIStreamingSessionSafeHandle session)
-    {
-        IntPtr handle = webui_streaming_session_advance_raw(session);
-        return new WebUIStreamingStepSafeHandle(handle);
-    }
+    internal static bool ResumeCurrentStreamingSession(
+        WebUIStreamingSessionSafeHandle session,
+        uint instanceId,
+        uint mode,
+        out WebuiStreamingStepView outStep) =>
+        webui_streaming_session_resume_current_raw(session, instanceId, mode, out outStep);
+
+    internal static nuint GetStreamingSessionDeferredCount(
+        WebUIStreamingSessionSafeHandle session) =>
+        webui_streaming_session_deferred_count_raw(session);
+
+    internal static bool AdvanceStreamingSession(
+        WebUIStreamingSessionSafeHandle session,
+        out WebuiStreamingStepView outStep) =>
+        webui_streaming_session_advance_raw(session, out outStep);
+
+    internal static bool UpdateStreamingSession(
+        WebUIStreamingSessionSafeHandle session,
+        uint instanceId,
+        string patchJson,
+        out IntPtr outBytes,
+        out nuint outLen) =>
+        webui_streaming_session_update_raw(session, instanceId, patchJson, out outBytes, out outLen);
 
     internal static WebUIHandlerSafeHandle CreateHandler(string? pluginId)
     {

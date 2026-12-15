@@ -129,27 +129,11 @@ fn raw_has_unclosed_opening_tag(raw: &str) -> bool {
             {
                 name_end += 1;
             }
-            if !contains_unquoted_tag_close(&bytes[name_end..]) {
+            if webui_protocol::html_scan::find_tag_close(bytes, name_end).is_none() {
                 return true;
             }
         }
         search_end = open;
-    }
-    false
-}
-
-fn contains_unquoted_tag_close(bytes: &[u8]) -> bool {
-    let mut quote = 0u8;
-    for &byte in bytes {
-        if quote != 0 {
-            if byte == quote {
-                quote = 0;
-            }
-        } else if matches!(byte, b'"' | b'\'') {
-            quote = byte;
-        } else if byte == b'>' {
-            return true;
-        }
     }
     false
 }

@@ -1,0 +1,18 @@
+<article class="metric-card" data-panel="{{panel}}" data-testid="metric-card-{{panel}}">
+  <header class="metric-header">
+    <h2 class="metric-heading">{{heading}}</h2>
+    <span class="metric-badge" data-testid="badge-{{panel}}">{{badge}}</span>
+  </header>
+  <p class="metric-value" data-testid="metric-{{panel}}">{{metric}}</p>
+  <p class="metric-note" data-testid="note-{{panel}}">{{note}}</p>
+  <footer class="metric-footer">
+    <button
+      type="button"
+      class="ack-btn"
+      data-testid="ack-btn-{{panel}}"
+      @click="{acknowledge()}"
+    >
+      Acknowledge ({{acks}})
+    </button>
+  </footer>
+</article>

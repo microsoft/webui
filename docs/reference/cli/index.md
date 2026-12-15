@@ -955,17 +955,28 @@ backend can return a versioned NDJSON control stream:
 
 ```text
 {"type":"start","version":2,"state":{"query":""}}
+{"type":"defer","boundary":{"owner":"index.html","name":"slow-section"}}
 {"type":"resume","boundary":{"owner":"ntp-page","name":"search-ready"},"state":{"query":""},"mode":"updatable"}
 {"type":"update","boundary":{"owner":"ntp-page","name":"search-ready"},"state":{"query":"webui"}}
+{"type":"resume","boundary":{"owner":"index.html","name":"slow-section"}}
 ```
 
 `start` appears once. It renders until the first runtime occurrence or terminal.
-Each `resume.boundary` must match the descriptor currently returned by WebUI
-using `owner`, `name`, and `key`; omit `key` only when that descriptor has none.
-An optional `declarationId` can tighten the match. Resume `state` is passed to
-that occurrence and `mode` is `final` by default or `updatable`.
-`update.boundary` uses the same identity to target one previously committed
-updatable occurrence and requires object-valued `state`.
+`defer` parks a pending `deferrable` boundary with its placeholder so the shell
+continues streaming immediately. Each `resume.boundary` targets either an
+already-deferred boundary or the current pending cursor using `owner`, `name`,
+and `key` (omitting `key` only when the descriptor has none; an optional
+`declarationId` tightens the match). If `resume.boundary` names a later
+boundary while the current cursor is `deferrable`, the CLI automatically defers
+intervening deferrable boundaries until the target is reached. If a `resume`
+targets an already-deferred boundary while later boundaries are still pending,
+the CLI defers any remaining `deferrable` boundaries to `</body>` so the patch
+flushes immediately (or queues the resume/update until any preceding
+non-deferrable boundary completes and the shell reaches `</body>`). Resume `state`
+is optional: provide an object to overlay state via core `resume`, or omit
+`state` to reuse the retained state via `resume_current`. `mode` is `final` by
+default or `updatable`. `update.boundary` uses the same identity to target one
+previously committed updatable occurrence and requires object-valued `state`.
 
 The control stream has no `advance` record because the CLI drives that core
 operation:
@@ -984,7 +995,9 @@ no separate end command.
 
 The CLI owns response-local instance IDs and the browser transport. A
 capacity-one command channel preserves backpressure, and each record is capped
-at 2,000,000 bytes. Before HTTP 200, bytes from `start` are staged without
+at 2,000,000 bytes. Deferred `resume`/`update` records queued behind a pending
+non-deferrable boundary are bounded at 1,024 operations and 4,000,000 aggregate
+bytes. Before HTTP 200, bytes from `start` are staged without
 copying up to a 4,000,000-byte limit. Dropping the browser response cancels the
 backend stream. The backend must honor its HTTP writer's backpressure signal and
 cap concurrent streams. Returning JSON retains ordinary buffered behavior. See

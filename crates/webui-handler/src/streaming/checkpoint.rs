@@ -32,6 +32,7 @@ pub(super) enum RangeRecord {
         declaration_id: u32,
         enclosing_span_instance_id: Option<u32>,
         updatable: bool,
+        deferred: bool,
     },
     Span {
         instance_id: u32,
@@ -266,10 +267,21 @@ impl WebUIHandler {
             } => (Some(declaration_id), enclosing_span_instance_id),
             RangeRecord::Span { .. } => (None, None),
         };
-        let inventory = context
-            .streaming
-            .as_ref()
-            .map_or("", |streaming| streaming.inventory_hex.as_str());
+        if context.protocol.build_id.is_empty() {
+            streaming_state(context)?.style_inventory_hex.clear();
+        } else {
+            let style_resource_index = context.style_resource_index;
+            let progress = &mut *streaming_state(context)?.progress;
+            crate::route_handler::borrowed_style_inventory_into(
+                &component_styles,
+                style_resource_index,
+                &mut progress.style_inventory_bits,
+                &mut progress.style_inventory_hex,
+            )?;
+        }
+        let (inventory, style_inventory) = context.streaming.as_ref().map_or(("", ""), |s| {
+            (s.inventory_hex.as_str(), s.style_inventory_hex.as_str())
+        });
         let bootstrap_state = match state_ref {
             Some(planned) => {
                 let (delta, reads) = match planned.delta {
@@ -320,14 +332,6 @@ impl WebUIHandler {
                 },
             },
         };
-        let style_inventory = if context.protocol.build_id.is_empty() {
-            String::new()
-        } else {
-            crate::route_handler::borrowed_style_inventory(
-                &component_styles,
-                context.style_resource_index,
-            )?
-        };
         let virtual_seeds = context.virtual_ssr.take_seeds();
         write_webui_bootstrap(
             context.writer,
@@ -338,7 +342,7 @@ impl WebUIHandler {
                     && context.route_index.has_routes()
                     && context.css_strategy == CssStrategy::Link)
                     .then_some(context.entry_id),
-                style_inventory: &style_inventory,
+                style_inventory,
                 // Response-wide, like the route chain: the first record
                 // carries it to the browser before any range activates.
                 asset_base: first_checkpoint
@@ -384,6 +388,11 @@ impl WebUIHandler {
             plugin.emit_bootstrap_extension_payloads(payloads, context.nonce, context.writer)?;
         }
         context.writer.write("<webui-hydrate></webui-hydrate>")?;
+        if matches!(record, RangeRecord::Boundary { deferred: true, .. }) {
+            // Trailing newline creates `tpl.nextSibling` immediately after
+            // `</template>` so non-DPU browsers detect closure in O(1) on open streams.
+            context.writer.write("</template>\n")?;
+        }
         flush_streaming_transport(context)?;
         let target = usize::try_from(record.target())
             .map_err(|_| invalid_record_target_error(record.target()))?;
@@ -465,8 +474,7 @@ impl WebUIHandler {
         record_sequence: usize,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        write_script_open(context)?;
-        write_record_header(context.writer, record_sequence, RECORD_KIND_TERMINAL, 0)?;
+        write_record_open_with_seq(context, record_sequence, RECORD_KIND_TERMINAL, 0)?;
         context
             .writer
             .write("{}]</script><webui-hydrate></webui-hydrate>")
@@ -493,9 +501,8 @@ impl WebUIHandler {
             return Err(super::error::boundary_not_updatable_error(boundary_id));
         };
 
-        write_script_open(context)?;
-        write_record_header(
-            context.writer,
+        write_record_open_with_seq(
+            context,
             record_sequence,
             RECORD_KIND_STATE_UPDATE,
             boundary_id,
@@ -564,32 +571,38 @@ fn write_record_open(
 ) -> Result<()> {
     let record_sequence = streaming_state(context)?.next_record_sequence;
     let target = usize::try_from(target).map_err(|_| invalid_record_target_error(target))?;
-    write_script_open(context)?;
-    write_record_header(context.writer, record_sequence, kind, target)
+    write_record_open_with_seq(context, record_sequence, kind, target)
 }
 
-/// Emit `>[<sequence>,<kind>,<target>,` in one writer call.
-fn write_record_header(
-    writer: &mut dyn crate::ResponseWriter,
+fn write_record_open_with_seq(
+    context: &mut WebUIProcessContext<'_, '_, '_>,
     record_sequence: usize,
     kind: usize,
     target: usize,
 ) -> Result<()> {
+    const OPEN: &str = "<script type=\"application/json\" data-webui-boundary";
     let mut buffer = MarkerBuffer::new();
-    buffer.push_str(">[")?;
-    buffer.push_usize(record_sequence)?;
-    buffer.push_str(",")?;
-    buffer.push_usize(kind)?;
-    buffer.push_str(",")?;
-    buffer.push_usize(target)?;
-    buffer.push_str(",")?;
-    buffer.flush_to(writer)
-}
-
-fn write_script_open(context: &mut WebUIProcessContext<'_, '_, '_>) -> Result<()> {
-    context
-        .writer
-        .write("<script type=\"application/json\" data-webui-boundary")?;
+    let inline_ok = (|| -> Result<()> {
+        buffer.push_str(OPEN)?;
+        if let Some(nonce) = context.nonce {
+            buffer.push_str(" nonce=\"")?;
+            let escaped = crate::html_encode::encode_safe(nonce);
+            buffer.push_str(&escaped)?;
+            buffer.push_str("\"")?;
+        }
+        buffer.push_str(">[")?;
+        buffer.push_usize(record_sequence)?;
+        buffer.push_str(",")?;
+        buffer.push_usize(kind)?;
+        buffer.push_str(",")?;
+        buffer.push_usize(target)?;
+        buffer.push_str(",")
+    })();
+    if inline_ok.is_ok() {
+        return buffer.flush_to(context.writer);
+    }
+    // Fallback for unusually long nonces exceeding the 160-byte stack buffer.
+    context.writer.write(OPEN)?;
     if let Some(nonce) = context.nonce {
         context.writer.write(" nonce=\"")?;
         context
@@ -597,7 +610,15 @@ fn write_script_open(context: &mut WebUIProcessContext<'_, '_, '_>) -> Result<()
             .write(&crate::html_encode::encode_safe(nonce))?;
         context.writer.write("\"")?;
     }
-    Ok(())
+    let mut tail = MarkerBuffer::new();
+    tail.push_str(">[")?;
+    tail.push_usize(record_sequence)?;
+    tail.push_str(",")?;
+    tail.push_usize(kind)?;
+    tail.push_str(",")?;
+    tail.push_usize(target)?;
+    tail.push_str(",")?;
+    tail.flush_to(context.writer)
 }
 
 /// Scratch buffers borrowed for one record and returned for reuse.

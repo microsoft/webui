@@ -164,6 +164,16 @@ const SUITES: &[PlaywrightSuite] = &[
         update_snapshots_script: "test:update-snapshots",
     },
     PlaywrightSuite {
+        name: "streaming-out-of-order",
+        dir: "examples/app/streaming-out-of-order",
+        ports: &[3024],
+        scripts: &["start:server"],
+        build_client: false,
+        pre_script: Some("build"),
+        test_script: "test",
+        update_snapshots_script: "test:update-snapshots",
+    },
+    PlaywrightSuite {
         name: "webui-framework",
         dir: "packages/webui-framework",
         ports: &[],

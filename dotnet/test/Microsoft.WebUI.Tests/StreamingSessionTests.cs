@@ -114,7 +114,7 @@ public class StreamingSessionTests
     }
 
     [Fact]
-    public void Session_OutOfOrderCallsThrowAndLeavePendingBoundaryUsable()
+    public void Session_StaleIdThrowsAndLeavesPendingBoundaryUsable()
     {
         using var protocol = new Protocol(StreamingProtocolBytes());
         using var handler = new WebUIHandler("webui");
@@ -122,9 +122,8 @@ public class StreamingSessionTests
 
         StreamingStep first = session.Start(StreamingState);
         BoundaryDescriptor boundary = Assert.IsType<BoundaryDescriptor>(first.Boundary);
-
-        WebUIException advanceError = Assert.Throws<WebUIException>(() => session.Advance());
-        Assert.Contains("no committed boundary", advanceError.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(boundary.Deferrable);
+        Assert.Equal(0, session.DeferredCount);
 
         WebUIException error = Assert.Throws<WebUIException>(() =>
             session.Resume(99, StreamingState));
@@ -135,6 +134,60 @@ public class StreamingSessionTests
         Assert.Null(commit.Boundary);
         StreamingStep second = session.Advance();
         Assert.NotNull(second.Boundary);
+    }
+
+    [Fact]
+    public void Session_HybridOutOfOrderDeferAndReverseResumeCompletes()
+    {
+        using var protocol = new Protocol(StreamingProtocolBytes());
+        using var handler = new WebUIHandler("webui");
+        using StreamingSession session = handler.StreamResponse(protocol, "index.html", "/");
+
+        StreamingStep start = session.Start(StreamingState);
+        BoundaryDescriptor first = Assert.IsType<BoundaryDescriptor>(start.Boundary);
+        Assert.True(first.Deferrable);
+        Assert.Equal(0, session.DeferredCount);
+
+        StreamingStep deferFirst = session.Advance();
+        Assert.False(deferFirst.Done);
+        BoundaryDescriptor second = Assert.IsType<BoundaryDescriptor>(deferFirst.Boundary);
+        Assert.True(second.Deferrable);
+        Assert.Equal(1, session.DeferredCount);
+        Assert.Contains("<?marker name=\"wb0\">", Text(deferFirst.Bytes), StringComparison.Ordinal);
+
+        StreamingStep deferSecond = session.Advance();
+        Assert.False(deferSecond.Done);
+        Assert.Null(deferSecond.Boundary);
+        Assert.Equal(2, session.DeferredCount);
+        Assert.Contains("<?marker name=\"wb1\">", Text(deferSecond.Bytes), StringComparison.Ordinal);
+
+        WebUIException advanceWhileDeferred = Assert.Throws<WebUIException>(() => session.Advance());
+        Assert.Contains("deferred", advanceWhileDeferred.Message, StringComparison.OrdinalIgnoreCase);
+
+        StreamingStep resumeSecond = session.Resume(
+            second.InstanceId,
+            StreamingState,
+            BoundaryMode.Final);
+        Assert.False(resumeSecond.Done);
+        Assert.Null(resumeSecond.Boundary);
+        Assert.Equal(1, session.DeferredCount);
+        Assert.Contains("<template for=\"wb1\">", Text(resumeSecond.Bytes), StringComparison.Ordinal);
+
+        StreamingStep resumeFirst = session.ResumeCurrent(
+            first.InstanceId,
+            BoundaryMode.Updatable);
+        Assert.False(resumeFirst.Done);
+        Assert.Null(resumeFirst.Boundary);
+        Assert.Equal(0, session.DeferredCount);
+        Assert.Contains("<template for=\"wb0\">", Text(resumeFirst.Bytes), StringComparison.Ordinal);
+
+        byte[] update = session.Update(first.InstanceId, """{"firstLabel":"patched"}""");
+        Assert.Contains(@"""firstLabel"":""patched""", Text(update), StringComparison.Ordinal);
+
+        StreamingStep done = session.Advance();
+        Assert.True(done.Done);
+        Assert.Null(done.Boundary);
+        Assert.Contains("</html>", Text(done.Bytes), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

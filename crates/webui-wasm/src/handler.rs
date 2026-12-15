@@ -289,14 +289,33 @@ impl StreamingSession {
         stream_step_object(step)
     }
 
-    /// Write the parent bytes after the committed occurrence.
-    ///
-    /// Valid only after `resume()`. Returns the next boundary occurrence or
-    /// completes the document tail.
+    /// Commit the pending or deferred occurrence against the retained state snapshot.
+    #[wasm_bindgen(js_name = resumeCurrent)]
+    pub fn resume_current(
+        &mut self,
+        instance_id: u32,
+        mode: Option<String>,
+    ) -> Result<Object, JsValue> {
+        let mode = parse_boundary_mode(mode.as_deref())?;
+        let step = self
+            .inner
+            .resume_current(BoundaryInstanceId::from_raw(instance_id), mode)
+            .map_err(streaming_error)?;
+        stream_step_object(step)
+    }
+
+    /// Advance past a committed boundary, defer a pending boundary out of order,
+    /// or emit the terminal record once all deferred boundaries have resumed.
     #[wasm_bindgen(js_name = advance)]
     pub fn advance(&mut self) -> Result<Object, JsValue> {
         let step = self.inner.advance().map_err(streaming_error)?;
         stream_step_object(step)
+    }
+
+    /// Number of deferred boundary occurrences still awaiting `resume()` / `resumeCurrent()`.
+    #[wasm_bindgen(js_name = deferredCount)]
+    pub fn deferred_count(&self) -> u32 {
+        u32::try_from(self.inner.deferred_count()).unwrap_or(u32::MAX)
     }
 
     /// Push a projected state patch to a committed updatable boundary.
@@ -336,6 +355,11 @@ fn boundary_object(boundary: BoundaryDescriptor) -> Result<Object, JsValue> {
     )?;
     set_object_property(&result, "owner", &JsValue::from_str(&boundary.owner))?;
     set_object_property(&result, "name", &JsValue::from_str(&boundary.name))?;
+    set_object_property(
+        &result,
+        "deferrable",
+        &JsValue::from_bool(boundary.deferrable),
+    )?;
     if let Some(key) = boundary.key {
         set_object_property(&result, "key", &boundary_key_value(key)?)?;
     }
@@ -794,10 +818,11 @@ mod tests {
         }
 
         #[test]
-        fn streaming_advance_rejects_out_of_order_calls() {
+        fn streaming_advance_defers_and_resumes_out_of_order() {
             let mut session = session(concat!(
                 "<html><head></head><body>",
-                r#"<boundary name="first"><p>first</p></boundary>"#,
+                r#"<boundary name="first"><fallback>loading</fallback><p>first</p></boundary>"#,
+                r#"<boundary name="second"><p>second</p></boundary>"#,
                 "</body></html>",
             ));
 
@@ -809,17 +834,36 @@ mod tests {
                 .contains("start must be called before this operation"));
 
             let start = session.start(&state("{}")).expect("start should succeed");
-            let before_resume = session
-                .advance()
-                .expect_err("advance before resume should fail");
-            assert!(before_resume
-                .to_string()
-                .contains("there is no committed boundary to advance past"));
+            let first = start.boundary.expect("first boundary should be returned");
+            assert!(first.deferrable);
+            let next = session.advance().expect("advance should defer first");
+            assert!(std::str::from_utf8(&next.bytes)
+                .unwrap()
+                .contains(r#"<?start name="wb0">loading<?end>"#));
+            let second = next.boundary.expect("second boundary");
+            let at_end = session.advance().expect("advance should defer second");
+            assert!(!at_end.done);
+            assert!(at_end.boundary.is_none());
+            assert_eq!(session.deferred_count(), 2);
 
-            let boundary = start.boundary.expect("first boundary should be returned");
-            session
-                .resume(boundary.instance_id, &state("{}"), BoundaryMode::Final)
-                .expect("resume should still succeed after rejected advance");
+            assert!(session
+                .advance()
+                .expect_err("advance with unresolved deferred boundaries should fail")
+                .to_string()
+                .contains("deferred boundary"));
+
+            let p1 = session
+                .resume_current(second.instance_id, BoundaryMode::Final)
+                .expect("resume_current should commit second");
+            assert!(std::str::from_utf8(&p1.bytes)
+                .unwrap()
+                .contains(r#"<template for="wb1"><p>second</p></template>"#));
+            let p0 = session
+                .resume(first.instance_id, &state("{}"), BoundaryMode::Final)
+                .expect("resume should commit first");
+            assert!(std::str::from_utf8(&p0.bytes)
+                .unwrap()
+                .contains(r#"<template for="wb0"><p>first</p></template>"#));
             assert!(session.advance().expect("advance should complete").done);
         }
 

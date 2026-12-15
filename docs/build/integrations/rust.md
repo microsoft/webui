@@ -467,8 +467,9 @@ The entry template must load its application module with an early
 [Progressive Streaming Hydration](/build/hydration#progressive-streaming-hydration)
 and the
 [`<boundary>` directive](/learn/directives/boundary) for the
-authoring and lifecycle contract. That application entry must import
-`@microsoft/webui-framework/streaming.js` before component registration
+authoring and lifecycle contract. That application entry must start the
+coordinator with `startStreaming(options?)` from
+`@microsoft/webui-framework/streaming-runtime.js` before component registration
 modules. The default framework entry does not include the streaming coordinator.
 
 At `start`, WebUI freezes only projected top-level keys required to continue,
@@ -792,9 +793,10 @@ component.
 |---|---|
 | `WebUIHandler::stream_response(protocol, options, writer)` | Create one progressive response session |
 | `StreamingResponse::start(state)` | Borrow or move state, then render and flush through the first runtime occurrence or terminal |
-| `StreamingResponse::resume(instance_id, state, mode)` | Borrow or move a state overlay, then flush only the pending occurrence |
-| `StreamingResponse::resume_current(instance_id, mode)` | Commit with retained state and preserve the checkpoint pause |
-| `StreamingResponse::advance()` | Render following parent bytes through the next occurrence or terminal |
+| `StreamingResponse::resume(instance_id, state, mode)` | Borrow or move a state overlay, then flush only the targeted occurrence (inline in-order or out-of-order `<template for>` patch) |
+| `StreamingResponse::resume_current(instance_id, mode)` | Commit a pending or deferred occurrence with retained state |
+| `StreamingResponse::advance()` | Render following parent bytes after a commit, defer a pending `deferrable` occurrence with its placeholder, or emit terminal once all deferred occurrences have resumed |
+| `StreamingResponse::deferred_count()` | Number of deferred occurrences still awaiting `resume` / `resume_current` |
 | `StreamingResponse::update(instance_id, patch)` | Send projected object state to a committed updatable occurrence |
 | `StreamingResponse::is_done()` | Report whether terminal and writer end completed |
 

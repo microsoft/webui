@@ -61,7 +61,7 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | `templates.js` | `getTemplate()` and `registerTemplateData(templates, componentStyles?)` without installing a renderer |
 | `template-cache.js` | Optional lifetime-aware template collection |
 | `lazy.js` | Loads `<if lazy>` packs and releases inactive regions; import through generated `lazy.webui.js`. Bare lazy is activation-only; use selective idle or path prefetch for warming |
-| `streaming.js` | Progressive HTML streaming hydration |
+| `streaming-runtime.js` | `startStreaming(options?)` — progressive HTML streaming hydration with pure-ESM opt-in `{ spans, styles, staticHosts }` |
 | `lazy-hydration.js` | Visibility-based hydration coordination |
 | `interaction-hydration.js` | Interaction-based activation |
 | `island-delegation.js` | ~1.7 KB gzip per-island event-delegated resumable loader |

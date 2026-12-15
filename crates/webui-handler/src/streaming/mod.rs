@@ -7,6 +7,7 @@ mod checkpoint;
 mod error;
 mod inventory;
 mod owned;
+pub(crate) mod preload_hoist;
 mod root;
 mod session;
 mod snapshot;
@@ -56,7 +57,7 @@ pub(super) struct MarkerBuffer {
 }
 
 impl MarkerBuffer {
-    const CAPACITY: usize = 96;
+    const CAPACITY: usize = 160;
 
     pub(super) const fn new() -> Self {
         Self {
@@ -113,10 +114,20 @@ pub(super) fn write_range_marker<W: ResponseWriter + ?Sized>(
     prefix: &str,
     id: u32,
 ) -> Result<()> {
+    write_id_wrapped(writer, prefix, id, "-->")
+}
+
+/// Write `<prefix><id><suffix>` with a single stack-buffered writer call.
+pub(super) fn write_id_wrapped<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    prefix: &str,
+    id: u32,
+    suffix: &str,
+) -> Result<()> {
     let mut buffer = MarkerBuffer::new();
     buffer.push_str(prefix)?;
     buffer.push_usize(usize::try_from(id).map_err(|_| marker_overflow_error())?)?;
-    buffer.push_str("-->")?;
+    buffer.push_str(suffix)?;
     buffer.flush_to(writer)
 }
 
@@ -248,8 +259,8 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
 
     fn stream_flush(&mut self) -> Result<()> {
         if self.opening_active {
-            return Err(HandlerError::Invariant(
-                "streaming flush attempted while a component opening was buffered".to_string(),
+            return Err(streaming_invariant_error(
+                "streaming flush attempted while a component opening was buffered",
             ));
         }
         // A flush at a position already delivered would cost a syscall without
@@ -264,8 +275,8 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
 
     fn stream_begin_component(&mut self) -> Result<()> {
         if self.opening_active {
-            return Err(HandlerError::Invariant(
-                "nested component opening buffers are not valid".to_string(),
+            return Err(streaming_invariant_error(
+                "nested component opening buffers are not valid",
             ));
         }
         self.opening_buf.clear();
@@ -279,8 +290,8 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
 
     fn stream_mark_component_root(&mut self) -> Result<()> {
         if !self.opening_active {
-            return Err(HandlerError::Invariant(
-                "component root marker has no buffered opening".to_string(),
+            return Err(streaming_invariant_error(
+                "component root marker has no buffered opening",
             ));
         }
         if self
@@ -288,8 +299,8 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
             .replace(self.opening_buf.len())
             .is_some()
         {
-            return Err(HandlerError::Invariant(
-                "component opening contains duplicate root markers".to_string(),
+            return Err(streaming_invariant_error(
+                "component opening contains duplicate root markers",
             ));
         }
         Ok(())
@@ -302,15 +313,15 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         deferred: bool,
     ) -> Result<()> {
         if !self.opening_active {
-            return Err(HandlerError::Invariant(
-                "component opening commit has no buffered bytes".to_string(),
+            return Err(streaming_invariant_error(
+                "component opening commit has no buffered bytes",
             ));
         }
         self.opening_active = false;
         let Some(root_offset) = self.opening_root_offset.take() else {
             self.reset_opening_buf();
-            return Err(HandlerError::Invariant(
-                "buffered component opening has no compiler root marker".to_string(),
+            return Err(streaming_invariant_error(
+                "buffered component opening has no compiler root marker",
             ));
         };
         if let Some(id) = span_id {
@@ -352,11 +363,18 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
     }
 }
 
-pub(super) fn streaming_state<'a, 'data>(
-    context: &'a mut WebUIProcessContext<'data, '_, '_>,
-) -> Result<&'a mut StreamingRenderState<'data>> {
+#[cold]
+#[inline(never)]
+fn streaming_invariant_error(reason: &'static str) -> HandlerError {
+    HandlerError::Invariant(reason.to_string())
+}
+
+#[inline]
+pub(super) fn streaming_state<'a, 'data, 'output>(
+    context: &'a mut WebUIProcessContext<'data, '_, 'output>,
+) -> Result<&'a mut StreamingRenderState<'data, 'output>> {
     context.streaming.as_deref_mut().ok_or_else(|| {
-        HandlerError::Invariant("streaming signal processed outside a streaming render".to_string())
+        streaming_invariant_error("streaming signal processed outside a streaming render")
     })
 }
 
@@ -418,11 +436,18 @@ impl WebUIHandler {
                     "body ended while a boundary body was still rendering",
                 ));
             }
-            if let Some(html) = context.body_inject {
-                context.writer.write(html)?;
-            }
-            if let Some(html) = context.state_inject.body_end {
-                context.writer.write(html)?;
+            if !context
+                .streaming
+                .as_ref()
+                .is_some_and(|streaming| streaming.body_inject_emitted)
+            {
+                if let Some(html) = context.body_inject {
+                    context.writer.write(html)?;
+                }
+                if let Some(html) = context.state_inject.body_end {
+                    context.writer.write(html)?;
+                }
+                streaming_state(context)?.body_inject_emitted = true;
             }
             let sequence = streaming_state(context)?.next_record_sequence;
             self.emit_streaming_terminal(sequence, context)?;

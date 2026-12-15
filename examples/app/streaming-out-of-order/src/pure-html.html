@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WebUI Zero-JS Out-of-Order Streaming</title>
+
+  <!--
+    Zero-JS Pure-HTML Out-of-Order Streaming:
+    - Chrome/Edge 150+ (`'htmlFor' in HTMLTemplateElement.prototype`): downloads
+      0 bytes of external JavaScript and patches natively in C++ (`PatchMarkerMap`).
+    - Firefox/Safari: immediately fetches the standalone ~1.5 KB brotli
+      `dpu-fallback.js` leaf while the response is still streaming.
+  -->
+  <script>
+    if (!('htmlFor' in HTMLTemplateElement.prototype)) import('./dpu-fallback.js');
+  </script>
+
+  <style>
+    :root {
+      /*{{{tokens.light}}}*/
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        /*{{{tokens.dark}}}*/
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-family-base);
+      background: var(--color-neutral-50);
+      color: var(--color-neutral-950);
+      line-height: var(--line-height-base);
+    }
+
+    .shell {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: var(--spacing-xl);
+      display: flex;
+      flex-direction: column;
+      gap: var(--spacing-l);
+    }
+
+    header h1 {
+      margin: 0 0 6px;
+      font-size: var(--font-size-xxl);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    header p {
+      margin: 0;
+      font-size: var(--font-size-m);
+      color: var(--color-neutral-500);
+    }
+
+    header a {
+      color: var(--color-brand-primary);
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: var(--spacing-m);
+    }
+
+    .card, .skeleton {
+      min-height: 132px;
+      background: var(--color-white);
+      border: 1px solid var(--color-neutral-200);
+      border-radius: var(--border-radius-l);
+      padding: var(--spacing-l);
+      box-shadow: var(--shadow-s);
+    }
+
+    .skeleton {
+      border-style: dashed;
+      border-color: var(--color-neutral-300);
+      color: var(--color-neutral-500);
+      box-shadow: none;
+    }
+
+    .card h2 {
+      margin: 0 0 6px;
+      font-size: var(--font-size-xl);
+    }
+
+    .card p {
+      margin: 0;
+      font-size: var(--font-size-m);
+      color: var(--color-neutral-500);
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <h1>Zero-JS Pure-HTML Out-of-Order Streaming</h1>
+      <p>
+        0 bytes of external JavaScript on Chrome/Edge 150+; automatic 1.5 KB brotli fallback on Firefox/Safari.
+        <a href="/">Back to interactive dashboard</a>
+      </p>
+    </header>
+
+    <section class="grid" data-testid="pure-grid">
+      <div data-slot="0">
+        <boundary name="pure-0">
+          <fallback><div class="skeleton" data-testid="pure-fallback-0">Loading slot 0…</div></fallback>
+          <article class="card" data-testid="pure-card-0"><h2>{{title}}</h2><p>{{detail}}</p></article>
+        </boundary>
+      </div>
+      <div data-slot="1">
+        <boundary name="pure-1">
+          <fallback><div class="skeleton" data-testid="pure-fallback-1">Loading slot 1…</div></fallback>
+          <article class="card" data-testid="pure-card-1"><h2>{{title}}</h2><p>{{detail}}</p></article>
+        </boundary>
+      </div>
+      <div data-slot="2">
+        <boundary name="pure-2">
+          <fallback><div class="skeleton" data-testid="pure-fallback-2">Loading slot 2…</div></fallback>
+          <article class="card" data-testid="pure-card-2"><h2>{{title}}</h2><p>{{detail}}</p></article>
+        </boundary>
+      </div>
+      <div data-slot="3">
+        <boundary name="pure-3">
+          <fallback><div class="skeleton" data-testid="pure-fallback-3">Loading slot 3…</div></fallback>
+          <article class="card" data-testid="pure-card-3"><h2>{{title}}</h2><p>{{detail}}</p></article>
+        </boundary>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

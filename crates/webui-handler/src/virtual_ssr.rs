@@ -244,6 +244,11 @@ impl VirtualSsrState {
     pub(crate) fn take_seeds(&mut self) -> Vec<VirtualSeedV1> {
         std::mem::take(&mut self.seeds)
     }
+
+    #[inline]
+    pub(crate) fn has_seeds(&self) -> bool {
+        !self.seeds.is_empty()
+    }
 }
 
 /// Computed 1D or 2D SSR slice window.
@@ -1471,7 +1476,7 @@ mod tests {
     #[test]
     fn streaming_checkpoint_flushes_light_spacer_css_before_end_marker() {
         use crate::{FlushWriter, Protocol};
-        use webui_protocol::{BoundaryPhase, WebUiFragmentBoundary};
+        use webui_protocol::WebUiFragmentBoundary;
 
         struct FlushSink(String);
         impl ResponseWriter for FlushSink {
@@ -1508,31 +1513,21 @@ mod tests {
                     WebUIFragment::signal("}}}webui:body_start", true),
                     WebUIFragment {
                         fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
-                            WebUiFragmentBoundary {
+                            Box::new(WebUiFragmentBoundary {
                                 declaration_id: 0,
                                 owner_fragment_id: "index.html".to_string(),
                                 name: "feed".to_string(),
                                 key: None,
                                 may_repeat: false,
-                                phase: BoundaryPhase::Start as i32,
-                            },
+                                fallback_fragment_id: String::new(),
+                                deferrable: true,
+                            }),
                         )),
                     },
                     WebUIFragment::raw("<div class=\"list\">"),
                     WebUIFragment::for_loop_with_virtual("item", "items", "for-0", Some(vcfg)),
                     WebUIFragment::raw("</div>"),
-                    WebUIFragment {
-                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
-                            WebUiFragmentBoundary {
-                                declaration_id: 0,
-                                owner_fragment_id: "index.html".to_string(),
-                                name: "feed".to_string(),
-                                key: None,
-                                may_repeat: false,
-                                phase: BoundaryPhase::End as i32,
-                            },
-                        )),
-                    },
+                    WebUIFragment::boundary_end(0),
                     WebUIFragment::signal("}}}webui:body_end", true),
                     WebUIFragment::raw("</body></html>"),
                 ],

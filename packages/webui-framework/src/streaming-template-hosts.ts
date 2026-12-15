@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { fail } from './fail.js';
+import { streamingHooks } from './streaming-hooks.js';
+import { installTemplateDefinitionPreparation } from './template-registry.js';
 import { templateNeedsStaticHost } from './template-roots.js';
 import type { TemplateMeta } from './template-types.js';
 
@@ -8,49 +11,43 @@ let generation = 0;
 let installed = false;
 let pending: Promise<void> | undefined;
 
-/** Share one in-flight module request, without keeping its fulfilled promise. */
-export function loadTemplateHostRuntime(): Promise<void> | undefined {
-  if (installed) return;
-  if (!pending) {
-    const current = generation;
-    pending = import('./streaming-host-runtime.js').then(({ installStreamedTemplateHostRuntime }) => {
-      if (current !== generation) {
-        throw new Error('[WebUI] Template-host activation was abandoned.');
+function needsStaticHost(meta: TemplateMeta | undefined, tag: string): boolean {
+  return !!meta && templateNeedsStaticHost(meta) && !window.__webui?.templateHostExclusions?.has(tag);
+}
+
+/**
+ * Opt-in installer for on-demand dormant custom-element host loading during
+ * streaming hydration.
+ */
+export function streamingStaticHosts(
+  loadHostRuntime: () => Promise<void> | void,
+): () => void {
+  return () => {
+    const load = (): Promise<void> | undefined => {
+      if (installed) return;
+      const current = generation;
+      return (pending ??= Promise.resolve().then(loadHostRuntime).then(() => {
+        if (current !== generation) fail('Template-host activation was abandoned.');
+        installed = true;
+        pending = undefined;
+      }));
+    };
+    installTemplateDefinitionPreparation((templates, names) => {
+      for (const tag of names) {
+        if (needsStaticHost(templates[tag], tag) && !customElements.get(tag)) return load();
       }
-      installStreamedTemplateHostRuntime();
-      installed = true;
-      pending = undefined;
     });
-  }
-  return pending;
-}
-
-/** Join a navigation's existing readiness barrier when it needs dormant hosts. */
-export function prepareTemplateDefinitions(
-  templates: Record<string, TemplateMeta>,
-  names: readonly string[],
-): Promise<void> | undefined {
-  const exclusions = window.__webui?.templateHostExclusions;
-  for (let i = 0; i < names.length; i++) {
-    const tag = names[i];
-    if (
-      templateNeedsStaticHost(templates[tag]) &&
-      !exclusions?.has(tag) &&
-      !customElements.get(tag)
-    ) {
-      return loadTemplateHostRuntime();
-    }
-  }
-}
-
-/** Invalidate uncancellable imports when the stream abandons its activation. */
-export function invalidateTemplateHostRuntime(): void {
-  generation++;
-  pending = undefined;
-}
-
-/** Restore loader state between isolated pipeline tests. */
-export function resetTemplateHostRuntimeForTests(): void {
-  invalidateTemplateHostRuntime();
-  installed = false;
+    streamingHooks.staticHosts = [
+      (tag, onFailure) => {
+        if (!needsStaticHost(window.__webui?.templates?.[tag], tag)) return false;
+        void load()?.catch(onFailure);
+        return true;
+      },
+      (reset?: boolean) => {
+        generation++;
+        pending = undefined;
+        if (reset) installed = false;
+      },
+    ];
+  };
 }

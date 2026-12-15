@@ -28,7 +28,7 @@ use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
     with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
-    Protocol, RenderOptions, SessionOptions, StreamStep, StreamingSession, WebUIHandler,
+    Protocol, RenderOptions, SessionOptions, StreamStatus, StreamingSession, WebUIHandler,
 };
 
 mod render_capacity;
@@ -753,8 +753,10 @@ pub unsafe extern "C" fn webui_protocol_render_component_templates(
 ///
 /// Only strings belong here. Opaque handles have their own release
 /// functions: a document from [`webui_handler_render`] is released
-/// with [`webui_render_free`], and streaming steps and sessions with
-/// [`webui_streaming_step_destroy`] and [`webui_streaming_session_destroy`].
+/// with [`webui_render_free`], and a streaming session with
+/// [`webui_streaming_session_destroy`]. Borrowed pointers in
+/// [`webui_streaming_step_view_t`] and from [`webui_streaming_session_update`]
+/// are owned by the session and must not be freed.
 ///
 /// # Safety
 ///
@@ -816,10 +818,6 @@ pub unsafe extern "C" fn webui_protocol_tokens(
 #[allow(non_camel_case_types)]
 pub type webui_streaming_session_t = c_void;
 
-/// Opaque owned result from one streaming start, resume, or advance call.
-#[allow(non_camel_case_types)]
-pub type webui_streaming_step_t = c_void;
-
 /// C-safe boundary mode value accepted by [`webui_streaming_session_resume`].
 #[allow(non_camel_case_types)]
 pub type webui_boundary_mode_t = u32;
@@ -830,8 +828,7 @@ pub const WEBUI_BOUNDARY_MODE_FINAL: webui_boundary_mode_t = 0;
 /// Retain live roots until terminal so updates may target the boundary.
 pub const WEBUI_BOUNDARY_MODE_UPDATABLE: webui_boundary_mode_t = 1;
 
-/// C-safe boundary key discriminator returned by
-/// [`webui_streaming_step_boundary_key_type`].
+/// C-safe boundary key discriminator returned in [`webui_streaming_step_view_t`].
 #[allow(non_camel_case_types)]
 pub type webui_boundary_key_type_t = u32;
 
@@ -844,14 +841,51 @@ pub const WEBUI_BOUNDARY_KEY_STRING: webui_boundary_key_type_t = 1;
 /// The boundary key is a finite JSON number.
 pub const WEBUI_BOUNDARY_KEY_NUMBER: webui_boundary_key_type_t = 2;
 
-/// Owns one progressive response between host calls.
-struct StreamingSessionContext {
-    session: StreamingSession,
+/// Flat C-compatible view of one streaming session step.
+///
+/// All borrowed pointers (`bytes`, `boundary_owner`, `boundary_name`,
+/// `boundary_key_string`) are NOT NUL-terminated and point directly into the
+/// owning session's reusable buffers; they remain valid until the next call on
+/// the same [`webui_streaming_session_t`] or [`webui_streaming_session_destroy`].
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct webui_streaming_step_view_t {
+    /// Borrowed HTML chunk bytes written by this step, or `NULL` when empty.
+    pub bytes: *const u8,
+    /// Exact byte length of `bytes`.
+    pub bytes_len: usize,
+    /// Borrowed UTF-8 owner template ID when `has_boundary` is true, else `NULL`.
+    pub boundary_owner: *const c_char,
+    /// Exact byte length of `boundary_owner`.
+    pub boundary_owner_len: usize,
+    /// Borrowed UTF-8 authored boundary name when `has_boundary` is true, else `NULL`.
+    pub boundary_name: *const c_char,
+    /// Exact byte length of `boundary_name`.
+    pub boundary_name_len: usize,
+    /// Borrowed UTF-8 string key when `boundary_key_type == WEBUI_BOUNDARY_KEY_STRING`, else `NULL`.
+    pub boundary_key_string: *const c_char,
+    /// Exact byte length of `boundary_key_string`.
+    pub boundary_key_string_len: usize,
+    /// Finite numeric key when `boundary_key_type == WEBUI_BOUNDARY_KEY_NUMBER`, else `0.0`.
+    pub boundary_key_number: f64,
+    /// Response-local occurrence ID passed to `resume`, `resume_current`, and `update`.
+    pub boundary_instance_id: u32,
+    /// Build-local declaration ID.
+    pub boundary_declaration_id: u32,
+    /// Key discriminator (`WEBUI_BOUNDARY_KEY_*`).
+    pub boundary_key_type: webui_boundary_key_type_t,
+    /// True once the document tail and terminal record have been emitted.
+    pub done: bool,
+    /// True when this step stopped at a pending `<boundary>` occurrence.
+    pub has_boundary: bool,
+    /// True when the pending boundary may be deferred out of order via `advance`.
+    pub boundary_deferrable: bool,
 }
 
-/// Owns one result and every pointer borrowed from it.
-struct StreamingStepContext {
-    step: StreamStep,
+/// Owns one progressive response and its most recent boundary descriptor between host calls.
+struct StreamingSessionContext {
+    session: StreamingSession,
+    last_boundary: Option<BoundaryDescriptor>,
 }
 
 /// Open a host-driven progressive response for a streaming entry.
@@ -917,8 +951,10 @@ pub unsafe extern "C" fn webui_streaming_session_create(
             Arc::clone(&protocol_context.protocol),
             options,
         ) {
-            Ok(session) => Box::into_raw(Box::new(StreamingSessionContext { session }))
-                as *mut webui_streaming_session_t,
+            Ok(session) => Box::into_raw(Box::new(StreamingSessionContext {
+                session,
+                last_boundary: None,
+            })) as *mut webui_streaming_session_t,
             Err(error) => {
                 set_last_error(error.to_string());
                 std::ptr::null_mut()
@@ -962,621 +998,361 @@ pub unsafe extern "C" fn webui_streaming_session_destroy(
 
 /// Render until the first runtime boundary occurrence or terminal completion.
 ///
-/// The returned owned step must be released with
-/// [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
-/// available through [`webui_last_error`].
+/// On success, populates `out_step` with borrowed pointers valid until the next
+/// call on `session_ptr` or [`webui_streaming_session_destroy`] and returns
+/// `true`. Returns `false` on error with details in [`webui_last_error`].
 ///
 /// # Safety
 ///
 /// * `session_ptr` must be a live session handle with no concurrent operation.
 /// * `state_json` must be non-null, null-terminated UTF-8 and remain readable
 ///   for this call.
+/// * `out_step` must be non-null and writable.
 #[no_mangle]
 pub unsafe extern "C" fn webui_streaming_session_start(
     session_ptr: *mut webui_streaming_session_t,
     state_json: *const c_char,
-) -> *mut webui_streaming_step_t {
+    out_step: *mut webui_streaming_step_view_t,
+) -> bool {
     clear_last_error();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if session_ptr.is_null() || state_json.is_null() {
-            set_last_error("session_ptr and state_json must not be null");
-            return std::ptr::null_mut();
+        if session_ptr.is_null() || state_json.is_null() || out_step.is_null() {
+            set_last_error("session_ptr, state_json, and out_step must not be null");
+            return false;
         }
         // SAFETY: The caller guarantees exclusive access to a live session.
         let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
         // SAFETY: The caller guarantees the string is readable and terminated.
         let Some(state) = (unsafe { streaming_json_arg(state_json, "state_json") }) else {
-            return std::ptr::null_mut();
+            return false;
         };
-        match context.session.start(state) {
-            Ok(step) => owned_streaming_step(step),
+        match context.session.start_in_place(state) {
+            Ok(status) => {
+                // SAFETY: The caller guarantees `out_step` is writable.
+                unsafe { populate_step_view(context, status, out_step) }
+            }
             Err(error) => {
                 set_last_error(error.to_string());
-                std::ptr::null_mut()
+                false
             }
         }
     })) {
-        Ok(step) => step,
+        Ok(ok) => ok,
         Err(_) => {
             set_last_error("panic in webui_streaming_session_start");
-            std::ptr::null_mut()
+            false
         }
     }
 }
 
-/// Commit the pending occurrence through its checkpoint and stop.
+/// Commit the pending or deferred occurrence through its checkpoint and stop.
 ///
 /// `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
-/// [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. The returned owned step must be released
-/// with [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
-/// available through [`webui_last_error`].
+/// [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. On success, populates `out_step` with
+/// borrowed pointers valid until the next call on `session_ptr` or
+/// [`webui_streaming_session_destroy`] and returns `true`.
 ///
 /// # Safety
 ///
 /// * `session_ptr` must be a live session handle with no concurrent operation.
 /// * `state_json` must be non-null, null-terminated UTF-8 and remain readable
 ///   for this call.
+/// * `out_step` must be non-null and writable.
 #[no_mangle]
 pub unsafe extern "C" fn webui_streaming_session_resume(
     session_ptr: *mut webui_streaming_session_t,
     instance_id: u32,
     state_json: *const c_char,
     mode: webui_boundary_mode_t,
-) -> *mut webui_streaming_step_t {
+    out_step: *mut webui_streaming_step_view_t,
+) -> bool {
     clear_last_error();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if session_ptr.is_null() || state_json.is_null() {
-            set_last_error("session_ptr and state_json must not be null");
-            return std::ptr::null_mut();
+        if session_ptr.is_null() || state_json.is_null() || out_step.is_null() {
+            set_last_error("session_ptr, state_json, and out_step must not be null");
+            return false;
         }
         let Some(mode) = streaming_boundary_mode(mode) else {
-            return std::ptr::null_mut();
+            return false;
         };
         // SAFETY: The caller guarantees exclusive access to a live session.
         let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
         // SAFETY: The caller guarantees the string is readable and terminated.
         let Some(state) = (unsafe { streaming_json_arg(state_json, "state_json") }) else {
-            return std::ptr::null_mut();
+            return false;
         };
-        match context
-            .session
-            .resume(BoundaryInstanceId::from_raw(instance_id), state, mode)
-        {
-            Ok(step) => owned_streaming_step(step),
+        match context.session.resume_in_place(
+            BoundaryInstanceId::from_raw(instance_id),
+            state,
+            mode,
+        ) {
+            Ok(status) => {
+                // SAFETY: The caller guarantees `out_step` is writable.
+                unsafe { populate_step_view(context, status, out_step) }
+            }
             Err(error) => {
                 set_last_error(error.to_string());
-                std::ptr::null_mut()
+                false
             }
         }
     })) {
-        Ok(step) => step,
+        Ok(ok) => ok,
         Err(_) => {
             set_last_error("panic in webui_streaming_session_resume");
-            std::ptr::null_mut()
+            false
         }
     }
 }
 
-/// Advance through parent bytes to the next occurrence or terminal completion.
+/// Commit the pending or deferred occurrence against the session's retained state.
 ///
-/// This call is valid only after [`webui_streaming_session_resume`] commits the
-/// pending occurrence. The returned owned step follows the same ownership rules
-/// as start and resume and must be released with [`webui_streaming_step_destroy`].
-/// A `NULL` return indicates an error available through [`webui_last_error`].
+/// `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
+/// [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. On success, populates `out_step` with
+/// borrowed pointers valid until the next call on `session_ptr` or
+/// [`webui_streaming_session_destroy`] and returns `true`.
 ///
 /// # Safety
 ///
-/// `session_ptr` must be a live session handle with no concurrent operation.
+/// * `session_ptr` must be a live session handle with no concurrent operation.
+/// * `out_step` must be non-null and writable.
 #[no_mangle]
-pub unsafe extern "C" fn webui_streaming_session_advance(
+pub unsafe extern "C" fn webui_streaming_session_resume_current(
     session_ptr: *mut webui_streaming_session_t,
-) -> *mut webui_streaming_step_t {
+    instance_id: u32,
+    mode: webui_boundary_mode_t,
+    out_step: *mut webui_streaming_step_view_t,
+) -> bool {
     clear_last_error();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if session_ptr.is_null() {
-            set_last_error("session_ptr must not be null");
-            return std::ptr::null_mut();
+        if session_ptr.is_null() || out_step.is_null() {
+            set_last_error("session_ptr and out_step must not be null");
+            return false;
         }
+        let Some(mode) = streaming_boundary_mode(mode) else {
+            return false;
+        };
         // SAFETY: The caller guarantees exclusive access to a live session.
         let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
-        match context.session.advance() {
-            Ok(step) => owned_streaming_step(step),
+        match context
+            .session
+            .resume_current_in_place(BoundaryInstanceId::from_raw(instance_id), mode)
+        {
+            Ok(status) => {
+                // SAFETY: The caller guarantees `out_step` is writable.
+                unsafe { populate_step_view(context, status, out_step) }
+            }
             Err(error) => {
                 set_last_error(error.to_string());
-                std::ptr::null_mut()
+                false
             }
         }
     })) {
-        Ok(step) => step,
+        Ok(ok) => ok,
+        Err(_) => {
+            set_last_error("panic in webui_streaming_session_resume_current");
+            false
+        }
+    }
+}
+
+/// Return the number of deferred boundary occurrences still awaiting resume.
+///
+/// Returns `0` and sets [`webui_last_error`] when `session_ptr` is `NULL`.
+///
+/// # Safety
+///
+/// `session_ptr` must be a live session handle with no concurrent mutation.
+#[no_mangle]
+pub unsafe extern "C" fn webui_streaming_session_deferred_count(
+    session_ptr: *const webui_streaming_session_t,
+) -> usize {
+    clear_last_error();
+    match std::panic::catch_unwind(|| {
+        if session_ptr.is_null() {
+            set_last_error("session_ptr must not be null");
+            return 0;
+        }
+        // SAFETY: The caller guarantees a live session handle.
+        let context = unsafe { &*(session_ptr as *const StreamingSessionContext) };
+        context.session.deferred_count()
+    }) {
+        Ok(count) => count,
+        Err(_) => {
+            set_last_error("panic in webui_streaming_session_deferred_count");
+            0
+        }
+    }
+}
+
+/// Advance past a committed boundary, defer a pending boundary out of order,
+/// or emit the terminal record once all deferred boundaries have resumed.
+///
+/// On success, populates `out_step` with borrowed pointers valid until the next
+/// call on `session_ptr` or [`webui_streaming_session_destroy`] and returns
+/// `true`.
+///
+/// # Safety
+///
+/// * `session_ptr` must be a live session handle with no concurrent operation.
+/// * `out_step` must be non-null and writable.
+#[no_mangle]
+pub unsafe extern "C" fn webui_streaming_session_advance(
+    session_ptr: *mut webui_streaming_session_t,
+    out_step: *mut webui_streaming_step_view_t,
+) -> bool {
+    clear_last_error();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if session_ptr.is_null() || out_step.is_null() {
+            set_last_error("session_ptr and out_step must not be null");
+            return false;
+        }
+        // SAFETY: The caller guarantees exclusive access to a live session.
+        let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
+        match context.session.advance_in_place() {
+            Ok(status) => {
+                // SAFETY: The caller guarantees `out_step` is writable.
+                unsafe { populate_step_view(context, status, out_step) }
+            }
+            Err(error) => {
+                set_last_error(error.to_string());
+                false
+            }
+        }
+    })) {
+        Ok(ok) => ok,
         Err(_) => {
             set_last_error("panic in webui_streaming_session_advance");
-            std::ptr::null_mut()
+            false
         }
     }
 }
 
 /// Emit a projected state patch for a committed updatable occurrence.
 ///
-/// Returns allocated bytes that must be freed with [`webui_free`]. On success,
-/// `out_len` receives the authoritative byte length excluding the allocation's
-/// trailing NUL. On failure, `NULL` is returned and `out_len` is untouched.
-/// Call [`webui_last_error`] for details.
+/// On success, writes borrowed patch bytes and their exact length into
+/// `out_bytes` and `out_len` (valid until the next call on `session_ptr` or
+/// [`webui_streaming_session_destroy`]) and returns `true`. The caller must
+/// NOT pass `*out_bytes` to [`webui_free`]. On failure, returns `false` and
+/// leaves `out_bytes`/`out_len` untouched; call [`webui_last_error`] for details.
 ///
 /// # Safety
 ///
 /// * `session_ptr` must be a live session handle with no concurrent operation.
 /// * `patch_json` must be non-null, null-terminated UTF-8 and remain readable
 ///   for this call.
-/// * `out_len` must be non-null and writable.
+/// * `out_bytes` and `out_len` must be non-null and writable.
 #[no_mangle]
 pub unsafe extern "C" fn webui_streaming_session_update(
     session_ptr: *mut webui_streaming_session_t,
     instance_id: u32,
     patch_json: *const c_char,
+    out_bytes: *mut *const u8,
     out_len: *mut usize,
-) -> *mut c_char {
+) -> bool {
     clear_last_error();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if session_ptr.is_null() || patch_json.is_null() || out_len.is_null() {
-            set_last_error("session_ptr, patch_json, and out_len must not be null");
-            return std::ptr::null_mut();
+        if session_ptr.is_null() || patch_json.is_null() || out_bytes.is_null() || out_len.is_null()
+        {
+            set_last_error("session_ptr, patch_json, out_bytes, and out_len must not be null");
+            return false;
         }
         // SAFETY: The caller guarantees exclusive access to the live session.
         let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
         // SAFETY: The caller guarantees the string is readable and terminated.
         let Some(patch) = (unsafe { streaming_json_arg(patch_json, "patch_json") }) else {
-            return std::ptr::null_mut();
+            return false;
         };
-        let bytes = match context
+        if let Err(error) = context
             .session
-            .update(BoundaryInstanceId::from_raw(instance_id), &patch)
+            .update_in_place(BoundaryInstanceId::from_raw(instance_id), &patch)
         {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                set_last_error(error.to_string());
-                return std::ptr::null_mut();
-            }
-        };
-        let length = bytes.len();
-        match CString::new(bytes) {
-            Ok(chunk) => {
-                // SAFETY: The caller guarantees `out_len` is writable.
-                unsafe { *out_len = length };
-                chunk.into_raw()
-            }
-            Err(error) => {
-                set_last_error(format!(
-                    "streaming update contains an interior NUL byte: {error}"
-                ));
-                std::ptr::null_mut()
-            }
+            set_last_error(error.to_string());
+            return false;
         }
+        let bytes = context.session.last_bytes();
+        // SAFETY: The caller guarantees `out_bytes` and `out_len` are writable.
+        unsafe {
+            *out_bytes = if bytes.is_empty() {
+                std::ptr::null()
+            } else {
+                bytes.as_ptr()
+            };
+            *out_len = bytes.len();
+        }
+        true
     })) {
-        Ok(bytes) => bytes,
+        Ok(ok) => ok,
         Err(_) => {
             set_last_error("panic in webui_streaming_session_update");
-            std::ptr::null_mut()
+            false
         }
     }
 }
 
-/// Release an owned streaming step.
-///
-/// Destroying a step invalidates its byte pointer and all descriptor string
-/// pointers previously returned by step accessors.
+/// Populate `out_step` from the session's in-place byte buffer and `status`.
 ///
 /// # Safety
 ///
-/// `step_ptr` must be a pointer returned by
-/// [`webui_streaming_session_start`], [`webui_streaming_session_resume`], or
-/// [`webui_streaming_session_advance`], or `NULL` for a no-op. A non-null
-/// pointer must not be used after this call.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_destroy(step_ptr: *mut webui_streaming_step_t) {
-    clear_last_error();
-    if step_ptr.is_null() {
-        return;
-    }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: The caller guarantees this is one live owned step.
-        drop(unsafe { Box::from_raw(step_ptr as *mut StreamingStepContext) });
-    }));
-    if result.is_err() {
-        set_last_error("panic in webui_streaming_step_destroy");
-    }
-}
-
-/// Borrow the bytes produced by this step and write their length to `out_len`.
-///
-/// The returned pointer is borrowed from `step_ptr`, is not NUL-terminated,
-/// and remains valid only until [`webui_streaming_step_destroy`]. It may be
-/// read for exactly `out_len` bytes. Returns `NULL` on error.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_len` must be non-null and writable.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_bytes(
-    step_ptr: *const webui_streaming_step_t,
-    out_len: *mut usize,
-) -> *const u8 {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() || out_len.is_null() {
-            set_last_error("step_ptr and out_len must not be null");
-            return std::ptr::null();
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
-        // SAFETY: The caller guarantees `out_len` is writable.
-        unsafe { *out_len = context.step.bytes.len() };
-        context.step.bytes.as_ptr()
-    }) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_bytes");
+/// `out_step` must be non-null and writable.
+unsafe fn populate_step_view(
+    context: &mut StreamingSessionContext,
+    status: StreamStatus,
+    out_step: *mut webui_streaming_step_view_t,
+) -> bool {
+    context.last_boundary = status.boundary;
+    let bytes = context.session.last_bytes();
+    let mut view = webui_streaming_step_view_t {
+        bytes: if bytes.is_empty() {
             std::ptr::null()
+        } else {
+            bytes.as_ptr()
+        },
+        bytes_len: bytes.len(),
+        boundary_owner: std::ptr::null(),
+        boundary_owner_len: 0,
+        boundary_name: std::ptr::null(),
+        boundary_name_len: 0,
+        boundary_key_string: std::ptr::null(),
+        boundary_key_string_len: 0,
+        boundary_key_number: 0.0,
+        boundary_instance_id: 0,
+        boundary_declaration_id: 0,
+        boundary_key_type: WEBUI_BOUNDARY_KEY_NONE,
+        done: status.done,
+        has_boundary: false,
+        boundary_deferrable: false,
+    };
+    if let Some(boundary) = context.last_boundary.as_ref() {
+        view.has_boundary = true;
+        view.boundary_instance_id = boundary.instance_id.raw();
+        view.boundary_declaration_id = boundary.declaration_id;
+        view.boundary_deferrable = boundary.deferrable;
+        view.boundary_owner = boundary.owner.as_ptr().cast();
+        view.boundary_owner_len = boundary.owner.len();
+        view.boundary_name = boundary.name.as_ptr().cast();
+        view.boundary_name_len = boundary.name.len();
+        match boundary.key.as_ref() {
+            None => {
+                view.boundary_key_type = WEBUI_BOUNDARY_KEY_NONE;
+            }
+            Some(BoundaryKey::String(s)) => {
+                view.boundary_key_type = WEBUI_BOUNDARY_KEY_STRING;
+                view.boundary_key_string = s.as_ptr().cast();
+                view.boundary_key_string_len = s.len();
+            }
+            Some(BoundaryKey::Number(n)) => {
+                let Some(num) = n.as_f64() else {
+                    set_last_error("pending boundary key cannot be represented as a finite number");
+                    return false;
+                };
+                view.boundary_key_type = WEBUI_BOUNDARY_KEY_NUMBER;
+                view.boundary_key_number = num;
+            }
         }
     }
-}
-
-/// Observe whether this step emitted the terminal record.
-///
-/// A valid non-terminal step returns `false` with no last error. A null handle
-/// returns `false` and sets [`webui_last_error`].
-///
-/// # Safety
-///
-/// `step_ptr` must be a live step handle with no concurrent destroy.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_done(
-    step_ptr: *const webui_streaming_step_t,
-) -> bool {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() {
-            set_last_error("step_ptr is null");
-            return false;
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        unsafe { (*(step_ptr as *const StreamingStepContext)).step.done }
-    }) {
-        Ok(done) => done,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_done");
-            false
-        }
-    }
-}
-
-/// Observe whether this step carries a pending boundary descriptor.
-///
-/// A valid boundary-free step returns `false` with no last error. A null handle
-/// returns `false` and sets [`webui_last_error`].
-///
-/// # Safety
-///
-/// `step_ptr` must be a live step handle with no concurrent destroy.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_has_boundary(
-    step_ptr: *const webui_streaming_step_t,
-) -> bool {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() {
-            set_last_error("step_ptr is null");
-            return false;
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        unsafe {
-            (*(step_ptr as *const StreamingStepContext))
-                .step
-                .boundary
-                .is_some()
-        }
-    }) {
-        Ok(has_boundary) => has_boundary,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_has_boundary");
-            false
-        }
-    }
-}
-
-/// Read the pending boundary's response-local instance ID.
-///
-/// Returns `false` and leaves `out_instance_id` untouched when the step has no
-/// boundary or an argument is invalid.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_instance_id` must be non-null and writable.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_boundary_instance_id(
-    step_ptr: *const webui_streaming_step_t,
-    out_instance_id: *mut u32,
-) -> bool {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() || out_instance_id.is_null() {
-            set_last_error("step_ptr and out_instance_id must not be null");
-            return false;
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
-        let Some(boundary) = streaming_step_boundary(context) else {
-            return false;
-        };
-        // SAFETY: The caller guarantees `out_instance_id` is writable.
-        unsafe { *out_instance_id = boundary.instance_id.raw() };
-        true
-    }) {
-        Ok(ok) => ok,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_boundary_instance_id");
-            false
-        }
-    }
-}
-
-/// Read the pending boundary's stable compiler declaration ID.
-///
-/// Returns `false` and leaves `out_declaration_id` untouched when the step has
-/// no boundary or an argument is invalid.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_declaration_id` must be non-null and writable.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_boundary_declaration_id(
-    step_ptr: *const webui_streaming_step_t,
-    out_declaration_id: *mut u32,
-) -> bool {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() || out_declaration_id.is_null() {
-            set_last_error("step_ptr and out_declaration_id must not be null");
-            return false;
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
-        let Some(boundary) = streaming_step_boundary(context) else {
-            return false;
-        };
-        // SAFETY: The caller guarantees `out_declaration_id` is writable.
-        unsafe { *out_declaration_id = boundary.declaration_id };
-        true
-    }) {
-        Ok(ok) => ok,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_boundary_declaration_id");
-            false
-        }
-    }
-}
-
-/// Borrow the pending boundary owner's UTF-8 bytes.
-///
-/// The returned string pointer is not NUL-terminated. It is borrowed from the
-/// step and remains valid only until [`webui_streaming_step_destroy`]. Read it
-/// for exactly the byte length written to `out_len`. Returns `NULL` on error.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_len` must be non-null and writable.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_boundary_owner(
-    step_ptr: *const webui_streaming_step_t,
-    out_len: *mut usize,
-) -> *const c_char {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() || out_len.is_null() {
-            set_last_error("step_ptr and out_len must not be null");
-            return std::ptr::null();
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
-        let Some(boundary) = streaming_step_boundary(context) else {
-            return std::ptr::null();
-        };
-        // SAFETY: The caller guarantees `out_len` is writable.
-        unsafe { *out_len = boundary.owner.len() };
-        boundary.owner.as_ptr().cast()
-    }) {
-        Ok(owner) => owner,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_boundary_owner");
-            std::ptr::null()
-        }
-    }
-}
-
-/// Borrow the pending boundary name's UTF-8 bytes.
-///
-/// The returned string pointer is not NUL-terminated. It is borrowed from the
-/// step and remains valid only until [`webui_streaming_step_destroy`]. Read it
-/// for exactly the byte length written to `out_len`. Returns `NULL` on error.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_len` must be non-null and writable.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_boundary_name(
-    step_ptr: *const webui_streaming_step_t,
-    out_len: *mut usize,
-) -> *const c_char {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() || out_len.is_null() {
-            set_last_error("step_ptr and out_len must not be null");
-            return std::ptr::null();
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
-        let Some(boundary) = streaming_step_boundary(context) else {
-            return std::ptr::null();
-        };
-        // SAFETY: The caller guarantees `out_len` is writable.
-        unsafe { *out_len = boundary.name.len() };
-        boundary.name.as_ptr().cast()
-    }) {
-        Ok(name) => name,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_boundary_name");
-            std::ptr::null()
-        }
-    }
-}
-
-/// Read the pending boundary key discriminator.
-///
-/// On success, writes exactly one of [`WEBUI_BOUNDARY_KEY_NONE`],
-/// [`WEBUI_BOUNDARY_KEY_STRING`], or [`WEBUI_BOUNDARY_KEY_NUMBER`]. Returns
-/// `false` and leaves `out_key_type` untouched on error.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_key_type` must be non-null and writable.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_boundary_key_type(
-    step_ptr: *const webui_streaming_step_t,
-    out_key_type: *mut webui_boundary_key_type_t,
-) -> bool {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() || out_key_type.is_null() {
-            set_last_error("step_ptr and out_key_type must not be null");
-            return false;
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
-        let Some(boundary) = streaming_step_boundary(context) else {
-            return false;
-        };
-        let key_type = match boundary.key {
-            None => WEBUI_BOUNDARY_KEY_NONE,
-            Some(BoundaryKey::String(_)) => WEBUI_BOUNDARY_KEY_STRING,
-            Some(BoundaryKey::Number(_)) => WEBUI_BOUNDARY_KEY_NUMBER,
-        };
-        // SAFETY: The caller guarantees `out_key_type` is writable.
-        unsafe { *out_key_type = key_type };
-        true
-    }) {
-        Ok(ok) => ok,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_boundary_key_type");
-            false
-        }
-    }
-}
-
-/// Borrow the pending boundary's string key as UTF-8 bytes.
-///
-/// The returned string pointer is not NUL-terminated. It is borrowed from the
-/// step and remains valid only until [`webui_streaming_step_destroy`]. Read it
-/// for exactly the byte length written to `out_len`. A non-string key returns
-/// `NULL`, leaves `out_len` untouched, and sets [`webui_last_error`].
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_len` must be non-null and writable.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_boundary_key_string(
-    step_ptr: *const webui_streaming_step_t,
-    out_len: *mut usize,
-) -> *const c_char {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() || out_len.is_null() {
-            set_last_error("step_ptr and out_len must not be null");
-            return std::ptr::null();
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
-        let Some(boundary) = streaming_step_boundary(context) else {
-            return std::ptr::null();
-        };
-        let Some(BoundaryKey::String(value)) = boundary.key.as_ref() else {
-            set_last_error("pending boundary key is not a string");
-            return std::ptr::null();
-        };
-        // SAFETY: The caller guarantees `out_len` is writable.
-        unsafe { *out_len = value.len() };
-        value.as_ptr().cast()
-    }) {
-        Ok(value) => value,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_boundary_key_string");
-            std::ptr::null()
-        }
-    }
-}
-
-/// Read the pending boundary's numeric key.
-///
-/// Returns `false`, leaves `out_value` untouched, and sets
-/// [`webui_last_error`] when the key is absent or is a string.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_value` must be non-null and writable.
-#[no_mangle]
-pub unsafe extern "C" fn webui_streaming_step_boundary_key_number(
-    step_ptr: *const webui_streaming_step_t,
-    out_value: *mut f64,
-) -> bool {
-    clear_last_error();
-    match std::panic::catch_unwind(|| {
-        if step_ptr.is_null() || out_value.is_null() {
-            set_last_error("step_ptr and out_value must not be null");
-            return false;
-        }
-        // SAFETY: The caller guarantees a live step handle.
-        let context = unsafe { &*(step_ptr as *const StreamingStepContext) };
-        let Some(boundary) = streaming_step_boundary(context) else {
-            return false;
-        };
-        let Some(BoundaryKey::Number(value)) = boundary.key.as_ref() else {
-            set_last_error("pending boundary key is not a number");
-            return false;
-        };
-        let Some(value) = value.as_f64() else {
-            set_last_error("pending boundary key cannot be represented as a finite number");
-            return false;
-        };
-        // SAFETY: The caller guarantees `out_value` is writable.
-        unsafe { *out_value = value };
-        true
-    }) {
-        Ok(ok) => ok,
-        Err(_) => {
-            set_last_error("panic in webui_streaming_step_boundary_key_number");
-            false
-        }
-    }
-}
-
-fn owned_streaming_step(step: StreamStep) -> *mut webui_streaming_step_t {
-    Box::into_raw(Box::new(StreamingStepContext { step })) as *mut webui_streaming_step_t
-}
-
-fn streaming_step_boundary(context: &StreamingStepContext) -> Option<&BoundaryDescriptor> {
-    match context.step.boundary.as_ref() {
-        Some(boundary) => Some(boundary),
-        None => {
-            set_last_error("streaming step has no pending boundary");
-            None
-        }
-    }
+    // SAFETY: The caller guarantees `out_step` is non-null and writable.
+    unsafe { *out_step = view };
+    true
 }
 
 fn streaming_boundary_mode(mode: webui_boundary_mode_t) -> Option<BoundaryMode> {

@@ -61,9 +61,8 @@ use crate::plugin::{
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use webui_protocol::{
-    web_ui_fragment, web_ui_fragment::Fragment, BoundaryPhase, ConditionExpr, FragmentList,
-    WebUIFragment, WebUIFragmentAttribute, WebUIFragmentRecords, WebUiFragmentBoundary,
-    WebUiFragmentRoute,
+    web_ui_fragment, web_ui_fragment::Fragment, ConditionExpr, FragmentList, WebUIFragment,
+    WebUIFragmentAttribute, WebUIFragmentRecords, WebUiFragmentBoundary, WebUiFragmentRoute,
 };
 
 struct TagAttributesResult {
@@ -190,7 +189,9 @@ fn foster_context_of(name: &str) -> FosterContext {
 #[inline]
 fn boundary_parent_scope(name: &str) -> Option<&'static str> {
     match name.len() {
+        3 if name.eq_ignore_ascii_case("svg") => Some("<svg> foreign content"),
         3 if name.eq_ignore_ascii_case("xmp") => Some("<xmp> raw-text content"),
+        4 if name.eq_ignore_ascii_case("math") => Some("<math> foreign content"),
         5 if name.eq_ignore_ascii_case("title") => Some("<title> text content"),
         6 if name.eq_ignore_ascii_case("iframe") => Some("<iframe> raw-text content"),
         6 if name.eq_ignore_ascii_case("script") => Some("<script> raw-text content"),
@@ -701,6 +702,25 @@ struct PendingBoundary {
     declaration_id: u32,
 }
 
+struct ActiveBoundaryParse {
+    declaration_id: u32,
+    start_fragment_index: usize,
+    body_depth: usize,
+    has_fallback: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ExplicitDeferReason {
+    DeferAttr,
+    Fallback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonDeferrableScope {
+    ShadowRoot,
+    ComponentSpan,
+}
+
 struct BoundaryGraphEdge {
     target: String,
 }
@@ -789,6 +809,10 @@ enum ParseOp<'a> {
     CompleteBoundary {
         boundary: PendingBoundary,
     },
+    CompleteBoundaryFallback {
+        parent: ParseContext,
+        fragment_id: String,
+    },
     /// Restore [`HtmlParser::foster_context_depth`] to the saved value when
     /// leaving an element that changed it.
     ///
@@ -798,6 +822,9 @@ enum ParseOp<'a> {
     /// Restore the enclosing component/raw/inert context after its child range
     /// has been parsed.
     RestoreBoundaryParentScope(Option<&'static str>),
+    /// Restore [`HtmlParser::shadow_template_depth`] after leaving a
+    /// declarative `<template shadowrootmode="...">`.
+    RestoreShadowTemplateDepth(usize),
     RestoreStyleSourceScope,
     /// Restore [`HtmlParser::in_interactive_select`] after leaving a `<select>`
     /// or inert `<template>` that changed it.
@@ -903,6 +930,24 @@ pub struct HtmlParser {
     /// `true` while parsing is inside an open `<boundary>`, used to
     /// reject a nested boundary.
     in_boundary: bool,
+
+    /// Active `<boundary>` parse metadata for direct-child `<fallback>` validation.
+    active_boundary: Option<ActiveBoundaryParse>,
+
+    /// `true` while parsing inside a `<boundary>`'s `<fallback>` body.
+    in_fallback: bool,
+
+    /// Nesting depth inside declarative `<template shadowrootmode="...">`.
+    shadow_template_depth: usize,
+
+    /// Boundary declarations authored directly inside `<template shadowrootmode>`.
+    shadow_authored_boundaries: HashSet<u32>,
+
+    /// Fragment records directly entered while inside `<template shadowrootmode>`.
+    shadow_entered_records: HashSet<String>,
+
+    /// Boundary declarations whose authoring explicitly requires out-of-order deferral.
+    explicit_defer_boundaries: HashMap<u32, ExplicitDeferReason>,
 
     /// Number of boundary scopes surrounding the current reusable-template
     /// callsite. Kept separate from lexical `in_boundary` so component syntax
@@ -2026,6 +2071,12 @@ impl HtmlParser {
             lazy_ordinal: 0,
             boundary_names_by_owner: HashMap::new(),
             in_boundary: false,
+            active_boundary: None,
+            in_fallback: false,
+            shadow_template_depth: 0,
+            shadow_authored_boundaries: HashSet::new(),
+            shadow_entered_records: HashSet::new(),
+            explicit_defer_boundaries: HashMap::new(),
             boundary_ancestor_depth: 0,
             body_depth: 0,
             for_depth: 0,
@@ -2353,6 +2404,12 @@ impl HtmlParser {
                     {
                         Some(r.content_fragment_id.as_str())
                     }
+                    Some(web_ui_fragment::Fragment::Boundary(b)) => {
+                        self.shadow_authored_boundaries.remove(&b.declaration_id);
+                        self.explicit_defer_boundaries.remove(&b.declaration_id);
+                        (!b.fallback_fragment_id.is_empty())
+                            .then_some(b.fallback_fragment_id.as_str())
+                    }
                     _ => None,
                 };
                 if let Some(sub) = child_id {
@@ -2458,19 +2515,17 @@ impl HtmlParser {
                 }
                 for fragment in &mut list.fragments {
                     if let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_mut() {
-                        if boundary.phase() == BoundaryPhase::Start {
-                            boundary.may_repeat = true;
-                            if boundary.key.is_none()
-                                && unkeyed_repeat
-                                    .as_ref()
-                                    .is_none_or(|(id, _, _)| boundary.declaration_id < *id)
-                            {
-                                unkeyed_repeat = Some((
-                                    boundary.declaration_id,
-                                    boundary.owner_fragment_id.clone(),
-                                    boundary.name.clone(),
-                                ));
-                            }
+                        boundary.may_repeat = true;
+                        if boundary.key.is_none()
+                            && unkeyed_repeat
+                                .as_ref()
+                                .is_none_or(|(id, _, _)| boundary.declaration_id < *id)
+                        {
+                            unkeyed_repeat = Some((
+                                boundary.declaration_id,
+                                boundary.owner_fragment_id.clone(),
+                                boundary.name.clone(),
+                            ));
                         }
                     }
                 }
@@ -2482,8 +2537,130 @@ impl HtmlParser {
             if let Some((owner, name)) = self.find_transitively_nested_boundary() {
                 return Err(Self::transitively_nested_boundary_error(&owner, &name));
             }
+            self.finalize_boundary_deferrability(&outgoing)?;
         }
         self.finalize_component_span_signals();
+        Ok(())
+    }
+
+    fn propagate_record_scope<'a>(
+        seeds: HashSet<&'a str>,
+        outgoing: &'a HashMap<String, Vec<BoundaryGraphEdge>>,
+        mounts: &HashMap<&'a str, Vec<&'a str>>,
+    ) -> HashSet<&'a str> {
+        let mut enclosed = seeds;
+        let mut pending: Vec<&'a str> = enclosed.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            if let Some(edges) = outgoing.get(id) {
+                for edge in edges {
+                    let target = edge.target.as_str();
+                    if enclosed.insert(target) {
+                        pending.push(target);
+                    }
+                }
+            }
+            if let Some(mounted) = mounts.get(id) {
+                for &target in mounted {
+                    if enclosed.insert(target) {
+                        pending.push(target);
+                    }
+                }
+            }
+        }
+        enclosed
+    }
+
+    fn finalize_boundary_deferrability(
+        &mut self,
+        outgoing: &HashMap<String, Vec<BoundaryGraphEdge>>,
+    ) -> Result<()> {
+        let (shadow_records, component_records): (HashSet<String>, HashSet<String>) = {
+            let mut shadow_seeds: HashSet<&str> = self
+                .component_dom_analyses
+                .iter()
+                .filter(|(_, analysis)| analysis.uses_shadow_dom)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            shadow_seeds.extend(self.shadow_entered_records.iter().map(String::as_str));
+            let component_seeds: HashSet<&str> = self
+                .component_dom_analyses
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let mounts = self.route_mount_targets();
+            let shadow = Self::propagate_record_scope(shadow_seeds, outgoing, &mounts);
+            let component = Self::propagate_record_scope(component_seeds, outgoing, &mounts);
+            // Only collect IDs actually present in `fragment_records` with boundaries.
+            let shadow_owned = shadow
+                .into_iter()
+                .filter(|id| {
+                    self.fragment_records
+                        .get(*id)
+                        .is_some_and(|l| l.contains_boundary)
+                })
+                .map(str::to_owned)
+                .collect();
+            let component_owned = component
+                .into_iter()
+                .filter(|id| {
+                    self.fragment_records
+                        .get(*id)
+                        .is_some_and(|l| l.contains_boundary)
+                })
+                .map(str::to_owned)
+                .collect();
+            (shadow_owned, component_owned)
+        };
+
+        let mut violation: Option<(u32, String, String, ExplicitDeferReason, NonDeferrableScope)> =
+            None;
+        for (fragment_id, list) in &mut self.fragment_records {
+            if !list.contains_boundary {
+                continue;
+            }
+            let record_in_shadow = shadow_records.contains(fragment_id);
+            let record_in_component = component_records.contains(fragment_id);
+            for fragment in &mut list.fragments {
+                let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_mut() else {
+                    continue;
+                };
+                let scope = if record_in_shadow
+                    || self
+                        .shadow_authored_boundaries
+                        .contains(&boundary.declaration_id)
+                {
+                    Some(NonDeferrableScope::ShadowRoot)
+                } else if record_in_component {
+                    Some(NonDeferrableScope::ComponentSpan)
+                } else {
+                    None
+                };
+                boundary.deferrable = scope.is_none();
+                if let Some(scope) = scope {
+                    if let Some(&reason) =
+                        self.explicit_defer_boundaries.get(&boundary.declaration_id)
+                    {
+                        if violation
+                            .as_ref()
+                            .is_none_or(|(id, _, _, _, _)| boundary.declaration_id < *id)
+                        {
+                            violation = Some((
+                                boundary.declaration_id,
+                                boundary.owner_fragment_id.clone(),
+                                boundary.name.clone(),
+                                reason,
+                                scope,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, owner, name, reason, scope)) = violation {
+            return Err(Self::finalize_boundary_not_deferrable_error(
+                &owner, &name, reason, scope,
+            ));
+        }
         Ok(())
     }
 
@@ -2547,10 +2724,8 @@ impl HtmlParser {
                     Some(Fragment::IfCond(if_cond)) => {
                         Self::push_boundary_edge(edges, &if_cond.fragment_id);
                     }
-                    Some(Fragment::Boundary(boundary)) => {
-                        if boundary.phase() == BoundaryPhase::Start {
-                            direct_boundary_records.push(fragment_id.clone());
-                        }
+                    Some(Fragment::Boundary(_)) => {
+                        direct_boundary_records.push(fragment_id.clone());
                     }
                     Some(Fragment::Route(route)) => {
                         Self::push_route_boundary_edges(edges, route);
@@ -2760,10 +2935,9 @@ impl HtmlParser {
             };
             for fragment in &list.fragments {
                 if let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_ref() {
-                    if boundary.phase() == BoundaryPhase::Start
-                        && found
-                            .as_ref()
-                            .is_none_or(|(id, _, _)| boundary.declaration_id < *id)
+                    if found
+                        .as_ref()
+                        .is_none_or(|(id, _, _)| boundary.declaration_id < *id)
                     {
                         found = Some((boundary.declaration_id, seed, boundary));
                     }
@@ -2891,16 +3065,12 @@ impl HtmlParser {
             for fragment in &list.fragments {
                 let Some(boundary) = active else {
                     if let Some(Fragment::Boundary(boundary)) = fragment.fragment.as_ref() {
-                        if boundary.phase() == BoundaryPhase::Start {
-                            active = Some(boundary);
-                        }
+                        active = Some(boundary);
                     }
                     continue;
                 };
-                if let Some(Fragment::Boundary(marker)) = fragment.fragment.as_ref() {
-                    if marker.phase() == BoundaryPhase::End {
-                        active = None;
-                    }
+                if matches!(fragment.fragment.as_ref(), Some(Fragment::BoundaryEnd(_))) {
+                    active = None;
                     continue;
                 }
                 if !self.fragment_reaches_boundary(fragment) {
@@ -3183,6 +3353,13 @@ impl HtmlParser {
                 Some(web_ui_fragment::Fragment::Route(route)) => {
                     ops.push(TokenGraphOp::EnterRoute(route));
                 }
+                Some(web_ui_fragment::Fragment::Boundary(boundary))
+                    if !boundary.fallback_fragment_id.is_empty() =>
+                {
+                    ops.push(TokenGraphOp::EnterFragment(
+                        boundary.fallback_fragment_id.as_str(),
+                    ));
+                }
                 _ => {}
             }
             while style_cursor > 0 && inlined_styles[style_cursor - 1].0 == frag_index {
@@ -3365,6 +3542,9 @@ impl HtmlParser {
         // fragment graph analysis rather than leaking into the component's
         // authored syntax.
         let previous_in_boundary = std::mem::replace(&mut self.in_boundary, false);
+        let previous_active_boundary = self.active_boundary.take();
+        let previous_in_fallback = std::mem::replace(&mut self.in_fallback, false);
+        let previous_shadow_template_depth = std::mem::replace(&mut self.shadow_template_depth, 0);
         let previous_boundary_ancestor_depth = self.boundary_ancestor_depth;
         if previous_in_boundary {
             self.boundary_ancestor_depth += 1;
@@ -3410,6 +3590,9 @@ impl HtmlParser {
         }
 
         self.in_boundary = previous_in_boundary;
+        self.active_boundary = previous_active_boundary;
+        self.in_fallback = previous_in_fallback;
+        self.shadow_template_depth = previous_shadow_template_depth;
         self.boundary_ancestor_depth = previous_boundary_ancestor_depth;
         self.body_depth = previous_body_depth;
         self.for_depth = previous_for_depth;
@@ -3680,6 +3863,13 @@ impl HtmlParser {
                                     self.process_route_directive(&element, fragments, depth)?;
                                 }
                                 "outlet" => {
+                                    if self.in_fallback {
+                                        return Err(self.invalid_boundary_fallback_error(
+                                            &element,
+                                            "<outlet> is not allowed inside <fallback>",
+                                            "keep <fallback> to static HTML, {{bindings}}, <if>, and <for>; move <outlet> outside <fallback>",
+                                        ));
+                                    }
                                     if outlet_seen {
                                         self.warnings.push(self.multiple_outlets_warning(&element));
                                     }
@@ -3703,6 +3893,11 @@ impl HtmlParser {
                                 }
                                 "boundary" => {
                                     self.enter_boundary_directive(
+                                        &element, fragments, depth, &mut ops,
+                                    )?;
+                                }
+                                "fallback" => {
+                                    self.enter_boundary_fallback_directive(
                                         &element, fragments, depth, &mut ops,
                                     )?;
                                 }
@@ -3792,12 +3987,41 @@ impl HtmlParser {
                     self.flush_raw_buffer(fragments);
                     fragments.push(WebUIFragment::boundary_end(boundary.declaration_id));
                     self.in_boundary = false;
+                    self.active_boundary = None;
+                }
+                ParseOp::CompleteBoundaryFallback {
+                    parent,
+                    fragment_id,
+                } => {
+                    self.in_fallback = false;
+                    self.flush_raw_buffer(fragments);
+                    let fallback_fragments = std::mem::take(fragments);
+                    *fragments = parent.fragments;
+                    self.raw_buffer = parent.raw_buffer;
+                    self.fragment_records.insert(
+                        fragment_id.clone(),
+                        FragmentList {
+                            fragments: fallback_fragments,
+                            contains_boundary: false,
+                        },
+                    );
+                    if let Some(active) = self.active_boundary.as_ref() {
+                        if let Some(WebUIFragment {
+                            fragment: Some(Fragment::Boundary(boundary)),
+                        }) = fragments.get_mut(active.start_fragment_index)
+                        {
+                            boundary.fallback_fragment_id = fragment_id;
+                        }
+                    }
                 }
                 ParseOp::RestoreFosterDepth(previous) => {
                     self.foster_context_depth = previous;
                 }
                 ParseOp::RestoreBoundaryParentScope(previous) => {
                     self.boundary_parent_scope = previous;
+                }
+                ParseOp::RestoreShadowTemplateDepth(previous) => {
+                    self.shadow_template_depth = previous;
                 }
                 ParseOp::RestoreStyleSourceScope => self.opaque_style_source_scope = false,
                 ParseOp::RestoreInteractiveSelect(previous) => {
@@ -4511,6 +4735,13 @@ impl HtmlParser {
 
         let lazy = element.has_attr("lazy");
         if lazy {
+            if self.in_fallback {
+                return Err(self.invalid_boundary_fallback_error(
+                    element,
+                    "<if lazy> is not allowed inside <fallback>",
+                    "remove `lazy` inside <fallback>; fallbacks are transient server-rendered placeholders",
+                ));
+            }
             self.validate_lazy_condition(element)?;
         }
         self.flush_raw_buffer(fragments);
@@ -4602,6 +4833,10 @@ impl HtmlParser {
         ops: &mut Vec<ParseOp<'a>>,
     ) {
         if element.name().eq_ignore_ascii_case("template") && element.has_attr("shadowrootmode") {
+            ops.push(ParseOp::RestoreShadowTemplateDepth(
+                self.shadow_template_depth,
+            ));
+            self.shadow_template_depth += 1;
             return;
         }
         let Some(scope) = boundary_parent_scope(element.name()) else {
@@ -4696,6 +4931,18 @@ impl HtmlParser {
         }
 
         let name = self.validate_boundary_name(element)?;
+        let defer_explicit = self.validate_boundary_attributes(element)?;
+        let non_deferrable_scope = self.non_deferrable_scope_for_owner(&owner_fragment_id);
+        if defer_explicit {
+            if let Some(scope) = non_deferrable_scope {
+                return Err(self.boundary_not_deferrable_error(
+                    element,
+                    &name,
+                    ExplicitDeferReason::DeferAttr,
+                    scope,
+                ));
+            }
+        }
         let inserted = self
             .boundary_names_by_owner
             .entry(owner_fragment_id.clone())
@@ -4706,23 +4953,148 @@ impl HtmlParser {
         }
         let key = self.validate_boundary_key(element)?;
         let declaration_id = self.allocate_boundary_declaration_id(element)?;
+        if non_deferrable_scope == Some(NonDeferrableScope::ShadowRoot) {
+            self.shadow_authored_boundaries.insert(declaration_id);
+        }
+        if defer_explicit {
+            self.explicit_defer_boundaries
+                .insert(declaration_id, ExplicitDeferReason::DeferAttr);
+        }
         self.in_boundary = true;
         self.add_fragment(
             WebUIFragment {
-                fragment: Some(Fragment::Boundary(WebUiFragmentBoundary {
+                fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
                     declaration_id,
                     owner_fragment_id,
                     name,
                     key,
                     may_repeat: false,
-                    phase: BoundaryPhase::Start as i32,
-                })),
+                    fallback_fragment_id: String::new(),
+                    deferrable: non_deferrable_scope.is_none(),
+                }))),
             },
             fragments,
         );
+        self.active_boundary = Some(ActiveBoundaryParse {
+            declaration_id,
+            start_fragment_index: fragments.len() - 1,
+            body_depth: depth + 1,
+            has_fallback: false,
+        });
 
         ops.push(ParseOp::CompleteBoundary {
             boundary: PendingBoundary { declaration_id },
+        });
+        ops.push(ParseOp::Parse {
+            range: element.inner(),
+            depth: depth + 1,
+        });
+        Ok(())
+    }
+
+    fn validate_boundary_attributes(&self, element: &Element<'_>) -> Result<bool> {
+        let mut defer_explicit = false;
+        for attr in element.attrs() {
+            match attr.name {
+                "name" | "key" => {}
+                "defer" => {
+                    if let Some(value) = attr.value {
+                        if !value.is_empty() && !value.eq_ignore_ascii_case("defer") {
+                            return Err(self.invalid_boundary_attribute_error(
+                                element,
+                                attr.name,
+                                Some(value),
+                            ));
+                        }
+                    }
+                    defer_explicit = true;
+                }
+                other => {
+                    return Err(self.invalid_boundary_attribute_error(element, other, attr.value));
+                }
+            }
+        }
+        Ok(defer_explicit)
+    }
+
+    fn enter_boundary_fallback_directive<'a>(
+        &mut self,
+        element: &Element<'a>,
+        fragments: &mut Vec<WebUIFragment>,
+        depth: usize,
+        ops: &mut Vec<ParseOp<'a>>,
+    ) -> Result<()> {
+        if self.in_fallback {
+            return Err(self.invalid_boundary_fallback_error(
+                element,
+                "nested <fallback> is not allowed",
+                "remove the inner <fallback>; a <boundary> accepts a single direct <fallback> child",
+            ));
+        }
+        let Some(active) = self.active_boundary.as_ref() else {
+            return Err(self.invalid_boundary_fallback_error(
+                element,
+                "<fallback> is only valid as a direct child of <boundary>",
+                "place <fallback> directly inside <boundary name=\"...\">...</boundary>",
+            ));
+        };
+        let (declaration_id, start_fragment_index, body_depth, has_fallback) = (
+            active.declaration_id,
+            active.start_fragment_index,
+            active.body_depth,
+            active.has_fallback,
+        );
+        if depth != body_depth {
+            return Err(self.invalid_boundary_fallback_error(
+                element,
+                "<fallback> must be a direct child of <boundary>",
+                "move <fallback> directly under the enclosing <boundary> element",
+            ));
+        }
+        if has_fallback {
+            return Err(self.invalid_boundary_fallback_error(
+                element,
+                "duplicate <fallback> inside <boundary>",
+                "keep at most one <fallback> child per <boundary>",
+            ));
+        }
+        if element.attrs().next().is_some() {
+            return Err(self.invalid_boundary_fallback_error(
+                element,
+                "<fallback> does not accept attributes",
+                "remove attributes from <fallback> and place them on an HTML element inside it",
+            ));
+        }
+        let (boundary_owner, boundary_name) = fragments
+            .get(start_fragment_index)
+            .and_then(|f| match f.fragment.as_ref() {
+                Some(Fragment::Boundary(b)) => Some((b.owner_fragment_id.clone(), b.name.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| (self.current_fragment_id.clone(), String::new()));
+        if let Some(scope) = self.non_deferrable_scope_for_owner(&boundary_owner) {
+            return Err(self.boundary_not_deferrable_error(
+                element,
+                &boundary_name,
+                ExplicitDeferReason::Fallback,
+                scope,
+            ));
+        }
+        if let Some(active) = self.active_boundary.as_mut() {
+            active.has_fallback = true;
+        }
+        self.explicit_defer_boundaries
+            .insert(declaration_id, ExplicitDeferReason::Fallback);
+        self.flush_raw_buffer(fragments);
+        let parent = ParseContext {
+            fragments: std::mem::take(fragments),
+            raw_buffer: std::mem::take(&mut self.raw_buffer),
+        };
+        let fragment_id = self.next_fragment_id("boundary_fallback");
+        self.in_fallback = true;
+        ops.push(ParseOp::CompleteBoundaryFallback {
+            parent,
+            fragment_id,
         });
         ops.push(ParseOp::Parse {
             range: element.inner(),
@@ -4753,19 +5125,20 @@ impl HtmlParser {
         };
         let trimmed = raw.trim();
         let braced = trimmed.starts_with("{{") || trimmed.ends_with("}}");
-        let valid = if braced {
+        let normalized = if braced {
             trimmed
                 .strip_prefix("{{")
                 .and_then(|value| value.strip_suffix("}}"))
                 .filter(|value| !value.starts_with('{') && !value.ends_with('}'))
-                .is_some_and(|value| !value.trim().is_empty())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
         } else {
-            !trimmed.is_empty()
+            (!trimmed.is_empty()).then_some(trimmed)
         };
-        if !valid {
+        let Some(normalized) = normalized else {
             return Err(self.invalid_boundary_key_error(element, raw));
-        }
-        Ok(Some(raw.to_string()))
+        };
+        Ok(Some(normalized.to_string()))
     }
 
     fn allocate_boundary_declaration_id(&mut self, element: &Element<'_>) -> Result<u32> {
@@ -4971,6 +5344,140 @@ impl HtmlParser {
     /// runtime hydration sentinel and must never appear in authored markup.
     #[cold]
     #[inline(never)]
+    fn invalid_boundary_attribute_error(
+        &self,
+        element: &Element<'_>,
+        attr: &str,
+        value: Option<&str>,
+    ) -> ParserError {
+        let snippet = match value {
+            Some(v) => format!("{attr}=\"{v}\""),
+            None => attr.to_string(),
+        };
+        let help = if attr == "defer" {
+            "use the boolean `defer` attribute without a value, e.g. <boundary name=\"hero\" defer>"
+                .to_string()
+        } else {
+            format!(
+                "unsupported attribute `{attr}` on <boundary>; supported attributes are `name`, `key`, and `defer`"
+            )
+        };
+        self.authoring_error_at(
+            codes::INVALID_BOUNDARY_ATTRIBUTE,
+            "invalid attribute on <boundary>",
+            element,
+        )
+        .element("boundary")
+        .snippet(snippet)
+        .help(help)
+        .into()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_boundary_fallback_error(
+        &self,
+        element: &Element<'_>,
+        title: &str,
+        help: &str,
+    ) -> ParserError {
+        self.authoring_error_at(codes::INVALID_BOUNDARY_FALLBACK, title, element)
+            .element("fallback")
+            .help(help)
+            .into()
+    }
+
+    #[inline]
+    fn non_deferrable_scope_for_owner(&self, owner: &str) -> Option<NonDeferrableScope> {
+        if self.shadow_template_depth > 0 {
+            return Some(NonDeferrableScope::ShadowRoot);
+        }
+        self.component_dom_analyses.get(owner).map(|analysis| {
+            if analysis.uses_shadow_dom {
+                NonDeferrableScope::ShadowRoot
+            } else {
+                NonDeferrableScope::ComponentSpan
+            }
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn boundary_not_deferrable_error(
+        &self,
+        element: &Element<'_>,
+        name: &str,
+        reason: ExplicitDeferReason,
+        scope: NonDeferrableScope,
+    ) -> ParserError {
+        let feature = match reason {
+            ExplicitDeferReason::DeferAttr => "`defer`",
+            ExplicitDeferReason::Fallback => "`<fallback>`",
+        };
+        let (message, help) = match scope {
+            NonDeferrableScope::ShadowRoot => (
+                format!("boundary \"{name}\" uses {feature} inside a ShadowRoot"),
+                "out-of-order `<template for>` patches in `<body>` can only target Document \
+                 TreeScope HTML parents outside component spans; move the `<boundary>` into the \
+                 entry document, or remove `defer`/`<fallback>` to stream this boundary in order",
+            ),
+            NonDeferrableScope::ComponentSpan => (
+                format!("boundary \"{name}\" uses {feature} inside a component template"),
+                "an enclosing component span closes and hydrates before `</body>`, so out-of-order \
+                 `<template for>` patches cannot complete its DOM before hydration; move the \
+                 `<boundary>` into the entry document, or remove `defer`/`<fallback>` to stream \
+                 this boundary in order",
+            ),
+        };
+        self.authoring_error_at(codes::BOUNDARY_NOT_DEFERRABLE, message, element)
+            .element("boundary")
+            .snippet(format!("name=\"{name}\""))
+            .help(help)
+            .into()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finalize_boundary_not_deferrable_error(
+        owner: &str,
+        name: &str,
+        reason: ExplicitDeferReason,
+        scope: NonDeferrableScope,
+    ) -> ParserError {
+        let feature = match reason {
+            ExplicitDeferReason::DeferAttr => "`defer`",
+            ExplicitDeferReason::Fallback => "`<fallback>`",
+        };
+        let (message, help) = match scope {
+            NonDeferrableScope::ShadowRoot => (
+                format!(
+                    "boundary \"{name}\" uses {feature} in a template rendered inside a ShadowRoot"
+                ),
+                "out-of-order `<template for>` patches in `<body>` can only target Document \
+                 TreeScope HTML parents outside component spans; move the `<boundary>` into the \
+                 entry document, or remove `defer`/`<fallback>` to stream in order",
+            ),
+            NonDeferrableScope::ComponentSpan => (
+                format!(
+                    "boundary \"{name}\" uses {feature} in a template rendered inside a component span"
+                ),
+                "an enclosing component span closes and hydrates before `</body>`, so out-of-order \
+                 `<template for>` patches cannot complete its DOM before hydration; move the \
+                 `<boundary>` into the entry document, or remove `defer`/`<fallback>` to stream \
+                 in order",
+            ),
+        };
+        Diagnostic::error(message)
+            .code(codes::BOUNDARY_NOT_DEFERRABLE)
+            .component(owner)
+            .element("boundary")
+            .snippet(format!("name=\"{name}\""))
+            .help(help)
+            .into()
+    }
+
+    #[cold]
+    #[inline(never)]
     fn authored_webui_hydrate_error(&self, element: &Element<'_>) -> ParserError {
         self.authoring_error_at(
             codes::AUTHORED_WEBUI_HYDRATE,
@@ -4989,6 +5496,20 @@ impl HtmlParser {
         depth: usize,
         ops: &mut Vec<ParseOp<'a>>,
     ) -> Result<()> {
+        if self.in_fallback {
+            return Err(self.invalid_boundary_fallback_error(
+                element,
+                &format!(
+                    "component <{}> is not allowed inside <fallback>",
+                    element.name()
+                ),
+                "keep <fallback> to static HTML, {{bindings}}, <if>, and <for>; component hosts belong in the boundary body",
+            ));
+        }
+        if self.shadow_template_depth > 0 {
+            self.shadow_entered_records
+                .insert(element.name().to_string());
+        }
         if !self.inlined_parents_by_leaf.is_empty() {
             let saved_raw = std::mem::take(&mut self.raw_buffer);
             let res = self.dematerialize_inlined_leaf(element.name());
@@ -5907,52 +6428,18 @@ impl HtmlParser {
         fragments: &mut Vec<WebUIFragment>,
         depth: usize,
     ) -> Result<()> {
-        let attrs = Self::route_attrs_from_element(element);
-        let path = attrs.path.clone();
-        let component = attrs.component.clone();
-        route_parser::validate_attributes(&attrs)?;
-
-        let route_params: std::collections::HashSet<String> =
-            route_parser::extract_params(&path)?.into_iter().collect();
-        if !attrs.cache_tags.is_empty() {
-            route_parser::validate_tag_placeholders(
-                &attrs.cache_tags,
-                &route_params,
-                "cache-tags",
-                &path,
-            )?;
+        if self.in_fallback {
+            return Err(self.invalid_boundary_fallback_error(
+                element,
+                "<route> is not allowed inside <fallback>",
+                "keep <fallback> to static HTML, {{bindings}}, <if>, and <for>; move <route> outside <fallback>",
+            ));
         }
-        if !attrs.invalidates.is_empty() {
-            route_parser::validate_tag_placeholders(
-                &attrs.invalidates,
-                &route_params,
-                "invalidates",
-                &path,
-            )?;
-        }
-
-        if !attrs.pending_component.is_empty() {
-            self.ensure_route_component_parsed(&attrs.pending_component)?;
-        }
-        if !attrs.error_component.is_empty() {
-            self.ensure_route_component_parsed(&attrs.error_component)?;
-        }
-        self.ensure_route_component_parsed(&component)?;
         self.flush_raw_buffer(fragments);
-        let content_fragment_id = self.parse_route_boundary_content(element, depth)?;
-
-        let mut all_params = std::collections::HashSet::new();
-        all_params.extend(route_params);
         self.validate_route_nesting_depth(element.source(), element.inner(), 1)?;
-        let children =
-            self.parse_child_routes(element.source(), element.inner(), &all_params, 1)?;
-
-        let mut route_fragment =
-            route_parser::build_route_fragment(&attrs, component.clone(), children);
-        route_fragment.content_fragment_id = content_fragment_id;
-        route_fragment.streaming_style_source = self.current_style_source_eligible();
+        let route_fragment =
+            self.parse_route_as_fragment(element, &std::collections::HashSet::new(), depth, 0)?;
         fragments.push(WebUIFragment::route_from(route_fragment));
-
         Ok(())
     }
 
@@ -6038,6 +6525,7 @@ impl HtmlParser {
                         children.push(self.parse_route_as_fragment(
                             &element,
                             ancestor_params,
+                            depth,
                             depth,
                         )?);
                     } else if element.name().eq_ignore_ascii_case("style") {
@@ -6284,7 +6772,8 @@ impl HtmlParser {
         &mut self,
         element: &Element<'_>,
         ancestor_params: &std::collections::HashSet<String>,
-        depth: usize,
+        html_depth: usize,
+        route_depth: usize,
     ) -> Result<WebUiFragmentRoute> {
         let attrs = Self::route_attrs_from_element(element);
         let path = attrs.path.clone();
@@ -6295,7 +6784,7 @@ impl HtmlParser {
         let own_params: std::collections::HashSet<String> =
             route_parser::extract_params(&path)?.into_iter().collect();
         let mut all_params = ancestor_params.clone();
-        all_params.extend(own_params.iter().cloned());
+        all_params.extend(own_params);
         if !attrs.cache_tags.is_empty() {
             route_parser::validate_tag_placeholders(
                 &attrs.cache_tags,
@@ -6321,10 +6810,23 @@ impl HtmlParser {
         }
 
         self.ensure_route_component_parsed(&component)?;
-        let content_fragment_id = self.parse_route_boundary_content(element, depth)?;
-        let children =
-            self.parse_child_routes(element.source(), element.inner(), &all_params, depth + 1)?;
+        let content_fragment_id = self.parse_route_boundary_content(element, html_depth)?;
+        let children = self.parse_child_routes(
+            element.source(),
+            element.inner(),
+            &all_params,
+            route_depth + 1,
+        )?;
 
+        if self.shadow_template_depth > 0 {
+            if !component.is_empty() {
+                self.shadow_entered_records.insert(component.clone());
+            }
+            if !content_fragment_id.is_empty() {
+                self.shadow_entered_records
+                    .insert(content_fragment_id.clone());
+            }
+        }
         let mut route = route_parser::build_route_fragment(&attrs, component, children);
         route.content_fragment_id = content_fragment_id;
         route.streaming_style_source = self.current_style_source_eligible();
@@ -10925,7 +11427,6 @@ mod tests {
             Some(Fragment::Boundary(boundary)) => boundary,
             other => panic!("expected typed boundary start, got {other:?}"),
         };
-        assert_eq!(boundary.phase(), BoundaryPhase::Start);
         assert_eq!(boundary.declaration_id, 0);
         assert_eq!(boundary.owner_fragment_id, "index.html");
         assert_eq!(boundary.name, "counter-ready");
@@ -11042,9 +11543,7 @@ mod tests {
             .fragments
             .iter()
             .filter_map(|fragment| match fragment.fragment.as_ref() {
-                Some(Fragment::Boundary(boundary)) if boundary.phase() == BoundaryPhase::Start => {
-                    Some(boundary.name.as_str())
-                }
+                Some(Fragment::Boundary(boundary)) => Some(boundary.name.as_str()),
                 _ => None,
             })
             .collect();
@@ -11594,7 +12093,7 @@ mod tests {
             })
             .expect("component boundary");
         assert!(boundary.may_repeat);
-        assert_eq!(boundary.key.as_deref(), Some("{{rowId}}"));
+        assert_eq!(boundary.key.as_deref(), Some("rowId"));
     }
 
     #[test]
@@ -11872,6 +12371,265 @@ mod tests {
                 ),
             )
             .expect("a boundary after a closed table must be accepted");
+    }
+
+    #[test]
+    fn boundary_fallback_compiles_into_separate_record_and_marks_deferrable() {
+        let mut parser = HtmlParser::new();
+        parser
+            .parse(
+                "index.html",
+                r#"<body><boundary name="hero"><fallback><div class="skel">{{placeholder}}</div></fallback><section>{{body}}</section></boundary></body>"#,
+            )
+            .expect("boundary with fallback should parse");
+        let records = parser.into_fragment_records();
+        let boundary = records["index.html"]
+            .fragments
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Boundary(b)) => Some(b),
+                _ => None,
+            })
+            .expect("start boundary fragment");
+        assert!(boundary.deferrable);
+        assert!(!boundary.fallback_fragment_id.is_empty());
+        let fallback = records
+            .get(&boundary.fallback_fragment_id)
+            .expect("fallback record exists");
+        assert!(!fallback.contains_boundary);
+        assert!(fallback.fragments.iter().any(|f| matches!(
+            f.fragment.as_ref(),
+            Some(Fragment::Signal(sig)) if sig.value == "placeholder"
+        )));
+    }
+
+    #[test]
+    fn boundary_in_foreign_svg_or_math_is_rejected_at_compile_time() {
+        for html in [
+            r#"<body><svg><boundary name="chart"><rect /></boundary></svg></body>"#,
+            r#"<body><math><boundary name="eq"><mi>x</mi></boundary></math></body>"#,
+        ] {
+            let err = HtmlParser::new()
+                .parse("index.html", html)
+                .expect_err("foreign namespace boundary must fail");
+            let ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic, got {err:?}");
+            };
+            assert_eq!(diag.error_code(), Some(codes::BOUNDARY_CROSSES_SCOPE));
+        }
+    }
+
+    #[test]
+    fn boundary_defer_or_fallback_inside_shadow_root_is_rejected_at_compile_time() {
+        // Direct inside declarative shadowrootmode in entry:
+        for html in [
+            r#"<body><div><template shadowrootmode="open"><boundary name="a" defer><p>x</p></boundary></template></div></body>"#,
+            r#"<body><div><template shadowrootmode="open"><boundary name="a"><fallback>loading</fallback><p>x</p></boundary></template></div></body>"#,
+        ] {
+            let err = HtmlParser::new()
+                .parse("index.html", html)
+                .expect_err("deferrable boundary in ShadowRoot must fail");
+            let ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic, got {err:?}");
+            };
+            assert_eq!(diag.error_code(), Some(codes::BOUNDARY_NOT_DEFERRABLE));
+        }
+
+        // Direct inside Shadow DOM component:
+        let mut shadow_parser = HtmlParser::new();
+        shadow_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "shadow-shell",
+                html_content: r#"<boundary name="slow"><fallback>loading</fallback><p>done</p></boundary>"#,
+                css_content: None,
+                is_client_owned: false,
+                script_path: None,
+            })
+            .unwrap();
+        let err = shadow_parser
+            .parse("index.html", "<body><shadow-shell></shadow-shell></body>")
+            .expect_err("fallback in Shadow DOM component must fail");
+        assert!(matches!(
+            err,
+            ParserError::Template(diag) if diag.error_code() == Some(codes::BOUNDARY_NOT_DEFERRABLE)
+        ));
+
+        // Transitive Light DOM component rendered inside a Shadow DOM component:
+        let mut transitive_parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        });
+        transitive_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "light-inner",
+                html_content: r#"<boundary name="slow" defer><p>done</p></boundary>"#,
+                css_content: None,
+                is_client_owned: false,
+                script_path: None,
+            })
+            .unwrap();
+        transitive_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "shadow-outer",
+                html_content: r#"<template shadowrootmode="open"><light-inner></light-inner></template>"#,
+                css_content: None,
+                is_client_owned: false,
+                script_path: None,
+            })
+            .unwrap();
+        let err = transitive_parser
+            .parse("index.html", "<body><shadow-outer></shadow-outer></body>")
+            .expect_err("transitively shadow-enclosed defer boundary must fail");
+        assert!(matches!(
+            err,
+            ParserError::Template(diag) if diag.error_code() == Some(codes::BOUNDARY_NOT_DEFERRABLE)
+        ));
+
+        // Light DOM component with explicit `<fallback>` or `defer` is rejected so the
+        // enclosing component span never hydrates against fallback DOM before `</body>`:
+        let mut light_fallback_parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        });
+        light_fallback_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "light-shell",
+                html_content: r#"<boundary name="slow"><fallback>loading</fallback><p>done</p></boundary>"#,
+                css_content: None,
+                is_client_owned: true,
+                script_path: None,
+            })
+            .unwrap();
+        let err = light_fallback_parser
+            .parse("index.html", "<body><light-shell></light-shell></body>")
+            .expect_err("fallback inside Light DOM component template must fail");
+        assert!(matches!(
+            err,
+            ParserError::Template(diag) if diag.error_code() == Some(codes::BOUNDARY_NOT_DEFERRABLE)
+        ));
+
+        // Plain `<boundary>` inside a Light DOM component template compiles for inline resume
+        // (`deferrable == false`), while an entry-document `<boundary>` wrapping a Light DOM
+        // component compiles as `deferrable == true`:
+        let mut light_parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        });
+        light_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "light-shell",
+                html_content: r#"<boundary name="inline-slot"><p>{{greeting}}</p></boundary>"#,
+                css_content: None,
+                is_client_owned: true,
+                script_path: None,
+            })
+            .unwrap();
+        light_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "light-card",
+                html_content: r#"<p>{{title}}</p>"#,
+                css_content: None,
+                is_client_owned: true,
+                script_path: None,
+            })
+            .unwrap();
+        light_parser
+            .parse(
+                "index.html",
+                r#"<body><light-shell></light-shell><boundary name="entry-slot"><fallback>loading</fallback><light-card></light-card></boundary></body>"#,
+            )
+            .expect("inline component boundary + entry-level deferred Light DOM boundary must parse");
+        let records = light_parser.into_fragment_records();
+        let component_boundary = records["light-shell"]
+            .fragments
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Boundary(b)) => Some(b),
+                _ => None,
+            })
+            .expect("boundary in light-shell");
+        assert!(!component_boundary.deferrable);
+        let entry_boundary = records["index.html"]
+            .fragments
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Boundary(b)) => Some(b),
+                _ => None,
+            })
+            .expect("boundary in index.html");
+        assert!(entry_boundary.deferrable);
+        assert!(!entry_boundary.fallback_fragment_id.is_empty());
+    }
+
+    #[test]
+    fn invalid_boundary_fallback_and_attributes_return_diagnostics() {
+        for (html, expected_code) in [
+            (
+                r#"<body><fallback>orphan</fallback></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><div><fallback>nested</fallback></div></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback>1</fallback><fallback>2</fallback></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback class="x">1</fallback></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback><test-card></test-card></fallback><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback><route path="/x" component="test-card" /></fallback><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback><outlet /></fallback><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a"><fallback><if condition="{{show}}" lazy><p>y</p></if></fallback><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_FALLBACK,
+            ),
+            (
+                r#"<body><boundary name="a" defer="nope"><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_ATTRIBUTE,
+            ),
+            (
+                r#"<body><boundary name="a" unknown="1"><p>x</p></boundary></body>"#,
+                codes::INVALID_BOUNDARY_ATTRIBUTE,
+            ),
+        ] {
+            let mut parser = HtmlParser::new();
+            parser
+                .component_registry_mut()
+                .register_component(ComponentRegistration {
+                    tag_name: "test-card",
+                    html_content: "<p>Card</p>",
+                    css_content: None,
+                    is_client_owned: false,
+                    script_path: None,
+                })
+                .unwrap();
+            let err = parser
+                .parse("index.html", html)
+                .expect_err(&format!("expected err for {html}"));
+            let ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic for {html}, got {err:?}");
+            };
+            assert_eq!(diag.error_code(), Some(expected_code), "for {html}");
+        }
     }
 
     #[test]

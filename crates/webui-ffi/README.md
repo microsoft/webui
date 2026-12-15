@@ -21,27 +21,36 @@ NUL-terminated and may contain interior NUL bytes. Do not pass this handle to
 ## Progressive streaming
 
 Create one `webui_streaming_session_t` per response. Drive it with
-`webui_streaming_session_start`, `webui_streaming_session_resume`, and
+`webui_streaming_session_start`, `webui_streaming_session_resume`,
+`webui_streaming_session_resume_current`, and
 `webui_streaming_session_advance`, plus
-`webui_streaming_session_update`. Start, resume, and advance return an opaque
-`webui_streaming_step_t` with accessors for binary-safe bytes, `done`, and an
-optional runtime descriptor:
+`webui_streaming_session_update` and `webui_streaming_session_deferred_count`.
+Start, resume, resume-current, and advance populate a caller-provided flat
+`webui_streaming_step_view_t` struct in a single C ABI crossing, borrowing the
+HTML bytes (`bytes`, `bytes_len`), `done`, and optional runtime boundary
+descriptor directly from the session's reusable buffers:
 
 ```text
-{ instance_id, declaration_id, owner, name, key }
+{ boundary_instance_id, boundary_declaration_id, boundary_owner, boundary_name, boundary_key_*, boundary_deferrable }
 ```
 
-If the step has a descriptor, call `webui_streaming_session_resume`. If it has
-neither a descriptor nor `done`, call `webui_streaming_session_advance`. If
-`done` is true, the response is complete. Resume must target the currently
-pending instance and returns only that occurrence through its checkpoint.
-Advance returns the following parent or tail bytes through the next descriptor
-or terminal, so no sibling boundary workaround is needed.
+If `has_boundary` is true, call `webui_streaming_session_resume` (or
+`webui_streaming_session_resume_current` to reuse the current state) to stream
+it inline in order, or call `webui_streaming_session_advance` when
+`boundary_deferrable` is true to emit a slot placeholder (`<?marker>` or
+`<?start>...<?end>`), park the boundary, and continue streaming the document
+shell. Once the shell reaches `</body>`, resolve every parked boundary in any
+completion order with `webui_streaming_session_resume` or
+`webui_streaming_session_resume_current` (each emits
+`<template for="wb{id}">...</template>\n`), then call
+`webui_streaming_session_advance` when `webui_streaming_session_deferred_count`
+is `0` to finish (`done == true`).
 
-Update targets a previously committed updatable instance, is valid between its
-resume and advance, and emits state only, never markup. Release step storage
-with `webui_streaming_step_destroy`; its byte and descriptor string pointers are
-borrowed until that call. Free update byte buffers with `webui_free`.
+Update targets any previously committed updatable instance (in-order or
+out-of-order) before completion and borrows its state-only patch bytes directly
+from the session (`out_bytes`, `out_len`) without heap allocation or
+`webui_free`. All borrowed pointers from step views and updates remain valid
+until the next call on the same session or `webui_streaming_session_destroy`.
 
 ## Documentation
 

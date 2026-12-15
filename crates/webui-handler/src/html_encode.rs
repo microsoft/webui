@@ -181,6 +181,40 @@ pub fn append_escaped_to_string(output: &mut String, input: &str) {
     }
 }
 
+/// Append an HTML double-quoted URL attribute value (`&`, `"`, `<`, `>`)
+/// directly to a string without escaping `/` path separators.
+#[inline]
+pub(crate) fn append_escaped_href_to_string(output: &mut String, input: &str) {
+    let bytes = input.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| matches!(b, b'&' | b'"' | b'<' | b'>'))
+    else {
+        output.push_str(input);
+        return;
+    };
+    output.push_str(&input[..first]);
+    let mut start = first;
+    for (offset, &byte) in bytes[first..].iter().enumerate() {
+        let entity = match byte {
+            b'&' => "&amp;",
+            b'"' => "&quot;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        let index = first + offset;
+        if start < index {
+            output.push_str(&input[start..index]);
+        }
+        output.push_str(entity);
+        start = index + 1;
+    }
+    if start < input.len() {
+        output.push_str(&input[start..]);
+    }
+}
+
 /// Append HTML-escaped text directly to a byte buffer using [`crate::encode_safe`]'s entity rules.
 #[doc(hidden)]
 #[inline]

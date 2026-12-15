@@ -15,8 +15,10 @@ import 'dart:ffi' as ffi;
 ///
 /// Only strings belong here. Opaque handles have their own release
 /// functions: a document from [`webui_handler_render`] is released
-/// with [`webui_render_free`], and streaming steps and sessions with
-/// [`webui_streaming_step_destroy`] and [`webui_streaming_session_destroy`].
+/// with [`webui_render_free`], and a streaming session with
+/// [`webui_streaming_session_destroy`]. Borrowed pointers in
+/// [`webui_streaming_step_view_t`] and from [`webui_streaming_session_update`]
+/// are owned by the session and must not be freed.
 ///
 /// # Safety
 ///
@@ -278,23 +280,26 @@ external ffi.Pointer<ffi.Uint8> webui_render_bytes(
 @ffi.Native<ffi.Void Function(ffi.Pointer<webui_render_t>)>(isLeaf: true)
 external void webui_render_free(ffi.Pointer<webui_render_t> result_ptr);
 
-/// Advance through parent bytes to the next occurrence or terminal completion.
+/// Advance past a committed boundary, defer a pending boundary out of order,
+/// or emit the terminal record once all deferred boundaries have resumed.
 ///
-/// This call is valid only after [`webui_streaming_session_resume`] commits the
-/// pending occurrence. The returned owned step follows the same ownership rules
-/// as start and resume and must be released with [`webui_streaming_step_destroy`].
-/// A `NULL` return indicates an error available through [`webui_last_error`].
+/// On success, populates `out_step` with borrowed pointers valid until the next
+/// call on `session_ptr` or [`webui_streaming_session_destroy`] and returns
+/// `true`.
 ///
 /// # Safety
 ///
-/// `session_ptr` must be a live session handle with no concurrent operation.
+/// * `session_ptr` must be a live session handle with no concurrent operation.
+/// * `out_step` must be non-null and writable.
 @ffi.Native<
-  ffi.Pointer<webui_streaming_step_t> Function(
+  ffi.Bool Function(
     ffi.Pointer<webui_streaming_session_t>,
+    ffi.Pointer<webui_streaming_step_view_t>,
   )
 >()
-external ffi.Pointer<webui_streaming_step_t> webui_streaming_session_advance(
+external bool webui_streaming_session_advance(
   ffi.Pointer<webui_streaming_session_t> session_ptr,
+  ffi.Pointer<webui_streaming_step_view_t> out_step,
 );
 
 /// Open a host-driven progressive response for a streaming entry.
@@ -335,6 +340,20 @@ external ffi.Pointer<webui_streaming_session_t> webui_streaming_session_create(
   ffi.Pointer<ffi.Char> request_path,
 );
 
+/// Return the number of deferred boundary occurrences still awaiting resume.
+///
+/// Returns `0` and sets [`webui_last_error`] when `session_ptr` is `NULL`.
+///
+/// # Safety
+///
+/// `session_ptr` must be a live session handle with no concurrent mutation.
+@ffi.Native<ffi.UintPtr Function(ffi.Pointer<webui_streaming_session_t>)>(
+  isLeaf: true,
+)
+external int webui_streaming_session_deferred_count(
+  ffi.Pointer<webui_streaming_session_t> session_ptr,
+);
+
 /// Release a streaming session handle.
 ///
 /// Safe to call on an unfinished session; any buffered bytes are dropped.
@@ -349,295 +368,116 @@ external void webui_streaming_session_destroy(
   ffi.Pointer<webui_streaming_session_t> session_ptr,
 );
 
-/// Commit the pending occurrence through its checkpoint and stop.
+/// Commit the pending or deferred occurrence through its checkpoint and stop.
 ///
 /// `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
-/// [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. The returned owned step must be released
-/// with [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
-/// available through [`webui_last_error`].
+/// [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. On success, populates `out_step` with
+/// borrowed pointers valid until the next call on `session_ptr` or
+/// [`webui_streaming_session_destroy`] and returns `true`.
 ///
 /// # Safety
 ///
 /// * `session_ptr` must be a live session handle with no concurrent operation.
 /// * `state_json` must be non-null, null-terminated UTF-8 and remain readable
 /// for this call.
+/// * `out_step` must be non-null and writable.
 @ffi.Native<
-  ffi.Pointer<webui_streaming_step_t> Function(
+  ffi.Bool Function(
     ffi.Pointer<webui_streaming_session_t>,
     ffi.Uint32,
     ffi.Pointer<ffi.Char>,
     webui_boundary_mode_t,
+    ffi.Pointer<webui_streaming_step_view_t>,
   )
 >()
-external ffi.Pointer<webui_streaming_step_t> webui_streaming_session_resume(
+external bool webui_streaming_session_resume(
   ffi.Pointer<webui_streaming_session_t> session_ptr,
   int instance_id,
   ffi.Pointer<ffi.Char> state_json,
   int mode,
+  ffi.Pointer<webui_streaming_step_view_t> out_step,
+);
+
+/// Commit the pending or deferred occurrence against the session's retained state.
+///
+/// `mode` must be [`WEBUI_BOUNDARY_MODE_FINAL`] or
+/// [`WEBUI_BOUNDARY_MODE_UPDATABLE`]. On success, populates `out_step` with
+/// borrowed pointers valid until the next call on `session_ptr` or
+/// [`webui_streaming_session_destroy`] and returns `true`.
+///
+/// # Safety
+///
+/// * `session_ptr` must be a live session handle with no concurrent operation.
+/// * `out_step` must be non-null and writable.
+@ffi.Native<
+  ffi.Bool Function(
+    ffi.Pointer<webui_streaming_session_t>,
+    ffi.Uint32,
+    webui_boundary_mode_t,
+    ffi.Pointer<webui_streaming_step_view_t>,
+  )
+>()
+external bool webui_streaming_session_resume_current(
+  ffi.Pointer<webui_streaming_session_t> session_ptr,
+  int instance_id,
+  int mode,
+  ffi.Pointer<webui_streaming_step_view_t> out_step,
 );
 
 /// Render until the first runtime boundary occurrence or terminal completion.
 ///
-/// The returned owned step must be released with
-/// [`webui_streaming_step_destroy`]. A `NULL` return indicates an error
-/// available through [`webui_last_error`].
+/// On success, populates `out_step` with borrowed pointers valid until the next
+/// call on `session_ptr` or [`webui_streaming_session_destroy`] and returns
+/// `true`. Returns `false` on error with details in [`webui_last_error`].
 ///
 /// # Safety
 ///
 /// * `session_ptr` must be a live session handle with no concurrent operation.
 /// * `state_json` must be non-null, null-terminated UTF-8 and remain readable
 /// for this call.
+/// * `out_step` must be non-null and writable.
 @ffi.Native<
-  ffi.Pointer<webui_streaming_step_t> Function(
+  ffi.Bool Function(
     ffi.Pointer<webui_streaming_session_t>,
     ffi.Pointer<ffi.Char>,
+    ffi.Pointer<webui_streaming_step_view_t>,
   )
 >()
-external ffi.Pointer<webui_streaming_step_t> webui_streaming_session_start(
+external bool webui_streaming_session_start(
   ffi.Pointer<webui_streaming_session_t> session_ptr,
   ffi.Pointer<ffi.Char> state_json,
+  ffi.Pointer<webui_streaming_step_view_t> out_step,
 );
 
 /// Emit a projected state patch for a committed updatable occurrence.
 ///
-/// Returns allocated bytes that must be freed with [`webui_free`]. On success,
-/// `out_len` receives the authoritative byte length excluding the allocation's
-/// trailing NUL. On failure, `NULL` is returned and `out_len` is untouched.
-/// Call [`webui_last_error`] for details.
+/// On success, writes borrowed patch bytes and their exact length into
+/// `out_bytes` and `out_len` (valid until the next call on `session_ptr` or
+/// [`webui_streaming_session_destroy`]) and returns `true`. The caller must
+/// NOT pass `*out_bytes` to [`webui_free`]. On failure, returns `false` and
+/// leaves `out_bytes`/`out_len` untouched; call [`webui_last_error`] for details.
 ///
 /// # Safety
 ///
 /// * `session_ptr` must be a live session handle with no concurrent operation.
 /// * `patch_json` must be non-null, null-terminated UTF-8 and remain readable
 /// for this call.
-/// * `out_len` must be non-null and writable.
+/// * `out_bytes` and `out_len` must be non-null and writable.
 @ffi.Native<
-  ffi.Pointer<ffi.Char> Function(
+  ffi.Bool Function(
     ffi.Pointer<webui_streaming_session_t>,
     ffi.Uint32,
     ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
     ffi.Pointer<ffi.UintPtr>,
   )
 >()
-external ffi.Pointer<ffi.Char> webui_streaming_session_update(
+external bool webui_streaming_session_update(
   ffi.Pointer<webui_streaming_session_t> session_ptr,
   int instance_id,
   ffi.Pointer<ffi.Char> patch_json,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> out_bytes,
   ffi.Pointer<ffi.UintPtr> out_len,
-);
-
-/// Read the pending boundary's stable compiler declaration ID.
-///
-/// Returns `false` and leaves `out_declaration_id` untouched when the step has
-/// no boundary or an argument is invalid.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_declaration_id` must be non-null and writable.
-@ffi.Native<
-  ffi.Bool Function(
-    ffi.Pointer<webui_streaming_step_t>,
-    ffi.Pointer<ffi.Uint32>,
-  )
->(isLeaf: true)
-external bool webui_streaming_step_boundary_declaration_id(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-  ffi.Pointer<ffi.Uint32> out_declaration_id,
-);
-
-/// Read the pending boundary's response-local instance ID.
-///
-/// Returns `false` and leaves `out_instance_id` untouched when the step has no
-/// boundary or an argument is invalid.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_instance_id` must be non-null and writable.
-@ffi.Native<
-  ffi.Bool Function(
-    ffi.Pointer<webui_streaming_step_t>,
-    ffi.Pointer<ffi.Uint32>,
-  )
->(isLeaf: true)
-external bool webui_streaming_step_boundary_instance_id(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-  ffi.Pointer<ffi.Uint32> out_instance_id,
-);
-
-/// Read the pending boundary's numeric key.
-///
-/// Returns `false`, leaves `out_value` untouched, and sets
-/// [`webui_last_error`] when the key is absent or is a string.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_value` must be non-null and writable.
-@ffi.Native<
-  ffi.Bool Function(
-    ffi.Pointer<webui_streaming_step_t>,
-    ffi.Pointer<ffi.Double>,
-  )
->(isLeaf: true)
-external bool webui_streaming_step_boundary_key_number(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-  ffi.Pointer<ffi.Double> out_value,
-);
-
-/// Borrow the pending boundary's string key as UTF-8 bytes.
-///
-/// The returned string pointer is not NUL-terminated. It is borrowed from the
-/// step and remains valid only until [`webui_streaming_step_destroy`]. Read it
-/// for exactly the byte length written to `out_len`. A non-string key returns
-/// `NULL`, leaves `out_len` untouched, and sets [`webui_last_error`].
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_len` must be non-null and writable.
-@ffi.Native<
-  ffi.Pointer<ffi.Char> Function(
-    ffi.Pointer<webui_streaming_step_t>,
-    ffi.Pointer<ffi.UintPtr>,
-  )
->(isLeaf: true)
-external ffi.Pointer<ffi.Char> webui_streaming_step_boundary_key_string(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-  ffi.Pointer<ffi.UintPtr> out_len,
-);
-
-/// Read the pending boundary key discriminator.
-///
-/// On success, writes exactly one of [`WEBUI_BOUNDARY_KEY_NONE`],
-/// [`WEBUI_BOUNDARY_KEY_STRING`], or [`WEBUI_BOUNDARY_KEY_NUMBER`]. Returns
-/// `false` and leaves `out_key_type` untouched on error.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_key_type` must be non-null and writable.
-@ffi.Native<
-  ffi.Bool Function(
-    ffi.Pointer<webui_streaming_step_t>,
-    ffi.Pointer<webui_boundary_key_type_t>,
-  )
->(isLeaf: true)
-external bool webui_streaming_step_boundary_key_type(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-  ffi.Pointer<webui_boundary_key_type_t> out_key_type,
-);
-
-/// Borrow the pending boundary name's UTF-8 bytes.
-///
-/// The returned string pointer is not NUL-terminated. It is borrowed from the
-/// step and remains valid only until [`webui_streaming_step_destroy`]. Read it
-/// for exactly the byte length written to `out_len`. Returns `NULL` on error.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_len` must be non-null and writable.
-@ffi.Native<
-  ffi.Pointer<ffi.Char> Function(
-    ffi.Pointer<webui_streaming_step_t>,
-    ffi.Pointer<ffi.UintPtr>,
-  )
->(isLeaf: true)
-external ffi.Pointer<ffi.Char> webui_streaming_step_boundary_name(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-  ffi.Pointer<ffi.UintPtr> out_len,
-);
-
-/// Borrow the pending boundary owner's UTF-8 bytes.
-///
-/// The returned string pointer is not NUL-terminated. It is borrowed from the
-/// step and remains valid only until [`webui_streaming_step_destroy`]. Read it
-/// for exactly the byte length written to `out_len`. Returns `NULL` on error.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_len` must be non-null and writable.
-@ffi.Native<
-  ffi.Pointer<ffi.Char> Function(
-    ffi.Pointer<webui_streaming_step_t>,
-    ffi.Pointer<ffi.UintPtr>,
-  )
->(isLeaf: true)
-external ffi.Pointer<ffi.Char> webui_streaming_step_boundary_owner(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-  ffi.Pointer<ffi.UintPtr> out_len,
-);
-
-/// Borrow the bytes produced by this step and write their length to `out_len`.
-///
-/// The returned pointer is borrowed from `step_ptr`, is not NUL-terminated,
-/// and remains valid only until [`webui_streaming_step_destroy`]. It may be
-/// read for exactly `out_len` bytes. Returns `NULL` on error.
-///
-/// # Safety
-///
-/// * `step_ptr` must be a live step handle with no concurrent destroy.
-/// * `out_len` must be non-null and writable.
-@ffi.Native<
-  ffi.Pointer<ffi.Uint8> Function(
-    ffi.Pointer<webui_streaming_step_t>,
-    ffi.Pointer<ffi.UintPtr>,
-  )
->(isLeaf: true)
-external ffi.Pointer<ffi.Uint8> webui_streaming_step_bytes(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-  ffi.Pointer<ffi.UintPtr> out_len,
-);
-
-/// Release an owned streaming step.
-///
-/// Destroying a step invalidates its byte pointer and all descriptor string
-/// pointers previously returned by step accessors.
-///
-/// # Safety
-///
-/// `step_ptr` must be a pointer returned by
-/// [`webui_streaming_session_start`], [`webui_streaming_session_resume`], or
-/// [`webui_streaming_session_advance`], or `NULL` for a no-op. A non-null
-/// pointer must not be used after this call.
-@ffi.Native<ffi.Void Function(ffi.Pointer<webui_streaming_step_t>)>(
-  isLeaf: true,
-)
-external void webui_streaming_step_destroy(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-);
-
-/// Observe whether this step emitted the terminal record.
-///
-/// A valid non-terminal step returns `false` with no last error. A null handle
-/// returns `false` and sets [`webui_last_error`].
-///
-/// # Safety
-///
-/// `step_ptr` must be a live step handle with no concurrent destroy.
-@ffi.Native<ffi.Bool Function(ffi.Pointer<webui_streaming_step_t>)>(
-  isLeaf: true,
-)
-external bool webui_streaming_step_done(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
-);
-
-/// Observe whether this step carries a pending boundary descriptor.
-///
-/// A valid boundary-free step returns `false` with no last error. A null handle
-/// returns `false` and sets [`webui_last_error`].
-///
-/// # Safety
-///
-/// `step_ptr` must be a live step handle with no concurrent destroy.
-@ffi.Native<ffi.Bool Function(ffi.Pointer<webui_streaming_step_t>)>(
-  isLeaf: true,
-)
-external bool webui_streaming_step_has_boundary(
-  ffi.Pointer<webui_streaming_step_t> step_ptr,
 );
 
 const int WEBUI_BOUNDARY_KEY_NONE = 0;
@@ -650,8 +490,7 @@ const int WEBUI_BOUNDARY_MODE_FINAL = 0;
 
 const int WEBUI_BOUNDARY_MODE_UPDATABLE = 1;
 
-/// C-safe boundary key discriminator returned by
-/// [`webui_streaming_step_boundary_key_type`].
+/// C-safe boundary key discriminator returned in [`webui_streaming_step_view_t`].
 typedef webui_boundary_key_type_t = ffi.Uint32;
 typedef Dartwebui_boundary_key_type_t = int;
 
@@ -696,6 +535,100 @@ typedef Dartwebui_render_t = void;
 typedef webui_streaming_session_t = ffi.Void;
 typedef Dartwebui_streaming_session_t = void;
 
-/// Opaque owned result from one streaming start, resume, or advance call.
-typedef webui_streaming_step_t = ffi.Void;
-typedef Dartwebui_streaming_step_t = void;
+/// Flat C-compatible view of one streaming session step.
+///
+/// All borrowed pointers (`bytes`, `boundary_owner`, `boundary_name`,
+/// `boundary_key_string`) are NOT NUL-terminated and point directly into the
+/// owning session's reusable buffers; they remain valid until the next call on
+/// the same [`webui_streaming_session_t`] or [`webui_streaming_session_destroy`].
+final class webui_streaming_step_view_t extends ffi.Struct {
+  /// Borrowed HTML chunk bytes written by this step, or `NULL` when empty.
+  external ffi.Pointer<ffi.Uint8> bytes;
+
+  /// Exact byte length of `bytes`.
+  @ffi.UintPtr()
+  external int bytes_len;
+
+  /// Borrowed UTF-8 owner template ID when `has_boundary` is true, else `NULL`.
+  external ffi.Pointer<ffi.Char> boundary_owner;
+
+  /// Exact byte length of `boundary_owner`.
+  @ffi.UintPtr()
+  external int boundary_owner_len;
+
+  /// Borrowed UTF-8 authored boundary name when `has_boundary` is true, else `NULL`.
+  external ffi.Pointer<ffi.Char> boundary_name;
+
+  /// Exact byte length of `boundary_name`.
+  @ffi.UintPtr()
+  external int boundary_name_len;
+
+  /// Borrowed UTF-8 string key when `boundary_key_type == WEBUI_BOUNDARY_KEY_STRING`, else `NULL`.
+  external ffi.Pointer<ffi.Char> boundary_key_string;
+
+  /// Exact byte length of `boundary_key_string`.
+  @ffi.UintPtr()
+  external int boundary_key_string_len;
+
+  /// Finite numeric key when `boundary_key_type == WEBUI_BOUNDARY_KEY_NUMBER`, else `0.0`.
+  @ffi.Double()
+  external double boundary_key_number;
+
+  /// Response-local occurrence ID passed to `resume`, `resume_current`, and `update`.
+  @ffi.Uint32()
+  external int boundary_instance_id;
+
+  /// Build-local declaration ID.
+  @ffi.Uint32()
+  external int boundary_declaration_id;
+
+  /// Key discriminator (`WEBUI_BOUNDARY_KEY_*`).
+  @webui_boundary_key_type_t()
+  external int boundary_key_type;
+
+  /// True once the document tail and terminal record have been emitted.
+  @ffi.Bool()
+  external bool done;
+
+  /// True when this step stopped at a pending `<boundary>` occurrence.
+  @ffi.Bool()
+  external bool has_boundary;
+
+  /// True when the pending boundary may be deferred out of order via `advance`.
+  @ffi.Bool()
+  external bool boundary_deferrable;
+
+  static ffi.Pointer<webui_streaming_step_view_t> $allocate(
+    ffi.Allocator $allocator, {
+    required ffi.Pointer<ffi.Uint8> bytes,
+    required int bytes_len,
+    required ffi.Pointer<ffi.Char> boundary_owner,
+    required int boundary_owner_len,
+    required ffi.Pointer<ffi.Char> boundary_name,
+    required int boundary_name_len,
+    required ffi.Pointer<ffi.Char> boundary_key_string,
+    required int boundary_key_string_len,
+    required double boundary_key_number,
+    required int boundary_instance_id,
+    required int boundary_declaration_id,
+    required int boundary_key_type,
+    required bool done,
+    required bool has_boundary,
+    required bool boundary_deferrable,
+  }) => $allocator<webui_streaming_step_view_t>()
+    ..ref.bytes = bytes
+    ..ref.bytes_len = bytes_len
+    ..ref.boundary_owner = boundary_owner
+    ..ref.boundary_owner_len = boundary_owner_len
+    ..ref.boundary_name = boundary_name
+    ..ref.boundary_name_len = boundary_name_len
+    ..ref.boundary_key_string = boundary_key_string
+    ..ref.boundary_key_string_len = boundary_key_string_len
+    ..ref.boundary_key_number = boundary_key_number
+    ..ref.boundary_instance_id = boundary_instance_id
+    ..ref.boundary_declaration_id = boundary_declaration_id
+    ..ref.boundary_key_type = boundary_key_type
+    ..ref.done = done
+    ..ref.has_boundary = has_boundary
+    ..ref.boundary_deferrable = boundary_deferrable;
+}

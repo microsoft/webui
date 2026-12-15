@@ -790,12 +790,10 @@ fn collect_boundary_declarations(protocol: &WebUIProtocol) -> BTreeMap<u32, (&st
     for list in protocol.fragments.values() {
         for frag in &list.fragments {
             if let Some(Fragment::Boundary(b)) = frag.fragment.as_ref() {
-                if b.phase() == webui_protocol::BoundaryPhase::Start {
-                    declarations.insert(
-                        b.declaration_id,
-                        (b.owner_fragment_id.as_str(), b.name.as_str()),
-                    );
-                }
+                declarations.insert(
+                    b.declaration_id,
+                    (b.owner_fragment_id.as_str(), b.name.as_str()),
+                );
             }
         }
     }

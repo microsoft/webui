@@ -376,9 +376,13 @@ const {
 } = await import('./streaming.js');
 
 const {
+  configureDpuFallback,
   openSpanCountForTests: __openSpanCountForTests,
   pendingBarrierRootCountForTests: __pendingBarrierRootCountForTests,
 } = await import('./streaming-coordinator.js');
+
+const { streamingHooks } = await import('./streaming-hooks.js');
+const styleCatalogContract = await import('./element/style-catalog-contract.js');
 
 /**
  * The shared activation-outcome contract (`streaming-mode.ts`).
@@ -919,18 +923,88 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__isHaltedForTests(), false);
   });
 
-  test('rejects a gap in runtime BoundaryInstanceId occurrence order', async () => {
+  test('commits boundaries out of order with stateRef deltas and rejects duplicates or out-of-range IDs', async () => {
+    const buildTargetBoundary = (
+      sequence: number,
+      target: number,
+      roots: FakeElement[],
+      bootstrap: object,
+    ): BuiltBoundary => {
+      markStreamedRoots(roots);
+      const start = comment(`wb:${target}`);
+      const end = comment(`/wb:${target}`);
+      const scriptEl = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([
+          sequence,
+          0,
+          target,
+          currentCheckpointPayload({ declarationId: target, ...bootstrap }),
+        ]),
+      });
+      const sentinel = element('webui-hydrate');
+      const root = body();
+      link(root, [start, ...roots, end, scriptEl, sentinel]);
+      return { root, sentinel, scriptEl, startMarker: start, endMarker: end, roots };
+    };
+
+    const activated: Array<{ id: string; state: Record<string, unknown> | undefined }> = [];
+    const root1 = element('ooo-boundary-root', {
+      hook(state) {
+        activated.push({ id: 'b1', state });
+      },
+    });
+    const root0 = element('ooo-boundary-root', {
+      hook(state) {
+        activated.push({ id: 'b0', state });
+      },
+    });
+    predefine('ooo-boundary-root');
+
+    // Boundary 1 arrives FIRST (sequence 0), then boundary 0 arrives SECOND (sequence 1) with stateRef: 0.
+    const b1 = buildUpdatableBoundary(0, 1, [root1], {
+      declarationId: 1,
+      state: { shared: 'yes', one: 1 },
+    });
+    const b0 = buildTargetBoundary(1, 0, [root0], {
+      declarationId: 0,
+      stateRef: 0,
+      stateDelta: { zero: 0 },
+    });
+    enqueue(b1.sentinel);
+    enqueue(b0.sentinel);
+    await flush();
+
+    assert.equal(__isHaltedForTests(), false);
+    assert.deepEqual(activated, [
+      { id: 'b1', state: { shared: 'yes', one: 1 } },
+      { id: 'b0', state: { shared: 'yes', one: 1, zero: 0 } },
+    ]);
+
+    // Duplicate boundary ID (target 1 again at sequence 2) must fail closed.
     const previousError = console.error;
     console.error = () => {};
     try {
-      const root = element('gap-boundary-root', { hook() {} });
-      predefine('gap-boundary-root');
-      const boundary = buildUpdatableBoundary(
-        0,
-        1,
-        [root],
-        { declarationId: 4 },
-      );
+      const dupRoot = element('ooo-boundary-root', { hook() {} });
+      const dup = buildTargetBoundary(2, 1, [dupRoot], { declarationId: 1 });
+      enqueue(dup.sentinel);
+      await flush();
+
+      assert.equal(__isHaltedForTests(), true);
+      assertScaffoldCleaned(dup);
+      assert.equal(hasStreamingAttrs(dupRoot), false);
+    } finally {
+      console.error = previousError;
+    }
+  });
+
+  test('rejects out-of-range runtime BoundaryInstanceId', async () => {
+    const previousError = console.error;
+    console.error = () => {};
+    try {
+      const root = element('oor-boundary-root', { hook() {} });
+      predefine('oor-boundary-root');
+      const boundary = buildUpdatableBoundary(0, 512, [root], { declarationId: 4 });
 
       enqueue(boundary.sentinel);
       await flush();
@@ -1714,6 +1788,86 @@ describe('streaming coordinator pipeline', () => {
       'the abandoned drain does not complete the superseded document',
     );
   });
+
+  for (const resumeBeforeYield of [false, true]) {
+    test(`time-sliced drain honors DPU fallback pause across yields (resumeBeforeYield=${resumeBeforeYield})`, async () => {
+      (globalThis as unknown as { window: { __WEBUI_STREAMING_DEBUG__: boolean } })
+        .window.__WEBUI_STREAMING_DEBUG__ = true;
+      (globalThis as unknown as { window: { __WEBUI_STREAMING_SLICE_MS__: number } })
+        .window.__WEBUI_STREAMING_SLICE_MS__ = 0.0001;
+
+      const g = globalThis as unknown as { scheduler?: { yield?: () => Promise<void> } };
+      const origScheduler = g.scheduler;
+      let releaseFirstYield: (() => void) | undefined;
+      let yieldCount = 0;
+      g.scheduler = {
+        yield: () => {
+          yieldCount++;
+          if (yieldCount === 1) {
+            return new Promise<void>((resolve) => {
+              releaseFirstYield = resolve;
+            });
+          }
+          return Promise.resolve();
+        },
+      };
+
+      try {
+        const inlineRoot = element('slice-inline', { hook() {} });
+        const deferredRoot = element('slice-deferred', { hook() {} });
+        predefine('slice-inline', 'slice-deferred');
+
+        // Inline boundary 0 starts draining and yields before terminal (seq 2).
+        enqueue(buildBoundary(0, 0, [inlineRoot], { state: {} }).sentinel);
+        enqueue(buildMarkerless(2, 1, {}).sentinel);
+
+        await flush();
+        assert.equal(yieldCount, 1, 'drain yielded after consuming seq 0');
+        assert.deepEqual(
+          boundaryEvents().map((e) => (e.detail as { sequence: number }).sequence),
+          [0],
+        );
+
+        // Fallback load pauses while the slice is yielded; deferred boundary (seq 1)
+        // is not yet in the queue when pause begins.
+        configureDpuFallback(null, true);
+
+        if (resumeBeforeYield) {
+          // Fallback finishes BEFORE the yielded slice resumes: sorting must drop
+          // already-consumed seq 0 (whose script was removed) and order [seq 1, seq 2].
+          enqueue(buildBoundary(1, 0, [deferredRoot], { state: {}, instanceId: 1 }).sentinel);
+          configureDpuFallback(null, false);
+          releaseFirstYield!();
+          await settle();
+        } else {
+          // Yielded slice resumes WHILE still paused: must NOT consume seq 2 yet!
+          releaseFirstYield!();
+          await flush();
+          assert.equal(__isHaltedForTests(), false, 'must stay paused instead of halting on seq 2');
+          assert.deepEqual(
+            boundaryEvents().map((e) => (e.detail as { sequence: number }).sequence),
+            [0],
+          );
+          enqueue(buildBoundary(1, 0, [deferredRoot], { state: {}, instanceId: 1 }).sentinel);
+          configureDpuFallback(null, false);
+          await settle();
+        }
+
+        assert.equal(__isHaltedForTests(), false);
+        assert.deepEqual(
+          boundaryEvents().map((e) => (e.detail as { sequence: number }).sequence),
+          [0, 1, 2],
+          'preserves exact wire order',
+        );
+        assert.equal(
+          dispatchedEvents.filter((e) => e.type === 'webui:hydration-complete').length,
+          1,
+        );
+      } finally {
+        g.scheduler = origScheduler;
+      }
+    });
+  }
   test('a state update commit is observable, not just checkpoints', async () => {
     (globalThis as unknown as { window: { __WEBUI_STREAMING_DEBUG__: boolean } })
       .window.__WEBUI_STREAMING_DEBUG__ = true;
@@ -1735,6 +1889,140 @@ describe('streaming coordinator pipeline', () => {
       ['checkpoint', 'update', 'terminal'],
       'the update commit reports its own signal',
     );
+  });
+
+  test('bare startStreaming() hydrates entry-document out-of-order boundaries without optional hooks and fails closed on span records', async () => {
+    const savedSpans = streamingHooks.spans;
+    const savedStyles = streamingHooks.styles;
+    const savedStaticHosts = streamingHooks.staticHosts;
+    const previousError = console.error;
+    const errors: string[] = [];
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    try {
+      streamingHooks.spans = undefined;
+      streamingHooks.styles = undefined;
+      streamingHooks.staticHosts = undefined;
+
+      const hydrated: string[] = [];
+      const b2Root = element('lite-fast', { hook() { hydrated.push('fast'); } });
+      const b0Root = element('lite-slow', { hook() { hydrated.push('slow'); } });
+      predefine('lite-fast', 'lite-slow');
+
+      enqueue(buildBoundary(0, 2, [b2Root], { state: { slot: 2 }, instanceId: 2 }).sentinel);
+      enqueue(buildBoundary(1, 0, [b0Root], { state: { slot: 0 }, instanceId: 0 }).sentinel);
+      enqueue(buildMarkerless(2, 1, {}).sentinel);
+      await flush();
+
+      assert.equal(__isHaltedForTests(), false);
+      assert.deepEqual(hydrated, ['fast', 'slow']);
+      assert.equal(dispatchedEvents.some((e) => e.type === 'webui:hydration-complete'), true);
+
+      // A span completion record without streamingSpans() installed must fail closed.
+      __resetStreamingCoordinatorForTests();
+      const spanHost = element('lite-span', { hook() {} });
+      predefine('lite-span');
+      const span = buildSpanCompletion(0, 0, spanHost, { state: {} });
+      enqueue(span.sentinel);
+      await flush();
+
+      assert.equal(__isHaltedForTests(), true);
+      assert.ok(errors.some((m) => m.includes('spans disabled')), `expected spans disabled error, got: ${errors.join('; ')}`);
+    } finally {
+      console.error = previousError;
+      streamingHooks.spans = savedSpans;
+      streamingHooks.styles = savedStyles;
+      streamingHooks.staticHosts = savedStaticHosts;
+    }
+  });
+
+  test('streaming bootstrap skips well-formed empty style deltas while preserving non-empty and malformed payloads', async () => {
+    const { applyBoundaryBootstrap } = await import('./streaming-bootstrap.js');
+    const savedStyles = streamingHooks.styles;
+    const previousBridge = styleCatalogContract.styleCatalogBridge;
+    streamingHooks.styles = undefined;
+    if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
+    styleCatalogContract.installStyleCatalogBridge(undefined as never);
+    try {
+      for (const strategy of ['link', 'style', 'module'] as const) {
+        applyBoundaryBootstrap({
+          declarationId: 0,
+          componentStyles: { version: 1, strategy, resources: {}, closures: {} },
+        });
+      }
+      const queuedEmpty = (styleCatalogContract.pendingCatalogStyles ?? [])
+        .filter((entry) => (entry[1] ?? document) === document);
+      assert.equal(queuedEmpty.length, 0);
+
+      const nonEmpty = { version: 1, strategy: 'link', resources: { a: { kind: 'link', href: 'a.css' } }, closures: {} };
+      const malformed = { version: 2, strategy: 'link', resources: {}, closures: {} };
+      const badStrategy = { version: 1, strategy: 'invalid', resources: {}, closures: {} };
+      for (const componentStyles of [nonEmpty, malformed, badStrategy]) {
+        applyBoundaryBootstrap({ declarationId: 0, componentStyles: componentStyles as never });
+      }
+      const queuedNonEmpty = (styleCatalogContract.pendingCatalogStyles ?? [])
+        .filter((entry) => (entry[1] ?? document) === document);
+      assert.equal(queuedNonEmpty.length, 3);
+    } finally {
+      if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
+      styleCatalogContract.installStyleCatalogBridge(previousBridge as never);
+      streamingHooks.styles = savedStyles;
+    }
+  });
+
+  test('nonempty queued componentStyles survive terminal for a late style installer', async () => {
+    const savedStyles = streamingHooks.styles;
+    const previousBridge = styleCatalogContract.styleCatalogBridge;
+    streamingHooks.styles = undefined;
+    if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
+    styleCatalogContract.installStyleCatalogBridge(undefined as never);
+    const panel = element('late-link-card', { hook() {} });
+    predefine('late-link-card');
+    const nonEmptyCatalog = {
+      version: 1,
+      strategy: 'link',
+      resources: { 'late-link-card': { kind: 'link', href: '/late-link-card.css' } },
+      closures: { 'late-link-card': ['late-link-card'] },
+    };
+    const emptyCatalog = { version: 1, strategy: 'link', resources: {}, closures: {} };
+    try {
+      enqueue(buildBoundary(0, 0, [panel], {
+        inventory: '01',
+        componentStyles: nonEmptyCatalog,
+      }).sentinel);
+      enqueue(buildBoundary(1, 0, [], {
+        componentStyles: emptyCatalog,
+      }).sentinel);
+      enqueue(buildMarkerless(2, 1, {}).sentinel);
+      await flush();
+
+      assert.equal(__isHaltedForTests(), false);
+      assert.equal(__getLifecycleStateForTests().completed, true);
+      assert.equal(webuiGlobal().inventory, '01');
+
+      const queued = (styleCatalogContract.pendingCatalogStyles ?? [])
+        .filter((entry) => (entry[1] ?? document) === document)
+        .map((entry) => entry[0]);
+      assert.equal(queued.length, 1, 'terminal must retain nonempty queued catalogs and filter empty deltas');
+      assert.deepEqual(queued[0], nonEmptyCatalog);
+
+      const registered: unknown[] = [];
+      styleCatalogContract.installStyleCatalogBridge([
+        (v) => v as never,
+        () => {},
+        () => {},
+        (v) => {
+          registered.push(v);
+          return v as never;
+        },
+        () => false,
+      ]);
+      assert.equal(styleCatalogContract.pendingCatalogStyles, undefined);
+      assert.deepEqual(registered, [nonEmptyCatalog]);
+    } finally {
+      if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
+      styleCatalogContract.installStyleCatalogBridge(previousBridge as never);
+      streamingHooks.styles = savedStyles;
+    }
   });
 
   test('every commit is marked in the performance timeline without a listener', async () => {
@@ -2111,6 +2399,49 @@ describe('streaming coordinator pipeline', () => {
     enqueue(buildMarkerless(2, 1, {}).sentinel);
     await flush();
     assert.equal(__getLifecycleStateForTests().completed, true);
+  });
+
+  test('walks past an anchor ancestor with a string host property to find its enclosing span', async () => {
+    const order: string[] = [];
+    let parentActive = false;
+    let parent!: FakeElement;
+    const child = element('anchor-child', {
+      hook(_state, bypassAncestor) {
+        if (!parentActive && bypassAncestor !== parent) return ACTIVATION_ANCESTOR_BARRIER;
+        order.push('child');
+        return ACTIVATION_ACTIVATED;
+      },
+    });
+    parent = element('anchor-parent', {
+      hook() {
+        parentActive = true;
+        order.push('parent');
+      },
+    });
+    const scenario = buildSpanScenario(parent, child, { enclosingMarker: 0 });
+    // Real HTMLAnchorElement / HTMLAreaElement expose a non-empty string `.host`.
+    const linkEl = element('a', { attrs: { href: 'https://example.com/item' } });
+    (linkEl as unknown as { host: string }).host = 'example.com';
+    link(linkEl, [
+      scenario.boundaryStart,
+      child,
+      scenario.boundaryEnd,
+      scenario.boundaryScript,
+      scenario.boundarySentinel,
+    ]);
+    link(parent, [linkEl]);
+    predefine('anchor-child', 'anchor-parent');
+
+    enqueue(scenario.boundarySentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+    assert.deepEqual(order, ['child']);
+    assert.equal(__openSpanCountForTests(), 1);
+
+    enqueue(scenario.spanSentinel);
+    await flush();
+    assert.deepEqual(order, ['child', 'parent']);
+    assert.equal(__openSpanCountForTests(), 0);
   });
 
   test('keeps an unmarked or mismatched early child behind the ancestor barrier', async () => {
@@ -2994,6 +3325,353 @@ describe('streaming coordinator pipeline', () => {
 
     assert.equal(__isHaltedForTests(), true, 'overflow halts the coordinator');
     assertScaffoldCleaned(overflow);
+  });
+
+  test('paused fallback replay admits 512 checkpoints plus terminal incrementally within the unread-queue bound', async () => {
+    const hydrated: number[] = [];
+    predefine('replay-cell');
+
+    configureDpuFallback(null, true);
+    // Terminal arrives first while fallback import is pending.
+    enqueue(buildMarkerless(512, 1, {}).sentinel);
+    // Fallback connects all 512 buffered checkpoints in reverse order before unpausing.
+    for (let i = 511; i >= 0; i--) {
+      const cell = element('replay-cell', { hook() { hydrated.push(i); } });
+      enqueue(buildBoundary(i, 0, [cell], { state: { i } }).sentinel);
+    }
+
+    configureDpuFallback(null, false);
+    await flush();
+
+    assert.equal(__isHaltedForTests(), false, '512 deferred checkpoints + terminal must not overflow unread queue');
+    assert.equal(hydrated.length, 512);
+    assert.equal(hydrated[0], 0);
+    assert.equal(hydrated[511], 511);
+    assert.equal(__getLifecycleStateForTests().completed, true);
+  });
+
+  test('latched DOMContentLoaded waits for sliced fallback replay drain before checking truncation', async () => {
+    const win = window as unknown as { __WEBUI_STREAMING_SLICE_MS__?: number };
+    const savedSlice = win.__WEBUI_STREAMING_SLICE_MS__;
+    const savedReadyState = (document as unknown as { readyState?: string }).readyState;
+    const { messages, restore } = captureErrors();
+    try {
+      // 1) Valid stream: DOMContentLoaded fires while paused, sliced drain yields between checkpoints.
+      win.__WEBUI_STREAMING_SLICE_MS__ = 0.0001;
+      (document as unknown as { readyState: string }).readyState = 'complete';
+      predefine('slice-cell');
+      const seen: number[] = [];
+
+      configureDpuFallback(null, true);
+      __installTruncationGuardForTests();
+      await flush();
+
+      enqueue(buildMarkerless(3, 1, {}).sentinel);
+      for (let i = 0; i < 3; i++) {
+        const cell = element('slice-cell', {
+          hook() {
+            // Busy-wait ~1ms so sliced drain yields between checkpoints.
+            const t0 = performance.now();
+            while (performance.now() - t0 < 1) { /* spin */ }
+            seen.push(i);
+          },
+        });
+        enqueue(buildBoundary(i, 0, [cell], { state: {} }).sentinel);
+      }
+
+      configureDpuFallback(null, false);
+      const deadline = Date.now() + 2000;
+      while (
+        !__getLifecycleStateForTests().completed &&
+        !__isHaltedForTests() &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await flush();
+
+      assert.equal(__isHaltedForTests(), false, `sliced replay must not falsely truncate: ${messages.join('; ')}`);
+      assert.deepEqual(seen, [0, 1, 2]);
+      assert.equal(__getLifecycleStateForTests().completed, true);
+
+      // 2) Truncated stream with 0 buffered records still fails once unpaused.
+      __resetStreamingCoordinatorForTests();
+      configureDpuFallback(null, true);
+      __installTruncationGuardForTests();
+      await flush();
+      assert.equal(__isHaltedForTests(), false, 'must stay paused while fallback loads');
+      configureDpuFallback(null, false);
+      await flush();
+      assert.equal(__isHaltedForTests(), true, 'empty truncated stream must fail after unpause');
+      assertLogged(messages, 'truncated stream before terminal');
+    } finally {
+      restore();
+      win.__WEBUI_STREAMING_SLICE_MS__ = savedSlice;
+      if (savedReadyState !== undefined) {
+        (document as unknown as { readyState: string }).readyState = savedReadyState;
+      }
+    }
+  });
+
+  test('halt cancels pending fallback without flushing and disconnects late fallback registration', async () => {
+    const { messages, restore } = captureErrors();
+    try {
+      const calls: Array<boolean | undefined> = [];
+      configureDpuFallback([(flushFlag) => calls.push(flushFlag)], true);
+      // Overflow the paused replay buffer (MAX_REPLAY_RECORDS = 4096) to trigger a halt.
+      for (let i = 0; i < 4097; i++) {
+        enqueue(buildStateUpdate(i, 0, { n: i }).sentinel);
+      }
+      assert.equal(__isHaltedForTests(), true);
+      assert.deepEqual(calls, [undefined], 'halt must cancel fallback without forcing open-template flush');
+      assertLogged(messages, 'queued boundaries exceed 4096');
+
+      // A late fallback registration after halt must disconnect immediately instead of installing.
+      let lateDisconnected = 0;
+      let lateFlushed = 0;
+      configureDpuFallback([() => { lateDisconnected++; }, () => { lateFlushed++; }], false);
+      assert.equal(lateDisconnected, 1);
+      assert.equal(lateFlushed, 0);
+
+      // Contrast: normal terminal completion passes flush=true so trailing open templates settle.
+      __resetStreamingCoordinatorForTests();
+      const terminalCalls: Array<boolean | undefined> = [];
+      configureDpuFallback([(flushFlag) => terminalCalls.push(flushFlag), () => {}], false);
+      enqueue(buildMarkerless(0, 1, {}).sentinel);
+      await flush();
+      assert.equal(__isHaltedForTests(), false);
+      assert.deepEqual(terminalCalls, [true]);
+    } finally {
+      restore();
+    }
+  });
+
+  test('drains gap-free updates for committed updatable boundaries while fallback is paused without completing early', async () => {
+    let lastCount = -1;
+    let updateCalls = 0;
+    const ticker = element('live-ticker', {
+      hook() {},
+      setState(state) {
+        updateCalls++;
+        lastCount = state.count as number;
+      },
+    });
+    predefine('live-ticker');
+
+    // Commit boundary 0 as Updatable (seq 0).
+    enqueue(buildUpdatableBoundary(0, 0, [ticker], { state: { count: 0 } }).sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+
+    // Pause for a scriptless deferred Final patch (emits no numbered record).
+    configureDpuFallback([() => {}], true);
+
+    // Stream 4,200 gap-free updates across parser turns (> MAX_REPLAY_RECORDS = 4,096).
+    const total = 4200;
+    for (let batch = 0; batch < total; batch += 64) {
+      const end = Math.min(batch + 64, total);
+      for (let i = batch; i < end; i++) {
+        enqueue(buildStateUpdate(i + 1, 0, { count: i + 1 }).sentinel);
+      }
+      await flush();
+    }
+    assert.equal(__isHaltedForTests(), false, 'sustained gap-free updates must not hit replay cap');
+    assert.equal(updateCalls, total);
+    assert.equal(lastCount, total);
+
+    // An update with a sequence gap (missing checkpoint seq total+1) MUST stay buffered until unpause.
+    const latePanel = element('late-panel', { hook() {} });
+    predefine('late-panel');
+    enqueue(buildStateUpdate(total + 2, 0, { count: total + 2 }).sentinel);
+    await flush();
+    assert.equal(lastCount, total, 'gapped update must wait for missing checkpoint');
+
+    // Terminal MUST also wait until fallback finishes adopting outstanding patches and unpauses.
+    enqueue(buildMarkerless(total + 3, 1, {}).sentinel);
+    await flush();
+    assert.equal(__getLifecycleStateForTests().completed, false, 'terminal must wait while paused');
+
+    // Fallback adopts the missing checkpoint (seq total+1, boundaryId 1) and unpauses.
+    enqueue(buildUpdatableBoundary(total + 1, 1, [latePanel], { state: {} }).sentinel);
+    configureDpuFallback(null, false);
+    await flush();
+
+    assert.equal(__isHaltedForTests(), false);
+    assert.equal(lastCount, total + 2);
+    assert.equal(__getLifecycleStateForTests().completed, true);
+
+    // Gap-free terminal right after a scriptless deferred patch must ALSO wait until unpause.
+    __resetStreamingCoordinatorForTests();
+    __resetLifecycleForTests();
+    beginStreamingGate();
+    let count2 = 0;
+    const ticker2 = element('live-ticker-2', {
+      hook() {},
+      setState(state) {
+        count2 = state.count as number;
+      },
+    });
+    predefine('live-ticker-2');
+    enqueue(buildUpdatableBoundary(0, 0, [ticker2], { state: { count: 0 } }).sentinel);
+    await flush();
+    configureDpuFallback([() => {}], true);
+    enqueue(buildStateUpdate(1, 0, { count: 7 }).sentinel);
+    enqueue(buildMarkerless(2, 1, {}).sentinel);
+    await flush();
+    assert.equal(count2, 7, 'gap-free update ahead of terminal drains immediately');
+    assert.equal(__getLifecycleStateForTests().completed, false, 'gap-free terminal must still wait for unpause');
+    configureDpuFallback(null, false);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+    assert.equal(__getLifecycleStateForTests().completed, true);
+  });
+
+  test('does not re-decode a blocked paused head on subsequent parser turns and clears blocked state on unpause, halt, and reset', async () => {
+    const origParse = JSON.parse;
+    let parseCalls = 0;
+    const parseSpy: typeof JSON.parse = function (text, reviver) {
+      parseCalls++;
+      return origParse.call(JSON, text, reviver);
+    };
+
+    const counts: number[] = [];
+    const ticker = element('blocked-ticker', {
+      hook() {},
+      setState(state) {
+        counts.push(state.count as number);
+      },
+    });
+    const latePanel = element('blocked-late', { hook() {} });
+    predefine('blocked-ticker', 'blocked-late');
+
+    try {
+      // Commit boundary 0 as Updatable (seq 0) and pause while fallback loads.
+      enqueue(buildUpdatableBoundary(0, 0, [ticker], { state: { count: 0 } }).sentinel);
+      await flush();
+      configureDpuFallback([() => {}], true);
+
+      JSON.parse = parseSpy;
+
+      // One gap-free update (seq 1) still drains normally.
+      enqueue(buildStateUpdate(1, 0, { count: 1 }).sentinel);
+      await flush();
+      assert.deepEqual(counts, [1]);
+      assert.equal(parseCalls, 1);
+
+      // First gapped update (seq 3, behind unadopted checkpoint seq 2) is decoded once, then blocks.
+      enqueue(buildStateUpdate(3, 0, { count: 3 }).sentinel);
+      await flush();
+      assert.deepEqual(counts, [1]);
+      assert.equal(parseCalls, 2);
+
+      // 15 subsequent parser turns (including re-registering disconnect via configureDpuFallback(..., true))
+      // must perform ZERO additional JSON.parse calls on the blocked head.
+      for (let seq = 4; seq < 19; seq++) {
+        enqueue(buildStateUpdate(seq, 0, { count: seq }).sentinel);
+        await flush();
+      }
+      configureDpuFallback([() => {}], true);
+      enqueue(buildUpdatableBoundary(2, 1, [latePanel], { state: {} }).sentinel);
+      await flush();
+      assert.equal(parseCalls, 2, 'blocked head must not be re-decoded on later parser turns');
+
+      // Unpausing reorders and drains seq 2..18 cleanly.
+      configureDpuFallback(null, false);
+      enqueue(buildMarkerless(19, 1, {}).sentinel);
+      await flush();
+      assert.equal(__isHaltedForTests(), false);
+      assert.equal(counts.length, 17);
+      assert.equal(counts[counts.length - 1], 18);
+      assert.equal(__getLifecycleStateForTests().completed, true);
+
+      // Blocked state must also clear on halt + reset so a new paused session drains gap-free updates.
+      JSON.parse = origParse;
+      __resetStreamingCoordinatorForTests();
+      __resetLifecycleForTests();
+      beginStreamingGate();
+      const { restore } = captureErrors();
+      try {
+        let countAfterReset = 0;
+        const t2 = element('blocked-ticker-2', {
+          hook() {},
+          setState(state) {
+            countAfterReset = state.count as number;
+          },
+        });
+        predefine('blocked-ticker-2');
+        enqueue(buildUpdatableBoundary(0, 0, [t2], { state: { count: 0 } }).sentinel);
+        await flush();
+        configureDpuFallback([() => {}], true);
+        // Trigger blocked state (seq 2 ahead of seq 1), then overflow replay to halt.
+        enqueue(buildStateUpdate(2, 0, { count: 2 }).sentinel);
+        await flush();
+        for (let i = 0; i < 4096; i++) {
+          enqueue(buildStateUpdate(i + 3, 0, { count: i + 3 }).sentinel);
+        }
+        assert.equal(__isHaltedForTests(), true);
+
+        // Reset and verify gap-free paused updates drain immediately (not stuck blocked).
+        __resetStreamingCoordinatorForTests();
+        __resetLifecycleForTests();
+        beginStreamingGate();
+        enqueue(buildUpdatableBoundary(0, 0, [t2], { state: { count: 0 } }).sentinel);
+        await flush();
+        configureDpuFallback([() => {}], true);
+        enqueue(buildStateUpdate(1, 0, { count: 99 }).sentinel);
+        await flush();
+        assert.equal(countAfterReset, 99);
+      } finally {
+        restore();
+      }
+    } finally {
+      JSON.parse = origParse;
+    }
+  });
+
+  test('successful state updates avoid diagnostic tagName reads until a root fails', async () => {
+    const { applyStateUpdate } = await import('./streaming-state.js');
+    let tagReads = 0;
+    const received: Record<string, unknown>[] = [];
+    const okRoot = {
+      get tagName() {
+        tagReads++;
+        return 'LIVE-CARD';
+      },
+      setState(patch: Record<string, unknown>) {
+        received.push(patch);
+      },
+    } as unknown as Element;
+
+    assert.equal(applyStateUpdate(okRoot, { count: 1 }), null);
+    assert.deepEqual(received, [{ count: 1 }]);
+    assert.equal(tagReads, 0, 'successful update must not read or lowercase tagName');
+
+    const missingSetter = {
+      get tagName() {
+        tagReads++;
+        return 'NO-SETTER';
+      },
+    } as unknown as Element;
+    assert.equal(applyStateUpdate(missingSetter, { count: 2 }), '<no-setter> lacks setState()');
+    assert.equal(tagReads, 1);
+
+    const { messages, restore } = captureErrors();
+    try {
+      const throwingRoot = {
+        get tagName() {
+          tagReads++;
+          return 'BAD-CARD';
+        },
+        setState() {
+          throw new Error('boom');
+        },
+      } as unknown as Element;
+      assert.equal(applyStateUpdate(throwingRoot, { count: 3 }), null);
+      assert.equal(tagReads, 2);
+      assertLogged(messages, 'state update failed for <bad-card>: boom');
+    } finally {
+      restore();
+    }
   });
 
   test('an element-cap breach aborts instead of partially committing', async () => {

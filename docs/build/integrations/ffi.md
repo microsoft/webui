@@ -158,10 +158,12 @@ void webui_free(char *string_ptr);
 Free a string returned by a WebUI protocol operation such as
 `webui_protocol_render_partial`. Passing `NULL` is a safe no-op.
 
-Never pass an opaque handle to `webui_free`: release a document from
-`webui_handler_render` with `webui_render_free`, and streaming
-steps and sessions with their own destroy functions. C converts these `void *`
-handles to `char *` silently, so the compiler will not catch the mistake.
+Never pass an opaque handle or borrowed buffer to `webui_free`: release a
+document from `webui_handler_render` with `webui_render_free`, and a streaming
+session with `webui_streaming_session_destroy` (borrowed pointers in
+`webui_streaming_step_view_t` and from `webui_streaming_session_update` are
+owned by the session and must not be freed). C converts these `void *` handles
+to `char *` silently, so the compiler will not catch the mistake.
 
 ### webui_last_error
 
@@ -332,46 +334,46 @@ protocol-byte pointer for a handle.
 ### Progressive streaming sessions
 
 A streaming session lets a C host render one response in chunks it writes
-itself. Start, resume, and advance return owned step handles with borrowed byte
-slices; update returns an owned byte buffer. WebUI never touches your socket,
-so backpressure and cancellation stay yours.
+itself. Start, resume, resume-current, and advance populate a caller-provided
+flat `webui_streaming_step_view_t` struct in a single C ABI crossing, borrowing
+both HTML bytes and optional boundary descriptor strings directly from the
+session's reusable buffers; update borrows its state-only patch bytes directly
+as well (zero per-step heap allocations and no `webui_free` required). WebUI
+never touches your socket, so backpressure and cancellation stay yours.
 
 ```c
 webui_streaming_session_t *session = webui_streaming_session_create(
     handler, protocol, "index.html", "/");
 
-webui_streaming_step_t *step =
-    webui_streaming_session_start(session, initial_state_json);
-if (step == NULL) {
+webui_streaming_step_view_t step = {0};
+bool ok = webui_streaming_session_start(session, initial_state_json, &step);
+if (!ok) {
     fprintf(stderr, "%s\n", webui_last_error());
 }
 
-while (step != NULL) {
-    uintptr_t bytes_len = 0;
-    const uint8_t *bytes = webui_streaming_step_bytes(step, &bytes_len);
-    send_all(socket, bytes, bytes_len);
-    if (webui_streaming_step_done(step)) {
-        webui_streaming_step_destroy(step);
+while (ok) {
+    if (step.bytes_len > 0) {
+        send_all(socket, step.bytes, step.bytes_len);
+    }
+    if (step.done) {
         break;
     }
 
-    if (webui_streaming_step_has_boundary(step)) {
-        /* Copies owner, name, typed key, and IDs from the step accessors. */
-        struct app_boundary target = copy_boundary_descriptor(step);
-        webui_streaming_step_destroy(step);
-
+    if (step.has_boundary) {
+        /* Copy any borrowed fields needed across the next session call. */
+        struct app_boundary target = copy_boundary_descriptor(&step);
         const char *state_json = load_state(&target);
-        step = webui_streaming_session_resume(
+        ok = webui_streaming_session_resume(
             session,
             target.instance_id,
             state_json,
-            WEBUI_BOUNDARY_MODE_FINAL);
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &step);
         free_boundary_descriptor(&target);
     } else {
-        webui_streaming_step_destroy(step);
-        step = webui_streaming_session_advance(session);
+        ok = webui_streaming_session_advance(session, &step);
     }
-    if (step == NULL) {
+    if (!ok) {
         fprintf(stderr, "%s\n", webui_last_error());
         break;
     }
@@ -384,20 +386,21 @@ webui_streaming_session_destroy(session);
 |----------|--------|
 | `webui_streaming_session_create(handler, protocol, entry_id, request_path)` | Session handle, or `NULL`. Inherits the handler's nonce (set with `webui_handler_set_nonce`); head/body injection travels through the reserved `$webui` state key on `state_json`, not through this call. |
 | `webui_streaming_session_destroy(session)` | Releases the session. `NULL` is a safe no-op. |
-| `webui_streaming_session_start(session, state_json)` | Owned step through the first runtime occurrence or terminal, or `NULL` |
-| `webui_streaming_session_resume(session, instance_id, state_json, mode)` | Owned step containing only the pending occurrence through its checkpoint |
-| `webui_streaming_session_advance(session)` | Owned step containing following parent bytes through the next occurrence or terminal |
-| `webui_streaming_session_update(session, instance_id, patch_json, out_len)` | Projected state bytes for a committed updatable occurrence |
-| `webui_streaming_step_bytes(step, out_len)` | Borrow binary-safe step bytes until destroy |
-| `webui_streaming_step_done(step)` / `webui_streaming_step_has_boundary(step)` | Read completion and descriptor presence |
-| `webui_streaming_step_boundary_*` | Read IDs, owner/name slices, key type, and typed key |
-| `webui_streaming_step_destroy(step)` | Release the opaque step and all borrowed pointers |
+| `webui_streaming_session_start(session, state_json, out_step)` | Populates `out_step` through the first runtime occurrence or terminal; returns `true` on success |
+| `webui_streaming_session_resume(session, instance_id, state_json, mode, out_step)` | Populates `out_step` with only the targeted occurrence (inline in-order or out-of-order `<template for>` patch) |
+| `webui_streaming_session_resume_current(session, instance_id, mode, out_step)` | Commit a pending or deferred occurrence against retained state into `out_step` |
+| `webui_streaming_session_advance(session, out_step)` | Following parent bytes after a commit, defer a pending `deferrable` occurrence with its placeholder, or emit terminal once all deferred occurrences have resumed |
+| `webui_streaming_session_deferred_count(session)` | Number of deferred occurrences still awaiting resume |
+| `webui_streaming_session_update(session, instance_id, patch_json, out_bytes, out_len)` | Borrows projected state bytes for a committed updatable occurrence directly from the session |
 
-`webui_streaming_step_t` is opaque. Step bytes, owner, name, and string keys are
-borrowed slices with explicit lengths and are not NUL-terminated. Key type is
-none, string, or number; numeric keys are returned as `double`. Copy any
-descriptor values needed after destroying the step. Free update bytes with
-`webui_free`.
+`webui_streaming_step_view_t` is a flat C struct containing borrowed slices
+(`bytes`, `boundary_owner`, `boundary_name`, `boundary_key_string`) with
+explicit byte lengths (not NUL-terminated), `done`, `has_boundary`,
+`boundary_deferrable`, `boundary_instance_id`, `boundary_declaration_id`,
+`boundary_key_type`, and `boundary_key_number`. All borrowed pointers from step
+views and `webui_streaming_session_update` remain valid until the next call on
+the same session or `webui_streaming_session_destroy` — never pass them to
+`webui_free`. Copy any descriptor values needed across the next call.
 
 If a step has a descriptor, call `resume`. If it has neither a descriptor nor
 `done`, call `advance`. If `done` is true, the response is complete. `resume`
@@ -444,8 +447,7 @@ Two rules to remember:
 |---|---|---|
 | `webui_handler_render` handle and borrowed bytes | Caller | `webui_render_free(result)` |
 | Partial, component-template, and token strings | Caller | `webui_free(ptr)` |
-| Streaming update bytes | Caller | `webui_free(ptr)` |
-| Streaming step handle and borrowed fields | Caller | `webui_streaming_step_destroy(step)` |
+| Streaming step view & update borrowed pointers | Session (do **not** free) | Valid until next session call or `webui_streaming_session_destroy(ptr)` |
 | `webui_last_error` | Library (do **not** free) | Replaced on next call |
 | `webui_handler_create` | Caller | `webui_handler_destroy(ptr)` |
 | `webui_handler_create_with_plugin` | Caller | `webui_handler_destroy(ptr)` |

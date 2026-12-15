@@ -530,35 +530,53 @@ metadata must be produced by compatible compiler/handler versions.
 
 Progressive HTML streaming is an explicit response mode, separate from ordinary
 rendering and JSON/NDJSON navigation. Authors place `<boundary>` around
-independently paced content in an entry or reusable component. A declaration
-can be reached through the selected route or condition, but boundaries cannot
-nest or execute inside a repeat. A repeat *inside* one boundary is allowed.
-Multiple simultaneous occurrences of one declaration require stable keys.
-The compiler rejects placements the HTML parser would move or that cross an
-incomplete hydration scope.
+independently paced content in an entry or reusable component, with an optional
+direct `<fallback>` child for deferred placeholder markup. A declaration can be
+reached through the selected route or condition, but boundaries cannot nest or
+execute inside a repeat. A repeat *inside* one boundary is allowed. Multiple
+simultaneous occurrences of one declaration require stable keys. The compiler
+rejects placements the HTML parser would move, foreign namespaces (`<svg>`,
+`<math>`), boundaries crossing an incomplete hydration scope, and out-of-order
+deferral declarations (`<fallback>` or `defer`) placed inside a ShadowRoot or
+enclosing component template.
 
-The host drives one response session: `start` writes up to the next occurrence,
-`resume` writes and flushes only that occurrence, and `advance` writes the
-following parent/tail bytes until the next occurrence or terminal. An
-updatable occurrence can receive state-only `update` records while the
-response remains open. A session retains its continuation and a bounded
-projection of parent state; it does not recompute the document or clone the
-entire state tree on every resume. Calls out of order fail before writing.
-After a transport failure the committed prefix cannot be rewound.
+The host drives one response session with hybrid in-order and out-of-order
+control using the same verbs: `start` writes up to the next occurrence;
+`resume` / `resume_current` writes and flushes only that occurrence; `advance`
+writes following parent/tail bytes after a committed occurrence, **or defers a
+pending Document-HTML occurrence** by emitting a Declarative Partial Updates
+placeholder (`<?marker name="wb{id}">` or `<?start name="wb{id}">...<?end>`)
+and parking only its compact continuation frame and lexical scope while
+flushing the rest of the shell to `body_end`. Once the shell reaches
+`body_end`, deferred occurrences can be resolved in any completion order via
+`resume` / `resume_current`, emitting `<template for="wb{id}">...</template>`
+patches at the tail of `<body>` with preload links hoisted ahead of each
+`<template for>` (and scriptless pure-HTML boundaries omitting JSON and
+sentinel scaffolding). An updatable occurrence (in-order or out-of-order) can
+receive state-only `update` records while the response remains open. A session
+retains a bounded projection of parent state rather than cloning the entire
+state tree on every resume. Calls out of order fail before writing. After a
+transport failure the committed prefix cannot be rewound.
 
-Records are ordered and response-local. Each checkpoint brings the additive
-template, style, inventory, route, and state information needed to activate
-its range after earlier records; the response ends with exactly one terminal.
-Generated component spans let a completed child hydrate before an unfinished
-parent without opening an arbitrary descendant through the normal parent
-barrier. The browser coordinator commits complete ranges in order, hydrates
-parent-first within each eligible range, and retains roots only when updates
-are allowed. Updates use the same reactive state path; they never replace
-markup or run hydration again. Malformed, stale, truncated, or over-budget
-streams fail closed and release their scaffolding.
+Records are ordered by wire arrival and response-local. Each checkpoint brings
+the additive template, style, inventory, route, and state information needed to
+activate its range after earlier records; the response ends with exactly one
+terminal. Generated component spans let a completed child hydrate before an
+unfinished parent without opening an arbitrary descendant through the normal
+parent barrier. The browser coordinator tracks committed boundary IDs in a
+fixed-size bitset so out-of-order boundaries commit safely with O(1) duplicate
+rejection, hydrates parent-first within each eligible range, and retains roots
+only when updates are allowed. Browsers with native `<template for>`
+(`HTMLTemplateElement.prototype.htmlFor`, Chrome/Edge 150+) patch natively in
+the HTML parser with zero JS DOM swapping; browsers without it lazily load a
+compact automatic fallback that swaps `<template for="wb...">` patches into
+their bogus-comment markers and attaches Declarative Shadow DOM before
+hydration. Updates use the same reactive state path; they never replace markup
+or run hydration again. Malformed, stale, truncated, or over-budget streams
+fail closed and release their scaffolding.
 
 The coordinator is an explicit application import
-(`@microsoft/webui-framework/streaming.js`), not globally injected into
+(`@microsoft/webui-framework/streaming-runtime.js`), not globally injected into
 framework modules. A stream-aware host owns pacing, flushing, backpressure,
 and cancellation. Rust can write directly through a flush-capable writer;
 language bindings return independently writable byte segments. Normal

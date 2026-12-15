@@ -244,8 +244,10 @@ independent sessions on the same `Renderer` may run concurrently.
 | Member | Description |
 |--------|-------------|
 | `start(state) -> StreamStep` | Bytes through the first runtime occurrence or terminal |
-| `resume(instance_id, state, mode=BoundaryMode.FINAL) -> StreamStep` | Bytes for only the pending occurrence through its checkpoint |
-| `advance() -> StreamStep` | Following parent bytes through the next occurrence or terminal |
+| `resume(instance_id, state, mode=BoundaryMode.FINAL) -> StreamStep` | Bytes for only the targeted occurrence (inline in-order or out-of-order `<template for>` patch) |
+| `resume_current(instance_id, mode=BoundaryMode.FINAL) -> StreamStep` | Commit a pending or deferred occurrence against retained state |
+| `advance() -> StreamStep` | Following parent bytes after a commit, defer a pending `deferrable` occurrence with its placeholder, or emit terminal once all deferred occurrences have resumed |
+| `deferred_count -> int` | Number of deferred occurrences still awaiting resume |
 | `update(instance_id, patch) -> bytes` | Projected state for a committed updatable occurrence |
 
 ### `Plugin` and `BoundaryMode`

@@ -327,6 +327,7 @@ impl WebUIParserPlugin {
         let mut output: Option<String> = None;
         let mut copied_until = 0usize;
         let mut index = 0usize;
+        let mut namespaces = ForeignNamespaceStack::new(MarkupNamespace::Html);
         while index < template.len() {
             let Some(relative) = template[index..].find('<') else {
                 break;
@@ -365,9 +366,21 @@ impl WebUIParserPlugin {
                 continue;
             }
 
-            if !tag.closing && !tag.self_closing && is_raw_text_or_rcdata_element(tag.name) {
-                index += raw_text_element_end(remaining, tag.name, tag.close + 1);
+            if tag.closing {
+                namespaces.exit_tag(tag.name);
+                index = tag_end;
+                continue;
+            }
+
+            let in_html = namespaces.is_html_context();
+            if in_html && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+                index = webui_protocol::html_scan::find_raw_text_close(
+                    template.as_bytes(),
+                    tag_end,
+                    tag.name,
+                );
             } else {
+                namespaces.enter_tag(&tag);
                 index = tag_end;
             }
         }
@@ -378,51 +391,6 @@ impl WebUIParserPlugin {
         output.push_str(&template[copied_until..]);
         Cow::Owned(output)
     }
-}
-
-#[inline]
-fn is_raw_text_or_rcdata_element(tag_name: &str) -> bool {
-    // Reuse the parser's canonical raw/RCDATA scope set. Style has a separate
-    // parser path, while template content remains traversable markup here.
-    tag_name.eq_ignore_ascii_case("style")
-        || (!tag_name.eq_ignore_ascii_case("template")
-            && crate::boundary_parent_scope(tag_name).is_some())
-}
-
-fn raw_text_element_end(source: &str, tag_name: &str, mut cursor: usize) -> usize {
-    if tag_name.eq_ignore_ascii_case("plaintext") {
-        return source.len();
-    }
-
-    while cursor < source.len() {
-        let Some(relative) = source[cursor..].find('<') else {
-            break;
-        };
-        cursor += relative;
-        if let Some(close_len) = raw_text_closing_tag_len(&source[cursor..], tag_name) {
-            return cursor + close_len;
-        }
-        cursor += 1;
-    }
-    source.len()
-}
-
-#[inline]
-fn raw_text_closing_tag_len(input: &str, tag_name: &str) -> Option<usize> {
-    let name_end = 2 + tag_name.len();
-    if !input.as_bytes().starts_with(b"</")
-        || !input.get(2..name_end)?.eq_ignore_ascii_case(tag_name)
-    {
-        return None;
-    }
-
-    let delimiter = *input.as_bytes().get(name_end)?;
-    if !delimiter.is_ascii_whitespace() && delimiter != b'/' && delimiter != b'>' {
-        return None;
-    }
-
-    let tag = parse_tag(input)?;
-    (tag.closing && tag.name.eq_ignore_ascii_case(tag_name)).then_some(tag.close + 1)
 }
 
 impl Default for WebUIParserPlugin {
@@ -2673,7 +2641,11 @@ fn advance_compiled_tag<'a>(
             html.truncate(html.len() - 3);
             html.push('>');
         }
-        let end = raw_text_element_end(remaining, tag.name, consumed);
+        let end = webui_protocol::html_scan::find_raw_text_close(
+            remaining.as_bytes(),
+            consumed,
+            tag.name,
+        );
         html.push_str("</");
         html.push_str(tag.name);
         html.push('>');
@@ -3451,7 +3423,11 @@ fn parse_fragment_nodes_in_namespace(
                     // fallback raw text through `</noscript>` (or EOF). Foreign-namespace
                     // `<noscript>` (e.g. SVG/MathML) keeps its ordinary semantics.
                     element.self_closing = false;
-                    let close_end = raw_text_element_end(remaining, &element.tag_name, consumed);
+                    let close_end = webui_protocol::html_scan::find_raw_text_close(
+                        remaining.as_bytes(),
+                        consumed,
+                        &element.tag_name,
+                    );
                     push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
                     index += close_end;
                     continue;
@@ -5467,6 +5443,22 @@ mod tests {
         assert_eq!(metadata.matches("<boundary>").count(), 3);
         assert_eq!(metadata.matches("</boundary>").count(), 3);
         assert!(!metadata.contains("ready"));
+    }
+
+    #[test]
+    fn component_metadata_strips_boundary_after_self_closing_svg_title() {
+        let source = concat!(
+            r#"<svg><title/></svg>"#,
+            r#"<boundary name="panel"><p>body</p></boundary>"#,
+            r#"<svg><foreignObject><textarea><boundary name="literal"></textarea></foreignObject></svg>"#,
+        );
+        let expected = concat!(
+            r#"<svg><title/></svg>"#,
+            r#"<p>body</p>"#,
+            r#"<svg><foreignObject><textarea><boundary name="literal"></textarea></foreignObject></svg>"#,
+        );
+        let stripped = WebUIParserPlugin::strip_boundary_directive_tags(source);
+        assert_eq!(stripped, expected);
     }
 
     /// Test helper: compile a template and unwrap. The vast majority of tests

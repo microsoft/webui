@@ -19,23 +19,13 @@ import 'package:path/path.dart' as p;
 //   `CString::from_raw`, `webui_handler_set_nonce` via `CStr::from_ptr`) never
 //   stall stop-the-world garbage collection on sibling worker isolates.
 const Set<String> _leafFunctions = <String>{
-  // 11 O(1) slice and field getters.
+  // 2 O(1) slice and field getters.
   'webui_render_bytes',
-  'webui_streaming_step_bytes',
-  'webui_streaming_step_done',
-  'webui_streaming_step_has_boundary',
-  'webui_streaming_step_boundary_instance_id',
-  'webui_streaming_step_boundary_declaration_id',
-  'webui_streaming_step_boundary_owner',
-  'webui_streaming_step_boundary_name',
-  'webui_streaming_step_boundary_key_type',
-  'webui_streaming_step_boundary_key_string',
-  'webui_streaming_step_boundary_key_number',
+  'webui_streaming_session_deferred_count',
   // 1 O(1) thread-local pointer reader.
   'webui_last_error',
-  // 3 O(1) fixed-size handle destructors.
+  // 2 O(1) fixed-size handle destructors.
   'webui_render_free',
-  'webui_streaming_step_destroy',
   'webui_handler_destroy',
 };
 
@@ -57,10 +47,11 @@ const Set<String> _nonLeafFunctions = <String>{
   'webui_handler_render_with_options',
   'webui_protocol_render_partial',
   'webui_protocol_render_component_templates',
-  // 5 streaming session operations.
+  // 6 streaming session operations.
   'webui_streaming_session_create',
   'webui_streaming_session_start',
   'webui_streaming_session_resume',
+  'webui_streaming_session_resume_current',
   'webui_streaming_session_advance',
   'webui_streaming_session_update',
 };

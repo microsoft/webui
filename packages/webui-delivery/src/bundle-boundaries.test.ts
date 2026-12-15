@@ -50,7 +50,10 @@ const entries = {
   bufferedModuleOnly: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; ${component} startRuntime({ styles: moduleStyles });`,
   bufferedFull: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; import { inlineStyles } from '@microsoft/webui-framework/styles/style.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; import { staticHosts } from '@microsoft/webui-framework/static-hosts.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts, renderCompletion });`,
   templates: `export { getTemplate, registerTemplateData } from '@microsoft/webui-framework/templates.js';`,
-  progressive: `import '@microsoft/webui-framework/streaming.js';`,
+  progressive: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js'; startStreaming({ spans: streamingSpans, styles: streamingStyles, staticHosts: streamingStaticHosts(() => import('@microsoft/webui-framework/static-hosts.js').then((m) => m.staticHosts())) });`,
+  progressiveLite: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; startStreaming();`,
+  progressiveWithStyles: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; startStreaming({ styles: streamingStyles });`,
+  dpuFallback: `import { installDpuFallback } from '@microsoft/webui-framework/dpu-fallback.js'; installDpuFallback();`,
   jsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; new WebUIRouter().start();`,
   ndjsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson() });`,
   fullRouter: `import { WebUIRouter, navigationCache, routeActions, routePreload, routeBoundaries, viewTransitions, routeDiagnostics } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson(), cache: navigationCache(), actions: routeActions(), preload: routePreload(), boundaries: routeBoundaries, transitions: viewTransitions, diagnostics: routeDiagnostics });`,
@@ -355,11 +358,42 @@ test('opt-in WebUIFormElement stays separate from normal bootstrap and unrelated
   ]);
 });
 test('early progressive HTML remains separate from network partial decoding and authored rendering', async () => {
-  const progressive = await bundle('progressive');
+  const [progressive, lite, withStyles, fallback] = await Promise.all([
+    bundle('progressive'),
+    bundle('progressiveLite'),
+    bundle('progressiveWithStyles'),
+    bundle('dpuFallback'),
+  ]);
   excludes(progressive.inputs, ['router-core.js', 'ndjson-reader.js']);
-  excludes(progressive.initialInputs, ['template-element.js', 'element.js', 'element/link-styles.js']);
+  excludes(progressive.initialInputs, [
+    'template-element.js', 'element.js', 'element/link-styles.js', 'streaming-dpu-fallback.js',
+  ]);
   // Bound parsed code; compressed sizes remain measurements in the profile report.
   assert.ok(progressive.initialBytes <= 32 * 1024, `early bootstrap: ${progressive.initialBytes} bytes`);
+
+  // Pure-ESM startStreaming() drops spans, inline style catalog, and the dormant static-host runtime.
+  excludes(lite.inputs, [
+    'streaming-spans.js', 'streaming-styles-entry.js', 'element/style-catalog.js',
+    'streaming-template-hosts.js', 'streaming-host-runtime.js',
+    'template-element.js', 'element.js', 'router-core.js', 'ndjson-reader.js',
+  ]);
+  excludes(lite.initialInputs, ['streaming-dpu-fallback.js']);
+  assert.ok(lite.initialGzip <= 8_400, `progressiveLite initialGzip ${lite.initialGzip} > 8400`);
+  assert.ok(lite.totalBytes <= 26_000, `progressiveLite totalBytes ${lite.totalBytes} > 26000`);
+
+  excludes(withStyles.inputs, [
+    'streaming-spans.js', 'streaming-template-hosts.js', 'streaming-host-runtime.js',
+  ]);
+  assert.ok(withStyles.initialGzip <= 9_800, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 9800`);
+
+  // Standalone scriptless DPU fallback stays a tiny zero-import leaf (~1.4 KB brotli).
+  excludes(fallback.inputs, [
+    'streaming-coordinator.js', 'streaming-install.js', 'template-registry.js',
+    'lifecycle.js', 'trusted-types-policy.js', 'element/style-catalog.js',
+  ]);
+  assert.ok(fallback.initialBytes <= 3_800, `dpuFallback raw ${fallback.initialBytes} > 3800`);
+  assert.ok(fallback.initialGzip <= 1_700, `dpuFallback gzip ${fallback.initialGzip} > 1700`);
+  assert.ok(fallback.initialBrotli <= 1_500, `dpuFallback brotli ${fallback.initialBrotli} > 1500`);
 });
 
 test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {
@@ -591,9 +625,13 @@ interface EsmImportGraphMetrics {
 
 const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   // Zero-hop / ultra-lean startup entrypoints
+  '@microsoft/webui-framework/dpu-fallback.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/island-delegation.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/features.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/interaction-hydration.js': { maxWaterfallDepth: 2, maxChainDepth: 2, maxModules: 2 },
+  '@microsoft/webui-framework/streaming/spans.js': { maxWaterfallDepth: 2, maxChainDepth: 2, maxModules: 3 },
+  '@microsoft/webui-framework/streaming/styles.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 6 },
+  '@microsoft/webui-framework/streaming/static-hosts.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 10 },
   '@microsoft/webui-framework/templates.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 9 },
   '@microsoft/webui-framework/runtime.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 12 },
   '@microsoft/webui-framework/render-completion.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 4 },
@@ -608,7 +646,7 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   '@microsoft/webui-framework/virtual/grid.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/virtual/rail.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/form.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
-  '@microsoft/webui-framework/streaming.js': { maxWaterfallDepth: 5, maxChainDepth: 8 },
+  '@microsoft/webui-framework/streaming-runtime.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/component-asset-runtime.js': { maxWaterfallDepth: 5, maxChainDepth: 5 },
   '@microsoft/webui-framework/component-asset.js': { maxWaterfallDepth: 6, maxChainDepth: 6 },
   // Pure-ESM style strategy subpaths

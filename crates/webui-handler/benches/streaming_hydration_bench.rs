@@ -232,6 +232,44 @@ fn render_split(
     }
 }
 
+fn render_out_of_order(
+    handler: &WebUIHandler,
+    protocol: &Protocol,
+    state: &Value,
+    writer: &mut BenchWriter,
+) {
+    let options = RenderOptions::new(ENTRY_ID, REQUEST_PATH);
+    let mut response = match handler.stream_response(protocol, &options, writer) {
+        Ok(response) => response,
+        Err(error) => panic!("starting out-of-order streaming response failed: {error}"),
+    };
+    let mut status = match response.start(state) {
+        Ok(status) => status,
+        Err(error) => panic!("starting out-of-order streaming traversal failed: {error}"),
+    };
+    let mut deferred = Vec::with_capacity(16);
+    while let Some(boundary) = status.boundary.as_ref() {
+        deferred.push(boundary.instance_id);
+        status = match response.advance() {
+            Ok(status) => status,
+            Err(error) => panic!("deferring boundary failed: {error}"),
+        };
+    }
+    for instance_id in deferred.into_iter().rev() {
+        status = match response.resume_current(instance_id, BoundaryMode::Final) {
+            Ok(status) => status,
+            Err(error) => panic!("resuming deferred boundary failed: {error}"),
+        };
+    }
+    if !status.done {
+        status = match response.advance() {
+            Ok(status) => status,
+            Err(error) => panic!("completing out-of-order response failed: {error}"),
+        };
+    }
+    debug_assert!(status.done);
+}
+
 fn render_owned_split(
     handler: Arc<WebUIHandler>,
     protocol: Arc<Protocol>,
@@ -630,6 +668,51 @@ fn bench_streaming_hydration(c: &mut Criterion) {
     }
     group.finish();
 
+    let mut ooo_group = c.benchmark_group("streaming_out_of_order");
+    for case in &cases {
+        let handler = hydration_handler();
+        let mut check = BenchWriter::new(case.boundaries * 2 + 2);
+        render_out_of_order(&handler, &case.protocol, &state, &mut check);
+        assert_eq!(
+            occurrences(&check.output, "<template for=\"wb"),
+            case.boundaries,
+            "every deferred boundary must emit a <template for> patch"
+        );
+        assert_eq!(
+            occurrences(&check.output, "<?marker name=\"wb"),
+            case.boundaries,
+            "every fallback-free deferred boundary must emit a <?marker> slot"
+        );
+        let ooo_bytes = check.output.len();
+        let ooo_flushes = check.flushes.len();
+        println!(
+            "streaming_out_of_order boundaries={}: bytes={ooo_bytes}, flushes={ooo_flushes}",
+            case.boundaries
+        );
+
+        ooo_group.throughput(Throughput::Bytes(ooo_bytes as u64));
+        ooo_group.bench_with_input(
+            BenchmarkId::new("reverse_resume", case.boundaries),
+            case,
+            |b, case| {
+                let handler = hydration_handler();
+                let mut writer = BenchWriter::new(ooo_flushes);
+
+                b.iter(|| {
+                    writer.reset();
+                    render_out_of_order(
+                        &handler,
+                        black_box(&case.protocol),
+                        black_box(&state),
+                        &mut writer,
+                    );
+                    black_box((writer.output.len(), writer.flushes.len()));
+                });
+            },
+        );
+    }
+    ooo_group.finish();
+
     let mut update_group = c.benchmark_group("streaming_state_updates");
     for updates in [1usize, 10, 100] {
         let (protocol, output_bytes, flushes) = verify_state_updates(updates);
@@ -758,6 +841,20 @@ fn bench_large_state_boundaries(c: &mut Criterion) {
         b.iter(|| {
             writer.reset();
             render_split(
+                &handler,
+                black_box(&protocol),
+                black_box(&state),
+                &mut writer,
+            );
+            black_box(writer.output.len());
+        });
+    });
+    compare.bench_function("streaming_out_of_order", |b| {
+        let handler = hydration_handler();
+        let mut writer = BenchWriter::new(boundaries * 2 + 2);
+        b.iter(|| {
+            writer.reset();
+            render_out_of_order(
                 &handler,
                 black_box(&protocol),
                 black_box(&state),

@@ -61,32 +61,31 @@ pub(crate) fn record_checkpoint_tag(
 /// compare per already-captured entry — so the owned base is built only for a
 /// pair the checkpoint has not seen, instead of once per rendered tag.
 fn record_route_dependent_root(
-    streaming: &mut StreamingRenderState<'_>,
+    streaming: &mut StreamingRenderState<'_, '_>,
     index: u32,
     route_base: &str,
 ) {
-    if streaming
+    let progress = &mut *streaming.progress;
+    if progress
         .checkpoint_walk_roots
         .iter()
         .any(|(root, base)| *root == index && base.as_deref() == Some(route_base))
     {
         return;
     }
-    // The first route-dependent root promotes the plain bitset capture into
-    // base-carrying pairs, so every tag already recorded is carried over.
-    if streaming.checkpoint_walk_roots.is_empty() {
-        streaming
+    if progress.checkpoint_walk_roots.is_empty() {
+        progress
             .checkpoint_walk_roots
-            .reserve(streaming.checkpoint_tags.len() + 1);
-        streaming.checkpoint_walk_roots.extend(
-            streaming
+            .reserve(progress.checkpoint_tags.len() + 1);
+        progress.checkpoint_walk_roots.extend(
+            progress
                 .checkpoint_tags
                 .iter()
                 .copied()
                 .map(|root| (root, None)),
         );
     }
-    streaming
+    progress
         .checkpoint_walk_roots
         .push((index, Some(route_base.into())));
 }
@@ -94,39 +93,36 @@ fn record_route_dependent_root(
 /// Commit the exact rendered tags to the cumulative DOM inventory and encode
 /// this checkpoint's delta. Template delivery is tracked separately because a
 /// reachable-but-unrendered descendant needs metadata without claiming live DOM.
-pub(super) fn commit_checkpoint_inventory(streaming: &mut StreamingRenderState<'_>) -> Result<()> {
-    streaming.inventory_delta.fill(0);
-    for &index in &streaming.checkpoint_tags {
+pub(super) fn commit_checkpoint_inventory(
+    streaming: &mut StreamingRenderState<'_, '_>,
+) -> Result<()> {
+    let progress = &mut *streaming.progress;
+    progress.inventory_delta.fill(0);
+    for &index in &progress.checkpoint_tags {
         let byte_index = usize::try_from(index / 8).map_err(|_| {
             HandlerError::Invariant("component inventory index does not fit usize".to_string())
         })?;
-        if byte_index >= streaming.inventory.len() {
+        if byte_index >= progress.inventory.len() {
             return Err(HandlerError::Invariant(
                 "component inventory index exceeds the request-local bitset".to_string(),
             ));
         }
         let bit = 1u8 << (index % 8);
-        if streaming.inventory[byte_index] & bit == 0 {
-            streaming.inventory[byte_index] |= bit;
-            streaming.inventory_delta[byte_index] |= bit;
+        if progress.inventory[byte_index] & bit == 0 {
+            progress.inventory[byte_index] |= bit;
+            progress.inventory_delta[byte_index] |= bit;
         }
     }
 
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    streaming.inventory_hex.clear();
-    let byte_count = streaming
+    let byte_count = progress
         .inventory_delta
         .iter()
         .rposition(|byte| *byte != 0)
         .map_or(0, |index| index + 1);
-    for byte in &streaming.inventory_delta[..byte_count] {
-        streaming
-            .inventory_hex
-            .push(char::from(HEX[usize::from(byte >> 4)]));
-        streaming
-            .inventory_hex
-            .push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
+    crate::route_handler::encode_inventory_into(
+        &progress.inventory_delta[..byte_count],
+        &mut progress.inventory_hex,
+    );
     Ok(())
 }
 
@@ -136,7 +132,7 @@ pub(super) fn commit_checkpoint_inventory(streaming: &mut StreamingRenderState<'
 /// Returns `false` without mutating the capture when any root can reach an
 /// authored route. Those uncommon surfaces require the request-aware fallback.
 pub(super) fn expand_static_checkpoint_reachability(
-    streaming: &mut StreamingRenderState<'_>,
+    streaming: &mut StreamingRenderState<'_, '_>,
 ) -> Result<bool> {
     if !streaming.checkpoint_needs_expansion {
         return Ok(true);
@@ -153,41 +149,44 @@ pub(super) fn expand_static_checkpoint_reachability(
         }
     }
 
-    streaming.reachability_stack.clear();
-    streaming
+    let progress = &mut *streaming.progress;
+    progress.reachability_stack.clear();
+    progress
         .reachability_stack
-        .extend(streaming.checkpoint_tags.iter().rev().copied());
-    streaming.checkpoint_tags.clear();
-    streaming.checkpoint_seen.fill(0);
+        .extend(progress.checkpoint_tags.iter().rev().copied());
+    progress.checkpoint_tags.clear();
+    progress.checkpoint_seen.fill(0);
 
     append_reachability_stack(streaming)?;
 
     Ok(true)
 }
 
-fn append_reachability_stack(streaming: &mut StreamingRenderState<'_>) -> Result<()> {
-    while let Some(index) = streaming.reachability_stack.pop() {
+fn append_reachability_stack(streaming: &mut StreamingRenderState<'_, '_>) -> Result<()> {
+    let reachability = streaming.component_reachability;
+    let progress = &mut *streaming.progress;
+    while let Some(index) = progress.reachability_stack.pop() {
         let byte_index = usize::try_from(index / 8).map_err(|_| {
             HandlerError::Invariant("component reachability index does not fit usize".to_string())
         })?;
-        if byte_index >= streaming.checkpoint_seen.len() {
+        if byte_index >= progress.checkpoint_seen.len() {
             return Err(HandlerError::Invariant(
                 "component reachability index exceeds the request-local bitset".to_string(),
             ));
         }
         let bit = 1u8 << (index % 8);
-        if streaming.checkpoint_seen[byte_index] & bit != 0 {
+        if progress.checkpoint_seen[byte_index] & bit != 0 {
             continue;
         }
-        streaming.checkpoint_seen[byte_index] |= bit;
+        progress.checkpoint_seen[byte_index] |= bit;
 
-        streaming.checkpoint_tags.push(index);
-        let Some(dependencies) = streaming.component_reachability.dependencies(index) else {
+        progress.checkpoint_tags.push(index);
+        let Some(dependencies) = reachability.dependencies(index) else {
             return Err(HandlerError::Invariant(
                 "component reachability dependencies are missing".to_string(),
             ));
         };
-        streaming
+        progress
             .reachability_stack
             .extend(dependencies.iter().rev().copied());
     }
@@ -196,7 +195,7 @@ fn append_reachability_stack(streaming: &mut StreamingRenderState<'_>) -> Result
 }
 
 pub(super) fn replace_checkpoint_reachability(
-    streaming: &mut StreamingRenderState<'_>,
+    streaming: &mut StreamingRenderState<'_, '_>,
     component_index: &HashMap<String, u32>,
     reachable: &[String],
 ) {
@@ -228,7 +227,7 @@ pub(super) fn replace_checkpoint_reachability(
 /// rendered component on the ordinary render path.
 #[inline]
 pub(crate) fn streaming_template_already_sent(
-    streaming: &StreamingRenderState<'_>,
+    streaming: &StreamingRenderState<'_, '_>,
     component_index: &HashMap<String, u32>,
     tag: &str,
 ) -> bool {
@@ -247,7 +246,7 @@ pub(crate) fn streaming_template_already_sent(
 ///
 /// Returns `true` exactly once per indexed component for this render.
 pub(super) fn mark_streaming_template_sent(
-    streaming: &mut StreamingRenderState<'_>,
+    streaming: &mut StreamingRenderState<'_, '_>,
     index: u32,
 ) -> Result<bool> {
     let byte_index = usize::try_from(index / 8).map_err(|_| {
@@ -268,7 +267,7 @@ pub(super) fn mark_streaming_template_sent(
 
 /// Mark one indexed style resource definition as delivered.
 pub(super) fn mark_streaming_style_resource_sent(
-    streaming: &mut StreamingRenderState<'_>,
+    streaming: &mut StreamingRenderState<'_, '_>,
     index: u32,
 ) -> Result<()> {
     let byte_index = usize::try_from(index / 8)
@@ -301,10 +300,9 @@ mod tests {
             ]),
             Vec::new(),
         ));
-        let mut streaming = StreamingRenderState::from_progress(
-            super::super::state::StreamingProgress::new(2, 2, false),
-            protocol.component_reachability(),
-        );
+        let mut progress = super::super::state::StreamingProgress::new(2, 2, false);
+        let mut streaming =
+            StreamingRenderState::new(&mut progress, protocol.component_reachability());
         streaming.head_marker_emitted = true;
         let index = protocol.component_index();
         let comp_a = index["comp-a"];
@@ -352,7 +350,7 @@ mod tests {
     /// Component index and heap address of the first captured walk root's
     /// owned base, so a repeat can prove the retained base was neither
     /// duplicated nor rebuilt.
-    fn first_captured_base(streaming: &StreamingRenderState<'_>) -> Option<(u32, usize)> {
+    fn first_captured_base(streaming: &StreamingRenderState<'_, '_>) -> Option<(u32, usize)> {
         streaming
             .checkpoint_walk_roots
             .first()
@@ -396,10 +394,10 @@ mod tests {
             "a component that hosts a route is route dependent"
         );
 
-        let mut streaming = StreamingRenderState::from_progress(
-            super::super::state::StreamingProgress::new(component_index.len(), 0, false),
-            protocol.component_reachability(),
-        );
+        let mut progress =
+            super::super::state::StreamingProgress::new(component_index.len(), 0, false);
+        let mut streaming =
+            StreamingRenderState::new(&mut progress, protocol.component_reachability());
         let state = serde_json::Value::Object(serde_json::Map::new());
         let mut writer = NullSink;
         let mut context = WebUIProcessContext {

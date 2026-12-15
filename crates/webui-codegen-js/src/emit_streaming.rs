@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use webui_protocol::{
-    web_ui_fragment::Fragment, BoundaryPhase, CssStrategy, WebUIFragment, WebUIFragmentAttribute,
+    web_ui_fragment::Fragment, CssStrategy, WebUIFragment, WebUIFragmentAttribute,
     WebUIFragmentBoundary, WebUIFragmentComponent, WebUIFragmentFor, WebUIFragmentIf,
     WebUIFragmentSignal,
 };
@@ -753,6 +753,9 @@ fn emit_streaming_generator<'a>(
             Some(Fragment::Boundary(boundary)) => {
                 emit_streaming_boundary(g.out, boundary, &scope, &mut g.temp_id)?;
             }
+            Some(Fragment::BoundaryEnd(declaration_id)) => {
+                emit_streaming_boundary_end(g.out, *declaration_id);
+            }
             Some(Fragment::Route(_)) => {
                 let ri = route_counter;
                 route_counter += 1;
@@ -1423,23 +1426,18 @@ fn emit_inline_streaming_non_boundary<'a>(
     Ok(buf)
 }
 
+fn emit_streaming_boundary_end(out: &mut String, declaration_id: u32) {
+    let _ = writeln!(out, "  _strFinishBoundary(ctx, {declaration_id});");
+    out.push_str("  yield { type: \"committed\" };\n");
+    out.push_str("  s = ctx.s; _so = ctx._so;\n");
+}
+
 fn emit_streaming_boundary(
     out: &mut String,
     boundary: &WebUIFragmentBoundary,
     scope: &LexicalScope<'_>,
     temp_id: &mut usize,
 ) -> Result<(), CodegenError> {
-    if boundary.phase() == BoundaryPhase::End {
-        let _ = writeln!(
-            out,
-            "  _strFinishBoundary(ctx, {});",
-            boundary.declaration_id
-        );
-        out.push_str("  yield { type: \"committed\" };\n");
-        out.push_str("  s = ctx.s; _so = ctx._so;\n");
-        return Ok(());
-    }
-
     let key_expr = match boundary.key.as_deref() {
         Some(raw) => {
             let trimmed = raw

@@ -908,7 +908,10 @@ fn emit_fragment_function<'a>(
                             );
                             i += 1;
                         }
-                        Some(Fragment::Plugin(_)) | Some(Fragment::Boundary(_)) | None => {
+                        Some(Fragment::Plugin(_))
+                        | Some(Fragment::Boundary(_))
+                        | Some(Fragment::BoundaryEnd(_))
+                        | None => {
                             i += 1;
                         }
                     }

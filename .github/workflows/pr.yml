@@ -510,7 +510,7 @@ jobs:
           install-wasm-pack: 'true'
 
       - name: Install Playwright browsers
-        run: pnpm exec playwright install --with-deps chromium
+        run: pnpm exec playwright install --with-deps chromium firefox
 
       - name: Run E2E tests
         run: cargo xtask e2e

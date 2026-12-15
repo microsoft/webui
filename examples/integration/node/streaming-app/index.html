@@ -11,7 +11,17 @@
     coordinator, which activates each boundary as it commits and removes the
     generated payload scripts, sentinels, and markers afterwards.
   -->
-  <script type="module" async src="/framework/streaming-entry.js"></script>
+  <script type="module" async>
+    import { startStreaming } from '/framework/streaming-runtime.js';
+    import { streamingStyles } from '/framework/streaming-styles-entry.js';
+    import { streamingStaticHosts } from '/framework/streaming-template-hosts.js';
+    startStreaming({
+      styles: streamingStyles,
+      staticHosts: streamingStaticHosts(() =>
+        import('/framework/static-hosts.js').then((m) => m.staticHosts()),
+      ),
+    });
+  </script>
 
   <style>
     body {
